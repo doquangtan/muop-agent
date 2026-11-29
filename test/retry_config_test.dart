@@ -10,7 +10,7 @@ void main() {
     test('thiếu trường thì dùng mặc định giống server', () {
       final cfg = ConversationRetryConfig.fromJson({'conversationId': 'c1'});
       expect(cfg.conversationId, 'c1');
-      expect(cfg.enabled, isTrue);
+      expect(cfg.enabled, isFalse);
       expect(cfg.prompt, isEmpty);
       expect(cfg.maxAttempts, 8);
       expect(cfg.intervalMinutes, 5);
@@ -122,7 +122,7 @@ void main() {
     expect(saved!.maxAttempts, 4);
     expect(saved!.prompt, 'làm tiếp đi');
     expect(saved!.useQuotaReset, isFalse);
-    expect(saved!.enabled, isTrue);
+    expect(saved!.enabled, isFalse);
     // Lưu xong thì đóng bảng
     expect(find.text('Lưu'), findsNothing);
   });

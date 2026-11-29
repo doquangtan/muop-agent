@@ -14,13 +14,15 @@
 use crate::chat::{self, AppState};
 use crate::infra::store;
 use crate::models::{
-    ChatSendRequest, ModelQuotaGroup, PendingRetryDto, RetryConfigDto, RETRY_INTERVAL_MINUTES_MAX,
-    RETRY_INTERVAL_MINUTES_MIN, RETRY_MAX_ATTEMPTS_LIMIT, RETRY_PROMPT_MAX_CHARS,
+    ChatSendRequest, ModelQuotaGroup, PendingRetryDto, RetryConfigDto, RetryDecisionDto,
+    RETRY_INTERVAL_MINUTES_MAX, RETRY_INTERVAL_MINUTES_MIN, RETRY_MAX_ATTEMPTS_LIMIT,
+    RETRY_PROMPT_MAX_CHARS,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use regex::Regex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, OnceLock};
 
 /// Chờ tối thiểu giữa hai lần gửi lại (tránh gọi liên tục khi thông điệp báo thời gian rất ngắn)
@@ -32,8 +34,90 @@ const RESET_MARGIN_SECS: i64 = 60;
 
 /// Lịch của một conversation: đang đọc quota (`Computing`) hoặc đang chờ (`Waiting`)
 enum Slot {
+    /// Đang đọc quota để tính giờ gửi lại (vẫn hủy được)
     Computing(u64),
+    /// Đang chờ đến giờ
     Waiting(PendingRetry),
+    /// Đã đến giờ, đang khởi tạo lượt chat (app hiện "Đang gửi lại…", không hủy được)
+    Firing(PendingRetry),
+}
+
+/// Dạng lưu trong SQLite (`retry_waiting`) để lịch còn sau khi khởi động lại server
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredWaiting {
+    request: ChatSendRequest,
+    prompt: String,
+    provider: String,
+    reason: String,
+    retry_at: String,
+    attempt: u32,
+    max_attempts: u32,
+    wait_source: String,
+    wait_detail: String,
+    reset_at: Option<String>,
+}
+
+fn to_stored(r: &PendingRetry) -> StoredWaiting {
+    StoredWaiting {
+        request: r.request.clone(),
+        prompt: r.prompt.clone(),
+        provider: r.provider.clone(),
+        reason: r.reason.clone(),
+        retry_at: r.retry_at.to_rfc3339(),
+        attempt: r.attempt,
+        max_attempts: r.max_attempts,
+        wait_source: r.wait_source.to_string(),
+        wait_detail: r.wait_detail.clone(),
+        reset_at: r.reset_at.map(|t| t.to_rfc3339()),
+    }
+}
+
+fn static_source(s: &str) -> &'static str {
+    match s {
+        "quota" => "quota",
+        "message" => "message",
+        _ => "interval",
+    }
+}
+
+fn from_stored(s: StoredWaiting, generation: u64) -> Option<PendingRetry> {
+    let retry_at = DateTime::parse_from_rfc3339(&s.retry_at)
+        .ok()?
+        .with_timezone(&Utc);
+    let reset_at = s
+        .reset_at
+        .as_deref()
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| t.with_timezone(&Utc));
+    Some(PendingRetry {
+        request: s.request,
+        prompt: s.prompt,
+        provider: s.provider,
+        reason: s.reason,
+        retry_at,
+        attempt: s.attempt,
+        max_attempts: s.max_attempts,
+        wait_source: static_source(&s.wait_source),
+        wait_detail: s.wait_detail,
+        reset_at,
+        generation,
+    })
+}
+
+fn save_waiting(conversation_id: &str, r: &PendingRetry) {
+    if let Ok(json) = serde_json::to_string(&to_stored(r)) {
+        store::put_retry_waiting(conversation_id, &json);
+    }
+}
+
+fn forget_waiting(conversation_id: &str) {
+    store::delete_retry_waiting(conversation_id);
+}
+
+/// Lịch có thể hủy: đang tính giờ hoặc đang chờ. Đang gửi thì không hủy được (lượt đã được khởi tạo).
+fn is_cancellable(slot: Option<&Slot>) -> bool {
+    matches!(slot, Some(Slot::Computing(_)) | Some(Slot::Waiting(_)))
 }
 
 struct PendingRetry {
@@ -285,14 +369,135 @@ fn quota_groups_for(provider: &str) -> Vec<ModelQuotaGroup> {
     report.groups
 }
 
-/// Xếp lịch gửi lại theo cấu hình của conversation. Chỉ xử lý khi đã có conversation id.
-/// `attempt` là lần gửi lại thứ mấy (1 = lần đầu sau lượt bị giới hạn).
+/// Xử lý lượt bị giới hạn. Auto retry bật: xếp lịch gửi lại. Tắt (mặc định): lưu quyết định
+/// để app hỏi người dùng (`decisions`), không hẹn giờ. `attempt` là lần gửi lại thứ mấy
+/// (1 = lần đầu sau lượt bị giới hạn).
 pub fn schedule(
     state: &AppState,
     request: ChatSendRequest,
     provider: &str,
     reason: &str,
     attempt: u32,
+) {
+    schedule_inner(state, request, provider, reason, attempt, false);
+}
+
+/// Kết quả quyết định cho một lượt bị giới hạn
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScheduleDecision {
+    /// Hẹn giờ gửi lại tự động
+    Schedule,
+    /// Hỏi người dùng (lưu `RetryDecisionDto`)
+    Ask,
+}
+
+/// Auto retry có tự hẹn giờ không. Người dùng đã xác nhận (`confirmed`) thì luôn hẹn, bất kể
+/// cấu hình. Auto retry tắt, hoặc đã dùng hết số lần tự gửi lại (`attempt > max_attempts`) thì
+/// không tự hẹn: phải hỏi người dùng. Trước đây trường hợp hết số lần bị bỏ im lặng.
+pub(crate) fn decide_schedule(
+    enabled: bool,
+    confirmed: bool,
+    attempt: u32,
+    max_attempts: u32,
+) -> ScheduleDecision {
+    if confirmed {
+        return ScheduleDecision::Schedule;
+    }
+    if enabled && attempt <= max_attempts {
+        ScheduleDecision::Schedule
+    } else {
+        ScheduleDecision::Ask
+    }
+}
+
+/// Khi người dùng bật "lần sau tự động" mà số lần tự gửi lại còn quá thấp, nâng lên mức này
+/// (khớp mặc định của cấu hình) để auto retry thực sự tự chạy được nhiều lần.
+const AUTO_RETRY_MIN_ATTEMPTS: u32 = 8;
+
+/// Dữ liệu để tính giờ gửi lại của một lượt bị giới hạn
+struct ComputeInput {
+    request: ChatSendRequest,
+    provider: String,
+    reason: String,
+    attempt: u32,
+}
+
+/// Đăng ký lịch ở trạng thái `Computing` ngay (để hủy được trong lúc đọc quota). Trả về thế hệ.
+fn begin_compute(conversation_id: &str) -> u64 {
+    let generation = NEXT_GENERATION.fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut map) = retries().lock() {
+        map.insert(conversation_id.to_string(), Slot::Computing(generation));
+    }
+    generation
+}
+
+/// Tính giờ gửi lại rồi chuyển lịch sang `Waiting` (lưu DB). `None` nếu lịch đã bị hủy hoặc thay trong lúc tính.
+async fn finish_compute(
+    state: &AppState,
+    generation: u64,
+    input: ComputeInput,
+    cfg: &RetryConfigDto,
+) -> Option<(DateTime<Utc>, PendingRetryDto)> {
+    let cid = input.request.conversation_id.trim().to_string();
+    let groups = if cfg.use_quota_reset {
+        let provider = input.provider.clone();
+        tokio::task::spawn_blocking(move || quota_groups_for(&provider))
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let now = Utc::now();
+    let plan = plan_wait(
+        cfg,
+        &input.provider,
+        &input.request.model,
+        &input.reason,
+        now,
+        &groups,
+    );
+    let record = PendingRetry {
+        prompt: effective_prompt(cfg, &input.request.prompt),
+        provider: input.provider,
+        reason: input.reason,
+        retry_at: plan.retry_at,
+        attempt: input.attempt,
+        max_attempts: cfg.max_attempts,
+        wait_source: plan.source,
+        wait_detail: plan.detail,
+        reset_at: plan.reset_at,
+        generation,
+        request: input.request,
+    };
+    let dto = dto_of(&cid, &record, false);
+    let retry_at = record.retry_at;
+    let registered = match retries().lock() {
+        Ok(mut map) => {
+            if matches!(map.get(&cid), Some(Slot::Computing(g)) if *g == generation) {
+                save_waiting(&cid, &record);
+                map.insert(cid.clone(), Slot::Waiting(record));
+                true
+            } else {
+                false
+            }
+        }
+        Err(_) => false,
+    };
+    if !registered {
+        return None;
+    }
+    emit_update(state);
+    Some((retry_at, dto))
+}
+
+/// `confirmed`: người dùng đã chọn hẹn gửi lại, nên không cần auto retry bật.
+fn schedule_inner(
+    state: &AppState,
+    request: ChatSendRequest,
+    provider: &str,
+    reason: &str,
+    attempt: u32,
+    confirmed: bool,
 ) {
     let conversation_id = request.conversation_id.trim().to_string();
     if conversation_id.is_empty() {
@@ -303,67 +508,32 @@ pub fn schedule(
             conversation_id: conversation_id.clone(),
             ..RetryConfigDto::default()
         });
-    if !cfg.enabled || attempt > cfg.max_attempts {
+    if decide_schedule(cfg.enabled, confirmed, attempt, cfg.max_attempts) == ScheduleDecision::Ask {
+        ask_user(state, request, provider, reason, attempt, cfg.max_attempts);
         return;
     }
 
-    let generation = NEXT_GENERATION.fetch_add(1, Ordering::SeqCst);
-    if let Ok(mut map) = retries().lock() {
-        map.insert(conversation_id.clone(), Slot::Computing(generation));
-    }
-
+    let generation = begin_compute(&conversation_id);
     let state = state.clone();
-    let provider = provider.to_string();
-    let reason = reason.to_string();
+    let input = ComputeInput {
+        request,
+        provider: provider.to_string(),
+        reason: reason.to_string(),
+        attempt,
+    };
     tokio::spawn(async move {
-        let groups = if cfg.use_quota_reset {
-            let provider_for_quota = provider.clone();
-            tokio::task::spawn_blocking(move || quota_groups_for(&provider_for_quota))
-                .await
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let now = Utc::now();
-        let plan = plan_wait(&cfg, &provider, &request.model, &reason, now, &groups);
-        let delay = (plan.retry_at - now).to_std().unwrap_or_default();
-
-        // Chỉ đăng ký nếu lịch này vẫn là lịch hiện tại (chưa bị hủy hoặc thay bằng lịch mới)
-        let registered = retries()
-            .lock()
-            .ok()
-            .map(|mut map| match map.get(&conversation_id) {
-                Some(Slot::Computing(g)) if *g == generation => {
-                    let prompt = effective_prompt(&cfg, &request.prompt);
-                    map.insert(
-                        conversation_id.clone(),
-                        Slot::Waiting(PendingRetry {
-                            request,
-                            prompt,
-                            provider,
-                            reason,
-                            retry_at: plan.retry_at,
-                            attempt,
-                            max_attempts: cfg.max_attempts,
-                            wait_source: plan.source,
-                            wait_detail: plan.detail,
-                            reset_at: plan.reset_at,
-                            generation,
-                        }),
-                    );
-                    true
-                }
-                _ => false,
-            })
-            .unwrap_or(false);
-        if !registered {
+        let Some((retry_at, _)) = finish_compute(&state, generation, input, &cfg).await else {
             return;
-        }
-        emit_update(&state);
-
-        tokio::time::sleep(delay).await;
-        fire(state, conversation_id, generation).await;
+        };
+        wait_then_fire(state, conversation_id, generation, retry_at).await;
     });
+}
+
+/// Ngủ đến giờ rồi gửi lại (nếu lịch vẫn đúng thế hệ)
+async fn wait_then_fire(state: AppState, conversation_id: String, generation: u64, retry_at: DateTime<Utc>) {
+    let delay = (retry_at - Utc::now()).to_std().unwrap_or_default();
+    tokio::time::sleep(delay).await;
+    fire(state, conversation_id, generation).await;
 }
 
 /// Lấy lịch đang chờ ra khỏi bảng nếu vẫn đúng thế hệ `generation`
@@ -378,26 +548,158 @@ fn take_waiting(conversation_id: &str, generation: u64) -> Option<PendingRetry> 
     }
 }
 
+/// Bỏ trạng thái đang gửi của lịch (nếu vẫn đúng thế hệ)
+fn clear_firing(conversation_id: &str, generation: u64) {
+    if let Ok(mut map) = retries().lock() {
+        if matches!(map.get(conversation_id), Some(Slot::Firing(r)) if r.generation == generation) {
+            map.remove(conversation_id);
+        }
+    }
+}
+
 async fn fire(state: AppState, conversation_id: String, generation: u64) {
     let Some(pending) = take_waiting(&conversation_id, generation) else {
         return;
     };
-    emit_update(&state);
+    forget_waiting(&conversation_id);
 
     let mut request = pending.request.clone();
     request.conversation_id = conversation_id.clone();
     request.prompt = pending.prompt.clone();
-    let res = chat::start_chat_turn_attempt(state.clone(), request, pending.attempt).await;
+    let attempt = pending.attempt;
+    let provider = pending.provider.clone();
+    let original = pending.request.clone();
+    // Đang gửi: giữ lịch ở trạng thái Firing để app hiện "Đang gửi lại…" tới khi lượt được khởi tạo
+    if let Ok(mut map) = retries().lock() {
+        map.insert(conversation_id.clone(), Slot::Firing(pending));
+    }
+    emit_update(&state);
+
+    let res = chat::start_chat_turn_attempt(state.clone(), request, attempt).await;
+    clear_firing(&conversation_id, generation);
+    emit_update(&state);
     state.broadcast_session_update(&res.conversation_id);
     if !res.ok && is_rate_limit_error(&res.error) {
         // Lịch kế tiếp vẫn dùng nội dung gốc; nội dung cấu hình được áp dụng lại khi xếp lịch
-        schedule(
-            &state,
-            pending.request,
-            &pending.provider,
-            &res.error,
-            pending.attempt + 1,
-        );
+        schedule(&state, original, &provider, &res.error, attempt + 1);
+    }
+}
+
+/// Lưu quyết định chờ người dùng xác nhận và báo app.
+fn ask_user(
+    state: &AppState,
+    request: ChatSendRequest,
+    provider: &str,
+    reason: &str,
+    attempt: u32,
+    max_attempts: u32,
+) {
+    let dto = RetryDecisionDto {
+        conversation_id: request.conversation_id.trim().to_string(),
+        provider: provider.to_string(),
+        reason: reason.to_string(),
+        attempt,
+        max_attempts,
+        created_at: Utc::now().to_rfc3339(),
+    };
+    if store::set_retry_decision(&dto, &request) {
+        emit_decision_update(state);
+    }
+}
+
+/// Người dùng chọn hẹn gửi lại lượt bị giới hạn. `auto_retry` bật tự động cho các lần sau
+/// (lưu vào cấu hình của conversation). Trả về lịch đã được tính giờ để app hiện ngay, không cần chờ event.
+pub async fn confirm(
+    state: &AppState,
+    conversation_id: &str,
+    auto_retry: bool,
+) -> Result<PendingRetryDto, String> {
+    let cid = conversation_id.trim();
+    let (decision, mut request) = store::get_retry_decision(cid)
+        .ok_or_else(|| "Không còn lượt nào đang chờ xác nhận".to_string())?;
+    // Nhận quyết định: nếu đã bị xác nhận/bỏ qua ở nơi khác thì dừng
+    if !store::delete_retry_decision(cid) {
+        return Err("Lượt này đã được xử lý".to_string());
+    }
+    emit_decision_update(state);
+    if auto_retry {
+        let mut cfg = store::conversation_retry_config(cid).unwrap_or_else(|| RetryConfigDto {
+            conversation_id: cid.to_string(),
+            ..RetryConfigDto::default()
+        });
+        cfg.enabled = true;
+        cfg.max_attempts = cfg
+            .max_attempts
+            .max(AUTO_RETRY_MIN_ATTEMPTS)
+            .max(decision.attempt)
+            .min(RETRY_MAX_ATTEMPTS_LIMIT);
+        if !store::set_conversation_retry_config(&cfg) {
+            return Err("Không lưu được cấu hình tự gửi lại".to_string());
+        }
+    }
+    let cfg = store::conversation_retry_config(cid).unwrap_or_else(|| RetryConfigDto {
+        conversation_id: cid.to_string(),
+        ..RetryConfigDto::default()
+    });
+    request.conversation_id = cid.to_string();
+    let generation = begin_compute(cid);
+    let input = ComputeInput {
+        request,
+        provider: decision.provider.clone(),
+        reason: decision.reason.clone(),
+        attempt: decision.attempt,
+    };
+    let Some((retry_at, dto)) = finish_compute(state, generation, input, &cfg).await else {
+        return Err("Lịch đã bị hủy trong lúc tính giờ gửi lại".to_string());
+    };
+    let st = state.clone();
+    let owned = cid.to_string();
+    tokio::spawn(async move {
+        wait_then_fire(st, owned, generation, retry_at).await;
+    });
+    Ok(dto)
+}
+
+/// Bỏ qua quyết định chờ xác nhận. `false` nếu không có quyết định nào.
+pub fn dismiss(state: &AppState, conversation_id: &str) -> bool {
+    let removed = store::delete_retry_decision(conversation_id.trim());
+    if removed {
+        emit_decision_update(state);
+    }
+    removed
+}
+
+/// Danh sách quyết định đang chờ xác nhận, dùng cho `retry:decision:update`
+pub fn decisions() -> Vec<RetryDecisionDto> {
+    store::list_retry_decisions()
+}
+
+pub fn emit_decision_update(state: &AppState) {
+    if let Ok(val) = serde_json::to_value(decisions()) {
+        if let Some(ns) = state.io.of("/") {
+            let _ = ns.emit("retry:decision:update", &val);
+        }
+    }
+}
+
+/// Gửi ngay lịch đang chờ của conversation, không đợi hết giờ. Lượt chạy nền; kết quả đi qua
+/// `session:update` như lượt thường. Trả về false khi không có lịch `Waiting` (chưa có, hoặc còn đọc quota).
+/// Task ngủ của lịch cũ thức dậy sau đó không làm gì, vì `take_waiting` không còn thấy đúng thế hệ.
+pub fn send_now(state: &AppState, conversation_id: &str) -> bool {
+    let cid = conversation_id.trim().to_string();
+    let Some(generation) = waiting_generation(&cid) else {
+        return false;
+    };
+    tokio::spawn(fire(state.clone(), cid, generation));
+    true
+}
+
+/// Thế hệ của lịch đang ở trạng thái `Waiting`, `None` nếu không có hoặc còn `Computing`
+fn waiting_generation(conversation_id: &str) -> Option<u64> {
+    let map = retries().lock().ok()?;
+    match map.get(conversation_id) {
+        Some(Slot::Waiting(r)) => Some(r.generation),
+        _ => None,
     }
 }
 
@@ -414,18 +716,21 @@ pub fn apply_config(state: &AppState, cfg: &RetryConfigDto) {
             let keep = match map.get_mut(cid) {
                 None => return false,
                 Some(Slot::Computing(_)) => cfg.enabled,
+                // Đang gửi: không đổi gì nữa
+                Some(Slot::Firing(_)) => true,
                 Some(Slot::Waiting(r)) => {
-                    if cfg.enabled && r.attempt <= cfg.max_attempts {
+                    let keep = cfg.enabled && r.attempt <= cfg.max_attempts;
+                    if keep {
                         r.prompt = effective_prompt(cfg, &r.request.prompt);
                         r.max_attempts = cfg.max_attempts;
-                        true
-                    } else {
-                        false
+                        save_waiting(cid, r);
                     }
+                    keep
                 }
             };
             if !keep {
                 map.remove(cid);
+                forget_waiting(cid);
             }
             true
         })
@@ -435,20 +740,32 @@ pub fn apply_config(state: &AppState, cfg: &RetryConfigDto) {
     }
 }
 
-/// Hủy lịch gửi lại của một conversation. Trả về true nếu có lịch để hủy.
+/// Hủy lịch gửi lại (và quyết định chờ xác nhận) của một conversation.
+/// Trả về true nếu đã hủy được lịch đang tính giờ hoặc đang chờ. Lịch đang gửi thì không hủy được.
 pub fn cancel(state: &AppState, conversation_id: &str) -> bool {
+    let cid = conversation_id.trim();
     let removed = retries()
         .lock()
         .ok()
-        .and_then(|mut map| map.remove(conversation_id.trim()))
-        .is_some();
+        .map(|mut map| {
+            if is_cancellable(map.get(cid)) {
+                map.remove(cid).is_some()
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
     if removed {
+        forget_waiting(cid);
         emit_update(state);
+    }
+    if store::delete_retry_decision(cid) {
+        emit_decision_update(state);
     }
     removed
 }
 
-/// Danh sách lịch đang chờ, dùng cho snapshot và event `retry:update`
+/// Danh sách lịch đang chờ hoặc đang gửi, dùng cho snapshot và event `retry:update`
 pub fn list() -> Vec<PendingRetryDto> {
     let Ok(map) = retries().lock() else {
         return Vec::new();
@@ -456,22 +773,42 @@ pub fn list() -> Vec<PendingRetryDto> {
     let mut items: Vec<PendingRetryDto> = map
         .iter()
         .filter_map(|(cid, slot)| match slot {
-            Slot::Waiting(r) => Some(PendingRetryDto {
-                conversation_id: cid.clone(),
-                provider: r.provider.clone(),
-                reason: r.reason.clone(),
-                retry_at: r.retry_at.to_rfc3339(),
-                attempt: r.attempt,
-                max_attempts: r.max_attempts,
-                wait_source: r.wait_source.to_string(),
-                wait_detail: r.wait_detail.clone(),
-                reset_at: r.reset_at.map(|t| t.to_rfc3339()),
-            }),
+            Slot::Waiting(r) => Some(dto_of(cid, r, false)),
+            Slot::Firing(r) => Some(dto_of(cid, r, true)),
             Slot::Computing(_) => None,
         })
         .collect();
     items.sort_by(|a, b| a.retry_at.cmp(&b.retry_at));
     items
+}
+
+fn dto_of(conversation_id: &str, r: &PendingRetry, sending: bool) -> PendingRetryDto {
+    PendingRetryDto {
+        conversation_id: conversation_id.to_string(),
+        provider: r.provider.clone(),
+        reason: r.reason.clone(),
+        retry_at: r.retry_at.to_rfc3339(),
+        attempt: r.attempt,
+        max_attempts: r.max_attempts,
+        wait_source: r.wait_source.to_string(),
+        wait_detail: r.wait_detail.clone(),
+        reset_at: r.reset_at.map(|t| t.to_rfc3339()),
+        sending,
+    }
+}
+
+/// Lịch đang chờ của một conversation. App đọc khi mở conversation, không chờ event.
+pub fn pending_for(conversation_id: &str) -> Option<PendingRetryDto> {
+    list()
+        .into_iter()
+        .find(|r| r.conversation_id == conversation_id)
+}
+
+/// Quyết định chờ xác nhận của một conversation (lưu trong SQLite nên còn sau khi khởi động lại)
+pub fn decision_for(conversation_id: &str) -> Option<RetryDecisionDto> {
+    store::list_retry_decisions()
+        .into_iter()
+        .find(|d| d.conversation_id == conversation_id)
 }
 
 pub fn emit_update(state: &AppState) {
@@ -482,9 +819,34 @@ pub fn emit_update(state: &AppState) {
     }
 }
 
+/// Khi khởi động: nạp lại các lịch đang chờ đã lưu. Lịch đã quá giờ thì gửi ngay.
+pub fn resume_all(state: &AppState) {
+    for (conversation_id, json) in store::list_retry_waiting() {
+        let generation = NEXT_GENERATION.fetch_add(1, Ordering::SeqCst);
+        let record = serde_json::from_str::<StoredWaiting>(&json)
+            .ok()
+            .and_then(|stored| from_stored(stored, generation));
+        let Some(record) = record else {
+            eprintln!("Lịch gửi lại của {conversation_id} không đọc được, bỏ qua");
+            store::delete_retry_waiting(&conversation_id);
+            continue;
+        };
+        let retry_at = record.retry_at;
+        if let Ok(mut map) = retries().lock() {
+            map.insert(conversation_id.clone(), Slot::Waiting(record));
+        }
+        let st = state.clone();
+        tokio::spawn(async move {
+            wait_then_fire(st, conversation_id, generation, retry_at).await;
+        });
+    }
+    emit_update(state);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    const RETRY_DEFAULT_MAX_ATTEMPTS_FOR_TEST: u32 = 8;
     use chrono::TimeZone;
 
     fn at(secs: i64) -> DateTime<Utc> {
@@ -713,6 +1075,71 @@ mod tests {
             ..RetryConfigDto::default()
         };
         assert!(validate(&long_prompt).is_err());
+    }
+
+    #[test]
+    fn firing_and_missing_slots_are_not_cancellable() {
+        // Đang gửi thì không hủy được; chưa có lịch cũng không có gì để hủy
+        assert!(!is_cancellable(None));
+        assert!(is_cancellable(Some(&Slot::Computing(3))));
+    }
+
+    #[test]
+    fn stored_source_maps_to_known_values_only() {
+        assert_eq!(static_source("quota"), "quota");
+        assert_eq!(static_source("message"), "message");
+        assert_eq!(static_source("anything else"), "interval");
+    }
+
+    #[test]
+    fn send_now_needs_a_waiting_slot() {
+        let cid = "send-now-test-conversation";
+        assert_eq!(waiting_generation(cid), None);
+        retries()
+            .lock()
+            .unwrap()
+            .insert(cid.to_string(), Slot::Computing(7));
+        // Đang đọc quota thì chưa có giờ để gửi, không được gửi ngay
+        assert_eq!(waiting_generation(cid), None);
+        retries().lock().unwrap().remove(cid);
+    }
+
+    #[test]
+    fn decide_schedule_asks_when_auto_is_off_or_exhausted() {
+        // Auto bật, còn lượt: tự hẹn
+        assert_eq!(
+            decide_schedule(true, false, 1, 8),
+            ScheduleDecision::Schedule
+        );
+        assert_eq!(
+            decide_schedule(true, false, 8, 8),
+            ScheduleDecision::Schedule
+        );
+        // Auto bật nhưng đã hết số lần: hỏi (trước đây bỏ im lặng)
+        assert_eq!(decide_schedule(true, false, 2, 1), ScheduleDecision::Ask);
+        // Auto tắt (mặc định): hỏi
+        assert_eq!(decide_schedule(false, false, 1, 8), ScheduleDecision::Ask);
+        // Người dùng đã xác nhận: hẹn bất kể cấu hình
+        assert_eq!(
+            decide_schedule(false, true, 1, 8),
+            ScheduleDecision::Schedule
+        );
+        assert_eq!(
+            decide_schedule(false, true, 3, 1),
+            ScheduleDecision::Schedule
+        );
+        // Max 0 (không gửi lại tự động): hỏi
+        assert_eq!(decide_schedule(true, false, 1, 0), ScheduleDecision::Ask);
+    }
+
+    #[test]
+    fn auto_retry_is_off_by_default() {
+        // Mặc định tắt: rate limit thì hỏi người dùng, không tự hẹn giờ
+        assert!(!RetryConfigDto::default().enabled);
+        let parsed: RetryConfigDto =
+            serde_json::from_str(r#"{"conversationId":"c1"}"#).expect("config JSON");
+        assert!(!parsed.enabled);
+        assert_eq!(parsed.max_attempts, RETRY_DEFAULT_MAX_ATTEMPTS_FOR_TEST);
     }
 
     #[test]

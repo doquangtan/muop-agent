@@ -170,9 +170,35 @@ Trả nội dung ảnh. Lỗi trả JSON `{ "ok": false, "error" }` với 404 ho
 
 Hủy lịch tự gửi lại sau rate limit. Body: `{ "conversationId": "..." }`. Phản hồi: `{ "ok": true, "cancelled": <bool>, "conversationId" }`. Thiếu `conversationId` trả 400.
 
+### `POST /api/chat/schedule`
+
+Hẹn giờ gửi một tin nhắn vào conversation. Body: `{ "conversationId", "projectPath", "model", "agentName", "prompt", "delaySeconds" }`. `delaySeconds` tính từ đồng hồ server, phải từ 1 đến 604800 (7 ngày). `conversationId` và `prompt` không được rỗng; `prompt` tối đa 8000 ký tự. Phản hồi `200` `{ "ok": true, "scheduled": ScheduledSendDto }` với `ScheduledSendDto` = `{ id, conversationId, projectPath, model, agentName, prompt, runAt (RFC3339 UTC), createdAt }`. Lỗi `400` `{ "ok": false, "error" }`. Gửi `delaySeconds: 0` không đi qua đây (app gửi thường).
+
+Lịch lưu trong SQLite nên còn sau khi server khởi động lại; lịch quá giờ khi server khởi động thì gửi ngay. Khi conversation đang có lượt chạy, lịch chờ và thử lại sau 10 giây.
+
+### `POST /api/chat/schedule/cancel`
+
+Hủy lịch hẹn giờ. Body: `{ "id" }`. Phản hồi `{ "ok": true, "cancelled": <bool>, "id" }`. `cancelled: false` khi lịch đã gửi hoặc đã hủy. Thiếu `id` trả 400.
+
+### `POST /api/chat/retry/confirm`
+
+Hẹn gửi lại lượt bị giới hạn đang chờ quyết định (xem `retry:decision:update`). Body: `{ "conversationId", "autoRetry" }`. `autoRetry: true` bật auto retry (`enabled`) cho conversation này để các lần sau tự hẹn giờ không cần hỏi. Phản hồi `200` `{ "ok": true, "conversationId", "autoRetry" }`; `409` `{ "ok": false, "error" }` khi không còn quyết định nào (đã xử lý hoặc không có). Sau khi xác nhận, lịch gửi lại đi theo `retry:update` như bình thường.
+
+### `POST /api/chat/retry/dismiss`
+
+Bỏ qua quyết định chờ xác nhận. Body: `{ "conversationId" }`. Phản hồi `{ "ok": true, "dismissed": <bool>, "conversationId" }`.
+
+### `POST /api/chat/retry/send-now`
+
+Gửi ngay lịch tự gửi lại đang chờ, không đợi hết giờ. Body: `{ "conversationId": "..." }`. Lượt được chạy nền, kết quả đi qua `session:update` và `retry:update` như lượt thường (lịch biến mất khỏi `retry:update` ngay khi gửi). Phản hồi:
+
+- `200` `{ "ok": true, "sent": true, "conversationId" }`.
+- `409` `{ "ok": false, "sent": false, "error" }` khi không có lịch nào đang chờ (chưa có, hoặc đang đọc quota để tính giờ).
+- `400` khi thiếu `conversationId`.
+
 ### `GET /api/chat/retry/config?id=<conversationId>`
 
-Cấu hình tự gửi lại của một conversation. Chưa đặt thì trả mặc định. Phản hồi: `{ "ok": true, "config": RetryConfigDto }` với `RetryConfigDto` = `{ conversationId, enabled (true), prompt (""), maxAttempts (8), intervalMinutes (5), useQuotaReset (true) }`.
+Cấu hình tự gửi lại của một conversation. Chưa đặt thì trả mặc định. Phản hồi: `{ "ok": true, "config": RetryConfigDto }` với `RetryConfigDto` = `{ conversationId, enabled (false: hỏi trước khi gửi lại; true: auto retry), prompt (""), maxAttempts (8), intervalMinutes (5), useQuotaReset (true) }`.
 
 - `prompt` rỗng: gửi lại đúng nội dung của lượt bị giới hạn.
 - `useQuotaReset`: chờ đến mốc reset muộn nhất của quota đã hết; không có thì dùng `message` (thời gian CLI báo) rồi tới `intervalMinutes`.
@@ -577,6 +603,9 @@ Ngay khi kết nối, server gửi: `retry:update`, `screen:status`, `setup:upda
 | `joined-conversation` | Sau `join-conversation` | `{ "ok": true, "conversationId" }`. |
 | `projects:update` | Danh sách project thay đổi | Mảng `ProjectWorkspace`. |
 | `quotas:update` | Số liệu quota đổi (và khi kết nối) | `QuotaSnapshot`: `{ "agy": QuotaReport, "claude": QuotaReport }` (mục 1). Client tải lại quota khi nhận. |
+| `schedule:update` | Khi kết nối và mỗi lần lịch hẹn giờ đổi | Mảng `ScheduledSendDto` (xem `POST /api/chat/schedule`), sớm nhất trước. |
+| `schedule:result` | Khi máy chủ gửi xong một tin hẹn giờ | `{ id, conversationId, ok, error }`. |
+| `retry:decision:update` | Khi kết nối và mỗi lần quyết định chờ xác nhận đổi (auto retry tắt, lượt bị giới hạn) | Mảng `RetryDecisionDto`: `conversationId`, `provider`, `reason` (lỗi gốc), `attempt`, `maxAttempts`, `createdAt` (RFC3339). Lưu trong SQLite nên còn sau khi khởi động lại. |
 | `retry:update` | Khi kết nối và mỗi lần lịch tự gửi lại đổi | Mảng `PendingRetryDto`: `conversationId`, `provider`, `reason`, `retryAt` (RFC3339 UTC), `attempt`, `maxAttempts`, `waitSource` (`quota`/`message`/`interval`), `waitDetail`, `resetAt` (RFC3339, chỉ khi `quota`). |
 | `ai-question:answered` | Sau khi trả lời câu hỏi AI | `AIQuestion` đã trả lời. |
 | `screen:status` | Khi kết nối, sau `request-screen-status`, khi trạng thái quay màn hình đổi | Trạng thái quay màn hình (có `viewerUrl` là trang xem trên web app khi đang bật). |

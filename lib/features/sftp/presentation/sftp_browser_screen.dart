@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/widgets/throttled_linear_progress.dart';
+import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 
 import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/core/state/server_address_provider.dart';
@@ -897,6 +898,21 @@ class _SftpBrowserScreenState extends State<SftpBrowserScreenView> {
               FilledButton(onPressed: _busy ? null : _start, child: const Text('Thử lại')),
             ],
           ),
+        ),
+      );
+    }
+    if (_busy && _entries.isEmpty) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const ThrottledSpinner(size: 32, strokeWidth: 3),
+            const SizedBox(height: 14),
+            Text(
+              'Đang tải thư mục…',
+              style: textTheme.bodyMedium?.copyWith(color: scheme.onSurfaceVariant),
+            ),
+          ],
         ),
       );
     }

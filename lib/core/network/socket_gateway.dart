@@ -1,9 +1,14 @@
 import 'dart:async';
+
 import 'package:socket_io_client/socket_io_client.dart' as io;
 
 /// Thời gian tối đa chờ ack của một lệnh socket. Nếu socket đứt giữa chừng,
 /// ack sẽ không bao giờ tới, nên phải có giới hạn để giao diện không quay mãi.
 const Duration sshAckTimeout = Duration(seconds: 10);
+
+/// Chờ ack lần đầu của lệnh SSH; nếu quá hạn thì socket được coi là đã chết, kết nối lại và thử lại một lần.
+/// Lúc bình thường ack về trong 40–300ms, nên ngưỡng ngắn không gây thử lại vô ích.
+const Duration sshFirstAckTimeout = Duration(seconds: 5);
 
 /// Kết nối Socket.IO duy nhất tới Rust Server.
 /// Các feature đăng ký event qua [on]; gateway không biết nghiệp vụ của từng event.
@@ -14,6 +19,7 @@ class SocketGateway {
 
   final StreamController<bool> _statusController =
       StreamController<bool>.broadcast();
+
   /// Phát khi vừa kết nối, hoặc khi được yêu cầu đồng bộ lại trên kết nối đang có
   final StreamController<void> _connectController =
       StreamController<void>.broadcast();
@@ -93,6 +99,25 @@ class SocketGateway {
 
   void _emitStatus(bool connected) {
     if (!_statusController.isClosed) _statusController.add(connected);
+  }
+
+  /// Hủy socket hiện tại và kết nối lại. Dùng khi socket phía app vẫn báo đã kết nối nhưng server
+  /// không nhận được (kết nối đã chết mà chưa phát hiện kịp). Trả về true khi đã kết nối lại trong [wait].
+  Future<bool> forceReconnect({
+    Duration wait = const Duration(seconds: 5),
+  }) async {
+    final socket = _socket;
+    if (socket == null) return false;
+    final connected = statusStream
+        .firstWhere((c) => c)
+        .timeout(wait, onTimeout: () => false);
+    try {
+      socket.disconnect();
+      socket.connect();
+    } catch (_) {
+      return false;
+    }
+    return connected;
   }
 
   /// Gửi event tới server (không kèm đối số nếu [data] là null)

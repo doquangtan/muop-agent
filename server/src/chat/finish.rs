@@ -22,17 +22,37 @@ pub(super) fn finish_turn(
         && provider == Provider::Agy
         && ctx.prompt.trim() == "/compact"
         && agy_compact_checkpoint_written(&st.tracked_id);
-    let is_ok = is_ok || compacted;
+    // agy: tiến trình thoát mã 0 nhưng lượt không có câu trả lời nào (thường do hết quota, lỗi không
+    // được ghi vào transcript). Trước đây coi là thành công nên không hỏi/không hẹn gửi lại.
+    let no_answer = is_ok
+        && !compacted
+        && provider == Provider::Agy
+        && st.committed.trim().is_empty()
+        && st.live.trim().is_empty();
+    // agy in lỗi như văn bản trả lời (`error: ... RESOURCE_EXHAUSTED ...`, `AGY_ERROR: {...}`), không qua
+    // result_error hay stderr: nếu thấy thì coi là lượt thất bại để hỏi/hẹn gửi lại.
+    let text_error = if is_ok && !compacted && provider == Provider::Agy {
+        agy_text_error(&st.committed).or_else(|| agy_text_error(&st.live))
+    } else {
+        None
+    };
+    let is_ok = (is_ok || compacted) && !no_answer && text_error.is_none();
     let error = if is_ok {
         String::new()
+    } else if let Some(e) = text_error {
+        e
     } else {
-        friendly_error(&st.result_error.clone().unwrap_or(stderr_msg))
+        if no_answer {
+            agy_no_answer_reason()
+        } else {
+            friendly_error(&st.result_error.clone().unwrap_or(stderr_msg))
+        }
     };
     let mut streaming_text = compose_text(&st.committed, &st.live);
     if compacted {
         streaming_text.push_str("\n\n✅ Đã nén ngữ cảnh (/compact) thành công.");
     }
-    if !is_ok && crate::chat::retry::is_rate_limit_error(&error) {
+    if !is_ok && (no_answer || crate::chat::retry::is_rate_limit_error(&error)) {
         let mut request = ctx.request.clone();
         request.conversation_id = st.tracked_id.clone();
         crate::chat::retry::schedule(
@@ -178,6 +198,67 @@ pub fn stop_chat_turn(state: &AppState, conversation_id: &str) -> bool {
 }
 
 /// Đổi thông báo lỗi kỹ thuật của CLI thành câu dễ hiểu cho người dùng
+/// Dòng lỗi giới hạn do agy in ra như văn bản trả lời (`error: ...`, `AGY_ERROR: {...}`).
+/// Chỉ khớp khi văn bản bắt đầu bằng `error:` hoặc chứa `AGY_ERROR:` và có mẫu giới hạn (quota, 429...),
+/// để không nhầm với câu trả lời bình thường có nhắc tới quota.
+pub(crate) fn agy_text_error(text: &str) -> Option<String> {
+    let t = text.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let is_agy_error = t.to_lowercase().starts_with("error:") || t.contains("AGY_ERROR:");
+    if !is_agy_error || !crate::chat::retry::is_rate_limit_error(t) {
+        return None;
+    }
+    t.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.to_string())
+}
+
+/// Lý do khi lượt agy kết thúc không có phản hồi: nêu các hạn mức đã cạn (từ quota snapshot) nếu có.
+pub(super) fn agy_no_answer_reason() -> String {
+    let report = crate::scanner::agy_quota_report(false);
+    let exhausted: Vec<(String, String, String)> = report
+        .groups
+        .iter()
+        .flat_map(|g| {
+            g.buckets
+                .iter()
+                .filter(|b| b.remaining_fraction <= 0.0)
+                .map(move |b| {
+                    (
+                        g.display_name.clone(),
+                        b.display_name.clone(),
+                        b.reset_time.clone(),
+                    )
+                })
+        })
+        .collect();
+    no_answer_reason(&exhausted)
+}
+
+/// Thông điệp lỗi từ danh sách hạn mức đã cạn `(nhóm, cửa sổ, thời điểm reset RFC3339)`.
+/// Không có hạn mức nào cạn thì ghi rõ lý do không rõ.
+pub(crate) fn no_answer_reason(exhausted: &[(String, String, String)]) -> String {
+    if exhausted.is_empty() {
+        return "Agy kết thúc lượt mà không có phản hồi (lý do không rõ)".to_string();
+    }
+    let parts: Vec<String> = exhausted
+        .iter()
+        .map(
+            |(group, window, reset)| match chrono::DateTime::parse_from_rfc3339(reset.trim()) {
+                Ok(t) => format!(
+                    "{group} · {window} (reset {})",
+                    t.with_timezone(&chrono::Local).format("%d/%m %H:%M")
+                ),
+                Err(_) => format!("{group} · {window}"),
+            },
+        )
+        .collect();
+    format!("Hết quota: {}", parts.join("; "))
+}
+
 pub(super) fn friendly_error(msg: &str) -> String {
     if msg.contains("Malformed function call") {
         return "Agent trả về lệnh gọi công cụ sai định dạng (Malformed function call). Hãy gửi lại yêu cầu."
@@ -285,6 +366,35 @@ mod compact_tests {
             None => std::env::remove_var("HOME"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_text_error_detects_quota_error_printed_as_answer() {
+        let text = "error: Individual quota reached. Please upgrade your subscription. Resets in 102h27m7s.\nAGY_ERROR: {\"status\":\"RESOURCE_EXHAUSTED\"}";
+        assert_eq!(
+            agy_text_error(text).as_deref(),
+            Some("error: Individual quota reached. Please upgrade your subscription. Resets in 102h27m7s.")
+        );
+        // Câu trả lời bình thường nhắc tới quota không bị nhầm
+        assert_eq!(agy_text_error("Quota của dự án này là 10 GB."), None);
+        // Lỗi khác không phải giới hạn
+        assert_eq!(agy_text_error("error: file not found"), None);
+        assert_eq!(agy_text_error(""), None);
+    }
+
+    #[test]
+    fn no_answer_reason_names_exhausted_quota() {
+        let reason = no_answer_reason(&[(
+            "Gemini Models (Google AI Pro)".to_string(),
+            "Weekly Limit".to_string(),
+            "2026-12-03T11:56:13Z".to_string(),
+        )]);
+        assert!(
+            reason.starts_with("Hết quota: Gemini Models (Google AI Pro) · Weekly Limit (reset ")
+        );
+        // Lý do có chữ "quota" để luồng giới hạn nhận ra
+        assert!(crate::chat::retry::is_rate_limit_error(&reason));
+        assert!(no_answer_reason(&[]).contains("lý do không rõ"));
     }
 
     #[test]

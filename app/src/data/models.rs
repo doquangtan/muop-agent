@@ -568,6 +568,9 @@ pub struct PendingRetry {
     pub wait_detail: String,
     #[serde(deserialize_with = "nullable")]
     pub reset_at: String,
+    /// Đã đến giờ, máy chủ đang gửi lại (app hiện "Đang gửi lại…")
+    #[serde(deserialize_with = "nullable")]
+    pub sending: bool,
 }
 
 /// Lựa chọn của một câu hỏi `AskUserQuestion`.

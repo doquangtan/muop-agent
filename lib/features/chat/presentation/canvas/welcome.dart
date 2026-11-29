@@ -1,6 +1,41 @@
 part of '../chat_canvas_view.dart';
 
 extension _CanvasExtWelcome on _ChatCanvasViewState {
+  /// Thân khi chưa có bước nào: đang tải lịch sử, tải lỗi, hoặc màn chào mừng.
+  /// Không để màn chào mừng trống hiện trong lúc chờ dữ liệu rồi mới bật lịch sử ra.
+  Widget _buildEmptyOrLoadingBody(BuildContext context, bool isMobile) {
+    final scheme = context.scheme;
+    final textTheme = Theme.of(context).textTheme;
+    if (!widget.isNewConversationMode && widget.isDetailLoading) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const ThrottledSpinner(size: 32, strokeWidth: 3),
+            const SizedBox(height: 14),
+            Text(
+              'Đang tải lịch sử hội thoại…',
+              style: textTheme.bodyMedium?.copyWith(color: scheme.onSurfaceVariant),
+            ),
+          ],
+        ),
+      );
+    }
+    if (!widget.isNewConversationMode && widget.detailFailed) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Text(
+            'Không tải được lịch sử hội thoại. Chọn lại conversation để thử lại.',
+            textAlign: TextAlign.center,
+            style: textTheme.bodyMedium?.copyWith(color: scheme.error),
+          ),
+        ),
+      );
+    }
+    return _buildEmptyAntigravityWelcome(context, isMobile);
+  }
+
   Widget _buildEmptyAntigravityWelcome(BuildContext context, bool isMobile) {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;

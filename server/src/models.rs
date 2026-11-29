@@ -615,6 +615,9 @@ pub struct PendingRetryDto {
     pub wait_detail: String,
     /// Thời điểm quota reset (RFC3339, UTC) khi `wait_source` là `quota`
     pub reset_at: Option<String>,
+    /// Đang gửi lại (đã đến giờ, lượt chat đang được khởi tạo)
+    #[serde(default)]
+    pub sending: bool,
 }
 
 /// Cấu hình tự gửi lại của một conversation. Chưa lưu thì dùng giá trị mặc định.
@@ -623,8 +626,9 @@ pub struct PendingRetryDto {
 pub struct RetryConfigDto {
     #[serde(default)]
     pub conversation_id: String,
-    /// Tắt: lượt bị giới hạn không được gửi lại tự động
-    #[serde(default = "retry_default_true")]
+    /// Bật (auto retry): lượt bị giới hạn tự hẹn giờ gửi lại. Tắt (mặc định): hỏi người dùng
+    /// bằng hộp xác nhận (`RetryDecisionDto`) trước khi hẹn gửi lại.
+    #[serde(default)]
     pub enabled: bool,
     /// Nội dung gửi lại. Rỗng = gửi lại đúng nội dung của lượt bị giới hạn
     #[serde(default)]
@@ -652,6 +656,31 @@ fn retry_default_true() -> bool {
     true
 }
 
+/// Lượt bị giới hạn đang chờ người dùng quyết định (hẹn gửi lại hoặc bỏ qua). Lưu trong SQLite
+/// `retry_decisions` nên còn sau khi server khởi động lại.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RetryDecisionDto {
+    pub conversation_id: String,
+    pub provider: String,
+    /// Thông điệp lỗi gốc của lượt
+    pub reason: String,
+    /// Lần gửi lại đang đề xuất (1 = lần đầu sau lượt bị giới hạn)
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub created_at: String,
+}
+
+/// Người dùng xác nhận hẹn gửi lại; `auto_retry` bật auto retry cho conversation này
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetryConfirmRequest {
+    #[serde(default)]
+    pub conversation_id: String,
+    #[serde(default)]
+    pub auto_retry: bool,
+}
+
 fn retry_default_max_attempts() -> u32 {
     RETRY_DEFAULT_MAX_ATTEMPTS
 }
@@ -664,7 +693,7 @@ impl Default for RetryConfigDto {
     fn default() -> Self {
         Self {
             conversation_id: String::new(),
-            enabled: true,
+            enabled: false,
             prompt: String::new(),
             max_attempts: RETRY_DEFAULT_MAX_ATTEMPTS,
             interval_minutes: RETRY_DEFAULT_INTERVAL_MINUTES,
@@ -673,9 +702,51 @@ impl Default for RetryConfigDto {
     }
 }
 
+/// Tin nhắn đã hẹn giờ gửi vào một conversation (`chat/schedule.rs`)
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledSendDto {
+    pub id: String,
+    pub conversation_id: String,
+    pub project_path: String,
+    pub model: String,
+    pub agent_name: String,
+    pub prompt: String,
+    /// Thời điểm gửi (RFC3339, UTC)
+    pub run_at: String,
+    pub created_at: String,
+}
+
+/// Yêu cầu hẹn giờ gửi. Thời điểm gửi tính theo đồng hồ server: `delaySeconds` tính từ lúc nhận yêu cầu.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleSendRequest {
+    #[serde(default)]
+    pub conversation_id: String,
+    #[serde(default)]
+    pub project_path: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub agent_name: String,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub delay_seconds: i64,
+}
+
+/// Hủy một tin nhắn đã hẹn giờ
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleCancelRequest {
+    #[serde(default)]
+    pub id: String,
+}
+
+/// Yêu cầu thao tác trên lịch tự gửi lại của một conversation (hủy, gửi ngay)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CancelRetryRequest {
+pub struct RetryConversationRequest {
     #[serde(default)]
     pub conversation_id: String,
 }

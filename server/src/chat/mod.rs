@@ -3,6 +3,7 @@ pub mod context_window;
 pub mod quota_stall;
 pub mod recovery;
 pub mod retry;
+pub mod schedule;
 
 use crate::models::{ChatSendRequest, ChatSendResponse, ChatTurnStreamState};
 use crate::scanner;

@@ -534,6 +534,11 @@ class _ProjectTreeExplorerState extends State<ProjectTreeExplorer> {
                   ),
                 ),
               ),
+              if (node.loading)
+                const Padding(
+                  padding: EdgeInsets.only(left: 6),
+                  child: ThrottledSpinner(size: 10, strokeWidth: 1.6),
+                ),
               if (badge != null)
                 Tooltip(
                   message: badgeTooltip ?? '',
