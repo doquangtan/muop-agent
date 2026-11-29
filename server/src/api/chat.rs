@@ -69,10 +69,59 @@ pub async fn handle_chat_send(
     (status, Json(result))
 }
 
+/// Xác nhận hẹn gửi lại lượt bị giới hạn: `POST /api/chat/retry/confirm` `{conversationId, autoRetry}`.
+/// `autoRetry` bật tự động cho các lần sau. 409 nếu không còn quyết định nào đang chờ.
+pub async fn handle_chat_retry_confirm(
+    State(state): State<AppState>,
+    Json(req): Json<RetryConfirmRequest>,
+) -> impl IntoResponse {
+    let cid = req.conversation_id.trim();
+    if cid.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "Thiếu conversationId"})),
+        );
+    }
+    match crate::chat::retry::confirm(&state, cid, req.auto_retry).await {
+        Ok(pending) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "conversationId": cid,
+                "autoRetry": req.auto_retry,
+                "pending": pending,
+            })),
+        ),
+        Err(error) => (
+            StatusCode::CONFLICT,
+            Json(json!({"ok": false, "conversationId": cid, "error": error})),
+        ),
+    }
+}
+
+/// Bỏ qua quyết định chờ xác nhận: `POST /api/chat/retry/dismiss` `{conversationId}`.
+pub async fn handle_chat_retry_dismiss(
+    State(state): State<AppState>,
+    Json(req): Json<RetryConversationRequest>,
+) -> impl IntoResponse {
+    let cid = req.conversation_id.trim();
+    if cid.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "Thiếu conversationId"})),
+        );
+    }
+    let dismissed = crate::chat::retry::dismiss(&state, cid);
+    (
+        StatusCode::OK,
+        Json(json!({"ok": true, "dismissed": dismissed, "conversationId": cid})),
+    )
+}
+
 /// Hủy lịch tự gửi lại sau rate limit của một conversation
 pub async fn handle_chat_retry_cancel(
     State(state): State<AppState>,
-    Json(req): Json<CancelRetryRequest>,
+    Json(req): Json<RetryConversationRequest>,
 ) -> impl IntoResponse {
     let cid = req.conversation_id.trim();
     if cid.is_empty() {
@@ -82,10 +131,82 @@ pub async fn handle_chat_retry_cancel(
         );
     }
     let cancelled = crate::chat::retry::cancel(&state, cid);
+    // Trả lại trạng thái sau khi hủy để app thoát đếm ngược đúng lúc server xác nhận
+    let pending = crate::chat::retry::pending_for(cid);
     (
         StatusCode::OK,
-        Json(json!({"ok": true, "cancelled": cancelled, "conversationId": cid})),
+        Json(json!({
+            "ok": true,
+            "cancelled": cancelled,
+            "conversationId": cid,
+            "pending": pending,
+        })),
     )
+}
+
+/// Hẹn giờ gửi tin nhắn: `POST /api/chat/schedule` `{conversationId, projectPath, model, agentName, prompt, delaySeconds}`.
+/// Phản hồi `{ok, scheduled}`; lỗi trả 400 kèm `error`.
+pub async fn handle_chat_schedule_create(
+    State(state): State<AppState>,
+    Json(req): Json<ScheduleSendRequest>,
+) -> impl IntoResponse {
+    match crate::chat::schedule::schedule(&state, req) {
+        Ok(dto) => (StatusCode::OK, Json(json!({"ok": true, "scheduled": dto}))),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": error})),
+        ),
+    }
+}
+
+/// Hủy lịch hẹn giờ gửi: `POST /api/chat/schedule/cancel` `{id}`. `cancelled: false` nếu lịch đã gửi hoặc đã hủy.
+pub async fn handle_chat_schedule_cancel(
+    State(state): State<AppState>,
+    Json(req): Json<ScheduleCancelRequest>,
+) -> impl IntoResponse {
+    let id = req.id.trim();
+    if id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "Thiếu id lịch hẹn giờ"})),
+        );
+    }
+    let cancelled = crate::chat::schedule::cancel(&state, id);
+    (
+        StatusCode::OK,
+        Json(json!({"ok": true, "cancelled": cancelled, "id": id})),
+    )
+}
+
+/// Gửi ngay lịch tự gửi lại đang chờ, không đợi hết giờ: `POST /api/chat/retry/send-now` `{conversationId}`.
+/// `sent: false` (HTTP 409) khi không có lịch nào đang chờ, ví dụ lịch đang đọc quota hoặc đã gửi xong.
+pub async fn handle_chat_retry_send_now(
+    State(state): State<AppState>,
+    Json(req): Json<RetryConversationRequest>,
+) -> impl IntoResponse {
+    let cid = req.conversation_id.trim();
+    if cid.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "sent": false, "error": "Thiếu conversationId"})),
+        );
+    }
+    if crate::chat::retry::send_now(&state, cid) {
+        (
+            StatusCode::OK,
+            Json(json!({"ok": true, "sent": true, "conversationId": cid})),
+        )
+    } else {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "sent": false,
+                "conversationId": cid,
+                "error": "Không có lịch tự gửi lại đang chờ (đang tính giờ hoặc đã gửi)",
+            })),
+        )
+    }
 }
 
 /// Cấu hình tự gửi lại của conversation: `GET /api/chat/retry/config?id=<cid>` (mặc định nếu chưa đặt)
@@ -108,6 +229,40 @@ pub async fn handle_chat_retry_config_get(
             ..RetryConfigDto::default()
         });
     (StatusCode::OK, Json(json!({"ok": true, "config": config})))
+}
+
+/// Trạng thái gửi lại của một conversation, app đọc khi mở conversation:
+/// `GET /api/chat/retry/state?id=` → `{ok, pending, decision, schedules}`.
+/// `pending`/`decision` là null khi không có; `schedules` là các tin đã hẹn giờ còn chờ.
+pub async fn handle_chat_retry_state_get(
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let cid = q
+        .get("id")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if cid.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "Thiếu conversationId"})),
+        );
+    }
+    let pending = crate::chat::retry::pending_for(&cid);
+    let decision = crate::chat::retry::decision_for(&cid);
+    let schedules: Vec<crate::models::ScheduledSendDto> =
+        crate::infra::store::list_scheduled_sends()
+            .into_iter()
+            .filter(|s| s.conversation_id == cid)
+            .collect();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "pending": pending,
+            "decision": decision,
+            "schedules": schedules,
+        })),
+    )
 }
 
 /// Lưu cấu hình tự gửi lại: `POST /api/chat/retry/config`. Áp dụng ngay cho lịch đang chờ của conversation.

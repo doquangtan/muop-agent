@@ -1,4 +1,5 @@
 import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/config/server_config.dart';
@@ -25,7 +26,6 @@ import 'package:muop_agent/features/screen/presentation/screen_stream_screen.dar
 import 'package:muop_agent/features/interactions/domain/interaction_entities.dart';
 import 'package:muop_agent/features/interactions/domain/interactions_repository.dart';
 import 'package:muop_agent/features/interactions/presentation/ai_question_dialog.dart';
-import 'package:muop_agent/features/interactions/presentation/rate_retry_widgets.dart';
 import 'package:muop_agent/core/config/server_paths.dart';
 import 'package:muop_agent/features/agent_map/presentation/agent_map_screen.dart';
 import 'package:muop_agent/features/projects/domain/project_entities.dart';
@@ -98,6 +98,7 @@ class DashboardScreenView extends ConsumerStatefulWidget {
 
 class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
+
   /// Trang SSH / Docker / log đang mở trong vùng chính (desktop), xếp chồng lên màn hình chính
   final List<_PanelEntry> _panelPages = [];
   int _panelSeq = 0;
@@ -134,6 +135,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   Map<String, String> _peerLabels = const {};
   // Conversation chạy trên máy phụ: không nằm trong danh sách của máy đang kết nối
   final Set<String> _peerSessionIds = {};
+
   /// Mức suy nghĩ (effort) do CLI của server hỗ trợ; rỗng cho tới khi có meta
   List<String> _effortLevels = const [];
   Map<String, int> _modelContextLimits = {};
@@ -157,11 +159,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   final Map<String, String> _modelBySession = {};
   bool _isNewConversationMode = false;
   bool _isSendingPrompt = false;
+
   /// Rail hội thoại được ghim (mở rộng hẳn) trên desktop; mặc định hiện sidebar
   bool _showDesktopSidebar = true;
   bool _railHovered = false;
+
   /// null = theo chiều rộng cửa sổ (từ 1200px mở explorer); true/false = người dùng chọn
   bool? _explorerOverride;
+
   /// File đang mở ở vùng xem file bên trái của chế độ split
   String? _viewerFilePath;
   String? _lastDownloadedFilePath;
@@ -176,9 +181,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   StreamSubscription<Map<String, ChatTurnStreamState>>? _activeStreamsSub;
   StreamSubscription<String>? _sessionRemovedSub;
   StreamSubscription<ChatTurnStreamState>? _chatStreamSub;
+
   /// Các cập nhật stream chờ gộp: mỗi conversation chỉ giữ bản mới nhất
   final Map<String, ChatTurnStreamState> _pendingStreamStates = {};
   Timer? _streamFlushTimer;
+
   /// Gộp cập nhật streaming tối đa 10 lần/giây. Mỗi lần setState dựng lại cả dashboard,
   /// nên gửi theo từng chunk làm GPU/CPU tăng theo số chunk thay vì theo số hiển thị.
   static const Duration _streamFlushEvery = Duration(milliseconds: 100);
@@ -188,12 +195,32 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   StreamSubscription<void>? _quotasSub;
   StreamSubscription<ConversationSession>? _filesChangeSub;
   StreamSubscription<List<PendingRetry>>? _retrySub;
+  StreamSubscription<List<ScheduledSend>>? _scheduleSub;
+  StreamSubscription<List<RetryDecision>>? _retryDecisionSub;
+  List<RetryDecision> _pendingRetryDecisions = const [];
+  StreamSubscription<ScheduleResult>? _scheduleResultSub;
+  List<ScheduledSend> _pendingSchedules = const [];
+
+  /// Lịch hẹn giờ đang chờ máy chủ xác nhận hủy (hiện trạng thái đang hủy)
+  final Set<String> _cancellingScheduleIds = {};
+
+  /// Conversation có lịch gửi lại đang chờ máy chủ xác nhận hủy
+  final Set<String> _cancellingRetryConversations = {};
+
+  /// Conversation đang gửi yêu cầu hẹn gửi lại / bỏ qua quyết định
+  final Set<String> _decisionBusyConversations = {};
+  // Conversation đang tải chi tiết (lịch sử bước) và conversation tải lỗi
+  final Set<String> _detailLoadingIds = {};
+  final Set<String> _detailFailedIds = {};
+
+  /// Tăng mỗi khi có thay đổi do người dùng: đối soát trả về sau đó thì bỏ kết quả cũ
+  int _retryEpoch = 0;
+
+  /// Conversation đang đặt lịch hẹn giờ, chờ máy chủ trả lời (mỗi lần đặt một phần tử)
+  final List<String> _schedulingConversationIds = [];
+
   /// Danh sách lịch tự gửi lại hiện tại (cập nhật theo event `retry:update`)
   List<PendingRetry> _pendingRetries = const [];
-  final ValueNotifier<List<PendingRetry>> _retryNotifier =
-      ValueNotifier<List<PendingRetry>>(const []);
-  /// Lịch đã bật popup, để không bật lại cho cùng một lần thử
-  final Set<String> _retryPopupShown = {};
 
   List<AIQuestion> _pendingAIQuestions = [];
   PendingClaudeInteraction? _pendingClaudeInteraction;
@@ -226,6 +253,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     _projectsSub?.cancel();
     _quotasSub?.cancel();
     _retrySub?.cancel();
+    _scheduleSub?.cancel();
+    _retryDecisionSub?.cancel();
+    _scheduleResultSub?.cancel();
     _filesChangeSub?.cancel();
     _bridgeEventSub?.cancel();
     if (_currentConversationRoom != null) {
@@ -239,8 +269,52 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   void _refreshActiveInteractions() {
     _refreshAIQuestions();
     _refreshClaudeInteraction();
+    _refreshRetryState();
   }
 
+  /// Đọc từ máy chủ lịch gửi lại, quyết định và tin hẹn giờ của conversation đang mở,
+  /// để hiện ngay khi mở conversation (không phụ thuộc event socket đã phát trước đó).
+  Future<void> _refreshRetryState({String? conversationId}) async {
+    final cid = conversationId ?? _selectedSessionId;
+    if (_isNewConversationMode || cid == null || cid.isEmpty) return;
+    final epoch = _retryEpoch;
+    final state = await _interactionsRepo.fetchConversationRetryState(
+      address: _serverAddress,
+      conversationId: cid,
+    );
+    // Bỏ qua nếu đã chuyển conversation hoặc có thay đổi do người dùng xảy ra trong lúc chờ
+    if (!mounted || state == null || _selectedSessionId != cid) return;
+    if (epoch != _retryEpoch) return;
+    setState(() {
+      _pendingRetries = [
+        ..._pendingRetries.where((r) => r.conversationId != cid),
+        if (state.pending != null &&
+            !_cancellingRetryConversations.contains(cid))
+          _keepStart(state.pending!),
+      ];
+      _pendingRetryDecisions = [
+        ..._pendingRetryDecisions.where((d) => d.conversationId != cid),
+        if (state.decision != null && !_decisionBusyConversations.contains(cid))
+          state.decision!,
+      ];
+      _pendingSchedules = [
+        ..._pendingSchedules.where((s) => s.conversationId != cid),
+        ...state.schedules.where((s) => !_cancellingScheduleIds.contains(s.id)),
+      ];
+    });
+  }
+
+  /// Giữ mốc bắt đầu đếm ngược của cùng một lịch, để vòng tiến độ không bị đặt lại khi đối soát
+  PendingRetry _keepStart(PendingRetry incoming) {
+    final existing = _pendingRetries
+        .where(
+          (r) =>
+              r.conversationId == incoming.conversationId &&
+              r.attempt == incoming.attempt,
+        )
+        .firstOrNull;
+    return incoming.withStartedAt(existing?.startedAt ?? DateTime.now());
+  }
   Future<void> _refreshAIQuestions() async {
     final activeSession = _activeSession;
     if (activeSession == null) {
@@ -248,7 +322,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       return;
     }
 
-    final questions = await _interactionsRepo.fetchAIQuestions(activeSession.id);
+    final questions = await _interactionsRepo.fetchAIQuestions(
+      activeSession.id,
+    );
     if (!mounted) return;
 
     setState(() {
@@ -272,10 +348,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       }
       return;
     }
-    final interaction = await _interactionsRepo.fetchPendingClaudeInteraction(session.id);
+    final interaction = await _interactionsRepo.fetchPendingClaudeInteraction(
+      session.id,
+    );
     if (!mounted) return;
     if (interaction?.toolUseId == _pendingClaudeInteraction?.toolUseId &&
-        interaction?.conversationId == _pendingClaudeInteraction?.conversationId) {
+        interaction?.conversationId ==
+            _pendingClaudeInteraction?.conversationId) {
       return;
     }
     setState(() => _pendingClaudeInteraction = interaction);
@@ -290,7 +369,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     final error = await _interactionsRepo.respondClaudeInteraction(
       conversationId: interaction.conversationId,
       toolUseId: interaction.toolUseId,
-      projectPath: _activeChatProject?.path ?? _activeSession?.projectPath ?? '',
+      projectPath:
+          _activeChatProject?.path ?? _activeSession?.projectPath ?? '',
       model: _effectiveModel,
       decision: decision,
       answers: answers,
@@ -371,7 +451,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   }
 
   void _bindRealtimeSocketStreams() {
-    _socketStatusSub = _connectionRepo.socketConnectionStream.listen((connected) {
+    _socketStatusSub = _connectionRepo.socketConnectionStream.listen((
+      connected,
+    ) {
       if (!mounted) return;
       setState(() {
         _isSocketLive = connected;
@@ -379,13 +461,17 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
           _isRemoteConnected = true;
           // Đồng bộ lại toàn bộ snapshot ngay khi kết nối lại sau restart
           _refreshSessions(silent: true);
+          // Kết nối lại: lấy lại trạng thái đếm ngược của conversation đang mở (không dựa vào event đã lỡ)
+          _refreshRetryState();
         }
       });
       if (connected) _resyncSelectedConversation();
     });
 
     // Lắng nghe cập nhật granular cho từng conversation riêng lẻ
-    _sessionUpdateSub = _sessionsRepo.sessionUpdateStream.listen((updatedSession) {
+    _sessionUpdateSub = _sessionsRepo.sessionUpdateStream.listen((
+      updatedSession,
+    ) {
       if (!mounted) return;
       _handleSessionUpdate(updatedSession);
     });
@@ -411,18 +497,33 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       unawaited(_refreshQuota());
     });
 
+    _retryDecisionSub = _interactionsRepo.retryDecisionStream.listen((list) {
+      if (!mounted) return;
+      setState(() => _pendingRetryDecisions = list);
+    });
+    _scheduleSub = _interactionsRepo.scheduleUpdateStream.listen((list) {
+      if (!mounted) return;
+      setState(() => _pendingSchedules = list);
+    });
+    _scheduleResultSub = _interactionsRepo.scheduleResultStream.listen((r) {
+      if (!mounted || r.ok) return;
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(
+          content: Text(
+            r.error.isNotEmpty
+                ? 'Tin hẹn giờ chưa gửi được: ${r.error}'
+                : 'Tin hẹn giờ chưa gửi được',
+          ),
+          backgroundColor: context.scheme.error,
+        ),
+      );
+    });
+
     _retrySub = _interactionsRepo.retryUpdateStream.listen((retries) {
       if (!mounted) return;
       setState(() {
         _pendingRetries = retries;
       });
-      _retryNotifier.value = retries;
-      for (final r in retries) {
-        if (_retryPopupShown.add(r.key)) {
-          _showRetryPopup(r.conversationId);
-        }
-      }
-      _retryPopupShown.removeWhere((k) => !retries.any((r) => r.key == k));
     });
 
     _sessionsListSub = _sessionsRepo.sessionsListStream.listen((list) {
@@ -492,7 +593,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       final existingIndex = _sessions.indexWhere((s) => s.id == updated.id);
       if (existingIndex >= 0) {
         final existing = _sessions[existingIndex];
-        final mergedFiles = _mergeFilesTouched(existing.filesTouched, updated.filesTouched);
+        final mergedFiles = _mergeFilesTouched(
+          existing.filesTouched,
+          updated.filesTouched,
+        );
         final mergedLanes = _carryLanes(existing.subagentLanes, updated);
 
         final finalSteps = _preserveOlderSteps(existing.steps, updated.steps);
@@ -517,7 +621,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       if (pIndex >= 0) {
         final p = _projects[pIndex];
         final count = _sessions.where((s) => s.projectName == p.name).length;
-        final running = _sessions.where((s) => s.projectName == p.name && s.status == AgentStatus.running).length;
+        final running = _sessions
+            .where(
+              (s) => s.projectName == p.name && s.status == AgentStatus.running,
+            )
+            .length;
         _projects[pIndex] = ProjectWorkspace(
           id: p.id,
           name: p.name,
@@ -545,7 +653,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   /// Lane của session: khi server đã dựng đầy đủ (`lanesLoaded`) thì lấy đúng danh sách đó, kể cả
   /// rỗng (lượt không gọi subagent). Snapshot gọn không mang lane: giữ lane cũ, nhưng khi session đã
   /// dừng thì không giữ trạng thái đang chạy của lane cũ.
-  List<SubagentLane> _carryLanes(List<SubagentLane> existing, ConversationSession incoming) {
+  List<SubagentLane> _carryLanes(
+    List<SubagentLane> existing,
+    ConversationSession incoming,
+  ) {
     if (incoming.lanesLoaded || incoming.subagentLanes.isNotEmpty) {
       return incoming.subagentLanes;
     }
@@ -554,7 +665,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   }
 
   /// Gộp danh sách session mới với dữ liệu đã nạp (steps, files, lanes) của session cũ
-  List<ConversationSession> _mergeSessionList(List<ConversationSession> incoming) {
+  List<ConversationSession> _mergeSessionList(
+    List<ConversationSession> incoming,
+  ) {
     final merged = <ConversationSession>[];
     for (final s in incoming) {
       final existing = _sessions.where((old) => old.id == s.id).firstOrNull;
@@ -562,7 +675,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
         merged.add(s);
         continue;
       }
-      final mergedFiles = _mergeFilesTouched(existing.filesTouched, s.filesTouched);
+      final mergedFiles = _mergeFilesTouched(
+        existing.filesTouched,
+        s.filesTouched,
+      );
       final mergedLanes = _carryLanes(existing.subagentLanes, s);
       final steps = _preserveOlderSteps(existing.steps, s.steps);
       merged.add(
@@ -575,7 +691,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     }
     // Conversation của máy phụ không nằm trong danh sách này: giữ lại khi danh sách local được làm mới
     for (final existing in _sessions) {
-      if (_peerSessionIds.contains(existing.id) && !merged.any((m) => m.id == existing.id)) {
+      if (_peerSessionIds.contains(existing.id) &&
+          !merged.any((m) => m.id == existing.id)) {
         merged.add(existing);
       }
     }
@@ -611,8 +728,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       _remoteHostName = meta.hostname;
       _serverWorkspaceRoot = meta.workspaceRoot;
       _serverHomeDir = meta.homeDir;
-      if (meta.lanIps.isNotEmpty) {
-      }
+      if (meta.lanIps.isNotEmpty) {}
       _projects = meta.projects;
       if (_activeChatProject != null) {
         _activeChatProject = _projects.firstWhere(
@@ -645,7 +761,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
         mergedStreams['pending_optimistic'] = pendingOptimistic;
       }
       for (final entry in _activeStreams.entries) {
-        if (entry.key == 'pending_optimistic' || mergedStreams.containsKey(entry.key)) {
+        if (entry.key == 'pending_optimistic' ||
+            mergedStreams.containsKey(entry.key)) {
           continue;
         }
         if (entry.value.isRunning && entry.key == _selectedSessionId) {
@@ -654,7 +771,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       }
       _activeStreams = mergedStreams;
       // Nếu session đang chọn đã hoàn tất hoặc bị gián đoạn, mở khóa composer
-      final curActive = _sessions.where((s) => s.id == _selectedSessionId).firstOrNull;
+      final curActive = _sessions
+          .where((s) => s.id == _selectedSessionId)
+          .firstOrNull;
       if (curActive != null &&
           (curActive.isInterrupted ||
               curActive.status == AgentStatus.interrupted ||
@@ -684,6 +803,20 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   }
 
   Future<void> _loadFullSessionDetail(String sessionId) async {
+    if (mounted) {
+      setState(() {
+        _detailLoadingIds.add(sessionId);
+        _detailFailedIds.remove(sessionId);
+      });
+    }
+    try {
+      await _fetchFullSessionDetail(sessionId);
+    } finally {
+      if (mounted) setState(() => _detailLoadingIds.remove(sessionId));
+    }
+  }
+
+  Future<void> _fetchFullSessionDetail(String sessionId) async {
     // Conversation của máy phụ không có trên server máy chính: lấy chi tiết qua cầu nối
     if (_peerSessionIds.contains(sessionId)) {
       await _loadPeerSession(sessionId);
@@ -693,14 +826,21 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       address: _serverAddress,
       sessionId: sessionId,
     );
-    if (!mounted || detailed == null) return;
+    if (!mounted) return;
+    if (detailed == null) {
+      setState(() => _detailFailedIds.add(sessionId));
+      return;
+    }
     setState(() {
       final idx = _sessions.indexWhere((s) => s.id == sessionId);
       if (idx >= 0) {
         final existing = _sessions[idx];
         _sessions[idx] = detailed.copyWith(
           steps: _preserveOlderSteps(existing.steps, detailed.steps),
-          filesTouched: _mergeFilesTouched(existing.filesTouched, detailed.filesTouched),
+          filesTouched: _mergeFilesTouched(
+            existing.filesTouched,
+            detailed.filesTouched,
+          ),
         );
       }
     });
@@ -749,8 +889,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   /// Model mặc định theo provider: ưu tiên Claude Sonnet 5.5 (claude-cli), còn lại lấy model đầu tiên cùng provider
   String _defaultModelFor(String source) {
     const claudeDefault = 'claude-cli:claude-sonnet-5-5';
-    final sameProvider =
-        _availableModels.where((m) => _sourceFromModel(m) == source).toList();
+    final sameProvider = _availableModels
+        .where((m) => _sourceFromModel(m) == source)
+        .toList();
     final pool = sameProvider.isNotEmpty ? sameProvider : _availableModels;
     if (pool.isEmpty) return claudeDefault;
     // Model đầu tiên trong danh sách; nếu nhóm có nhiều mức thì dùng mức Medium
@@ -810,8 +951,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   /// Khoá ghi nhớ model: id conversation đang chọn, hoặc '__new__' khi chưa có conversation
   String get _effectiveModel =>
       (_selectedModel.isEmpty || _selectedModel == 'default')
-          ? 'claude-cli:claude-sonnet-5-5'
-          : _selectedModel;
+      ? 'claude-cli:claude-sonnet-5-5'
+      : _selectedModel;
 
   String get _modelMemoryKey {
     if (_isNewConversationMode) return '__new__';
@@ -857,8 +998,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     // (lịch sử) → model mặc định. Conversation mới không có lịch sử nên luôn dùng mặc định.
     final remembered = _modelBySession[_modelMemoryKey];
     final provider = _activeSource;
-    final historyModel =
-        _isNewConversationMode ? null : _modelFromHistory(currentSess);
+    final historyModel = _isNewConversationMode
+        ? null
+        : _modelFromHistory(currentSess);
     if (remembered != null &&
         _availableModels.contains(remembered) &&
         _sourceFromModel(remembered) == provider) {
@@ -870,14 +1012,16 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       _selectedModel = _defaultModelFor(provider);
     }
 
-    if (_selectedModel == 'default' || !_availableModels.contains(_selectedModel)) {
+    if (_selectedModel == 'default' ||
+        !_availableModels.contains(_selectedModel)) {
       _selectedModel = _availableModels.isNotEmpty
           ? _defaultModelFor(provider)
           : 'claude-cli:claude-sonnet-5-5';
     }
 
     // Conversation máy phụ luôn chọn model của máy phụ (lịch sử có thể cho model máy chính)
-    final openIsPeer = !_isNewConversationMode &&
+    final openIsPeer =
+        !_isNewConversationMode &&
         _selectedSessionId != null &&
         _peerSessionIds.contains(_selectedSessionId);
     if (openIsPeer && !isPeerModel(_selectedModel)) {
@@ -912,7 +1056,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   /// không đổi sang model cục bộ.
   String get _sendModel {
     final cid = _selectedSessionId;
-    if (!_isNewConversationMode && cid != null && _peerSessionIds.contains(cid)) {
+    if (!_isNewConversationMode &&
+        cid != null &&
+        _peerSessionIds.contains(cid)) {
       // Model người dùng vừa chọn trong menu (kèm mức suy nghĩ) là model máy phụ thì dùng nó
       if (isPeerModel(_effectiveModel)) return _effectiveModel;
       final remembered = _activeSession?.selectedModel ?? '';
@@ -930,7 +1076,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
         if (isPeerModel(m) && _sourceFromModel(m) == source) m,
     ];
     if (peers.isEmpty) return '';
-    return peers.firstWhere((m) => m.endsWith('-$kDefaultModelEffort'), orElse: () => peers.first);
+    return peers.firstWhere(
+      (m) => m.endsWith('-$kDefaultModelEffort'),
+      orElse: () => peers.first,
+    );
   }
 
   void _bindPeerStreams() {
@@ -976,7 +1125,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
           remoteLabels: meta.labels,
         );
         _peerContextLimits = {
-          for (final e in meta.contextLimits.entries) toPeerModelId(e.key): e.value,
+          for (final e in meta.contextLimits.entries)
+            toPeerModelId(e.key): e.value,
         };
         _recomputeModels();
         // Conversation đang mở có thể dùng model máy phụ vừa có: chọn lại theo lịch sử
@@ -986,7 +1136,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     final raw = await _bridgeRepo.fetchPeerSessions(_serverAddress);
     if (!mounted) return;
     _upsertPeerSessions([
-      for (final json in raw) ConversationSession.fromJson(asPeerSessionJson(json)),
+      for (final json in raw)
+        ConversationSession.fromJson(asPeerSessionJson(json)),
     ]);
     // Quota đang hiện là của máy phụ (model máy phụ đang chọn): tải lại sau khi máy phụ kết nối
     if (isPeerQuotaScope(_quotaScope)) unawaited(_refreshQuota());
@@ -1000,16 +1151,16 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       for (final raw in incoming) {
         if (raw.id.isEmpty) continue;
         // Conversation vẫn thuộc workspace của máy này (server đã chuyển về project); chỉ gắn tag máy phụ
-        final s = raw.copyWith(
-          title: peerSessionTitle(title: raw.title),
-        );
+        final s = raw.copyWith(title: peerSessionTitle(title: raw.title));
         _peerSessionIds.add(s.id);
         final index = next.indexWhere((x) => x.id == s.id);
         if (index < 0) {
           next.add(s);
         } else {
           final existing = next[index];
-          next[index] = s.copyWith(steps: s.steps.isEmpty ? existing.steps : s.steps);
+          next[index] = s.copyWith(
+            steps: s.steps.isEmpty ? existing.steps : s.steps,
+          );
         }
       }
       next.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
@@ -1094,13 +1245,17 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     // Lượt gửi vào conversation đang mở phải đi đúng project của conversation đó,
     // không theo dropdown project (có thể đang chọn project khác).
     final openConv = _openConversationExact;
-    final targetProjectPath = (openConv != null && openConv.projectPath.isNotEmpty)
+    final targetProjectPath =
+        (openConv != null && openConv.projectPath.isNotEmpty)
         ? openConv.projectPath
         : (_activeChatProject?.path ?? _serverWorkspaceRoot);
-    final targetConvId =
-        _isNewConversationMode ? '' : (_selectedSessionId ?? '');
+    final targetConvId = _isNewConversationMode
+        ? ''
+        : (_selectedSessionId ?? '');
 
-    final optKey = targetConvId.isNotEmpty ? targetConvId : 'pending_optimistic';
+    final optKey = targetConvId.isNotEmpty
+        ? targetConvId
+        : 'pending_optimistic';
     final optState = ChatTurnStreamState(
       conversationId: optKey,
       projectPath: targetProjectPath,
@@ -1116,13 +1271,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
 
     setState(() {
       _isSendingPrompt = true;
-      _activeStreams = {
-        ..._activeStreams,
-        optKey: optState,
-      };
+      _activeStreams = {..._activeStreams, optKey: optState};
     });
 
-    final effectiveModel = (model != null && model.isNotEmpty) ? model : _sendModel;
+    final effectiveModel = (model != null && model.isNotEmpty)
+        ? model
+        : _sendModel;
 
     final result = isPeerModel(effectiveModel)
         ? await _sendToPeer(
@@ -1155,13 +1309,18 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
           _selectedSessionId = result.conversationId;
           // Ghi nhớ model đã dùng cho conversation này để lần sau mở lại vẫn giữ nguyên
           _modelBySession[result.conversationId] = effectiveModel;
-          if (optKey != result.conversationId && _activeStreams.containsKey(optKey)) {
+          if (optKey != result.conversationId &&
+              _activeStreams.containsKey(optKey)) {
             final old = _activeStreams[optKey];
-            final nextStreams = Map<String, ChatTurnStreamState>.from(_activeStreams);
+            final nextStreams = Map<String, ChatTurnStreamState>.from(
+              _activeStreams,
+            );
             nextStreams.remove(optKey);
-            if (old != null && !nextStreams.containsKey(result.conversationId)) {
-              nextStreams[result.conversationId] =
-                  old.copyWith(conversationId: result.conversationId);
+            if (old != null &&
+                !nextStreams.containsKey(result.conversationId)) {
+              nextStreams[result.conversationId] = old.copyWith(
+                conversationId: result.conversationId,
+              );
             }
             _activeStreams = nextStreams;
           }
@@ -1276,26 +1435,182 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     return null;
   }
 
-  void _showRetryPopup(String conversationId) {
-    showDialog<void>(
-      context: context,
-      builder: (_) => RetryPopup(
-        conversationId: conversationId,
-        retries: _retryNotifier,
-        onCancel: () => _cancelRetry(conversationId),
-      ),
+  /// Hẹn giờ gửi [prompt] vào conversation đang mở. Dùng đúng project và model đang chọn trên khung chat.
+  Future<({bool ok, String message})> _scheduleSend(
+    String prompt,
+    int delaySeconds,
+  ) async {
+    final openConv = _openConversationExact;
+    final targetConvId = _isNewConversationMode
+        ? ''
+        : (_selectedSessionId ?? '');
+    if (targetConvId.isEmpty) {
+      return (ok: false, message: 'Mở một conversation trước khi hẹn giờ gửi');
+    }
+    if (isPeerModel(_sendModel)) {
+      return (ok: false, message: 'Chưa hỗ trợ hẹn giờ cho model máy phụ');
+    }
+    final projectPath = (openConv != null && openConv.projectPath.isNotEmpty)
+        ? openConv.projectPath
+        : (_activeChatProject?.path ?? _serverWorkspaceRoot);
+    // Hiện trạng thái "đang đặt lịch" ngay; lịch chỉ vào danh sách khi máy chủ xác nhận
+    setState(() => _schedulingConversationIds.add(targetConvId));
+    late final ({bool ok, String message, ScheduledSend? item}) result;
+    try {
+      result = await _interactionsRepo.scheduleSend(
+        address: _serverAddress,
+        conversationId: targetConvId,
+        projectPath: projectPath,
+        model: _sendModel,
+        agentName: _selectedAgent,
+        prompt: prompt,
+        delaySeconds: delaySeconds,
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _schedulingConversationIds.remove(targetConvId));
+      }
+    }
+    final item = result.item;
+    if (result.ok && item != null && mounted) {
+      setState(() {
+        if (!_pendingSchedules.any((s) => s.id == item.id)) {
+          _pendingSchedules = [..._pendingSchedules, item];
+        }
+      });
+    }
+    return (ok: result.ok, message: result.message);
+  }
+
+  /// Hẹn gửi lại lượt bị giới hạn của conversation đang mở
+  Future<({bool ok, String message})> _confirmRetryDecision(
+    bool autoRetry,
+  ) async {
+    final cid = _selectedSessionId;
+    if (cid == null || cid.isEmpty) {
+      return (ok: false, message: 'Chưa mở conversation');
+    }
+    if (_decisionBusyConversations.contains(cid)) {
+      return (ok: false, message: 'Đang xử lý, vui lòng chờ');
+    }
+    setState(() => _decisionBusyConversations.add(cid));
+    final result = await _interactionsRepo.confirmRetryDecision(
+      address: _serverAddress,
+      conversationId: cid,
+      autoRetry: autoRetry,
     );
+    if (!mounted) return (ok: result.ok, message: result.message);
+    _retryEpoch++;
+    setState(() {
+      _decisionBusyConversations.remove(cid);
+      if (result.ok) {
+        _pendingRetryDecisions = _pendingRetryDecisions
+            .where((d) => d.conversationId != cid)
+            .toList();
+        final pending = result.pending;
+        if (pending != null) {
+          _pendingRetries = [
+            ..._pendingRetries.where((r) => r.conversationId != cid),
+            _keepStart(pending),
+          ];
+        }
+      }
+    });
+    // Lỗi, hoặc server không trả lịch: đối soát lại để hiện đúng trạng thái thật
+    if (!result.ok || result.pending == null) {
+      await _refreshRetryState(conversationId: cid);
+    }
+    return (ok: result.ok, message: result.message);
+  }
+
+  /// Bỏ qua quyết định chờ xác nhận của conversation đang mở
+  Future<void> _dismissRetryDecision() async {
+    final cid = _selectedSessionId;
+    if (cid == null || cid.isEmpty) return;
+    if (_decisionBusyConversations.contains(cid)) return;
+    setState(() => _decisionBusyConversations.add(cid));
+    await _interactionsRepo.dismissRetryDecision(
+      address: _serverAddress,
+      conversationId: cid,
+    );
+    if (!mounted) return;
+    _retryEpoch++;
+    setState(() {
+      _decisionBusyConversations.remove(cid);
+      _pendingRetryDecisions = _pendingRetryDecisions
+          .where((d) => d.conversationId != cid)
+          .toList();
+    });
+    await _refreshRetryState(conversationId: cid);
+  }
+
+  /// Hủy một tin đã hẹn giờ. Trả về false nếu đã gửi hoặc đã hủy.
+  Future<bool> _cancelSchedule(String id) async {
+    if (_cancellingScheduleIds.contains(id)) return false;
+    setState(() => _cancellingScheduleIds.add(id));
+    final ok = await _interactionsRepo.cancelScheduledSend(
+      address: _serverAddress,
+      id: id,
+    );
+    if (!mounted) return ok;
+    setState(() {
+      _cancellingScheduleIds.remove(id);
+      // Chỉ bỏ khỏi danh sách khi máy chủ xác nhận đã hủy
+      if (ok) {
+        _pendingSchedules = _pendingSchedules.where((s) => s.id != id).toList();
+      }
+    });
+    if (!ok) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(
+          content: const Text('Không hủy được lịch hẹn (có thể đã gửi)'),
+          backgroundColor: context.scheme.error,
+        ),
+      );
+    }
+    return ok;
+  }
+
+  /// Gửi ngay lịch tự gửi lại đang chờ. Lỗi (không còn lịch, đang tính giờ...) trả về để giao diện hiện.
+  Future<({bool ok, String message})> _sendRetryNow(
+    String conversationId,
+  ) async {
+    final result = await _interactionsRepo.sendRetryNow(
+      address: _serverAddress,
+      conversationId: conversationId,
+    );
+    if (mounted) {
+      _retryEpoch++;
+      // Đến lượt gửi: máy chủ báo trạng thái "đang gửi lại" qua đối soát
+      await _refreshRetryState(conversationId: conversationId);
+    }
+    return result;
   }
 
   Future<void> _cancelRetry(String conversationId) async {
+    if (_cancellingRetryConversations.contains(conversationId)) return;
+    setState(() => _cancellingRetryConversations.add(conversationId));
     final ok = await _interactionsRepo.cancelRetry(
       address: _serverAddress,
       conversationId: conversationId,
     );
+    if (!mounted) return;
+    _retryEpoch++;
+    setState(() {
+      _cancellingRetryConversations.remove(conversationId);
+      if (ok) {
+        // Máy chủ đã xác nhận hủy: bỏ đếm ngược (thanh thu gọn có animation)
+        _pendingRetries = _pendingRetries
+            .where((r) => r.conversationId != conversationId)
+            .toList();
+      }
+    });
+    // Đối soát với máy chủ: đó là nguồn đúng, kể cả khi lịch đã được gửi trước đó
+    await _refreshRetryState(conversationId: conversationId);
     if (!ok && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: const Text('Không hủy được lịch tự gửi lại'),
+          content: const Text('Không hủy được lịch: có thể lịch vừa được gửi'),
           backgroundColor: context.scheme.error,
         ),
       );
@@ -1375,10 +1690,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     }
   }
 
-  Future<void> _handleRejectPlan(
-    PlanArtifactInfo plan,
-    String feedback,
-  ) async {
+  Future<void> _handleRejectPlan(PlanArtifactInfo plan, String feedback) async {
     final active = _activeSession;
     if (active == null) return;
 
@@ -1458,7 +1770,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     );
   }
 
-  Future<List<CustomAgentSpec>?> _handleFetchClaudeExtensions(String projectPath) {
+  Future<List<CustomAgentSpec>?> _handleFetchClaudeExtensions(
+    String projectPath,
+  ) {
     return _projectsRepo.fetchClaudeExtensions(
       address: _serverAddress,
       projectPath: projectPath,
@@ -1601,7 +1915,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
 
   void _openServerFileBrowser({int initialTab = 0}) {
     final activeSession = _activeSession;
-    final initialDir = _activeChatProject?.path ??
+    final initialDir =
+        _activeChatProject?.path ??
         activeSession?.projectPath ??
         _serverWorkspaceRoot;
 
@@ -1627,16 +1942,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
 
   void _openActiveGitHistory() {
     final project = _activeChatProject;
-    final path = project?.path ??
-        _activeSession?.projectPath ??
-        _serverWorkspaceRoot;
+    final path =
+        project?.path ?? _activeSession?.projectPath ?? _serverWorkspaceRoot;
     final name = project?.name ?? _activeSession?.projectName;
 
-    ProjectGitHistorySheet.show(
-      context,
-      projectPath: path,
-      projectName: name,
-    );
+    ProjectGitHistorySheet.show(context, projectPath: path, projectName: name);
   }
 
   void _openGitHistorySheet(ProjectWorkspace project) {
@@ -1764,7 +2074,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                         decoration: InputDecoration(
                           labelText: 'Tên Project (Thư mục)',
                           hintText: 'muop-service-sample',
-                          prefixIcon: const Icon(Icons.folder_outlined, size: 20),
+                          prefixIcon: const Icon(
+                            Icons.folder_outlined,
+                            size: 20,
+                          ),
                           errorText: validationError,
                           border: OutlineInputBorder(
                             borderRadius: BorderRadius.circular(12),
@@ -1789,7 +2102,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                           vertical: 7,
                         ),
                         decoration: BoxDecoration(
-                          color: colorScheme.surfaceContainerHighest.withAlpha(120),
+                          color: colorScheme.surfaceContainerHighest.withAlpha(
+                            120,
+                          ),
                           borderRadius: BorderRadius.circular(8),
                           border: Border.all(
                             color: colorScheme.outlineVariant.withAlpha(80),
@@ -1834,7 +2149,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                             selected: selectedTemplate == 'standard',
                             onSelected: (sel) {
                               if (sel) {
-                                setModalState(() => selectedTemplate = 'standard');
+                                setModalState(
+                                  () => selectedTemplate = 'standard',
+                                );
                               }
                             },
                           ),
@@ -1852,7 +2169,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                             selected: selectedTemplate == 'flutter',
                             onSelected: (sel) {
                               if (sel) {
-                                setModalState(() => selectedTemplate = 'flutter');
+                                setModalState(
+                                  () => selectedTemplate = 'flutter',
+                                );
                               }
                             },
                           ),
@@ -1921,16 +2240,22 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
 
                           if (res.ok) {
                             if (ctx.mounted) Navigator.of(ctx).pop();
-                            final newProj = res.project ??
+                            final newProj =
+                                res.project ??
                                 ProjectWorkspace(
                                   id: name,
                                   name: name,
-                                  path: joinServerPath(_serverWorkspaceRoot, name),
+                                  path: joinServerPath(
+                                    _serverWorkspaceRoot,
+                                    name,
+                                  ),
                                   sessionCount: 0,
                                   runningCount: 0,
                                 );
                             setState(() {
-                              if (!_projects.any((p) => p.name == newProj.name)) {
+                              if (!_projects.any(
+                                (p) => p.name == newProj.name,
+                              )) {
                                 _projects = [..._projects, newProj];
                               }
                               _activeChatProject = newProj;
@@ -1972,7 +2297,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   }
 
   /// Mở màn Cài đặt (thư mục project, máy chủ, cầu nối, tài khoản)
-  Future<void> _openSettings() => _openFromSidebar(context, const SettingsScreen());
+  Future<void> _openSettings() =>
+      _openFromSidebar(context, const SettingsScreen());
 
   List<ConversationSession> get _filteredSessions {
     if (_searchQuery.isEmpty) return _sessions;
@@ -2027,10 +2353,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                   _pendingAIQuestions.first.question,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: context.status.warning,
-                  ),
+                  style: TextStyle(fontSize: 12, color: context.status.warning),
                 ),
               ],
             ),
@@ -2064,9 +2387,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   /// rỗng ở màn chung (chưa chọn cuộc chat).
   String get _quotaScope {
     if (!_isNewConversationMode && _activeSession == null) return '';
-    final provider = _activeSource == 'claude-cli' ? kQuotaProviderClaude : kQuotaProviderAgy;
+    final provider = _activeSource == 'claude-cli'
+        ? kQuotaProviderClaude
+        : kQuotaProviderAgy;
     // Model máy phụ: quota lấy từ máy phụ, không dùng quota máy này
-    return isPeerModel(_effectiveModel) ? '$kPeerQuotaScopePrefix$provider' : provider;
+    return isPeerModel(_effectiveModel)
+        ? '$kPeerQuotaScopePrefix$provider'
+        : provider;
   }
 
   /// Lấy quota đúng cho màn đang mở: chat Claude → `/api/quota/claude`, chat agy → `/api/quota/agy`,
@@ -2078,12 +2405,21 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     if (isPeerQuotaScope(scope)) {
       final provider = quotaProviderOf(scope);
       if (mounted) {
-        setState(() => _quotaReports.putIfAbsent(scope, () => QuotaReport.loading(provider)));
+        setState(
+          () => _quotaReports.putIfAbsent(
+            scope,
+            () => QuotaReport.loading(provider),
+          ),
+        );
       }
-      final report = await _bridgeRepo.fetchPeerQuota(address, provider: provider);
+      final report = await _bridgeRepo.fetchPeerQuota(
+        address,
+        provider: provider,
+      );
       if (!mounted || seq != _quotaRequestSeq) return;
       setState(() {
-        _quotaReports[scope] = report ??
+        _quotaReports[scope] =
+            report ??
             QuotaReport.missing(provider, 'Không kết nối được máy phụ');
       });
       return;
@@ -2091,9 +2427,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     // Chưa có dữ liệu thì hiện trạng thái đang tải (đọc quota agy có thể mất khoảng 30 giây)
     if (mounted) {
       setState(() {
-        for (final p in scope.isEmpty
-            ? const [kQuotaProviderAgy, kQuotaProviderClaude]
-            : [scope]) {
+        for (final p
+            in scope.isEmpty
+                ? const [kQuotaProviderAgy, kQuotaProviderClaude]
+                : [scope]) {
           _quotaReports.putIfAbsent(p, () => QuotaReport.loading(p));
         }
       });
@@ -2102,17 +2439,22 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       final snapshot = await AppDependencies.quota.fetchAll(address);
       if (!mounted || seq != _quotaRequestSeq) return;
       setState(() {
-        _quotaReports[kQuotaProviderAgy] = snapshot?.agy ??
+        _quotaReports[kQuotaProviderAgy] =
+            snapshot?.agy ??
             QuotaReport.missing(kQuotaProviderAgy, 'Không kết nối được server');
-        _quotaReports[kQuotaProviderClaude] = snapshot?.claude ??
-            QuotaReport.missing(kQuotaProviderClaude, 'Không kết nối được server');
+        _quotaReports[kQuotaProviderClaude] =
+            snapshot?.claude ??
+            QuotaReport.missing(
+              kQuotaProviderClaude,
+              'Không kết nối được server',
+            );
       });
     } else {
       final report = await AppDependencies.quota.fetchProvider(address, scope);
       if (!mounted || seq != _quotaRequestSeq) return;
       setState(() {
-        _quotaReports[scope] = report ??
-            QuotaReport.missing(scope, 'Không kết nối được server');
+        _quotaReports[scope] =
+            report ?? QuotaReport.missing(scope, 'Không kết nối được server');
       });
     }
   }
@@ -2167,7 +2509,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       scaffoldBody = PanelScope(
         open: _openPanel,
         close: _closeTopPanel,
-        child: SafeArea(child: _buildDesktopLayout(context, activeSession, width)),
+        child: SafeArea(
+          child: _buildDesktopLayout(context, activeSession, width),
+        ),
       );
     }
 
@@ -2180,7 +2524,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
               backgroundColor: colorScheme.surfaceContainerLow,
               child: SafeArea(
                 child: RepaintBoundary(
-                  child: _buildAntigravitySidebar(context, isMobileDrawer: true),
+                  child: _buildAntigravitySidebar(
+                    context,
+                    isMobileDrawer: true,
+                  ),
                 ),
               ),
             )
@@ -2194,7 +2541,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   Future<void> _openFromSidebar(BuildContext context, Widget page) {
     final desktop = MediaQuery.sizeOf(context).width >= 760;
     if (desktop) return _showPanel(page, replace: true);
-    return Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => page));
+    return Navigator.of(context)
+        .push(MaterialPageRoute<void>(builder: (_) => page));
   }
 
   /// Mount một trang vào vùng chính desktop (không push route). [replace]: thay toàn bộ trang panel
@@ -2279,9 +2627,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   ) {
     final colorScheme = Theme.of(context).colorScheme;
     // Khi đang mở trang SSH/Docker/log, vùng bên phải thuộc về trang đó: ẩn cây thư mục
-    final showExplorer = _panelPages.isEmpty && (_explorerOverride ?? width >= 1200);
+    final showExplorer =
+        _panelPages.isEmpty && (_explorerOverride ?? width >= 1200);
     final viewerOpen = _viewerFilePath != null;
-    final projectRoot = _activeChatProject?.path ?? activeSession?.projectPath ?? '';
+    final projectRoot =
+        _activeChatProject?.path ?? activeSession?.projectPath ?? '';
     final useFloatingHeader =
         _panelPages.isEmpty &&
         !viewerOpen &&
@@ -2309,7 +2659,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
           title: s.title,
           projectName: s.projectName,
           icon: Icons.chat_bubble_outline_rounded,
-          color: s.source == 'claude-cli' ? context.status.warning : context.scheme.primary,
+          color: s.source == 'claude-cli'
+              ? context.status.warning
+              : context.scheme.primary,
         ),
     ];
 
@@ -2339,15 +2691,15 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                           serverAddress: _serverAddress,
                           filePath: _viewerFilePath!,
                           onDownloadFile: _downloadFileDirectly,
-                          onClose: () =>
-                              setState(() => _viewerFilePath = null),
+                          onClose: () => setState(() => _viewerFilePath = null),
                         )
                       : const SizedBox.shrink(),
                   right: _buildChatArea(
                     context,
                     activeSession,
-                    desktopLeftInset:
-                        useFloatingHeader ? leftOverlayWidth : 0.0,
+                    desktopLeftInset: useFloatingHeader
+                        ? leftOverlayWidth
+                        : 0.0,
                     floatingHeader: useFloatingHeader
                         ? _buildFloatingGlassTopHeader(
                             context,
@@ -2383,11 +2735,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                     onExit: (_) => setState(() => _railHovered = false),
                     child: DesktopConversationRail(
                       conversations: railConversations,
-                      selectedId:
-                          _isNewConversationMode ? null : _selectedSessionId,
+                      selectedId: _isNewConversationMode
+                          ? null
+                          : _selectedSessionId,
                       onSelect: (id) {
-                        final session =
-                            _sessions.where((s) => s.id == id).firstOrNull;
+                        final session = _sessions
+                            .where((s) => s.id == id)
+                            .firstOrNull;
                         if (session != null) _selectConversation(session);
                       },
                       onNewConversation: () =>
@@ -2419,9 +2773,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                         child: Text(
                           'Chọn một project để xem cây thư mục',
                           textAlign: TextAlign.center,
-                          style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                            color: colorScheme.onSurfaceVariant,
-                          ),
+                          style: Theme.of(context).textTheme.bodySmall
+                              ?.copyWith(color: colorScheme.onSurfaceVariant),
                         ),
                       ),
                     )
@@ -2459,7 +2812,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
 
   /// Trạng thái thay đổi của file trong session đang chọn để tô màu explorer.
   /// Nếu một file vừa được tạo vừa được sửa thì ưu tiên "mới".
-  Map<String, ExplorerChangeStatus> _explorerFileStatuses(ConversationSession? session) {
+  Map<String, ExplorerChangeStatus> _explorerFileStatuses(
+    ConversationSession? session,
+  ) {
     final out = <String, ExplorerChangeStatus>{};
     for (final record in session?.filesTouched ?? const <FileTouchRecord>[]) {
       if (record.action == 'created') {
@@ -2511,11 +2866,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     return RepaintBoundary(
       child: Column(
         children: [
-          _buildMinimalTopHeader(
-            context,
-            activeSession,
-            isMobile: isMobile,
-          ),
+          _buildMinimalTopHeader(context, activeSession, isMobile: isMobile),
           if (_pendingAIQuestions.isNotEmpty) _buildAIQuestionBanner(context),
           Expanded(child: content),
         ],
@@ -2536,7 +2887,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     final title = _isNewConversationMode
         ? 'New Conversation'
         : (activeSession?.title ?? 'Mướp Agents');
-    final projectName = _activeChatProject?.name ??
+    final projectName =
+        _activeChatProject?.name ??
         activeSession?.projectName ??
         'Chưa chọn project';
     final liveColor = _isSocketLive || _isRemoteConnected
@@ -2738,9 +3090,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                       : Icons.dark_mode_outlined,
                   size: 19,
                 ),
-                title: Text(
-                  widget.isDarkMode ? 'Chế độ Sáng' : 'Chế độ Tối',
-                ),
+                title: Text(widget.isDarkMode ? 'Chế độ Sáng' : 'Chế độ Tối'),
               ),
             ),
             PopupMenuItem(
@@ -2838,7 +3188,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
           Row(
             children: [
               glassIconBtn(
-                icon: isMobile ? Icons.menu_rounded : Icons.view_sidebar_outlined,
+                icon: isMobile
+                    ? Icons.menu_rounded
+                    : Icons.view_sidebar_outlined,
                 tooltip: isMobile ? 'Mở danh sách Project' : 'Ẩn/Hiện Sidebar',
                 onTap: () {
                   if (isMobile) {
@@ -2851,14 +3203,16 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
               if (!isMobile) ...[
                 const SizedBox(width: 8),
                 glassIconBtn(
-                  icon: (_explorerOverride ??
+                  icon:
+                      (_explorerOverride ??
                           MediaQuery.sizeOf(context).width >= 1200)
                       ? Icons.account_tree_rounded
                       : Icons.account_tree_outlined,
                   tooltip: 'Ẩn/Hiện explorer thư mục',
                   onTap: () => setState(() {
-                    _explorerOverride = !(_explorerOverride ??
-                        MediaQuery.sizeOf(context).width >= 1200);
+                    _explorerOverride =
+                        !(_explorerOverride ??
+                            MediaQuery.sizeOf(context).width >= 1200);
                   }),
                 ),
               ],
@@ -2901,86 +3255,102 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       floatingTopHeader: floatingHeader,
       desktopLeftInset: desktopLeftInset,
       workspaceRoot: _serverWorkspaceRoot,
-                session: activeSession,
-                projects: _projects,
-                selectedProject: _activeChatProject,
-                availableAgents: _availableAgents,
-                availableModels: _availableModels,
-                modelLabels: _modelLabels,
-                blockedReason: peerBlockReason(
-                      model: _sendModel,
-                      connected: _peerConnected,
-                      host: _peerHost,
-                    ) ??
-                    mountBlockReason(_activeChatProject),
-                peerHost: _peerHost,
-                isPeerSession: _peerSessionIds.contains(activeSession?.id ?? ''),
-                effortLevels: _effortLevels,
-                modelContextLimits: {..._modelContextLimits, ..._peerContextLimits},
-                quotaScope: _quotaScope,
-                quotaReports: Map.of(_quotaReports),
-                selectedAgent: _selectedAgent,
-                selectedModel: _selectedModel,
-                isNewConversationMode: _isNewConversationMode,
-                isSending: _isSendingPrompt,
-                activeStream: _currentSessionStream,
-                lastDownloadedFilePath: _lastDownloadedFilePath,
-                pendingClaudeInteraction: _pendingClaudeInteraction,
-                onRespondClaudeInteraction: _respondClaudeInteraction,
-                onSelectProject: (p) {
-                  // Đang mở conversation: đổi project = chuyển sang conversation mới trong project đó,
-                  // để project hiển thị luôn khớp với nơi prompt được gửi.
-                  if (_openConversationExact != null) {
-                    _startNewConversationInProject(p);
-                    return;
-                  }
-                  setState(() => _activeChatProject = p);
-                },
-                onSelectAgent: (a) {
-                  setState(() => _selectedAgent = a);
-                },
-                onSelectModel: (m) {
-                  setState(() {
-                    _selectedModel = m;
-                    _modelBySession[_modelMemoryKey] = m;
-                  });
-                },
-                onStartNewConversation: () =>
-                    _startNewConversationInProject(
-                  _activeChatProject,
-                ),
-                onSendMessage: _handleSendPrompt,
-                serverBaseUrl: normalizeBaseUrl(_serverAddress),
-                onStopTurn: _handleStopTurn,
-                pendingRetry: _pendingRetryFor(_selectedSessionId),
-                onCancelRetry: _selectedSessionId == null
-                    ? null
-                    : () => _cancelRetry(_selectedSessionId!),
-                onFetchRetryConfig: (cid) => _interactionsRepo
-                    .fetchRetryConfig(address: _serverAddress, conversationId: cid),
-                onSaveRetryConfig: (cfg) => _interactionsRepo.saveRetryConfig(
-                  address: _serverAddress,
-                  config: cfg,
-                ),
-                onOpenFileBrowser: () =>
-                    _openServerFileBrowser(initialTab: 0),
-                onOpenChangesTab: () =>
-                    _openServerFileBrowser(initialTab: 1),
-                onInspectFileChange: _inspectFileChange,
-                onDownloadFile: _downloadFileDirectly,
-                onOpenDownloadedFile: (path) =>
-                    _serverFilesRepo.openDownloadedFile(path),
-                onApprovePlan: _handleApprovePlan,
-                onRejectPlan: _handleRejectPlan,
-                onCancelPlan: _handleCancelPlan,
-                onLoadOlderHistory: _handleLoadOlderHistory,
-                onFetchClaudeExtensions: _handleFetchClaudeExtensions,
-                onOpenAgentMap: _openAgentMapScreen,
-                onOpenCreateProject: () =>
-                    _showCreateProjectDialog(context),
-                onGitPush: _handleGitPush,
-                onOpenGitHistory: _openActiveGitHistory,
-                onShareFromStep: _shareFromStep,
+      session: activeSession,
+      projects: _projects,
+      selectedProject: _activeChatProject,
+      availableAgents: _availableAgents,
+      availableModels: _availableModels,
+      modelLabels: _modelLabels,
+      blockedReason:
+          peerBlockReason(
+            model: _sendModel,
+            connected: _peerConnected,
+            host: _peerHost,
+          ) ??
+          mountBlockReason(_activeChatProject),
+      peerHost: _peerHost,
+      isPeerSession: _peerSessionIds.contains(activeSession?.id ?? ''),
+      effortLevels: _effortLevels,
+      modelContextLimits: {..._modelContextLimits, ..._peerContextLimits},
+      quotaScope: _quotaScope,
+      quotaReports: Map.of(_quotaReports),
+      selectedAgent: _selectedAgent,
+      selectedModel: _selectedModel,
+      isNewConversationMode: _isNewConversationMode,
+      isSending: _isSendingPrompt,
+      activeStream: _currentSessionStream,
+      lastDownloadedFilePath: _lastDownloadedFilePath,
+      pendingClaudeInteraction: _pendingClaudeInteraction,
+      onRespondClaudeInteraction: _respondClaudeInteraction,
+      onSelectProject: (p) {
+        // Đang mở conversation: đổi project = chuyển sang conversation mới trong project đó,
+        // để project hiển thị luôn khớp với nơi prompt được gửi.
+        if (_openConversationExact != null) {
+          _startNewConversationInProject(p);
+          return;
+        }
+        setState(() => _activeChatProject = p);
+      },
+      onSelectAgent: (a) {
+        setState(() => _selectedAgent = a);
+      },
+      onSelectModel: (m) {
+        setState(() {
+          _selectedModel = m;
+          _modelBySession[_modelMemoryKey] = m;
+        });
+      },
+      onStartNewConversation: () =>
+          _startNewConversationInProject(_activeChatProject),
+      onSendMessage: _handleSendPrompt,
+      serverBaseUrl: normalizeBaseUrl(_serverAddress),
+      onStopTurn: _handleStopTurn,
+      pendingRetry: _pendingRetryFor(_selectedSessionId),
+      onCancelRetry: _selectedSessionId == null
+          ? null
+          : () => _cancelRetry(_selectedSessionId!),
+      onSendRetryNow: _selectedSessionId == null
+          ? null
+          : () => _sendRetryNow(_selectedSessionId!),
+      pendingSchedules: _pendingSchedules,
+      cancellingScheduleIds: _cancellingScheduleIds,
+      cancellingRetryConversationIds: _cancellingRetryConversations,
+      decisionBusyConversationIds: _decisionBusyConversations,
+      isDetailLoading: _selectedSessionId != null &&
+          _detailLoadingIds.contains(_selectedSessionId),
+      detailFailed: _selectedSessionId != null &&
+          _detailFailedIds.contains(_selectedSessionId),
+      schedulingInFlight: _schedulingConversationIds.contains(
+        _selectedSessionId,
+      ),
+      pendingRetryDecisions: _pendingRetryDecisions,
+      onConfirmRetryDecision: _confirmRetryDecision,
+      onDismissRetryDecision: _dismissRetryDecision,
+      onScheduleSend: _scheduleSend,
+      onCancelSchedule: _cancelSchedule,
+      onFetchRetryConfig: (cid) => _interactionsRepo.fetchRetryConfig(
+        address: _serverAddress,
+        conversationId: cid,
+      ),
+      onSaveRetryConfig: (cfg) => _interactionsRepo.saveRetryConfig(
+        address: _serverAddress,
+        config: cfg,
+      ),
+      onOpenFileBrowser: () => _openServerFileBrowser(initialTab: 0),
+      onOpenChangesTab: () => _openServerFileBrowser(initialTab: 1),
+      onInspectFileChange: _inspectFileChange,
+      onDownloadFile: _downloadFileDirectly,
+      onOpenDownloadedFile: (path) => _serverFilesRepo.openDownloadedFile(path),
+      onApprovePlan: _handleApprovePlan,
+      onRejectPlan: _handleRejectPlan,
+      onCancelPlan: _handleCancelPlan,
+      onLoadOlderHistory: _handleLoadOlderHistory,
+      onFetchClaudeExtensions: _handleFetchClaudeExtensions,
+      onOpenAgentMap: _openAgentMapScreen,
+      onOpenCreateProject: () => _showCreateProjectDialog(context),
+      onGitPush: _handleGitPush,
+      onOpenGitHistory: _openActiveGitHistory,
+      onShareFromStep: _shareFromStep,
     );
   }
 
@@ -2996,7 +3366,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     final title = _isNewConversationMode
         ? 'New Conversation'
         : (activeSession?.title ?? 'Mướp Agents');
-    final projectName = _activeChatProject?.name ??
+    final projectName =
+        _activeChatProject?.name ??
         activeSession?.projectName ??
         'Chưa chọn project';
     final live = _isSocketLive || _isRemoteConnected;
@@ -3047,12 +3418,15 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
             const SizedBox(width: 8),
             circlePillBtn(
               tooltip: 'Ẩn/Hiện explorer thư mục',
-              icon: (_explorerOverride ?? MediaQuery.sizeOf(context).width >= 1200)
+              icon:
+                  (_explorerOverride ??
+                      MediaQuery.sizeOf(context).width >= 1200)
                   ? Icons.account_tree_rounded
                   : Icons.account_tree_outlined,
               onPressed: () => setState(() {
-                _explorerOverride = !(_explorerOverride ??
-                    MediaQuery.sizeOf(context).width >= 1200);
+                _explorerOverride =
+                    !(_explorerOverride ??
+                        MediaQuery.sizeOf(context).width >= 1200);
               }),
             ),
           ],
@@ -3080,59 +3454,59 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                       ),
                       const SizedBox(width: 8),
                       Expanded(
-                            child: Column(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              crossAxisAlignment: CrossAxisAlignment.start,
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: textTheme.titleSmall?.copyWith(
+                                fontSize: isMobile ? 13 : 14,
+                                fontWeight: FontWeight.w700,
+                                color: colorScheme.onSurface,
+                                height: 1.15,
+                              ),
+                            ),
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
                               children: [
-                                Text(
-                                  title,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: textTheme.titleSmall?.copyWith(
-                                    fontSize: isMobile ? 13 : 14,
-                                    fontWeight: FontWeight.w700,
-                                    color: colorScheme.onSurface,
-                                    height: 1.15,
+                                Container(
+                                  width: 6,
+                                  height: 6,
+                                  decoration: BoxDecoration(
+                                    color: live
+                                        ? context.status.success
+                                        : context.status.warning,
+                                    shape: BoxShape.circle,
                                   ),
                                 ),
-                                Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Container(
-                                      width: 6,
-                                      height: 6,
-                                      decoration: BoxDecoration(
-                                        color: live
-                                            ? context.status.success
-                                            : context.status.warning,
-                                        shape: BoxShape.circle,
-                                      ),
+                                const SizedBox(width: 4),
+                                Flexible(
+                                  child: Text(
+                                    projectName,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: textTheme.labelSmall?.copyWith(
+                                      fontSize: 10.5,
+                                      color: colorScheme.onSurfaceVariant,
+                                      fontWeight: FontWeight.w600,
+                                      height: 1.15,
                                     ),
-                                    const SizedBox(width: 4),
-                                    Flexible(
-                                      child: Text(
-                                        projectName,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: textTheme.labelSmall?.copyWith(
-                                          fontSize: 10.5,
-                                          color: colorScheme.onSurfaceVariant,
-                                          fontWeight: FontWeight.w600,
-                                          height: 1.15,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
+                                  ),
                                 ),
                               ],
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
-                    ),
+                    ],
                   ),
                 ),
               ),
+            ),
+          ),
           const SizedBox(width: 8),
           GlassHeaderSurface(
             borderRadius: 21,
@@ -3278,7 +3652,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
               TextButton.icon(
                 style: TextButton.styleFrom(
                   visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
                 ),
                 onPressed: () {
                   if (Navigator.of(context).canPop() && isMobileDrawer) {
@@ -3286,8 +3663,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                   }
                   _openFromSidebar(context, SshHostsScreen());
                 },
-                icon: Icon(Icons.terminal_rounded,
-                    size: 16, color: colorScheme.primary),
+                icon: Icon(
+                  Icons.terminal_rounded,
+                  size: 16,
+                  color: colorScheme.primary,
+                ),
                 label: Text(
                   'SSH',
                   style: textTheme.labelMedium?.copyWith(
@@ -3299,7 +3679,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
               TextButton.icon(
                 style: TextButton.styleFrom(
                   visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
                 ),
                 onPressed: () {
                   if (Navigator.of(context).canPop() && isMobileDrawer) {
@@ -3307,8 +3690,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                   }
                   _openFromSidebar(context, DockerHostsScreen());
                 },
-                icon: Icon(Icons.view_in_ar_rounded,
-                    size: 16, color: colorScheme.primary),
+                icon: Icon(
+                  Icons.view_in_ar_rounded,
+                  size: 16,
+                  color: colorScheme.primary,
+                ),
                 label: Text(
                   'Docker',
                   style: textTheme.labelMedium?.copyWith(
@@ -3320,7 +3706,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
               TextButton.icon(
                 style: TextButton.styleFrom(
                   visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
                 ),
                 onPressed: () {
                   if (Navigator.of(context).canPop() && isMobileDrawer) {
@@ -3328,8 +3717,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                   }
                   _openFromSidebar(context, const ScreenStreamScreen());
                 },
-                icon: Icon(Icons.cast_rounded,
-                    size: 16, color: colorScheme.primary),
+                icon: Icon(
+                  Icons.cast_rounded,
+                  size: 16,
+                  color: colorScheme.primary,
+                ),
                 label: Text(
                   'Màn hình',
                   style: textTheme.labelMedium?.copyWith(
@@ -3391,11 +3783,18 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                 borderRadius: BorderRadius.circular(4),
                 onTap: () => _showCreateProjectDialog(context),
                 child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 2,
+                  ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Icon(Icons.add_rounded, size: 13, color: colorScheme.primary),
+                      Icon(
+                        Icons.add_rounded,
+                        size: 13,
+                        color: colorScheme.primary,
+                      ),
                       const SizedBox(width: 2),
                       Text(
                         'Tạo Project',
@@ -3427,7 +3826,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                   id: projName,
                   name: projName,
                   // Đường dẫn thật của conversation trong nhóm (nhóm máy phụ không có đường dẫn đoán được)
-                  path: projSessions.isNotEmpty && projSessions.first.projectPath.isNotEmpty
+                  path:
+                      projSessions.isNotEmpty &&
+                          projSessions.first.projectPath.isNotEmpty
                       ? projSessions.first.projectPath
                       : joinServerPath(_serverWorkspaceRoot, projName),
                   sessionCount: projSessions.length,
@@ -3449,9 +3850,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
           decoration: BoxDecoration(
-            border: Border(
-              top: BorderSide(color: colorScheme.outlineVariant),
-            ),
+            border: Border(top: BorderSide(color: colorScheme.outlineVariant)),
           ),
           child: Row(
             children: [
@@ -3523,7 +3922,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     final textTheme = Theme.of(context).textTheme;
     final hasSelected =
         projectSessions.any((s) => s.id == _selectedSessionId) ||
-            (_activeChatProject?.name == project.name);
+        (_activeChatProject?.name == project.name);
 
     return Theme(
       data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
@@ -3550,8 +3949,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: textTheme.labelMedium?.copyWith(
-                        fontWeight:
-                            hasSelected ? FontWeight.w800 : FontWeight.w600,
+                        fontWeight: hasSelected
+                            ? FontWeight.w800
+                            : FontWeight.w600,
                         color: colorScheme.onSurface,
                       ),
                     ),
@@ -3566,7 +3966,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                       decoration: BoxDecoration(
                         color: hasSelected
                             ? colorScheme.primary.withAlpha(30)
-                            : colorScheme.surfaceContainerHighest.withAlpha(120),
+                            : colorScheme.surfaceContainerHighest.withAlpha(
+                                120,
+                              ),
                         borderRadius: BorderRadius.circular(10),
                       ),
                       child: Text(
@@ -3666,12 +4068,27 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
               padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 8),
               child: Align(
                 alignment: Alignment.centerLeft,
-                child: Text(
-                  'No conversations',
-                  style: textTheme.labelSmall?.copyWith(
-                    color: colorScheme.onSurfaceVariant.withAlpha(150),
-                  ),
-                ),
+                // Chưa tải xong danh sách thì hiện đang tải, không hiện "trống" giả
+                child: _isLoading
+                    ? Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const ThrottledSpinner(size: 10, strokeWidth: 1.6),
+                          const SizedBox(width: 6),
+                          Text(
+                            'Đang tải conversation…',
+                            style: textTheme.labelSmall?.copyWith(
+                              color: colorScheme.onSurfaceVariant.withAlpha(150),
+                            ),
+                          ),
+                        ],
+                      )
+                    : Text(
+                        'Chưa có conversation',
+                        style: textTheme.labelSmall?.copyWith(
+                          color: colorScheme.onSurfaceVariant.withAlpha(150),
+                        ),
+                      ),
               ),
             )
           else ...[
@@ -3680,7 +4097,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
               final bool hasOverflow = totalSessions > 5;
               final bool isExpanded =
                   _expandedProjects.contains(project.name) ||
-                      _searchQuery.isNotEmpty;
+                  _searchQuery.isNotEmpty;
               final visibleSessions = (isExpanded || !hasOverflow)
                   ? projectSessions
                   : projectSessions.take(5).toList();
@@ -3775,7 +4192,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   }) {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
-    final isRunning = !session.isInterrupted &&
+    final isRunning =
+        !session.isInterrupted &&
         (session.status == AgentStatus.running ||
             _activeStreams[session.id]?.isRunning == true);
 
@@ -3838,11 +4256,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                   size: 13,
                   color: session.source == 'claude-cli'
                       ? (isSelected
-                          ? context.status.warning
-                          : context.status.warning.withAlpha(170))
+                            ? context.status.warning
+                            : context.status.warning.withAlpha(170))
                       : (isSelected
-                          ? context.scheme.primary
-                          : context.scheme.primary.withAlpha(170)),
+                            ? context.scheme.primary
+                            : context.scheme.primary.withAlpha(170)),
                 ),
                 const SizedBox(width: 8),
               ] else ...[
@@ -3851,11 +4269,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                   size: 13,
                   color: session.source == 'claude-cli'
                       ? (isSelected
-                          ? context.status.warning
-                          : context.status.warning.withAlpha(170))
+                            ? context.status.warning
+                            : context.status.warning.withAlpha(170))
                       : (isSelected
-                          ? context.scheme.primary
-                          : context.scheme.primary.withAlpha(170)),
+                            ? context.scheme.primary
+                            : context.scheme.primary.withAlpha(170)),
                 ),
                 const SizedBox(width: 8),
               ],

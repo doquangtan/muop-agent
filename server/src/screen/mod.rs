@@ -88,9 +88,23 @@ impl ScreenManager {
     }
 
     /// Gọi một lần khi server khởi động: trên macOS yêu cầu quyền Ghi màn hình ngay (máy chủ chạy nền)
-    pub fn init(&self) {
+    pub fn init(self: &Arc<Self>) {
         if crate::infra::platform::IS_MACOS {
             mac::prompt_screen_access_at_startup();
+            if !mac::screen_access_granted() {
+                self.watch_screen_access();
+            }
+            // Máy chủ vừa được khởi động lại do luồng quay lỗi (xem `start_mac`): bật lại quay
+            if mac::take_resume_request() {
+                if let Some(rt) = self.rt.clone() {
+                    let this = self.clone();
+                    rt.spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        tracing::info!("📺 Tự bật lại quay màn hình sau khi máy chủ khởi động lại");
+                        this.start().await;
+                    });
+                }
+            }
         }
     }
 
@@ -102,6 +116,31 @@ impl ScreenManager {
     pub fn is_active(&self) -> bool {
         let s = self.status();
         s.streaming || s.starting
+    }
+
+    /// Khi chưa có quyền Ghi màn hình: theo dõi tới khi người dùng cấp quyền rồi tự khởi động lại máy chủ
+    /// (macOS hay không cho máy chủ chạy nền nhận quyền mới ngay; "Quit & Reopen" của hệ thống chỉ nhắm
+    /// tới helper menu bar, không khởi động lại máy chủ). Chỉ chạy một watcher, tối đa 20 phút.
+    fn watch_screen_access(self: &Arc<Self>) {
+        static WATCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if WATCHING.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(rt) = self.rt.clone() else {
+            WATCHING.store(false, Ordering::SeqCst);
+            return;
+        };
+        rt.spawn(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20 * 60);
+            while tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                if mac::probe_access_in_child().await {
+                    tracing::info!("📺 Đã cấp quyền Ghi màn hình: tự khởi động lại máy chủ");
+                    mac::heal_via_launchd("đã cấp quyền Ghi màn hình", true);
+                    return;
+                }
+            }
+        });
     }
 
     /// Bật nếu đang tắt, tắt nếu đang bật. Gọi được từ bất kỳ thread nào.
@@ -176,14 +215,26 @@ impl ScreenManager {
             manager.capture_ended(generation).await;
         });
 
-        // ffmpeg chết ngay (thiếu quyền, thiết bị sai...) thì báo lỗi thay vì báo đang quay
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        if let Ok(Some(_)) = child.try_wait() {
+        // Phải có khung mới thì mới báo đang quay. ffmpeg chết, hoặc chạy mà không có khung
+        // (thiết bị chụp lỗi) thì báo lỗi và tự khởi động lại máy chủ qua launchctl.
+        // Khung được xóa mỗi lần dừng, nên khung đầu tiên sau khi bật có seq > 0
+        if let Err(reason) = wait_first_frame(&mut child, &self.frames).await {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
             reader.abort();
             self.frames.clear();
+            let granted = mac::screen_access_granted();
+            let healing = granted && mac::heal_via_launchd(&reason, false);
+            let message = if !granted {
+                mac::PERMISSION_MSG.to_string()
+            } else if healing {
+                format!("{reason}. Đang tự khởi động lại máy chủ để sửa; chờ vài giây rồi bật lại")
+            } else {
+                format!("{reason} (xem log server)")
+            };
             self.update_status(|s| {
                 s.starting = false;
-                s.error = format!("{} (xem log server)", mac::PERMISSION_MSG);
+                s.error = message;
             });
             return;
         }
@@ -348,6 +399,29 @@ impl ScreenManager {
             s.viewer_url.clear();
             s.error = "Luồng quay màn hình đã dừng bất ngờ".into();
         });
+    }
+}
+
+/// Chờ khung đầu tiên sau khi bật. Lỗi nếu ffmpeg thoát hoặc quá `mac::FIRST_FRAME_TIMEOUT`.
+async fn wait_first_frame(child: &mut Child, frames: &frames::FrameHub) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + mac::FIRST_FRAME_TIMEOUT;
+    loop {
+        if frames
+            .wait_newer(0, Duration::from_millis(200))
+            .await
+            .is_some()
+        {
+            return Ok(());
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            return Err("ffmpeg dừng ngay sau khi bật".into());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "Không nhận được khung hình từ ffmpeg sau {} giây",
+                mac::FIRST_FRAME_TIMEOUT.as_secs()
+            ));
+        }
     }
 }
 

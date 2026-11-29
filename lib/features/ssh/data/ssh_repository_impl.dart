@@ -12,8 +12,11 @@ import 'package:muop_agent/features/ssh/domain/ssh_repository.dart';
 Future<dynamic> _timed(String event, Future<dynamic> ack) {
   final sw = Stopwatch()..start();
   debugPrint('[SSH_CLIENT] ${DateTime.now().toIso8601String()} gửi $event');
-  return ack.whenComplete(() => debugPrint(
-      '[SSH_CLIENT] ${DateTime.now().toIso8601String()} ack $event sau ${sw.elapsedMilliseconds}ms'));
+  return ack.whenComplete(
+    () => debugPrint(
+      '[SSH_CLIENT] ${DateTime.now().toIso8601String()} ack $event sau ${sw.elapsedMilliseconds}ms',
+    ),
+  );
 }
 
 class SshRepositoryImpl implements SshRepository {
@@ -23,19 +26,23 @@ class SshRepositoryImpl implements SshRepository {
       if (_sshDataController.isClosed || data is! Map) return;
       try {
         final map = Map<String, dynamic>.from(data);
-        _sshDataController.add(SshTerminalData(
-          sessionId: '${map['sessionId'] ?? ''}',
-          bytes: base64Decode('${map['data'] ?? ''}'),
-        ));
+        _sshDataController.add(
+          SshTerminalData(
+            sessionId: '${map['sessionId'] ?? ''}',
+            bytes: base64Decode('${map['data'] ?? ''}'),
+          ),
+        );
       } catch (_) {}
     });
     _gateway.on('ssh:closed').listen((data) {
       if (_sshClosedController.isClosed || data is! Map) return;
       final map = Map<String, dynamic>.from(data);
-      _sshClosedController.add(SshTerminalClosed(
-        sessionId: '${map['sessionId'] ?? ''}',
-        exitCode: (map['exitCode'] as num?)?.toInt(),
-      ));
+      _sshClosedController.add(
+        SshTerminalClosed(
+          sessionId: '${map['sessionId'] ?? ''}',
+          exitCode: (map['exitCode'] as num?)?.toInt(),
+        ),
+      );
     });
     _gateway.on('ssh:password:request').listen((data) {
       if (_passwordRequestController.isClosed || data is! Map) return;
@@ -43,6 +50,32 @@ class SshRepositoryImpl implements SshRepository {
         SshPasswordRequest.fromJson(Map<String, dynamic>.from(data)),
       );
     });
+  }
+
+  /// Gửi lệnh SSH và chờ ack. Nếu ack không về trong [sshFirstAckTimeout] thì socket đã chết nhưng app chưa
+  /// biết (server không nhận được lệnh): kết nối lại socket rồi gửi lại đúng một lần.
+  Future<dynamic> _ackWithRetry(String event, Map<String, dynamic> data) async {
+    try {
+      return await _timed(
+        event,
+        _gateway.emitWithAck(event, data),
+      ).timeout(sshFirstAckTimeout);
+    } on TimeoutException {
+      debugPrint(
+        '[SSH_CLIENT] $event không có ack, kết nối lại socket rồi thử lại',
+      );
+      final reconnected = await _gateway.forceReconnect();
+      if (!reconnected) {
+        throw TimeoutException(
+          'Không kết nối lại được tới server',
+          sshAckTimeout,
+        );
+      }
+      return _timed(
+        event,
+        _gateway.emitWithAck(event, data),
+      ).timeout(sshAckTimeout);
+    }
   }
 
   final StreamController<SshTerminalData> _sshDataController =
@@ -173,11 +206,11 @@ class SshRepositoryImpl implements SshRepository {
       );
     }
     try {
-      final ack = await _timed('ssh:open', _gateway.emitWithAck('ssh:open', {
+      final ack = await _ackWithRetry('ssh:open', {
         'hostId': hostId,
         'cols': cols,
         'rows': rows,
-      })).timeout(sshAckTimeout);
+      });
       final map = Map<String, dynamic>.from(
         (ack is List ? ack.first : ack) as Map,
       );
@@ -227,10 +260,7 @@ class SshRepositoryImpl implements SshRepository {
       );
     }
     try {
-      final ack = await _timed(
-        'ssh:attach',
-        _gateway.emitWithAck('ssh:attach', {'sessionId': sessionId}),
-      ).timeout(sshAckTimeout);
+      final ack = await _ackWithRetry('ssh:attach', {'sessionId': sessionId});
       final map = Map<String, dynamic>.from(
         (ack is List ? ack.first : ack) as Map,
       );
@@ -275,11 +305,13 @@ class SshRepositoryImpl implements SshRepository {
   }) async {
     if (!_gateway.connected) return 'Chưa kết nối tới server';
     try {
-      final ack = await _gateway.emitWithAck('ssh:password', {
-        'sessionId': sessionId,
-        'password': password,
-        'savePassword': save,
-      }).timeout(sshAckTimeout);
+      final ack = await _gateway
+          .emitWithAck('ssh:password', {
+            'sessionId': sessionId,
+            'password': password,
+            'savePassword': save,
+          })
+          .timeout(sshAckTimeout);
       final map = Map<String, dynamic>.from(
         (ack is List ? ack.first : ack) as Map,
       );

@@ -5,7 +5,9 @@
 //! app bundle `Muop Agents Server.app` (bundle id `vn.muop.agent-server`) để macOS hiện đúng mục này trong
 //! System Settings; máy chủ chạy nền nên không thể tự thêm vào danh sách, phải yêu cầu quyền khi khởi động.
 
+use std::path::PathBuf;
 use std::process::Stdio;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::{Child, ChildStdout, Command};
 
 use super::capture::{MAX_FPS, TARGET_HEIGHT};
@@ -118,6 +120,131 @@ pub fn prompt_screen_access_at_startup() {
     }
 }
 
+/// Nhãn LaunchAgent của máy chủ trên macOS (`packaging/macos`, `vn.muop.agent-server`)
+pub const LAUNCH_LABEL: &str = "vn.muop.agent-server";
+/// Thời gian chờ khung đầu tiên sau khi bật ffmpeg
+pub const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(8);
+/// Khoảng tối thiểu giữa hai lần tự khởi động lại qua launchctl (tránh vòng lặp khi lỗi không tự hết)
+const HEAL_COOLDOWN_SECS: u64 = 600;
+/// Sau khi tự khởi động lại, máy chủ mới chỉ tự bật lại quay nếu mốc này còn mới
+const RESUME_WINDOW_SECS: u64 = 120;
+const HEAL_MARK: &str = "screen-heal-at";
+const RESUME_MARK: &str = "screen-resume-at";
+
+/// Dòng `ps -axo pid=,ppid=,command=` là ffmpeg chụp màn hình còn sót từ một máy chủ đã thoát
+/// (PPID = 1 sau khi cha chết). Trả về pid cần dừng. Hàm thuần để kiểm thử.
+pub fn orphan_capture_pid(line: &str) -> Option<String> {
+    let mut parts = line.split_whitespace();
+    let pid = parts.next()?;
+    let ppid = parts.next()?;
+    let cmd = parts.collect::<Vec<_>>().join(" ");
+    let is_capture = cmd.contains("ffmpeg")
+        && cmd.contains("avfoundation")
+        && cmd.contains("-capture_cursor 1 -i");
+    (ppid == "1" && is_capture).then(|| pid.to_string())
+}
+
+/// Dừng ffmpeg chụp màn hình mồ côi. Máy chủ bị SIGKILL (ví dụ `launchctl kickstart -k`) không dừng được
+/// con của mình, và ffmpeg còn sót sẽ chiếm thiết bị chụp: luồng mới chỉ ra khung đen hoặc không có khung.
+pub fn kill_orphan_captures() {
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-axo", "pid=,ppid=,command="])
+        .output()
+    else {
+        return;
+    };
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(pid) = orphan_capture_pid(line) {
+            tracing::warn!("📺 Dừng ffmpeg chụp màn hình còn sót (pid {pid})");
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &pid])
+                .status();
+        }
+    }
+}
+
+/// Máy chủ đang chạy dưới LaunchAgent (launchd đặt `XPC_SERVICE_NAME`)?
+pub fn under_launch_agent() -> bool {
+    std::env::var("XPC_SERVICE_NAME").is_ok_and(|v| v == LAUNCH_LABEL)
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn read_mark(path: &PathBuf) -> Option<u64> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// Khi luồng quay lỗi (ffmpeg chết, không có khung): khởi động lại máy chủ qua launchctl để làm mới
+/// quyền và thiết bị chụp. Chỉ khi chạy dưới LaunchAgent và chưa thử trong `HEAL_COOLDOWN_SECS`.
+/// Ghi mốc để máy chủ mới tự bật lại quay. Trả về true nếu đã gọi launchctl.
+pub fn heal_via_launchd(reason: &str, force: bool) -> bool {
+    if !crate::infra::platform::IS_MACOS || !under_launch_agent() {
+        return false;
+    }
+    let dir = crate::infra::paths::app_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let heal = dir.join(HEAL_MARK);
+    let now = now_secs();
+    if !force && read_mark(&heal).is_some_and(|t| now.saturating_sub(t) < HEAL_COOLDOWN_SECS) {
+        tracing::warn!("📺 {reason}; đã tự khởi động lại gần đây, không thử lại");
+        return false;
+    }
+    let _ = std::fs::write(&heal, now.to_string());
+    let _ = std::fs::write(dir.join(RESUME_MARK), now.to_string());
+    let target = format!("gui/{}/{LAUNCH_LABEL}", unsafe { libc::getuid() });
+    tracing::warn!("📺 {reason}; tự khởi động lại máy chủ: launchctl kickstart -k {target}");
+    // Không chờ: kickstart -k sẽ dừng chính tiến trình này
+    match std::process::Command::new("/bin/launchctl")
+        .args(["kickstart", "-k", &target])
+        .spawn()
+    {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::error!("Không chạy được launchctl: {e}");
+            false
+        }
+    }
+}
+
+/// Kiểm tra quyền Ghi màn hình bằng một tiến trình con (cùng binary, cờ `--probe-screen-access`).
+/// Tiến trình mới đọc quyền hiện tại, không bị giữ trạng thái cũ sau khi người dùng vừa bật quyền.
+pub async fn probe_access_in_child() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    matches!(
+        Command::new(exe)
+            .arg("--probe-screen-access")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await,
+        Ok(s) if s.success()
+    )
+}
+
+/// Máy chủ vừa được khởi động lại do luồng quay lỗi: có nên tự bật lại quay không. Xóa mốc khi dùng.
+pub fn take_resume_request() -> bool {
+    let path = crate::infra::paths::app_data_dir().join(RESUME_MARK);
+    let fresh = read_mark(&path).is_some_and(|t| now_secs().saturating_sub(t) < RESUME_WINDOW_SECS);
+    let _ = std::fs::remove_file(&path);
+    fresh
+}
+
+/// Đường dẫn bản web đóng trong app bundle, suy từ binary: `<App>.app/Contents/MacOS/<bin>` →
+/// `<App>.app/Contents/Resources/web`. Trả None nếu không có `index.html`.
+pub fn bundled_web_dir(exe: &std::path::Path) -> Option<PathBuf> {
+    let contents = exe.parent()?.parent()?;
+    let dir = contents.join("Resources").join("web");
+    dir.join("index.html").is_file().then_some(dir)
+}
+
 /// Lấy chỉ số màn hình đầu tiên từ ffmpeg (danh sách thiết bị được in ra stderr)
 async fn find_screen(ffmpeg: &str) -> Result<u32, String> {
     let out = Command::new(ffmpeg)
@@ -148,6 +275,7 @@ pub async fn start() -> Result<(Child, ChildStdout), String> {
         open_screen_recording_settings();
         return Err(PERMISSION_MSG.into());
     }
+    kill_orphan_captures();
     let screen = find_screen(&ffmpeg).await?;
     let mut child = Command::new(&ffmpeg)
         .args(ffmpeg_args(screen, OUTPUT_HEIGHT))
@@ -208,5 +336,34 @@ mod tests {
         assert!(args.contains(&"image2pipe".to_string()));
         assert_eq!(args.last().map(String::as_str), Some("pipe:1"));
         assert!(!args.iter().any(|a| a.contains("264") || a == "rtp"));
+    }
+
+    #[test]
+    fn orphan_capture_detects_only_stale_avfoundation_ffmpeg() {
+        let stale = "  8990     1 /opt/homebrew/bin/ffmpeg -hide_banner -f avfoundation -framerate 30 -capture_cursor 1 -i 0:none -an";
+        assert_eq!(orphan_capture_pid(stale).as_deref(), Some("8990"));
+        // Con của máy chủ đang chạy (PPID khác 1) không bị dừng
+        let live =
+            "65335 62674 /opt/homebrew/bin/ffmpeg -f avfoundation -capture_cursor 1 -i 0:none";
+        assert_eq!(orphan_capture_pid(live), None);
+        // Tiến trình không phải chụp màn hình
+        assert_eq!(
+            orphan_capture_pid("1234 1 /usr/bin/ffmpeg -i in.mp4 out.mp4"),
+            None
+        );
+    }
+
+    #[test]
+    fn bundled_web_dir_is_found_next_to_app_binary() {
+        let base = std::env::temp_dir().join(format!("muop-bundle-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let exe = base.join("App.app/Contents/MacOS/muop-agent-server");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        assert_eq!(bundled_web_dir(&exe), None);
+        let web = base.join("App.app/Contents/Resources/web");
+        std::fs::create_dir_all(&web).unwrap();
+        std::fs::write(web.join("index.html"), "<html/>").unwrap();
+        assert_eq!(bundled_web_dir(&exe), Some(web));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

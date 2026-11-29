@@ -1,6 +1,34 @@
 part of '../chat_canvas_view.dart';
 
 extension _CanvasExtDock on _ChatCanvasViewState {
+  /// Quyết định chờ xác nhận của conversation đang mở (null nếu không có)
+  RetryDecision? _currentRetryDecision() {
+    final sid = widget.session?.id;
+    if (sid == null) return null;
+    for (final d in widget.pendingRetryDecisions) {
+      if (d.conversationId == sid) return d;
+    }
+    return null;
+  }
+
+  /// Hẹn gửi lại quyết định của conversation đang mở (từ thẻ trong thanh ghim)
+  Future<void> _confirmRetryDecision(bool autoRetry) async {
+    final confirm = widget.onConfirmRetryDecision;
+    if (confirm == null) return;
+    final result = await confirm(autoRetry);
+    if (!mounted || result.ok) return;
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(
+        content: Text(result.message),
+        backgroundColor: context.scheme.error,
+      ),
+    );
+  }
+
+  Future<void> _dismissRetryDecision() async {
+    await widget.onDismissRetryDecision?.call();
+  }
+
   /// Thanh ghim nổi phía trên (ngay dưới Header, giống Pinned Message của Telegram):
   /// - Kế hoạch chờ duyệt / Câu hỏi Claude / Retry / Cảnh báo gián đoạn / Git push
   /// - Hoặc thanh tóm tắt task đang chạy / số tệp đã cập nhật
@@ -18,13 +46,6 @@ extension _CanvasExtDock on _ChatCanvasViewState {
         widget.onRespondClaudeInteraction != null &&
         claudeInteraction.conversationId == widget.session?.id &&
         !isTurnRunning;
-
-    final retry = widget.pendingRetry;
-    final retryCancel = widget.onCancelRetry;
-    final showRetry =
-        retry != null &&
-        retryCancel != null &&
-        retry.conversationId == widget.session?.id;
 
     final gitSync =
         widget.session?.gitSyncStatus ??
@@ -49,6 +70,88 @@ extension _CanvasExtDock on _ChatCanvasViewState {
             widget.session!.status == AgentStatus.interrupted);
 
     final taskPanel = _buildTaskRunningPanel(context, isMobile, isTurnRunning);
+    final retryDecision = _currentRetryDecision();
+    final retry = widget.pendingRetry;
+    final retryCancel = widget.onCancelRetry;
+    // Đếm ngược (gửi lại và hẹn giờ) đặt chung ở thanh ghim, không nằm trong composer,
+    // để luôn hiện kể cả khi khung nhập đang thu gọn lúc lượt chạy
+    final sid = widget.session?.id;
+    final showRetry =
+        retry != null && retryCancel != null && retry.conversationId == sid;
+    final schedules = sid == null
+        ? const <ScheduledSend>[]
+        : widget.pendingSchedules
+              .where((s) => s.conversationId == sid)
+              .toList();
+
+    // Khu vực lịch gửi lại: thẻ quyết định ↔ đếm ngược ↔ trống. Đổi trạng thái có animation,
+    // không đổi chỗ: thẻ quyết định biến thành đếm ngược ngay tại vị trí đó.
+    final decisionBusy = widget.decisionBusyConversationIds.contains(sid);
+    final String retryPhase = showRetry
+        ? 'countdown-${retry.conversationId}-${retry.attempt}'
+        : retryDecision != null
+        ? 'decision-${retryDecision.key}'
+        : 'none';
+    final Widget retryWidget = showRetry
+        ? Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: PendingSendStrip(
+              icon: Icons.hourglass_top_rounded,
+              title: retry.sending
+                  ? 'Đang gửi lại tin nhắn'
+                  : 'Đã chạm giới hạn · tự gửi lại',
+              subtitle: [
+                'lần ${retry.attempt}/${retry.maxAttempts}',
+                if (!retry.sending) retryWaitLine(retry),
+              ].where((e) => e.isNotEmpty).join(' · '),
+              retryAt: retry.retryAt,
+              startedAt: retry.startedAt,
+              accent: context.status.warning,
+              onCancel: retryCancel,
+              onSendNow: widget.onSendRetryNow,
+              isMobile: isMobile,
+              busyLabel: retry.sending
+                  ? 'Đang gửi lại…'
+                  : widget.cancellingRetryConversationIds.contains(
+                      retry.conversationId,
+                    )
+                  ? 'Đang hủy lịch…'
+                  : null,
+            ),
+          )
+        : retryDecision != null
+        ? Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: RetryDecisionCard(
+              decision: retryDecision,
+              onConfirm: _confirmRetryDecision,
+              onDismiss: _dismissRetryDecision,
+              busy: decisionBusy,
+            ),
+          )
+        : const SizedBox.shrink();
+    final Widget retryArea = AnimatedSize(
+      duration: const Duration(milliseconds: 260),
+      curve: Curves.easeOutCubic,
+      alignment: Alignment.topCenter,
+      child: AnimatedSwitcher(
+        duration: const Duration(milliseconds: 260),
+        switchInCurve: Curves.easeOutCubic,
+        switchOutCurve: Curves.easeInCubic,
+        transitionBuilder: (child, anim) => FadeTransition(
+          opacity: anim,
+          child: SizeTransition(
+            sizeFactor: anim,
+            alignment: Alignment.topCenter,
+            child: child,
+          ),
+        ),
+        child: KeyedSubtree(
+          key: ValueKey(retryPhase),
+          child: retryWidget,
+        ),
+      ),
+    );
 
     final children = <Widget>[
       if (pendingPlans.isNotEmpty)
@@ -57,13 +160,37 @@ extension _CanvasExtDock on _ChatCanvasViewState {
             padding: const EdgeInsets.only(bottom: 6),
             child: _buildPlanBanner(context, plan),
           ),
-      if (showRetry)
+      retryArea,
+      // Đang đặt lịch: chờ máy chủ trả lời, hiện ngay để người dùng thấy đang xử lý
+      if (widget.schedulingInFlight)
         Padding(
           padding: const EdgeInsets.only(bottom: 6),
-          child: RetryBanner(
-            retry: retry,
-            onCancel: retryCancel,
+          child: PendingSendStrip(
+            icon: Icons.schedule_send_rounded,
+            title: 'Đang đặt lịch hẹn',
+            subtitle: '',
+            retryAt: DateTime.now(),
+            accent: context.scheme.primary,
+            onCancel: () async {},
             isMobile: isMobile,
+            busyLabel: 'Đang gửi lên máy chủ…',
+          ),
+        ),
+      for (final schedule in schedules)
+        Padding(
+          padding: const EdgeInsets.only(bottom: 6),
+          child: PendingSendStrip(
+            icon: Icons.schedule_send_rounded,
+            title: 'Hẹn gửi lúc ${formatScheduleTime(schedule.runAt)}',
+            subtitle: schedule.prompt.replaceAll('\n', ' '),
+            retryAt: schedule.runAt,
+            startedAt: schedule.createdAt,
+            accent: context.scheme.primary,
+            onCancel: () => _cancelSchedule(schedule),
+            isMobile: isMobile,
+            busyLabel: widget.cancellingScheduleIds.contains(schedule.id)
+                ? 'Đang hủy lịch…'
+                : null,
           ),
         ),
       if (showClaudeInteraction)
@@ -137,12 +264,8 @@ extension _CanvasExtDock on _ChatCanvasViewState {
               Align(
                 alignment: Alignment.centerRight,
                 child: TextButton.icon(
-                  onPressed: () =>
-                      _applyState(() => _composerRevealed = false),
-                  icon: const Icon(
-                    Icons.keyboard_arrow_down_rounded,
-                    size: 16,
-                  ),
+                  onPressed: () => _applyState(() => _composerRevealed = false),
+                  icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 16),
                   label: const Text('Ẩn khung chat'),
                   style: TextButton.styleFrom(
                     visualDensity: VisualDensity.compact,
@@ -530,7 +653,10 @@ extension _CanvasExtDock on _ChatCanvasViewState {
                     ? SizedBox(
                         width: 13,
                         height: 13,
-                        child: ThrottledSpinner(strokeWidth: 2, color: context.scheme.onPrimary),
+                        child: ThrottledSpinner(
+                          strokeWidth: 2,
+                          color: context.scheme.onPrimary,
+                        ),
                       )
                     : const Icon(Icons.cloud_upload_rounded, size: 14),
                 label: Text(

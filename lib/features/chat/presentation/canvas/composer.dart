@@ -5,10 +5,37 @@ const int _kMaxComposerImages = 6;
 const int _kMaxComposerImageBytes = 20 * 1024 * 1024;
 
 extension _CanvasExtComposer on _ChatCanvasViewState {
+  /// Lý do khóa khung chat: peer mất kết nối, lịch gửi lại (retry) đang đếm ngược,
+  /// hoặc conversation đang có tin hẹn giờ chờ gửi. Null nếu được nhắn bình thường.
+  /// Hủy (hoặc gửi ngay, hoặc tin đã gửi) thì khung mở lại.
+  String? _composerBlockReason() {
+    final peer = widget.blockedReason;
+    if (peer != null) return peer;
+    final sid = widget.session?.id;
+    if (sid == null || sid.isEmpty) return null;
+    final retry = widget.pendingRetry;
+    if (retry != null && retry.conversationId == sid) {
+      if (retry.sending) return 'Đang gửi lại tin nhắn, vui lòng chờ.';
+      return 'Đang chờ tự gửi lại lúc ${formatScheduleTime(retry.retryAt)}. '
+          'Hủy hoặc gửi ngay để nhắn tiếp.';
+    }
+    final pending = widget.pendingSchedules
+        .where((s) => s.conversationId == sid)
+        .toList();
+    if (pending.isEmpty) return null;
+    final first = pending.reduce((a, b) => a.runAt.isBefore(b.runAt) ? a : b);
+    return 'Đang hẹn giờ gửi lúc ${formatScheduleTime(first.runAt)}. '
+        'Hủy hẹn giờ để nhắn tiếp.';
+  }
+
+  /// Khung chat đang bị khóa vì đếm ngược (không phải peer mất kết nối)
+  bool get _composerLockedByCountdown =>
+      widget.blockedReason == null && _composerBlockReason() != null;
+
   void _handleSend() {
     final text = _promptController.text.trim();
     final images = _pendingImages;
-    final blocked = widget.blockedReason;
+    final blocked = _composerBlockReason();
     if (blocked != null) {
       // Khung chat bị khóa: giữ nguyên nội dung đang soạn, chỉ báo lý do
       _showComposerNotice(blocked);
@@ -26,10 +53,62 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     });
   }
 
+  /// Lý do không thể hẹn giờ với nội dung hiện tại; null nếu được phép
+  String? _scheduleBlockReason(String text) {
+    final blocked = _composerBlockReason();
+    if (blocked != null) return blocked;
+    if (widget.onScheduleSend == null) {
+      return 'Mở một conversation trước khi hẹn giờ gửi';
+    }
+    if (text.isEmpty) return 'Nhập nội dung trước khi hẹn giờ gửi';
+    if (_pendingImages.isNotEmpty) {
+      return 'Hẹn giờ chưa hỗ trợ ảnh đính kèm: bỏ ảnh hoặc gửi ngay';
+    }
+    return null;
+  }
+
+  /// Mở bảng chọn giờ. 0 giây thì gửi ngay như nút gửi thường; có giờ thì đặt lịch và xóa ô nhập.
+  Future<void> _openScheduleSheet() async {
+    final text = _promptController.text.trim();
+    final reason = _scheduleBlockReason(text);
+    if (reason != null) {
+      _showComposerNotice(reason);
+      return;
+    }
+    final seconds = await showScheduleSendSheet(context: context);
+    if (!mounted || seconds == null) return;
+    if (seconds == 0) {
+      _handleSend();
+      return;
+    }
+    final schedule = widget.onScheduleSend;
+    if (schedule == null) return;
+    // Giữ nguyên nội dung cho tới khi máy chủ xác nhận; trong lúc chờ thanh ghim hiện "đang đặt lịch"
+    final result = await schedule(text, seconds);
+    if (!mounted) return;
+    if (result.ok) {
+      // Chỉ xóa nếu người dùng chưa gõ thêm gì trong lúc chờ
+      if (_promptController.text.trim() == text) _promptController.clear();
+      _applyState(() => _composerRevealed = false);
+    } else {
+      _showComposerNotice(result.message);
+    }
+  }
+
+  Future<void> _cancelSchedule(ScheduledSend schedule) async {
+    final cancel = widget.onCancelSchedule;
+    if (cancel == null) return;
+    final ok = await cancel(schedule.id);
+    // Hủy xong mới trả nội dung lại ô nhập (nếu đang trống). Lỗi do dashboard báo.
+    if (!mounted || !ok) return;
+    if (_promptController.text.trim().isEmpty) {
+      _promptController.text = schedule.prompt;
+    }
+  }
+
   void _showComposerNotice(String message) {
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(content: Text(message)),
-    );
+    ScaffoldMessenger.maybeOf(context)
+        ?.showSnackBar(SnackBar(content: Text(message)));
   }
 
   /// Chọn ảnh từ máy (desktop: hộp thoại file; Android: trình chọn file/ảnh của hệ thống)
@@ -240,23 +319,49 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (widget.blockedReason != null)
-          Padding(
+        // Banner khóa khung chat xuất hiện/biến mất có animation, không giật
+        AnimatedSize(
+          duration: const Duration(milliseconds: 240),
+          curve: Curves.easeOutCubic,
+          alignment: Alignment.topCenter,
+          child: AnimatedSwitcher(
+            duration: const Duration(milliseconds: 240),
+            transitionBuilder: (child, anim) =>
+                FadeTransition(opacity: anim, child: child),
+            child: switch (_composerBlockReason()) {
+              final reason? => Padding(
+            key: ValueKey('lock-$reason'),
             padding: const EdgeInsets.fromLTRB(10, 4, 10, 4),
             child: Row(
               children: [
-                Icon(Icons.cloud_off_rounded, size: 16, color: colorScheme.error),
+                Icon(
+                  _composerLockedByCountdown
+                      ? Icons.schedule_send_rounded
+                      : Icons.cloud_off_rounded,
+                  size: 16,
+                  color: _composerLockedByCountdown
+                      ? colorScheme.primary
+                      : colorScheme.error,
+                ),
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(
-                    widget.blockedReason!,
+                    reason,
                     key: const Key('composer-blocked'),
-                    style: textTheme.bodySmall?.copyWith(color: colorScheme.error),
+                    style: textTheme.bodySmall?.copyWith(
+                      color: _composerLockedByCountdown
+                          ? colorScheme.onSurfaceVariant
+                          : colorScheme.error,
+                    ),
                   ),
                 ),
               ],
             ),
           ),
+              null => const SizedBox.shrink(key: ValueKey('unlocked')),
+            },
+          ),
+        ),
         if (_pendingImages.isNotEmpty)
           Padding(
             padding: const EdgeInsets.only(bottom: 6),
@@ -269,7 +374,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
               key: const Key('composer-text-field'),
               controller: _promptController,
               focusNode: _inputFocusNode,
-              enabled: widget.blockedReason == null,
+              enabled: _composerBlockReason() == null,
               minLines: 1,
               maxLines: 5,
               keyboardType: TextInputType.multiline,
@@ -318,7 +423,9 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                       // Nút Slash commands & Skills
                       _compactFieldIconButton(
                         tooltip: 'Lệnh / & Kỹ năng',
-                        onPressed: () => _showSlashCommandsPicker(context),
+                        onPressed: _composerBlockReason() != null
+                            ? null
+                            : () => _showSlashCommandsPicker(context),
                         icon: Icon(
                           Icons.terminal_rounded,
                           size: 18,
@@ -349,12 +456,26 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
+                      _compactFieldIconButton(
+                        tooltip: 'Hẹn giờ gửi',
+                        onPressed: _composerBlockReason() != null
+                            ? null
+                            : _openScheduleSheet,
+                        icon: Icon(
+                          Icons.schedule_send_rounded,
+                          size: 18,
+                          color: colorScheme.onSurfaceVariant,
+                        ),
+                      ),
                       // Nút đính kèm ảnh nằm trong TextField
                       _compactFieldIconButton(
                         tooltip: _pendingImages.isEmpty
                             ? 'Đính kèm ảnh'
                             : 'Đính kèm ảnh (${_pendingImages.length})',
-                        onPressed: widget.isSending ? null : _pickComposerImages,
+                        onPressed:
+                            widget.isSending || _composerBlockReason() != null
+                            ? null
+                            : _pickComposerImages,
                         icon: Badge(
                           isLabelVisible: _pendingImages.isNotEmpty,
                           label: Text('${_pendingImages.length}'),
@@ -386,7 +507,9 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                       else
                         IconButton.filled(
                           tooltip: 'Gửi tin nhắn (Enter)',
-                          onPressed: _handleSend,
+                          onPressed: _composerBlockReason() != null
+                              ? null
+                              : _handleSend,
                           style: IconButton.styleFrom(
                             backgroundColor: colorScheme.primary,
                             foregroundColor: colorScheme.onPrimary,
@@ -396,7 +519,10 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                             padding: EdgeInsets.zero,
                             tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                           ),
-                          icon: const Icon(Icons.arrow_upward_rounded, size: 17),
+                          icon: const Icon(
+                            Icons.arrow_upward_rounded,
+                            size: 17,
+                          ),
                         ),
                     ],
                   ),
@@ -415,6 +541,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     String activeProjectName,
   ) {
     return PopupMenuButton<dynamic>(
+      enabled: _composerBlockReason() == null,
       tooltip: 'Chọn Project Workspace',
       onSelected: (val) {
         if (val is ProjectWorkspace) {
@@ -493,6 +620,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
         ? widget.selectedProject!.availableAgents
         : widget.availableAgents;
     return PopupMenuButton<String>(
+      enabled: _composerBlockReason() == null,
       tooltip: 'Chọn Agent',
       onSelected: widget.onSelectAgent,
       itemBuilder: (ctx) => [
@@ -531,6 +659,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
         ? widget.selectedProject!.availableAgents
         : widget.availableAgents;
     return PopupMenuButton<Object>(
+      enabled: _composerBlockReason() == null,
       tooltip: 'Project ($activeProjectName) • Agent (${widget.selectedAgent})',
       borderRadius: BorderRadius.circular(16),
       child: SizedBox(

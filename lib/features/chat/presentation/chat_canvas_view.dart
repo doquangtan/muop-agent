@@ -22,7 +22,9 @@ import 'package:muop_agent/features/interactions/domain/interaction_entities.dar
 import 'package:muop_agent/features/interactions/presentation/interaction_dialogs.dart';
 import 'package:muop_agent/features/interactions/presentation/interaction_widgets.dart';
 import 'package:muop_agent/features/interactions/presentation/rate_retry_widgets.dart';
+import 'package:muop_agent/features/interactions/presentation/retry_decision_card.dart';
 import 'package:muop_agent/features/interactions/presentation/retry_config_sheet.dart';
+import 'package:muop_agent/features/interactions/presentation/schedule_send_sheet.dart';
 import 'package:muop_agent/features/quota/domain/quota_entities.dart';
 import 'package:muop_agent/features/projects/domain/project_entities.dart';
 import 'package:muop_agent/features/server_files/presentation/server_file_browser_sheet.dart';
@@ -70,6 +72,19 @@ class ChatCanvasView extends StatefulWidget {
     this.lastDownloadedFilePath,
     this.pendingRetry,
     this.onCancelRetry,
+    this.onSendRetryNow,
+    this.pendingSchedules = const [],
+    this.cancellingScheduleIds = const <String>{},
+    this.cancellingRetryConversationIds = const <String>{},
+    this.schedulingInFlight = false,
+    this.decisionBusyConversationIds = const <String>{},
+    this.isDetailLoading = false,
+    this.detailFailed = false,
+    this.onScheduleSend,
+    this.onCancelSchedule,
+    this.pendingRetryDecisions = const [],
+    this.onConfirmRetryDecision,
+    this.onDismissRetryDecision,
     this.onFetchRetryConfig,
     this.onSaveRetryConfig,
     this.pendingClaudeInteraction,
@@ -120,8 +135,10 @@ class ChatCanvasView extends StatefulWidget {
 
   /// Giới hạn context theo model id, dùng để hiển thị mức đã dùng trên chip context
   final Map<String, int> modelContextLimits;
+
   /// Provider của màn chat (`claude` / `agy`); rỗng ở màn chung (hiện cả hai)
   final String quotaScope;
+
   /// Quota theo provider (`agy`, `claude`), lấy từ `/api/quota/<provider>` hoặc `/api/quota`
   final Map<String, QuotaReport> quotaReports;
   final String selectedAgent;
@@ -149,6 +166,7 @@ class ChatCanvasView extends StatefulWidget {
 
   /// Địa chỉ gốc của Rust server (vd. `http://192.168.1.10:8787`), dùng để tải ảnh đính kèm trong lịch sử
   final String serverBaseUrl;
+
   /// Thư mục project gốc do server cấu hình (fallback khi chưa có project được chọn)
   final String workspaceRoot;
 
@@ -162,6 +180,50 @@ class ChatCanvasView extends StatefulWidget {
   /// Lịch tự gửi lại sau rate limit của conversation đang mở (null nếu không có)
   final PendingRetry? pendingRetry;
   final Future<void> Function()? onCancelRetry;
+
+  /// Tin nhắn đã hẹn giờ gửi của mọi conversation (composer chỉ hiện của conversation đang mở)
+  final List<ScheduledSend> pendingSchedules;
+
+  /// Lịch hẹn giờ đang chờ máy chủ xác nhận hủy (hiện trạng thái đang hủy)
+  final Set<String> cancellingScheduleIds;
+
+  /// Conversation có lịch gửi lại đang chờ máy chủ xác nhận hủy
+  final Set<String> cancellingRetryConversationIds;
+
+  /// Đang đặt một lịch hẹn giờ cho conversation này, chờ máy chủ trả lời
+  final bool schedulingInFlight;
+
+  /// Conversation đang gửi yêu cầu hẹn gửi lại / bỏ qua quyết định
+  final Set<String> decisionBusyConversationIds;
+
+  /// Đang tải chi tiết (lịch sử bước) của conversation đang mở
+  final bool isDetailLoading;
+
+  /// Tải chi tiết conversation đang mở bị lỗi
+  final bool detailFailed;
+
+  /// Hẹn giờ gửi `prompt` vào conversation đang mở sau `delaySeconds` giây
+  final Future<({bool ok, String message})> Function(
+    String prompt,
+    int delaySeconds,
+  )?
+  onScheduleSend;
+
+  /// Hủy một tin đã hẹn giờ. Trả về false nếu lịch đã gửi hoặc đã hủy.
+  final Future<bool> Function(String id)? onCancelSchedule;
+
+  /// Lượt bị giới hạn đang chờ người dùng quyết định (auto retry tắt)
+  final List<RetryDecision> pendingRetryDecisions;
+
+  /// Hẹn gửi lại lượt bị giới hạn; `autoRetry` bật tự động cho các lần sau
+  final Future<({bool ok, String message})> Function(bool autoRetry)?
+  onConfirmRetryDecision;
+
+  /// Bỏ qua quyết định chờ xác nhận
+  final Future<void> Function()? onDismissRetryDecision;
+
+  /// Gửi ngay lịch tự gửi lại đang chờ (bỏ qua giờ hẹn). Trả về kết quả và lý do lỗi nếu có.
+  final Future<({bool ok, String message})> Function()? onSendRetryNow;
 
   /// Đọc và lưu cấu hình tự gửi lại của conversation đang mở (nút trên thanh model)
   final Future<ConversationRetryConfig?> Function(String conversationId)?
@@ -507,7 +569,7 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
         flatBlocks.isEmpty
             ? Padding(
                 padding: EdgeInsets.only(left: widget.desktopLeftInset),
-                child: _buildEmptyAntigravityWelcome(context, isMobile),
+                child: _buildEmptyOrLoadingBody(context, isMobile),
               )
             : SelectionArea(
                 child: NotificationListener<ScrollNotification>(
@@ -562,20 +624,21 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
         padding: EdgeInsets.only(left: widget.desktopLeftInset),
         child: RepaintBoundary(
           child: _DockSizeMeasurer(
-          onHeightChanged: (h) {
-            if (mounted && (_topOverlayHeightNotifier.value - h).abs() > 0.5) {
-              _topOverlayHeightNotifier.value = h;
-            }
-          },
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (widget.floatingTopHeader != null) widget.floatingTopHeader!,
-              _buildTopPinnedGlassBar(context, isMobile, isTurnRunning),
-            ],
+            onHeightChanged: (h) {
+              if (mounted &&
+                  (_topOverlayHeightNotifier.value - h).abs() > 0.5) {
+                _topOverlayHeightNotifier.value = h;
+              }
+            },
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (widget.floatingTopHeader != null) widget.floatingTopHeader!,
+                _buildTopPinnedGlassBar(context, isMobile, isTurnRunning),
+              ],
+            ),
           ),
         ),
-      ),
       ),
     );
 
@@ -584,60 +647,65 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
       children: [
         backdropLayer,
         Stack(
-        fit: StackFit.expand,
-        children: [
-          topOverlay,
-          if (flatBlocks.isNotEmpty)
-            ValueListenableBuilder<bool>(
-              valueListenable: _showScrollToBottomNotifier,
-              builder: (context, showBtn, _) {
-                if (!showBtn) return const SizedBox.shrink();
-                return ValueListenableBuilder<double>(
-                  valueListenable: _dockHeightNotifier,
-                  builder: (context, dockHeight, _) => Positioned(
-                    right: isMobile ? 14 : 24,
-                    bottom: dockHeight + 12,
-                    child: Tooltip(
-                      message: 'Cuộn xuống đoạn chat mới nhất',
-                      child: LiquidGlassPill(
-                        cornerRadius: 21,
-                        shadowBlur: 10,
-                        child: InkWell(
-                          borderRadius: BorderRadius.circular(21),
-                          onTap: () => _scrollToBottom(animated: true),
-                          child: SizedBox(
-                            width: 42,
-                            height: 42,
-                            child: Icon(
-                              Icons.keyboard_arrow_down_rounded,
-                              size: 24,
-                              color: colorScheme.onSurface,
+          fit: StackFit.expand,
+          children: [
+            topOverlay,
+            if (flatBlocks.isNotEmpty)
+              ValueListenableBuilder<bool>(
+                valueListenable: _showScrollToBottomNotifier,
+                builder: (context, showBtn, _) {
+                  if (!showBtn) return const SizedBox.shrink();
+                  return ValueListenableBuilder<double>(
+                    valueListenable: _dockHeightNotifier,
+                    builder: (context, dockHeight, _) => Positioned(
+                      right: isMobile ? 14 : 24,
+                      bottom: dockHeight + 12,
+                      child: Tooltip(
+                        message: 'Cuộn xuống đoạn chat mới nhất',
+                        child: LiquidGlassPill(
+                          cornerRadius: 21,
+                          shadowBlur: 10,
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(21),
+                            onTap: () => _scrollToBottom(animated: true),
+                            child: SizedBox(
+                              width: 42,
+                              height: 42,
+                              child: Icon(
+                                Icons.keyboard_arrow_down_rounded,
+                                size: 24,
+                                color: colorScheme.onSurface,
+                              ),
                             ),
                           ),
                         ),
                       ),
                     ),
+                  );
+                },
+              ),
+            Align(
+              alignment: Alignment.bottomCenter,
+              child: Padding(
+                padding: EdgeInsets.only(left: widget.desktopLeftInset),
+                child: RepaintBoundary(
+                  child: _DockSizeMeasurer(
+                    onHeightChanged: (h) {
+                      if (mounted &&
+                          (_dockHeightNotifier.value - h).abs() > 0.5) {
+                        _dockHeightNotifier.value = h;
+                      }
+                    },
+                    child: _buildBottomDockStack(
+                      context,
+                      isMobile,
+                      isTurnRunning,
+                    ),
                   ),
-                );
-              },
-            ),
-          Align(
-            alignment: Alignment.bottomCenter,
-            child: Padding(
-              padding: EdgeInsets.only(left: widget.desktopLeftInset),
-              child: RepaintBoundary(
-                child: _DockSizeMeasurer(
-                  onHeightChanged: (h) {
-                    if (mounted && (_dockHeightNotifier.value - h).abs() > 0.5) {
-                      _dockHeightNotifier.value = h;
-                    }
-                  },
-                  child: _buildBottomDockStack(context, isMobile, isTurnRunning),
                 ),
               ),
             ),
-          ),
-        ],
+          ],
         ),
       ],
     );

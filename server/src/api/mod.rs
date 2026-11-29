@@ -54,8 +54,32 @@ pub fn router() -> Router<AppState> {
             post(chat::handle_chat_retry_cancel),
         )
         .route(
+            "/api/chat/schedule",
+            post(chat::handle_chat_schedule_create),
+        )
+        .route(
+            "/api/chat/schedule/cancel",
+            post(chat::handle_chat_schedule_cancel),
+        )
+        .route(
+            "/api/chat/retry/confirm",
+            post(chat::handle_chat_retry_confirm),
+        )
+        .route(
+            "/api/chat/retry/dismiss",
+            post(chat::handle_chat_retry_dismiss),
+        )
+        .route(
+            "/api/chat/retry/send-now",
+            post(chat::handle_chat_retry_send_now),
+        )
+        .route(
             "/api/chat/retry/config",
             get(chat::handle_chat_retry_config_get).post(chat::handle_chat_retry_config_save),
+        )
+        .route(
+            "/api/chat/retry/state",
+            get(chat::handle_chat_retry_state_get),
         )
         .route(
             "/api/agy/auth/status",

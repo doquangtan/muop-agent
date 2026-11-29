@@ -19,8 +19,10 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     if (fromServer != null && fromServer.isNotEmpty) return fromServer;
     // Thiếu nhãn: bỏ hậu tố mức rồi bỏ tiền tố provider
     final base = remoteModelId(
-      parseModelId(modelId, levels: resolveEffortLevels(widget.effortLevels))
-          .groupId,
+      parseModelId(
+        modelId,
+        levels: resolveEffortLevels(widget.effortLevels),
+      ).groupId,
     );
     if (base.startsWith('agy:')) return base.substring('agy:'.length);
     if (base.startsWith('claude-cli:')) {
@@ -104,8 +106,8 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
                       color: isPeerModel(groups[i].id)
                           ? colorScheme.tertiary
                           : identical(groups[i], current)
-                              ? colorScheme.primary
-                              : colorScheme.onSurfaceVariant,
+                          ? colorScheme.primary
+                          : colorScheme.onSurfaceVariant,
                     ),
                     const SizedBox(width: 8),
                     Text(
@@ -216,11 +218,11 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     final accent = isPeer ? colorScheme.tertiary : colorScheme.primary;
     final title = isPeer
         ? (isClaude
-            ? 'Claude Cli · ${host.isEmpty ? 'máy phụ' : host}'
-            : 'Agy · ${host.isEmpty ? 'máy phụ' : host}')
+              ? 'Claude Cli · ${host.isEmpty ? 'máy phụ' : host}'
+              : 'Agy · ${host.isEmpty ? 'máy phụ' : host}')
         : (isClaude
-            ? 'Claude Code CLI · limit tài khoản Claude'
-            : 'Antigravity (agy) · quota Gemini/Claude');
+              ? 'Claude Code CLI · limit tài khoản Claude'
+              : 'Antigravity (agy) · quota Gemini/Claude');
     return [
       if (showDivider) const PopupMenuDivider(),
       PopupMenuItem<String>(
@@ -259,12 +261,13 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     if (session == null || widget.isNewConversationMode) {
       return widget.availableModels;
     }
-    final wantPrefix =
-        session.source == 'claude-cli' ? 'claude-cli:' : 'agy:';
+    final wantPrefix = session.source == 'claude-cli' ? 'claude-cli:' : 'agy:';
     return widget.availableModels
-        .where((m) =>
-            isPeerModel(m) == widget.isPeerSession &&
-            remoteModelId(m).startsWith(wantPrefix))
+        .where(
+          (m) =>
+              isPeerModel(m) == widget.isPeerSession &&
+              remoteModelId(m).startsWith(wantPrefix),
+        )
         .toList();
   }
 
@@ -276,7 +279,9 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
         ? kQuotaProviderClaude
         : kQuotaProviderAgy;
     // Model máy phụ: quota của máy phụ (`peer:<provider>`)
-    return isPeerModel(widget.selectedModel) ? '$kPeerQuotaScopePrefix$base' : base;
+    return isPeerModel(widget.selectedModel)
+        ? '$kPeerQuotaScopePrefix$base'
+        : base;
   }
 
   /// Nhóm quota của provider đang hiển thị, chọn theo model đang chọn (agy có nhiều nhóm).
@@ -291,7 +296,11 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
         .where((g) => g.buckets.isNotEmpty)
         .toList();
     if (quotaProviderOf(_quotaProvider) == kQuotaProviderClaude) {
-      return (primaryGroup: groups.firstOrNull, geminiGroup: null, error: error);
+      return (
+        primaryGroup: groups.firstOrNull,
+        geminiGroup: null,
+        error: error,
+      );
     }
 
     ModelQuotaGroup? gemini;
@@ -310,7 +319,11 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
 
     final m = widget.selectedModel.toLowerCase();
     if (m.contains('claude') || m.contains('gpt')) {
-      return (primaryGroup: claudeGpt ?? gemini, geminiGroup: gemini, error: error);
+      return (
+        primaryGroup: claudeGpt ?? gemini,
+        geminiGroup: gemini,
+        error: error,
+      );
     }
     if (m.contains('argon')) {
       return (primaryGroup: argon ?? gemini, geminiGroup: gemini, error: error);
@@ -458,12 +471,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
         padding: EdgeInsets.zero,
         iconSize: 16,
         onPressed: enabled
-            ? () => _openRetryConfig(
-                context,
-                conversationId,
-                fetch,
-                save,
-              )
+            ? () => _openRetryConfig(context, conversationId, fetch, save)
             : null,
         icon: hasPending
             ? SpinningIcon(
@@ -495,6 +503,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
       onSave: save,
       pending: pending,
       onCancelPending: widget.onCancelRetry,
+      onSendPending: widget.onSendRetryNow,
     );
   }
 
@@ -589,8 +598,9 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
       final color = pct == null
           ? colorScheme.onSurfaceVariant
           : _quotaStatusColor(pct);
-      final reset =
-          bucket == null ? null : formatQuotaResetCompact(bucket.resetTime);
+      final reset = bucket == null
+          ? null
+          : formatQuotaResetCompact(bucket.resetTime);
       final tooltip = bucket == null
           ? label
           : '$label: ${pct?.round() ?? 0}% (reset ${formatQuotaReset(bucket.resetTime)})';

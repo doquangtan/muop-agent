@@ -34,6 +34,15 @@ const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 #[tokio::main]
 async fn main() {
+    // Kiểm tra quyền Ghi màn hình trong tiến trình mới (macOS): tiến trình đang chạy có thể chưa nhận quyền
+    // vừa cấp, nên máy chủ gọi chính binary này với cờ này (xem `screen::mac::probe_access_in_child`)
+    if std::env::args().any(|a| a == "--probe-screen-access") {
+        std::process::exit(if screen::mac::screen_access_granted() {
+            0
+        } else {
+            1
+        });
+    }
     // Biến SSH của phiên đăng nhập (khi server được chạy qua ssh) bị các tiến trình con kế thừa.
     // agy thấy SSH_CLIENT/SSH_CONNECTION thì chuyển sang lưu token dạng file, nên hub và chat không đọc được
     // tài khoản trong keychain: hub báo "not logged into Antigravity". Server không cần các biến này.
@@ -52,6 +61,8 @@ async fn main() {
         .max_payload(MAX_REQUEST_BODY_BYTES as u64)
         .build_layer();
     let app_state = AppState::new(io.clone());
+    chat::schedule::resume_all(&app_state);
+    chat::retry::resume_all(&app_state);
     let screen_manager = app_state.screen.clone();
     app_state.screen.init();
 

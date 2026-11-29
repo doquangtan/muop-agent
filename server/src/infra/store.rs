@@ -1,7 +1,7 @@
 //! Lưu trữ trạng thái của app trong một cơ sở dữ liệu SQLite duy nhất,
 //! thay cho các file JSON/JSONL rời rạc.
 
-use crate::models::RetryConfigDto;
+use crate::models::{ChatSendRequest, RetryConfigDto, RetryDecisionDto, ScheduledSendDto};
 use rusqlite::{params, Connection};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -139,6 +139,30 @@ fn open() -> Option<Connection> {
              max_attempts INTEGER NOT NULL,
              interval_minutes INTEGER NOT NULL,
              use_quota_reset INTEGER NOT NULL,
+             updated_at TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS scheduled_sends (
+             id TEXT PRIMARY KEY,
+             conversation_id TEXT NOT NULL,
+             project_path TEXT NOT NULL,
+             model TEXT NOT NULL,
+             agent_name TEXT NOT NULL,
+             prompt TEXT NOT NULL,
+             run_at TEXT NOT NULL,
+             created_at TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS retry_decisions (
+             conversation_id TEXT PRIMARY KEY,
+             provider TEXT NOT NULL,
+             reason TEXT NOT NULL,
+             attempt INTEGER NOT NULL,
+             max_attempts INTEGER NOT NULL,
+             request_json TEXT NOT NULL,
+             created_at TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS retry_waiting (
+             conversation_id TEXT PRIMARY KEY,
+             data TEXT NOT NULL,
              updated_at TEXT NOT NULL
          );
          CREATE TABLE IF NOT EXISTS model_context_limits (
@@ -1119,4 +1143,225 @@ pub fn set_conversation_retry_config(cfg: &RetryConfigDto) -> bool {
         .ok()
     })
     .is_some()
+}
+
+/// Thêm một tin nhắn hẹn giờ gửi
+pub fn insert_scheduled_send(s: &ScheduledSendDto) -> bool {
+    with_db(|c| {
+        c.execute(
+            "INSERT INTO scheduled_sends
+                 (id, conversation_id, project_path, model, agent_name, prompt, run_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                s.id,
+                s.conversation_id,
+                s.project_path,
+                s.model,
+                s.agent_name,
+                s.prompt,
+                s.run_at,
+                s.created_at,
+            ],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+/// Các tin nhắn hẹn giờ còn chờ, sớm nhất trước
+pub fn list_scheduled_sends() -> Vec<ScheduledSendDto> {
+    with_db(|c| {
+        let mut stmt = c
+            .prepare(
+                "SELECT id, conversation_id, project_path, model, agent_name, prompt, run_at, created_at
+                 FROM scheduled_sends ORDER BY run_at ASC",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map([], scheduled_send_from_row)
+            .ok()?
+            .filter_map(Result::ok)
+            .collect();
+        Some(rows)
+    })
+    .unwrap_or_default()
+}
+
+/// Một tin nhắn hẹn giờ theo id, `None` nếu đã gửi hoặc đã hủy
+pub fn get_scheduled_send(id: &str) -> Option<ScheduledSendDto> {
+    with_db(|c| {
+        c.query_row(
+            "SELECT id, conversation_id, project_path, model, agent_name, prompt, run_at, created_at
+             FROM scheduled_sends WHERE id = ?1",
+            params![id],
+            scheduled_send_from_row,
+        )
+        .ok()
+    })
+}
+
+/// Xóa tin nhắn hẹn giờ. Trả về true nếu có dòng bị xóa: đây là bước "nhận" lịch để gửi,
+/// nên hủy và gửi cùng lúc chỉ một bên thắng.
+pub fn delete_scheduled_send(id: &str) -> bool {
+    with_db(|c| {
+        c.execute("DELETE FROM scheduled_sends WHERE id = ?1", params![id])
+            .ok()
+    })
+    .map(|n| n > 0)
+    .unwrap_or(false)
+}
+
+fn scheduled_send_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledSendDto> {
+    Ok(ScheduledSendDto {
+        id: r.get(0)?,
+        conversation_id: r.get(1)?,
+        project_path: r.get(2)?,
+        model: r.get(3)?,
+        agent_name: r.get(4)?,
+        prompt: r.get(5)?,
+        run_at: r.get(6)?,
+        created_at: r.get(7)?,
+    })
+}
+
+/// Ghi quyết định chờ người dùng cho một conversation (ghi đè quyết định cũ)
+pub fn set_retry_decision(d: &RetryDecisionDto, request: &ChatSendRequest) -> bool {
+    let Ok(request_json) = serde_json::to_string(request) else {
+        return false;
+    };
+    with_db(|c| {
+        c.execute(
+            "INSERT INTO retry_decisions
+                 (conversation_id, provider, reason, attempt, max_attempts, request_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(conversation_id) DO UPDATE SET
+                 provider = excluded.provider,
+                 reason = excluded.reason,
+                 attempt = excluded.attempt,
+                 max_attempts = excluded.max_attempts,
+                 request_json = excluded.request_json,
+                 created_at = excluded.created_at",
+            params![
+                d.conversation_id,
+                d.provider,
+                d.reason,
+                i64::from(d.attempt),
+                i64::from(d.max_attempts),
+                request_json,
+                d.created_at,
+            ],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+/// Các quyết định đang chờ, mới nhất trước
+pub fn list_retry_decisions() -> Vec<RetryDecisionDto> {
+    with_db(|c| {
+        let mut stmt = c
+            .prepare(
+                "SELECT conversation_id, provider, reason, attempt, max_attempts, created_at
+                 FROM retry_decisions ORDER BY created_at DESC",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map([], retry_decision_from_row)
+            .ok()?
+            .filter_map(Result::ok)
+            .collect();
+        Some(rows)
+    })
+    .unwrap_or_default()
+}
+
+/// Quyết định và request gốc của một conversation, `None` nếu không có
+pub fn get_retry_decision(conversation_id: &str) -> Option<(RetryDecisionDto, ChatSendRequest)> {
+    with_db(|c| {
+        c.query_row(
+            "SELECT conversation_id, provider, reason, attempt, max_attempts, created_at, request_json
+             FROM retry_decisions WHERE conversation_id = ?1",
+            params![conversation_id],
+            |r| {
+                let dto = retry_decision_from_row(r)?;
+                let json: String = r.get(6)?;
+                let request: ChatSendRequest = serde_json::from_str(&json).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        6,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
+                Ok((dto, request))
+            },
+        )
+        .ok()
+    })
+}
+
+/// Xóa quyết định. Trả về true nếu có dòng bị xóa: đây là bước "nhận" quyết định,
+/// nên xác nhận và bỏ qua không cùng xử lý một quyết định.
+/// Lịch gửi lại đang chờ (JSON của `retry::StoredWaiting`), để còn sau khi khởi động lại server.
+pub fn put_retry_waiting(conversation_id: &str, data: &str) -> bool {
+    with_db(|c| {
+        c.execute(
+            "INSERT INTO retry_waiting (conversation_id, data, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(conversation_id) DO UPDATE SET
+                 data = excluded.data,
+                 updated_at = excluded.updated_at",
+            params![conversation_id, data, chrono::Utc::now().to_rfc3339()],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+pub fn delete_retry_waiting(conversation_id: &str) -> bool {
+    with_db(|c| {
+        c.execute(
+            "DELETE FROM retry_waiting WHERE conversation_id = ?1",
+            params![conversation_id],
+        )
+        .ok()
+    })
+    .map(|n| n > 0)
+    .unwrap_or(false)
+}
+
+/// Toàn bộ lịch gửi lại đang chờ đã lưu: (conversation_id, JSON)
+pub fn list_retry_waiting() -> Vec<(String, String)> {
+    with_db(|c| {
+        let mut stmt = c
+            .prepare("SELECT conversation_id, data FROM retry_waiting")
+            .ok()?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .ok()?;
+        Some(rows.filter_map(|r| r.ok()).collect())
+    })
+    .unwrap_or_default()
+}
+
+pub fn delete_retry_decision(conversation_id: &str) -> bool {
+    with_db(|c| {
+        c.execute(
+            "DELETE FROM retry_decisions WHERE conversation_id = ?1",
+            params![conversation_id],
+        )
+        .ok()
+    })
+    .map(|n| n > 0)
+    .unwrap_or(false)
+}
+
+fn retry_decision_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RetryDecisionDto> {
+    Ok(RetryDecisionDto {
+        conversation_id: r.get(0)?,
+        provider: r.get(1)?,
+        reason: r.get(2)?,
+        attempt: r.get::<_, i64>(3)?.clamp(0, i64::from(u32::MAX)) as u32,
+        max_attempts: r.get::<_, i64>(4)?.clamp(0, i64::from(u32::MAX)) as u32,
+        created_at: r.get(5)?,
+    })
 }

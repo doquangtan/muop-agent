@@ -110,6 +110,12 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
         if let Ok(val) = serde_json::to_value(crate::chat::retry::list()) {
             let _ = socket.emit("retry:update", &val);
         }
+        if let Ok(val) = serde_json::to_value(crate::chat::retry::decisions()) {
+            let _ = socket.emit("retry:decision:update", &val);
+        }
+        if let Ok(val) = serde_json::to_value(crate::chat::schedule::list()) {
+            let _ = socket.emit("schedule:update", &val);
+        }
 
         // Trạng thái quay màn hình (có địa chỉ trang xem khi đang bật) cho client vừa kết nối
         let _ = socket.emit("screen:status", &connect_state.screen.status());
@@ -220,7 +226,16 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
                     let sid = crate::ssh::terminal::new_session_id();
                     let room = crate::ssh::terminal::room_for(&sid);
                     let _ = s.join(room.clone());
-                    let result = match crate::infra::store::get_ssh_host(req.host_id) {
+                    // Truy vấn DB đồng bộ (khóa chung) đưa ra khỏi worker của tokio: khi DB đang bận
+                    // (ví dụ vừa khởi động lại và đang dựng chỉ mục) thì không làm nghẽn các socket khác
+                    let host_id = req.host_id;
+                    let row = tokio::task::spawn_blocking(move || {
+                        crate::infra::store::get_ssh_host(host_id)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    let result = match row {
                         Some(row) => {
                             crate::ssh::terminal::open(&st, &sid, &row, req.cols, req.rows)
                         }

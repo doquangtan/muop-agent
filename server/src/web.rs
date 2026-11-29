@@ -20,12 +20,20 @@ pub fn web_port() -> u16 {
         .unwrap_or(DEFAULT_WEB_PORT)
 }
 
-/// Thư mục chứa bản web đã build (có `index.html`)
+/// Thư mục chứa bản web đã build (có `index.html`).
+/// Thứ tự: `MUOP_WEB_DIR` → bản đóng trong app bundle cạnh binary (macOS) → `~/.local/share/muop-agent/web`.
+/// Không phụ thuộc biến môi trường, nên máy chủ chạy từ bất kỳ cách khởi động nào vẫn thấy bản web đã cài.
 pub fn web_root() -> PathBuf {
-    match std::env::var_os("MUOP_WEB_DIR").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => crate::infra::paths::app_data_dir().join("web"),
+    if let Some(dir) = std::env::var_os("MUOP_WEB_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
     }
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| crate::screen::mac::bundled_web_dir(&exe))
+    {
+        return dir;
+    }
+    crate::infra::paths::app_data_dir().join("web")
 }
 
 /// Router tĩnh: file có trong thư mục thì trả file; đường dẫn khác trả `index.html` để app tự điều hướng.
