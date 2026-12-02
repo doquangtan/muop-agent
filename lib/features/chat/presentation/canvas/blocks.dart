@@ -20,6 +20,16 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
             : block.stream!;
         return _buildStandaloneLiveCard(context, liveNow);
 
+      case _ChatBlockKind.outgoingBubble:
+        final message = block.outgoing!;
+        return OutgoingMessageBubble(
+          key: ValueKey('outgoing_${message.id}'),
+          message: message,
+          isMobile: isMobile,
+          onRetry: () => widget.onRetryOutgoing?.call(message),
+          onCancel: () => widget.onCancelOutgoing?.call(message),
+        );
+
       case _ChatBlockKind.userPromptBubble:
         final userStep = block.turn!.userStep!;
         final turnIndex = block.turn!.turnIndex;
@@ -622,6 +632,17 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
       colorScheme: colorScheme,
       isMobile: isMobile,
       children: [
+        // Nội dung trước câu hỏi (kế hoạch...) hiện đầy đủ, không gom dòng
+        for (final step in turn.questionResponseSteps) ...[
+          _buildResponseSegmentsColumn(
+            context,
+            step.content.trimRight(),
+            turnIndex: turn.turnIndex,
+            isExpanded: true,
+            isMobile: isMobile,
+          ),
+          const SizedBox(height: 10),
+        ],
         if (canCollapse)
           Align(
             alignment: Alignment.centerLeft,
@@ -666,6 +687,21 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
               isMobile: isMobile,
             ),
           ),
+        // Câu hỏi đang chờ người dùng (agy hoặc Claude): chỉ ở lượt mới nhất. Lượt Claude đang chờ vẫn
+        // đang chạy nên không ẩn theo trạng thái chạy; chỉ ẩn khi đã có văn bản stream sau câu hỏi.
+        if (isLastTurn &&
+            (liveStream == null || liveStream.streamingText.trim().isEmpty) &&
+            turn.pendingAskQuestions.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          _AskQuestionCard(
+            key: ValueKey(
+              'ask_${turn.turnIndex}_${turn.pendingAskQuestions.map((q) => q.question).join('|')}',
+            ),
+            questions: turn.pendingAskQuestions,
+            busy: widget.isSending,
+            onSubmit: (text) => widget.onSendMessage(text, const []),
+          ),
+        ],
         if (liveStream != null) ...[
           const SizedBox(height: 8),
           _buildRunningStatusRow(

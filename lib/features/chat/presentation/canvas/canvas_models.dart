@@ -23,6 +23,34 @@ class _ChatTurnGroup {
     return '';
   }
 
+  /// Bước agent kèm câu hỏi (`ask_question`) có nội dung khác bước trả lời cuối, ví dụ kế hoạch
+  /// trình bày trước khi hỏi duyệt. Bước cuối chỉ tóm tắt nên phải hiện riêng trong thẻ AI.
+  List<AgentStep> get questionResponseSteps {
+    final finalText = finalAgentResponse;
+    return agentSteps
+        .where(
+          (s) =>
+              s.type == 'PLANNER_RESPONSE' &&
+              s.content.trim().isNotEmpty &&
+              s.content.trim() != finalText &&
+              s.toolCalls.any((t) => isAskQuestionTool(t.name)),
+        )
+        .toList();
+  }
+
+  /// Câu hỏi đang chờ người dùng trả lời: bước cuối của lượt là bước agent có tool hỏi người dùng.
+  /// Khi đã trả lời, lượt có thêm bước sau câu hỏi (Claude) hoặc là lượt khác (agy), nên không còn
+  /// là bước cuối và câu hỏi không hiện nữa.
+  List<AskQuestion> get pendingAskQuestions {
+    if (agentSteps.isEmpty) return const [];
+    final last = agentSteps.last;
+    if (last.type != 'PLANNER_RESPONSE') return const [];
+    for (final t in last.toolCalls) {
+      if (isAskQuestionTool(t.name)) return parseAskQuestions(t.args);
+    }
+    return const [];
+  }
+
   List<AgentStep> get trajectorySteps {
     return agentSteps
         .where((s) => s.thinking.trim().isNotEmpty || s.toolCalls.isNotEmpty)
@@ -49,6 +77,7 @@ class _ChatTurnGroup {
 enum _ChatBlockKind {
   turnSpacing,
   liveStreaming,
+  outgoingBubble,
   aiTurnCard,
   userPromptBubble,
   loadMoreBanner,
@@ -74,6 +103,7 @@ class _ChatFlatBlock {
     required this.keyId,
     this.turn,
     this.stream,
+    this.outgoing,
     this.isLastTurn = false,
     this.remainingCount = 0,
     this.loadedCount = 0,
@@ -84,6 +114,7 @@ class _ChatFlatBlock {
   final String keyId;
   final _ChatTurnGroup? turn;
   final ChatTurnStreamState? stream;
+  final OutgoingMessage? outgoing;
   final bool isLastTurn;
   final int remainingCount;
   final int loadedCount;

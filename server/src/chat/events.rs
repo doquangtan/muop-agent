@@ -65,6 +65,31 @@ pub(super) fn handle_agy_event(ctx: &TurnCtx, st: &mut TurnState, map: &Value) {
     }
 }
 
+/// Sự kiện stream-json của Claude có mang dấu hiệu rate limit có cấu trúc không
+fn is_claude_rate_limit_payload(map: &Value) -> bool {
+    let err_kind = map.get("error").and_then(|v| v.as_str()).unwrap_or("");
+    let api_status = map.get("api_error_status").and_then(|v| v.as_u64());
+    let api_err_type = map
+        .get("api_error_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let api_err = map.get("api_error").and_then(|v| v.as_str()).unwrap_or("");
+    let rejected_info = map
+        .get("rate_limit_info")
+        .or_else(|| {
+            map.get("api_error_params")
+                .and_then(|p| p.get("rate_limit_info"))
+        })
+        .and_then(|i| i.get("status"))
+        .and_then(|s| s.as_str())
+        == Some("rejected");
+    err_kind == "rate_limit"
+        || api_status == Some(429)
+        || api_err_type == "rate_limit_error"
+        || api_err == "usage_limit_reached"
+        || rejected_info
+}
+
 /// Xử lý một dòng stream-json của Claude Code CLI (`claude -p --output-format stream-json`)
 pub(super) fn handle_claude_event(ctx: &TurnCtx, st: &mut TurnState, map: &Value) {
     let kind = map.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -72,6 +97,9 @@ pub(super) fn handle_claude_event(ctx: &TurnCtx, st: &mut TurnState, map: &Value
         // Limit tài khoản (phiên 5 giờ, tuần) mà CLI báo sau mỗi lượt: cập nhật quota ngay
         "rate_limit_event" => {
             crate::claude::code::ingest_rate_limit_event(map);
+            if is_claude_rate_limit_payload(map) {
+                st.rate_limited = true;
+            }
         }
         // Đầu tiên: session_id của Claude Code
         "system" => {
@@ -181,12 +209,40 @@ pub(super) fn handle_claude_event(ctx: &TurnCtx, st: &mut TurnState, map: &Value
         }
         // Message hoàn chỉnh của assistant: chốt text và ghi nhận tool_use
         "assistant" => {
+            let is_api_error = map
+                .get("is_api_error_message")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if is_claude_rate_limit_payload(map) {
+                st.rate_limited = true;
+                if let Some(info) = map
+                    .get("api_error_params")
+                    .and_then(|p| p.get("rate_limit_info"))
+                {
+                    crate::claude::code::ingest_rate_limit_info(info);
+                }
+            }
             let blocks = map
                 .get("message")
                 .and_then(|m| m.get("content"))
                 .and_then(|c| c.as_array())
                 .cloned()
                 .unwrap_or_default();
+            if is_api_error {
+                let err_text: String = blocks
+                    .iter()
+                    .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("text"))
+                    .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !err_text.is_empty() && st.result_error.is_none() {
+                    st.result_error = Some(err_text);
+                }
+                st.live.clear();
+                return;
+            }
             let mut step = "agent_response";
             for b in &blocks {
                 match b.get("type").and_then(|v| v.as_str()).unwrap_or("") {
@@ -236,6 +292,9 @@ pub(super) fn handle_claude_event(ctx: &TurnCtx, st: &mut TurnState, map: &Value
             }
         }
         "result" => {
+            if is_claude_rate_limit_payload(map) {
+                st.rate_limited = true;
+            }
             let is_error = map
                 .get("is_error")
                 .and_then(|v| v.as_bool())
@@ -252,11 +311,55 @@ pub(super) fn handle_claude_event(ctx: &TurnCtx, st: &mut TurnState, map: &Value
                 } else {
                     text
                 });
+            } else if st.rate_limited && st.committed.is_empty() {
+                if !text.is_empty() && st.result_error.is_none() {
+                    st.result_error = Some(text);
+                }
             } else if st.committed.is_empty() && !text.is_empty() {
                 st.committed = text;
             }
             st.live.clear();
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod claude_event_tests {
+    use super::*;
+
+    #[test]
+    fn detects_structured_claude_rate_limit_payloads() {
+        let rl_event = serde_json::json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {"status": "rejected", "resetsAt": 1796153400}
+        });
+        assert!(is_claude_rate_limit_payload(&rl_event));
+
+        let assistant_err = serde_json::json!({
+            "type": "assistant",
+            "error": "rate_limit",
+            "is_api_error_message": true,
+            "api_error_status": 429,
+            "api_error": "usage_limit_reached",
+            "api_error_type": "rate_limit_error"
+        });
+        assert!(is_claude_rate_limit_payload(&assistant_err));
+
+        let result_err = serde_json::json!({
+            "type": "result",
+            "is_error": true,
+            "api_error_status": 429,
+            "api_error_type": "rate_limit_error",
+            "api_error": "usage_limit_reached",
+            "result": "You've hit your 5-hour limit"
+        });
+        assert!(is_claude_rate_limit_payload(&result_err));
+
+        let normal = serde_json::json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {"status": "allowed"}
+        });
+        assert!(!is_claude_rate_limit_payload(&normal));
     }
 }

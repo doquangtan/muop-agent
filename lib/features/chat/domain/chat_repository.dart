@@ -14,6 +14,7 @@ abstract class ChatRepository {
     String? agentName,
     String? model,
     List<ChatImageAttachment> images = const [],
+    String? clientMessageId,
   });
 
   Future<bool> stopRemoteChatTurn({

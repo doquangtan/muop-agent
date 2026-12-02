@@ -136,41 +136,76 @@ pub(super) fn upsert_window(windows: &mut Vec<LimitWindow>, w: LimitWindow) {
     }
 }
 
-/// Các cửa sổ từ sự kiện `rate_limit_event` của stream-json (CLI gửi sau mỗi lượt chat).
-/// `utilization` là phân số 0–1 và `resetsAt` là epoch giây. Cửa sổ thiếu dữ liệu bị bỏ qua.
-pub fn windows_from_rate_limit_event(event: &Value, now_ms: i64) -> Vec<LimitWindow> {
-    let Some(windows) = event
-        .get("rate_limit_info")
-        .and_then(|i| i.get("unifiedWindows"))
-        .and_then(|w| w.as_object())
-    else {
-        return Vec::new();
-    };
+/// Các cửa sổ từ object `rate_limit_info` (dùng cho `rate_limit_event` và `api_error_params.rate_limit_info`).
+/// Khi cửa sổ hoặc `rate_limit_info` có `status == "rejected"`, ép `utilization = 100.0` để
+/// `quota_reset` luôn nhận diện được cửa sổ đã cạn.
+pub fn windows_from_rate_limit_info(info: &Value, now_ms: i64) -> Vec<LimitWindow> {
+    let top_status = info.get("status").and_then(|x| x.as_str()).unwrap_or("");
+    let top_type = info
+        .get("rateLimitType")
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    let top_resets_at = info.get("resetsAt").and_then(|x| x.as_i64());
+
     let mut out = Vec::new();
-    for (key, v) in windows {
-        let Some(fraction) = v.get("utilization").and_then(|x| x.as_f64()) else {
-            continue;
-        };
-        let (label, window) = window_meta(key);
-        out.push(LimitWindow {
-            key: key.clone(),
-            label,
-            window,
-            utilization: (fraction * 100.0).clamp(0.0, 100.0),
-            resets_at: v
+    if let Some(windows) = info.get("unifiedWindows").and_then(|w| w.as_object()) {
+        for (key, v) in windows {
+            let win_status = v.get("status").and_then(|x| x.as_str()).unwrap_or("");
+            let rejected =
+                win_status == "rejected" || (top_status == "rejected" && top_type == key);
+            let utilization = if rejected {
+                100.0
+            } else {
+                let Some(fraction) = v.get("utilization").and_then(|x| x.as_f64()) else {
+                    continue;
+                };
+                (fraction * 100.0).clamp(0.0, 100.0)
+            };
+            let resets_at = v
                 .get("resetsAt")
                 .and_then(|x| x.as_i64())
-                .and_then(epoch_secs_to_rfc3339),
+                .or_else(|| (top_type == key).then_some(top_resets_at).flatten())
+                .and_then(epoch_secs_to_rfc3339);
+            let (label, window) = window_meta(key);
+            out.push(LimitWindow {
+                key: key.clone(),
+                label,
+                window,
+                utilization,
+                resets_at,
+                updated_at_ms: now_ms,
+            });
+        }
+    }
+
+    if top_status == "rejected" && !top_type.is_empty() && out.iter().all(|w| w.key != top_type) {
+        let (label, window) = window_meta(top_type);
+        out.push(LimitWindow {
+            key: top_type.to_string(),
+            label,
+            window,
+            utilization: 100.0,
+            resets_at: top_resets_at.and_then(epoch_secs_to_rfc3339),
             updated_at_ms: now_ms,
         });
     }
     out
 }
 
-/// Xử lý sự kiện `rate_limit_event` trong stream-json của Claude CLI (gọi sau mỗi lượt chat)
-pub fn ingest_rate_limit_event(event: &Value) {
+/// Các cửa sổ từ sự kiện `rate_limit_event` của stream-json (CLI gửi sau mỗi lượt chat).
+/// `utilization` là phân số 0–1 và `resetsAt` là epoch giây. Cửa sổ thiếu dữ liệu bị bỏ qua.
+#[cfg(test)]
+pub fn windows_from_rate_limit_event(event: &Value, now_ms: i64) -> Vec<LimitWindow> {
+    let Some(info) = event.get("rate_limit_info") else {
+        return Vec::new();
+    };
+    windows_from_rate_limit_info(info, now_ms)
+}
+
+/// Ghi nhận `rate_limit_info` vào bộ nhớ và DB (dùng cho `rate_limit_event` và `api_error_params`)
+pub fn ingest_rate_limit_info(info: &Value) {
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let windows = windows_from_rate_limit_event(event, now_ms);
+    let windows = windows_from_rate_limit_info(info, now_ms);
     if windows.is_empty() {
         return;
     }
@@ -179,6 +214,13 @@ pub fn ingest_rate_limit_event(event: &Value) {
             upsert_window(&mut s.windows, w);
         }
         persist(&s);
+    }
+}
+
+/// Xử lý sự kiện `rate_limit_event` trong stream-json của Claude CLI (gọi sau mỗi lượt chat)
+pub fn ingest_rate_limit_event(event: &Value) {
+    if let Some(info) = event.get("rate_limit_info") {
+        ingest_rate_limit_info(info);
     }
 }
 
@@ -576,8 +618,15 @@ pub fn claude_account() -> (bool, String) {
 /// Dữ liệu gộp từ hai nguồn: sự kiện `rate_limit_event` của các lượt chat và endpoint usage
 /// (gọi tối đa mỗi `LIMITS_CACHE_TTL`). Trả về `None` nếu chưa từng đăng nhập Claude Code CLI.
 pub fn fetch_limit_group() -> Option<ModelQuotaGroup> {
-    if !home_dir().join(".claude/.credentials.json").exists() {
-        return None;
+    let has_creds_file = home_dir().join(".claude/.credentials.json").exists();
+    if !has_creds_file && !crate::infra::platform::IS_MACOS {
+        let has_windows = limits_state()
+            .lock()
+            .map(|s| !s.windows.is_empty())
+            .unwrap_or(false);
+        if !has_windows {
+            return None;
+        }
     }
     let creds = read_oauth_credentials();
     let plan = match &creds {
@@ -591,6 +640,9 @@ pub fn fetch_limit_group() -> Option<ModelQuotaGroup> {
         Ok(s) => (s.windows.clone(), s.last_error.clone()),
         Err(_) => (Vec::new(), String::new()),
     };
+    if windows.is_empty() && creds.is_err() && !has_creds_file {
+        return None;
+    }
     let mut group = build_limit_group(&windows, &plan, chrono::Utc::now());
     if group.buckets.is_empty() {
         group.description = match creds {
@@ -633,6 +685,40 @@ mod claude_limits_tests {
         let week = ws.iter().find(|w| w.key == "seven_day").unwrap();
         assert!((week.utilization - 78.0).abs() < 1e-9);
         assert_eq!(week.window, "weekly");
+    }
+
+    #[test]
+    fn rejected_rate_limit_event_forces_full_utilization_and_synthesizes_missing_window() {
+        let event = serde_json::json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "rejected",
+                "resetsAt": 1796153400,
+                "rateLimitType": "five_hour",
+                "unifiedWindows": {
+                    "five_hour": {"utilization": 0.99, "resetsAt": 1796153400, "status": "rejected"},
+                    "seven_day": {"utilization": 0.57, "resetsAt": 1796364000, "status": "allowed"}
+                }
+            }
+        });
+        let ws = windows_from_rate_limit_event(&event, 1);
+        let five = ws.iter().find(|w| w.key == "five_hour").unwrap();
+        assert!((five.utilization - 100.0).abs() < 1e-9);
+        assert_eq!(five.resets_at.as_deref(), Some("2026-12-01T19:30:00+00:00"));
+
+        let fallback_info = serde_json::json!({
+            "status": "rejected",
+            "resetsAt": 1796153400,
+            "rateLimitType": "five_hour"
+        });
+        let ws2 = windows_from_rate_limit_info(&fallback_info, 1);
+        assert_eq!(ws2.len(), 1);
+        assert_eq!(ws2[0].key, "five_hour");
+        assert!((ws2[0].utilization - 100.0).abs() < 1e-9);
+        assert_eq!(
+            ws2[0].resets_at.as_deref(),
+            Some("2026-12-01T19:30:00+00:00")
+        );
     }
 
     #[test]

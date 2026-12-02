@@ -160,6 +160,11 @@ fn open() -> Option<Connection> {
              request_json TEXT NOT NULL,
              created_at TEXT NOT NULL
          );
+         CREATE TABLE IF NOT EXISTS chat_client_messages (
+             client_id TEXT PRIMARY KEY,
+             conversation_id TEXT NOT NULL,
+             created_at TEXT NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS retry_waiting (
              conversation_id TEXT PRIMARY KEY,
              data TEXT NOT NULL,
@@ -1364,4 +1369,118 @@ fn retry_decision_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RetryDecis
         max_attempts: r.get::<_, i64>(4)?.clamp(0, i64::from(u32::MAX)) as u32,
         created_at: r.get(5)?,
     })
+}
+
+/// Mã tin nhắn của app được giữ tối đa thời gian này (đủ cho mọi lần thử lại)
+const CLIENT_MESSAGE_KEEP_DAYS: i64 = 7;
+
+/// Đăng ký mã tin nhắn của app trước khi khởi chạy lượt. `true` nếu là lần đầu; `false` nếu mã đã được nhận
+/// (gửi trùng). Không ghi được DB thì cho gửi (không chặn người dùng).
+pub fn claim_client_message(client_id: &str, conversation_id: &str) -> bool {
+    with_db(|c| {
+        claim_client_message_on(
+            c,
+            client_id,
+            conversation_id,
+            &chrono::Utc::now().to_rfc3339(),
+        )
+        .ok()
+    })
+    .unwrap_or(true)
+}
+
+/// Phần thuần của `claim_client_message` (có kiểm thử với kết nối trong bộ nhớ)
+pub(crate) fn claim_client_message_on(
+    c: &Connection,
+    client_id: &str,
+    conversation_id: &str,
+    now_rfc3339: &str,
+) -> rusqlite::Result<bool> {
+    let cutoff = chrono::DateTime::parse_from_rfc3339(now_rfc3339)
+        .map(|t| t - chrono::Duration::days(CLIENT_MESSAGE_KEEP_DAYS))
+        .map(|t| t.to_rfc3339())
+        .unwrap_or_default();
+    c.execute(
+        "DELETE FROM chat_client_messages WHERE created_at < ?1",
+        params![cutoff],
+    )?;
+    let n = c.execute(
+        "INSERT OR IGNORE INTO chat_client_messages (client_id, conversation_id, created_at)
+         VALUES (?1, ?2, ?3)",
+        params![client_id, conversation_id, now_rfc3339],
+    )?;
+    Ok(n == 1)
+}
+
+/// Gán conversation cho mã đã đăng ký (lượt mới chưa có conversation lúc đăng ký)
+pub fn set_client_message_conversation(client_id: &str, conversation_id: &str) {
+    with_db(|c| {
+        c.execute(
+            "UPDATE chat_client_messages SET conversation_id = ?2 WHERE client_id = ?1",
+            params![client_id, conversation_id],
+        )
+        .ok()
+    });
+}
+
+/// Bỏ đăng ký mã (khi lượt không khởi chạy được, để lần thử lại vẫn chạy)
+pub fn release_client_message(client_id: &str) {
+    with_db(|c| {
+        c.execute(
+            "DELETE FROM chat_client_messages WHERE client_id = ?1",
+            params![client_id],
+        )
+        .ok()
+    });
+}
+
+/// Conversation đã gắn với mã tin nhắn (rỗng nếu chưa biết)
+pub fn client_message_conversation(client_id: &str) -> String {
+    with_db(|c| {
+        c.query_row(
+            "SELECT conversation_id FROM chat_client_messages WHERE client_id = ?1",
+            params![client_id],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+    })
+    .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod client_message_tests {
+    use super::*;
+
+    fn mem() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE chat_client_messages (
+                 client_id TEXT PRIMARY KEY,
+                 conversation_id TEXT NOT NULL,
+                 created_at TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        c
+    }
+
+    #[test]
+    fn same_client_id_is_claimed_once() {
+        let c = mem();
+        let now = "2026-12-02T10:00:00+00:00";
+        assert!(claim_client_message_on(&c, "m1", "", now).unwrap());
+        assert!(!claim_client_message_on(&c, "m1", "", now).unwrap());
+        assert!(claim_client_message_on(&c, "m2", "", now).unwrap());
+    }
+
+    #[test]
+    fn old_claims_are_pruned() {
+        let c = mem();
+        let old = "2026-11-01T10:00:00+00:00";
+        let now = "2026-12-02T10:00:00+00:00";
+        assert!(claim_client_message_on(&c, "old", "", old).unwrap());
+        // Sau khi quá hạn giữ, cùng mã được nhận lại như lượt mới
+        assert!(claim_client_message_on(&c, "new", "", now).unwrap());
+        assert!(claim_client_message_on(&c, "old", "", now).unwrap());
+    }
 }

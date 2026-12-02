@@ -24,15 +24,19 @@ pub(super) fn finish_turn(
         && agy_compact_checkpoint_written(&st.tracked_id);
     // agy: tiến trình thoát mã 0 nhưng lượt không có câu trả lời nào (thường do hết quota, lỗi không
     // được ghi vào transcript). Trước đây coi là thành công nên không hỏi/không hẹn gửi lại.
+    // Claude: khi `rate_limit_event` báo rejected nhưng tiến trình thoát mã 0 và không có câu trả lời,
+    // cũng coi là lỗi giới hạn để vào luồng gửi lại.
+    let empty_answer =
+        st.committed.trim().is_empty() && st.live.trim().is_empty() && !st.asked_question;
     let no_answer = is_ok
         && !compacted
-        && provider == Provider::Agy
-        && st.committed.trim().is_empty()
-        && st.live.trim().is_empty();
-    // agy in lỗi như văn bản trả lời (`error: ... RESOURCE_EXHAUSTED ...`, `AGY_ERROR: {...}`), không qua
-    // result_error hay stderr: nếu thấy thì coi là lượt thất bại để hỏi/hẹn gửi lại.
-    let text_error = if is_ok && !compacted && provider == Provider::Agy {
-        agy_text_error(&st.committed).or_else(|| agy_text_error(&st.live))
+        && empty_answer
+        && (provider == Provider::Agy || (provider == Provider::ClaudeCli && st.rate_limited));
+    // Lỗi giới hạn in như văn bản trả lời (`error: ... RESOURCE_EXHAUSTED ...`, `AGY_ERROR: {...}`,
+    // hoặc `You've hit your 5-hour limit...`), không qua result_error hay stderr: coi là lượt thất bại.
+    let text_error = if is_ok && !compacted {
+        provider_text_error(provider, &st.committed)
+            .or_else(|| provider_text_error(provider, &st.live))
     } else {
         None
     };
@@ -42,17 +46,21 @@ pub(super) fn finish_turn(
     } else if let Some(e) = text_error {
         e
     } else {
-        if no_answer {
-            agy_no_answer_reason()
+        let raw = st.result_error.clone().unwrap_or(stderr_msg);
+        if no_answer || (raw.trim().is_empty() && st.rate_limited) {
+            match provider {
+                Provider::Agy => agy_no_answer_reason(),
+                Provider::ClaudeCli => claude_no_answer_reason(),
+            }
         } else {
-            friendly_error(&st.result_error.clone().unwrap_or(stderr_msg))
+            friendly_error(&raw)
         }
     };
     let mut streaming_text = compose_text(&st.committed, &st.live);
     if compacted {
         streaming_text.push_str("\n\n✅ Đã nén ngữ cảnh (/compact) thành công.");
     }
-    if !is_ok && (no_answer || crate::chat::retry::is_rate_limit_error(&error)) {
+    if !is_ok && (no_answer || st.rate_limited || crate::chat::retry::is_rate_limit_error(&error)) {
         let mut request = ctx.request.clone();
         request.conversation_id = st.tracked_id.clone();
         crate::chat::retry::schedule(
@@ -197,17 +205,24 @@ pub fn stop_chat_turn(state: &AppState, conversation_id: &str) -> bool {
     false
 }
 
-/// Đổi thông báo lỗi kỹ thuật của CLI thành câu dễ hiểu cho người dùng
-/// Dòng lỗi giới hạn do agy in ra như văn bản trả lời (`error: ...`, `AGY_ERROR: {...}`).
-/// Chỉ khớp khi văn bản bắt đầu bằng `error:` hoặc chứa `AGY_ERROR:` và có mẫu giới hạn (quota, 429...),
-/// để không nhầm với câu trả lời bình thường có nhắc tới quota.
-pub(crate) fn agy_text_error(text: &str) -> Option<String> {
+/// Lỗi giới hạn in ra như văn bản trả lời (`error: ...`, `AGY_ERROR: {...}`, hoặc
+/// `You've hit your ... limit...` / `API Error: ...` của Claude).
+/// Chỉ khớp khi bắt đầu bằng tiền tố lỗi của CLI và có mẫu giới hạn, để không nhầm với câu trả lời thường.
+pub(crate) fn provider_text_error(provider: Provider, text: &str) -> Option<String> {
     let t = text.trim();
     if t.is_empty() {
         return None;
     }
-    let is_agy_error = t.to_lowercase().starts_with("error:") || t.contains("AGY_ERROR:");
-    if !is_agy_error || !crate::chat::retry::is_rate_limit_error(t) {
+    let lower = t.to_lowercase();
+    let has_error_prefix = match provider {
+        Provider::Agy => lower.starts_with("error:") || t.contains("AGY_ERROR:"),
+        Provider::ClaudeCli => {
+            lower.starts_with("you've hit your ")
+                || lower.starts_with("api error:")
+                || lower.starts_with("error:")
+        }
+    };
+    if !has_error_prefix || !crate::chat::retry::is_rate_limit_error(t) {
         return None;
     }
     t.lines()
@@ -216,9 +231,12 @@ pub(crate) fn agy_text_error(text: &str) -> Option<String> {
         .map(|l| l.to_string())
 }
 
-/// Lý do khi lượt agy kết thúc không có phản hồi: nêu các hạn mức đã cạn (từ quota snapshot) nếu có.
-pub(super) fn agy_no_answer_reason() -> String {
-    let report = crate::scanner::agy_quota_report(false);
+#[cfg(test)]
+pub(crate) fn agy_text_error(text: &str) -> Option<String> {
+    provider_text_error(Provider::Agy, text)
+}
+
+fn quota_report_no_answer_reason(label: &str, report: crate::models::QuotaReport) -> String {
     let exhausted: Vec<(String, String, String)> = report
         .groups
         .iter()
@@ -235,14 +253,32 @@ pub(super) fn agy_no_answer_reason() -> String {
                 })
         })
         .collect();
-    no_answer_reason(&exhausted)
+    no_answer_reason_for(label, &exhausted)
+}
+
+/// Lý do khi lượt agy kết thúc không có phản hồi: nêu các hạn mức đã cạn (từ quota snapshot) nếu có.
+pub(super) fn agy_no_answer_reason() -> String {
+    quota_report_no_answer_reason("Agy", crate::scanner::agy_quota_report(false))
+}
+
+/// Lý do khi lượt Claude kết thúc với giới hạn mà không có thông điệp lỗi: nêu hạn mức đã cạn nếu có.
+pub(super) fn claude_no_answer_reason() -> String {
+    quota_report_no_answer_reason("Claude", crate::scanner::claude_quota_report())
+}
+
+#[cfg(test)]
+pub(crate) fn no_answer_reason(exhausted: &[(String, String, String)]) -> String {
+    no_answer_reason_for("Agy", exhausted)
 }
 
 /// Thông điệp lỗi từ danh sách hạn mức đã cạn `(nhóm, cửa sổ, thời điểm reset RFC3339)`.
 /// Không có hạn mức nào cạn thì ghi rõ lý do không rõ.
-pub(crate) fn no_answer_reason(exhausted: &[(String, String, String)]) -> String {
+pub(crate) fn no_answer_reason_for(
+    provider_label: &str,
+    exhausted: &[(String, String, String)],
+) -> String {
     if exhausted.is_empty() {
-        return "Agy kết thúc lượt mà không có phản hồi (lý do không rõ)".to_string();
+        return format!("{provider_label} kết thúc lượt mà không có phản hồi (lý do không rõ)");
     }
     let parts: Vec<String> = exhausted
         .iter()
@@ -380,6 +416,25 @@ mod compact_tests {
         // Lỗi khác không phải giới hạn
         assert_eq!(agy_text_error("error: file not found"), None);
         assert_eq!(agy_text_error(""), None);
+    }
+
+    #[test]
+    fn claude_text_error_detects_limit_error_printed_as_answer() {
+        let text = "You've hit your 5-hour limit · resets 2:30am (Asia/Ho_Chi_Minh)";
+        assert_eq!(
+            provider_text_error(Provider::ClaudeCli, text).as_deref(),
+            Some(text)
+        );
+        assert_eq!(
+            provider_text_error(Provider::ClaudeCli, "API Error: 429 rate limit exceeded")
+                .as_deref(),
+            Some("API Error: 429 rate limit exceeded")
+        );
+        // Câu trả lời bình thường không bị nhầm
+        assert_eq!(
+            provider_text_error(Provider::ClaudeCli, "Bạn đã chạm rate limit khi gọi API."),
+            None
+        );
     }
 
     #[test]

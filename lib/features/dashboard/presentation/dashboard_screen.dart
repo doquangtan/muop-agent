@@ -19,6 +19,7 @@ import 'package:muop_agent/features/settings/presentation/settings_screen.dart';
 import 'package:muop_agent/features/chat/domain/chat_entities.dart';
 import 'package:muop_agent/features/chat/domain/chat_repository.dart';
 import 'package:muop_agent/features/chat/domain/model_groups.dart';
+import 'package:muop_agent/features/chat/domain/outgoing_message.dart';
 import 'package:muop_agent/features/chat/presentation/chat_canvas_view.dart';
 import 'package:muop_agent/features/connection/domain/connection_repository.dart';
 import 'package:muop_agent/features/docker/presentation/docker_screen.dart';
@@ -159,6 +160,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   final Map<String, String> _modelBySession = {};
   bool _isNewConversationMode = false;
   bool _isSendingPrompt = false;
+  /// Tin nhắn vừa gửi từ app, theo khóa đích (id conversation, hoặc `pending_optimistic` khi chưa có).
+  /// Hiện ngay trên khung chat; máy chủ xác nhận thì giữ nguyên, lỗi thì có thử lại/huỷ.
+  Map<String, List<OutgoingMessage>> _outgoing = {};
 
   /// Rail hội thoại được ghim (mở rộng hẳn) trên desktop; mặc định hiện sidebar
   bool _showDesktopSidebar = true;
@@ -1269,16 +1273,40 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       error: '',
     );
 
-    setState(() {
-      _isSendingPrompt = true;
-      _activeStreams = {..._activeStreams, optKey: optState};
-    });
-
+    // Conversation đang có lượt chạy (ví dụ Claude đang chờ đáp án): không thay stream thật bằng bản lạc quan
+    final runningNow = _activeStreams[optKey]?.isRunning == true;
     final effectiveModel = (model != null && model.isNotEmpty)
         ? model
         : _sendModel;
+    final isPeer = isPeerModel(effectiveModel);
+    // Tin nhắn hiện ngay trên khung chat (đang gửi) trước khi máy chủ trả lời. Máy phụ chưa hỗ trợ mã tin nhắn nên không dùng.
+    final outgoing = isPeer
+        ? null
+        : OutgoingMessage(
+            id: newOutgoingId(),
+            text: promptText,
+            images: images,
+            targetKey: optKey,
+            projectPath: targetProjectPath,
+            model: effectiveModel,
+            agentName: _selectedAgent,
+            baselineCount: countMatchingUserSteps(
+              promptText,
+              _activeSession?.steps ?? const [],
+            ),
+            createdAt: DateTime.now(),
+          );
+    setState(() {
+      _isSendingPrompt = true;
+      if (!runningNow) {
+        _activeStreams = {..._activeStreams, optKey: optState};
+      }
+      if (outgoing != null) {
+        _addOutgoing(outgoing);
+      }
+    });
 
-    final result = isPeerModel(effectiveModel)
+    final result = isPeer
         ? await _sendToPeer(
             prompt: promptText,
             projectPath: targetProjectPath,
@@ -1294,10 +1322,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
             agentName: _selectedAgent,
             model: effectiveModel,
             images: images,
+            clientMessageId: outgoing?.id,
           );
 
     if (!mounted) return;
     setState(() => _isSendingPrompt = false);
+    if (outgoing != null) {
+      _settleOutgoing(outgoing, result);
+    }
 
     if (result.ok) {
       setState(() {
@@ -1346,6 +1378,112 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
         ),
       );
     }
+  }
+
+  /// Khóa tin đang gửi của khung chat hiện tại
+  String get _outgoingKeyForView => _isNewConversationMode
+      ? 'pending_optimistic'
+      : (_selectedSessionId ?? 'pending_optimistic');
+
+  void _addOutgoing(OutgoingMessage message) {
+    final list = _outgoing[message.targetKey] ?? const <OutgoingMessage>[];
+    _outgoing = {
+      ..._outgoing,
+      message.targetKey: [...list, message],
+    };
+  }
+
+  /// Cập nhật tin đang gửi theo kết quả máy chủ. Thành công thì chuyển sang khóa conversation thật.
+  void _settleOutgoing(OutgoingMessage sent, ChatSendResult result) {
+    if (!mounted) return;
+    setState(() {
+      final fromKey = sent.targetKey;
+      final list = _outgoing[fromKey];
+      if (list == null) return;
+      final toKey = result.ok && result.conversationId.isNotEmpty
+          ? result.conversationId
+          : fromKey;
+      final next = <OutgoingMessage>[];
+      for (final m in list) {
+        if (m.id != sent.id) {
+          next.add(m);
+          continue;
+        }
+        next.add(
+          result.ok
+              ? m.copyWith(
+                  status: OutgoingStatus.sent,
+                  error: '',
+                  targetKey: toKey,
+                  conversationId: result.conversationId,
+                )
+              : m.copyWith(
+                  status: OutgoingStatus.failed,
+                  error: result.error,
+                ),
+        );
+      }
+      final rest = Map<String, List<OutgoingMessage>>.from(_outgoing)
+        ..remove(fromKey);
+      if (toKey == fromKey) {
+        rest[fromKey] = next;
+      } else {
+        rest[fromKey] = list.where((m) => m.id != sent.id).toList();
+        if (rest[fromKey]!.isEmpty) rest.remove(fromKey);
+        rest[toKey] = [...(rest[toKey] ?? const []), ...next.where((m) => m.id == sent.id)];
+      }
+      _outgoing = rest;
+    });
+  }
+
+  /// Gửi lại tin lỗi với cùng mã: máy chủ nhận ra mã đã có thì không chạy lượt thứ hai
+  Future<void> _retryOutgoing(OutgoingMessage failed) async {
+    setState(() {
+      final list = _outgoing[failed.targetKey] ?? const <OutgoingMessage>[];
+      _outgoing = {
+        ..._outgoing,
+        failed.targetKey: [
+          for (final m in list)
+            m.id == failed.id
+                ? m.copyWith(status: OutgoingStatus.sending, error: '')
+                : m,
+        ],
+      };
+    });
+    final convId = failed.conversationId.isNotEmpty
+        ? failed.conversationId
+        : (failed.targetKey == 'pending_optimistic' ? '' : failed.targetKey);
+    final result = await _chatRepo.sendRemoteChatPrompt(
+      address: _serverAddress,
+      prompt: failed.text,
+      projectPath: failed.projectPath,
+      conversationId: convId,
+      agentName: failed.agentName,
+      model: failed.model,
+      images: failed.images,
+      clientMessageId: failed.id,
+    );
+    if (!mounted) return;
+    _settleOutgoing(failed, result);
+    if (result.ok) {
+      // Conversation mới: chuyển khung chat sang conversation thật để tin vừa gửi vẫn hiện
+      if (result.conversationId.isNotEmpty) {
+        setState(() {
+          _isNewConversationMode = false;
+          _selectedSessionId ??= result.conversationId;
+        });
+      }
+      _sessionsRepo.requestSync();
+    }
+  }
+
+  /// Huỷ tin chưa gửi được (không gửi nữa)
+  void _cancelOutgoing(OutgoingMessage failed) {
+    setState(() {
+      final list = _outgoing[failed.targetKey] ?? const <OutgoingMessage>[];
+      final next = list.where((m) => m.id != failed.id).toList();
+      _outgoing = {..._outgoing, failed.targetKey: next};
+    });
   }
 
   /// Model gửi vào một conversation có sẵn: model đã dùng gần nhất, không hợp lệ thì mặc định của provider
@@ -3252,6 +3390,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       );
     }
     return ChatCanvasView(
+      outgoingMessages: _outgoing[_outgoingKeyForView] ?? const [],
+      onRetryOutgoing: _retryOutgoing,
+      onCancelOutgoing: _cancelOutgoing,
       floatingTopHeader: floatingHeader,
       desktopLeftInset: desktopLeftInset,
       workspaceRoot: _serverWorkspaceRoot,

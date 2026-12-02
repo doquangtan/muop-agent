@@ -294,6 +294,10 @@ pub struct ChatSendRequest {
     /// qua `/api/fs/*` rồi thay `project_path` bằng điểm mount. Không gửi thì chạy trên máy này.
     #[serde(default)]
     pub remote_project: Option<RemoteProject>,
+    /// Mã do app tạo cho mỗi tin nhắn. Gửi lại cùng mã (khi lần trước không nhận được phản hồi)
+    /// không tạo lượt trùng: server nhớ mã đã nhận trong `chat_client_messages`.
+    #[serde(default)]
+    pub client_message_id: Option<String>,
 }
 
 /// Thư mục project trên máy khác: các địa chỉ có thể dùng để kết nối tới máy đó và đường dẫn tuyệt đối

@@ -79,6 +79,7 @@ pub fn check(state: &AppState) -> Vec<String> {
             model: store::conversation_model(&cid).unwrap_or_default(),
             images: Vec::new(),
             remote_project: None,
+            client_message_id: None,
         };
         stop_stalled(state, &cid, pid, &err.message);
         if remaining > 0 && !request.prompt.is_empty() {

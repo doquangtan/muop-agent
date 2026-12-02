@@ -28,6 +28,8 @@ pub struct AppState {
     pub last_quotas_json: Arc<Mutex<String>>,
     /// Câu hỏi từ AI: key = conversation_id, value = danh sách câu hỏi
     pub ai_questions: Arc<Mutex<HashMap<String, Vec<crate::models::AIQuestion>>>>,
+    /// Kênh tới tiến trình Claude đang chạy, theo conversation (nhận đáp án cho câu hỏi đang chờ)
+    pub claude_channels: ClaudeChannels,
     /// Quay màn hình và phát luồng về app (bật bằng checkbox trên tray)
     pub screen: Arc<crate::screen::ScreenManager>,
 }
@@ -43,6 +45,7 @@ impl AppState {
             adopted_turns: Arc::new(Mutex::new(HashMap::new())),
             last_quotas_json: Arc::new(Mutex::new(String::new())),
             ai_questions: Arc::new(Mutex::new(HashMap::new())),
+            claude_channels: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 

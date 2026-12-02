@@ -49,6 +49,7 @@ class ChatRepositoryImpl implements ChatRepository {
     String? agentName,
     String? model,
     List<ChatImageAttachment> images = const [],
+    String? clientMessageId,
   }) async {
     final baseUrl = normalizeBaseUrl(address);
     try {
@@ -64,6 +65,8 @@ class ChatRepositoryImpl implements ChatRepository {
           'agentName': agentName ?? '',
           'model': model ?? '',
           'images': images.map((image) => image.toJson()).toList(),
+          if (clientMessageId != null && clientMessageId.isNotEmpty)
+            'clientMessageId': clientMessageId,
         },
         timeout: sendTimeout,
       );

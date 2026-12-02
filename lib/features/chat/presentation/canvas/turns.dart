@@ -166,6 +166,22 @@ extension _CanvasExtTurns on _ChatCanvasViewState {
       );
     }
 
+    // Tin vừa gửi (chưa có trong lịch sử trên máy chủ) nằm ngay trên thẻ AI đang stream của nó
+    final outgoingNow = visibleOutgoing(
+      widget.outgoingMessages,
+      widget.session?.steps ?? const <AgentStep>[],
+      DateTime.now(),
+    );
+    for (final message in outgoingNow.reversed) {
+      blocks.add(
+        _ChatFlatBlock(
+          kind: _ChatBlockKind.outgoingBubble,
+          keyId: 'outgoing_${message.id}',
+          outgoing: message,
+        ),
+      );
+    }
+
     // Duyệt từ mới nhất đến cũ nhất (ListView reverse: block push trước nằm dưới cùng)
     for (int i = visibleTurns.length - 1; i >= 0; i--) {
       final turn = visibleTurns[i];

@@ -59,8 +59,15 @@ pub async fn handle_chat_send(
     Json(req): Json<ChatSendRequest>,
 ) -> impl IntoResponse {
     let result = chat::start_chat_turn(state.clone(), req).await;
-    state.broadcast_session_update(&result.conversation_id);
-    state.emit_session_files_to_room(&result.conversation_id);
+    // Phát cập nhật session chạy nền: quét session nặng không được làm chậm câu trả lời gửi tin
+    {
+        let st = state.clone();
+        let cid = result.conversation_id.clone();
+        tokio::task::spawn_blocking(move || {
+            st.broadcast_session_update(&cid);
+            st.emit_session_files_to_room(&cid);
+        });
+    }
     let status = if result.ok {
         StatusCode::OK
     } else {

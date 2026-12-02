@@ -6,7 +6,10 @@
 //!   Khi transcript lớn thêm, chỉ đọc đúng phần byte mới và cập nhật trạng thái (O(phần mới), không đọc lại cả file).
 //! - Steps cuối được đọc bằng seek theo chỉ mục khi cần; không giữ trong RAM.
 
-use super::transcript::{finish, parse_single_agent_step, transcript_fingerprint, transcript_path};
+use super::transcript::{
+    finish, parse_single_agent_step, restore_truncated_fields, transcript_fingerprint,
+    transcript_path,
+};
 use super::*;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::sync::Mutex;
@@ -92,10 +95,15 @@ fn feed(
         state.has_edit_or_parallel = true;
     }
 
+    // `ask_question` không phải tool đang chạy: lượt kết thúc với nó nghĩa là đang chờ người dùng trả lời,
+    // không phải bị gián đoạn giữa chừng. Vì vậy không tính vào `has_tool_calls`.
     state.last_step = Some(LastStepMeta {
         step_type: step.step_type.clone(),
         status: step.status.clone(),
-        has_tool_calls: !step.tool_calls.is_empty(),
+        has_tool_calls: step
+            .tool_calls
+            .iter()
+            .any(|t| t.name != crate::chat::ASK_QUESTION_TOOL),
     });
 
     for tc in &step.tool_calls {
@@ -363,7 +371,7 @@ pub(super) fn sync(id: &str, file_modified: DateTime<Utc>) -> Option<TranscriptM
                 state.referenced_ids.push(sid);
             }
         }
-        let Ok(map) = serde_json::from_str::<Value>(line) else {
+        let Ok(mut map) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         let step_index = map
@@ -371,6 +379,7 @@ pub(super) fn sync(id: &str, file_modified: DateTime<Utc>) -> Option<TranscriptM
             .and_then(|v| v.as_u64())
             .map(|v| v as usize)
             .unwrap_or(state.total_step_count);
+        restore_truncated_fields(&mut map, step_index, &path);
         let seq = state.total_step_count;
         state.total_step_count += 1;
         feed(&mut state, &map, step_index, file_modified, &conv_id_re);
@@ -405,7 +414,8 @@ pub(super) fn tail_steps(id: &str, n: usize, file_modified: DateTime<Utc>) -> Ve
     if rows.is_empty() {
         return Vec::new();
     }
-    let Ok(mut file) = fs::File::open(transcript_path(id)) else {
+    let path = transcript_path(id);
+    let Ok(mut file) = fs::File::open(&path) else {
         return Vec::new();
     };
     let agy_turns = load_agy_turn_models(id);
@@ -421,10 +431,11 @@ pub(super) fn tail_steps(id: &str, n: usize, file_modified: DateTime<Utc>) -> Ve
         let Ok(text) = std::str::from_utf8(&buf) else {
             continue;
         };
-        let Ok(map) = serde_json::from_str::<Value>(text.trim()) else {
+        let Ok(mut map) = serde_json::from_str::<Value>(text.trim()) else {
             continue;
         };
         let step_index = step_index as usize;
+        restore_truncated_fields(&mut map, step_index, &path);
         let mut step = parse_single_agent_step(&map, step_index, file_modified);
         if step.step_type == "PLANNER_RESPONSE" {
             let step_time = match DateTime::parse_from_rfc3339(&step.created_at) {
