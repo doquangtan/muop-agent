@@ -15,6 +15,7 @@ mod lsp;
 mod models;
 mod scanner;
 mod screen;
+mod session_watch;
 mod setup;
 mod sftp;
 mod socket;
@@ -80,63 +81,9 @@ async fn main() {
     //  - session:update  : đúng conversation có thay đổi
     //  - projects:update : metadata project thay đổi
     //  - snapshot:update : full resync khi có conversation bị xoá khỏi đĩa
+    // Theo dõi thay đổi session và phát socket (phần nặng chạy ngoài worker của tokio)
     let watcher_state = app_state.clone();
-    tokio::spawn(async move {
-        let mut ticker = interval(Duration::from_millis(1500));
-        let mut tracker = scanner::init_session_change_tracker();
-        // Bản streams đã phát gần nhất (JSON) để chỉ phát `streams:update` khi có thay đổi
-        let mut last_streams: Option<String> = None;
-        loop {
-            ticker.tick().await;
-            // Lượt đã nhận lại mà tiến trình đã kết thúc: đóng stream và làm mới session
-            for cid in chat::recovery::reconcile_adopted_turns(&watcher_state) {
-                watcher_state.broadcast_session_update(&cid);
-            }
-            let changes = scanner::detect_changed_sessions(&mut tracker);
-
-            for rid in &changes.removed_ids {
-                if let Some(ns) = watcher_state.io.of("/") {
-                    let _ = ns.emit("session:removed", &json!({ "id": rid }));
-                }
-            }
-
-            let streams_now = watcher_state
-                .active_streams
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default();
-            if let Ok(serialized) = serde_json::to_string(&streams_now) {
-                if last_streams.as_deref() != Some(serialized.as_str()) {
-                    last_streams = Some(serialized);
-                    if let Some(ns) = watcher_state.io.of("/") {
-                        let _ = ns.emit("streams:update", &json!({ "activeStreams": streams_now }));
-                    }
-                }
-            }
-
-            if !changes.changed_sessions.is_empty() {
-                let streams = watcher_state
-                    .active_streams
-                    .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
-                for sid in changes.changed_sessions {
-                    if let Some(session) = scanner::get_single_session_with_streams(&sid, &streams)
-                    {
-                        if let Ok(val) = serde_json::to_value(&session) {
-                            if let Some(ns) = watcher_state.io.of("/") {
-                                let _ = ns.emit("session:update", &val);
-                            }
-                        }
-                    }
-                }
-            }
-
-            if changes.projects_changed {
-                watcher_state.broadcast_projects_update();
-            }
-        }
-    });
+    tokio::spawn(session_watch::run(watcher_state));
 
     // Watcher quota: định kỳ hỏi daemon, chỉ phát `quotas:update` khi số liệu thực sự thay đổi
     let quota_state = app_state.clone();

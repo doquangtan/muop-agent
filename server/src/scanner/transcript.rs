@@ -152,6 +152,114 @@ pub(super) fn transcript_path(id: &str) -> PathBuf {
         .join(".system_generated/logs/transcript.jsonl")
 }
 
+/// Trường agy có thể cắt bớt trong `transcript.jsonl` (liệt kê ở `truncated_fields`)
+const RESTORABLE_FIELDS: [&str; 2] = ["content", "thinking"];
+
+/// Khôi phục nội dung agy đã cắt bớt trong `transcript.jsonl`.
+///
+/// Khi nội dung dài (ví dụ kế hoạch gần 10.000 ký tự), agy ghi `truncated_fields` và giữ bản đầy đủ
+/// trong `transcript_full.jsonl` cùng thư mục. Không có bản đầy đủ thì giữ nguyên bản đã cắt.
+pub(super) fn restore_truncated_fields(map: &mut Value, step_index: usize, transcript: &Path) {
+    let wanted: Vec<&str> = match map.get("truncated_fields").and_then(|v| v.as_array()) {
+        Some(list) => {
+            let truncated: Vec<&str> = list.iter().filter_map(|v| v.as_str()).collect();
+            RESTORABLE_FIELDS
+                .into_iter()
+                .filter(|f| truncated.contains(f))
+                .collect()
+        }
+        None => return,
+    };
+    if wanted.is_empty() {
+        return;
+    }
+    let Some(full) = full_step_map(transcript, step_index) else {
+        return;
+    };
+    let Some(obj) = map.as_object_mut() else {
+        return;
+    };
+    for field in wanted {
+        if let Some(value) = full.get(field) {
+            obj.insert(field.to_string(), value.clone());
+        }
+    }
+}
+
+/// Bản đầy đủ của bước `step_index` trong `transcript_full.jsonl` (cùng thư mục với `transcript`).
+/// Chỉ được gọi cho bước có trường bị cắt nên số lần đọc file thường rất ít.
+fn full_step_map(transcript: &Path, step_index: usize) -> Option<Value> {
+    let text = std::fs::read_to_string(transcript.with_file_name("transcript_full.jsonl")).ok()?;
+    text.lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|v| v.get("step_index").and_then(|s| s.as_u64()) == Some(step_index as u64))
+}
+
+#[cfg(test)]
+mod restore_truncated_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Thư mục tạm riêng cho mỗi test, giả lập `.system_generated/logs/`
+    fn logs_dir() -> PathBuf {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "muop-restore-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn restores_truncated_content_from_full_file() {
+        let dir = logs_dir();
+        let transcript = dir.join("transcript.jsonl");
+        std::fs::write(
+            dir.join("transcript_full.jsonl"),
+            "{\"step_index\": 1, \"content\": \"ngắn\"}\n{\"step_index\": 2, \"content\": \"ĐẦY ĐỦ\"}\n",
+        )
+        .unwrap();
+        let mut map = serde_json::json!({
+            "step_index": 2,
+            "content": "ĐẦ",
+            "truncated_fields": ["content"]
+        });
+        restore_truncated_fields(&mut map, 2, &transcript);
+        assert_eq!(map["content"], "ĐẦY ĐỦ");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn keeps_truncated_content_without_full_file() {
+        let dir = logs_dir();
+        let mut map = serde_json::json!({
+            "step_index": 2,
+            "content": "cắt",
+            "truncated_fields": ["content"]
+        });
+        restore_truncated_fields(&mut map, 2, &dir.join("transcript.jsonl"));
+        assert_eq!(map["content"], "cắt");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn untruncated_step_is_not_touched() {
+        let dir = logs_dir();
+        std::fs::write(
+            dir.join("transcript_full.jsonl"),
+            "{\"step_index\": 3, \"content\": \"khác\"}\n",
+        )
+        .unwrap();
+        let mut map = serde_json::json!({ "step_index": 3, "content": "gốc" });
+        restore_truncated_fields(&mut map, 3, &dir.join("transcript.jsonl"));
+        assert_eq!(map["content"], "gốc");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
 /// Trạng thái và pha của lượt agy theo bước cuối và thời điểm hiện tại (không cache: phụ thuộc thời gian).
 pub(super) fn derive_status(
     last: Option<&LastStepMeta>,

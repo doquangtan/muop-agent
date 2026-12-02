@@ -97,6 +97,7 @@ pub async fn handle_plan_action(
             model: req.model.clone(),
             images: Vec::new(),
             remote_project: None,
+            client_message_id: None,
         };
 
         let result = chat::start_chat_turn(state.clone(), send_req).await;
@@ -134,6 +135,7 @@ pub async fn handle_plan_action(
             model: req.model.clone(),
             images: Vec::new(),
             remote_project: None,
+            client_message_id: None,
         };
 
         let result = chat::start_chat_turn(state.clone(), send_req).await;

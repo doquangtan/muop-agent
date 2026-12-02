@@ -5,34 +5,6 @@ use super::*;
 /// Thư mục mặc định của CLI là `antigravity-cli`; trên Mac (phiên SSH lưu token ra file) hai thư mục này tách rời.
 pub const AGY_APP_DATA_ARG: &str = "--app_data_dir=antigravity";
 
-pub(super) fn agy_args(
-    prompt: &str,
-    model: &str,
-    conv_id: Option<&str>,
-    agent: &str,
-) -> Vec<String> {
-    let mut args = vec![
-        AGY_APP_DATA_ARG.to_string(),
-        "--dangerously-skip-permissions".to_string(),
-        "--output-format=stream-json".to_string(),
-    ];
-    if let Some(cid) = conv_id {
-        args.push("--conversation".to_string());
-        args.push(cid.to_string());
-    }
-    if !agent.is_empty() && agent != "Coordinator" && agent != "default" {
-        args.push("--agent".to_string());
-        args.push(agent.to_string());
-    }
-    if !model.is_empty() {
-        args.push("--model".to_string());
-        args.push(model.to_string());
-    }
-    args.push("-p".to_string());
-    args.push(prompt.to_string());
-    args
-}
-
 /// Nhãn source của session Claude Code, khớp với `ConversationSession.source` phía scanner
 pub const CLAUDE_SOURCE: &str = "claude-cli";
 /// Nhãn source của session Antigravity (agy)
@@ -55,15 +27,14 @@ pub(super) fn strip_plan_command(prompt: &str) -> (bool, &str) {
     }
 }
 
-/// Tham số `claude`. Khi `stream_input` = true, nội dung (chữ + ảnh) được gửi qua stdin dạng
-/// stream-json nên `prompt` không đi qua argv.
+/// Tham số `claude`. Nội dung lượt (chữ + ảnh) luôn được gửi qua stdin dạng stream-json, nên không có
+/// prompt trong argv. `--permission-prompt-tool stdio` để CLI hỏi người dùng qua control protocol
+/// (tool `AskUserQuestion`): tiến trình chờ đáp án trên stdin trong cùng lượt.
 pub(super) fn claude_args(
-    prompt: &str,
     model: &str,
     conv_id: Option<&str>,
     cwd: &str,
     plan_mode: bool,
-    stream_input: bool,
 ) -> Vec<String> {
     // Claude Code không tự nhận thư mục làm việc từ tiến trình cha một cách đáng tin cậy,
     // nên đưa đường dẫn project vào system prompt và cấp quyền truy cập thư mục đó tường minh.
@@ -72,13 +43,11 @@ pub(super) fn claude_args(
     );
     // Mức suy nghĩ nằm ở hậu tố của id model (ví dụ `...-high`): tách ra và truyền bằng --effort
     let (base_model, effort) = crate::claude::code::split_effort(model);
-    let mut args: Vec<String> = vec!["-p".to_string()];
-    if stream_input {
-        args.push("--input-format".to_string());
-        args.push("stream-json".to_string());
-    } else {
-        args.push(prompt.to_string());
-    }
+    let mut args: Vec<String> = vec![
+        "-p".to_string(),
+        "--input-format".to_string(),
+        "stream-json".to_string(),
+    ];
     args.extend([
         "--output-format".to_string(),
         "stream-json".to_string(),
@@ -93,6 +62,8 @@ pub(super) fn claude_args(
     }
     args.push("--append-system-prompt".to_string());
     args.push(cwd_prompt);
+    args.push("--permission-prompt-tool".to_string());
+    args.push("stdio".to_string());
     if plan_mode {
         // Plan mode chỉ có hiệu lực khi không đi kèm --dangerously-skip-permissions
         args.push("--permission-mode".to_string());
@@ -166,7 +137,7 @@ mod claude_effort_args_tests {
 
     #[test]
     fn model_without_suffix_has_no_effort_flag() {
-        let args = claude_args("hi", "claude-opus-5-5", None, "/tmp", false, false);
+        let args = claude_args("claude-opus-5-5", None, "/tmp", false);
         assert_eq!(
             arg_after(&args, "--model").as_deref(),
             Some("claude-opus-5-5")
@@ -175,27 +146,28 @@ mod claude_effort_args_tests {
     }
 
     #[test]
-    fn stream_input_keeps_prompt_out_of_argv() {
-        let args = claude_args(
-            "nội dung",
-            "claude-haiku-5-5",
-            Some("cid-1"),
-            "/tmp",
-            false,
-            true,
-        );
+    fn claude_always_streams_input_and_asks_via_stdio() {
+        let args = claude_args("claude-haiku-5-5", Some("cid-1"), "/tmp", false);
+        assert!(args.iter().any(|a| a == "-p"));
         assert_eq!(
             arg_after(&args, "--input-format").as_deref(),
             Some("stream-json")
         );
-        assert!(!args.iter().any(|a| a == "nội dung"));
+        assert_eq!(
+            arg_after(&args, "--permission-prompt-tool").as_deref(),
+            Some("stdio")
+        );
         assert_eq!(arg_after(&args, "--resume").as_deref(), Some("cid-1"));
+        assert!(args.iter().any(|a| a == "--dangerously-skip-permissions"));
     }
 
     #[test]
-    fn text_only_keeps_prompt_in_argv() {
-        let args = claude_args("hi", "claude-haiku-5-5", None, "/tmp", false, false);
-        assert_eq!(arg_after(&args, "-p").as_deref(), Some("hi"));
-        assert!(!args.iter().any(|a| a == "--input-format"));
+    fn plan_mode_has_no_bypass_flag() {
+        let args = claude_args("claude-haiku-5-5", None, "/tmp", true);
+        assert!(!args.iter().any(|a| a == "--dangerously-skip-permissions"));
+        assert_eq!(
+            arg_after(&args, "--permission-mode").as_deref(),
+            Some("plan")
+        );
     }
 }

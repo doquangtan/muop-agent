@@ -138,6 +138,7 @@ async fn fire(state: AppState, dto: ScheduledSendDto) {
         model: dto.model.clone(),
         images: Vec::new(),
         remote_project: None,
+        client_message_id: None,
     };
     let res = chat::start_chat_turn(state.clone(), req).await;
     state.broadcast_session_update(&res.conversation_id);

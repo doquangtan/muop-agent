@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/theme/app_theme.dart';
+import 'package:muop_agent/features/chat/domain/ask_questions.dart';
 import 'package:muop_agent/core/theme/chat_theme_painter.dart';
 import 'package:muop_agent/core/widgets/liquid_glass.dart';
 import 'package:muop_agent/core/widgets/spinning_icon.dart';
@@ -14,6 +15,8 @@ import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/chat/domain/chat_entities.dart';
 import 'package:muop_agent/features/chat/domain/model_groups.dart';
+import 'package:muop_agent/features/chat/domain/outgoing_message.dart';
+import 'package:muop_agent/features/chat/presentation/outgoing_message_bubble.dart';
 import 'package:muop_agent/features/bridge/domain/peer_models.dart';
 import 'package:muop_agent/features/chat/presentation/quota_detail_sheet.dart';
 import 'package:muop_agent/features/chat/presentation/run_command_dialog.dart';
@@ -31,6 +34,7 @@ import 'package:muop_agent/features/server_files/presentation/server_file_browse
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 import 'package:muop_agent/features/sessions/presentation/agent_presentation.dart';
 
+part 'canvas/ask_question_card.dart';
 part 'canvas/blocks.dart';
 part 'canvas/canvas_models.dart';
 part 'canvas/chat_wallpaper.dart';
@@ -53,6 +57,9 @@ part 'canvas/welcome.dart';
 class ChatCanvasView extends StatefulWidget {
   const ChatCanvasView({
     super.key,
+    this.outgoingMessages = const [],
+    this.onRetryOutgoing,
+    this.onCancelOutgoing,
     required this.session,
     required this.projects,
     required this.selectedProject,
@@ -119,6 +126,10 @@ class ChatCanvasView extends StatefulWidget {
   });
 
   final ConversationSession? session;
+  /// Tin nhắn vừa gửi từ app (đang gửi / đã gửi chưa khớp lịch sử / lỗi)
+  final List<OutgoingMessage> outgoingMessages;
+  final ValueChanged<OutgoingMessage>? onRetryOutgoing;
+  final ValueChanged<OutgoingMessage>? onCancelOutgoing;
   final List<ProjectWorkspace> projects;
   final ProjectWorkspace? selectedProject;
   final List<String> availableAgents;
@@ -322,6 +333,7 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
   // Chữ ký nội dung steps: số lượng không đủ vì snapshot cắt còn 100 step nên
   // lượt trả lời mới có thể làm số lượng giữ nguyên. Dùng thêm step cuối và updatedAt.
   int _lastStepsSignature = -1;
+  int _lastOutgoingHash = 0;
   int _lastFilesTouchedCount = -1;
   int _lastLoadedTurnCount = -1;
   bool _lastIsLoadingMoreTurns = false;
@@ -372,6 +384,7 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
       _promptLayoutCache.clear();
       _lastSessionId = null;
       _lastStepsSignature = -1;
+      _lastOutgoingHash = 0;
       _lastFilesTouchedCount = -1;
       _lastLoadedTurnCount = -1;
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -508,6 +521,12 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
       widget.activeStream?.thinkingText.length,
       widget.activeStream?.activeStepType,
     );
+    // Tin đang gửi/lỗi là dữ liệu của khung chat: đổi trạng thái thì khối chat phải dựng lại
+    final currentOutgoingHash = Object.hashAll(
+      widget.outgoingMessages.map(
+        (m) => Object.hash(m.id, m.status, m.error, m.targetKey, m.conversationId),
+      ),
+    );
     final currentFilesTouchedCount = session?.filesTouched.length ?? 0;
     final currentResponseTurnsHash = _expandedResponseTurns.fold<int>(
       0,
@@ -523,6 +542,7 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
         session == null ||
         _lastSessionId != currentSessionId ||
         _lastStepsSignature != currentStepsSignature ||
+        _lastOutgoingHash != currentOutgoingHash ||
         _lastFilesTouchedCount != currentFilesTouchedCount ||
         _lastLoadedTurnCount != _loadedTurnCount ||
         _lastIsLoadingMoreTurns != _isLoadingMoreTurns ||
@@ -534,6 +554,7 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
     if (shouldRecomputeBlocks) {
       _lastSessionId = currentSessionId;
       _lastStepsSignature = currentStepsSignature;
+      _lastOutgoingHash = currentOutgoingHash;
       _lastFilesTouchedCount = currentFilesTouchedCount;
       _lastLoadedTurnCount = _loadedTurnCount;
       _lastIsLoadingMoreTurns = _isLoadingMoreTurns;

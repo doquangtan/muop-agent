@@ -60,6 +60,39 @@ pub(super) fn spawn_agy_sync(cid: String, delay_ms: u64) {
 /// Gửi một lượt chat tới backend tương ứng với model đã chọn:
 /// - `claude-cli:<alias>` → Claude Code CLI, tiếp tục session bằng `--resume`
 /// - `agy:<model>` → Antigravity CLI (`agy`)
+/// Xử lý `control_request` của Claude CLI. Với `AskUserQuestion` thì ghi nhận câu hỏi và chờ người dùng
+/// trả lời qua tin nhắn tiếp theo (xem `claude_channel::try_answer`). Các tool khác cần quyền bị từ chối:
+/// máy chủ không có người duyệt, và tiến trình không được treo chờ.
+async fn handle_claude_control(state: &AppState, stdin: &SharedStdin, cid: &str, map: &Value) {
+    let request_id = map
+        .get("request_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let request = map.get("request").cloned().unwrap_or(Value::Null);
+    if request.get("subtype").and_then(|v| v.as_str()) != Some("can_use_tool") {
+        let mut line = json!({
+            "type": "control_response",
+            "response": {"subtype": "error", "request_id": request_id, "error": "Máy chủ không hỗ trợ yêu cầu này"},
+        })
+        .to_string();
+        line.push('\n');
+        let _ = write_line(stdin, &line).await;
+        return;
+    }
+    let tool = request
+        .get("tool_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let input = request.get("input").cloned().unwrap_or(Value::Null);
+    if tool == ASK_USER_TOOL && !cid.is_empty() {
+        set_pending(state, cid, &request_id, &input);
+        return;
+    }
+    let message = "Máy chủ không cho phép tool này trong lượt chat.";
+    let _ = write_line(stdin, &deny_line(&request_id, message)).await;
+}
+
 pub async fn start_chat_turn(state: AppState, req: ChatSendRequest) -> ChatSendResponse {
     start_chat_turn_attempt(state, req, 0).await
 }
@@ -139,6 +172,19 @@ pub async fn start_chat_turn_attempt(
     }
 
     let clean_conv_id = req.conversation_id.trim().to_string();
+    // Claude đang chờ đáp án cho câu hỏi (AskUserQuestion): tin nhắn này là đáp án, không mở lượt mới
+    if provider == Provider::ClaudeCli && !clean_conv_id.is_empty() {
+        if let Some(result) = try_answer(&state, &clean_conv_id, &user_text).await {
+            let error = result.err().unwrap_or_default();
+            return ChatSendResponse {
+                ok: error.is_empty(),
+                conversation_id: clean_conv_id,
+                project_path: effective_cwd,
+                error,
+                source: provider_source(provider).to_string(),
+            };
+        }
+    }
     // Người dùng gửi tay thì lịch tự gửi lại đang chờ của conversation này không còn cần nữa
     if attempt == 0 && !clean_conv_id.is_empty() {
         crate::chat::retry::cancel(&state, &clean_conv_id);
@@ -152,6 +198,8 @@ pub async fn start_chat_turn_attempt(
     };
 
     // `stdin_payload`: nội dung gửi qua stdin (Claude stream-json khi có ảnh); None = không dùng stdin
+    // Nội dung gửi qua ACP cho lượt agy (đã ghép ghi chú project và đường dẫn ảnh)
+    let mut agy_prompt: Option<String> = None;
     let (bin, args, stdin_payload) = match provider {
         Provider::ClaudeCli => {
             let (plan_mode, body) = strip_plan_command(&user_text);
@@ -164,23 +212,15 @@ pub async fn start_chat_turn_attempt(
                     source: String::new(),
                 };
             }
-            let stream_input = !images.is_empty();
-            let payload =
-                stream_input.then(|| attachments::claude_stream_input_line(body, &images));
+            // Nội dung luôn gửi qua stdin (stream-json): stdin giữ mở để nhận đáp án cho câu hỏi
+            let payload = Some(attachments::claude_stream_input_line(body, &images));
             let bin = match crate::claude::code::claude_bin() {
                 Ok(bin) => bin,
                 Err(e) => return tool_missing_response(&req, e),
             };
             (
                 bin,
-                claude_args(
-                    body,
-                    &model,
-                    resume_id,
-                    &effective_cwd,
-                    plan_mode,
-                    stream_input,
-                ),
+                claude_args(&model, resume_id, &effective_cwd, plan_mode),
                 payload,
             )
         }
@@ -198,16 +238,8 @@ pub async fn start_chat_turn_attempt(
                 Ok(bin) => bin,
                 Err(e) => return tool_missing_response(&req, e),
             };
-            (
-                bin,
-                agy_args(
-                    &attachments::agy_prompt(&agy_text, &images),
-                    &model,
-                    resume_id,
-                    req.agent_name.trim(),
-                ),
-                None,
-            )
+            agy_prompt = Some(attachments::agy_prompt(&agy_text, &images));
+            (bin, agy_acp_args(req.agent_name.trim()), None)
         }
     };
 
@@ -221,6 +253,30 @@ pub async fn start_chat_turn_attempt(
         images.len(),
         user_text
     );
+
+    // Mã tin nhắn của app: gửi lại cùng mã (lần trước không nhận được phản hồi) thì không chạy lượt thứ hai.
+    // Chỉ nhận mã khi lượt đã qua kiểm tra đầu vào; lượt thử lại tự động (attempt > 0) không nhận lại.
+    let client_id = req
+        .client_message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let (Some(id), 0) = (client_id.as_deref(), attempt) {
+        if !crate::infra::store::claim_client_message(id, &clean_conv_id) {
+            let cid = crate::infra::store::client_message_conversation(id);
+            eprintln!(
+                "[CHAT_SEND] tin nhắn {id} đã được nhận trước đó (gửi lại), không chạy lượt mới"
+            );
+            return ChatSendResponse {
+                ok: true,
+                conversation_id: if cid.is_empty() { clean_conv_id } else { cid },
+                project_path: effective_cwd,
+                error: String::new(),
+                source: provider_source(provider).to_string(),
+            };
+        }
+    }
 
     // systemd-run (nếu dò được bằng which): chạy agent trong scope riêng, tách khỏi tiến trình server
     let mut cmd = match crate::infra::tools::resolve("systemd-run") {
@@ -242,7 +298,7 @@ pub async fn start_chat_turn_attempt(
 
     let mut child = match cmd
         .current_dir(&effective_cwd)
-        .stdin(if stdin_payload.is_some() {
+        .stdin(if stdin_payload.is_some() || provider == Provider::Agy {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -255,6 +311,9 @@ pub async fn start_chat_turn_attempt(
     {
         Ok(c) => c,
         Err(e) => {
+            if let (Some(id), 0) = (client_id.as_deref(), attempt) {
+                crate::infra::store::release_client_message(id);
+            }
             let label = match provider {
                 Provider::ClaudeCli => "Claude Code CLI",
                 Provider::Agy => "agy CLI",
@@ -296,18 +355,18 @@ pub async fn start_chat_turn_attempt(
     }
 
     let (tx, rx) = oneshot::channel::<String>();
-    let stdin_pipe = child.stdin.take();
+    let mut stdin_pipe = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let initial_cid = clean_conv_id.clone();
+    let agy_turn = agy_prompt.map(|prompt| AcpTurn {
+        cwd: effective_cwd.clone(),
+        conversation_id: resume_id.map(String::from),
+        model: model.clone(),
+        prompt,
+    });
 
     tokio::spawn(async move {
-        // Ghi stdin trước khi đọc stdout: ảnh có thể lớn, và CLI chỉ bắt đầu trả lời sau khi nhận đủ input
-        if let (Some(payload), Some(mut pipe)) = (stdin_payload, stdin_pipe) {
-            let _ = pipe.write_all(payload.as_bytes()).await;
-            let _ = pipe.shutdown().await;
-        }
-
         let mut st = TurnState {
             tracked_id: initial_cid,
             committed: String::new(),
@@ -315,26 +374,83 @@ pub async fn start_chat_turn_attempt(
             thinking_text: String::new(),
             current_block_type: String::new(),
             result_error: None,
+            rate_limited: false,
             init_tx: Some(tx),
             text_step: None,
             thoughts: Vec::new(),
+            asked_question: false,
+            result_seen: false,
         };
 
-        if let Some(out) = stdout {
-            let mut reader = BufReader::new(out).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
+        match (provider, agy_turn, stdout) {
+            // agy: lượt đi qua ACP để công cụ hỏi (`ask_question`) chờ người dùng trả lời
+            (Provider::Agy, Some(turn), Some(out)) => {
+                let mut lines = BufReader::new(out).lines();
+                if let Some(pipe) = stdin_pipe.as_mut() {
+                    if let Err(e) = run_agy_acp_turn(&ctx, &mut st, pipe, &mut lines, &turn).await {
+                        eprintln!("[AGY_ACP] conv='{}' lỗi: {e}", st.tracked_id);
+                        st.result_error = Some(e);
+                    }
+                } else {
+                    st.result_error = Some("Không mở được kênh ghi tới agy".to_string());
                 }
-                let Ok(map) = serde_json::from_str::<Value>(trimmed) else {
-                    continue;
-                };
-                match provider {
-                    Provider::Agy => handle_agy_event(&ctx, &mut st, &map),
-                    Provider::ClaudeCli => handle_claude_event(&ctx, &mut st, &map),
+                // Đóng stdin để `agy acp` kết thúc sau lượt
+                drop(stdin_pipe.take());
+            }
+            (_, _, Some(out)) => {
+                // Claude: nội dung lượt ghi qua stdin. stdin giữ mở để trả lời câu hỏi (AskUserQuestion),
+                // đóng khi lượt có kết quả để tiến trình thoát.
+                let stdin: Option<SharedStdin> = stdin_pipe
+                    .take()
+                    .map(|pipe| Arc::new(tokio::sync::Mutex::new(pipe)));
+                if let (Some(payload), Some(pipe)) = (stdin_payload, stdin.as_ref()) {
+                    if let Err(e) = write_line(pipe, &payload).await {
+                        st.result_error = Some(e);
+                    }
+                }
+                let mut registered: Option<String> = None;
+                let mut reader = BufReader::new(out).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(map) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
+                    if let Some(pipe) = stdin.as_ref() {
+                        let cid = st.tracked_id.clone();
+                        if !cid.is_empty()
+                            && cid != "new"
+                            && registered.as_deref() != Some(cid.as_str())
+                        {
+                            register(&ctx.state, &cid, pipe);
+                            registered = Some(cid);
+                        }
+                    }
+                    let kind = map.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if kind == "control_request" {
+                        if let Some(pipe) = stdin.as_ref() {
+                            let cid = registered.clone().unwrap_or_default();
+                            handle_claude_control(&ctx.state, pipe, &cid, &map).await;
+                        }
+                        continue;
+                    }
+                    handle_claude_event(&ctx, &mut st, &map);
+                    if kind == "result" {
+                        st.result_seen = true;
+                        if let Some(pipe) = stdin.as_ref() {
+                            let _ = pipe.lock().await.shutdown().await;
+                        }
+                        // Lượt đã có kết quả. CLI có thể giữ stdout mở (tiến trình con), nên không đợi EOF.
+                        break;
+                    }
+                }
+                if let (Some(pipe), Some(cid)) = (stdin.as_ref(), registered.as_ref()) {
+                    unregister(&ctx.state, cid, pipe);
                 }
             }
+            _ => {}
         }
 
         // Giữ các dòng stderr cuối (thông báo lỗi của CLI có thể nhiều dòng)
@@ -350,8 +466,28 @@ pub async fn start_chat_turn_attempt(
         let stderr_start = stderr_lines.len().saturating_sub(20);
         let stderr_msg = stderr_lines[stderr_start..].join("\n");
 
-        let status = child.wait().await;
-        let is_ok = status.map(|s| s.success()).unwrap_or(false) && st.result_error.is_none();
+        let status = if st.result_seen {
+            match timeout(Duration::from_secs(10), child.wait()).await {
+                Ok(status) => status,
+                Err(_) => {
+                    let _ = child.kill().await;
+                    child.wait().await
+                }
+            }
+        } else {
+            child.wait().await
+        };
+        if provider == Provider::Agy {
+            eprintln!(
+                "[AGY_ACP] conv='{}' thoát: {:?}, stderr: {}",
+                st.tracked_id,
+                status,
+                stderr_msg.chars().take(300).collect::<String>()
+            );
+        }
+        // Claude có kết quả thì thành công theo kết quả đó; tiến trình có thể bị dừng sau khi đã xong lượt
+        let exit_ok = status.map(|s| s.success()).unwrap_or(false);
+        let is_ok = (exit_ok || st.result_seen) && st.result_error.is_none();
         finish_turn(&ctx, st, is_ok, stderr_msg, provider);
     });
 
@@ -359,6 +495,11 @@ pub async fn start_chat_turn_attempt(
         Ok(Ok(cid)) => cid,
         _ => clean_conv_id,
     };
+    if let (Some(id), 0) = (client_id.as_deref(), attempt) {
+        if !resolved_id.is_empty() {
+            crate::infra::store::set_client_message_conversation(id, &resolved_id);
+        }
+    }
 
     ChatSendResponse {
         ok: true,

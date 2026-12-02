@@ -122,12 +122,18 @@ pub(super) struct TurnState {
     pub(super) thinking_text: String,
     pub(super) current_block_type: String,
     pub(super) result_error: Option<String>,
+    /// Lượt chat đã bị CLI báo giới hạn (rate limit / 429 / usage_limit_reached) qua cấu trúc event
+    pub(super) rate_limited: bool,
     pub(super) init_tx: Option<oneshot::Sender<String>>,
     /// Chỉ số bước agy đang ghép `text_delta` vào (để biết khi nào sang bước mới)
     pub(super) text_step: Option<u64>,
     /// Suy nghĩ của agy trong lượt, kèm vị trí trong `committed` lúc suy nghĩ bắt đầu.
     /// Chỉ dùng để hiện trong văn bản đang stream (`with_thoughts`), không lưu vào nội dung cuối.
     pub(super) thoughts: Vec<(usize, String)>,
+    /// Lượt đã gọi `ask_question`: đã có câu hỏi để người dùng trả lời, không coi là "không có câu trả lời"
+    pub(super) asked_question: bool,
+    /// Lượt đã nhận sự kiện kết quả (`result`) từ CLI
+    pub(super) result_seen: bool,
 }
 
 /// Ghép một `text_delta` của agy vào văn bản đã chốt. Khi sang bước trả lời khác (chỉ số bước đổi),

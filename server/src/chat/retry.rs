@@ -18,11 +18,11 @@ use crate::models::{
     RETRY_INTERVAL_MINUTES_MAX, RETRY_INTERVAL_MINUTES_MIN, RETRY_MAX_ATTEMPTS_LIMIT,
     RETRY_PROMPT_MAX_CHARS,
 };
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveTime, TimeZone, Utc};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, OnceLock};
 
 /// Chờ tối thiểu giữa hai lần gửi lại (tránh gọi liên tục khi thông điệp báo thời gian rất ngắn)
@@ -148,7 +148,7 @@ fn retries() -> &'static Mutex<HashMap<String, Slot>> {
 /// Các chuỗi lấy từ thông điệp thật của Claude CLI và agy (`Usage limit reached`, `MODEL_CAPACITY_EXHAUSTED`...).
 pub fn is_rate_limit_error(text: &str) -> bool {
     let lower = text.to_lowercase();
-    const PATTERNS: [&str; 12] = [
+    const PATTERNS: [&str; 14] = [
         "rate limit",
         "rate_limit",
         "ratelimit",
@@ -157,12 +157,20 @@ pub fn is_rate_limit_error(text: &str) -> bool {
         "quota",
         "too many requests",
         "usage limit",
+        "usage_limit",
         "hit your limit",
+        "out of extra usage",
         "overloaded",
         "model_capacity_exhausted",
         "model capacity",
     ];
     if PATTERNS.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    if Regex::new(r"(?i)\bhit your (?:\S+\s+){0,2}limit\b")
+        .map(|re| re.is_match(text))
+        .unwrap_or(false)
+    {
         return true;
     }
     Regex::new(r"\b429\b")
@@ -200,11 +208,13 @@ fn effective_prompt(cfg: &RetryConfigDto, original: &str) -> String {
     }
 }
 
-/// Thời gian chờ đọc được trong thông điệp: `retry in 30s`, `retry-after: 120`, hoặc epoch reset.
-/// Không đọc được thì `None`. Kết quả được giới hạn trong [MIN, MAX].
+/// Thời gian chờ đọc được trong thông điệp: `retry in 30s`, `retry-after: 120`, epoch reset,
+/// hoặc giờ reset kiểu Claude (`resets 2:30am (Asia/Ho_Chi_Minh)`). Không đọc được thì `None`.
+/// Kết quả được giới hạn trong [MIN, MAX].
 fn message_delay(text: &str, now: DateTime<Utc>) -> Option<ChronoDuration> {
     relative_delay_secs(text)
         .or_else(|| epoch_delay_secs(text, now))
+        .or_else(|| reset_clock_delay_secs(text, now))
         .map(|secs| ChronoDuration::seconds(secs.clamp(MIN_DELAY_SECS, MAX_MESSAGE_DELAY_SECS)))
 }
 
@@ -231,6 +241,78 @@ fn epoch_delay_secs(text: &str, now: DateTime<Utc>) -> Option<i64> {
     let epoch: i64 = re.captures(text)?.get(1)?.as_str().parse().ok()?;
     let delta = epoch - now.timestamp();
     (delta > 0).then_some(delta)
+}
+
+/// Đọc giờ reset dạng `resets 2:30am (Asia/Ho_Chi_Minh)` / `resets 3pm` / `resets 14:30`.
+/// Trả về số giây từ `now` tới mốc reset tiếp theo cộng [`RESET_MARGIN_SECS`].
+fn reset_clock_delay_secs(text: &str, now: DateTime<Utc>) -> Option<i64> {
+    let re =
+        Regex::new(r"(?i)\bresets\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*\(([^)]+)\))?").ok()?;
+    let caps = re.captures(text)?;
+    let raw_hour: u32 = caps.get(1)?.as_str().parse().ok()?;
+    let minute: u32 = caps
+        .get(2)
+        .and_then(|m| m.as_str().parse().ok())
+        .unwrap_or(0);
+    if minute >= 60 {
+        return None;
+    }
+    let hour = match caps.get(3).map(|m| m.as_str().to_lowercase()).as_deref() {
+        Some("am") => {
+            if !(1..=12).contains(&raw_hour) {
+                return None;
+            }
+            if raw_hour == 12 {
+                0
+            } else {
+                raw_hour
+            }
+        }
+        Some("pm") => {
+            if !(1..=12).contains(&raw_hour) {
+                return None;
+            }
+            if raw_hour == 12 {
+                12
+            } else {
+                raw_hour + 12
+            }
+        }
+        _ => {
+            if raw_hour >= 24 {
+                return None;
+            }
+            raw_hour
+        }
+    };
+    let time = NaiveTime::from_hms_opt(hour, minute, 0)?;
+    let is_utc = caps
+        .get(4)
+        .is_some_and(|m| m.as_str().trim().eq_ignore_ascii_case("utc"));
+    let target = if is_utc {
+        let today = now.date_naive();
+        let candidate = Utc.from_utc_datetime(&today.and_time(time));
+        if candidate > now {
+            candidate
+        } else {
+            Utc.from_utc_datetime(&today.succ_opt()?.and_time(time))
+        }
+    } else {
+        let now_local = now.with_timezone(&Local);
+        let today = now_local.date_naive();
+        let candidate = Local
+            .from_local_datetime(&today.and_time(time))
+            .earliest()
+            .filter(|dt| *dt > now_local)
+            .or_else(|| {
+                today
+                    .succ_opt()
+                    .and_then(|d| Local.from_local_datetime(&d.and_time(time)).earliest())
+            })?;
+        candidate.with_timezone(&Utc)
+    };
+    let delta = (target - now).num_seconds();
+    (delta > 0).then_some(delta + RESET_MARGIN_SECS)
 }
 
 /// Quota agy có nhóm theo họ model (Gemini; Claude và GPT). Trả về từ khóa để chọn nhóm khớp model.
@@ -530,7 +612,12 @@ fn schedule_inner(
 }
 
 /// Ngủ đến giờ rồi gửi lại (nếu lịch vẫn đúng thế hệ)
-async fn wait_then_fire(state: AppState, conversation_id: String, generation: u64, retry_at: DateTime<Utc>) {
+async fn wait_then_fire(
+    state: AppState,
+    conversation_id: String,
+    generation: u64,
+    retry_at: DateTime<Utc>,
+) {
     let delay = (retry_at - Utc::now()).to_std().unwrap_or_default();
     tokio::time::sleep(delay).await;
     fire(state, conversation_id, generation).await;
@@ -847,7 +934,6 @@ pub fn resume_all(state: &AppState) {
 mod tests {
     use super::*;
     const RETRY_DEFAULT_MAX_ATTEMPTS_FOR_TEST: u32 = 8;
-    use chrono::TimeZone;
 
     fn at(secs: i64) -> DateTime<Utc> {
         Utc.timestamp_opt(secs, 0).unwrap()
@@ -883,6 +969,13 @@ mod tests {
     #[test]
     fn detects_rate_limit_messages() {
         assert!(is_rate_limit_error("Usage limit reached · resets 3pm"));
+        assert!(is_rate_limit_error(
+            "You've hit your 5-hour limit · resets 2:30am (Asia/Ho_Chi_Minh)"
+        ));
+        assert!(is_rate_limit_error(
+            "You've hit your weekly limit · resets Dec 4, 1pm (Asia/Ho_Chi_Minh)"
+        ));
+        assert!(is_rate_limit_error("usage_limit_reached"));
         assert!(is_rate_limit_error("API Error: 429 Too Many Requests"));
         assert!(is_rate_limit_error("MODEL_CAPACITY_EXHAUSTED"));
         assert!(is_rate_limit_error(
@@ -915,6 +1008,21 @@ mod tests {
         assert_eq!(
             message_delay("retry in 1s", now),
             Some(ChronoDuration::seconds(MIN_DELAY_SECS))
+        );
+        // `NOW` = 1_700_000_000 = 2023-11-14T22:13:20Z -> 11:30pm UTC là 4600s sau + 60s margin
+        assert_eq!(
+            message_delay("You've hit your 5-hour limit · resets 11:30pm (UTC)", now),
+            Some(ChronoDuration::seconds(4600 + RESET_MARGIN_SECS))
+        );
+        // 2:30am UTC qua nửa đêm sang ngày hôm sau
+        assert_eq!(
+            message_delay("You've hit your 5-hour limit · resets 2:30am (UTC)", now),
+            Some(ChronoDuration::seconds(15400 + RESET_MARGIN_SECS))
+        );
+        // Ngày cụ thể không bị hiểu nhầm thành giờ trong ngày
+        assert_eq!(
+            reset_clock_delay_secs("You've hit your weekly limit · resets Dec 4, 1pm", now),
+            None
         );
     }
 

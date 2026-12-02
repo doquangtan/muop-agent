@@ -151,12 +151,17 @@ void main() {
   });
 
   testWidgets('nhiều lịch cùng conversation: hiện giờ gửi sớm nhất', (tester) async {
-    final early = DateTime(2026, 11, 29, 14, 5, 0);
+    // Cùng ngày hôm nay: chỉ hiện giờ, không kèm ngày (xem formatScheduleTime)
+    final today = DateTime.now();
+    final early = DateTime(today.year, today.month, today.day, 14, 5, 0);
     await pumpCanvas(
       tester,
       sessionId: 'conv-1',
       schedules: [
-        scheduled('conv-1', runAt: DateTime(2026, 11, 29, 15, 0, 0)),
+        scheduled(
+          'conv-1',
+          runAt: DateTime(today.year, today.month, today.day, 15, 0, 0),
+        ),
         scheduled('conv-1', runAt: early),
       ],
     );
