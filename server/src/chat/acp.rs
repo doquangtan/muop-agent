@@ -139,6 +139,15 @@ impl AcpConn<'_> {
                             .get("message")
                             .and_then(|v| v.as_str())
                             .unwrap_or("lỗi không rõ");
+                        if let Some(data) = err.get("data").filter(|d| !d.is_null()) {
+                            let extra = match data.as_str() {
+                                Some(s) => s.to_string(),
+                                None => data.to_string(),
+                            };
+                            if !extra.is_empty() && !text.contains(&extra) {
+                                return Err(format!("{text} {extra}"));
+                            }
+                        }
                         return Err(text.to_string());
                     }
                     return Ok(msg.get("result").cloned().unwrap_or(Value::Null));

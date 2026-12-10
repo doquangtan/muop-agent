@@ -63,7 +63,13 @@ pub(super) fn spawn_agy_sync(cid: String, delay_ms: u64) {
 /// Xử lý `control_request` của Claude CLI. Với `AskUserQuestion` thì ghi nhận câu hỏi và chờ người dùng
 /// trả lời qua tin nhắn tiếp theo (xem `claude_channel::try_answer`). Các tool khác cần quyền bị từ chối:
 /// máy chủ không có người duyệt, và tiến trình không được treo chờ.
-async fn handle_claude_control(state: &AppState, stdin: &SharedStdin, cid: &str, map: &Value) {
+/// Trả về `true` khi yêu cầu là câu hỏi của người dùng (đang chờ đáp án).
+async fn handle_claude_control(
+    state: &AppState,
+    stdin: &SharedStdin,
+    cid: &str,
+    map: &Value,
+) -> bool {
     let request_id = map
         .get("request_id")
         .and_then(|v| v.as_str())
@@ -78,7 +84,7 @@ async fn handle_claude_control(state: &AppState, stdin: &SharedStdin, cid: &str,
         .to_string();
         line.push('\n');
         let _ = write_line(stdin, &line).await;
-        return;
+        return false;
     }
     let tool = request
         .get("tool_name")
@@ -87,10 +93,11 @@ async fn handle_claude_control(state: &AppState, stdin: &SharedStdin, cid: &str,
     let input = request.get("input").cloned().unwrap_or(Value::Null);
     if tool == ASK_USER_TOOL && !cid.is_empty() {
         set_pending(state, cid, &request_id, &input);
-        return;
+        return true;
     }
     let message = "Máy chủ không cho phép tool này trong lượt chat.";
     let _ = write_line(stdin, &deny_line(&request_id, message)).await;
+    false
 }
 
 pub async fn start_chat_turn(state: AppState, req: ChatSendRequest) -> ChatSendResponse {
@@ -157,6 +164,8 @@ pub async fn start_chat_turn_attempt(
     } else {
         trimmed_prompt
     };
+    // Lệnh `/mcp__<server>__<tool>` từ menu "/" của app: đổi thành yêu cầu rõ ràng để model dùng đúng tool
+    let user_text = crate::mcp::expand_mcp_command(&user_text).unwrap_or(user_text);
 
     let (provider, model) = resolve_model(&req.model);
 
@@ -172,15 +181,16 @@ pub async fn start_chat_turn_attempt(
     }
 
     let clean_conv_id = req.conversation_id.trim().to_string();
-    // Claude đang chờ đáp án cho câu hỏi (AskUserQuestion): tin nhắn này là đáp án, không mở lượt mới
+    // Claude: khi người dùng gửi phản hồi mới kiểm tra luồng stream — nếu luồng còn chạy và đang chờ
+    // đáp án (AskUserQuestion) thì ghi đáp án vào luồng đó; nếu luồng đã dừng thì rơi xuống gửi như
+    // một lượt user send chat mới (--resume).
     if provider == Provider::ClaudeCli && !clean_conv_id.is_empty() {
-        if let Some(result) = try_answer(&state, &clean_conv_id, &user_text).await {
-            let error = result.err().unwrap_or_default();
+        if try_answer(&state, &clean_conv_id, &user_text).await {
             return ChatSendResponse {
-                ok: error.is_empty(),
+                ok: true,
                 conversation_id: clean_conv_id,
                 project_path: effective_cwd,
-                error,
+                error: String::new(),
                 source: provider_source(provider).to_string(),
             };
         }
@@ -197,12 +207,27 @@ pub async fn start_chat_turn_attempt(
         None
     };
 
+    // Nếu conversation vừa chạy trên máy phụ rồi chuyển lại về máy chính: chèn phần ngữ cảnh mới.
+    // Mốc đồng bộ chỉ được ghi sau khi tiến trình khởi chạy (`peer_commits`), nên lượt lỗi hoặc gửi lại lấy lại delta.
+    let mut peer_commits: Vec<(String, i64)> = Vec::new();
+    let prompt_for_cli = if is_resume && origin_project.is_empty() {
+        match crate::bridge::take_peer_delta_for_local(&clean_conv_id).await {
+            Some(delta) if !delta.text.is_empty() => {
+                peer_commits = delta.commits;
+                format!("{}{user_text}", delta.text)
+            }
+            _ => user_text.clone(),
+        }
+    } else {
+        user_text.clone()
+    };
+
     // `stdin_payload`: nội dung gửi qua stdin (Claude stream-json khi có ảnh); None = không dùng stdin
     // Nội dung gửi qua ACP cho lượt agy (đã ghép ghi chú project và đường dẫn ảnh)
     let mut agy_prompt: Option<String> = None;
     let (bin, args, stdin_payload) = match provider {
         Provider::ClaudeCli => {
-            let (plan_mode, body) = strip_plan_command(&user_text);
+            let (plan_mode, body) = strip_plan_command(&prompt_for_cli);
             if body.is_empty() {
                 return ChatSendResponse {
                     ok: false,
@@ -228,11 +253,11 @@ pub async fn start_chat_turn_attempt(
             // Project trên mount: nhắc agent dùng thư mục mount, vì conversation cũ có thể nhớ đường dẫn khác
             let agy_text = if crate::fsmount::is_mount_path(&effective_cwd) {
                 format!(
-                    "{user_text}{}",
+                    "{prompt_for_cli}{}",
                     attachments::agy_workdir_note(&effective_cwd)
                 )
             } else {
-                user_text.clone()
+                prompt_for_cli.clone()
             };
             let bin = match agy_bin() {
                 Ok(bin) => bin,
@@ -327,6 +352,10 @@ pub async fn start_chat_turn_attempt(
             };
         }
     };
+    // Tiến trình đã khởi chạy thành công: delta đã vào lượt này, ghi mốc đồng bộ
+    if !peer_commits.is_empty() {
+        crate::bridge::commit_peer_delta(&clean_conv_id, &peer_commits);
+    }
 
     let pid = child.id().unwrap_or(0);
     let ctx = TurnCtx {
@@ -432,7 +461,20 @@ pub async fn start_chat_turn_attempt(
                     if kind == "control_request" {
                         if let Some(pipe) = stdin.as_ref() {
                             let cid = registered.clone().unwrap_or_default();
-                            handle_claude_control(&ctx.state, pipe, &cid, &map).await;
+                            if handle_claude_control(&ctx.state, pipe, &cid, &map).await {
+                                // Văn bản trước câu hỏi đã có trong transcript (bước trợ lý), nên bỏ khỏi
+                                // luồng đang stream. Phần nói sau câu trả lời bắt đầu từ đầu, không lặp lại
+                                // đoạn trước câu hỏi.
+                                st.committed.clear();
+                                st.live.clear();
+                                st.thinking_text.clear();
+                                // Đã có câu hỏi để người dùng trả lời: lượt không bị coi là "không có câu trả lời"
+                                st.asked_question = true;
+                                if !st.tracked_id.is_empty() {
+                                    let tid = st.tracked_id.clone();
+                                    ctx.emit(&tid, String::new(), "tool_use", String::new());
+                                }
+                            }
                         }
                         continue;
                     }

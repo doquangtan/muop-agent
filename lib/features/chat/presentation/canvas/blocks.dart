@@ -478,6 +478,32 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
               stream.error,
               style: textTheme.bodySmall?.copyWith(color: context.scheme.error),
             ),
+            if (stream.verificationUrl.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              FilledButton.tonalIcon(
+                key: const Key('stream-verification-open-url'),
+                onPressed: () async {
+                  final uri = Uri.tryParse(stream.verificationUrl);
+                  final ok =
+                      uri != null &&
+                      await launchUrl(
+                        uri,
+                        mode: LaunchMode.externalApplication,
+                      );
+                  if (!ok && context.mounted) {
+                    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                      const SnackBar(
+                        content: Text(
+                          'Không mở được trình duyệt. Hãy sao chép link ở thanh thông báo phía trên.',
+                        ),
+                      ),
+                    );
+                  }
+                },
+                icon: const Icon(Icons.open_in_new_rounded, size: 16),
+                label: const Text('Mở link xác minh'),
+              ),
+            ],
           ],
         ],
       ),
@@ -687,18 +713,23 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
               isMobile: isMobile,
             ),
           ),
-        // Câu hỏi đang chờ người dùng (agy hoặc Claude): chỉ ở lượt mới nhất. Lượt Claude đang chờ vẫn
-        // đang chạy nên không ẩn theo trạng thái chạy; chỉ ẩn khi đã có văn bản stream sau câu hỏi.
-        if (isLastTurn &&
-            (liveStream == null || liveStream.streamingText.trim().isEmpty) &&
-            turn.pendingAskQuestions.isNotEmpty) ...[
+        // Lượt phản hồi cuối cùng của AI là dạng hỏi (agy hoặc Claude): luôn render bộ câu hỏi,
+        // không kiểm tra điều kiện luồng stream hay cờ awaitingAnswer. Điều kiện luồng stream chỉ
+        // kiểm tra khi người dùng gửi đáp án (nếu luồng đã dừng thì gửi như một lượt chat mới).
+        if (isLastTurn && turn.pendingAskQuestions.isNotEmpty) ...[
           const SizedBox(height: 10),
           _AskQuestionCard(
             key: ValueKey(
               'ask_${turn.turnIndex}_${turn.pendingAskQuestions.map((q) => q.question).join('|')}',
             ),
             questions: turn.pendingAskQuestions,
-            busy: widget.isSending,
+            busy:
+                widget.isSending ||
+                visibleOutgoing(
+                  widget.outgoingMessages,
+                  widget.session?.steps ?? const <AgentStep>[],
+                  DateTime.now(),
+                ).any((m) => m.status != OutgoingStatus.failed),
             onSubmit: (text) => widget.onSendMessage(text, const []),
           ),
         ],
@@ -746,12 +777,27 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
                 padding: const EdgeInsets.only(top: 4, left: 4),
                 child: Tooltip(
                   message: responseModel,
-                  child: Text(
-                    _formatResponseModel(responseModel),
-                    style: textTheme.labelSmall?.copyWith(
-                      color: colorScheme.onSurfaceVariant,
-                      fontWeight: FontWeight.w600,
-                    ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (isPeerModel(responseModel)) ...[
+                        Icon(
+                          Icons.lan_rounded,
+                          size: 11.5,
+                          color: colorScheme.tertiary,
+                        ),
+                        const SizedBox(width: 4),
+                      ],
+                      Text(
+                        _formatResponseModel(responseModel),
+                        style: textTheme.labelSmall?.copyWith(
+                          color: isPeerModel(responseModel)
+                              ? colorScheme.tertiary
+                              : colorScheme.onSurfaceVariant,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ),

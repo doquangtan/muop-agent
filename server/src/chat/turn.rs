@@ -36,6 +36,8 @@ impl TurnCtx {
             if step == "thinking" {
                 thinking_tokens = streams.get(cid).map_or(0, |s| s.thinking_tokens);
             }
+            // Cờ chờ đáp án do kênh hỏi đáp quản lý (`claude_channel`), không đổi theo từng sự kiện
+            let awaiting_answer = streams.get(cid).is_some_and(|s| s.awaiting_answer);
             streams.insert(
                 cid.to_string(),
                 ChatTurnStreamState {
@@ -49,6 +51,8 @@ impl TurnCtx {
                     error: String::new(),
                     thinking_text: thinking,
                     thinking_tokens,
+                    awaiting_answer,
+                    verification_url: String::new(),
                 },
             );
         }

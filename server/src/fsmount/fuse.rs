@@ -1,8 +1,9 @@
 //! Hệ file FUSE: ánh xạ thao tác của kernel sang `/api/fs/*` của máy gửi.
 //!
-//! - Đọc: gọi thẳng máy gửi theo từng đoạn (offset/size).
-//! - Ghi: file mở để ghi được tải vào bộ đệm trong bộ nhớ; sửa trên bộ đệm và đẩy cả file lên máy gửi
-//!   khi `flush`/`fsync`/`release` (phù hợp với `sed -i`, editor và `cp`).
+//! - Đọc: file chỉ đọc nhỏ được giữ nội dung lúc mở (một lần tải); còn lại đọc từng đoạn từ máy gửi.
+//!   Handle đang ghi đẩy phần ghi chờ trước khi đọc để thấy đúng nội dung vừa ghi.
+//! - Ghi: các đoạn ghi được gom trong bộ nhớ và đẩy lên máy gửi bằng `patch` (chỉ phần đã đổi) khi
+//!   đủ lượng, hoặc khi `flush`/`fsync`/`release`. Cùng thuật toán với `fuse_mac.rs`.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -28,15 +29,21 @@ use super::remote::{Remote, MAX_FILE_BYTES};
 
 /// Thời gian kernel giữ thuộc tính/entry trong cache
 const TTL: Duration = Duration::from_secs(1);
+/// File chỉ đọc có kích thước tối đa này được giữ nội dung lúc mở (một lần tải, đọc nhiều lần)
+const READ_CACHE_MAX: u64 = 64 * 1024 * 1024;
+/// Khi các đoạn ghi chờ vượt mức này thì đẩy lên máy gửi ngay, không đợi flush
+const FLUSH_AT: usize = 16 * 1024 * 1024;
 
 struct Handle {
     rel: String,
-    /// Nội dung đang sửa; `None` với handle chỉ đọc
-    buf: Option<Vec<u8>>,
-    /// Tăng mỗi lần ghi vào bộ đệm, để flush không xoá cờ bẩn của lần ghi mới hơn
-    version: u64,
-    /// Bộ đệm có khác máy gửi và cần đẩy lên
-    dirty: bool,
+    /// Mở để ghi (kể cả ghi nối đuôi)
+    writable: bool,
+    /// Handle chỉ đọc: nội dung file lúc mở (file nhỏ); `None` thì đọc từng đoạn từ máy gửi
+    cache: Option<Vec<u8>>,
+    /// Độ dài file hiện tại, tính cả các đoạn chưa đẩy
+    len: u64,
+    /// Các đoạn đã ghi nhưng chưa đẩy lên máy gửi (theo thứ tự ghi)
+    pending: Vec<(u64, Vec<u8>)>,
 }
 
 pub struct RemoteFs {
@@ -121,65 +128,85 @@ impl RemoteFs {
         Ok(self.to_attr(ino, &st))
     }
 
-    fn insert_handle(&self, rel: String, buf: Option<Vec<u8>>, dirty: bool) -> u64 {
+    fn insert_handle(&self, rel: String, writable: bool, cache: Option<Vec<u8>>, len: u64) -> u64 {
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
         lock(&self.handles).insert(
             fh,
             Handle {
                 rel,
-                buf,
-                version: 0,
-                dirty,
+                writable,
+                cache,
+                len,
+                pending: Vec::new(),
             },
         );
         fh
     }
 
-    /// Đẩy bộ đệm của handle lên máy gửi nếu có thay đổi
+    /// Kích thước của handle ghi mới nhất đang mở cho một đường dẫn, nếu có (tính cả phần chưa đẩy)
+    fn buffered_size(&self, rel: &str) -> Option<u64> {
+        lock(&self.handles)
+            .iter()
+            .filter(|(_, h)| h.writable && h.rel == rel)
+            .max_by_key(|(fh, _)| **fh)
+            .map(|(_, h)| h.len)
+    }
+
+    /// Đẩy các đoạn ghi chờ của handle lên máy gửi. Lỗi thì các đoạn chưa gửi quay về hàng đợi.
     fn flush_handle(&self, fh: u64) -> Result<(), Errno> {
-        let (rel, data, version) = {
-            let handles = lock(&self.handles);
-            match handles.get(&fh) {
-                Some(h) if h.dirty => match &h.buf {
-                    Some(buf) => (h.rel.clone(), buf.clone(), h.version),
-                    None => return Ok(()),
-                },
+        let (rel, pending) = {
+            let mut handles = lock(&self.handles);
+            match handles.get_mut(&fh) {
+                Some(h) if h.writable && !h.pending.is_empty() => {
+                    (h.rel.clone(), std::mem::take(&mut h.pending))
+                }
                 _ => return Ok(()),
             }
         };
-        self.remote.write(&rel, data)?;
-        if let Some(h) = lock(&self.handles).get_mut(&fh) {
-            if h.version == version {
-                h.dirty = false;
+        match self.remote.patch_batched(&rel, pending) {
+            Ok(()) => Ok(()),
+            Err((e, unsent)) => {
+                if let Some(h) = lock(&self.handles).get_mut(&fh) {
+                    let newer = std::mem::take(&mut h.pending);
+                    h.pending = unsent;
+                    h.pending.extend(newer);
+                }
+                Err(e)
             }
         }
-        Ok(())
     }
 
-    /// Đổi kích thước file. Với handle đang mở để ghi thì đổi trên bộ đệm, không thì ghi thẳng lên máy gửi.
+    /// Đổi kích thước file. Handle ghi đang mở thì đẩy phần chờ trước, rồi cắt trên máy gửi.
     fn truncate(&self, rel: &str, fh: Option<u64>, size: u64) -> Result<(), Errno> {
         let size = usize::try_from(size)
             .ok()
             .filter(|s| *s <= MAX_FILE_BYTES)
             .ok_or(Errno::EFBIG)?;
-        if let Some(fh) = fh {
-            let mut handles = lock(&self.handles);
-            if let Some(h) = handles.get_mut(&fh) {
-                if let Some(buf) = h.buf.as_mut() {
-                    buf.resize(size, 0);
-                    h.version += 1;
-                    h.dirty = true;
-                    return Ok(());
-                }
+        let writable_fh = fh.filter(|fh| lock(&self.handles).get(fh).is_some_and(|h| h.writable));
+        if let Some(fh) = writable_fh {
+            self.flush_handle(fh)?;
+        }
+        // Không có file thì ENOENT (patch sẽ tạo file mới)
+        self.remote.stat(rel)?;
+        self.remote.patch(rel, Some(size as u64), &[])?;
+        if let Some(fh) = writable_fh {
+            if let Some(h) = lock(&self.handles).get_mut(&fh) {
+                h.len = size as u64;
             }
         }
-        let mut data = if size == 0 {
-            Vec::new()
-        } else {
-            self.remote.read_all(rel)?
-        };
-        data.resize(size, 0);
-        self.remote.write(rel, data)
+        Ok(())
+    }
+
+    /// Sau khi đổi tên, các handle đang mở trỏ tới đường dẫn mới (ghi tiếp không vào đường cũ)
+    fn rename_handles(&self, from: &str, to: &str) {
+        let prefix = format!("{from}/");
+        for h in lock(&self.handles).values_mut() {
+            if h.rel == from {
+                h.rel = to.to_string();
+            } else if let Some(rest) = h.rel.strip_prefix(&prefix) {
+                h.rel = format!("{to}/{rest}");
+            }
+        }
     }
 }
 
@@ -227,11 +254,17 @@ impl Filesystem for RemoteFs {
             Ok(attr) => attr,
             Err(e) => return reply.error(e),
         };
-        // Handle đang sửa: kích thước là của bộ đệm (chưa đẩy lên máy gửi)
-        if let Some(fh) = fh {
-            if let Some(buf) = lock(&self.handles).get(&fh.0).and_then(|h| h.buf.as_ref()) {
-                attr.size = buf.len() as u64;
-            }
+        // Handle ghi đang mở: kích thước là của phần đã ghi (kể cả đoạn chưa đẩy lên máy gửi)
+        let open_size = fh
+            .and_then(|fh| {
+                lock(&self.handles)
+                    .get(&fh.0)
+                    .filter(|h| h.writable)
+                    .map(|h| h.len)
+            })
+            .or_else(|| self.buffered_size(&rel));
+        if let Some(size) = open_size {
+            attr.size = size;
         }
         reply.attr(&TTL, &attr);
     }
@@ -355,6 +388,7 @@ impl Filesystem for RemoteFs {
             return reply.error(e);
         }
         lock(&self.inodes).rename(&from, &to);
+        self.rename_handles(&from, &to);
         reply.ok();
     }
 
@@ -363,26 +397,37 @@ impl Filesystem for RemoteFs {
             Ok(rel) => rel,
             Err(e) => return reply.error(e),
         };
-        match self.remote.stat(&rel) {
+        let st = match self.remote.stat(&rel) {
             Ok(st) if st["isDir"].as_bool().unwrap_or(false) => return reply.error(Errno::EISDIR),
-            Ok(_) => {}
+            Ok(st) => st,
             Err(e) => return reply.error(e),
-        }
+        };
+        let size = st["size"].as_u64().unwrap_or(0);
         let writable = !matches!(flags.acc_mode(), OpenAccMode::O_RDONLY);
         let truncate = flags.0 & libc::O_TRUNC != 0;
-        let (buf, dirty) = if writable {
+        let fh = if writable {
             if truncate {
-                (Some(Vec::new()), true)
-            } else {
-                match self.remote.read_all(&rel) {
-                    Ok(data) => (Some(data), false),
-                    Err(e) => return reply.error(e),
+                // Cắt về 0 ngay (một request); không cần đọc nội dung cũ
+                if let Err(e) = self.remote.patch(&rel, Some(0), &[]) {
+                    return reply.error(e);
                 }
+                self.insert_handle(rel, true, None, 0)
+            } else {
+                // Không tải nội dung: chỉ các đoạn được ghi mới được gửi lên
+                self.insert_handle(rel, true, None, size)
             }
         } else {
-            (None, false)
+            // Chỉ đọc: file nhỏ thì giữ nội dung lúc mở để không gọi máy gửi cho mỗi lần đọc
+            let cache = if size <= READ_CACHE_MAX {
+                match self.remote.read_all(&rel) {
+                    Ok(data) => Some(data),
+                    Err(e) => return reply.error(e),
+                }
+            } else {
+                None
+            };
+            self.insert_handle(rel, false, cache, size)
         };
-        let fh = self.insert_handle(rel, buf, dirty);
         reply.opened(FileHandle(fh), FopenFlags::empty());
     }
 
@@ -397,18 +442,25 @@ impl Filesystem for RemoteFs {
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let (rel, cached) = {
+        let (rel, cached, writable) = {
             let handles = lock(&self.handles);
             let Some(h) = handles.get(&fh.0) else {
                 return reply.error(Errno::EBADF);
             };
             (
                 h.rel.clone(),
-                h.buf.as_ref().map(|b| slice_of(b, offset, size)),
+                h.cache.as_ref().map(|b| slice_of(b, offset, size)),
+                h.writable,
             )
         };
         if let Some(data) = cached {
             return reply.data(&data);
+        }
+        // Handle ghi: đẩy phần chờ trước để đọc thấy đúng nội dung vừa ghi
+        if writable {
+            if let Err(e) = self.flush_handle(fh.0) {
+                return reply.error(e);
+            }
         }
         match self.remote.read(&rel, offset, u64::from(size)) {
             Ok((data, _)) => reply.data(&data),
@@ -428,13 +480,6 @@ impl Filesystem for RemoteFs {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        let mut handles = lock(&self.handles);
-        let Some(h) = handles.get_mut(&fh.0) else {
-            return reply.error(Errno::EBADF);
-        };
-        let Some(buf) = h.buf.as_mut() else {
-            return reply.error(Errno::EBADF);
-        };
         let start = match usize::try_from(offset) {
             Ok(v) => v,
             Err(_) => return reply.error(Errno::EFBIG),
@@ -443,12 +488,30 @@ impl Filesystem for RemoteFs {
             Some(end) if end <= MAX_FILE_BYTES => end,
             _ => return reply.error(Errno::EFBIG),
         };
-        if buf.len() < end {
-            buf.resize(end, 0);
+        let flush_now = {
+            let mut handles = lock(&self.handles);
+            let Some(h) = handles.get_mut(&fh.0) else {
+                return reply.error(Errno::EBADF);
+            };
+            if !h.writable {
+                return reply.error(Errno::EBADF);
+            }
+            let off = start as u64;
+            // Ghi liền kề đoạn cuối thì nối vào cùng đoạn, để ghi tuần tự thành một lần gửi
+            match h.pending.last_mut() {
+                Some((last_off, last)) if *last_off + last.len() as u64 == off => {
+                    last.extend_from_slice(data)
+                }
+                _ => h.pending.push((off, data.to_vec())),
+            }
+            h.len = h.len.max(end as u64);
+            h.pending.iter().map(|(_, d)| d.len()).sum::<usize>() >= FLUSH_AT
+        };
+        if flush_now {
+            // Lỗi ở đây không báo cho tiến trình ghi: đoạn vẫn nằm trong hàng đợi và được thử lại
+            // khi flush/fsync/release, nơi lỗi được báo đúng cách.
+            let _ = self.flush_handle(fh.0);
         }
-        buf[start..end].copy_from_slice(data);
-        h.version += 1;
-        h.dirty = true;
         reply.written(data.len() as u32);
     }
 
@@ -566,7 +629,7 @@ impl Filesystem for RemoteFs {
             Ok(attr) => attr,
             Err(e) => return reply.error(e),
         };
-        let fh = self.insert_handle(rel, Some(Vec::new()), false);
+        let fh = self.insert_handle(rel, true, None, 0);
         reply.created(
             &TTL,
             &attr,

@@ -5,6 +5,11 @@ pub fn check_git_sync_status(project_path_str: &str) -> Option<GitSyncStatus> {
     if project_path_str.trim().is_empty() {
         return None;
     }
+    // Thư mục mount của máy khác: mỗi lệnh git đi qua mạng (đo được ~66 giây cho một project),
+    // làm treo `/api/meta` và `/api/sessions`. Bỏ qua, không hiện trạng thái git cho mount.
+    if crate::fsmount::is_mount_path(project_path_str) {
+        return None;
+    }
     let p = Path::new(project_path_str);
     if !p.exists() || !p.is_dir() {
         return None;

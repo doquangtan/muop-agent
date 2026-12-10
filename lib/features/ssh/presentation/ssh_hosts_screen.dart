@@ -282,85 +282,104 @@ class _SshHostsScreenState extends State<SshHostsScreenView> {
                         ),
                       ),
                     )
-                  : ListView.separated(
-                      padding: const EdgeInsets.fromLTRB(12, 12, 12, 96),
-                      itemCount: _hosts.length,
-                      separatorBuilder: (context, index) => const SizedBox(height: 8),
-                      itemBuilder: (context, i) {
-                        final host = _hosts[i];
-                        final isKey = host.authType == 'key';
-                        return Material(
-                          color: context.glassCardColor,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(16),
-                            side: BorderSide(
-                              color: context.glassCardBorder,
-                              width: 0.85,
-                            ),
-                          ),
-                          child: ListTile(
-                            onTap: () => _openTerminal(host),
-                            onLongPress: () => _openTerminal(host, forceNew: true),
-                            leading: CircleAvatar(
-                              backgroundColor: scheme.primaryContainer,
-                              child: Icon(
-                                host.builtin
-                                    ? Icons.computer_rounded
-                                    : isKey
+                  : LayoutBuilder(
+                      builder: (context, constraints) {
+                        final narrow = compact || constraints.maxWidth < 520;
+                        return ListView.separated(
+                          padding: const EdgeInsets.fromLTRB(12, 12, 12, 96),
+                          itemCount: _hosts.length,
+                          separatorBuilder: (context, index) =>
+                              const SizedBox(height: 8),
+                          itemBuilder: (context, i) {
+                            final host = _hosts[i];
+                            final isKey = host.authType == 'key';
+                            return Material(
+                              color: context.glassCardColor,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(16),
+                                side: BorderSide(
+                                  color: context.glassCardBorder,
+                                  width: 0.85,
+                                ),
+                              ),
+                              child: ListTile(
+                                onTap: () => _openTerminal(host),
+                                onLongPress: () =>
+                                    _openTerminal(host, forceNew: true),
+                                leading: CircleAvatar(
+                                  backgroundColor: scheme.primaryContainer,
+                                  child: Icon(
+                                    host.builtin
+                                        ? Icons.computer_rounded
+                                        : isKey
                                         ? Icons.vpn_key_rounded
                                         : Icons.password_rounded,
-                                size: 18,
-                                color: scheme.onPrimaryContainer,
-                              ),
-                            ),
-                            title: Text(host.name,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: textTheme.titleSmall
-                                    ?.copyWith(fontWeight: FontWeight.w600)),
-                            subtitle: Text(
-                              host.builtin
-                                  ? 'Máy chủ này · mở shell trực tiếp'
-                                  : '${host.address} · ${isKey ? 'SSH key' : 'mật khẩu'}'
-                              '${_runningSessionFor(host) != null ? ' · đang có phiên chạy' : ''}',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: textTheme.bodySmall?.copyWith(
-                                color: scheme.onSurfaceVariant,
-                              ),
-                            ),
-                            trailing: compact
-                                ? _compactTrailing(host, scheme)
-                                : Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                IconButton(
-                                  tooltip: 'Quản lý file (SFTP)',
-                                  icon: const Icon(Icons.folder_open_rounded),
-                                  onPressed: () => _openSftp(host),
-                                ),
-                                IconButton(
-                                  tooltip: 'Chạy lệnh',
-                                  icon: const Icon(Icons.bolt_rounded),
-                                  onPressed: () => _openExec(host),
-                                ),
-                                // Máy mặc định: không sửa, không xóa
-                                if (!host.builtin) ...[
-                                  IconButton(
-                                    tooltip: 'Sửa',
-                                    icon: const Icon(Icons.edit_outlined),
-                                    onPressed: () => _openForm(host),
+                                    size: 18,
+                                    color: scheme.onPrimaryContainer,
                                   ),
-                                  IconButton(
-                                    tooltip: 'Xóa',
-                                    icon: Icon(Icons.delete_outline_rounded,
-                                        color: scheme.error),
-                                    onPressed: () => _confirmDelete(host),
+                                ),
+                                title: Text(
+                                  host.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: textTheme.titleSmall?.copyWith(
+                                    fontWeight: FontWeight.w600,
                                   ),
-                                ],
-                              ],
-                            ),
-                          ),
+                                ),
+                                subtitle: Text(
+                                  host.builtin
+                                      ? 'Máy chủ này · mở shell trực tiếp'
+                                      : '${host.address} · ${isKey ? 'SSH key' : 'mật khẩu'}'
+                                            '${_runningSessionFor(host) != null ? ' · đang có phiên chạy' : ''}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: textTheme.bodySmall?.copyWith(
+                                    color: scheme.onSurfaceVariant,
+                                  ),
+                                ),
+                                trailing: narrow
+                                    ? _compactTrailing(host, scheme)
+                                    : Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          IconButton(
+                                            tooltip: 'Quản lý file (SFTP)',
+                                            icon: const Icon(
+                                              Icons.folder_open_rounded,
+                                            ),
+                                            onPressed: () => _openSftp(host),
+                                          ),
+                                          IconButton(
+                                            tooltip: 'Chạy lệnh',
+                                            icon: const Icon(
+                                              Icons.bolt_rounded,
+                                            ),
+                                            onPressed: () => _openExec(host),
+                                          ),
+                                          // Máy mặc định: không sửa, không xóa
+                                          if (!host.builtin) ...[
+                                            IconButton(
+                                              tooltip: 'Sửa',
+                                              icon: const Icon(
+                                                Icons.edit_outlined,
+                                              ),
+                                              onPressed: () => _openForm(host),
+                                            ),
+                                            IconButton(
+                                              tooltip: 'Xóa',
+                                              icon: Icon(
+                                                Icons.delete_outline_rounded,
+                                                color: scheme.error,
+                                              ),
+                                              onPressed: () =>
+                                                  _confirmDelete(host),
+                                            ),
+                                          ],
+                                        ],
+                                      ),
+                              ),
+                            );
+                          },
                         );
                       },
                     ),

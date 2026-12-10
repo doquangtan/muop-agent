@@ -8,6 +8,7 @@ fn unavailable(provider: &str) -> QuotaReport {
         provider: provider.to_string(),
         groups: Vec::new(),
         error: "Không lấy được dữ liệu quota".to_string(),
+        verification_url: String::new(),
     }
 }
 

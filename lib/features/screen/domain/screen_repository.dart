@@ -1,6 +1,6 @@
 import 'package:muop_agent/features/screen/domain/screen_entities.dart';
 
-/// Interface (domain) của luồng màn hình. Presentation chỉ phụ thuộc interface này.
+/// Interface (domain) của luồng màn hình và điều khiển từ xa. Presentation chỉ phụ thuộc interface này.
 abstract class ScreenRepository {
   /// Trạng thái hiện tại (rỗng trước khi nhận được sự kiện đầu tiên)
   ScreenStatus get current;
@@ -8,12 +8,36 @@ abstract class ScreenRepository {
   /// Trạng thái bật/tắt quay màn hình trên server
   Stream<ScreenStatus> get statusStream;
 
+  /// Server xác nhận kết nối hiện tại đến từ máy khác (`null` khi chưa nhận được)
+  bool? get isRemoteClient;
+
+  /// Luồng cập nhật xác nhận máy từ xa của server (`screen:remote-info`)
+  Stream<bool> get remoteClientStream;
+
   /// Hỏi server trạng thái hiện tại (dùng khi mở màn hình, vì sự kiện chỉ phát khi có thay đổi)
   void refresh();
 
-  /// Các khung hình mới của luồng, theo long-poll tới server. Đóng subscription thì dừng gọi server.
+  /// Danh sách IP cục bộ của máy đang chạy app (trống trên web)
+  Future<List<String>> localIpAddresses();
+
+  /// Các khung hình mới của luồng (toàn khung JPEG, dùng cho Web hoặc máy chủ cũ).
   Stream<ScreenFrame> watchFrames();
+
+  /// Luồng 1080p cập nhật từng ô bẩn (`GET /api/screen/tiles`), tự lùi sang `watchFrames()` nếu cần.
+  Stream<ScreenTileUpdate> watchTileStream();
+
+  /// Gửi sự kiện chuột / bàn phím tới máy chủ (`screen:input`)
+  void sendInput(RemoteInputEvent event);
+
+  /// Yêu cầu máy chủ bật quyền điều khiển từ xa (và đối soát lại trạng thái thật từ máy chủ)
+  Future<ScreenStatus> enableControl();
+
+  /// Đối soát trạng thái màn hình trực tiếp từ REST (`GET /api/screen/status`)
+  Future<ScreenStatus> fetchStatus();
 
   /// Địa chỉ trang xem cho app: giữ cổng server báo, nhưng lấy host từ địa chỉ server đang kết nối.
   String viewerUrl(String serverViewerUrl);
+
+  /// Giải phóng tài nguyên nếu repository này sở hữu kết nối riêng (ví dụ kết nối trực tiếp tới máy bridge).
+  void dispose() {}
 }

@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/core/state/chat_theme_provider.dart';
 import 'package:muop_agent/core/state/server_address_provider.dart';
+import 'package:muop_agent/core/state/split_tools_provider.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/dashboard/presentation/dashboard_screen.dart';
@@ -20,6 +21,9 @@ Future<void> main() async {
   container
       .read(chatThemeProvider.notifier)
       .hydrate(await ChatThemeNotifier.loadSavedConfig());
+  container
+      .read(splitToolsProvider.notifier)
+      .hydrate(await SplitToolsNotifier.loadSavedConfig());
   runApp(
     UncontrolledProviderScope(
       container: container,

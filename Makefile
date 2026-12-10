@@ -3,7 +3,7 @@
 FLUTTER ?= $(shell if [ -x $(HOME)/flutter/bin/flutter ]; then echo $(HOME)/flutter/bin/flutter; elif command -v flutter >/dev/null 2>&1; then command -v flutter; else echo flutter; fi)
 CARGO ?= $(HOME)/.cargo/bin/cargo
 
-.PHONY: install-desktop-entry run server build-server build-server-mac build build-linux build-apk build-all analyze restart-linux clean start-daemon stop-daemon restart-daemon status-daemon deb deb-server build-web
+.PHONY: install-desktop-entry run server build-server build-server-mac build build-linux build-apk build-all analyze restart-linux clean start-daemon stop-daemon restart-daemon status-daemon deb deb-server appimage build-web
 
 ## Chạy ứng dụng giao diện Flutter trên Linux Desktop
 run:
@@ -96,6 +96,10 @@ deb:
 ## Đóng gói CHỈ server thành .deb tĩnh (musl, qua Docker) cho máy không có GUI, ví dụ NAS (build/deb-server/)
 deb-server:
 	bash packaging/build-server-deb.sh
+
+## Đóng gói CHỈ ứng dụng Linux (Flutter, không kèm server) thành file .AppImage (build/appimage/)
+appimage:
+	FLUTTER=$(FLUTTER) bash packaging/build-appimage.sh
 
 ## Build bản Flutter web (release) rồi đưa vào thư mục máy chủ phục vụ ở cổng 8788 (không cần khởi động lại máy chủ).
 ## Mở: http://<IP máy chủ>:8788. Thư mục đích: $(WEB_DIR) (đổi bằng MUOP_WEB_DIR cho máy chủ).

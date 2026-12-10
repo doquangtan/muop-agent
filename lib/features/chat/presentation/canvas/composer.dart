@@ -4,6 +4,19 @@ part of '../chat_canvas_view.dart';
 const int _kMaxComposerImages = 6;
 const int _kMaxComposerImageBytes = 20 * 1024 * 1024;
 
+/// Thay hành động dán của TextField: gọi [_onPaste] (xử lý ảnh hoặc text).
+class _ComposerPasteAction extends Action<PasteTextIntent> {
+  _ComposerPasteAction(this._onPaste);
+
+  final void Function() _onPaste;
+
+  @override
+  Object? invoke(PasteTextIntent intent) {
+    _onPaste();
+    return null;
+  }
+}
+
 extension _CanvasExtComposer on _ChatCanvasViewState {
   /// Lý do khóa khung chat: peer mất kết nối, lịch gửi lại (retry) đang đếm ngược,
   /// hoặc conversation đang có tin hẹn giờ chờ gửi. Null nếu được nhắn bình thường.
@@ -111,7 +124,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
         ?.showSnackBar(SnackBar(content: Text(message)));
   }
 
-  /// Chọn ảnh từ máy (desktop: hộp thoại file; Android: trình chọn file/ảnh của hệ thống)
+  /// Chọn ảnh từ máy (desktop: hộp thoại file; iOS: Thư viện Ảnh; Android: trình chọn file/ảnh của hệ thống)
   Future<void> _pickComposerImages() async {
     final remaining = _kMaxComposerImages - _pendingImages.length;
     if (remaining <= 0) {
@@ -120,9 +133,11 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     }
     final List<PlatformFile> files;
     try {
+      final request = composerImagePickRequest(defaultTargetPlatform);
       files = await FilePicker.pickFiles(
-        type: FileType.custom,
-        allowedExtensions: const ['png', 'jpg', 'jpeg', 'webp'],
+        type: request.type,
+        allowedExtensions: request.allowedExtensions,
+        darwinOptions: request.darwinOptions,
       );
     } catch (e) {
       // Plugin lỗi (ví dụ thiếu entitlement trên macOS): báo rõ thay vì không có gì xảy ra
@@ -268,17 +283,62 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     return KeyEventResult.handled;
   }
 
+  /// Ctrl+V / Cmd+V (và menu dán trên mobile). Clipboard có ảnh (ảnh copy hoặc
+  /// ảnh chụp màn hình) thì đính kèm ảnh; không có thì dán text vào vị trí con trỏ.
+  Future<void> _handleComposerPaste() async {
+    if (_composerBlockReason() != null) return;
+    ChatImageAttachment? image;
+    try {
+      image = await clipboardImageReader();
+    } catch (_) {
+      image = null;
+    }
+    if (!mounted) return;
+    if (image != null) {
+      _attachPastedImage(image);
+      return;
+    }
+    final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
+    if (!mounted || text == null || text.isEmpty) return;
+    _insertTextAtSelection(text);
+  }
+
+  void _attachPastedImage(ChatImageAttachment image) {
+    if (_pendingImages.length >= _kMaxComposerImages) {
+      _showComposerNotice('Tối đa $_kMaxComposerImages ảnh cho mỗi tin nhắn');
+      return;
+    }
+    if (image.bytes.length > _kMaxComposerImageBytes) {
+      _showComposerNotice('${image.name}: vượt quá 20 MB');
+      return;
+    }
+    _applyState(() => _pendingImages = [..._pendingImages, image]);
+  }
+
+  void _insertTextAtSelection(String text) {
+    final value = _promptController.value;
+    final sel = value.selection.isValid
+        ? value.selection
+        : TextSelection.collapsed(offset: value.text.length);
+    final newText = value.text.replaceRange(sel.start, sel.end, text);
+    _promptController.value = TextEditingValue(
+      text: newText,
+      selection: TextSelection.collapsed(offset: sel.start + text.length),
+    );
+  }
+
   Widget _compactFieldIconButton({
     required String tooltip,
     required VoidCallback? onPressed,
     required Widget icon,
+    double size = 32,
   }) {
     return IconButton(
       tooltip: tooltip,
       onPressed: onPressed,
       style: IconButton.styleFrom(
-        minimumSize: const Size(32, 32),
-        maximumSize: const Size(32, 32),
+        minimumSize: Size(size, size),
+        maximumSize: Size(size, size),
         padding: EdgeInsets.zero,
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
       ),
@@ -330,34 +390,34 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                 FadeTransition(opacity: anim, child: child),
             child: switch (_composerBlockReason()) {
               final reason? => Padding(
-            key: ValueKey('lock-$reason'),
-            padding: const EdgeInsets.fromLTRB(10, 4, 10, 4),
-            child: Row(
-              children: [
-                Icon(
-                  _composerLockedByCountdown
-                      ? Icons.schedule_send_rounded
-                      : Icons.cloud_off_rounded,
-                  size: 16,
-                  color: _composerLockedByCountdown
-                      ? colorScheme.primary
-                      : colorScheme.error,
-                ),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    reason,
-                    key: const Key('composer-blocked'),
-                    style: textTheme.bodySmall?.copyWith(
+                key: ValueKey('lock-$reason'),
+                padding: const EdgeInsets.fromLTRB(10, 4, 10, 4),
+                child: Row(
+                  children: [
+                    Icon(
+                      _composerLockedByCountdown
+                          ? Icons.schedule_send_rounded
+                          : Icons.cloud_off_rounded,
+                      size: 16,
                       color: _composerLockedByCountdown
-                          ? colorScheme.onSurfaceVariant
+                          ? colorScheme.primary
                           : colorScheme.error,
                     ),
-                  ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        reason,
+                        key: const Key('composer-blocked'),
+                        style: textTheme.bodySmall?.copyWith(
+                          color: _composerLockedByCountdown
+                              ? colorScheme.onSurfaceVariant
+                              : colorScheme.error,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
-              ],
-            ),
-          ),
+              ),
               null => const SizedBox.shrink(key: ValueKey('unlocked')),
             },
           ),
@@ -368,165 +428,198 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
             child: _buildPendingImagesStrip(colorScheme, isMobile),
           ),
         RepaintBoundary(
-          child: Focus(
-            onKeyEvent: isMobile ? null : _handleComposerKeyEvent,
-            child: TextField(
-              key: const Key('composer-text-field'),
-              controller: _promptController,
-              focusNode: _inputFocusNode,
-              enabled: _composerBlockReason() == null,
-              minLines: 1,
-              maxLines: 5,
-              keyboardType: TextInputType.multiline,
-              autocorrect: false,
-              enableSuggestions: true,
-              textInputAction: TextInputAction.newline,
-              style: textTheme.bodyMedium?.copyWith(
-                height: 1.38,
-                fontSize: 14,
-                color: colorScheme.onSurface,
+          child: Actions(
+            actions: <Type, Action<Intent>>{
+              // Ghi đè dán mặc định của TextField để xử lý ảnh trong clipboard
+              PasteTextIntent: _ComposerPasteAction(
+                () => _handleComposerPaste(),
               ),
-              decoration: InputDecoration(
-                hintText: isMobile
-                    ? 'Nhắn cho $activeProjectName...'
-                    : 'Ask anything in $activeProjectName, or type / for workflows...',
-                hintStyle: textTheme.bodyMedium?.copyWith(
-                  fontSize: 13.5,
-                  color: colorScheme.onSurfaceVariant.withAlpha(155),
-                ),
-                filled: true,
-                fillColor: colorScheme.onSurface.withValues(
-                  alpha: isDark ? 0.06 : 0.045,
-                ),
-                isDense: true,
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 8,
-                  vertical: 10,
-                ),
-                border: fieldBorder,
-                enabledBorder: fieldBorder,
-                disabledBorder: fieldBorder,
-                focusedBorder: focusedBorder,
-                prefixIconConstraints: const BoxConstraints(
-                  minWidth: 0,
-                  minHeight: 36,
-                ),
-                suffixIconConstraints: const BoxConstraints(
-                  minWidth: 0,
-                  minHeight: 36,
-                ),
-                prefixIcon: Padding(
-                  padding: const EdgeInsets.only(left: 4, right: 4),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      // Nút Slash commands & Skills
-                      _compactFieldIconButton(
-                        tooltip: 'Lệnh / & Kỹ năng',
-                        onPressed: _composerBlockReason() != null
-                            ? null
-                            : () => _showSlashCommandsPicker(context),
-                        icon: Icon(
-                          Icons.terminal_rounded,
-                          size: 18,
-                          color: colorScheme.onSurfaceVariant,
+            },
+            child: Focus(
+              onKeyEvent: isMobile ? null : _handleComposerKeyEvent,
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final compactControls =
+                      isMobile || constraints.maxWidth < 540;
+                  final continuingViaBridge =
+                      isPeerModel(widget.selectedModel) &&
+                      !widget.isPeerSession &&
+                      widget.session != null &&
+                      !widget.isNewConversationMode;
+                  final peerLabel = widget.peerHost.trim().isEmpty
+                      ? 'máy phụ'
+                      : widget.peerHost.trim();
+                  return TextField(
+                    key: const Key('composer-text-field'),
+                    controller: _promptController,
+                    focusNode: _inputFocusNode,
+                    enabled: _composerBlockReason() == null,
+                    minLines: 1,
+                    maxLines: 5,
+                    keyboardType: TextInputType.multiline,
+                    autocorrect: false,
+                    enableSuggestions: true,
+                    textInputAction: TextInputAction.newline,
+                    style: textTheme.bodyMedium?.copyWith(
+                      height: 1.38,
+                      fontSize: 14,
+                      color: colorScheme.onSurface,
+                    ),
+                    decoration: InputDecoration(
+                      hintText: continuingViaBridge
+                          ? 'Tiếp tục với model trên $peerLabel...'
+                          : compactControls
+                          ? 'Nhắn cho $activeProjectName...'
+                          : 'Ask anything in $activeProjectName, or type / for workflows...',
+                      hintStyle: textTheme.bodyMedium?.copyWith(
+                        fontSize: 13.5,
+                        color: colorScheme.onSurfaceVariant.withAlpha(155),
+                      ),
+                      filled: true,
+                      fillColor: colorScheme.onSurface.withValues(
+                        alpha: isDark ? 0.06 : 0.045,
+                      ),
+                      isDense: true,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 10,
+                      ),
+                      border: fieldBorder,
+                      enabledBorder: fieldBorder,
+                      disabledBorder: fieldBorder,
+                      focusedBorder: focusedBorder,
+                      prefixIconConstraints: const BoxConstraints(
+                        minWidth: 0,
+                        minHeight: 36,
+                      ),
+                      suffixIconConstraints: const BoxConstraints(
+                        minWidth: 0,
+                        minHeight: 36,
+                      ),
+                      // Toàn bộ icon nằm trong TextField (quy ước giao diện chat).
+                      prefixIcon: Padding(
+                        padding: const EdgeInsets.only(left: 4, right: 4),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            // Nút Slash commands & Skills
+                            _compactFieldIconButton(
+                              tooltip: 'Lệnh / & Kỹ năng',
+                              onPressed: _composerBlockReason() != null
+                                  ? null
+                                  : () => _showSlashCommandsPicker(context),
+                              icon: Icon(
+                                Icons.terminal_rounded,
+                                size: 18,
+                                color: colorScheme.onSurfaceVariant,
+                              ),
+                              size: isMobile ? 28 : 32,
+                            ),
+                            // Màn hẹp / chia đôi: menu gọn project/agent; màn rộng: hai pill đầy đủ
+                            if (compactControls)
+                              _buildCompactContextMenuButton(
+                                context,
+                                colorScheme,
+                                activeProjectName,
+                              )
+                            else ...[
+                              _buildProjectSelectorPill(
+                                context,
+                                colorScheme,
+                                activeProjectName,
+                              ),
+                              const SizedBox(width: 4),
+                              _buildAgentSelectorPill(context, colorScheme),
+                            ],
+                          ],
                         ),
                       ),
-                      // Trên mobile: nút chọn nhanh Project & Agent gọn ngay trong TextField
-                      if (isMobile)
-                        _buildCompactContextMenuButton(
-                          context,
-                          colorScheme,
-                          activeProjectName,
-                        )
-                      else ...[
-                        _buildProjectSelectorPill(
-                          context,
-                          colorScheme,
-                          activeProjectName,
-                        ),
-                        const SizedBox(width: 4),
-                        _buildAgentSelectorPill(context, colorScheme),
-                      ],
-                    ],
-                  ),
-                ),
-                suffixIcon: Padding(
-                  padding: const EdgeInsets.only(left: 2, right: 4),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      _compactFieldIconButton(
-                        tooltip: 'Hẹn giờ gửi',
-                        onPressed: _composerBlockReason() != null
-                            ? null
-                            : _openScheduleSheet,
-                        icon: Icon(
-                          Icons.schedule_send_rounded,
-                          size: 18,
-                          color: colorScheme.onSurfaceVariant,
+                      suffixIcon: Padding(
+                        padding: const EdgeInsets.only(left: 2, right: 4),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            _compactFieldIconButton(
+                              tooltip: 'Hẹn giờ gửi',
+                              onPressed: _composerBlockReason() != null
+                                  ? null
+                                  : _openScheduleSheet,
+                              icon: Icon(
+                                Icons.schedule_send_rounded,
+                                size: 18,
+                                color: colorScheme.onSurfaceVariant,
+                              ),
+                              size: isMobile ? 28 : 32,
+                            ),
+                            // Nút đính kèm ảnh nằm trong TextField
+                            _compactFieldIconButton(
+                              tooltip: _pendingImages.isEmpty
+                                  ? 'Đính kèm ảnh'
+                                  : 'Đính kèm ảnh (${_pendingImages.length})',
+                              onPressed:
+                                  widget.isSending ||
+                                      _composerBlockReason() != null
+                                  ? null
+                                  : _pickComposerImages,
+                              icon: Badge(
+                                isLabelVisible: _pendingImages.isNotEmpty,
+                                label: Text('${_pendingImages.length}'),
+                                child: Icon(
+                                  Icons.attach_file_rounded,
+                                  size: 18,
+                                  color: _pendingImages.isNotEmpty
+                                      ? colorScheme.primary
+                                      : colorScheme.onSurfaceVariant,
+                                ),
+                              ),
+                              size: isMobile ? 28 : 32,
+                            ),
+                            const SizedBox(width: 3),
+                            if (isTurnRunning)
+                              IconButton.filledTonal(
+                                tooltip: 'Dừng lượt chạy (Stop)',
+                                onPressed: widget.onStopTurn,
+                                style: IconButton.styleFrom(
+                                  backgroundColor: colorScheme.error.withAlpha(
+                                    45,
+                                  ),
+                                  foregroundColor: colorScheme.error,
+                                  minimumSize: const Size(32, 32),
+                                  maximumSize: const Size(32, 32),
+                                  shape: const CircleBorder(),
+                                  padding: EdgeInsets.zero,
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                ),
+                                icon: const Icon(Icons.stop_rounded, size: 17),
+                              )
+                            else
+                              IconButton.filled(
+                                tooltip: 'Gửi tin nhắn (Enter)',
+                                onPressed: _composerBlockReason() != null
+                                    ? null
+                                    : _handleSend,
+                                style: IconButton.styleFrom(
+                                  backgroundColor: colorScheme.primary,
+                                  foregroundColor: colorScheme.onPrimary,
+                                  minimumSize: const Size(32, 32),
+                                  maximumSize: const Size(32, 32),
+                                  shape: const CircleBorder(),
+                                  padding: EdgeInsets.zero,
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                ),
+                                icon: const Icon(
+                                  Icons.arrow_upward_rounded,
+                                  size: 17,
+                                ),
+                              ),
+                          ],
                         ),
                       ),
-                      // Nút đính kèm ảnh nằm trong TextField
-                      _compactFieldIconButton(
-                        tooltip: _pendingImages.isEmpty
-                            ? 'Đính kèm ảnh'
-                            : 'Đính kèm ảnh (${_pendingImages.length})',
-                        onPressed:
-                            widget.isSending || _composerBlockReason() != null
-                            ? null
-                            : _pickComposerImages,
-                        icon: Badge(
-                          isLabelVisible: _pendingImages.isNotEmpty,
-                          label: Text('${_pendingImages.length}'),
-                          child: Icon(
-                            Icons.attach_file_rounded,
-                            size: 18,
-                            color: _pendingImages.isNotEmpty
-                                ? colorScheme.primary
-                                : colorScheme.onSurfaceVariant,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 3),
-                      if (isTurnRunning)
-                        IconButton.filledTonal(
-                          tooltip: 'Dừng lượt chạy (Stop)',
-                          onPressed: widget.onStopTurn,
-                          style: IconButton.styleFrom(
-                            backgroundColor: colorScheme.error.withAlpha(45),
-                            foregroundColor: colorScheme.error,
-                            minimumSize: const Size(32, 32),
-                            maximumSize: const Size(32, 32),
-                            shape: const CircleBorder(),
-                            padding: EdgeInsets.zero,
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                          ),
-                          icon: const Icon(Icons.stop_rounded, size: 17),
-                        )
-                      else
-                        IconButton.filled(
-                          tooltip: 'Gửi tin nhắn (Enter)',
-                          onPressed: _composerBlockReason() != null
-                              ? null
-                              : _handleSend,
-                          style: IconButton.styleFrom(
-                            backgroundColor: colorScheme.primary,
-                            foregroundColor: colorScheme.onPrimary,
-                            minimumSize: const Size(32, 32),
-                            maximumSize: const Size(32, 32),
-                            shape: const CircleBorder(),
-                            padding: EdgeInsets.zero,
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                          ),
-                          icon: const Icon(
-                            Icons.arrow_upward_rounded,
-                            size: 17,
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
+                    ),
+                  );
+                },
               ),
             ),
           ),
@@ -791,6 +884,10 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     final skillSourceLabel = isClaude
         ? 'Kỹ năng Claude Code (.claude/skills)'
         : 'Kỹ năng Dự án & Ecosystem (.agents)';
+    // Tool MCP của máy chủ: dùng được cho cả Claude và agy qua cùng một cú pháp `/mcp__<server>__<tool>`
+    final mcpTools =
+        await widget.onFetchMcpTools?.call() ?? const <CustomAgentSpec>[];
+    if (!context.mounted) return;
 
     final coreCommands = const [
       (
@@ -853,6 +950,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
             }
 
             final filteredSkills = projectSkills.where(matchesQuery).toList();
+            final filteredMcp = mcpTools.where(matchesQuery).toList();
             final filteredAgents = claudeAgents.where(matchesQuery).toList();
             final filteredCommands = claudeCommands
                 .where(matchesQuery)
@@ -950,6 +1048,16 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                           vertical: 8,
                         ),
                         children: [
+                          if (filteredMcp.isNotEmpty)
+                            ..._buildSlashGroup(
+                              ctx,
+                              title: 'Công cụ MCP (muop-agent)',
+                              icon: Icons.hub_rounded,
+                              color: colorScheme.primary,
+                              itemIcon: Icons.extension_rounded,
+                              items: filteredMcp,
+                              tokenOf: (s) => '/${s.name}',
+                            ),
                           if (filteredSkills.isNotEmpty)
                             ..._buildSlashGroup(
                               ctx,

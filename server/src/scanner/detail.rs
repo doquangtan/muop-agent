@@ -351,7 +351,7 @@ pub(super) fn read_steps_page_from_file(
         if line.trim().is_empty() {
             continue;
         }
-        let map: Value = match serde_json::from_str(&line) {
+        let mut map: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
             Err(_) => continue,
         };
@@ -367,6 +367,7 @@ pub(super) fn read_steps_page_from_file(
             continue;
         }
 
+        restore_truncated_fields(&mut map, step_index, path);
         let step = parse_single_agent_step(&map, step_index, file_modified);
         candidate_deque.push_back(step);
         if candidate_deque.len() > limit {

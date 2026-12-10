@@ -11,11 +11,12 @@ use std::collections::HashMap;
 
 /// Tóm tắt toàn bộ conversation (không kèm steps): `GET /api/sessions`
 pub async fn handle_sessions_list(State(state): State<AppState>) -> impl IntoResponse {
-    let streams = state
+    let mut streams = state
         .active_streams
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
+    streams.extend(crate::bridge::active_peer_streams());
     let list = tokio::task::spawn_blocking(move || {
         let sessions = scanner::scan_all_sessions(&streams, None, 500);
         scanner::summarize_sessions(&sessions, &streams)
@@ -30,7 +31,7 @@ pub async fn handle_session_detail(
     Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
     let session_id = match params.get("id").map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        Some(id) => id,
+        Some(id) => id.to_string(),
         None => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -40,15 +41,23 @@ pub async fn handle_session_detail(
     };
 
     // Phải truyền stream hiện tại: không có nó, lượt đang chạy (agy/claude) bị hiện là gián đoạn
-    let streams = state
+    let mut streams = state
         .active_streams
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
-    if let Some(sess) = scanner::get_single_session_with_streams(session_id, &streams) {
+    streams.extend(crate::bridge::active_peer_streams());
+    let sess = tokio::task::spawn_blocking(move || {
+        scanner::get_single_session_with_streams(&session_id, &streams)
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(sess) = sess {
+        let enriched = crate::bridge::enrich_local_session_live(sess).await;
         (
             StatusCode::OK,
-            Json(serde_json::to_value(&sess).unwrap_or_default()),
+            Json(serde_json::to_value(&enriched).unwrap_or_default()),
         )
     } else {
         (

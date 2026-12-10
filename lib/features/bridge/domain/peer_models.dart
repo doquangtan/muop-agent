@@ -27,6 +27,28 @@ List<String> mergeModelLists(List<String> local, List<String> peer) {
   return merged;
 }
 
+/// Lọc danh sách model khả dụng cho một conversation:
+/// - Conversation mới: giữ toàn bộ model máy chính và máy phụ.
+/// - Conversation chạy trực tiếp trên máy phụ (`isPeerSession`): giữ model máy phụ cùng provider.
+/// - Conversation trên máy chính (`!isPeerSession`): giữ model máy chính cùng provider VÀ toàn bộ
+///   model máy phụ (`peer:`) để người dùng có thể gọi model máy khác tiếp tục thực thi qua bridge.
+List<String> modelsForConversation({
+  required List<String> availableModels,
+  required bool isNewConversation,
+  required bool isPeerSession,
+  required String sessionSource,
+}) {
+  if (isNewConversation) return availableModels;
+  final wantPrefix = sessionSource == 'claude-cli' ? 'claude-cli:' : 'agy:';
+  return [
+    for (final m in availableModels)
+      if (isPeerSession
+          ? (isPeerModel(m) && remoteModelId(m).startsWith(wantPrefix))
+          : (isPeerModel(m) || m.startsWith(wantPrefix)))
+        m,
+  ];
+}
+
 /// Nhãn hiển thị của model máy phụ. Không gắn tên máy vào nhãn: menu gom model theo khối
 /// `Claude Cli · <máy>` / `Agy · <máy>`, nên tên máy nằm ở tiêu đề khối.
 Map<String, String> peerModelLabels({

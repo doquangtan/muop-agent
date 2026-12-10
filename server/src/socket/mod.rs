@@ -1,11 +1,22 @@
 use crate::chat::AppState;
 use crate::models::*;
 use crate::{chat, scanner};
+use axum::extract::ConnectInfo;
 use serde_json::json;
 use socketioxide::{
     extract::{AckSender, Data, SocketRef},
     SocketIo,
 };
+use std::net::SocketAddr;
+
+/// Kiểm tra socket đến từ thiết bị khác (không phải loopback hay IP của chính máy chủ).
+fn socket_is_remote(s: &SocketRef) -> bool {
+    let Some(info) = s.req_parts().extensions.get::<ConnectInfo<SocketAddr>>() else {
+        return false;
+    };
+    let locals = scanner::detect_lan_ips();
+    crate::screen::input::is_remote_peer(info.0.ip(), &locals)
+}
 
 /// Đối số của các event `request-*` theo phiên hội thoại
 #[derive(serde::Deserialize)]
@@ -18,10 +29,12 @@ struct ConversationRef {
 pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
     let connect_state = state.clone();
     crate::agy_auth::init(io.clone());
+    crate::fsmount::init(io.clone());
     crate::claude_auth::init(io.clone());
     crate::setup::init(io.clone());
     crate::explore::init(io.clone());
     crate::docker::watch::init(io.clone());
+    crate::processes::watch::init(io.clone());
     io.ns("/", move |socket: SocketRef| {
         tracing::info!("⚡ Socket.IO Client connected: {}", socket.id);
         // Đăng nhập agy / claude: đẩy trạng thái hiện tại và nhận lệnh `*:auth:*`
@@ -60,11 +73,33 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
                 });
             },
         );
+        let disconnect_state = connect_state.clone();
         socket.on_disconnect(move |s: SocketRef, reason: socketioxide::socket::DisconnectReason| {
             tracing::info!("⚡ Socket.IO Client disconnected: {} ({:?})", s.id, reason);
-            crate::explore::release_socket(&s.id.to_string());
-            crate::docker::watch::release_socket(&s.id.to_string());
+            let sid = s.id.to_string();
+            crate::explore::release_socket(&sid);
+            crate::docker::watch::release_socket(&sid);
+            crate::processes::watch::release_socket(&sid);
+            let screen = disconnect_state.screen.clone();
+            tokio::spawn(async move {
+                screen.release_controller(&sid).await;
+            });
         });
+
+        // Task manager: đẩy `process:update` (CPU/RAM tiến trình) cho socket đang xem máy
+        socket.on(
+            "process:watch",
+            move |s: SocketRef, Data::<crate::processes::watch::WatchRequest>(req), ack: AckSender| async move {
+                crate::processes::watch::watch(&s, req.host_id);
+                let _ = ack.send(&json!({ "ok": true, "error": "" }));
+            },
+        );
+        socket.on(
+            "process:unwatch",
+            move |s: SocketRef, Data::<crate::processes::watch::WatchRequest>(req)| async move {
+                crate::processes::watch::unwatch(&s, req.host_id);
+            },
+        );
 
         // Màn Docker: đẩy `docker:session:update` cho socket đang xem phiên (thay cho quét định kỳ phía app)
         socket.on(
@@ -117,8 +152,13 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
             let _ = socket.emit("schedule:update", &val);
         }
 
-        // Trạng thái quay màn hình (có địa chỉ trang xem khi đang bật) cho client vừa kết nối
+        // Trạng thái quay màn hình (có địa chỉ trang xem khi đang bật) và thông tin máy từ xa
         let _ = socket.emit("screen:status", &connect_state.screen.status());
+        let is_remote_client = socket_is_remote(&socket);
+        let _ = socket.emit(
+            "screen:remote-info",
+            &json!({ "isRemoteClient": is_remote_client }),
+        );
 
         // Trạng thái cầu nối cho client vừa kết nối (`bridge:status` chỉ phát khi trạng thái đổi)
         if let Ok(val) = serde_json::to_value(crate::bridge::status()) {
@@ -134,11 +174,12 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
         socket.on("request-sessions", move |s: SocketRef| {
             let st = list_state.clone();
             async move {
-                let streams = st
+                let mut streams = st
                     .active_streams
                     .lock()
                     .map(|g| g.clone())
                     .unwrap_or_default();
+                streams.extend(crate::bridge::active_peer_streams());
                 let summaries = tokio::task::spawn_blocking(move || {
                     let sessions = scanner::scan_all_sessions(&streams, None, 500);
                     scanner::summarize_sessions(&sessions, &streams)
@@ -173,12 +214,70 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
             }
         });
 
-        // Màn hình mở sau khi kết nối: client hỏi lại trạng thái quay màn hình
+        // Màn hình mở sau khi kết nối: client hỏi lại trạng thái quay màn hình và quyền điều khiển từ xa
         let screen_req_state = connect_state.clone();
         socket.on("request-screen-status", move |s: SocketRef| {
             let st = screen_req_state.clone();
             async move {
                 let _ = s.emit("screen:status", &st.screen.status());
+                let _ = s.emit(
+                    "screen:remote-info",
+                    &json!({ "isRemoteClient": is_remote_client }),
+                );
+            }
+        });
+
+        // Điều khiển chuột và bàn phím từ xa: chỉ chấp nhận từ thiết bị khác (không phải IP máy hiện tại)
+        let screen_input_state = connect_state.clone();
+        socket.on(
+            "screen:input",
+            move |s: SocketRef, Data::<crate::screen::input::RemoteInputEvent>(event)| {
+                let st = screen_input_state.clone();
+                async move {
+                    if !is_remote_client {
+                        tracing::debug!(
+                            "Bỏ qua screen:input từ máy cục bộ (socket {})",
+                            s.id
+                        );
+                        return;
+                    }
+                    let sid = s.id.to_string();
+                    if let Err(e) = st.screen.send_input(&sid, event).await {
+                        tracing::debug!("screen:input lỗi: {e}");
+                    }
+                }
+            },
+        );
+
+        // Yêu cầu bật quyền điều khiển từ xa trên máy chủ (mở lại portal RemoteDesktop hoặc cài đặt macOS)
+        let screen_ctrl_state = connect_state.clone();
+        socket.on("screen:enable-control", move |_s: SocketRef, ack: AckSender| {
+            let st = screen_ctrl_state.clone();
+            async move {
+                if !is_remote_client {
+                    let _ = ack.send(&json!({
+                        "ok": false,
+                        "status": st.screen.status(),
+                        "error": "Chỉ hỗ trợ điều khiển từ xa khi kết nối từ thiết bị khác.",
+                    }));
+                    return;
+                }
+                let status = st.screen.enable_control().await;
+                let ok = status.streaming && status.control_available;
+                let error = if ok {
+                    String::new()
+                } else if !status.control_error.is_empty() {
+                    status.control_error.clone()
+                } else if !status.error.is_empty() {
+                    status.error.clone()
+                } else {
+                    "Chưa bật được quyền điều khiển từ xa.".to_string()
+                };
+                let _ = ack.send(&json!({
+                    "ok": ok,
+                    "status": status,
+                    "error": error,
+                }));
             }
         });
 
@@ -186,11 +285,12 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
         socket.on("request-streams", move |s: SocketRef| {
             let st = streams_state.clone();
             async move {
-                let streams = st
+                let mut streams = st
                     .active_streams
                     .lock()
                     .map(|g| g.clone())
                     .unwrap_or_default();
+                streams.extend(crate::bridge::active_peer_streams());
                 let _ = s.emit("streams:update", &json!({ "activeStreams": streams }));
             }
         });
@@ -401,7 +501,9 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
                 let st = stop_state.clone();
                 async move {
                     let stopped = chat::stop_chat_turn(&st, &req.conversation_id);
-                    let _ = ack.send(&json!({ "ok": true, "stopped": stopped }));
+                    let peer_stopped =
+                        crate::bridge::stop_linked_continuations(&req.conversation_id).await;
+                    let _ = ack.send(&json!({ "ok": true, "stopped": stopped || peer_stopped }));
                 }
             },
         );

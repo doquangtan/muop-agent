@@ -11,15 +11,21 @@
 mod fuse;
 #[cfg(all(target_os = "macos", feature = "mac-fuse"))]
 mod fuse_mac;
+mod health;
 #[cfg(target_os = "linux")]
 mod inodes;
+mod manage;
 #[cfg(any(target_os = "linux", feature = "mac-fuse"))]
 mod remote;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use health::{probe_origin, Health};
+
+pub use manage::{emit_list, init, list_mounts, stream_uses_mount, unmount};
 
 #[cfg(target_os = "linux")]
 use fuser::{BackgroundSession, Config, MountOption, SessionACL};
@@ -126,9 +132,20 @@ pub struct Mounted {
 
 struct Active {
     origin: String,
+    /// Tên máy gốc (dùng để máy gốc nhận ra mount của mình khi liệt kê)
+    origin_host: String,
+    /// Đường dẫn project đã chuẩn hóa trên máy gốc
+    project: String,
+    /// Tình trạng liên lạc với máy gửi (watchdog đọc để gỡ mount bị bỏ quên)
+    health: Arc<Health>,
     /// Giữ phiên FUSE; khi bỏ đi thì hệ file được gỡ mount
     _session: MountSession,
 }
+
+/// Mount không liên lạc được quá khoảng này (giây) thì watchdog gỡ để thư mục không treo Finder/Spotlight
+const MOUNT_DROP_AFTER: Duration = Duration::from_secs(60);
+/// Chu kỳ watchdog kiểm tra các mount đang chạy
+const WATCHDOG_EVERY: Duration = Duration::from_secs(5);
 
 static ACTIVE: OnceLock<Mutex<HashMap<PathBuf, Active>>> = OnceLock::new();
 
@@ -175,17 +192,23 @@ pub fn ensure(req: &RemoteProject) -> Result<Mounted, String> {
     let origin = probe(&candidates, &project)?;
     let mount_point = mount_point_for(&req.origin_host, &project)?;
 
-    let mut registry = lock_registry();
-    if let Some(entry) = registry.get(&mount_point) {
-        if entry.origin == origin && is_alive(&mount_point) {
-            return Ok(Mounted {
-                mount_point,
-                origin,
-            });
-        }
+    // Đường nhanh: mount cũ vẫn còn trong bảng mount và phiên FUSE còn chạy. Máy gửi đang "mất kết nối"
+    // tạm thời KHÔNG phải lý do để mount lại: FUSE tự khôi phục khi máy gửi trả lời (lỗi trả về nhanh).
+    if let Some(mounted) = reuse_existing(&mount_point, &origin) {
+        return Ok(mounted);
     }
-    // Mount cũ (máy gửi đổi địa chỉ, hoặc phiên đã chết): gỡ rồi mount lại
-    registry.remove(&mount_point);
+    // Chỉ một lượt mount/gỡ tại một thời điểm. KHÔNG giữ khóa registry trong lúc làm việc chậm
+    // (gỡ, mount chờ tới 15 giây): nếu giữ, mọi lượt gửi, watchdog và danh sách project đều phải chờ.
+    let _ops = MOUNT_OPS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(mounted) = reuse_existing(&mount_point, &origin) {
+        return Ok(mounted);
+    }
+    // Mount cũ (máy gửi đổi địa chỉ, hoặc phiên đã chết): gỡ rồi mount lại. Việc gỡ có thể chờ luồng
+    // FUSE thoát nên làm ở luồng riêng.
+    let old = lock_registry().remove(&mount_point);
+    if let Some(old) = old {
+        std::thread::spawn(move || drop(old));
+    }
     fusermount_quiet(&mount_point);
     std::fs::create_dir_all(&mount_point).map_err(|e| {
         format!(
@@ -194,11 +217,18 @@ pub fn ensure(req: &RemoteProject) -> Result<Mounted, String> {
         )
     })?;
 
-    let session = mount_remote(&origin, &project, &mount_point)?;
-    registry.insert(
+    let (session, health) = mount_remote(&origin, &project, &mount_point)?;
+    // Ghi nhớ máy gốc: sau khi gỡ thủ công vẫn mount lại được mà không cần lượt chat
+    let mut remembered = req.clone();
+    remembered.project_path = project.clone();
+    manage::remember(&mount_point, &remembered);
+    lock_registry().insert(
         mount_point.clone(),
         Active {
             origin: origin.clone(),
+            origin_host: req.origin_host.clone(),
+            project: project.clone(),
+            health,
             _session: session,
         },
     );
@@ -212,12 +242,70 @@ pub fn ensure(req: &RemoteProject) -> Result<Mounted, String> {
     })
 }
 
+/// Khóa tuần tự hóa việc mount/gỡ mount (không phải khóa registry: không giữ khi chờ máy gửi)
+static MOUNT_OPS: Mutex<()> = Mutex::new(());
+
+/// Mount đã có của đúng máy gửi còn dùng được (không đọc hệ file của điểm mount, vì điểm mount treo thì
+/// stat cũng treo). Trả về None nếu cần mount lại.
+fn reuse_existing(mount_point: &Path, origin: &str) -> Option<Mounted> {
+    let registry = lock_registry();
+    let entry = registry.get(mount_point)?;
+    if entry.origin != origin || !session_running(&entry._session) || !in_mount_table(mount_point) {
+        return None;
+    }
+    Some(Mounted {
+        mount_point: mount_point.to_path_buf(),
+        origin: origin.to_string(),
+    })
+}
+
+#[cfg(all(target_os = "macos", feature = "mac-fuse"))]
+fn session_running(session: &MountSession) -> bool {
+    session.is_running()
+}
+
+#[cfg(not(all(target_os = "macos", feature = "mac-fuse")))]
+fn session_running(_session: &MountSession) -> bool {
+    true
+}
+
+/// Điểm mount có trong bảng mount của hệ điều hành (Linux: /proc/self/mountinfo, không chạm hệ file)
+#[cfg(target_os = "linux")]
+fn in_mount_table(mount_point: &Path) -> bool {
+    match std::fs::read_to_string("/proc/self/mountinfo") {
+        Ok(text) => mountinfo_contains(&text, mount_point),
+        // Không đọc được bảng mount thì tin vào registry (đã kiểm tra phiên ở trên)
+        Err(_) => true,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn in_mount_table(_mount_point: &Path) -> bool {
+    true
+}
+
+/// Dòng thứ 5 của mountinfo là điểm mount, có escape khoảng trắng dạng `\040`
+#[cfg(target_os = "linux")]
+fn mountinfo_contains(text: &str, mount_point: &Path) -> bool {
+    text.lines().any(|line| {
+        line.split(' ')
+            .nth(4)
+            .map(|mp| mp.replace("\\040", " "))
+            .is_some_and(|mp| Path::new(&mp) == mount_point)
+    })
+}
+
 /// Bản bất đồng bộ của [`ensure`] để gọi từ handler axum
 pub async fn resolve_chat_project(remote: &RemoteProject) -> Result<Mounted, String> {
     let remote = remote.clone();
-    tokio::task::spawn_blocking(move || ensure(&remote))
+    let result = tokio::task::spawn_blocking(move || ensure(&remote))
         .await
-        .map_err(|e| format!("lỗi nội bộ khi mount project: {e}"))?
+        .map_err(|e| format!("lỗi nội bộ khi mount project: {e}"))?;
+    if result.is_ok() {
+        // Mount do lượt chat cũng là thay đổi trạng thái: client cập nhật icon mount
+        tokio::task::spawn_blocking(emit_list).await.ok();
+    }
+    result
 }
 
 fn lock_registry() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Active>> {
@@ -229,18 +317,29 @@ fn mount_remote(
     _origin: &str,
     _project: &str,
     _mount_point: &Path,
-) -> Result<MountSession, String> {
+) -> Result<(MountSession, Arc<Health>), String> {
     Err(FUSE_UNSUPPORTED.into())
 }
 
 #[cfg(all(target_os = "macos", feature = "mac-fuse"))]
-fn mount_remote(origin: &str, project: &str, mount_point: &Path) -> Result<MountSession, String> {
-    fuse_mac::mount(origin, project, mount_point)
+fn mount_remote(
+    origin: &str,
+    project: &str,
+    mount_point: &Path,
+) -> Result<(MountSession, Arc<Health>), String> {
+    let mount = fuse_mac::mount(origin, project, mount_point)?;
+    let health = mount.health();
+    Ok((mount, health))
 }
 
 #[cfg(target_os = "linux")]
-fn mount_remote(origin: &str, project: &str, mount_point: &Path) -> Result<MountSession, String> {
+fn mount_remote(
+    origin: &str,
+    project: &str,
+    mount_point: &Path,
+) -> Result<(MountSession, Arc<Health>), String> {
     let remote = Remote::with_default_timeout(origin, project)?;
+    let health = remote.health();
     // SAFETY: getuid/getgid không có điều kiện đầu vào và không thể lỗi
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
     let fs = RemoteFs::new(remote, uid, gid);
@@ -254,35 +353,102 @@ fn mount_remote(origin: &str, project: &str, mount_point: &Path) -> Result<Mount
         MountOption::Subtype("muopfs".to_string()),
         MountOption::DefaultPermissions,
     ];
-    fuser::spawn_mount(fs, mount_point, &config).map_err(|e| {
+    let session = fuser::spawn_mount(fs, mount_point, &config).map_err(|e| {
         format!(
             "không mount được {} (kiểm tra fuse3 và quyền /dev/fuse): {e}",
             mount_point.display()
         )
-    })
+    })?;
+    Ok((session, health))
 }
 
-/// Điểm mount còn là mount FUSE đang hoạt động. Thư mục mount vẫn tồn tại sau khi FUSE bị gỡ,
-/// nên chỉ kiểm tra tồn tại là không đủ: một filesystem được gắn lên điểm mount có `st_dev`
-/// khác thư mục cha. Không đọc được (ENOTCONN, treo) hoặc cùng thiết bị với cha thì coi là chết.
-#[cfg(unix)]
+/// Thư mục mount của một đường dẫn (thành phần ngay dưới thư mục mount), nếu đường dẫn nằm trong mount
+fn mount_point_of(path: &Path) -> Option<PathBuf> {
+    let root = mounts_root().ok()?;
+    let rest = path.strip_prefix(&root).ok()?;
+    let first = rest.components().next()?;
+    Some(root.join(first.as_os_str()))
+}
+
+/// Điểm mount còn là mount FUSE đang chạy và liên lạc được với máy gửi. Chỉ đọc registry của tiến trình
+/// này, không stat hệ file: một điểm mount đã chết thì stat cũng treo. Mount sót từ lần chạy trước
+/// không có trong registry nên được coi là không dùng được (sẽ gỡ ở `cleanup_leftover_mounts`).
 pub fn is_alive(mount_point: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(meta) = std::fs::metadata(mount_point) else {
-        return false;
-    };
-    let Some(parent) = mount_point.parent() else {
-        return false;
-    };
-    match std::fs::metadata(parent) {
-        Ok(parent_meta) => meta.dev() != parent_meta.dev(),
-        Err(_) => false,
+    let key = mount_point_of(mount_point).unwrap_or_else(|| mount_point.to_path_buf());
+    lock_registry()
+        .get(&key)
+        .is_some_and(|a| !a.health.is_failing())
+}
+
+/// Đường dẫn có nằm trong một mount không khỏe không. Dùng trước khi đọc thư mục để trả lỗi ngay
+/// thay vì để tiến trình chờ timeout.
+pub fn mount_reachable(path: &str) -> bool {
+    if !is_mount_path(path) {
+        return true;
+    }
+    mount_point_of(Path::new(path)).is_some_and(|mp| is_alive(&mp))
+}
+
+/// Chạy ở luồng nền: mount nào không liên lạc được quá `MOUNT_DROP_AFTER` thì gỡ, còn mount đang lỗi
+/// thì thăm dò máy gửi để tự khôi phục khi nó quay lại. Gỡ không chờ trong vòng lặp.
+pub fn spawn_mount_watchdog() {
+    let spawned = std::thread::Builder::new()
+        .name("fsmount-watchdog".into())
+        .spawn(|| loop {
+            std::thread::sleep(WATCHDOG_EVERY);
+            watchdog_once();
+        });
+    if let Err(e) = spawned {
+        tracing::error!("không khởi động được watchdog mount: {e}");
     }
 }
 
-#[cfg(not(unix))]
-pub fn is_alive(mount_point: &Path) -> bool {
-    std::fs::metadata(mount_point).is_ok()
+fn watchdog_once() {
+    let now = Instant::now();
+    // Thu thập trước, không giữ khóa khi thăm dò mạng hay gỡ mount
+    let failing: Vec<(PathBuf, Arc<Health>, String)> = lock_registry()
+        .iter()
+        .filter(|(_, a)| a.health.is_failing())
+        .map(|(mp, a)| (mp.clone(), a.health.clone(), a.origin.clone()))
+        .collect();
+    for (mount_point, health, origin) in failing {
+        if probe_origin(&origin) {
+            health.mark_ok();
+            tracing::info!("fsmount: máy gửi {origin} đã trả lời lại");
+            continue;
+        }
+        if health.down_for(now) >= MOUNT_DROP_AFTER {
+            tracing::warn!(
+                "fsmount: {origin} không trả lời quá {}s, gỡ mount {}",
+                MOUNT_DROP_AFTER.as_secs(),
+                mount_point.display()
+            );
+            let removed = lock_registry().remove(&mount_point);
+            if let Some(active) = removed {
+                // Gỡ chờ luồng FUSE thoát: làm ở luồng riêng để watchdog không bị treo
+                std::thread::spawn(move || drop(active));
+            }
+        }
+    }
+}
+
+/// Lúc khởi động: gỡ các mount còn sót từ lần chạy trước (chúng không còn ai phục vụ, và có thể treo
+/// Finder khi duyệt thư mục). Chạy nền, không chờ.
+pub fn cleanup_leftover_mounts() {
+    let Ok(root) = mounts_root() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return;
+    };
+    let known: Vec<PathBuf> = lock_registry().keys().cloned().collect();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if known.contains(&path) {
+            continue;
+        }
+        std::thread::spawn(move || fusermount_quiet(&path));
+    }
 }
 
 /// Gỡ mount còn sót lại (ví dụ từ lần chạy trước của server); lỗi bỏ qua vì thường là không có gì để gỡ
@@ -527,6 +693,19 @@ mod tests {
             mount_name("asrock", "/home/john/Documents/muop-ecosystem/other")
         );
         assert_eq!(mount_name("", "/x"), mount_name("  ", "/x"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mount_table_lookup_reads_mount_point_field_and_unescapes_spaces() {
+        let table = "36 35 98:0 / /mnt/a rw - ext4 /dev/x rw\n\
+                     41 35 0:50 / /home/john/My\\040Mounts/abc rw - fuse muop rw\n";
+        assert!(mountinfo_contains(table, Path::new("/mnt/a")));
+        assert!(mountinfo_contains(
+            table,
+            Path::new("/home/john/My Mounts/abc")
+        ));
+        assert!(!mountinfo_contains(table, Path::new("/mnt")));
     }
 
     #[test]

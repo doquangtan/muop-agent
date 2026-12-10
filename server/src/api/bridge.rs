@@ -1,10 +1,17 @@
 //! REST của bridge trên máy B: cấu hình máy A và chuyển lệnh sang A.
 
-use axum::{extract::Query, http::StatusCode, response::IntoResponse, Json};
+use axum::{
+    extract::{Query, State},
+    http::{header, StatusCode},
+    response::IntoResponse,
+    Json,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 use crate::bridge;
+use crate::chat::AppState;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,6 +79,54 @@ pub async fn handle_send(Json(body): Json<Value>) -> impl IntoResponse {
     }
 }
 
+/// Gọi model trên máy A để tiếp tục thực thi một conversation đang có trên máy B (qua bridge).
+/// Tự động gửi ngữ cảnh (và link `/api/session/share` nếu lịch sử dài) ở lần đầu, và nối tiếp
+/// cùng conversation máy phụ ở các lượt tiếp theo.
+pub async fn handle_continue(
+    State(state): State<AppState>,
+    Json(req): Json<bridge::BridgeContinueRequest>,
+) -> impl IntoResponse {
+    let cid = req.conversation_id.trim().to_string();
+    match bridge::continue_chat(req).await {
+        Ok(ack) => {
+            if ack.get("ok") == Some(&json!(true)) && !cid.is_empty() {
+                crate::chat::retry::cancel(&state, &cid);
+            }
+            (StatusCode::OK, Json(ack))
+        }
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": e })),
+        ),
+    }
+}
+
+/// Proxy ảnh đính kèm của lượt chạy trên máy A (`GET /api/chat/attachment` của máy A)
+pub async fn handle_peer_attachment(Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
+    let mut query_parts: Vec<String> = Vec::new();
+    for key in ["path", "cid", "uuid", "i"] {
+        if let Some(val) = q.get(key) {
+            query_parts.push(format!(
+                "{key}={}",
+                crate::chat::attachments::pct_encode(val)
+            ));
+        }
+    }
+    let path = if query_parts.is_empty() {
+        "/api/chat/attachment".to_string()
+    } else {
+        format!("/api/chat/attachment?{}", query_parts.join("&"))
+    };
+    match bridge::get_peer_bytes(&path).await {
+        Ok((bytes, mime)) => ([(header::CONTENT_TYPE, mime)], bytes).into_response(),
+        Err(error) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": error })),
+        )
+            .into_response(),
+    }
+}
+
 /// Dừng lượt đang chạy trên máy A
 pub async fn handle_stop(Json(req): Json<StopRequest>) -> impl IntoResponse {
     match bridge::stop_chat(&req.conversation_id).await {
@@ -113,9 +168,14 @@ pub async fn handle_peer_sessions() -> impl IntoResponse {
     match bridge::get_peer("/api/sessions").await {
         Ok(mut body) => {
             let projects = bridge::local_projects();
+            let linked = bridge::linked_peer_ids();
             if let Some(list) = body.get_mut("sessions").and_then(Value::as_array_mut) {
                 let mapped: Vec<Value> = list
                     .iter()
+                    .filter(|s| {
+                        let id = s.get("id").and_then(Value::as_str).unwrap_or("");
+                        !linked.contains(id)
+                    })
                     .filter_map(|s| bridge::map_peer_session_in(s, &projects))
                     .collect();
                 *list = mapped;
@@ -205,6 +265,45 @@ pub async fn handle_respond(Json(body): Json<Value>) -> impl IntoResponse {
 async fn proxy(path: &str, body: Value) -> (StatusCode, Json<Value>) {
     match bridge::post_peer(path, body).await {
         Ok(resp) => (StatusCode::OK, Json(resp)),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": e })),
+        ),
+    }
+}
+
+/// Danh sách mount project của máy này trên máy A (proxy `GET /api/fsmount/list` của máy A, đã lọc)
+pub async fn handle_peer_mounts() -> impl IntoResponse {
+    match bridge::peer_mounts().await {
+        Ok(body) => (StatusCode::OK, Json(body)),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": e })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerProjectRequest {
+    pub project_path: String,
+}
+
+/// Mount project này lên máy A (thủ công)
+pub async fn handle_peer_mount(Json(req): Json<PeerProjectRequest>) -> impl IntoResponse {
+    match bridge::peer_mount_project(&req.project_path).await {
+        Ok(body) => (StatusCode::OK, Json(body)),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": e })),
+        ),
+    }
+}
+
+/// Gỡ mount project này khỏi máy A (thủ công)
+pub async fn handle_peer_unmount(Json(req): Json<PeerProjectRequest>) -> impl IntoResponse {
+    match bridge::peer_unmount_project(&req.project_path).await {
+        Ok(body) => (StatusCode::OK, Json(body)),
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({ "ok": false, "error": e })),

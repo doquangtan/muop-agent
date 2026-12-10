@@ -9,6 +9,8 @@ class AgyAuthState {
     this.sshHostId = 0,
     this.loginUrl = '',
     this.loginStage = '',
+    this.verificationUrl = '',
+    this.verificationMessage = '',
   });
 
   final bool ok;
@@ -30,10 +32,20 @@ class AgyAuthState {
   /// Id máy SSH đã lưu của máy này (đi kèm [sshSessionId])
   final int sshHostId;
 
+  /// URL xác minh tài khoản Google khi agy gặp lỗi `VALIDATION_REQUIRED` (Verification Required)
+  final String verificationUrl;
+
+  /// Thông điệp giải thích khi tài khoản agy cần xác minh
+  final String verificationMessage;
+
   /// Terminal SSH chạy agy đang mở: người dùng đăng nhập ngay trong terminal đó
   bool get terminalOpen => phase == 'login_terminal' && sshSessionId.isNotEmpty;
 
   bool get hasLoginUrl => loginUrl.isNotEmpty;
+
+  /// Tài khoản agy đang cần xác minh trên trình duyệt
+  bool get needsVerification =>
+      verificationUrl.isNotEmpty || verificationMessage.isNotEmpty;
 
   /// Bước hiện tại; nếu server chưa gửi bước thì suy ra từ link
   String get stage => loginStage.isNotEmpty
@@ -51,6 +63,8 @@ class AgyAuthState {
         sshHostId: sshHostId,
         loginUrl: loginUrl,
         loginStage: loginStage,
+        verificationUrl: verificationUrl,
+        verificationMessage: verificationMessage,
       );
 
   factory AgyAuthState.failure(String error) => AgyAuthState(
@@ -69,6 +83,8 @@ class AgyAuthState {
         sshHostId: (json['sshHostId'] as num?)?.toInt() ?? 0,
         loginUrl: '${json['loginUrl'] ?? ''}',
         loginStage: '${json['loginStage'] ?? ''}',
+        verificationUrl: '${json['verificationUrl'] ?? ''}',
+        verificationMessage: '${json['verificationMessage'] ?? ''}',
       );
 }
 

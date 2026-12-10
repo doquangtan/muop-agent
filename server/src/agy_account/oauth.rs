@@ -10,6 +10,7 @@
 //! Access token hết hạn sau khoảng 1 giờ. Khi sắp hết hạn, hỏi agy qua ACP (CLI tự làm mới token
 //! khi dùng) rồi đọc lại file. Đây là API nội bộ, không có trong tài liệu chính thức nên có thể đổi.
 
+use super::verification::{self, AgyVerificationRequired};
 use crate::models::ModelQuotaGroup;
 use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, Utc};
 use serde_json::Value;
@@ -30,11 +31,34 @@ struct OAuthToken {
     email: String,
 }
 
+/// Lỗi khi gọi API quota của Google
+#[derive(Debug)]
+pub enum QuotaApiError {
+    /// Tài khoản cần xác minh (`403 PERMISSION_DENIED` + `VALIDATION_REQUIRED`)
+    VerificationRequired(AgyVerificationRequired),
+    /// Lỗi mạng, token hoặc cấu trúc khác
+    Other(String),
+}
+
 /// Email và quota lấy từ token (không qua hub)
-pub fn account() -> Result<(String, Vec<ModelQuotaGroup>), String> {
-    let token = load_fresh_token()?;
+pub fn account() -> Result<(String, Vec<ModelQuotaGroup>), QuotaApiError> {
+    let token = load_fresh_token().map_err(QuotaApiError::Other)?;
     let quota = fetch_quota(&token.access_token)?;
     Ok((token.email, quota))
+}
+
+/// Thử gọi API Google bằng token OAuth hiện có để kiểm tra xem tài khoản còn bị
+/// `VALIDATION_REQUIRED` không và lấy `validation_url` mới nhất.
+/// - `Ok(None)`: API trả 200 OK (tài khoản bình thường / đã xác minh xong)
+/// - `Ok(Some(info))`: Google trả 403 `VALIDATION_REQUIRED` kèm URL xác minh mới nhất
+/// - `Err(e)`: không có file token hoặc lỗi mạng (caller dùng fallback log/hub)
+pub fn probe_verification() -> Result<Option<AgyVerificationRequired>, String> {
+    let token = load_fresh_token()?;
+    match fetch_quota(&token.access_token) {
+        Ok(_) => Ok(None),
+        Err(QuotaApiError::VerificationRequired(info)) => Ok(Some(info)),
+        Err(QuotaApiError::Other(e)) => Err(e),
+    }
 }
 
 /// Email của tài khoản đang đăng nhập, đọc từ log của agy (thư mục dữ liệu `~/.gemini/antigravity/log`).
@@ -162,14 +186,17 @@ fn refresh_by_acp() {
 
 /// Gọi `RetrieveUserQuotaSummary` qua API của Google. Dùng curl để không bật TLS trong reqwest.
 /// Token đi qua stdin (`-K -`), không lộ trên dòng lệnh.
-fn fetch_quota(access_token: &str) -> Result<Vec<ModelQuotaGroup>, String> {
+/// Không dùng `-f` để giữ lại body JSON khi Google trả HTTP 403 `VALIDATION_REQUIRED` (chứa `validation_url`).
+fn fetch_quota(access_token: &str) -> Result<Vec<ModelQuotaGroup>, QuotaApiError> {
     // Token được ghép vào file cấu hình của curl: chỉ nhận ký tự an toàn
     let token_ok = !access_token.is_empty()
         && access_token
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
     if !token_ok {
-        return Err("Token agy có ký tự không hợp lệ".into());
+        return Err(QuotaApiError::Other(
+            "Token agy có ký tự không hợp lệ".into(),
+        ));
     }
     let config = format!(
         "url = \"{QUOTA_URL}\"\n\
@@ -180,25 +207,39 @@ fn fetch_quota(access_token: &str) -> Result<Vec<ModelQuotaGroup>, String> {
          data = \"{{}}\"\n"
     );
     let mut child = Command::new("curl")
-        .args(["-s", "-f", "-m", "20", "-K", "-"])
+        .args(["-s", "-m", "20", "-w", "\n%{http_code}", "-K", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("Không chạy được curl: {e}"))?;
+        .map_err(|e| QuotaApiError::Other(format!("Không chạy được curl: {e}")))?;
     if let Some(mut stdin) = child.stdin.take() {
         use std::io::Write;
         let _ = stdin.write_all(config.as_bytes());
     }
     let out = child
         .wait_with_output()
-        .map_err(|e| format!("Lỗi chờ curl: {e}"))?;
+        .map_err(|e| QuotaApiError::Other(format!("Lỗi chờ curl: {e}")))?;
     if !out.status.success() {
-        return Err("Không gọi được API quota của agy".into());
+        return Err(QuotaApiError::Other(
+            "Không gọi được API quota của agy".into(),
+        ));
     }
-    let body: Value =
-        serde_json::from_slice(&out.stdout).map_err(|_| "API quota trả về không phải JSON")?;
-    crate::scanner::parse_quota_groups(&body).ok_or_else(|| "API quota không có nhóm quota".into())
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let (body_str, code_str) = raw.rsplit_once('\n').unwrap_or((raw.as_ref(), ""));
+    let http_code: u16 = code_str.trim().parse().unwrap_or(0);
+    let body: Value = serde_json::from_str(body_str.trim())
+        .map_err(|_| QuotaApiError::Other("API quota trả về không phải JSON".into()))?;
+    if http_code >= 400 {
+        if let Some(info) = verification::parse_google_error_json(&body) {
+            return Err(QuotaApiError::VerificationRequired(info));
+        }
+        return Err(QuotaApiError::Other(format!(
+            "API quota của agy báo lỗi HTTP {http_code}"
+        )));
+    }
+    crate::scanner::parse_quota_groups(&body)
+        .ok_or_else(|| QuotaApiError::Other("API quota không có nhóm quota".into()))
 }
 
 #[cfg(test)]

@@ -82,10 +82,21 @@ pub fn init(io: SocketIo) {
     });
 }
 
-/// Trạng thái gần nhất đã biết (idle nếu chưa có gì xảy ra)
+/// Trạng thái gần nhất đã biết (idle nếu chưa có gì xảy ra), luôn kèm trạng thái xác minh mới nhất
 pub fn current() -> AgyAuthEvent {
     let stored = CURRENT.lock().ok().and_then(|g| g.clone());
-    stored.unwrap_or_else(|| make("idle", false, ""))
+    let mut ev = stored.unwrap_or_else(|| make("idle", false, ""));
+    let (v_url, v_msg) = current_verification_fields();
+    ev.verification_url = v_url;
+    ev.verification_message = v_msg;
+    ev
+}
+
+fn current_verification_fields() -> (String, String) {
+    match crate::agy_account::verification_required() {
+        Some(v) => (v.url, v.message),
+        None => (String::new(), String::new()),
+    }
 }
 
 /// Dựng trạng thái. Khi đang có terminal đăng nhập, kèm id phiên và id máy để client mở đúng khung.
@@ -93,6 +104,7 @@ fn make(phase: &str, logged_in: bool, error: &str) -> AgyAuthEvent {
     let (ssh_session_id, ssh_host_id) = terminal_session().unwrap_or_default();
     let login_url = login_url_slot().clone();
     let login_stage = login_stage_slot().clone();
+    let (verification_url, verification_message) = current_verification_fields();
     AgyAuthEvent {
         ok: !matches!(phase, "failed" | "expired"),
         phase: phase.to_string(),
@@ -102,6 +114,8 @@ fn make(phase: &str, logged_in: bool, error: &str) -> AgyAuthEvent {
         error: error.to_string(),
         ssh_session_id,
         ssh_host_id,
+        verification_url,
+        verification_message,
     }
 }
 
@@ -433,7 +447,7 @@ fn emit_quiet(ev: &AgyAuthEvent) {
     }
 }
 
-/// Phát lại trạng thái đã đăng nhập để client tải lại thông tin tài khoản (email, gói)
+/// Phát lại trạng thái đã đăng nhập để client tải lại thông tin tài khoản (email, gói, cần xác minh)
 pub(crate) fn republish_logged_in() {
     let ev = current();
     if ev.logged_in {

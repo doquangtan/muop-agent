@@ -41,8 +41,35 @@ pub(super) fn finish_turn(
         None
     };
     let is_ok = (is_ok || compacted) && !no_answer && text_error.is_none();
+    let raw_for_verif = text_error
+        .clone()
+        .or_else(|| st.result_error.clone())
+        .unwrap_or_else(|| stderr_msg.clone());
+    // agy: nếu lượt thành công thì xóa cảnh báo cần xác minh (nếu có);
+    // nếu lượt thất bại hoặc không có câu trả lời thì kiểm tra xem có phải `Verification Required` không.
+    let verification = if provider == Provider::Agy {
+        if is_ok {
+            crate::agy_account::clear_verification_required();
+            None
+        } else {
+            crate::agy_account::detect_for_chat_turn(
+                &st.tracked_id,
+                &ctx.started_at,
+                &raw_for_verif,
+            )
+        }
+    } else {
+        None
+    };
+    let verification_url = verification
+        .as_ref()
+        .map(|v| v.url.clone())
+        .unwrap_or_default();
+    let is_verification_err = verification.is_some();
     let error = if is_ok {
         String::new()
+    } else if let Some(v) = verification.as_ref() {
+        v.display_message()
     } else if let Some(e) = text_error {
         e
     } else {
@@ -60,7 +87,11 @@ pub(super) fn finish_turn(
     if compacted {
         streaming_text.push_str("\n\n✅ Đã nén ngữ cảnh (/compact) thành công.");
     }
-    if !is_ok && (no_answer || st.rate_limited || crate::chat::retry::is_rate_limit_error(&error)) {
+    // Khi cần xác minh tài khoản thì KHÔNG hẹn tự gửi lại (gửi lại khi chưa xác minh vẫn sẽ 403)
+    if !is_ok
+        && !is_verification_err
+        && (no_answer || st.rate_limited || crate::chat::retry::is_rate_limit_error(&error))
+    {
         let mut request = ctx.request.clone();
         request.conversation_id = st.tracked_id.clone();
         crate::chat::retry::schedule(
@@ -79,6 +110,8 @@ pub(super) fn finish_turn(
         is_running: false,
         active_step_type: if is_ok {
             "done".to_string()
+        } else if is_verification_err {
+            "verification_required".to_string()
         } else {
             "error".to_string()
         },
@@ -86,6 +119,8 @@ pub(super) fn finish_turn(
         error,
         thinking_text: st.thinking_text,
         thinking_tokens: 0,
+        awaiting_answer: false,
+        verification_url,
     };
     if let Ok(mut streams) = state.active_streams.lock() {
         streams.insert(st.tracked_id.clone(), final_state.clone());
@@ -183,6 +218,7 @@ pub fn stop_chat_turn(state: &AppState, conversation_id: &str) -> bool {
     }
     // Người dùng dừng chủ động: lượt không còn được nhận lại sau khi server khởi động lại
     crate::infra::store::delete_running_turn(cid);
+    clear_channel(state, cid);
 
     if let Some(pid) = pid_opt {
         terminate_turn_process(pid);
@@ -191,6 +227,7 @@ pub fn stop_chat_turn(state: &AppState, conversation_id: &str) -> bool {
         if let Ok(mut streams) = state.active_streams.lock() {
             if let Some(prev) = streams.get_mut(cid) {
                 prev.is_running = false;
+                prev.awaiting_answer = false;
                 prev.active_step_type = "stopped".to_string();
                 updated_stream = Some(prev.clone());
             }
@@ -222,6 +259,12 @@ pub(crate) fn provider_text_error(provider: Provider, text: &str) -> Option<Stri
                 || lower.starts_with("error:")
         }
     };
+    let is_agy_verification = provider == Provider::Agy
+        && has_error_prefix
+        && crate::agy_account::verification::is_verification_error_text(t);
+    if is_agy_verification {
+        return Some(t.chars().take(2048).collect());
+    }
     if !has_error_prefix || !crate::chat::retry::is_rate_limit_error(t) {
         return None;
     }
@@ -416,6 +459,19 @@ mod compact_tests {
         // Lỗi khác không phải giới hạn
         assert_eq!(agy_text_error("error: file not found"), None);
         assert_eq!(agy_text_error(""), None);
+    }
+
+    #[test]
+    fn agy_text_error_detects_verification_required_and_keeps_url() {
+        let text = "error: Verification Required. Verify your account to continue.\nhttps://accounts.google.com/v3/signin/continue?plt=xyz";
+        let detected = agy_text_error(text).expect("phải phát hiện lỗi xác minh");
+        assert!(detected.contains("https://accounts.google.com/v3/signin/continue?plt=xyz"));
+        let parsed = crate::agy_account::verification::parse_from_text(&detected)
+            .expect("phải tách được URL xác minh");
+        assert_eq!(
+            parsed.url,
+            "https://accounts.google.com/v3/signin/continue?plt=xyz"
+        );
     }
 
     #[test]

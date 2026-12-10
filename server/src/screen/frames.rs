@@ -51,9 +51,18 @@ impl FrameHub {
     }
 
     /// Khung hiện tại (nếu có)
-    #[cfg(test)]
     pub fn latest(&self) -> Option<Arc<Frame>> {
         self.tx.borrow().clone()
+    }
+
+    /// Đăng ký nhận thông báo khung mới theo thời gian thực (bỏ qua khung cũ nếu client đọc chậm)
+    pub fn subscribe(&self) -> watch::Receiver<Option<Arc<Frame>>> {
+        self.tx.subscribe()
+    }
+
+    /// Có client MJPEG cũ đang lắng nghe trực tiếp hay không
+    pub fn has_subscribers(&self) -> bool {
+        self.tx.receiver_count() > 0
     }
 
     /// Đợi khung có `seq > after`, tối đa `wait`. Trả `None` khi hết thời gian.

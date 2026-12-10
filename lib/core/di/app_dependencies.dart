@@ -7,6 +7,8 @@ import 'package:muop_agent/features/claude_auth/data/claude_auth_repository_impl
 import 'package:muop_agent/features/claude_auth/domain/claude_auth_repository.dart';
 import 'package:muop_agent/features/bridge/data/bridge_repository_impl.dart';
 import 'package:muop_agent/features/bridge/domain/bridge_repository.dart';
+import 'package:muop_agent/features/fsmount/data/fsmount_repository_impl.dart';
+import 'package:muop_agent/features/fsmount/domain/fsmount_repository.dart';
 import 'package:muop_agent/features/chat/data/chat_repository_impl.dart';
 import 'package:muop_agent/features/chat/domain/chat_repository.dart';
 import 'package:muop_agent/features/connection/data/connection_repository_impl.dart';
@@ -17,6 +19,8 @@ import 'package:muop_agent/features/sftp/data/sftp_transfers.dart';
 import 'package:muop_agent/features/sftp/domain/sftp_repository.dart';
 import 'package:muop_agent/features/docker/data/docker_repository_impl.dart';
 import 'package:muop_agent/features/docker/domain/docker_repository.dart';
+import 'package:muop_agent/features/processes/data/process_repository_impl.dart';
+import 'package:muop_agent/features/processes/domain/process_repository.dart';
 import 'package:muop_agent/features/interactions/data/interactions_repository_impl.dart';
 import 'package:muop_agent/features/interactions/domain/interactions_repository.dart';
 import 'package:muop_agent/features/lsp/data/lsp_repository_impl.dart';
@@ -55,12 +59,14 @@ class AppDependencies {
       ServerFilesRepositoryImpl(localSftp, sftpTransfers);
   static final SshRepository ssh = SshRepositoryImpl(socket);
   static final DockerRepository docker = DockerRepositoryImpl(socket);
+  static final ProcessRepository processes = ProcessRepositoryImpl(socket);
   static final SftpRepository sftp = SftpRepositoryImpl();
   /// Phiên "Máy này" và luồng tải xuống dùng chung cho mọi tính năng file (duyệt, chat, cây project)
   static final LocalSftp localSftp = LocalSftp(sftp);
   static final SftpTransfers sftpTransfers = SftpTransfers(sftp);
   static final LspRepository lsp = LspRepositoryImpl();
   static final BridgeRepository bridge = BridgeRepositoryImpl(socket);
+  static final FsmountRepository fsmount = FsmountRepositoryImpl(socket);
   static final QuotaRepository quota = QuotaRepositoryImpl();
   static final ScreenRepository screen = ScreenRepositoryImpl(socket);
   static final AgyAuthRepository agyAuth = AgyAuthRepositoryImpl(socket);

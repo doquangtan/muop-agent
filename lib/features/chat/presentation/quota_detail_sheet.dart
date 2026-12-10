@@ -1,6 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/theme/app_theme.dart';
+import 'package:muop_agent/features/agy_auth/data/agy_verification_api.dart';
+import 'package:muop_agent/features/agy_auth/presentation/agy_verification_banner.dart';
 import 'package:muop_agent/features/quota/domain/quota_entities.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 
@@ -64,8 +66,9 @@ String? formatQuotaResetCompact(String raw, {DateTime? now}) {
 /// Mở bảng chi tiết quota dạng bottom sheet. Mỗi báo cáo là một provider (agy / Claude).
 Future<void> showQuotaDetailSheet(
   BuildContext context,
-  List<QuotaReport> reports,
-) {
+  List<QuotaReport> reports, {
+  Future<AgyVerificationRecheckResult> Function()? onRecheckAgyVerification,
+}) {
   final colorScheme = Theme.of(context).colorScheme;
   return showModalBottomSheet<void>(
     context: context,
@@ -78,6 +81,7 @@ Future<void> showQuotaDetailSheet(
     builder: (ctx) => QuotaDetailSheet(
       reports: reports,
       onClose: () => Navigator.of(ctx).pop(),
+      onRecheckAgyVerification: onRecheckAgyVerification,
     ),
   );
 }
@@ -85,10 +89,17 @@ Future<void> showQuotaDetailSheet(
 /// Nội dung bảng quota. Header cố định, danh sách nhóm cuộn được và không vượt
 /// 80% chiều cao màn hình, nên vẫn xem đủ trên điện thoại màn hình nhỏ.
 class QuotaDetailSheet extends StatelessWidget {
-  const QuotaDetailSheet({super.key, required this.reports, this.onClose});
+  const QuotaDetailSheet({
+    super.key,
+    required this.reports,
+    this.onClose,
+    this.onRecheckAgyVerification,
+  });
 
   final List<QuotaReport> reports;
   final VoidCallback? onClose;
+  final Future<AgyVerificationRecheckResult> Function()?
+  onRecheckAgyVerification;
 
   @override
   Widget build(BuildContext context) {
@@ -131,7 +142,10 @@ class QuotaDetailSheet extends StatelessWidget {
                 padding: const EdgeInsets.only(right: 8, bottom: 4),
                 children: [
                   for (final report in reports)
-                    _QuotaReportSection(report: report),
+                    _QuotaReportSection(
+                      report: report,
+                      onRecheckAgyVerification: onRecheckAgyVerification,
+                    ),
                 ],
               ),
             ),
@@ -144,9 +158,14 @@ class QuotaDetailSheet extends StatelessWidget {
 
 /// Một provider trong bảng: tiêu đề, rồi các nhóm quota, hoặc thông báo không có dữ liệu kèm lý do
 class _QuotaReportSection extends StatelessWidget {
-  const _QuotaReportSection({required this.report});
+  const _QuotaReportSection({
+    required this.report,
+    this.onRecheckAgyVerification,
+  });
 
   final QuotaReport report;
+  final Future<AgyVerificationRecheckResult> Function()?
+  onRecheckAgyVerification;
 
   @override
   Widget build(BuildContext context) {
@@ -173,6 +192,16 @@ class _QuotaReportSection extends StatelessWidget {
               style: textTheme.bodySmall?.copyWith(
                 color: colorScheme.onSurfaceVariant,
               ),
+            ),
+          )
+        else if (!report.hasData && report.needsVerification)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            child: AgyVerificationBanner(
+              url: report.verificationUrl,
+              message: report.error,
+              compact: true,
+              onRecheck: onRecheckAgyVerification,
             ),
           )
         else if (!report.hasData)

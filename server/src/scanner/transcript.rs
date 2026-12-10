@@ -1,5 +1,13 @@
 use super::*;
 
+/// Chuỗi là JSON mảng hoặc đối tượng hợp lệ (tham số có cấu trúc đã được agy mã hóa thành chuỗi)
+fn is_json_container(s: &str) -> bool {
+    matches!(
+        serde_json::from_str::<Value>(s.trim()),
+        Ok(Value::Array(_)) | Ok(Value::Object(_))
+    )
+}
+
 pub(super) fn parse_single_agent_step(
     map: &Value,
     step_index: usize,
@@ -74,8 +82,11 @@ pub(super) fn parse_single_agent_step(
             if let Some(Value::Object(raw_args)) = item.get("args") {
                 for (k, v) in raw_args {
                     let str_val = match v {
+                        // agy ghi tham số có cấu trúc (ví dụ `questions`) thành chuỗi JSON đã escape:
+                        // giữ nguyên, làm sạch `\"` trên cả chuỗi sẽ làm hỏng dấu ngoặc kép bên trong
+                        Value::String(s) if is_json_container(s) => s.clone(),
                         Value::String(s) => clean_quoted_string(s),
-                        other => clean_quoted_string(&other.to_string()),
+                        other => other.to_string(),
                     };
                     args_map.insert(k.clone(), Value::String(str_val));
                 }
@@ -94,6 +105,8 @@ pub(super) fn parse_single_agent_step(
                 summary_label,
                 target_path: path_arg,
                 repo_tag,
+                tool_use_id: String::new(),
+                result_brief: String::new(),
             });
         }
     }
@@ -107,8 +120,9 @@ pub(super) fn parse_single_agent_step(
         let (text, paths) = crate::chat::attachments::split_agy_attachments(
             &clean_user_request_envelope(&step_type, &content),
         );
+        let clean = crate::chat::attachments::strip_agy_workdir_note(&text);
         (
-            crate::chat::attachments::strip_agy_workdir_note(&text),
+            crate::chat::attachments::strip_bridge_context(&clean),
             paths,
         )
     } else {
@@ -155,18 +169,39 @@ pub(super) fn transcript_path(id: &str) -> PathBuf {
 /// Trường agy có thể cắt bớt trong `transcript.jsonl` (liệt kê ở `truncated_fields`)
 const RESTORABLE_FIELDS: [&str; 2] = ["content", "thinking"];
 
+/// Bước có gọi tool hỏi người dùng (`ask_question` / `AskUserQuestion`) không
+fn has_ask_question_tool(map: &Value) -> bool {
+    map.get("tool_calls")
+        .and_then(|v| v.as_array())
+        .is_some_and(|calls| {
+            calls.iter().any(|c| {
+                matches!(
+                    c.get("name").and_then(|v| v.as_str()),
+                    Some("ask_question" | "AskUserQuestion")
+                )
+            })
+        })
+}
+
 /// Khôi phục nội dung agy đã cắt bớt trong `transcript.jsonl`.
 ///
-/// Khi nội dung dài (ví dụ kế hoạch gần 10.000 ký tự), agy ghi `truncated_fields` và giữ bản đầy đủ
-/// trong `transcript_full.jsonl` cùng thư mục. Không có bản đầy đủ thì giữ nguyên bản đã cắt.
+/// Khi nội dung dài (ví dụ kế hoạch gần 10.000 ký tự, hoặc danh sách câu hỏi `ask_question` dài),
+/// agy ghi `truncated_fields` và giữ bản đầy đủ trong `transcript_full.jsonl` cùng thư mục.
+/// Không có bản đầy đủ thì giữ nguyên bản đã cắt.
 pub(super) fn restore_truncated_fields(map: &mut Value, step_index: usize, transcript: &Path) {
     let wanted: Vec<&str> = match map.get("truncated_fields").and_then(|v| v.as_array()) {
         Some(list) => {
             let truncated: Vec<&str> = list.iter().filter_map(|v| v.as_str()).collect();
-            RESTORABLE_FIELDS
+            let mut fields: Vec<&str> = RESTORABLE_FIELDS
                 .into_iter()
                 .filter(|f| truncated.contains(f))
-                .collect()
+                .collect();
+            // Chỉ khôi phục `tool_calls` bị cắt cho bước hỏi người dùng để bộ câu hỏi giữ nguyên JSON hợp lệ,
+            // tránh đọc file đầy đủ và phình payload cho các bước write_file/edit_file lớn.
+            if truncated.contains(&"tool_calls") && has_ask_question_tool(map) {
+                fields.push("tool_calls");
+            }
+            fields
         }
         None => return,
     };
@@ -194,6 +229,39 @@ fn full_step_map(transcript: &Path, step_index: usize) -> Option<Value> {
         .rev()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .find(|v| v.get("step_index").and_then(|s| s.as_u64()) == Some(step_index as u64))
+}
+
+#[cfg(test)]
+mod tool_args_tests {
+    use super::*;
+
+    #[test]
+    fn structured_tool_args_stay_valid_json_with_quotes_inside() {
+        // Đúng dạng agy ghi: `questions` là chuỗi JSON đã escape `\"`
+        let questions = r#"[{"is_multi_select":false,"options":["(Recommended) xem \"Lịch tuần\" trong màn hình","Riêng"],"question":"Chọn?"}]"#;
+        let map = serde_json::json!({
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "",
+            "tool_calls": [{
+                "name": "ask_question",
+                "args": { "questions": questions }
+            }]
+        });
+        let step = parse_single_agent_step(&map, 1, Utc::now());
+        let raw = step.tool_calls[0]
+            .args
+            .get("questions")
+            .and_then(|v| v.as_str())
+            .expect("questions là chuỗi JSON");
+        let parsed: Value = serde_json::from_str(raw).expect("JSON hợp lệ");
+        assert_eq!(
+            parsed[0]["options"][0],
+            "(Recommended) xem \"Lịch tuần\" trong màn hình"
+        );
+        assert_eq!(parsed[0]["question"], "Chọn?");
+    }
 }
 
 #[cfg(test)]
@@ -256,6 +324,71 @@ mod restore_truncated_tests {
         let mut map = serde_json::json!({ "step_index": 3, "content": "gốc" });
         restore_truncated_fields(&mut map, 3, &dir.join("transcript.jsonl"));
         assert_eq!(map["content"], "gốc");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn restores_truncated_ask_question_tool_calls_from_full_file() {
+        let dir = logs_dir();
+        let transcript = dir.join("transcript.jsonl");
+        let full_line = serde_json::json!({
+            "step_index": 61,
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [{
+                "name": "ask_question",
+                "args": {
+                    "questions": [{
+                        "question": "Phạm vi là gì?",
+                        "options": ["Phương án A", "Phương án B"],
+                        "is_multi_select": false
+                    }]
+                }
+            }]
+        });
+        std::fs::write(dir.join("transcript_full.jsonl"), format!("{full_line}\n")).unwrap();
+        let mut map = serde_json::json!({
+            "step_index": 61,
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [{
+                "name": "ask_question",
+                "args": {
+                    "questions": "[{\"question\":\"Phạm vi...\n<truncated 109 bytes>"
+                }
+            }],
+            "truncated_fields": ["tool_calls"]
+        });
+        restore_truncated_fields(&mut map, 61, &transcript);
+        let step = parse_single_agent_step(&map, 61, Utc::now());
+        let raw = step.tool_calls[0]
+            .args
+            .get("questions")
+            .and_then(|v| v.as_str())
+            .expect("questions là chuỗi JSON");
+        let parsed: Value = serde_json::from_str(raw).expect("JSON hợp lệ sau khi khôi phục");
+        assert_eq!(parsed[0]["question"], "Phạm vi là gì?");
+        assert_eq!(parsed[0]["options"][1], "Phương án B");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn does_not_restore_truncated_non_ask_tool_calls() {
+        let dir = logs_dir();
+        let transcript = dir.join("transcript.jsonl");
+        std::fs::write(
+            dir.join("transcript_full.jsonl"),
+            "{\"step_index\": 10, \"tool_calls\": [{\"name\": \"write_file\", \"args\": {\"Content\": \"FULL\"}}]}\n",
+        )
+        .unwrap();
+        let mut map = serde_json::json!({
+            "step_index": 10,
+            "tool_calls": [{"name": "write_file", "args": {"Content": "CUT\n<truncated 99 bytes>"}}],
+            "truncated_fields": ["tool_calls"]
+        });
+        restore_truncated_fields(&mut map, 10, &transcript);
+        assert_eq!(
+            map["tool_calls"][0]["args"]["Content"],
+            "CUT\n<truncated 99 bytes>"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

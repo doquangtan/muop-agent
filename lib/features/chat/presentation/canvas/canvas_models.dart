@@ -38,15 +38,21 @@ class _ChatTurnGroup {
         .toList();
   }
 
-  /// Câu hỏi đang chờ người dùng trả lời: bước cuối của lượt là bước agent có tool hỏi người dùng.
-  /// Khi đã trả lời, lượt có thêm bước sau câu hỏi (Claude) hoặc là lượt khác (agy), nên không còn
-  /// là bước cuối và câu hỏi không hiện nữa.
+  /// Câu hỏi đang chờ người dùng trả lời: bước hỏi gần nhất của lượt, và sau nó chỉ có các bước
+  /// kết quả công cụ (ví dụ "Step was canceled" khi lượt bị dừng hoặc gián đoạn). Nếu có tin người
+  /// dùng (đã trả lời) hoặc phản hồi khác của mô hình thì câu hỏi không còn chờ nữa.
+  /// Không yêu cầu bước hỏi phải là bước cuối: agy ghi thêm bước kết quả sau câu hỏi.
   List<AskQuestion> get pendingAskQuestions {
-    if (agentSteps.isEmpty) return const [];
-    final last = agentSteps.last;
-    if (last.type != 'PLANNER_RESPONSE') return const [];
-    for (final t in last.toolCalls) {
-      if (isAskQuestionTool(t.name)) return parseAskQuestions(t.args);
+    for (var i = agentSteps.length - 1; i >= 0; i--) {
+      final step = agentSteps[i];
+      if (step.type == 'USER_INPUT') return const [];
+      if (step.type != 'PLANNER_RESPONSE') continue;
+      for (final t in step.toolCalls) {
+        if (isAskQuestionTool(t.name)) return parseAskQuestions(t.args);
+      }
+      // Bỏ qua bước rỗng/chỉ có thinking chưa có nội dung trả lời hay tool khác
+      if (step.content.trim().isEmpty && step.toolCalls.isEmpty) continue;
+      return const [];
     }
     return const [];
   }

@@ -139,6 +139,16 @@ pub async fn handle_git_status(Query(params): Query<HashMap<String, String>>) ->
         )
             .into_response();
     };
+    // Thư mục mount đã mất kết nối: trả lỗi ngay, không để `git` treo chờ máy gửi
+    if !crate::fsmount::mount_reachable(&project) {
+        return (
+            StatusCode::OK,
+            Json(GitStatusResponse::failure(
+                "Thư mục mount đã mất kết nối với máy gửi",
+            )),
+        )
+            .into_response();
+    }
     let result = tokio::task::spawn_blocking(move || compute_git_status(&project))
         .await
         .unwrap_or_else(|e| GitStatusResponse::failure(&format!("Lỗi nội bộ: {e}")));

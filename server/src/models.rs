@@ -41,6 +41,13 @@ pub struct ChatTurnStreamState {
     /// dùng khi nội dung thinking không được gửi về. Chỉ có nghĩa khi `active_step_type == "thinking"`.
     #[serde(default)]
     pub thinking_tokens: u64,
+    /// Lượt đang chờ người dùng trả lời câu hỏi (Claude `AskUserQuestion`). Bật khi có yêu cầu hỏi,
+    /// tắt khi đáp án đã được gửi vào tiến trình. Client dựa vào cờ này để hiện thẻ câu hỏi.
+    #[serde(default)]
+    pub awaiting_answer: bool,
+    /// URL xác minh tài khoản Google khi agy gặp lỗi `VALIDATION_REQUIRED` (Verification Required)
+    #[serde(default)]
+    pub verification_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +58,12 @@ pub struct ToolCallInfo {
     pub summary_label: String,
     pub target_path: Option<String>,
     pub repo_tag: String,
+    /// id của tool_use (Claude), dùng để gắn kết quả
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tool_use_id: String,
+    /// Tóm tắt ngắn kết quả tool (JSON: các trường đơn giản; còn lại: đầu văn bản)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub result_brief: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -264,6 +277,9 @@ pub struct QuotaReport {
     pub groups: Vec<ModelQuotaGroup>,
     #[serde(default)]
     pub error: String,
+    /// URL xác minh tài khoản Google khi agy báo `VALIDATION_REQUIRED` (Verification Required)
+    #[serde(default)]
+    pub verification_url: String,
 }
 
 /// Quota của mọi provider: `GET /api/quota` và socket `quotas:update`
@@ -1153,6 +1169,27 @@ pub struct AgyAuthEvent {
     /// Id máy SSH đã lưu của máy này (cùng lúc với `ssh_session_id`)
     #[serde(default)]
     pub ssh_host_id: i64,
+    /// URL xác minh tài khoản Google khi agy gặp lỗi `VALIDATION_REQUIRED` (Verification Required)
+    #[serde(default)]
+    pub verification_url: String,
+    /// Thông điệp giải thích khi tài khoản agy cần xác minh
+    #[serde(default)]
+    pub verification_message: String,
+}
+
+/// Kết quả kiểm tra lại xác minh tài khoản agy (`POST /api/agy/verification/recheck`)
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgyVerificationRecheckResponse {
+    pub ok: bool,
+    /// `true` khi không còn yêu cầu xác minh (tài khoản hoạt động bình thường)
+    pub verified: bool,
+    #[serde(default)]
+    pub verification_url: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub error: String,
 }
 
 /// Trạng thái đăng nhập claude đẩy qua Socket.IO (`claude:auth:update`) và trả cho `claude:auth:*` (ack).
@@ -1266,4 +1303,89 @@ pub struct SftpDownloadRequest {
     pub session_id: String,
     #[serde(default)]
     pub paths: Vec<String>,
+}
+
+/// Một tiến trình trên máy đang theo dõi (task manager)
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessRowDto {
+    pub pid: u32,
+    pub ppid: u32,
+    pub user: String,
+    /// Trạng thái theo `ps` (R, S, D, Z, T...)
+    pub state: String,
+    /// % CPU (theo một nhân, có thể quá 100 khi đa luồng)
+    pub cpu_pct: f64,
+    pub rss_kb: u64,
+    /// % RAM vật lý của máy
+    pub mem_pct: f64,
+    pub elapsed_secs: u64,
+    pub command: String,
+}
+
+/// Ảnh chụp tiến trình của một máy: CPU/RAM tổng và danh sách tiến trình
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessSnapshotDto {
+    pub host_id: i64,
+    pub host_name: String,
+    pub sampled_at: String,
+    pub cpu_count: u32,
+    pub mem_total_kb: u64,
+    /// % CPU của từng nhân (giống htop). Rỗng nếu máy không cung cấp số liệu theo nhân (macOS).
+    #[serde(default)]
+    pub cpu_cores: Vec<CpuCoreDto>,
+    /// % CPU tổng của cả máy (trung bình các nhân); -1 nếu không đo được
+    #[serde(default = "unknown_cpu_pct")]
+    pub cpu_total_pct: f64,
+    pub processes: Vec<ProcessRowDto>,
+}
+
+fn unknown_cpu_pct() -> f64 {
+    -1.0
+}
+
+/// Mức sử dụng CPU của một nhân
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CpuCoreDto {
+    /// Số thứ tự nhân (0, 1, 2...)
+    pub index: u32,
+    pub usage_pct: f64,
+}
+
+/// Kết quả đọc tiến trình (REST): `snapshot` rỗng khi lỗi
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessSnapshotResponse {
+    pub ok: bool,
+    pub error: String,
+    pub snapshot: Option<ProcessSnapshotDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessKillRequest {
+    #[serde(default)]
+    pub host_id: i64,
+    #[serde(default)]
+    pub pid: u32,
+    /// `TERM` (kết thúc êm) hoặc `KILL` (buộc dừng)
+    #[serde(default)]
+    pub signal: String,
+    /// Mật khẩu sudo người dùng vừa nhập (rỗng = dùng mật khẩu đã lưu của máy)
+    #[serde(default)]
+    pub password: String,
+}
+
+/// Kết quả dừng tiến trình. `needsPassword` = cần mật khẩu sudo (`error` ghi lý do, ví dụ sai mật khẩu).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessKillResponse {
+    pub ok: bool,
+    pub error: String,
+    pub needs_password: bool,
+    pub password_kind: String,
+    /// Danh sách sau thao tác (đối soát), có cả khi thao tác lỗi nếu đọc được
+    pub snapshot: Option<ProcessSnapshotDto>,
 }

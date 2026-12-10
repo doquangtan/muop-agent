@@ -29,14 +29,66 @@ extension _CanvasExtDock on _ChatCanvasViewState {
     await widget.onDismissRetryDecision?.call();
   }
 
+  /// Thông tin yêu cầu xác minh tài khoản agy đang hiệu lực ở màn chat hiện tại (null nếu bình thường).
+  /// Chỉ hiện ở phiên agy / màn chung, không hiện trên phiên Claude thuần (trừ khi chính stream hiện tại báo lỗi).
+  ({String url, String message})? _activeAgyVerification() {
+    final stream = widget.activeStream;
+    if (stream != null && stream.needsVerification) {
+      return (url: stream.verificationUrl, message: stream.error);
+    }
+    final scope = widget.quotaScope;
+    if (quotaProviderOf(scope) == kQuotaProviderClaude && scope.isNotEmpty) {
+      return null;
+    }
+    final key = scope.isEmpty ? kQuotaProviderAgy : scope;
+    final report = widget.quotaReports[key] ?? widget.quotaReports[kQuotaProviderAgy];
+    if (report != null && report.needsVerification) {
+      return (url: report.verificationUrl, message: report.error);
+    }
+    return null;
+  }
+
   /// Thanh ghim nổi phía trên (ngay dưới Header, giống Pinned Message của Telegram):
-  /// - Kế hoạch chờ duyệt / Câu hỏi Claude / Retry / Cảnh báo gián đoạn / Git push
+  /// - Xác minh tài khoản agy / Kế hoạch chờ duyệt / Câu hỏi Claude / Retry / Cảnh báo gián đoạn / Git push
   /// - Hoặc thanh tóm tắt task đang chạy / số tệp đã cập nhật
   Widget _buildTopPinnedGlassBar(
     BuildContext context,
     bool isMobile,
     bool isTurnRunning,
   ) {
+    final agyVerification = _activeAgyVerification();
+    final reduceMotion = reduceMotionOf(context);
+    final verifDuration =
+        reduceMotion ? Duration.zero : const Duration(milliseconds: 240);
+    final Widget verificationArea = AnimatedSize(
+      duration: verifDuration,
+      curve: Curves.easeOutCubic,
+      alignment: Alignment.topCenter,
+      child: AnimatedSwitcher(
+        duration: verifDuration,
+        switchInCurve: Curves.easeOutCubic,
+        switchOutCurve: Curves.easeInCubic,
+        transitionBuilder: (child, anim) => FadeTransition(
+          opacity: anim,
+          child: SizeTransition(
+            sizeFactor: anim,
+            alignment: Alignment.topCenter,
+            child: child,
+          ),
+        ),
+        child: agyVerification == null
+            ? const SizedBox.shrink(key: ValueKey('no-verif'))
+            : Padding(
+                key: ValueKey('verif-${agyVerification.url}'),
+                padding: const EdgeInsets.only(bottom: 6),
+                child: AgyVerificationBanner(
+                  url: agyVerification.url,
+                  message: agyVerification.message,
+                  onRecheck: widget.onRecheckAgyVerification,
+                ),
+              ),
+      ),
+    );
     final pendingPlans =
         widget.session?.pendingPlans.where((p) => p.requestFeedback).toList() ??
         const [];
@@ -146,14 +198,12 @@ extension _CanvasExtDock on _ChatCanvasViewState {
             child: child,
           ),
         ),
-        child: KeyedSubtree(
-          key: ValueKey(retryPhase),
-          child: retryWidget,
-        ),
+        child: KeyedSubtree(key: ValueKey(retryPhase), child: retryWidget),
       ),
     );
 
     final children = <Widget>[
+      verificationArea,
       if (pendingPlans.isNotEmpty)
         for (final plan in pendingPlans)
           Padding(
@@ -223,6 +273,23 @@ extension _CanvasExtDock on _ChatCanvasViewState {
           children: children,
         ),
       ),
+    );
+  }
+
+  /// Trên mobile, thanh ghim không được chiếm quá ~28% chiều cao màn hình: phần vượt quá
+  /// cuộn được, để vùng chat còn lại vẫn đọc được. Desktop không giới hạn.
+  Widget _budgetTopPinnedBar(
+    BuildContext context,
+    bool isMobile,
+    bool isTurnRunning,
+  ) {
+    final bar = _buildTopPinnedGlassBar(context, isMobile, isTurnRunning);
+    if (!isMobile) return bar;
+    final screenHeight = MediaQuery.sizeOf(context).height;
+    final maxHeight = math.max(140.0, math.min(240.0, screenHeight * 0.28));
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: maxHeight),
+      child: SingleChildScrollView(child: bar),
     );
   }
 
@@ -366,9 +433,12 @@ extension _CanvasExtDock on _ChatCanvasViewState {
             child: ThrottledSpinner(strokeWidth: 2, color: colorScheme.primary),
           ),
           const SizedBox(width: 10),
-          Expanded(
+          // Flexible (không Expanded) để mỗi phần lấy đúng bề rộng cần, màn hẹp thì co lại
+          // thay vì tràn; nhãn nút co bằng dấu … chứ không đẩy nút ra khỏi dải.
+          Flexible(
             child: Text(
               'Đang chạy...',
+              maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: textTheme.bodySmall?.copyWith(
                 color: colorScheme.onSurfaceVariant,
@@ -378,16 +448,30 @@ extension _CanvasExtDock on _ChatCanvasViewState {
           IconButton(
             tooltip: 'Dừng lượt chạy (Stop)',
             onPressed: widget.onStopTurn,
+            visualDensity: VisualDensity.compact,
+            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+            padding: EdgeInsets.zero,
             icon: Icon(
               Icons.stop_rounded,
               size: 18,
               color: context.scheme.error,
             ),
           ),
-          TextButton.icon(
-            onPressed: () => _applyState(() => _composerRevealed = true),
-            icon: const Icon(Icons.keyboard_arrow_up_rounded, size: 18),
-            label: const Text('Hiện khung chat'),
+          Flexible(
+            child: TextButton.icon(
+              onPressed: () => _applyState(() => _composerRevealed = true),
+              icon: const Icon(Icons.keyboard_arrow_up_rounded, size: 18),
+              label: const Text(
+                'Hiện khung chat',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+            ),
           ),
         ],
       ),

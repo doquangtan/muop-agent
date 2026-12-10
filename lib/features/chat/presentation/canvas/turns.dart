@@ -244,36 +244,55 @@ extension _CanvasExtTurns on _ChatCanvasViewState {
   }
 
   /// Đổi id model thô thành nhãn đọc tự nhiên: tra bảng [widget.modelLabels] trước,
-  /// sau đó định dạng `claude-*` / `gemini-*`.
+  /// sau đó định dạng `claude-*` / `gemini-*`. Model máy phụ (`peer:`) giữ thêm tên máy.
   String _formatResponseModel(String raw) {
-    final id = raw.trim();
-    if (id.isEmpty) return id;
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return trimmed;
+    final peer = isPeerModel(trimmed);
+    final id = remoteModelId(trimmed);
+    String base = '';
     for (final prefix in const ['', 'agy:', 'claude-cli:']) {
-      final label = widget.modelLabels['$prefix$id'];
-      if (label != null && label.isNotEmpty) return label;
+      final key = peer ? toPeerModelId('$prefix$id') : '$prefix$id';
+      final label = widget.modelLabels[key] ?? widget.modelLabels['$prefix$id'];
+      if (label != null && label.isNotEmpty) {
+        base = label;
+        break;
+      }
     }
-    if (id.startsWith('claude-')) {
-      final parts = id.split('-');
-      if (parts.length < 2) return id;
-      final family = parts[1].isEmpty
-          ? ''
-          : parts[1][0].toUpperCase() + parts[1].substring(1);
-      final version = parts
-          .skip(2)
-          .where(
-            (p) => p.isNotEmpty && p.length <= 2 && int.tryParse(p) != null,
-          )
-          .join('.');
-      return version.isEmpty ? 'Claude $family' : 'Claude $family $version';
+    if (base.isEmpty) {
+      if (id == 'agy') {
+        base = 'Antigravity';
+      } else if (id == 'claude-cli') {
+        base = 'Claude Code';
+      } else if (id.startsWith('claude-')) {
+        final parts = id.split('-');
+        if (parts.length < 2) {
+          base = id;
+        } else {
+          final family = parts[1].isEmpty
+              ? ''
+              : parts[1][0].toUpperCase() + parts[1].substring(1);
+          final version = parts
+              .skip(2)
+              .where(
+                (p) => p.isNotEmpty && p.length <= 2 && int.tryParse(p) != null,
+              )
+              .join('.');
+          base = version.isEmpty ? 'Claude $family' : 'Claude $family $version';
+        }
+      } else if (id.startsWith('gemini-')) {
+        final parts = id.split('-');
+        base = parts
+            .where((p) => p.isNotEmpty)
+            .map((p) => p[0].toUpperCase() + p.substring(1))
+            .join(' ');
+      } else {
+        base = id;
+      }
     }
-    if (id.startsWith('gemini-')) {
-      final parts = id.split('-');
-      return parts
-          .where((p) => p.isNotEmpty)
-          .map((p) => p[0].toUpperCase() + p.substring(1))
-          .join(' ');
-    }
-    return id;
+    if (!peer) return base;
+    final host = widget.peerHost.trim();
+    return host.isEmpty ? '$base · máy phụ' : '$base · $host';
   }
 
   String _lastLinesOf(String text, int count) {

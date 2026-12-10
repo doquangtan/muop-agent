@@ -68,6 +68,20 @@ class _FakeBridgeRepository implements BridgeRepository {
   }
 
   @override
+  Future<BridgeSendResult> continueConversation(
+    String address, {
+    required String conversationId,
+    required String prompt,
+    required String projectPath,
+    required String model,
+    String agentName = '',
+    List<Map<String, dynamic>> images = const [],
+  }) async {
+    sentPrompts.add('continue|$projectPath|$conversationId|$model|$prompt');
+    return sendResult;
+  }
+
+  @override
   Future<BridgeSendResult> stopTurn(
     String address, {
     required String conversationId,

@@ -91,6 +91,7 @@ class GlassScreenScaffold extends StatefulWidget {
 
 class _GlassScreenScaffoldState extends State<GlassScreenScaffold> {
   double? _measuredHeaderHeight;
+  PanelHeaderNotifier? _lastNotifier;
 
   bool get _hasAppBar =>
       widget.title != null ||
@@ -99,11 +100,67 @@ class _GlassScreenScaffoldState extends State<GlassScreenScaffold> {
       widget.bottom != null;
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _scheduleHeaderSync();
+  }
+
+  @override
+  void didUpdateWidget(covariant GlassScreenScaffold oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _scheduleHeaderSync();
+  }
+
+  @override
+  void dispose() {
+    final notifier = _lastNotifier;
+    if (notifier != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        notifier.clearIfOwnedBy(this);
+      });
+    }
+    super.dispose();
+  }
+
+  void _scheduleHeaderSync() {
+    if (!mounted) return;
+    final scope = PanelScope.maybeOf(context);
+    final isMobile = MediaQuery.sizeOf(context).width < 760;
+    final useShared = !isMobile && (scope?.sharedHeader ?? false);
+    final notifier = scope?.headerNotifier;
+    _lastNotifier = notifier;
+
+    if (useShared && notifier != null) {
+      final data = PanelHeaderData(
+        owner: this,
+        title: widget.title,
+        titleWidget: widget.titleWidget,
+        actions: widget.actions,
+      );
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        notifier.publish(data);
+      });
+    } else if (notifier != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        notifier.clearIfOwnedBy(this);
+      });
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
     final isMobile = MediaQuery.sizeOf(context).width < 760;
-    final inPanel = PanelScope.maybeOf(context) != null;
+    final scope = PanelScope.maybeOf(context);
+    final inPanel = scope != null;
+    final useSharedHeader = !isMobile && (scope?.sharedHeader ?? false);
+    final showLocalAppBar = _hasAppBar && !useSharedHeader;
+    final splitEnabled = scope?.splitEnabled;
+    final onSplitChanged = scope?.onSplitChanged;
+    final showSplitToggle =
+        !isMobile && splitEnabled != null && onSplitChanged != null;
     final canPop = ModalRoute.of(context)?.canPop ?? false;
     final topInset = MediaQuery.paddingOf(context).top;
 
@@ -120,7 +177,7 @@ class _GlassScreenScaffoldState extends State<GlassScreenScaffold> {
       }
     }
 
-    final estimatedHeaderHeight = !_hasAppBar
+    final estimatedHeaderHeight = !showLocalAppBar
         ? 0.0
         : topInset +
             (isMobile ? 6.0 : 10.0) +
@@ -129,7 +186,7 @@ class _GlassScreenScaffoldState extends State<GlassScreenScaffold> {
                 ? 8.0 + widget.bottom!.preferredSize.height
                 : 0.0) +
             8.0;
-    final topPadding = !_hasAppBar
+    final topPadding = !showLocalAppBar
         ? 0.0
         : (widget.extendBodyBehindAppBar
             ? 0.0
@@ -187,72 +244,125 @@ class _GlassScreenScaffoldState extends State<GlassScreenScaffold> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Row(
-                children: [
-                  if (leadingBtn != null) ...[
-                    LiquidGlassPill(
-                      cornerRadius: 21,
-                      shadowBlur: 10,
-                      child: SizedBox(
-                        width: 42,
-                        height: 42,
-                        child: Center(child: leadingBtn),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                  ],
-                  if (titleContent != null)
-                    Expanded(
-                      child: LiquidGlassPill(
-                        key: const Key('glass-header-title-pill'),
-                        cornerRadius: 22,
-                        shadowBlur: 10,
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(
-                            minWidth: double.infinity,
-                            minHeight: 42,
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  final compactSplit = constraints.maxWidth < 440;
+                  return Row(
+                    children: [
+                      if (leadingBtn != null) ...[
+                        LiquidGlassPill(
+                          cornerRadius: 21,
+                          shadowBlur: 10,
+                          child: SizedBox(
+                            width: 42,
+                            height: 42,
+                            child: Center(child: leadingBtn),
                           ),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 14,
-                              vertical: 6,
-                            ),
-                            child: Align(
-                              alignment: Alignment.centerLeft,
-                              heightFactor: 1.0,
-                              child: DefaultTextStyle.merge(
-                                style: textTheme.titleSmall?.copyWith(
-                                  fontWeight: FontWeight.w700,
-                                  color: colorScheme.onSurface,
+                        ),
+                        const SizedBox(width: 8),
+                      ],
+                      if (titleContent != null)
+                        Expanded(
+                          child: LiquidGlassPill(
+                            key: const Key('glass-header-title-pill'),
+                            cornerRadius: 22,
+                            shadowBlur: 10,
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(
+                                minWidth: double.infinity,
+                                minHeight: 42,
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                  vertical: 6,
                                 ),
-                                child: titleContent,
+                                child: Align(
+                                  alignment: Alignment.centerLeft,
+                                  heightFactor: 1.0,
+                                  child: DefaultTextStyle.merge(
+                                    style: textTheme.titleSmall?.copyWith(
+                                      fontWeight: FontWeight.w700,
+                                      color: colorScheme.onSurface,
+                                    ),
+                                    child: titleContent,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        )
+                      else
+                        const Spacer(),
+                      if (showSplitToggle) ...[
+                        const SizedBox(width: 8),
+                        Tooltip(
+                          message: 'Chia đôi màn hình với chat',
+                          child: LiquidGlassPill(
+                            key: const Key('panel-split-pill'),
+                            cornerRadius: 21,
+                            shadowBlur: 10,
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(21),
+                              onTap: () => onSplitChanged(!splitEnabled),
+                              child: SizedBox(
+                                height: 42,
+                                child: Padding(
+                                  padding: EdgeInsets.only(
+                                    left: 4,
+                                    right: compactSplit ? 4 : 12,
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Checkbox(
+                                        key: const Key('panel-split-checkbox'),
+                                        value: splitEnabled,
+                                        onChanged: (v) {
+                                          if (v != null) onSplitChanged(v);
+                                        },
+                                        visualDensity: VisualDensity.compact,
+                                        materialTapTargetSize:
+                                            MaterialTapTargetSize.shrinkWrap,
+                                      ),
+                                      if (!compactSplit)
+                                        Text(
+                                          'Chia đôi',
+                                          style: textTheme.labelMedium
+                                              ?.copyWith(
+                                                fontWeight: FontWeight.w600,
+                                                color: colorScheme.onSurface,
+                                              ),
+                                        ),
+                                    ],
+                                  ),
+                                ),
                               ),
                             ),
                           ),
                         ),
-                      ),
-                    )
-                  else
-                    const Spacer(),
-                  if (widget.actions != null && widget.actions!.isNotEmpty) ...[
-                    const SizedBox(width: 8),
-                    LiquidGlassPill(
-                      cornerRadius: 21,
-                      shadowBlur: 10,
-                      child: SizedBox(
-                        height: 42,
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const SizedBox(width: 4),
-                            ...widget.actions!,
-                            const SizedBox(width: 4),
-                          ],
+                      ],
+                      if (widget.actions != null && widget.actions!.isNotEmpty) ...[
+                        const SizedBox(width: 8),
+                        LiquidGlassPill(
+                          cornerRadius: 21,
+                          shadowBlur: 10,
+                          child: SizedBox(
+                            height: 42,
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const SizedBox(width: 4),
+                                ...widget.actions!,
+                                const SizedBox(width: 4),
+                              ],
+                            ),
+                          ),
                         ),
-                      ),
-                    ),
-                  ],
-                ],
+                      ],
+                    ],
+                  );
+                },
               ),
               if (widget.bottom != null) ...[
                 const SizedBox(height: 8),
@@ -282,7 +392,7 @@ class _GlassScreenScaffoldState extends State<GlassScreenScaffold> {
         fit: StackFit.expand,
         children: [
           backdropLayer,
-          if (_hasAppBar) floatingHeader,
+          if (showLocalAppBar) floatingHeader,
         ],
       ),
     );

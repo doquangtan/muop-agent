@@ -2,11 +2,15 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/rendering.dart' show RenderProxyBox, ScrollCacheExtent;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import 'package:muop_agent/core/theme/app_theme.dart';
+import 'package:muop_agent/features/agy_auth/data/agy_verification_api.dart';
+import 'package:muop_agent/features/agy_auth/presentation/agy_verification_banner.dart';
 import 'package:muop_agent/features/chat/domain/ask_questions.dart';
 import 'package:muop_agent/core/theme/chat_theme_painter.dart';
 import 'package:muop_agent/core/widgets/liquid_glass.dart';
@@ -16,6 +20,8 @@ import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/chat/domain/chat_entities.dart';
 import 'package:muop_agent/features/chat/domain/model_groups.dart';
 import 'package:muop_agent/features/chat/domain/outgoing_message.dart';
+import 'package:muop_agent/features/chat/presentation/composer_clipboard_image.dart';
+import 'package:muop_agent/features/chat/presentation/composer_image_picker.dart';
 import 'package:muop_agent/features/chat/presentation/outgoing_message_bubble.dart';
 import 'package:muop_agent/features/bridge/domain/peer_models.dart';
 import 'package:muop_agent/features/chat/presentation/quota_detail_sheet.dart';
@@ -116,16 +122,19 @@ class ChatCanvasView extends StatefulWidget {
     this.onCancelPlan,
     this.onLoadOlderHistory,
     this.onFetchClaudeExtensions,
+    this.onFetchMcpTools,
     this.onOpenAgentMap,
     this.onOpenCreateProject,
     this.onGitPush,
     this.onOpenGitHistory,
     this.onShareFromStep,
+    this.onRecheckAgyVerification,
     this.floatingTopHeader,
     this.desktopLeftInset = 0.0,
   });
 
   final ConversationSession? session;
+
   /// Tin nhắn vừa gửi từ app (đang gửi / đã gửi chưa khớp lịch sử / lỗi)
   final List<OutgoingMessage> outgoingMessages;
   final ValueChanged<OutgoingMessage>? onRetryOutgoing;
@@ -236,6 +245,10 @@ class ChatCanvasView extends StatefulWidget {
   /// Gửi ngay lịch tự gửi lại đang chờ (bỏ qua giờ hẹn). Trả về kết quả và lý do lỗi nếu có.
   final Future<({bool ok, String message})> Function()? onSendRetryNow;
 
+  /// Gọi server kiểm tra lại trạng thái xác minh tài khoản agy (sau khi người dùng mở link xác minh)
+  final Future<AgyVerificationRecheckResult> Function()?
+  onRecheckAgyVerification;
+
   /// Đọc và lưu cấu hình tự gửi lại của conversation đang mở (nút trên thanh model)
   final Future<ConversationRetryConfig?> Function(String conversationId)?
   onFetchRetryConfig;
@@ -255,6 +268,9 @@ class ChatCanvasView extends StatefulWidget {
   final Future<bool?> Function()? onLoadOlderHistory;
   final Future<List<CustomAgentSpec>?> Function(String projectPath)?
   onFetchClaudeExtensions;
+
+  /// Tool MCP của máy chủ cho menu "/" (mục "Công cụ MCP")
+  final Future<List<CustomAgentSpec>?> Function()? onFetchMcpTools;
 
   /// Mở sơ đồ Agent map (cây subagent) của conversation đang chọn
   final VoidCallback? onOpenAgentMap;
@@ -520,11 +536,14 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
       widget.activeStream?.streamingText.length,
       widget.activeStream?.thinkingText.length,
       widget.activeStream?.activeStepType,
+      // Cờ chờ đáp án đổi thì thẻ câu hỏi phải được dựng lại dù transcript chưa đổi
+      widget.activeStream?.awaitingAnswer,
     );
     // Tin đang gửi/lỗi là dữ liệu của khung chat: đổi trạng thái thì khối chat phải dựng lại
     final currentOutgoingHash = Object.hashAll(
       widget.outgoingMessages.map(
-        (m) => Object.hash(m.id, m.status, m.error, m.targetKey, m.conversationId),
+        (m) =>
+            Object.hash(m.id, m.status, m.error, m.targetKey, m.conversationId),
       ),
     );
     final currentFilesTouchedCount = session?.filesTouched.length ?? 0;
@@ -655,7 +674,7 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 if (widget.floatingTopHeader != null) widget.floatingTopHeader!,
-                _buildTopPinnedGlassBar(context, isMobile, isTurnRunning),
+                _budgetTopPinnedBar(context, isMobile, isTurnRunning),
               ],
             ),
           ),
