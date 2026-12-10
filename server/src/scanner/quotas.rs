@@ -41,17 +41,30 @@ pub fn claude_quota_report() -> QuotaReport {
     claude_report_from(crate::claude::code::fetch_limit_group())
 }
 
-/// Dựng báo cáo agy từ kết quả lấy quota: nhóm rỗng cũng là lỗi (không có dữ liệu để hiển thị)
+/// Dựng báo cáo agy từ kết quả lấy quota: nhóm rỗng cũng là lỗi (không có dữ liệu để hiển thị).
+/// Nếu tài khoản agy đang bị Google yêu cầu xác minh (`VALIDATION_REQUIRED`), gắn luôn `verification_url`.
 pub(super) fn agy_report_from(result: Result<Vec<ModelQuotaGroup>, String>) -> QuotaReport {
-    let (groups, error) = match result {
+    let verif = crate::agy_account::verification_required();
+    let (groups, mut error) = match result {
         Ok(groups) if !groups.is_empty() => (groups, String::new()),
         Ok(_) => (Vec::new(), "Chưa có quota agy nào".to_string()),
         Err(msg) => (Vec::new(), msg),
+    };
+    let verification_url = if groups.is_empty() {
+        if let Some(v) = verif {
+            error = v.display_message();
+            v.url
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
     };
     QuotaReport {
         provider: "agy".to_string(),
         groups,
         error,
+        verification_url,
     }
 }
 
@@ -67,6 +80,7 @@ pub(super) fn claude_report_from(group: Option<ModelQuotaGroup>) -> QuotaReport 
         provider: "claude".to_string(),
         groups,
         error,
+        verification_url: String::new(),
     }
 }
 
@@ -82,6 +96,9 @@ pub fn clear_antigravity_quota_cache() {
 /// Tính quota agy và thời gian giữ kết quả. Quota lấy từ hub duy nhất của server (`agy_account`), lưu trong DB.
 /// Chưa có trong DB thì khi `allow_host` hỏi hub ngay (hub được mở nếu chưa chạy), còn không thì báo lỗi.
 fn compute_antigravity(allow_host: bool) -> (Result<Vec<ModelQuotaGroup>, String>, Duration) {
+    if let Some(verif) = crate::agy_account::verification_required() {
+        return (Err(verif.display_message()), SHORT_TTL);
+    }
     let mut snap = crate::agy_account::snapshot().filter(|s| !s.quota.is_empty());
     if snap.is_none() && allow_host {
         if let Err(e) = crate::agy_account::refresh_now() {

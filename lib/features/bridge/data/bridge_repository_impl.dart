@@ -12,6 +12,8 @@ const _watchedEvents = [
   'bridge:status',
   'bridge:chat:stream',
   'bridge:session:update',
+  // Icon mount trên sidebar: mount tự động do lượt chat cũng phát event này
+  'bridge:fsmount:update',
 ];
 
 class BridgeRepositoryImpl implements BridgeRepository {
@@ -67,6 +69,37 @@ class BridgeRepositoryImpl implements BridgeRepository {
           'conversationId': conversationId,
           'model': model,
           'agentName': '',
+          'images': images,
+        },
+        timeout: _sendTimeout,
+      );
+      return BridgeSendResult.fromJson(body);
+    } catch (e) {
+      return BridgeSendResult.failure('Không gọi được server: $e');
+    }
+  }
+
+  @override
+  Future<BridgeSendResult> continueConversation(
+    String address, {
+    required String conversationId,
+    required String prompt,
+    required String projectPath,
+    required String model,
+    String agentName = '',
+    List<Map<String, dynamic>> images = const [],
+  }) async {
+    try {
+      final (_, body) = await restRequest(
+        address,
+        'POST',
+        '/api/bridge/continue',
+        body: {
+          'conversationId': conversationId,
+          'prompt': prompt,
+          'projectPath': projectPath,
+          'model': model,
+          'agentName': agentName,
           'images': images,
         },
         timeout: _sendTimeout,

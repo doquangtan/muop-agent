@@ -305,9 +305,10 @@ pub async fn handle_chat_stop(
     State(state): State<AppState>,
     Json(req): Json<ChatStopRequest>,
 ) -> impl IntoResponse {
-    let stopped = chat::stop_chat_turn(&state, &req.conversation_id);
+    let local_stopped = chat::stop_chat_turn(&state, &req.conversation_id);
+    let peer_stopped = crate::bridge::stop_linked_continuations(&req.conversation_id).await;
     Json(json!({
         "ok": true,
-        "stopped": stopped,
+        "stopped": local_stopped || peer_stopped,
     }))
 }

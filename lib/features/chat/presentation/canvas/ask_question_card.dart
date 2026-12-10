@@ -159,13 +159,23 @@ class _AskQuestionCardState extends State<_AskQuestionCard> {
     final enabled = !widget.busy;
     if (widget.questions[i].multiSelect) {
       return FilterChip(
-        label: Text(option),
+        label: Text(
+          option,
+          softWrap: true,
+          maxLines: 20,
+          overflow: TextOverflow.clip,
+        ),
         selected: selected,
         onSelected: enabled ? (_) => _toggle(i, option) : null,
       );
     }
     return ChoiceChip(
-      label: Text(option),
+      label: Text(
+          option,
+          softWrap: true,
+          maxLines: 20,
+          overflow: TextOverflow.clip,
+        ),
       selected: selected,
       onSelected: enabled ? (_) => _toggle(i, option) : null,
     );

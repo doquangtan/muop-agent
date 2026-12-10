@@ -320,7 +320,9 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
         lastStep,
       );
     } else if (lastStep != null) {
-      final isPlanner = lastStep.type == 'PLANNER_RESPONSE';
+      // USER_INPUT: lượt vừa bắt đầu, chưa có bước của model → vẫn là "đang suy nghĩ"
+      final isPlanner =
+          lastStep.type == 'PLANNER_RESPONSE' || lastStep.type == 'USER_INPUT';
       coordinatorToolBadge = isPlanner ? 'Thinking' : lastStep.type;
       coordinatorBadgeColor = isPlanner
           ? context.scheme.tertiary
@@ -524,7 +526,10 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
                       SizedBox(
                         width: 15,
                         height: 15,
-                        child: ThrottledSpinner(strokeWidth: 2, color: coordinatorBadgeColor),
+                        child: ThrottledSpinner(
+                          strokeWidth: 2,
+                          color: coordinatorBadgeColor,
+                        ),
                       ),
                     const SizedBox(width: 10),
                     Expanded(
@@ -532,17 +537,24 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Row(
+                          // Wrap thay Row: các nhãn không bao giờ tràn, phần đường dẫn
+                          // xuống dòng riêng khi hết chỗ (màn hẹp ~320pt)
+                          Wrap(
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            spacing: 6,
+                            runSpacing: 2,
                             children: [
                               Text(
                                 'Coordinator',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
                                 style: textTheme.labelSmall?.copyWith(
                                   fontWeight: FontWeight.w700,
                                   color: colorScheme.primary,
                                 ),
                               ),
-                              if (stepBadgeLabel.isNotEmpty) ...[
-                                const SizedBox(width: 6),
+                              // Mobile: bỏ badge "Bước #n" (đã có ở dòng tiêu đề bên dưới) để đủ chỗ
+                              if (stepBadgeLabel.isNotEmpty && !isMobile)
                                 Container(
                                   padding: const EdgeInsets.symmetric(
                                     horizontal: 5,
@@ -559,6 +571,8 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
                                   ),
                                   child: Text(
                                     stepBadgeLabel,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
                                       fontFamily: 'monospace',
                                       fontSize: 9.5,
@@ -567,9 +581,7 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
                                     ),
                                   ),
                                 ),
-                              ],
                               if (coordinatorToolBadge.isNotEmpty) ...[
-                                const SizedBox(width: 6),
                                 Container(
                                   padding: const EdgeInsets.symmetric(
                                     horizontal: 5,
@@ -593,19 +605,22 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
                                         color: coordinatorBadgeColor,
                                       ),
                                       const SizedBox(width: 3),
-                                      Text(
-                                        coordinatorToolBadge,
-                                        style: TextStyle(
-                                          fontSize: 9.5,
-                                          fontWeight: FontWeight.bold,
-                                          color: coordinatorBadgeColor,
+                                      Flexible(
+                                        child: Text(
+                                          coordinatorToolBadge,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 9.5,
+                                            fontWeight: FontWeight.bold,
+                                            color: coordinatorBadgeColor,
+                                          ),
                                         ),
                                       ),
                                     ],
                                   ),
                                 ),
                               ],
-                              const SizedBox(width: 6),
                               Text(
                                 '•',
                                 style: TextStyle(
@@ -613,19 +628,14 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
                                   fontSize: 10,
                                 ),
                               ),
-                              const SizedBox(width: 6),
-                              Expanded(
-                                child: Text(
-                                  isMobile
-                                      ? taskPath.split('/').last
-                                      : taskPath,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontFamily: 'monospace',
-                                    fontSize: 11,
-                                    color: colorScheme.onSurfaceVariant,
-                                  ),
+                              Text(
+                                isMobile ? taskPath.split('/').last : taskPath,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontFamily: 'monospace',
+                                  fontSize: 11,
+                                  color: colorScheme.onSurfaceVariant,
                                 ),
                               ),
                             ],
@@ -717,7 +727,10 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
                     SizedBox(
                       width: 14,
                       height: 14,
-                      child: ThrottledSpinner(strokeWidth: 1.8, color: context.status.warning),
+                      child: ThrottledSpinner(
+                        strokeWidth: 1.8,
+                        color: context.status.warning,
+                      ),
                     ),
                     const SizedBox(width: 10),
                     Expanded(

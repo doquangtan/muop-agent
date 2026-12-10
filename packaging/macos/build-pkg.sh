@@ -37,6 +37,8 @@ cp "$TRAY" "$BUNDLE/Contents/MacOS/muop-agent-tray"
 chmod 755 "$BUNDLE/Contents/MacOS/muop-agent-server" "$BUNDLE/Contents/MacOS/muop-agent-tray"
 # Icon của app Flutter (cùng bộ biểu tượng Mướp Agents) cho bundle máy chủ, để mục Screen Recording có icon
 cp "$APP/Contents/Resources/AppIcon.icns" "$BUNDLE/Contents/Resources/AppIcon.icns"
+# Logo cho biểu tượng menu bar (helper muop-agent-tray đọc ../Resources/tray-icon.png)
+cp "$HERE/tray-icon.png" "$BUNDLE/Contents/Resources/tray-icon.png"
 cat > "$BUNDLE/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

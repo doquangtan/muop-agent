@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/features/chat/presentation/chat_canvas_view.dart';
 import 'package:muop_agent/features/projects/domain/project_entities.dart';
+import 'package:muop_agent/features/quota/domain/quota_entities.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 
 AgentStep _step({
@@ -190,12 +191,12 @@ void main() {
 
       // Cuộn lên đỉnh danh sách (với reverse: true, kéo xuống trên màn hình sẽ tăng offset)
       for (int i = 0; i < 15; i++) {
-        await tester.dragFrom(
-          const Offset(210, 200),
-          const Offset(0, 450),
-        );
+        await tester.dragFrom(const Offset(210, 200), const Offset(0, 450));
         await tester.pump(const Duration(milliseconds: 100));
-        if (find.textContaining('Không tải được lịch sử cũ').evaluate().isNotEmpty) {
+        if (find
+            .textContaining('Không tải được lịch sử cũ')
+            .evaluate()
+            .isNotEmpty) {
           break;
         }
       }
@@ -214,10 +215,7 @@ void main() {
 
       // Cuộn hết lên trên cùng để thấy Câu hỏi 0 (lượt đầu tiên của hội thoại)
       for (int i = 0; i < 20; i++) {
-        await tester.dragFrom(
-          const Offset(210, 200),
-          const Offset(0, 450),
-        );
+        await tester.dragFrom(const Offset(210, 200), const Offset(0, 450));
         await tester.pump(const Duration(milliseconds: 100));
         if (find.text('Câu hỏi 0').evaluate().isNotEmpty) {
           break;
@@ -312,11 +310,7 @@ void main() {
             body: ChatCanvasView(
               session: _session([
                 _step(index: 0, type: 'USER_INPUT', content: 'Xin chào'),
-                _step(
-                  index: 1,
-                  type: 'PLANNER_RESPONSE',
-                  content: 'Chào bạn!',
-                ),
+                _step(index: 1, type: 'PLANNER_RESPONSE', content: 'Chào bạn!'),
               ]),
               projects: const <ProjectWorkspace>[],
               selectedProject: null,
@@ -351,10 +345,10 @@ void main() {
     }
   });
 
-  testWidgets('các icon thao tác trong box chat nằm gọn bên trong TextField', (
+  testWidgets('desktop: các icon thao tác nằm gọn bên trong TextField', (
     tester,
   ) async {
-    for (final size in const [Size(420, 820), Size(1100, 820)]) {
+    for (final size in const [Size(1100, 820)]) {
       tester.view.physicalSize = size;
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -421,16 +415,246 @@ void main() {
         ),
         findsOneWidget,
       );
-      if (size.width < 600) {
-        expect(
-          find.descendant(
-            of: fieldFinder,
-            matching: find.byIcon(Icons.tune_rounded),
-          ),
-          findsOneWidget,
-        );
-      }
       expect(tester.takeException(), isNull);
     }
   });
+
+  testWidgets('mobile: toàn bộ icon nằm trong ô nhập, ô chữ vẫn đủ rộng', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(360 * 2.0, 640 * 2.0);
+    tester.view.devicePixelRatio = 2.0;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildAppTheme(
+          seedColor: const Color(0xFF4C8DFF),
+          brightness: Brightness.dark,
+        ),
+        home: Scaffold(
+          body: ChatCanvasView(
+            session: _session([
+              _step(index: 0, type: 'USER_INPUT', content: 'Hi'),
+            ]),
+            projects: const <ProjectWorkspace>[],
+            selectedProject: null,
+            availableAgents: const ['Coordinator'],
+            availableModels: const ['claude-cli:claude-haiku-5-5'],
+            quotaScope: 'claude',
+            quotaReports: const {},
+            selectedAgent: 'Coordinator',
+            selectedModel: 'claude-cli:claude-haiku-5-5',
+            isNewConversationMode: false,
+            isSending: false,
+            activeStream: null,
+            onSelectProject: (_) {},
+            onSelectAgent: (_) {},
+            onSelectModel: (_) {},
+            onStartNewConversation: () {},
+            onSendMessage: (_, _) {},
+            onStopTurn: () {},
+            onOpenFileBrowser: () {},
+            onOpenChangesTab: () {},
+            onInspectFileChange: (_, _) {},
+            onDownloadFile: (_) {},
+            onOpenDownloadedFile: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final fieldFinder = find.byKey(const Key('composer-text-field'));
+    expect(fieldFinder, findsOneWidget);
+    // Icon nằm trong ô nhập (quy ước giao diện chat), kể cả trên mobile
+    for (final icon in [
+      Icons.terminal_rounded,
+      Icons.tune_rounded,
+      Icons.schedule_send_rounded,
+      Icons.attach_file_rounded,
+      Icons.arrow_upward_rounded,
+    ]) {
+      expect(
+        find.descendant(of: fieldFinder, matching: find.byIcon(icon)),
+        findsOneWidget,
+        reason: '$icon phải nằm trong TextField',
+      );
+    }
+    // Ô chữ còn đủ chỗ để gõ (360pt, icon 28pt)
+    expect(tester.getSize(fieldFinder).width, greaterThan(120));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'mobile đang chạy: "Ẩn khung chat" nằm trên ô nhập và thanh ghim không vượt 28% màn hình',
+    (tester) async {
+      tester.view.physicalSize = const Size(360 * 2.0, 640 * 2.0);
+      tester.view.devicePixelRatio = 2.0;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildAppTheme(
+            seedColor: const Color(0xFF4C8DFF),
+            brightness: Brightness.dark,
+          ),
+          home: Scaffold(
+            body: ChatCanvasView(
+              session: _session([
+                _step(index: 0, type: 'USER_INPUT', content: 'Hi'),
+              ]),
+              projects: const <ProjectWorkspace>[],
+              selectedProject: null,
+              availableAgents: const ['Coordinator'],
+              availableModels: const ['claude-cli:claude-haiku-5-5'],
+              quotaScope: 'claude',
+              quotaReports: const {},
+              selectedAgent: 'Coordinator',
+              selectedModel: 'claude-cli:claude-haiku-5-5',
+              isNewConversationMode: false,
+              isSending: true,
+              activeStream: null,
+              onSelectProject: (_) {},
+              onSelectAgent: (_) {},
+              onSelectModel: (_) {},
+              onStartNewConversation: () {},
+              onSendMessage: (_, _) {},
+              onStopTurn: () {},
+              onOpenFileBrowser: () {},
+              onOpenChangesTab: () {},
+              onInspectFileChange: (_, _) {},
+              onDownloadFile: (_) {},
+              onOpenDownloadedFile: (_) {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Thanh ghim (Coordinator đang chạy) bị giới hạn chiều cao trên mobile
+      final pinnedScroll = find.ancestor(
+        of: find.text('Coordinator'),
+        matching: find.byType(SingleChildScrollView),
+      );
+      expect(pinnedScroll, findsOneWidget);
+      expect(
+        tester.getSize(pinnedScroll).height,
+        lessThanOrEqualTo(640 * 0.28 + 0.5),
+      );
+
+      // ignore: avoid_print
+      // Đang chạy mặc định thu gọn khung nhập: chỉ còn dải "Hiện khung chat"
+      expect(find.byKey(const Key('composer-text-field')), findsNothing);
+      await tester.tap(find.text('Hiện khung chat'));
+      await tester.pumpAndSettle();
+
+      // Khung nhập mở: nút ẩn là dòng riêng phía trên ô nhập, không nằm trong ô chữ
+      final hideButton = find.text('Ẩn khung chat');
+      expect(hideButton, findsOneWidget);
+      expect(
+        tester.getCenter(hideButton).dy,
+        lessThan(
+          tester.getCenter(find.byKey(const Key('composer-text-field'))).dy,
+        ),
+      );
+
+      await tester.tap(hideButton);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('composer-text-field')), findsNothing);
+      expect(find.text('Hiện khung chat'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'mobile: quota hiện đủ nhãn, % và giờ reset, không bị cắt ở mép phải',
+    (tester) async {
+      tester.view.physicalSize = const Size(360 * 2.0, 640 * 2.0);
+      tester.view.devicePixelRatio = 2.0;
+      addTearDown(tester.view.reset);
+
+      final resetAt = DateTime.now().add(const Duration(days: 3)).toUtc();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildAppTheme(
+            seedColor: const Color(0xFF4C8DFF),
+            brightness: Brightness.dark,
+          ),
+          home: Scaffold(
+            body: ChatCanvasView(
+              session: _session([
+                _step(index: 0, type: 'USER_INPUT', content: 'Hi'),
+              ]),
+              projects: const <ProjectWorkspace>[],
+              selectedProject: null,
+              availableAgents: const ['Coordinator'],
+              availableModels: const ['agy:gemini-4-hydrogen-high'],
+              quotaScope: 'agy',
+              quotaReports: {
+                'agy': QuotaReport(
+                  provider: 'agy',
+                  groups: [
+                    ModelQuotaGroup(
+                      displayName: 'Gemini 4',
+                      description: '',
+                      buckets: [
+                        ModelQuotaBucket(
+                          bucketId: 'weekly',
+                          displayName: 'Tuần',
+                          description: '',
+                          window: 'weekly',
+                          remainingFraction: 0.76,
+                          remainingPercent: 76,
+                          resetTime: resetAt.toIso8601String(),
+                        ),
+                        ModelQuotaBucket(
+                          bucketId: '5h',
+                          displayName: '5h',
+                          description: '',
+                          window: '5h',
+                          remainingFraction: 0.6,
+                          remainingPercent: 60,
+                          resetTime: '',
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              },
+              selectedAgent: 'Coordinator',
+              selectedModel: 'agy:gemini-4-hydrogen-high',
+              isNewConversationMode: false,
+              isSending: false,
+              activeStream: null,
+              onSelectProject: (_) {},
+              onSelectAgent: (_) {},
+              onSelectModel: (_) {},
+              onStartNewConversation: () {},
+              onSendMessage: (_, _) {},
+              onStopTurn: () {},
+              onOpenFileBrowser: () {},
+              onOpenChangesTab: () {},
+              onInspectFileChange: (_, _) {},
+              onDownloadFile: (_) {},
+              onOpenDownloadedFile: (_) {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Mobile: vòng tròn có số % ở giữa, nhãn nằm bên phải vòng
+      expect(find.text('76%'), findsOneWidget);
+      expect(find.text('60%'), findsOneWidget);
+      expect(find.text('Tuần'), findsOneWidget);
+      final fiveHour = find.text('5h');
+      expect(fiveHour, findsOneWidget);
+      // Giờ reset của quota tuần (dòng 2) hiện luôn trên mobile
+      expect(find.textContaining('↻'), findsWidgets);
+      // Không nằm ngoài màn hình (mép phải 360pt)
+      expect(tester.getTopRight(fiveHour).dx, lessThanOrEqualTo(360));
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

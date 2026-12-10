@@ -8,9 +8,11 @@ import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/glass_scaffold.dart';
 import 'package:muop_agent/features/accounts_common/presentation/account_widgets.dart';
+import 'package:muop_agent/features/agy_auth/data/agy_verification_api.dart';
 import 'package:muop_agent/features/agy_auth/domain/agy_auth_entities.dart';
 import 'package:muop_agent/features/agy_auth/domain/agy_auth_repository.dart';
 import 'package:muop_agent/features/agy_auth/presentation/agy_login_panel.dart';
+import 'package:muop_agent/features/agy_auth/presentation/agy_verification_banner.dart';
 import 'package:muop_agent/features/claude_auth/domain/claude_auth_repository.dart';
 import 'package:muop_agent/features/claude_auth/presentation/claude_auth_section.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -220,6 +222,18 @@ class _AccountsScreenState extends State<AccountsScreenView> {
     if (!res.ok) _syncStatusAfterFailure();
   }
 
+  Future<AgyVerificationRecheckResult> _recheckVerification() async {
+    final res = await recheckAgyVerification(widget.serverAddress);
+    if (mounted) {
+      final actual = await _repo.fetchStatus();
+      if (mounted && actual.ok) {
+        setState(() => _state = actual);
+      }
+      await _refreshAccounts();
+    }
+    return res;
+  }
+
   /// Sau lệnh lỗi hoặc hết giờ, trạng thái trên màn có thể đã cũ: hỏi server và áp dụng, không xóa thông báo lỗi
   Future<void> _syncStatusAfterFailure() async {
     final actual = await _repo.fetchStatus();
@@ -260,6 +274,14 @@ class _AccountsScreenState extends State<AccountsScreenView> {
                     : 'Agy chưa có tài khoản. Chat với agy sẽ thất bại cho tới khi đăng nhập.',
               ),
               const SizedBox(height: 12),
+              if (_state!.needsVerification) ...[
+                AgyVerificationBanner(
+                  url: _state!.verificationUrl,
+                  message: _state!.verificationMessage,
+                  onRecheck: _recheckVerification,
+                ),
+                const SizedBox(height: 12),
+              ],
               if (_state!.loggedIn)
                 AccountLogoutButton(busy: _busy, onLogout: _confirmLogout)
               else if (_state!.terminalOpen)

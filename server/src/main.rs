@@ -12,7 +12,9 @@ mod fsmount;
 mod git;
 mod infra;
 mod lsp;
+mod mcp;
 mod models;
+mod processes;
 mod scanner;
 mod screen;
 mod session_watch;
@@ -20,6 +22,8 @@ mod setup;
 mod sftp;
 mod socket;
 mod ssh;
+mod tool_brief;
+mod verify_job;
 mod web;
 
 use crate::chat::AppState;
@@ -28,13 +32,30 @@ use serde_json::json;
 use socketioxide::SocketIo;
 use std::net::SocketAddr;
 use tokio::time::{interval, Duration};
+use tower_http::compression::{
+    predicate::{DefaultPredicate, NotForContentType, Predicate},
+    CompressionLayer,
+};
 use tower_http::cors::CorsLayer;
 
 /// Giới hạn một request/gói socket: đủ cho tối đa 6 ảnh đã mã hoá base64 (xem `chat::attachments`)
 const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // MCP stdio của máy này: Claude CLI khởi chạy `muop-agent-server mcp`. Chạy trước khi có runtime tokio
+    // và không ghi gì ra stdout ngoài khung JSON-RPC.
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        mcp::run_stdio();
+        return;
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("không tạo được runtime tokio")
+        .block_on(serve());
+}
+
+async fn serve() {
     // Kiểm tra quyền Ghi màn hình trong tiến trình mới (macOS): tiến trình đang chạy có thể chưa nhận quyền
     // vừa cấp, nên máy chủ gọi chính binary này với cờ này (xem `screen::mac::probe_access_in_child`)
     if std::env::args().any(|a| a == "--probe-screen-access") {
@@ -112,6 +133,10 @@ async fn main() {
         }
     });
 
+    // Mount sót từ lần chạy trước được gỡ ở nền; watchdog gỡ mount không liên lạc được quá lâu
+    fsmount::cleanup_leftover_mounts();
+    fsmount::spawn_mount_watchdog();
+
     // FUSE-T cài sau khi server chạy: khởi động lại server khi không có lượt chat nào đang chạy
     let fuse_state = app_state.clone();
     fsmount::spawn_fuse_reload_watch(move || {
@@ -149,10 +174,23 @@ async fn main() {
             if closed_sftp > 0 {
                 tracing::info!("Đã đóng {closed_sftp} phiên SFTP không hoạt động");
             }
+            let closed_proc = crate::processes::conn::reap_idle().await;
+            if closed_proc > 0 {
+                tracing::info!("Đã đóng {closed_proc} kết nối tiến trình không hoạt động");
+            }
         }
     });
 
     let app = api::router()
+        // Nén gzip cho JSON (`/api/meta`, `/api/sessions`...) khi client báo hỗ trợ. Không nén ảnh
+        // (khung màn hình), luồng MJPEG (`multipart/x-mixed-replace`), SSE và dữ liệu nhị phân của `/api/fs/read`.
+        .layer(
+            CompressionLayer::new().compress_when(
+                DefaultPredicate::new()
+                    .and(NotForContentType::const_new("application/octet-stream"))
+                    .and(NotForContentType::const_new("multipart/x-mixed-replace")),
+            ),
+        )
         .layer(io_layer)
         .layer(
             // Trình duyệt chỉ đọc được header tuỳ chỉnh khi được liệt kê: `X-Frame-Seq` của luồng màn hình
@@ -187,6 +225,7 @@ async fn main() {
 
     // Phiên Docker của lần chạy trước (ControlMaster còn sót) đã mất theo tiến trình cũ: dọn đi
     crate::docker::sessions::cleanup_stale();
+    crate::processes::conn::cleanup_stale();
     crate::sftp::cleanup_stale();
     // Phiên SSH không giữ qua lần restart: dọn thư mục tạm (key, askpass) của lần chạy trước
     let _ = crate::ssh::terminal::cleanup_stale();
@@ -195,8 +234,52 @@ async fn main() {
     // Bản web (Flutter) ở cổng riêng, chạy nền: lỗi của nó không làm dừng máy chủ chính
     tokio::spawn(web::serve(web::web_port(), web::web_root()));
 
+    // Đăng ký MCP muop-agent vào Claude CLI (user scope) nếu chưa có hoặc đang trỏ tới binary cũ
+    let mcp_note = tokio::task::spawn_blocking(|| {
+        format!(
+            "{}; {}",
+            mcp::install::ensure_claude_registration(),
+            mcp::install::ensure_agy_registration()
+        )
+    });
+    tokio::spawn(async move {
+        if let Ok(note) = mcp_note.await {
+            tracing::info!("{note}");
+        }
+    });
+
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("Không thể bind cổng 8787");
-    axum::serve(listener, app).await.unwrap();
+    let server = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    );
+    // Không dùng graceful shutdown của axum: kết nối WebSocket và long-poll có thể giữ tiến trình không bao giờ thoát.
+    // Khi có tín hiệu dừng thì đóng hub agy dùng chung rồi thoát ngay.
+    tokio::select! {
+        res = server => res.unwrap(),
+        _ = shutdown_signal() => {
+            tracing::info!("🛑 Nhận tín hiệu dừng, đóng hub agy và thoát");
+        }
+    }
+    let _ = tokio::task::spawn_blocking(agy_account::shutdown_hub).await;
+    // Thoát ngay: không chờ runtime tokio dọn các tác vụ blocking còn treo (long-poll, tiến trình con)
+    std::process::exit(0);
+}
+
+/// Chờ Ctrl+C hoặc SIGTERM (systemd, launchd gửi SIGTERM khi dừng dịch vụ)
+async fn shutdown_signal() {
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = terminate => {}
+    }
 }

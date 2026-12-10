@@ -38,10 +38,11 @@ pub async fn handle_meta(State(state): State<AppState>) -> impl IntoResponse {
 
 /// Các lượt chat đang chạy: `GET /api/streams`
 pub async fn handle_streams(State(state): State<AppState>) -> impl IntoResponse {
-    let streams = state
+    let mut streams = state
         .active_streams
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
+    streams.extend(crate::bridge::active_peer_streams());
     Json(json!({ "activeStreams": streams }))
 }

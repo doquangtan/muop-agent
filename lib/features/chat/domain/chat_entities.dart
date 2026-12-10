@@ -51,6 +51,8 @@ class ChatTurnStreamState {
     this.error = '',
     this.thinkingText = '',
     this.thinkingTokens = 0,
+    this.awaitingAnswer = false,
+    this.verificationUrl = '',
   });
 
   final String conversationId;
@@ -66,6 +68,16 @@ class ChatTurnStreamState {
   /// Số token suy nghĩ ước lượng của block thinking đang chạy (Claude 5.x không gửi chữ thinking)
   final int thinkingTokens;
 
+  /// Lượt đang chờ người dùng trả lời câu hỏi (Claude `AskUserQuestion`). Máy chủ bật khi nhận
+  /// yêu cầu hỏi và tắt khi đáp án được gửi vào tiến trình.
+  final bool awaitingAnswer;
+
+  /// URL xác minh tài khoản Google khi agy báo `VALIDATION_REQUIRED` (Verification Required)
+  final String verificationUrl;
+
+  bool get needsVerification =>
+      verificationUrl.isNotEmpty || activeStepType == 'verification_required';
+
   ChatTurnStreamState copyWith({
     String? conversationId,
     String? projectPath,
@@ -77,6 +89,8 @@ class ChatTurnStreamState {
     String? error,
     String? thinkingText,
     int? thinkingTokens,
+    bool? awaitingAnswer,
+    String? verificationUrl,
   }) {
     return ChatTurnStreamState(
       conversationId: conversationId ?? this.conversationId,
@@ -89,6 +103,8 @@ class ChatTurnStreamState {
       error: error ?? this.error,
       thinkingText: thinkingText ?? this.thinkingText,
       thinkingTokens: thinkingTokens ?? this.thinkingTokens,
+      awaitingAnswer: awaitingAnswer ?? this.awaitingAnswer,
+      verificationUrl: verificationUrl ?? this.verificationUrl,
     );
   }
 
@@ -103,6 +119,8 @@ class ChatTurnStreamState {
         'error': error,
         'thinkingText': thinkingText,
         'thinkingTokens': thinkingTokens,
+        'awaitingAnswer': awaitingAnswer,
+        'verificationUrl': verificationUrl,
       };
 
   factory ChatTurnStreamState.fromJson(Map<String, dynamic> json) {
@@ -118,6 +136,8 @@ class ChatTurnStreamState {
       error: '${json['error'] ?? ''}',
       thinkingText: '${json['thinkingText'] ?? ''}',
       thinkingTokens: (json['thinkingTokens'] as num?)?.toInt() ?? 0,
+      awaitingAnswer: json['awaitingAnswer'] == true,
+      verificationUrl: '${json['verificationUrl'] ?? ''}',
     );
   }
 }

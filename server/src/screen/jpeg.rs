@@ -69,6 +69,56 @@ fn be16(buf: &[u8], at: usize) -> usize {
     ((buf[at] as usize) << 8) | buf[at + 1] as usize
 }
 
+/// Đọc kích thước `(width, height)` từ tiêu đề SOF0/SOF1/SOF2 của một khung JPEG.
+pub fn jpeg_dimensions(buf: &[u8]) -> Option<(u32, u32)> {
+    if buf.len() < 4 || buf[0] != 0xFF || buf[1] != 0xD8 {
+        return None;
+    }
+    let mut p = 2usize;
+    let n = buf.len();
+    while p < n {
+        if buf[p] != 0xFF {
+            return None;
+        }
+        while p < n && buf[p] == 0xFF {
+            p += 1;
+        }
+        if p >= n {
+            return None;
+        }
+        let code = buf[p];
+        p += 1;
+        if code == 0xD9 || code == 0xDA {
+            return None;
+        }
+        if code == 0x01 || (0xD0..=0xD7).contains(&code) {
+            continue;
+        }
+        if p + 2 > n {
+            return None;
+        }
+        let len = be16(buf, p);
+        if len < 2 || p + len > n {
+            return None;
+        }
+        // SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15
+        let is_sof = matches!(
+            code,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof && len >= 7 {
+            let h = be16(buf, p + 3) as u32;
+            let w = be16(buf, p + 5) as u32;
+            if w > 0 && h > 0 {
+                return Some((w, h));
+            }
+            return None;
+        }
+        p += len;
+    }
+    None
+}
+
 /// Quét một khung bắt đầu bằng SOI tại `buf[0]`
 fn scan(buf: &[u8]) -> Scan {
     let n = buf.len();
@@ -216,5 +266,18 @@ mod tests {
             assert_eq!(&f[..2], &[0xFF, 0xD8]);
             assert_eq!(&f[f.len() - 2..], &[0xFF, 0xD9]);
         }
+    }
+
+    #[test]
+    fn reads_width_and_height_from_sof0() {
+        // SOI + APP0 + SOF0 (1280x720) + EOI
+        let mut v = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, b'J', b'F'];
+        // SOF0: len=11, precision=8, height=720 (0x02D0), width=1280 (0x0500), components=1, comp_data
+        v.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x02, 0xD0, 0x05, 0x00, 0x01, 0x01, 0x11, 0x00,
+        ]);
+        v.extend_from_slice(&[0xFF, 0xD9]);
+        assert_eq!(jpeg_dimensions(&v), Some((1280, 720)));
+        assert_eq!(jpeg_dimensions(&sample(1)), None);
     }
 }

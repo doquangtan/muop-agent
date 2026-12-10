@@ -20,16 +20,34 @@ pub async fn claude_pending_body(state: &AppState, cid: String) -> serde_json::V
         .active_streams
         .lock()
         .map(|s| s.get(&cid).map(|x| x.is_running).unwrap_or(false))
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || crate::bridge::is_peer_stream_running(&cid);
     let lookup = cid.clone();
-    let pending = if running {
+    let mut pending = if running {
         None
     } else {
         tokio::task::spawn_blocking(move || crate::claude::questions::pending_for_session(&lookup))
             .await
             .ok()
             .flatten()
+            .and_then(|p| serde_json::to_value(p).ok())
     };
+    if !running && pending.is_none() && crate::bridge::status().connected {
+        let rows = crate::infra::store::list_bridge_continuations_for_local(&cid);
+        for row in rows.into_iter().filter(|r| r.peer_source == "claude-cli") {
+            let path = format!("/api/claude/pending?id={}", row.peer_conversation_id);
+            if let Ok(val) = crate::bridge::get_peer(&path).await {
+                if let Some(mut p) = val
+                    .get("pending")
+                    .and_then(|v| v.is_object().then(|| v.clone()))
+                {
+                    p["conversationId"] = json!(cid);
+                    pending = Some(p);
+                    break;
+                }
+            }
+        }
+    }
     json!({ "ok": true, "conversationId": cid, "pending": pending })
 }
 
@@ -71,7 +89,58 @@ pub async fn handle_claude_respond(
             .await
             .ok()
             .flatten();
-    let Some(pending) = pending.filter(|p| p.tool_use_id == req.tool_use_id) else {
+    if pending
+        .as_ref()
+        .is_none_or(|p| p.tool_use_id != req.tool_use_id)
+    {
+        // Nếu tương tác thuộc phiên Claude đang tiếp tục trên máy phụ: chuyển tiếp qua bridge
+        if crate::bridge::status().connected {
+            let rows = crate::infra::store::list_bridge_continuations_for_local(&cid);
+            for row in rows.into_iter().filter(|r| r.peer_source == "claude-cli") {
+                let check_path = format!("/api/claude/pending?id={}", row.peer_conversation_id);
+                if let Ok(val) = crate::bridge::get_peer(&check_path).await {
+                    let match_id =
+                        val["pending"]["toolUseId"].as_str() == Some(req.tool_use_id.as_str());
+                    if match_id {
+                        let remote_model = req
+                            .model
+                            .trim()
+                            .strip_prefix("peer:")
+                            .unwrap_or(req.model.trim())
+                            .to_string();
+                        let body = json!({
+                            "conversationId": row.peer_conversation_id,
+                            "toolUseId": req.tool_use_id,
+                            "projectPath": req.project_path,
+                            "model": remote_model,
+                            "answers": req.answers,
+                            "decision": req.decision,
+                            "feedback": req.feedback,
+                        });
+                        return match crate::bridge::post_peer("/api/claude/respond", body).await {
+                            Ok(mut resp) => {
+                                if resp.get("ok") == Some(&json!(true)) {
+                                    resp["conversationId"] = json!(cid);
+                                }
+                                (StatusCode::OK, Json(resp)).into_response()
+                            }
+                            Err(e) => (
+                                StatusCode::BAD_GATEWAY,
+                                Json(json!({ "ok": false, "error": e })),
+                            )
+                                .into_response(),
+                        };
+                    }
+                }
+            }
+        }
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": "Tương tác này không còn chờ phản hồi" })),
+        )
+            .into_response();
+    }
+    let Some(pending) = pending else {
         return (
             StatusCode::CONFLICT,
             Json(json!({ "ok": false, "error": "Tương tác này không còn chờ phản hồi" })),

@@ -10,6 +10,7 @@
 //! từ dòng JSON khi cần (`build_*_step`) thay vì giữ trong bộ nhớ.
 
 use super::*;
+use crate::tool_brief::{brief_tool_result, TOOL_RESULT_BRIEF_CHARS};
 use chrono::{DateTime, Utc};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 
@@ -19,6 +20,13 @@ pub(super) const TAIL_STEPS: usize = SNAPSHOT_STEP_LIMIT;
 /// Trạng thái parser lưu trong SQLite
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct ClaudeState {
+    /// Phiên bản cách dựng chỉ mục ([`INDEX_VERSION`]). Khác hằng số hiện tại thì dựng lại từ đầu
+    /// để các dòng trước đây bị bỏ qua (ví dụ đáp án câu hỏi) được đưa vào chỉ mục.
+    #[serde(default)]
+    pub(super) index_version: u32,
+    /// Kết quả tool gần nhất: (tool_use_id, tóm tắt ngắn), giữ tối đa `MAX_TOOL_RESULTS`
+    #[serde(default)]
+    pub(super) tool_results: Vec<(String, String)>,
     pub(super) indexed_bytes: u64,
     pub(super) steps_count: usize,
     pub(super) is_subagent: bool,
@@ -59,8 +67,61 @@ pub(super) fn session_id_of(path: &Path) -> Option<String> {
     path.file_stem()?.to_str().map(String::from)
 }
 
+/// Phiên bản cách dựng chỉ mục transcript Claude. Tăng khi đổi cách đọc dòng (làm chỉ mục cũ không còn đúng).
+pub(super) const INDEX_VERSION: u32 = 3;
+
+/// Khóa fingerprint lưu trong metadata. Có phiên bản nên đổi `INDEX_VERSION` làm mọi chỉ mục cũ bị dựng lại.
 pub(super) fn fp_key(fp: (u64, u64)) -> String {
-    format!("{}:{}", fp.0, fp.1)
+    format!("v{}:{}:{}", INDEX_VERSION, fp.0, fp.1)
+}
+
+/// Số kết quả tool giữ trong trạng thái (đủ cho các lượt gần nhất)
+const MAX_TOOL_RESULTS: usize = 150;
+/// Ghi kết quả các tool_result trong một dòng `user` vào trạng thái (giữ `MAX_TOOL_RESULTS` mục mới nhất)
+fn record_tool_results(v: &Value, out: &mut Vec<(String, String)>) {
+    let Some(Value::Array(blocks)) = v.get("message").and_then(|m| m.get("content")) else {
+        return;
+    };
+    for b in blocks {
+        if b.get("type").and_then(|x| x.as_str()) != Some("tool_result") {
+            continue;
+        }
+        let Some(id) = b.get("tool_use_id").and_then(|x| x.as_str()) else {
+            continue;
+        };
+        let content = match b.get("content") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(parts)) => parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(|x| x.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        out.push((id.to_string(), brief_tool_result(&content)));
+    }
+    if out.len() > MAX_TOOL_RESULTS {
+        let drop = out.len() - MAX_TOOL_RESULTS;
+        out.drain(..drop);
+    }
+}
+
+/// Gắn kết quả đã ghi vào các tool call của bước (theo tool_use_id)
+fn attach_tool_results(steps: &mut [AgentStep], results: &[(String, String)]) {
+    if results.is_empty() {
+        return;
+    }
+    let map: HashMap<&str, &str> = results
+        .iter()
+        .map(|(id, brief)| (id.as_str(), brief.as_str()))
+        .collect();
+    for step in steps.iter_mut() {
+        for tc in step.tool_calls.iter_mut() {
+            if let Some(brief) = map.get(tc.tool_use_id.as_str()) {
+                tc.result_brief = (*brief).to_string();
+            }
+        }
+    }
 }
 
 fn load_state(id: &str) -> Option<ClaudeState> {
@@ -114,6 +175,42 @@ fn detection_repo(state: &ClaudeState, path: &Path, session_id: &str) -> Option<
     }
 }
 
+/// Đáp án của tool hỏi người dùng (`AskUserQuestion`) trong dòng `user` ghi sau khi trả lời.
+/// Claude không ghi đáp án thành tin nhắn người dùng, chỉ ghi `toolUseResult.answers` (đáp án theo câu hỏi).
+/// Dựng lại đúng định dạng tin app gửi (`Trả lời câu hỏi:` + `- <câu hỏi>: <đáp án>`), để bong bóng trả lời
+/// khớp với tin đã gửi và đứng đúng vị trí sau câu hỏi trong lịch sử. Không phải dòng đáp án thì rỗng.
+fn ask_answer_text(v: &Value) -> String {
+    let Some(result) = v.get("toolUseResult") else {
+        return String::new();
+    };
+    let Some(answers) = result.get("answers").and_then(|a| a.as_object()) else {
+        return String::new();
+    };
+    // Thứ tự theo danh sách câu hỏi; không có thì theo thứ tự của đáp án
+    let questions: Vec<String> = result
+        .get("questions")
+        .and_then(|q| q.as_array())
+        .map(|qs| {
+            qs.iter()
+                .filter_map(|q| q.get("question").and_then(|x| x.as_str()))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_else(|| answers.keys().cloned().collect());
+    let lines: Vec<String> = questions
+        .iter()
+        .filter_map(|q| {
+            let a = answers.get(q)?.as_str()?.trim();
+            (!a.is_empty()).then(|| format!("- {q}: {a}"))
+        })
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!("Trả lời câu hỏi:\n{}", lines.join("\n"))
+}
+
 /// Nội dung text của tin nhắn người dùng (bỏ block tool_result)
 fn user_text(msg: &Value) -> String {
     let texts: Vec<String> = match msg.get("content") {
@@ -131,7 +228,10 @@ fn user_text(msg: &Value) -> String {
 /// Dựng bước USER_INPUT từ dòng người dùng (đã qua các kiểm tra: không phải isMeta/task-notification, text không rỗng)
 fn build_user_step(v: &Value, idx: usize, ts_str: String, session_id: &str) -> Option<AgentStep> {
     let msg = v.get("message")?;
-    let text = user_text(msg);
+    let mut text = crate::chat::attachments::strip_bridge_context(&user_text(msg));
+    if text.is_empty() {
+        text = ask_answer_text(v);
+    }
     if text.is_empty() {
         return None;
     }
@@ -206,12 +306,19 @@ fn build_assistant_step(
                         .iter()
                         .find_map(|k| args.get(*k).and_then(|x| x.as_str()))
                         .map(String::from);
+                    let tool_use_id = b
+                        .get("id")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     tool_calls.push(ToolCallInfo {
                         summary_label: tool_summary(&name, &args),
                         name,
                         args,
                         target_path,
                         repo_tag: String::new(),
+                        tool_use_id,
+                        result_brief: String::new(),
                     });
                 }
                 _ => {}
@@ -363,6 +470,7 @@ fn advance(
             }
             "user" => {
                 record_agent_results(&v, &mut state.spawns);
+                record_tool_results(&v, &mut state.tool_results);
                 if v.get("isMeta").and_then(|x| x.as_bool()).unwrap_or(false) {
                     continue;
                 }
@@ -377,14 +485,23 @@ fn advance(
                 if !text.starts_with("<local-command") {
                     state.last_record = Some(LastRecord::User);
                 }
-                if text.is_empty() {
+                // Đáp án câu hỏi (AskUserQuestion) là bước người dùng nhưng không mở lượt mới:
+                // subagent đã gọi trước đó vẫn thuộc lượt hiện tại, và không đổi tên lượt đầu tiên
+                let is_answer = text.is_empty() && !ask_answer_text(&v).is_empty();
+                if text.is_empty() && !is_answer {
                     continue;
                 }
-                if !text.starts_with("<local-command") {
-                    state.turn_spawn_start = state.spawns.len();
-                }
-                if state.first_user_text.is_empty() && !text.starts_with('<') {
-                    state.first_user_text = text.clone();
+                if !is_answer {
+                    if !text.starts_with("<local-command") {
+                        state.turn_spawn_start = state.spawns.len();
+                    }
+                    let clean_first = crate::chat::attachments::strip_bridge_context(&text);
+                    if state.first_user_text.is_empty()
+                        && !clean_first.is_empty()
+                        && !clean_first.starts_with('<')
+                    {
+                        state.first_user_text = clean_first;
+                    }
                 }
                 let idx = state.steps_count;
                 if let Some(step) = build_user_step(&v, idx, ts_str, session_id) {
@@ -676,7 +793,8 @@ pub(super) fn sync(path: &Path, is_subagent: bool) -> Option<()> {
         return Some(());
     }
 
-    let stored = load_state(&id);
+    // Chỉ mục dựng bởi phiên bản khác thì coi như chưa có: dựng lại từ đầu
+    let stored = load_state(&id).filter(|s| s.index_version == INDEX_VERSION);
     if let Some(state) = &stored {
         if state.indexed_bytes == len && state.is_subagent == is_subagent {
             // Không có byte mới: chỉ làm mới metadata nếu dấu vết file đổi (ví dụ mtime)
@@ -703,6 +821,7 @@ pub(super) fn sync(path: &Path, is_subagent: bool) -> Option<()> {
         _ => (
             ClaudeState {
                 is_subagent,
+                index_version: INDEX_VERSION,
                 ..ClaudeState::default()
             },
             true,
@@ -739,7 +858,8 @@ pub(super) fn session_indexed(
     let id = session_id_of(path)?;
     let state = load_state(&id)?;
     let rows = crate::infra::store::claude_line_rows(&id, None, tail);
-    let steps = read_steps(path, &id, &rows);
+    let mut steps = read_steps(path, &id, &rows);
+    attach_tool_results(&mut steps, &state.tool_results);
     Some(build_session(path, &state, steps, with_lanes))
 }
 
@@ -761,7 +881,10 @@ pub(super) fn steps_page(
     sync(path, false)?;
     let id = session_id_of(path)?;
     let rows = crate::infra::store::claude_line_rows(&id, before.map(|b| b as i64), limit);
-    let page = read_steps(path, &id, &rows);
+    let mut page = read_steps(path, &id, &rows);
+    if let Some(state) = load_state(&id) {
+        attach_tool_results(&mut page, &state.tool_results);
+    }
     let (_, total_steps) = meta_indexed(path)?;
     let earliest = page.first().map(|s| s.step_index).unwrap_or(0);
     Some(crate::models::SessionStepsPageResponse {
@@ -789,4 +912,126 @@ pub(super) fn parse_in_memory(
     let tail = rows.len().saturating_sub(TAIL_STEPS);
     let steps = read_steps(path, &id, &rows[tail..]);
     Some(build_session(path, &state, steps, true))
+}
+
+#[cfg(test)]
+mod ask_answer_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Dòng `user` Claude ghi sau khi trả lời AskUserQuestion (cấu trúc đã kiểm chứng trên transcript thật)
+    fn answer_line() -> Value {
+        json!({
+            "type": "user",
+            "timestamp": "2026-12-04T10:00:00.000Z",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "content": "User has answered...", "tool_use_id": "toolu_1"}
+            ]},
+            "toolUseResult": {
+                "questions": [
+                    {"question": "Xoá cứng?", "options": [], "multiSelect": false},
+                    {"question": "Bạn thích màu nào?", "options": [], "multiSelect": true}
+                ],
+                "answers": {
+                    "Bạn thích màu nào?": "Đỏ, Xanh",
+                    "Xoá cứng?": "Có"
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn answer_text_matches_app_format_in_question_order() {
+        assert_eq!(
+            ask_answer_text(&answer_line()),
+            "Trả lời câu hỏi:\n- Xoá cứng?: Có\n- Bạn thích màu nào?: Đỏ, Xanh"
+        );
+    }
+
+    #[test]
+    fn ordinary_user_line_has_no_answer_text() {
+        let v = json!({
+            "type": "user",
+            "message": {"role": "user", "content": "Hỏi màu"}
+        });
+        assert!(ask_answer_text(&v).is_empty());
+    }
+
+    #[test]
+    fn answer_line_becomes_user_input_step() {
+        let step = build_user_step(&answer_line(), 7, String::new(), "sid").unwrap();
+        assert_eq!(step.step_type, "USER_INPUT");
+        assert_eq!(step.step_index, 7);
+        assert!(step
+            .content
+            .starts_with("Trả lời câu hỏi:\n- Xoá cứng?: Có"));
+    }
+}
+
+#[cfg(test)]
+mod tool_result_tests {
+    use super::*;
+
+    #[test]
+    fn brief_keeps_short_scalar_fields_of_json_results() {
+        let text = r#"{"finishedAt":null,"jobId":"1796-0","logTail":"line\nline\nline","ok":true,"state":"passed","steps":[{"a":1}]}"#;
+        let brief = brief_tool_result(text);
+        assert!(brief.contains("jobId=1796-0"), "{brief}");
+        assert!(brief.contains("state=passed"), "{brief}");
+        assert!(brief.contains("ok=true"), "{brief}");
+        assert!(!brief.contains("logTail"), "{brief}");
+        assert!(!brief.contains("steps"), "{brief}");
+    }
+
+    #[test]
+    fn brief_of_plain_text_is_whitespace_collapsed_and_bounded() {
+        let long = format!("dòng một\n\n{}", "x".repeat(500));
+        let brief = brief_tool_result(&long);
+        assert!(brief.starts_with("dòng một x"), "{brief}");
+        assert!(brief.chars().count() <= TOOL_RESULT_BRIEF_CHARS + 1);
+    }
+
+    #[test]
+    fn tool_result_line_is_recorded_and_attached_to_its_tool_call() {
+        let line: Value = serde_json::from_str(
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_9","content":[{"type":"text","text":"{\"jobId\":\"job-7\",\"ok\":true}"}]}]}}"#,
+        )
+        .unwrap();
+        let mut results = Vec::new();
+        record_tool_results(&line, &mut results);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, "toolu_9");
+        assert!(results[0].1.contains("jobId=job-7"));
+
+        let mut steps = vec![AgentStep {
+            step_index: 1,
+            source: "MODEL".into(),
+            step_type: "PLANNER_RESPONSE".into(),
+            status: "DONE".into(),
+            created_at: String::new(),
+            content: String::new(),
+            thinking: String::new(),
+            tool_calls: vec![ToolCallInfo {
+                name: "mcp__muop-agent__verify_start".into(),
+                args: HashMap::new(),
+                summary_label: "verify_start".into(),
+                target_path: None,
+                repo_tag: String::new(),
+                tool_use_id: "toolu_9".into(),
+                result_brief: String::new(),
+            }],
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            agent_name: String::new(),
+            phase: String::new(),
+            vietnamese_title: String::new(),
+            vietnamese_detail: String::new(),
+            model: String::new(),
+            image_count: 0,
+            image_urls: Vec::new(),
+        }];
+        attach_tool_results(&mut steps, &results);
+        assert!(steps[0].tool_calls[0].result_brief.contains("jobId=job-7"));
+    }
 }

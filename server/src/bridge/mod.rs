@@ -8,7 +8,15 @@
 //! Địa chỉ máy A lưu trong `app_settings` (khoá `bridge_peer_url`).
 
 mod client;
+pub mod continuation;
 mod protocol;
+pub(crate) mod verify;
+
+pub use continuation::{
+    active_peer_streams, commit_peer_delta, continue_chat, enrich_local_session_cached,
+    enrich_local_session_live, is_peer_stream_running, linked_peer_ids, take_peer_delta_for_local,
+    BridgeContinueRequest, PeerDelta,
+};
 
 use crate::infra::store;
 use crate::scanner;
@@ -35,6 +43,7 @@ const FORWARDED_EVENTS: &[&str] = &[
     "ai-question:answered",
     "retry:update",
     "quotas:update",
+    "fsmount:update",
 ];
 
 #[derive(Debug, Clone)]
@@ -158,10 +167,81 @@ fn update_status(b: &Bridge, change: impl FnOnce(&mut PeerStatus)) {
     }
 }
 
+/// Thời gian chờ trước khi quyết định chuyển tiếp `session:update` của một conversation máy phụ chưa
+/// liên kết. Lượt tiếp tục vừa bắt đầu: máy phụ phát event trước khi máy chính nhận ack và lưu liên kết
+/// (đã đo: chênh ~50 ms). Nếu chuyển tiếp ngay, client hiện thêm một conversation trùng với conversation
+/// cục bộ cho tới khi tải lại.
+const LINK_GRACE: Duration = Duration::from_secs(5);
+
+/// Chuyển tiếp `session:update` của conversation máy phụ chưa liên kết sau `LINK_GRACE`. Nếu trong lúc
+/// chờ đã có liên kết thì dựng lại conversation cục bộ thay vì chuyển tiếp conversation máy phụ thô.
+async fn forward_unlinked_session_later(data: Value) {
+    tokio::time::sleep(LINK_GRACE).await;
+    let linked = data
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(store::find_local_by_peer_conversation);
+    if let Some(row) = linked {
+        emit_merged_local_session(row.local_conversation_id, false).await;
+        return;
+    }
+    // Conversation máy phụ chạy cho một project của máy này: chuyển về project đó; còn lại bỏ
+    let Some(mapped) = map_peer_session(&data) else {
+        return;
+    };
+    if let Some(ns) = bridge_ref().io.of("/") {
+        let _ = ns.emit("bridge:session:update", &mapped);
+    }
+}
+
 async fn forward_events(mut rx: broadcast::Receiver<PeerEvent>) {
     loop {
         match rx.recv().await {
             Ok(ev) if FORWARDED_EVENTS.contains(&ev.name.as_str()) => {
+                if ev.name == "chat:stream" {
+                    if let Some(remapped) = continuation::remap_peer_stream_event(&ev.data) {
+                        if let Some(ns) = bridge_ref().io.of("/") {
+                            let _ = ns.emit("bridge:chat:stream", &remapped);
+                        }
+                        if remapped.get("isRunning") == Some(&json!(false)) {
+                            if let Some(local_cid) = remapped
+                                .get("conversationId")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                            {
+                                tokio::spawn(emit_merged_local_session(local_cid, true));
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if ev.name == "session:update" {
+                    if let Some(peer_cid) = ev.data.get("id").and_then(Value::as_str) {
+                        if let Some(row) = store::find_local_by_peer_conversation(peer_cid) {
+                            let cached_val =
+                                map_peer_session(&ev.data).unwrap_or_else(|| ev.data.clone());
+                            if let Ok(json_str) = serde_json::to_string(&cached_val) {
+                                let updated_at = cached_val
+                                    .get("updatedAt")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(&row.updated_at)
+                                    .to_string();
+                                store::update_bridge_continuation_cache(
+                                    peer_cid,
+                                    &json_str,
+                                    &updated_at,
+                                );
+                            }
+                            let local_cid = row.local_conversation_id;
+                            tokio::spawn(emit_merged_local_session(local_cid, false));
+                            continue;
+                        }
+                        // Chưa liên kết: có thể là lượt tiếp tục vừa bắt đầu, và event đến trước khi
+                        // `continue_chat` nhận ack và lưu liên kết. Chờ rồi kiểm tra lại.
+                        tokio::spawn(forward_unlinked_session_later(ev.data.clone()));
+                        continue;
+                    }
+                }
                 // Conversation máy phụ chạy cho một project của máy này: chuyển về project đó; còn lại bỏ
                 let data = if ev.name == "session:update" {
                     match map_peer_session(&ev.data) {
@@ -181,6 +261,31 @@ async fn forward_events(mut rx: broadcast::Receiver<PeerEvent>) {
                 tracing::warn!("bridge: bỏ {n} sự kiện do chậm");
             }
             Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
+/// Dựng lại session cục bộ đã gộp kết quả máy phụ và phát `session:update` cho client của B
+async fn emit_merged_local_session(local_cid: String, refresh_live: bool) {
+    let streams = active_peer_streams();
+    let local = tokio::task::spawn_blocking({
+        let cid = local_cid.clone();
+        move || scanner::get_single_session_with_streams(&cid, &streams)
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(local) = local else {
+        return;
+    };
+    let merged = if refresh_live {
+        enrich_local_session_live(local).await
+    } else {
+        enrich_local_session_cached(local)
+    };
+    if let Ok(val) = serde_json::to_value(&merged) {
+        if let Some(ns) = bridge_ref().io.of("/") {
+            let _ = ns.emit("session:update", &val);
         }
     }
 }
@@ -380,6 +485,46 @@ pub async fn stop_chat(conversation_id: &str) -> Result<Value, String> {
     .await
 }
 
+/// Dừng các lượt chạy trên máy phụ gắn với `local_cid` (nếu có) và xóa trạng thái stream
+pub async fn stop_linked_continuations(local_cid: &str) -> bool {
+    let was_running = continuation::is_peer_stream_running(local_cid);
+    continuation::clear_peer_stream(local_cid);
+    let rows = store::list_bridge_continuations_for_local(local_cid);
+    let mut stopped_any = was_running;
+    for r in rows {
+        if stop_chat(&r.peer_conversation_id).await.is_ok() {
+            stopped_any = true;
+        }
+    }
+    stopped_any
+}
+
+/// Tải dữ liệu nhị phân từ máy A (dùng để proxy ảnh đính kèm của lượt máy phụ)
+pub async fn get_peer_bytes(path: &str) -> Result<(Vec<u8>, String), String> {
+    let url = configured_peer_url()?;
+    let client = peer_http_client()?;
+    let resp = client
+        .get(format!("{url}{path}"))
+        .send()
+        .await
+        .map_err(|e| format!("không gọi được máy A: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("máy A trả về HTTP {}", resp.status()));
+    }
+    let mime = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("lỗi đọc dữ liệu từ máy A: {e}"))?
+        .to_vec();
+    Ok((bytes, mime))
+}
+
 /// Gọi REST trên máy A (dùng cho trả lời câu hỏi và duyệt plan).
 pub async fn post_peer(path: &str, body: Value) -> Result<Value, String> {
     let url = configured_peer_url()?;
@@ -417,16 +562,78 @@ fn configured_peer_url() -> Result<String, String> {
     Ok(url)
 }
 
+/// Một client dùng chung cho mọi request tới máy A: giữ kết nối keep-alive (không bắt tay TCP lại
+/// mỗi lần) và tự giải nén gzip khi máy A nén JSON.
+static PEER_HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+
 fn peer_http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    if let Some(client) = PEER_HTTP.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
         .timeout(HTTP_TIMEOUT)
         .build()
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(PEER_HTTP.get_or_init(|| client).clone())
 }
 
 /// Tên máy B, dùng làm nhãn nguồn trong prompt gửi tới A.
 pub fn origin_label() -> String {
     crate::scanner::local_hostname().unwrap_or_else(|| "máy B".to_string())
+}
+
+/// Các điểm mount trên máy A mà máy này là máy gốc (lọc theo tên máy này)
+pub(crate) fn mounts_from_origin(body: &Value, origin: &str) -> Vec<Value> {
+    body.get("mounts")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter(|m| m.get("originHost").and_then(Value::as_str) == Some(origin))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Danh sách mount project của máy này đang có trên máy A (mount thủ công hoặc do lượt chat)
+pub async fn peer_mounts() -> Result<Value, String> {
+    let body = get_peer("/api/fsmount/list").await?;
+    let mounts = mounts_from_origin(&body, &origin_label());
+    Ok(json!({ "ok": true, "mounts": mounts }))
+}
+
+/// Mount project của máy này lên máy A: máy A nhận `remoteProject` giống lượt chat
+pub async fn peer_mount_project(project: &str) -> Result<Value, String> {
+    let project = project.trim().trim_end_matches('/');
+    if project.is_empty() {
+        return Err("thiếu đường dẫn project".into());
+    }
+    let remote = remote_project(
+        project,
+        &scanner::detect_lan_ips(),
+        scanner::listen_port(),
+        &origin_label(),
+    );
+    post_peer("/api/fsmount/ensure", remote).await
+}
+
+/// Gỡ mount của project này trên máy A. Không có mount nào thì không làm gì.
+pub async fn peer_unmount_project(project: &str) -> Result<Value, String> {
+    let project = project.trim().trim_end_matches('/');
+    let body = get_peer("/api/fsmount/list").await?;
+    let target = mounts_from_origin(&body, &origin_label())
+        .into_iter()
+        .find(|m| {
+            m.get("projectPath")
+                .and_then(Value::as_str)
+                .map(|p| p.trim_end_matches('/'))
+                == Some(project)
+        });
+    let Some(mount) = target else {
+        return Ok(json!({ "ok": true, "unmounted": false }));
+    };
+    let mount_point = mount.get("mountPoint").cloned().unwrap_or(Value::Null);
+    post_peer("/api/fsmount/unmount", json!({ "mountPoint": mount_point })).await
 }
 
 #[cfg(test)]
@@ -516,5 +723,27 @@ mod tests {
         assert!(normalize_url("https://example.com").is_err());
         assert!(normalize_url("192.168.31.96:8787").is_err());
         assert!(normalize_url("http://").is_err());
+    }
+}
+
+#[cfg(test)]
+mod mount_list_tests {
+    use super::mounts_from_origin;
+    use serde_json::json;
+
+    #[test]
+    fn keeps_only_mounts_whose_origin_is_this_machine() {
+        let body = json!({
+            "ok": true,
+            "mounts": [
+                {"mountPoint": "/m/a", "originHost": "Ubuntu-B", "projectPath": "/p/x", "live": true},
+                {"mountPoint": "/m/b", "originHost": "Other", "projectPath": "/p/y", "live": true},
+                {"mountPoint": "/m/c", "projectPath": "/p/z"}
+            ]
+        });
+        let mine = mounts_from_origin(&body, "Ubuntu-B");
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0]["mountPoint"], "/m/a");
+        assert!(mounts_from_origin(&json!({}), "Ubuntu-B").is_empty());
     }
 }

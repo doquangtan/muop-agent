@@ -6,8 +6,11 @@ class ScreenStatus {
     this.streaming = false,
     this.starting = false,
     this.error = '',
+    this.width = 1280,
     this.height = 720,
     this.viewerUrl = '',
+    this.controlAvailable = false,
+    this.controlError = '',
   });
 
   /// Luồng đang chạy
@@ -19,19 +22,39 @@ class ScreenStatus {
   /// Lỗi của lần bật gần nhất, rỗng nếu không có
   final String error;
 
+  /// Chiều rộng khung hình (px)
+  final int width;
+
   /// Chiều cao khung hình (px)
   final int height;
 
   /// Địa chỉ trang xem trên máy chủ (web app), rỗng khi chưa bật. Host được thay theo địa chỉ app đang kết nối.
   final String viewerUrl;
 
+  /// Máy chủ sẵn sàng nhận sự kiện chuột và bàn phím từ xa
+  final bool controlAvailable;
+
+  /// Lý do máy chủ chưa điều khiển được (rỗng khi sẵn sàng)
+  final String controlError;
+
+  double get aspectRatio {
+    if (width > 0 && height > 0) return width / height;
+    return 16 / 9;
+  }
+
   factory ScreenStatus.fromJson(Map<String, dynamic> json) {
+    final height = (json['height'] as num?)?.toInt() ?? 720;
+    final rawWidth = (json['width'] as num?)?.toInt() ?? 0;
+    final width = rawWidth > 0 ? rawWidth : (height * 16 / 9).round();
     return ScreenStatus(
       streaming: json['streaming'] == true,
       starting: json['starting'] == true,
       error: '${json['error'] ?? ''}',
-      height: (json['height'] as num?)?.toInt() ?? 720,
+      width: width,
+      height: height,
       viewerUrl: '${json['viewerUrl'] ?? ''}',
+      controlAvailable: json['controlAvailable'] == true,
+      controlError: '${json['controlError'] ?? ''}',
     );
   }
 }
@@ -42,4 +65,122 @@ class ScreenFrame {
 
   final int seq;
   final Uint8List jpeg;
+}
+
+/// Một ô hình chữ nhật JPEG trong gói cập nhật 1080p (`GET /api/screen/tiles`).
+class ScreenTile {
+  const ScreenTile({
+    required this.x,
+    required this.y,
+    required this.width,
+    required this.height,
+    required this.jpeg,
+  });
+
+  final int x;
+  final int y;
+  final int width;
+  final int height;
+  final Uint8List jpeg;
+}
+
+/// Một gói cập nhật khung hình 1080p: toàn khung (`isFull == true`) hoặc chỉ các ô bẩn thay đổi.
+class ScreenTileUpdate {
+  const ScreenTileUpdate({
+    required this.seq,
+    required this.width,
+    required this.height,
+    required this.isFull,
+    required this.tiles,
+  });
+
+  final int seq;
+  final int width;
+  final int height;
+  final bool isFull;
+  final List<ScreenTile> tiles;
+}
+
+/// Nút chuột gửi tới máy chủ (`screen:input`)
+enum RemoteMouseButton {
+  left('left'),
+  right('right'),
+  middle('middle');
+
+  const RemoteMouseButton(this.wireName);
+  final String wireName;
+}
+
+/// Sự kiện điều khiển chuột và bàn phím gửi từ client sang máy chủ qua `screen:input`.
+class RemoteInputEvent {
+  const RemoteInputEvent._(this._payload);
+
+  final Map<String, dynamic> _payload;
+
+  Map<String, dynamic> toJson() => Map<String, dynamic>.unmodifiable(_payload);
+
+  /// Di chuyển con trỏ tới vị trí chuẩn hoá `(x, y)` trong `[0.0, 1.0]`
+  factory RemoteInputEvent.move(double x, double y) => RemoteInputEvent._({
+        'type': 'move',
+        'x': x.clamp(0.0, 1.0),
+        'y': y.clamp(0.0, 1.0),
+      });
+
+  /// Nhấn nút chuột (kèm toạ độ chuẩn hoá để đặt con trỏ chính xác trước khi nhấn)
+  factory RemoteInputEvent.mouseDown(
+    RemoteMouseButton button, {
+    double? x,
+    double? y,
+  }) =>
+      RemoteInputEvent._({
+        'type': 'mouse_down',
+        'button': button.wireName,
+        if (x != null) 'x': x.clamp(0.0, 1.0),
+        if (y != null) 'y': y.clamp(0.0, 1.0),
+      });
+
+  /// Thả nút chuột
+  factory RemoteInputEvent.mouseUp(
+    RemoteMouseButton button, {
+    double? x,
+    double? y,
+  }) =>
+      RemoteInputEvent._({
+        'type': 'mouse_up',
+        'button': button.wireName,
+        if (x != null) 'x': x.clamp(0.0, 1.0),
+        if (y != null) 'y': y.clamp(0.0, 1.0),
+      });
+
+  /// Cuộn chuột theo số nấc (dương = xuống / phải, âm = lên / trái)
+  factory RemoteInputEvent.scroll(double dx, double dy) => RemoteInputEvent._({
+        'type': 'scroll',
+        'dx': dx,
+        'dy': dy,
+      });
+
+  /// Nhấn phím theo mã chuẩn W3C (`KeyA`, `Enter`, `ControlLeft`, ...)
+  factory RemoteInputEvent.keyDown(String key, {String? text}) =>
+      RemoteInputEvent._({
+        'type': 'key_down',
+        'key': key,
+        if (text != null && text.isNotEmpty) 'text': text,
+      });
+
+  /// Thả phím theo mã chuẩn W3C
+  factory RemoteInputEvent.keyUp(String key) => RemoteInputEvent._({
+        'type': 'key_up',
+        'key': key,
+      });
+
+  /// Gửi chuỗi văn bản UTF-8 (bàn phím điện thoại, gõ tiếng Việt, dán văn bản)
+  factory RemoteInputEvent.text(String text) => RemoteInputEvent._({
+        'type': 'text',
+        'text': text,
+      });
+
+  /// Nhả toàn bộ phím và nút chuột đang giữ
+  factory RemoteInputEvent.releaseAll() => const RemoteInputEvent._({
+        'type': 'release_all',
+      });
 }

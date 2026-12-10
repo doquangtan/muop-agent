@@ -20,6 +20,7 @@ class QuotaReport {
     required this.groups,
     this.error = '',
     this.loading = false,
+    this.verificationUrl = '',
   });
 
   /// Báo cáo khi chưa có dữ liệu (chưa tải, không kết nối được server...)
@@ -43,6 +44,7 @@ class QuotaReport {
       provider: '${json['provider'] ?? provider}',
       groups: groups,
       error: '${json['error'] ?? ''}',
+      verificationUrl: '${json['verificationUrl'] ?? ''}',
     );
   }
 
@@ -50,6 +52,15 @@ class QuotaReport {
   final List<ModelQuotaGroup> groups;
   final String error;
   final bool loading;
+
+  /// URL xác minh tài khoản Google khi agy báo `VALIDATION_REQUIRED` (Verification Required)
+  final String verificationUrl;
+
+  /// Tài khoản agy đang cần xác minh trên trình duyệt
+  bool get needsVerification =>
+      verificationUrl.isNotEmpty ||
+      error.toLowerCase().contains('verification required') ||
+      error.toLowerCase().contains('validation_required');
 
   /// Có ít nhất một cửa sổ quota để hiển thị
   bool get hasData => groups.any((g) => g.buckets.isNotEmpty);

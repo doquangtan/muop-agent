@@ -1,39 +1,117 @@
 import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:http/http.dart' as http;
 
 import 'package:muop_agent/core/config/server_config.dart';
 import 'package:muop_agent/core/network/rest_client.dart';
 import 'package:muop_agent/core/network/socket_gateway.dart';
+import 'package:muop_agent/features/screen/data/local_ips_stub.dart'
+    if (dart.library.io) 'package:muop_agent/features/screen/data/local_ips_io.dart';
+import 'package:muop_agent/features/screen/data/multipart_frame_parser.dart';
+import 'package:muop_agent/features/screen/data/tile_stream_parser.dart';
+import 'package:muop_agent/features/screen/domain/remote_key_map.dart';
 import 'package:muop_agent/features/screen/domain/screen_entities.dart';
 import 'package:muop_agent/features/screen/domain/screen_repository.dart';
 
-/// Thời gian server giữ một yêu cầu khung khi chưa có khung mới (ms)
+/// Thời gian server giữ một yêu cầu khung khi chưa có khung mới (ms, dùng cho fallback long-poll)
 const _frameWaitMs = 2500;
 
+/// Thời gian chờ mở kết nối luồng MJPEG
+const _streamConnectTimeout = Duration(seconds: 8);
+
+/// Thời gian chờ bật quyền điều khiển (portal Linux có thể đợi người dùng xác nhận trên máy chủ)
+const _enableControlTimeout = Duration(seconds: 185);
+
 /// Nghỉ trước khi thử lại khi mất kết nối; tăng dần tới mức trần
-const _retryBase = Duration(seconds: 1);
-const _retryMax = Duration(seconds: 8);
+const _retryBase = Duration(milliseconds: 600);
+const _retryMax = Duration(seconds: 6);
 
 class ScreenRepositoryImpl implements ScreenRepository {
-  /// [baseUrlOf] mặc định là địa chỉ server đang kết nối; test truyền địa chỉ giả
-  ScreenRepositoryImpl(SocketGateway gateway, {String Function()? baseUrlOf})
-      : _gateway = gateway,
-        _baseUrlOf = baseUrlOf ?? (() => gateway.connectedBaseUrl) {
-    gateway.on('screen:status').listen((data) {
-      if (data is! Map) return;
-      _current = ScreenStatus.fromJson(Map<String, dynamic>.from(data));
-      if (!_controller.isClosed) _controller.add(_current);
-    });
+  /// [baseUrlOf] mặc định là địa chỉ server đang kết nối; test truyền địa chỉ giả.
+  /// [preferStream] ưu tiên luồng đẩy `/api/screen/stream` trên nền tảng native (`!kIsWeb`).
+  ScreenRepositoryImpl(
+    SocketGateway gateway, {
+    String Function()? baseUrlOf,
+    Future<List<String>> Function()? localIpsOf,
+    bool? preferStream,
+    bool ownsGateway = false,
+  }) : this._internal(
+          gateway,
+          baseUrlOf ?? (() => gateway.connectedBaseUrl),
+          localIpsOf ?? readLocalIpAddresses,
+          preferStream ?? !kIsWeb,
+          ownsGateway,
+        );
+
+  ScreenRepositoryImpl._internal(
+    this._gateway,
+    this._baseUrlOf,
+    this._localIpsOf,
+    this._preferStream,
+    this._ownsGateway,
+  ) {
+    _gatewaySubs.add(
+      _gateway.on('screen:status').listen((data) {
+        if (data is! Map) return;
+        _emitStatus(ScreenStatus.fromJson(Map<String, dynamic>.from(data)));
+      }),
+    );
+    _gatewaySubs.add(
+      _gateway.on('screen:remote-info').listen((data) {
+        if (data is! Map) return;
+        final value = data['isRemoteClient'];
+        if (value is bool) {
+          _isRemoteClient = value;
+          if (!_remoteController.isClosed) _remoteController.add(value);
+        }
+      }),
+    );
+    // Khi đổi kết nối / kết nối lại: xoá cờ cũ để hỏi lại trạng thái từ máy mới
+    _gatewaySubs.add(
+      _gateway.connectEvents.listen((_) {
+        _isRemoteClient = null;
+        refresh();
+      }),
+    );
+  }
+
+  /// Tạo một repository có kết nối Socket.IO riêng tới một máy phụ (máy bridge) để xem & điều khiển
+  /// màn hình trực tiếp mà không đổi địa chỉ server toàn cục của app. Gọi [dispose] khi đóng/đổi máy.
+  factory ScreenRepositoryImpl.connectDirect(String address) {
+    final base = normalizeBaseUrl(address);
+    final gateway = SocketGateway();
+    final repo = ScreenRepositoryImpl(
+      gateway,
+      baseUrlOf: () => base,
+      ownsGateway: true,
+    );
+    gateway.connect(base);
+    return repo;
   }
 
   final SocketGateway _gateway;
   final String Function() _baseUrlOf;
+  final Future<List<String>> Function() _localIpsOf;
+  final bool _preferStream;
+  final bool _ownsGateway;
+  final List<StreamSubscription<dynamic>> _gatewaySubs = [];
   ScreenStatus _current = const ScreenStatus();
-
-  @override
-  void refresh() => _gateway.emit('request-screen-status');
+  bool? _isRemoteClient;
 
   final StreamController<ScreenStatus> _controller =
       StreamController<ScreenStatus>.broadcast();
+  final StreamController<bool> _remoteController =
+      StreamController<bool>.broadcast();
+
+  void _emitStatus(ScreenStatus status) {
+    _current = status;
+    if (!_controller.isClosed) _controller.add(status);
+  }
+
+  @override
+  void refresh() => _gateway.emit('request-screen-status');
 
   @override
   ScreenStatus get current => _current;
@@ -42,16 +120,274 @@ class ScreenRepositoryImpl implements ScreenRepository {
   Stream<ScreenStatus> get statusStream => _controller.stream;
 
   @override
-  Stream<ScreenFrame> watchFrames() {
-    final out = StreamController<ScreenFrame>();
+  bool? get isRemoteClient => _isRemoteClient;
+
+  @override
+  Stream<bool> get remoteClientStream => _remoteController.stream;
+
+  @override
+  Future<List<String>> localIpAddresses() => _localIpsOf();
+
+  @override
+  void sendInput(RemoteInputEvent event) {
+    _gateway.emit('screen:input', event.toJson());
+  }
+
+  @override
+  Future<ScreenStatus> fetchStatus() async {
+    final base = _baseUrlOf();
+    if (base.isEmpty) return _current;
+    final reply = await httpRequest(
+      'GET',
+      Uri.parse('${normalizeBaseUrl(base)}/api/screen/status'),
+      timeout: const Duration(seconds: 8),
+    );
+    if (reply.status != 200) {
+      throw StateError('Không lấy được trạng thái màn hình (HTTP ${reply.status}).');
+    }
+    final decoded = jsonDecode(reply.text);
+    if (decoded is! Map) {
+      throw StateError('Phản hồi trạng thái màn hình không hợp lệ.');
+    }
+    final status = ScreenStatus.fromJson(Map<String, dynamic>.from(decoded));
+    _emitStatus(status);
+    return status;
+  }
+
+  @override
+  Future<ScreenStatus> enableControl() async {
+    String? ackError;
+    try {
+      final ack = await _gateway
+          .emitWithAck('screen:enable-control', const <String, dynamic>{})
+          .timeout(_enableControlTimeout);
+      if (ack is Map) {
+        final rawStatus = ack['status'];
+        if (rawStatus is Map) {
+          _emitStatus(ScreenStatus.fromJson(Map<String, dynamic>.from(rawStatus)));
+        }
+        final ok = ack['ok'] == true;
+        final err = '${ack['error'] ?? ''}'.trim();
+        if (!ok && err.isNotEmpty) {
+          ackError = err;
+        }
+      }
+    } on TimeoutException {
+      ackError = 'Hết thời gian chờ bật quyền điều khiển từ xa trên máy chủ.';
+    } catch (e) {
+      ackError = '$e';
+    }
+    // Đối soát trạng thái thật từ máy chủ sau thao tác (quy tắc 00.4)
+    try {
+      final latest = await fetchStatus();
+      if (ackError != null && !latest.controlAvailable) {
+        throw StateError(ackError);
+      }
+      return latest;
+    } catch (e) {
+      if (ackError != null) throw StateError(ackError);
+      rethrow;
+    }
+  }
+
+  @override
+  Stream<ScreenTileUpdate> watchTileStream() {
+    if (!_preferStream) {
+      return _framesAsFullTiles(watchFrames());
+    }
+    final out = StreamController<ScreenTileUpdate>();
     var stopped = false;
-    out.onCancel = () => stopped = true;
-    unawaited(_pollFrames(out, () => stopped || out.isClosed));
+    http.Client? activeClient;
+    StreamSubscription<ScreenTileUpdate>? fallbackSub;
+    out.onCancel = () {
+      stopped = true;
+      activeClient?.close();
+      activeClient = null;
+      fallbackSub?.cancel();
+      fallbackSub = null;
+    };
+    bool isStopped() => stopped || out.isClosed;
+    unawaited(
+      _streamTiles(
+        out,
+        isStopped,
+        onClient: (c) => activeClient = c,
+        onFallback: () {
+          if (isStopped()) return;
+          fallbackSub = _framesAsFullTiles(watchFrames()).listen(
+            (u) {
+              if (!isStopped()) out.add(u);
+            },
+            onDone: () {
+              if (!out.isClosed) out.close();
+            },
+          );
+        },
+      ),
+    );
     return out.stream;
   }
 
-  /// Vòng lấy khung: mỗi lượt hỏi khung có `seq` lớn hơn khung đã nhận. Server chỉ trả khi có khung mới
-  /// (204 nếu hết giờ đợi), nên không có vòng lặp chờ bận. Lỗi mạng thì nghỉ rồi thử lại.
+  Stream<ScreenTileUpdate> _framesAsFullTiles(Stream<ScreenFrame> frames) {
+    return frames.map((f) {
+      final dims = parseJpegDimensions(f.jpeg);
+      final w = dims?.width ?? _current.width;
+      final h = dims?.height ?? _current.height;
+      return ScreenTileUpdate(
+        seq: f.seq,
+        width: w,
+        height: h,
+        isFull: true,
+        tiles: [
+          ScreenTile(x: 0, y: 0, width: w, height: h, jpeg: f.jpeg),
+        ],
+      );
+    });
+  }
+
+  /// Luồng nhị phân cập nhật ô bẩn 1080p (`GET /api/screen/tiles`).
+  /// Nếu server cũ chưa có route này (404 hoặc không phải `application/octet-stream`), lùi sang `watchFrames()`.
+  Future<void> _streamTiles(
+    StreamController<ScreenTileUpdate> out,
+    bool Function() stop, {
+    required void Function(http.Client? client) onClient,
+    required void Function() onFallback,
+  }) async {
+    var failures = 0;
+    while (!stop()) {
+      final base = _baseUrlOf();
+      if (base.isEmpty) {
+        await Future<void>.delayed(_retryBase);
+        continue;
+      }
+      final client = http.Client();
+      onClient(client);
+      try {
+        final req = http.Request(
+          'GET',
+          Uri.parse('${normalizeBaseUrl(base)}/api/screen/tiles'),
+        );
+        final response = await client.send(req).timeout(_streamConnectTimeout);
+        final contentType =
+            (response.headers['content-type'] ?? '').toLowerCase();
+        if (response.statusCode == 404 ||
+            (response.statusCode == 200 &&
+                !contentType.contains('application/octet-stream'))) {
+          client.close();
+          onClient(null);
+          onFallback();
+          return;
+        }
+        if (response.statusCode != 200) {
+          throw StateError('HTTP ${response.statusCode}');
+        }
+        failures = 0;
+        final parser = TileStreamParser();
+        await for (final chunk in response.stream) {
+          if (stop()) break;
+          final updates = parser.push(chunk);
+          for (final u in updates) {
+            if (!stop()) out.add(u);
+          }
+        }
+      } catch (_) {
+        if (stop()) break;
+        failures++;
+        final wait = _retryBase * (1 << (failures - 1).clamp(0, 3));
+        await Future<void>.delayed(wait > _retryMax ? _retryMax : wait);
+      } finally {
+        client.close();
+        onClient(null);
+      }
+    }
+    if (!out.isClosed) await out.close();
+  }
+
+  @override
+  Stream<ScreenFrame> watchFrames() {
+    final out = StreamController<ScreenFrame>();
+    var stopped = false;
+    http.Client? activeStreamClient;
+    out.onCancel = () {
+      stopped = true;
+      activeStreamClient?.close();
+      activeStreamClient = null;
+    };
+    bool isStopped() => stopped || out.isClosed;
+    if (_preferStream) {
+      unawaited(
+        _streamFrames(
+          out,
+          isStopped,
+          onClient: (c) => activeStreamClient = c,
+        ),
+      );
+    } else {
+      unawaited(_pollFrames(out, isStopped));
+    }
+    return out.stream;
+  }
+
+  /// Luồng đẩy liên tục (`GET /api/screen/stream`, `multipart/x-mixed-replace`):
+  /// giữ một kết nối TCP duy nhất, không mất RTT hỏi từng khung. Nếu server cũ chưa có route này
+  /// (404 hoặc không trả `multipart/x-mixed-replace`) thì tự lùi sang `_pollFrames`.
+  Future<void> _streamFrames(
+    StreamController<ScreenFrame> out,
+    bool Function() stop, {
+    required void Function(http.Client? client) onClient,
+  }) async {
+    var failures = 0;
+    while (!stop()) {
+      final base = _baseUrlOf();
+      if (base.isEmpty) {
+        await Future<void>.delayed(_retryBase);
+        continue;
+      }
+      final client = http.Client();
+      onClient(client);
+      try {
+        final req = http.Request(
+          'GET',
+          Uri.parse('${normalizeBaseUrl(base)}/api/screen/stream'),
+        );
+        final response = await client.send(req).timeout(_streamConnectTimeout);
+        final contentType =
+            (response.headers['content-type'] ?? '').toLowerCase();
+        if (response.statusCode == 404 ||
+            (response.statusCode == 200 &&
+                !contentType.contains('multipart/x-mixed-replace'))) {
+          client.close();
+          onClient(null);
+          await _pollFrames(out, stop);
+          return;
+        }
+        if (response.statusCode != 200) {
+          throw StateError('HTTP ${response.statusCode}');
+        }
+        failures = 0;
+        final parser = MultipartFrameParser();
+        await for (final chunk in response.stream) {
+          if (stop()) break;
+          final frames = parser.push(chunk);
+          // Nếu một gói TCP gom nhiều khung (mạng vừa nghẽn), chỉ đẩy khung mới nhất để giảm độ trễ
+          if (frames.isNotEmpty && !stop()) {
+            out.add(frames.last);
+          }
+        }
+      } catch (_) {
+        if (stop()) break;
+        failures++;
+        final wait = _retryBase * (1 << (failures - 1).clamp(0, 3));
+        await Future<void>.delayed(wait > _retryMax ? _retryMax : wait);
+      } finally {
+        client.close();
+        onClient(null);
+      }
+    }
+    if (!out.isClosed) await out.close();
+  }
+
+  /// Vòng lấy khung dự phòng (dùng cho Web hoặc server cũ chưa có `/api/screen/stream`).
   Future<void> _pollFrames(
     StreamController<ScreenFrame> out,
     bool Function() stop,
@@ -99,5 +435,17 @@ class ScreenRepositoryImpl implements ScreenRepository {
     final host = app?.host ?? '';
     if (host.isEmpty) return serverViewerUrl;
     return served.replace(host: host).toString();
+  }
+
+  @override
+  void dispose() {
+    if (!_ownsGateway) return;
+    for (final sub in _gatewaySubs) {
+      sub.cancel();
+    }
+    _gatewaySubs.clear();
+    _gateway.disconnect();
+    _controller.close();
+    _remoteController.close();
   }
 }

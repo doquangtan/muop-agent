@@ -21,6 +21,18 @@ abstract class BridgeRepository {
     List<Map<String, dynamic>> images = const [],
   });
 
+  /// Gọi model trên máy A để tiếp tục thực thi một conversation đang có trên máy đang kết nối.
+  /// Máy chủ tự đóng gói ngữ cảnh ở lần đầu và nối tiếp ở các lượt sau.
+  Future<BridgeSendResult> continueConversation(
+    String address, {
+    required String conversationId,
+    required String prompt,
+    required String projectPath,
+    required String model,
+    String agentName = '',
+    List<Map<String, dynamic>> images = const [],
+  });
+
   /// Tên máy A và danh sách model của máy A
   Future<PeerMeta> fetchPeerMeta(String address);
 

@@ -9,9 +9,11 @@ pub mod fsmount;
 pub mod fsops;
 pub mod git;
 pub mod lsp;
+pub mod mcp;
 pub mod meta;
 pub mod models;
 pub mod plans;
+pub mod processes;
 pub mod projects;
 pub mod quota;
 pub mod screen;
@@ -19,6 +21,7 @@ pub mod sessions;
 pub mod setup;
 pub mod sftp;
 pub mod ssh;
+pub mod verify_job;
 
 use crate::chat::AppState;
 use axum::{
@@ -33,8 +36,15 @@ pub fn router() -> Router<AppState> {
         .route("/api/meta", get(meta::handle_meta))
         .route("/api/screen/status", get(screen::handle_screen_status))
         .route("/api/screen/toggle", post(screen::handle_screen_toggle))
+        .route(
+            "/api/screen/enable-control",
+            post(screen::handle_screen_enable_control),
+        )
         .route("/api/screen/frame", get(screen::handle_screen_frame))
+        .route("/api/screen/stream", get(screen::handle_screen_stream))
+        .route("/api/screen/tiles", get(screen::handle_screen_tiles))
         .route("/api/server/shutdown", post(screen::handle_server_shutdown))
+        .route("/api/server/restart", post(screen::handle_server_restart))
         .route("/api/streams", get(meta::handle_streams))
         .route("/api/quota", get(quota::handle_quota_all))
         .route("/api/quota/agy", get(quota::handle_quota_agy))
@@ -103,6 +113,10 @@ pub fn router() -> Router<AppState> {
             post(agy_auth::handle_agy_login_cancel),
         )
         .route(
+            "/api/agy/verification/recheck",
+            post(agy_auth::handle_agy_verification_recheck),
+        )
+        .route(
             "/api/claude/auth/status",
             get(claude_auth::handle_claude_auth_status),
         )
@@ -154,6 +168,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/ssh/hosts/save", post(ssh::handle_ssh_host_save))
         .route("/api/ssh/hosts/delete", post(ssh::handle_ssh_host_delete))
         .route("/api/ssh/exec", post(ssh::handle_ssh_exec))
+        // Job kiểm tra (verify) cho tool MCP; route mới, không đổi route khác
+        .route("/api/verify/start", post(verify_job::handle_start))
+        .route("/api/verify/status", get(verify_job::handle_status))
+        .route("/api/verify/cancel", post(verify_job::handle_cancel))
         .route(
             "/api/lsp/settings",
             get(lsp::handle_lsp_settings_get).post(lsp::handle_lsp_settings_set),
@@ -164,6 +182,12 @@ pub fn router() -> Router<AppState> {
         .route("/api/code/references", post(lsp::handle_code_references))
         .route("/api/code/hover", post(lsp::handle_code_hover))
         .route("/api/code/tokens", get(lsp::handle_code_tokens))
+        // Task manager: danh sách tiến trình (CPU/RAM) và dừng tiến trình trên máy SSH đã lưu
+        .route("/api/processes", get(processes::handle_processes_snapshot))
+        .route(
+            "/api/processes/kill",
+            post(processes::handle_processes_kill),
+        )
         .route(
             "/api/docker/sessions",
             get(docker::handle_docker_sessions_list),
@@ -213,6 +237,8 @@ pub fn router() -> Router<AppState> {
             "/api/claude/extensions",
             get(projects::handle_claude_extensions),
         )
+        // Tool MCP của máy này cho menu "/" của app
+        .route("/api/mcp/tools", get(mcp::handle_mcp_tools))
         .route("/api/git/push", post(git::handle_git_push))
         .route("/api/git/history", get(git::handle_git_history))
         .route("/api/git/commit", get(git::handle_git_commit))
@@ -232,6 +258,14 @@ pub fn router() -> Router<AppState> {
         .route("/api/fs/rename", post(fsops::handle_rename))
         .route("/api/fsmount/ensure", post(fsmount::handle_ensure))
         .route("/api/fsmount/register", post(fsmount::handle_register))
+        .route("/api/fsmount/list", get(fsmount::handle_list))
+        .route("/api/fsmount/unmount", post(fsmount::handle_unmount))
+        .route("/api/bridge/fsmount", get(bridge::handle_peer_mounts))
+        .route("/api/bridge/fsmount/mount", post(bridge::handle_peer_mount))
+        .route(
+            "/api/bridge/fsmount/unmount",
+            post(bridge::handle_peer_unmount),
+        )
         .route("/api/files/list", get(files::handle_files_list))
         .route("/api/files/read", get(files::handle_file_read))
         .route("/api/files/download", get(files::handle_file_download))
@@ -249,6 +283,11 @@ pub fn router() -> Router<AppState> {
         .route("/api/bridge/status", get(bridge::handle_status))
         .route("/api/bridge/peer", post(bridge::handle_set_peer))
         .route("/api/bridge/send", post(bridge::handle_send))
+        .route("/api/bridge/continue", post(bridge::handle_continue))
+        .route(
+            "/api/bridge/attachment",
+            get(bridge::handle_peer_attachment),
+        )
         .route("/api/bridge/stop", post(bridge::handle_stop))
         .route("/api/bridge/respond", post(bridge::handle_respond))
         .route("/api/bridge/pending", get(bridge::handle_pending))

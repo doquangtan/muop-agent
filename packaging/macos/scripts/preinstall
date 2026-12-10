@@ -37,8 +37,9 @@ if [ -f /Applications/muop_agent.app/Contents/Info.plist ] && \
   rm -rf /Applications/muop_agent.app
 fi
 
-# Quyền Ghi màn hình gắn với chữ ký (cdhash) của bản cũ: xóa để bản mới yêu cầu lại, không còn mục cũ
+# Quyền Ghi màn hình và Trợ năng gắn với chữ ký (cdhash) của bản cũ: xóa để bản mới yêu cầu lại, không còn mục cũ
 tccutil reset ScreenCapture vn.muop.agent-server >/dev/null 2>&1
+tccutil reset Accessibility vn.muop.agent-server >/dev/null 2>&1
 
 # Bản cài trước đặt máy chủ ở /usr/local/bin (ngoài bundle): gỡ để không chạy nhầm bản cũ
 rm -f /usr/local/bin/muop-agent-server /usr/local/bin/muop-agent-tray 2>/dev/null

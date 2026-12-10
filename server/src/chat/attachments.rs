@@ -177,6 +177,24 @@ pub fn strip_agy_workdir_note(text: &str) -> String {
     }
 }
 
+/// Thẻ bọc phần ngữ cảnh hội thoại được bridge chèn trước prompt người dùng
+pub const BRIDGE_CONTEXT_START: &str = "[Ngữ cảnh tiếp tục từ máy khác]";
+pub const BRIDGE_CONTEXT_END: &str = "[/Ngữ cảnh tiếp tục từ máy khác]";
+
+/// Gỡ bỏ khối ngữ cảnh do bridge chèn vào đầu prompt để bong bóng chat chỉ hiện phần người dùng gõ.
+pub fn strip_bridge_context(text: &str) -> String {
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with(BRIDGE_CONTEXT_START) {
+        return crate::mcp::collapse_mcp_expansion(text);
+    }
+    let Some(end_pos) = trimmed.find(BRIDGE_CONTEXT_END) else {
+        return text.to_string();
+    };
+    let rest = &trimmed[end_pos + BRIDGE_CONTEXT_END.len()..];
+    let rest = rest.trim_start_matches(['\r', '\n']).trim();
+    crate::mcp::collapse_mcp_expansion(rest)
+}
+
 /// Prompt gửi agy: nội dung người dùng, kèm khối liệt kê đường dẫn ảnh để agent mở bằng tool đọc file.
 pub fn agy_prompt(text: &str, images: &[PreparedImage]) -> String {
     if images.is_empty() {
@@ -489,5 +507,14 @@ mod tests {
         let (text, paths) = split_agy_attachments(&prompt);
         assert_eq!(paths, vec!["/tmp/x.png".to_string()]);
         assert_eq!(strip_agy_workdir_note(&text), "Xem ảnh");
+    }
+
+    #[test]
+    fn bridge_context_wrapper_is_stripped_from_prompt() {
+        let wrapped = format!(
+            "{BRIDGE_CONTEXT_START}\nLịch sử cũ...\n{BRIDGE_CONTEXT_END}\n\nTiếp tục sửa bug"
+        );
+        assert_eq!(strip_bridge_context(&wrapped), "Tiếp tục sửa bug");
+        assert_eq!(strip_bridge_context("Tin nhắn thường"), "Tin nhắn thường");
     }
 }

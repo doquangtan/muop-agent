@@ -24,6 +24,9 @@ abstract class ProjectsRepository {
     String? projectPath,
   });
 
+  /// Tool MCP của máy chủ (`/api/mcp/tools`) cho menu "/" của app
+  Future<List<CustomAgentSpec>?> fetchMcpTools({required String address});
+
   Future<GitPushResponse> gitPush({
     required String address,
     required String projectPath,

@@ -405,6 +405,44 @@ pub(super) fn sync(id: &str, file_modified: DateTime<Utc>) -> Option<TranscriptM
     Some(meta)
 }
 
+/// agy không gắn id cho kết quả tool: bước `GENERIC` ngay sau bước gọi tool là kết quả của tool đó (theo thứ
+/// tự). Chỉ gắn cho `call_mcp_tool` (kết quả MCP là JSON có trường đơn giản), phần còn lại bỏ qua để không
+/// gắn nhầm. Dòng tiêu đề `Created At` / `Completed At` được bỏ trước khi tóm tắt.
+pub(super) fn attach_agy_tool_results(steps: &mut [AgentStep]) {
+    let mut pending: std::collections::VecDeque<(usize, usize)> = std::collections::VecDeque::new();
+    for i in 0..steps.len() {
+        match steps[i].step_type.as_str() {
+            "PLANNER_RESPONSE" => {
+                for j in 0..steps[i].tool_calls.len() {
+                    pending.push_back((i, j));
+                }
+            }
+            "GENERIC" => {
+                let Some((si, tj)) = pending.pop_front() else {
+                    continue;
+                };
+                if steps[si].tool_calls[tj].name != "call_mcp_tool" {
+                    continue;
+                }
+                let body: String = steps[i]
+                    .content
+                    .lines()
+                    .filter(|l| {
+                        let t = l.trim_start();
+                        !t.starts_with("Created At:") && !t.starts_with("Completed At:")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !body.trim().is_empty() {
+                    steps[si].tool_calls[tj].result_brief =
+                        crate::tool_brief::brief_tool_result(&body);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Steps cuối của transcript, đọc theo chỉ mục (seek tới từng dòng), không parse cả file
 pub(super) fn tail_steps(id: &str, n: usize, file_modified: DateTime<Utc>) -> Vec<AgentStep> {
     if n == 0 {
@@ -468,10 +506,79 @@ pub(super) fn load_parsed(
     if meta.total_steps == 0 {
         return None;
     }
-    let steps = tail_steps(id, tail, file_modified);
+    let mut steps = tail_steps(id, tail, file_modified);
+    attach_agy_tool_results(&mut steps);
     let (files, commands) = match with_files.then(|| load_state(id)).flatten() {
         Some(state) => (state.files, state.commands),
         None => (Vec::new(), Vec::new()),
     };
     Some(finish(id, &meta, steps, files, commands, db_meta))
+}
+
+#[cfg(test)]
+mod agy_tool_result_tests {
+    use super::*;
+    use crate::models::ToolCallInfo;
+
+    fn planner(idx: usize, names: &[&str]) -> AgentStep {
+        let mut s = blank_step(idx, "PLANNER_RESPONSE", "");
+        s.tool_calls = names
+            .iter()
+            .map(|n| ToolCallInfo {
+                name: (*n).to_string(),
+                args: std::collections::HashMap::new(),
+                summary_label: (*n).to_string(),
+                target_path: None,
+                repo_tag: String::new(),
+                tool_use_id: String::new(),
+                result_brief: String::new(),
+            })
+            .collect();
+        s
+    }
+
+    fn blank_step(idx: usize, kind: &str, content: &str) -> AgentStep {
+        AgentStep {
+            step_index: idx,
+            source: "MODEL".into(),
+            step_type: kind.into(),
+            status: "DONE".into(),
+            created_at: String::new(),
+            content: content.into(),
+            thinking: String::new(),
+            tool_calls: Vec::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            agent_name: String::new(),
+            phase: String::new(),
+            vietnamese_title: String::new(),
+            vietnamese_detail: String::new(),
+            model: String::new(),
+            image_count: 0,
+            image_urls: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn mcp_result_is_attached_to_call_mcp_tool_and_other_results_are_skipped() {
+        let mut steps = vec![
+            planner(1, &["read_file"]),
+            blank_step(2, "GENERIC", "Showing lines 1-5 of file"),
+            planner(3, &["call_mcp_tool"]),
+            blank_step(
+                4,
+                "GENERIC",
+                "Created At: 2026-12-07T08:35:33Z\nCompleted At: 2026-12-07T08:35:35Z\n{\n  \"jobId\": \"job-9\",\n  \"ok\": true\n}",
+            ),
+        ];
+        attach_agy_tool_results(&mut steps);
+        assert!(
+            steps[0].tool_calls[0].result_brief.is_empty(),
+            "read_file không được gắn"
+        );
+        let brief = &steps[2].tool_calls[0].result_brief;
+        assert!(brief.contains("jobId=job-9"), "{brief}");
+        assert!(brief.contains("ok=true"), "{brief}");
+    }
 }

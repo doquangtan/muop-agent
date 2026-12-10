@@ -35,11 +35,25 @@ let helperDelegate = HelperDelegate()
 
 // MARK: - Menu bar
 
+/// Icon menu bar: logo Mướp Agents (assets/images/logo.png, bản 36px đóng gói tại packaging/macos/tray-icon.png).
+/// Đặt cạnh binary trong Contents/Resources của bundle máy chủ. Logo là ảnh màu nên KHÔNG dùng template.
+/// Không đọc được file (chạy ngoài bundle) thì hiện chữ "Mướp".
+func makeTrayIcon() -> NSImage? {
+    let exe = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+    let url = exe.deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("Resources/tray-icon.png")
+    guard let image = NSImage(contentsOf: url) else { return nil }
+    image.size = NSSize(width: 18, height: 18)
+    image.isTemplate = false
+    return image
+}
+
 final class TrayController: NSObject {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let toggleItem = NSMenuItem(title: "Quay màn hình", action: #selector(toggleScreen), keyEquivalent: "")
     private let copyItem = NSMenuItem(title: "Sao chép địa chỉ xem màn hình", action: #selector(copyViewerURL), keyEquivalent: "")
     private let openItem = NSMenuItem(title: "Mở Mướp Agents", action: #selector(openApp), keyEquivalent: "")
+    private let restartItem = NSMenuItem(title: "Khởi động lại máy chủ", action: #selector(restartServer), keyEquivalent: "")
     private let stopItem = NSMenuItem(title: "Dừng máy chủ", action: #selector(stopServer), keyEquivalent: "")
     private var viewerURL = ""
     private var offlineCount = 0
@@ -48,10 +62,9 @@ final class TrayController: NSObject {
     override init() {
         super.init()
         if let button = statusItem.button {
-            // Luôn có chữ dự phòng: nếu icon không tải được thì nút vẫn hiện được
-            if let icon = NSImage(systemSymbolName: "display", accessibilityDescription: "Mướp Agents") {
-                icon.isTemplate = true
+            if let icon = makeTrayIcon() {
                 button.image = icon
+                button.imagePosition = .imageOnly
             } else {
                 button.title = "Mướp"
             }
@@ -66,6 +79,8 @@ final class TrayController: NSObject {
         menu.addItem(.separator())
         openItem.target = self
         menu.addItem(openItem)
+        restartItem.target = self
+        menu.addItem(restartItem)
         stopItem.target = self
         menu.addItem(stopItem)
         statusItem.menu = menu
@@ -101,6 +116,7 @@ final class TrayController: NSObject {
             toggleItem.title = "Máy chủ đang tắt"
             toggleItem.isEnabled = false
             copyItem.isEnabled = false
+            restartItem.isEnabled = false
             stopItem.isEnabled = false
             return
         }
@@ -120,6 +136,7 @@ final class TrayController: NSObject {
         toggleItem.isEnabled = true
         toggleItem.state = streaming ? .on : .off
         copyItem.isEnabled = !viewerURL.isEmpty
+        restartItem.isEnabled = true
         stopItem.isEnabled = true
         statusItem.button?.toolTip = error.isEmpty ? "Mướp Agents" : error
     }
@@ -158,6 +175,24 @@ final class TrayController: NSObject {
         task.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         task.arguments = ["-b", "vn.muop.agents"]
         try? task.run()
+    }
+
+    /// Khởi động lại máy chủ: máy chủ thoát mã khác 0 nên launchd bật lại. Helper này sẽ tự thoát khi máy chủ
+    /// cũ mất, và máy chủ mới khởi chạy helper mới.
+    @objc private func restartServer() {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Khởi động lại máy chủ Mướp Agents?"
+        alert.informativeText = "Quay màn hình sẽ tắt và mọi client đang kết nối sẽ kết nối lại sau vài giây. Các lượt chat đang chạy vẫn tiếp tục nếu tiến trình con không bị dừng."
+        alert.addButton(withTitle: "Khởi động lại")
+        alert.addButton(withTitle: "Hủy")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        toggleItem.title = "Đang khởi động lại máy chủ…"
+        toggleItem.isEnabled = false
+        restartItem.isEnabled = false
+        stopItem.isEnabled = false
+        fetch("/api/server/restart", method: "POST") { _ in }
     }
 
     /// Dừng máy chủ: hỏi xác nhận vì mọi client đang kết nối sẽ bị ngắt

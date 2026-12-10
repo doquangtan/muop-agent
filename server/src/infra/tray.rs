@@ -137,6 +137,7 @@ impl Tray for MuopAgentTray {
                 activate: Box::new(|_| {
                     eprintln!("🛑 Nhận lệnh Thoát từ System Tray Menu. Đang tắt server...");
                     // Thoát sạch (mã 0). Unit systemd dùng Restart=on-failure nên không bật lại.
+                    crate::agy_account::shutdown_hub();
                     std::process::exit(0);
                 }),
                 ..Default::default()

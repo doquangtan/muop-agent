@@ -80,6 +80,14 @@ void main() {
     expect(visibleOutgoing(msgs, const [], now).length, 2);
   });
 
+  test('lượt gửi tới máy phụ: bước người dùng đã làm sạch vẫn khớp tin đang gửi', () {
+    // Máy phụ trả bước USER_INPUT đã bỏ khối ngữ cảnh bridge (server làm sạch), nên phải khớp đúng nội dung người dùng gõ
+    final now = DateTime(2026, 12, 2, 10, 1);
+    final pending = _msg('Đọc notes.txt', status: OutgoingStatus.sent);
+    expect(visibleOutgoing([pending], [_user(7, 'Đọc notes.txt')], now), isEmpty);
+    expect(visibleOutgoing([pending], [_user(7, 'Đọc khác')], now), [pending]);
+  });
+
   test('tin đã gửi ẩn khi máy chủ đã có bước khớp (không trùng)', () {
     final now = DateTime(2026, 12, 2, 10, 1);
     final sent = _msg('chào', status: OutgoingStatus.sent);

@@ -99,6 +99,28 @@ class ProjectsRepositoryImpl implements ProjectsRepository {
     }
   }
 
+  /// Tool MCP của máy chủ (`/api/mcp/tools`), cùng dạng `CustomAgentSpec` (kind `mcp`)
+  @override
+  Future<List<CustomAgentSpec>?> fetchMcpTools({required String address}) async {
+    final baseUrl = normalizeBaseUrl(address);
+    try {
+      final uri = Uri.parse('$baseUrl/api/mcp/tools');
+      final reply = await httpRequest('GET', uri, timeout: const Duration(seconds: 6));
+      if (reply.status == 200) {
+        final map = jsonDecode(reply.text) as Map<String, dynamic>;
+        final raw = map['items'];
+        if (raw is! List) return const [];
+        return raw
+            .whereType<Map>()
+            .map((e) => CustomAgentSpec.fromJson(Map<String, dynamic>.from(e)))
+            .toList();
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Lấy skill, agent và command của Claude Code CLI theo dự án (`/api/claude/extensions`)
   @override
   Future<List<CustomAgentSpec>?> fetchClaudeExtensions({

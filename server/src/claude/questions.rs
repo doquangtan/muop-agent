@@ -48,7 +48,7 @@ pub struct PendingClaudeInteraction {
     pub plan: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaudeQuestionAnswer {
     pub question: String,

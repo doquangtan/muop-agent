@@ -10,7 +10,7 @@ use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::{Child, ChildStdout, Command};
 
-use super::capture::{MAX_FPS, TARGET_HEIGHT};
+use super::capture::{output_size, MAX_FPS, TARGET_HEIGHT};
 
 /// FPS của thiết bị chụp; khung thừa được lọc xuống `MAX_FPS` trong bộ lọc `fps`
 const CAPTURE_INPUT_FPS: u32 = 30;
@@ -34,16 +34,34 @@ pub fn parse_screen_index(listing: &str) -> Option<u32> {
     None
 }
 
-/// Tham số ffmpeg: chụp màn hình `screen`, giảm tốc độ khung về `MAX_FPS`, scale về `out_h`,
-/// xuất từng khung JPEG (`image2pipe`) ra stdout. `-q:v` 6 tương đương chất lượng ~75 của libjpeg.
-pub fn ffmpeg_args(screen: u32, out_h: u32) -> Vec<String> {
+/// Tham số ffmpeg tối ưu 1080p độ trễ thấp: chụp màn hình `screen` không đệm (`nobuffer`/`low_delay`),
+/// bỏ cả bộ lọc `fps=` lẫn `scale=` khi đầu vào đã khớp `MAX_FPS` và kích thước 1080p gốc.
+pub fn ffmpeg_args(screen: u32, src_w: u32, src_h: u32, out_w: u32, out_h: u32) -> Vec<String> {
     let s = |v: &str| v.to_string();
-    vec![
+    let mut filters = Vec::new();
+    if CAPTURE_INPUT_FPS != MAX_FPS {
+        filters.push(format!("fps={MAX_FPS}"));
+    }
+    if src_w != out_w || src_h != out_h {
+        filters.push(format!("scale={out_w}:{out_h}:flags=fast_bilinear"));
+    }
+    let mut args = vec![
         s("-hide_banner"),
         s("-loglevel"),
         s("warning"),
+        s("-fflags"),
+        s("nobuffer"),
+        s("-flags"),
+        s("low_delay"),
+        s("-probesize"),
+        s("32"),
+        s("-analyzeduration"),
+        s("0"),
         s("-f"),
         s("avfoundation"),
+        // Lấy định dạng RGB gốc từ GPU macOS (tránh uyvy422 nén màu 4:2:2 và tốn CPU đổi hệ màu)
+        s("-pixel_format"),
+        s("bgr0"),
         s("-framerate"),
         CAPTURE_INPUT_FPS.to_string(),
         s("-capture_cursor"),
@@ -51,19 +69,26 @@ pub fn ffmpeg_args(screen: u32, out_h: u32) -> Vec<String> {
         s("-i"),
         format!("{screen}:none"),
         s("-an"),
-        s("-vf"),
-        format!("fps={MAX_FPS},scale=-2:{out_h}"),
-        s("-c:v"),
-        s("mjpeg"),
-        // 4:2:0 như trên Linux: file nhỏ hơn đáng kể so với 4:4:4
+    ];
+    if !filters.is_empty() {
+        args.push(s("-vf"));
+        args.push(filters.join(","));
+    }
+    args.extend([
+        // Bắt buộc tắt CFR mặc định của rawvideo: avfoundation dùng timebase 1/1_000_000 (µs)
+        // và chỉ phát khung khi có thay đổi; không có passthrough, ffmpeg sẽ nhân bản khung 1
+        // hàng trăm nghìn lần để lấp khoảng trống PTS, làm kẹt ở khung 1 và ngốn >100% CPU.
+        s("-fps_mode"),
+        s("passthrough"),
         s("-pix_fmt"),
-        s("yuvj420p"),
-        s("-q:v"),
-        s("6"),
+        s("rgb24"),
+        s("-flush_packets"),
+        s("1"),
         s("-f"),
-        s("image2pipe"),
+        s("rawvideo"),
         s("pipe:1"),
-    ]
+    ]);
+    args
 }
 
 #[cfg(target_os = "macos")]
@@ -71,6 +96,35 @@ pub fn ffmpeg_args(screen: u32, out_h: u32) -> Vec<String> {
 extern "C" {
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGRequestScreenCaptureAccess() -> bool;
+    fn CGMainDisplayID() -> u32;
+    fn CGDisplayCopyDisplayMode(display: u32) -> *const std::ffi::c_void;
+    fn CGDisplayModeGetPixelWidth(mode: *const std::ffi::c_void) -> usize;
+    fn CGDisplayModeGetPixelHeight(mode: *const std::ffi::c_void) -> usize;
+    fn CGDisplayModeRelease(mode: *const std::ffi::c_void);
+}
+
+/// Kích thước pixel vật lý của màn hình chính trên macOS (để tính đúng tỉ lệ khung 1080p).
+#[cfg(target_os = "macos")]
+pub fn main_display_size() -> (u32, u32) {
+    unsafe {
+        let mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
+        if mode.is_null() {
+            return (1920, TARGET_HEIGHT);
+        }
+        let w = CGDisplayModeGetPixelWidth(mode) as u32;
+        let h = CGDisplayModeGetPixelHeight(mode) as u32;
+        CGDisplayModeRelease(mode);
+        if w > 0 && h > 0 {
+            (w, h)
+        } else {
+            (1920, TARGET_HEIGHT)
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn main_display_size() -> (u32, u32) {
+    (1920, TARGET_HEIGHT)
 }
 
 /// Đã được cấp quyền Ghi màn hình chưa (macOS). Nơi khác không cần quyền.
@@ -265,9 +319,8 @@ async fn find_screen(ffmpeg: &str) -> Result<u32, String> {
         .ok_or_else(|| "Không tìm thấy màn hình để quay (avfoundation)".into())
 }
 
-/// Bật chụp màn hình. Trả lỗi có nội dung hiển thị cho người dùng nếu chưa có quyền, thiếu ffmpeg...
-/// Khung JPEG đọc từ `stdout` của tiến trình (xem `capture::read_frames`).
-pub async fn start() -> Result<(Child, ChildStdout), String> {
+/// Bật chụp màn hình 1080p RGB24. Trả về `(child, stdout, out_w, out_h)` để đọc khung thô.
+pub async fn start() -> Result<(Child, ChildStdout, u32, u32), String> {
     let ffmpeg = crate::infra::tools::require("ffmpeg")?;
     if !screen_access_granted() {
         // Yêu cầu quyền và mở đúng trang System Settings, để người dùng bật ngay từ lần bấm này
@@ -277,8 +330,10 @@ pub async fn start() -> Result<(Child, ChildStdout), String> {
     }
     kill_orphan_captures();
     let screen = find_screen(&ffmpeg).await?;
+    let (src_w, src_h) = main_display_size();
+    let (out_w, out_h) = output_size(src_w, src_h);
     let mut child = Command::new(&ffmpeg)
-        .args(ffmpeg_args(screen, OUTPUT_HEIGHT))
+        .args(ffmpeg_args(screen, src_w, src_h, out_w, out_h))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -298,11 +353,8 @@ pub async fn start() -> Result<(Child, ChildStdout), String> {
         .stdout
         .take()
         .ok_or("Không lấy được stdout của ffmpeg")?;
-    Ok((child, stdout))
+    Ok((child, stdout, out_w, out_h))
 }
-
-/// Chiều cao đầu ra mặc định (giống luồng Linux)
-pub const OUTPUT_HEIGHT: u32 = TARGET_HEIGHT;
 
 #[cfg(test)]
 mod tests {
@@ -328,14 +380,24 @@ mod tests {
     }
 
     #[test]
-    fn args_scale_to_height_and_write_jpeg_to_stdout() {
-        let args = ffmpeg_args(2, 720);
-        assert!(args.contains(&"2:none".to_string()));
-        assert!(args.iter().any(|a| a == "fps=10,scale=-2:720"));
-        assert!(args.contains(&"mjpeg".to_string()));
-        assert!(args.contains(&"image2pipe".to_string()));
-        assert_eq!(args.last().map(String::as_str), Some("pipe:1"));
-        assert!(!args.iter().any(|a| a.contains("264") || a == "rtp"));
+    fn args_scale_to_size_and_write_raw_rgb_to_stdout() {
+        let scaled = ffmpeg_args(2, 2560, 1600, 1728, 1080);
+        assert!(scaled.contains(&"2:none".to_string()));
+        assert!(scaled
+            .iter()
+            .any(|a| a == "scale=1728:1080:flags=fast_bilinear"));
+        assert!(scaled.contains(&"nobuffer".to_string()));
+        assert!(scaled.contains(&"-flush_packets".to_string()));
+        assert!(scaled.windows(2).any(|w| w == ["-pixel_format", "bgr0"]));
+        assert!(scaled.windows(2).any(|w| w == ["-fps_mode", "passthrough"]));
+        assert!(scaled.contains(&"rgb24".to_string()));
+        assert!(scaled.contains(&"rawvideo".to_string()));
+        assert_eq!(scaled.last().map(String::as_str), Some("pipe:1"));
+        assert!(!scaled.iter().any(|a| a.contains("264") || a == "rtp"));
+
+        // Đúng 1080p gốc + khớp 30fps thì bỏ hoàn toàn -vf (0 bước filter CPU)
+        let native = ffmpeg_args(2, 1920, 1080, 1920, 1080);
+        assert!(!native.iter().any(|a| a == "-vf" || a.contains("scale=")));
     }
 
     #[test]

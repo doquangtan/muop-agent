@@ -115,13 +115,15 @@ impl AppState {
 
     /// Phát event cập nhật chỉ riêng cho 1 session cụ thể (Granular Event)
     pub fn broadcast_session_update(&self, session_id: &str) {
-        let streams = self
+        let mut streams = self
             .active_streams
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
+        streams.extend(crate::bridge::active_peer_streams());
         if let Some(session) = scanner::get_single_session_with_streams(session_id, &streams) {
-            if let Ok(val) = serde_json::to_value(&session) {
+            let enriched = crate::bridge::enrich_local_session_cached(session);
+            if let Ok(val) = serde_json::to_value(&enriched) {
                 if let Some(ns) = self.io.of("/") {
                     let _ = ns.emit("session:update", &val);
                 }
@@ -131,14 +133,16 @@ impl AppState {
 
     /// Phát files change vào room conversation (để chỉ UI client trong conversation đó nhận)
     pub fn emit_session_files_to_room(&self, session_id: &str) {
-        let streams = self
+        let mut streams = self
             .active_streams
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
+        streams.extend(crate::bridge::active_peer_streams());
         if let Some(session) = scanner::get_single_session_with_streams(session_id, &streams) {
-            if let Ok(val) = serde_json::to_value(&session) {
-                let room = format!("conv:{}", session.id);
+            let enriched = crate::bridge::enrich_local_session_cached(session);
+            if let Ok(val) = serde_json::to_value(&enriched) {
+                let room = format!("conv:{}", enriched.id);
                 if let Some(ns) = self.io.of("/") {
                     let _ = ns.to(room).emit("fileschange", &val);
                 }

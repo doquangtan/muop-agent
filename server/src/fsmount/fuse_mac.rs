@@ -12,13 +12,14 @@ use std::os::unix::fs::MetadataExt;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use fuser::Errno;
 use serde_json::Value;
 
+use super::health::Health;
 use super::remote::{Remote, MAX_FILE_BYTES};
 
 /// Thời gian tối đa chờ mount xong (FUSE-T cần vài giây cho lần đầu)
@@ -688,6 +689,19 @@ pub struct MacMount {
     mount_point: PathBuf,
     ctx: *mut Ctx,
     thread: Option<JoinHandle<c_int>>,
+    health: Arc<Health>,
+}
+
+impl MacMount {
+    /// Tình trạng liên lạc với máy gửi của mount này (watchdog dùng để gỡ mount bị bỏ quên)
+    pub fn health(&self) -> Arc<Health> {
+        self.health.clone()
+    }
+
+    /// Luồng FUSE của mount còn chạy (chưa thoát vì bị gỡ hay lỗi)
+    pub fn is_running(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
 }
 
 // SAFETY: `ctx` chỉ được dùng từ luồng FUSE của mount này và chỉ được giải phóng sau khi luồng đó thoát
@@ -764,6 +778,7 @@ fn is_mounted(mount_point: &Path) -> bool {
 /// Mount project của máy gửi tại `mount_point`. Chỉ trả về khi điểm mount đã có; lỗi thì không để lại mount.
 pub fn mount(origin: &str, project: &str, mount_point: &Path) -> Result<MacMount, String> {
     let remote = Remote::with_default_timeout(origin, project)?;
+    let health = remote.health();
     // SAFETY: getuid/getgid không có điều kiện đầu vào và không thể lỗi
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
     let ctx = Box::into_raw(Box::new(Ctx {
@@ -793,6 +808,7 @@ pub fn mount(origin: &str, project: &str, mount_point: &Path) -> Result<MacMount
         mount_point: mount_point.to_path_buf(),
         ctx,
         thread: Some(thread),
+        health,
     };
 
     let started = Instant::now();

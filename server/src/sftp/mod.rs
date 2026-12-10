@@ -489,6 +489,10 @@ pub async fn open(row: SshHostRow, typed: &str, save: bool) -> Result<SessionInf
 pub async fn list(session_id: &str, path: &str) -> Result<Vec<RemoteEntry>, Failure> {
     let s = session_of(session_id)?;
     check_path(path)?;
+    // Thư mục mount đã mất kết nối: báo ngay để explorer không treo chờ timeout từng thao tác
+    if !crate::fsmount::mount_reachable(path) {
+        return Err(Failure::msg("Thư mục mount đã mất kết nối với máy gửi"));
+    }
     list_dir(&s, path).await
 }
 

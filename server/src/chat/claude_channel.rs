@@ -57,15 +57,57 @@ pub(crate) fn unregister(state: &AppState, cid: &str, stdin: &SharedStdin) {
     }
 }
 
+/// Xóa kênh của conversation (khi dừng lượt hoặc luồng stream không còn chạy)
+pub(crate) fn clear_channel(state: &AppState, cid: &str) {
+    if let Ok(mut map) = state.claude_channels.lock() {
+        map.remove(cid);
+    }
+}
+
+/// Luồng stream của conversation có đang chạy trên server không
+fn is_stream_running(state: &AppState, cid: &str) -> bool {
+    state
+        .active_streams
+        .lock()
+        .ok()
+        .is_some_and(|streams| streams.get(cid).is_some_and(|s| s.is_running))
+}
+
 /// Ghi nhận câu hỏi đang chờ đáp án của conversation
 pub(crate) fn set_pending(state: &AppState, cid: &str, request_id: &str, input: &Value) {
-    if let Ok(mut map) = state.claude_channels.lock() {
-        if let Some(channel) = map.get_mut(cid) {
-            channel.pending = Some(PendingAsk {
-                request_id: request_id.to_string(),
-                input: input.clone(),
-            });
-        }
+    let registered = match state.claude_channels.lock() {
+        Ok(mut map) => match map.get_mut(cid) {
+            Some(channel) => {
+                channel.pending = Some(PendingAsk {
+                    request_id: request_id.to_string(),
+                    input: input.clone(),
+                });
+                true
+            }
+            None => false,
+        },
+        Err(_) => false,
+    };
+    if registered {
+        set_awaiting_answer(state, cid, true);
+    }
+}
+
+/// Bật/tắt cờ `awaiting_answer` trên stream của lượt rồi phát lại cho client, để thẻ câu hỏi
+/// đúng trạng thái ngay cả khi văn bản stream không đổi
+fn set_awaiting_answer(state: &AppState, cid: &str, awaiting: bool) {
+    let updated = match state.active_streams.lock() {
+        Ok(mut streams) => match streams.get_mut(cid) {
+            Some(stream) => {
+                stream.awaiting_answer = awaiting;
+                true
+            }
+            None => false,
+        },
+        Err(_) => false,
+    };
+    if updated {
+        state.broadcast_stream_throttled(cid);
     }
 }
 
@@ -162,26 +204,36 @@ pub(crate) async fn write_line(stdin: &SharedStdin, line: &str) -> Result<(), St
         .map_err(|e| format!("Không gửi được đáp án tới Claude: {e}"))
 }
 
-/// Nếu conversation đang có câu hỏi chờ đáp án, ghi `text` làm đáp án vào tiến trình đang chờ.
+/// Nếu luồng stream của conversation đang chạy và có câu hỏi chờ đáp án, ghi `text` làm đáp án
+/// vào tiến trình đang chờ.
 ///
-/// - `None`: không có câu hỏi chờ, người gọi tiếp tục như một lượt chat thường.
-/// - `Some(Ok(()))`: đã gửi đáp án; lượt hiện tại tiếp tục.
-/// - `Some(Err(..))`: tiến trình không nhận được đáp án (ví dụ đã thoát); người gọi báo lỗi.
-pub(crate) async fn try_answer(
-    state: &AppState,
-    cid: &str,
-    text: &str,
-) -> Option<Result<(), String>> {
-    let (stdin, pending) = take_pending(state, cid)?;
+/// - `true`: đã gửi đáp án vào luồng đang chạy; lượt hiện tại tiếp tục.
+/// - `false`: luồng đã dừng, không có câu hỏi chờ, hoặc tiến trình đã thoát (pipe đóng) —
+///   người gọi tiếp tục gửi như một lượt user send chat mới (`--resume`).
+pub(crate) async fn try_answer(state: &AppState, cid: &str, text: &str) -> bool {
+    // Chỉ khi người dùng phản hồi mới kiểm tra điều kiện luồng stream:
+    // nếu luồng đã dừng thì dọn kênh cũ và rơi xuống gửi lượt chat mới.
+    if !is_stream_running(state, cid) {
+        clear_channel(state, cid);
+        return false;
+    }
+    let Some((stdin, pending)) = take_pending(state, cid) else {
+        return false;
+    };
+    // Đã có đáp án: lượt tiếp tục, tắt cờ chờ đáp án ngay
+    set_awaiting_answer(state, cid, false);
     let questions = question_texts(&pending.input);
     let answers = answers_for(text, &questions);
     let line = answer_line(&pending.request_id, &pending.input, &answers);
     match write_line(&stdin, &line).await {
-        Ok(()) => Some(Ok(())),
+        Ok(()) => true,
         Err(e) => {
-            // Tiến trình đã chết: bỏ kênh để lần gửi sau mở lượt mới theo `--resume`
+            // Tiến trình đã thoát / luồng đã dừng: bỏ kênh và rơi xuống gửi lượt chat mới
+            eprintln!(
+                "[CLAUDE_CHANNEL] conv='{cid}' không ghi được đáp án vào luồng ({e}), chuyển sang gửi lượt chat mới"
+            );
             unregister(state, cid, &stdin);
-            Some(Err(e))
+            false
         }
     }
 }
@@ -254,5 +306,129 @@ mod tests {
         let v: Value = serde_json::from_str(line.trim()).unwrap();
         assert_eq!(v["response"]["response"]["behavior"], "deny");
         assert_eq!(v["response"]["response"]["message"], "không hỗ trợ");
+    }
+
+    fn test_state(cid: &str, is_running: bool) -> AppState {
+        let (_layer, io) = socketioxide::SocketIo::new_layer();
+        let state = AppState::new(io);
+        if let Ok(mut streams) = state.active_streams.lock() {
+            streams.insert(
+                cid.to_string(),
+                ChatTurnStreamState {
+                    conversation_id: cid.to_string(),
+                    project_path: String::new(),
+                    user_prompt: String::new(),
+                    streaming_text: String::new(),
+                    is_running,
+                    active_step_type: if is_running { "tool_use" } else { "stopped" }.to_string(),
+                    started_at: String::new(),
+                    error: String::new(),
+                    thinking_text: String::new(),
+                    thinking_tokens: 0,
+                    awaiting_answer: is_running,
+                    verification_url: String::new(),
+                },
+            );
+        }
+        state
+    }
+
+    #[tokio::test]
+    async fn try_answer_writes_control_response_when_stream_running() {
+        use tokio::io::AsyncReadExt;
+
+        let cid = "cid-running";
+        let state = test_state(cid, true);
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn cat");
+        let stdin: SharedStdin = Arc::new(tokio::sync::Mutex::new(child.stdin.take().unwrap()));
+        let mut stdout = child.stdout.take().unwrap();
+
+        register(&state, cid, &stdin);
+        set_pending(&state, cid, "req-10", &input());
+
+        let answered = try_answer(
+            &state,
+            cid,
+            "Trả lời câu hỏi:\n- Màu nào?: Xanh\n- Size?: S",
+        )
+        .await;
+        assert!(answered);
+
+        // Đóng stdin để `cat` kết thúc và đọc lại dòng control_response đã ghi
+        drop(stdin);
+        clear_channel(&state, cid);
+        let mut written = String::new();
+        stdout.read_to_string(&mut written).await.unwrap();
+        let _ = child.wait().await;
+
+        let v: Value = serde_json::from_str(written.trim()).expect("valid json");
+        assert_eq!(v["type"], "control_response");
+        assert_eq!(v["response"]["request_id"], "req-10");
+        assert_eq!(
+            v["response"]["response"]["updatedInput"]["answers"]["Màu nào?"],
+            "Xanh"
+        );
+        let awaiting = state
+            .active_streams
+            .lock()
+            .unwrap()
+            .get(cid)
+            .unwrap()
+            .awaiting_answer;
+        assert!(!awaiting);
+    }
+
+    #[tokio::test]
+    async fn try_answer_falls_back_when_stream_stopped() {
+        let cid = "cid-stopped";
+        let state = test_state(cid, false);
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn cat");
+        let stdin: SharedStdin = Arc::new(tokio::sync::Mutex::new(child.stdin.take().unwrap()));
+
+        register(&state, cid, &stdin);
+        set_pending(&state, cid, "req-11", &input());
+
+        let answered = try_answer(&state, cid, "Xanh").await;
+        assert!(
+            !answered,
+            "luồng đã dừng phải trả về false để gửi lượt chat mới"
+        );
+        assert!(
+            state.claude_channels.lock().unwrap().get(cid).is_none(),
+            "kênh cũ phải được dọn sạch"
+        );
+        drop(stdin);
+        let _ = child.wait().await;
+    }
+
+    #[tokio::test]
+    async fn try_answer_falls_back_when_process_already_exited() {
+        let cid = "cid-dead";
+        let state = test_state(cid, true);
+        let mut child = Command::new("true")
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("spawn true");
+        let stdin: SharedStdin = Arc::new(tokio::sync::Mutex::new(child.stdin.take().unwrap()));
+        // Đợi tiến trình thoát hẳn để pipe stdin bị đóng
+        let _ = child.wait().await;
+
+        register(&state, cid, &stdin);
+        set_pending(&state, cid, "req-12", &input());
+
+        let answered = try_answer(&state, cid, "Xanh").await;
+        assert!(
+            !answered,
+            "tiến trình đã chết phải rơi xuống gửi lượt chat mới"
+        );
+        assert!(state.claude_channels.lock().unwrap().get(cid).is_none());
     }
 }

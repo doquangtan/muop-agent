@@ -661,6 +661,8 @@ Server máy B kết nối tới server máy A để gửi lệnh tới agent đa
 | `GET /api/bridge/status` | | `{ url, connected, error }` |
 | `POST /api/bridge/peer` | `{ "url": "http://IP:8787" }` (rỗng để ngắt) | Trạng thái mới. Chỉ nhận `http://`. |
 | `POST /api/bridge/send` | Như `POST /api/chat/send` của A (`prompt`, `conversationId`, `projectPath`, `model`, `images`) | Ack của A (`ChatSendResponse`). Tự gắn `remoteProject` (xem mục 19.2); A mount `projectPath` của B về A và chạy agent trên đó. |
+| `POST /api/bridge/continue` | `{ "conversationId", "prompt", "projectPath", "model", "agentName", "images" }` | Gọi model trên máy A tiếp tục thực thi conversation đang có trên B: lần đầu tự chèn ngữ cảnh tóm tắt (và link `/api/session/share`), các lượt sau nối tiếp conversation liên kết trên A; phản hồi giữ `conversationId` là id cục bộ của B. |
+| `GET /api/bridge/attachment` | Query như `/api/chat/attachment` (`path` hoặc `cid`, `uuid`, `i`) | Proxy ảnh đính kèm của lượt chạy trên máy A. |
 | `POST /api/bridge/stop` | `{ "conversationId" }` | Ack của A (`chat:stop`). |
 | `POST /api/bridge/respond` | Như `POST /api/claude/respond` của A | Proxy phản hồi của A. |
 | `GET /api/bridge/meta` | | Proxy `GET /api/meta` của A: `availableModels`, `modelLabels`, `hostname`. Lỗi kết nối: 502. |
@@ -794,6 +796,16 @@ Mọi phản hồi là HTTP 200 với `ok`, `error` và các cờ: `needsPasswor
 Đóng gói zip không nén (stored), không có zip64; liên kết mềm bên trong thư mục bị bỏ qua. Các endpoint trên không có xác thực (LAN tin cậy), giống phần còn lại của server.
 
 Lúc khởi động, server thoát các kết nối ControlMaster còn sót (thư mục `muop-sftp-sess-*` trong thư mục tạm) và xóa thư mục đó.
+
+## 21. Job kiểm tra (verify) cho MCP
+
+Route mới, phục vụ tool MCP `verify_*` của máy này và cũng là đích khi project là điểm mount (máy phụ chuyển sang máy gốc). Lỗi nghiệp vụ nằm trong JSON `{ok:false, error}`, HTTP 200. Lệnh chạy không do client truyền vào: máy chủ suy ra từ manifest của project và từ chối nếu manifest khác git HEAD.
+
+- `POST /api/verify/start` `{projectPath}` → `{ok, jobId, steps:[{stage, dir, command, state, exitCode}]}`. Mã job có dạng `<địa chỉ máy gốc>#<id>` khi project là mount.
+- `GET /api/verify/status?id=<jobId>` → `{ok, jobId, state: running|passed|failed|cancelled, steps, startedAt, finishedAt, logTail}`. `logTail` là 200 dòng cuối.
+- `POST /api/verify/cancel` `{id}` → `{ok, cancelled, state}`.
+
+MCP (`muop-agent-server mcp`, stdio) là lớp bọc các route này cho Claude CLI; xem AGENTS.md mục 8.6u.
 
 ## Ghi chú
 

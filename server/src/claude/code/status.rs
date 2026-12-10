@@ -100,6 +100,8 @@ mod unfinished_turn_tests {
                 error: String::new(),
                 thinking_text: String::new(),
                 thinking_tokens: 0,
+                awaiting_answer: false,
+                verification_url: String::new(),
             },
         );
         m

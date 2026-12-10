@@ -10,11 +10,16 @@ import 'package:muop_agent/features/dashboard/presentation/widgets/chat_theme_pi
 import 'package:muop_agent/core/widgets/desktop_panel.dart';
 import 'package:muop_agent/core/widgets/glass_scaffold.dart';
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
+import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/core/widgets/liquid_glass.dart';
 import 'package:muop_agent/core/widgets/resizable_split.dart';
+import 'package:muop_agent/features/agy_auth/data/agy_verification_api.dart';
 import 'package:muop_agent/features/bridge/domain/bridge_entities.dart';
 import 'package:muop_agent/features/bridge/domain/bridge_repository.dart';
 import 'package:muop_agent/features/bridge/domain/peer_models.dart';
+import 'package:muop_agent/features/fsmount/domain/fsmount_entities.dart';
+import 'package:muop_agent/features/fsmount/domain/fsmount_repository.dart';
+import 'package:muop_agent/features/fsmount/presentation/mount_toggle_button.dart';
 import 'package:muop_agent/features/settings/presentation/settings_screen.dart';
 import 'package:muop_agent/features/chat/domain/chat_entities.dart';
 import 'package:muop_agent/features/chat/domain/chat_repository.dart';
@@ -23,6 +28,7 @@ import 'package:muop_agent/features/chat/domain/outgoing_message.dart';
 import 'package:muop_agent/features/chat/presentation/chat_canvas_view.dart';
 import 'package:muop_agent/features/connection/domain/connection_repository.dart';
 import 'package:muop_agent/features/docker/presentation/docker_screen.dart';
+import 'package:muop_agent/features/processes/presentation/process_screen.dart';
 import 'package:muop_agent/features/screen/presentation/screen_stream_screen.dart';
 import 'package:muop_agent/features/interactions/domain/interaction_entities.dart';
 import 'package:muop_agent/features/interactions/domain/interactions_repository.dart';
@@ -32,6 +38,7 @@ import 'package:muop_agent/features/agent_map/presentation/agent_map_screen.dart
 import 'package:muop_agent/features/projects/domain/project_entities.dart';
 import 'package:muop_agent/features/projects/domain/projects_repository.dart';
 import 'package:muop_agent/features/quota/domain/quota_entities.dart';
+import 'package:muop_agent/features/projects/presentation/explore_panel_screen.dart';
 import 'package:muop_agent/features/projects/presentation/project_git_history_sheet.dart';
 import 'package:muop_agent/features/projects/presentation/project_tree_explorer.dart';
 import 'package:muop_agent/features/sftp/presentation/download_progress.dart';
@@ -47,6 +54,7 @@ import 'package:muop_agent/features/ssh/presentation/ssh_hosts_screen.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:muop_agent/core/state/server_address_provider.dart';
 import 'package:muop_agent/core/state/setup_check_provider.dart';
+import 'package:muop_agent/core/state/split_tools_provider.dart';
 
 /// Màn gắn với server đang kết nối: đổi địa chỉ (provider toàn cục) thì dựng lại và tải lại dữ liệu
 class DashboardScreen extends ConsumerWidget {
@@ -102,7 +110,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
 
   /// Trang SSH / Docker / log đang mở trong vùng chính (desktop), xếp chồng lên màn hình chính
   final List<_PanelEntry> _panelPages = [];
-  int _panelSeq = 0;
+  SplitToolKind? _activePanelTool;
+  bool _isSplitCustomizerExpanded = false;
+  final GlobalKey _chatHostKey = GlobalKey();
+  final PanelHeaderNotifier _panelHeaderNotifier = PanelHeaderNotifier();
+  final ValueNotifier<ExploreTarget> _exploreTargetNotifier =
+      ValueNotifier<ExploreTarget>(const ExploreTarget(projectRoot: ''));
   final ChatRepository _chatRepo = AppDependencies.chat;
   final ConnectionRepository _connectionRepo = AppDependencies.connection;
   final InteractionsRepository _interactionsRepo = AppDependencies.interactions;
@@ -131,6 +144,15 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   final BridgeRepository _bridgeRepo = AppDependencies.bridge;
   StreamSubscription<BridgeEvent>? _bridgeEventSub;
   bool _peerConnected = false;
+  // Mount thủ công project (xem features/fsmount): mount trên máy này và trên máy phụ
+  final FsmountRepository _fsmountRepo = AppDependencies.fsmount;
+  StreamSubscription<void>? _fsmountSub;
+  List<MountEntry> _localMounts = const [];
+  List<MountEntry> _peerMounts = const [];
+  bool _localMountsLoaded = false;
+  bool _peerConfigured = false;
+  // Thao tác mount đang gửi, khóa theo `local:<đường dẫn>` hoặc `peer:<đường dẫn>`
+  final Set<String> _mountBusyKeys = {};
   String _peerHost = '';
   List<String> _peerModels = const [];
   Map<String, String> _peerLabels = const {};
@@ -167,9 +189,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   /// Rail hội thoại được ghim (mở rộng hẳn) trên desktop; mặc định hiện sidebar
   bool _showDesktopSidebar = true;
   bool _railHovered = false;
-
-  /// null = theo chiều rộng cửa sổ (từ 1200px mở explorer); true/false = người dùng chọn
-  bool? _explorerOverride;
 
   /// File đang mở ở vùng xem file bên trái của chế độ split
   String? _viewerFilePath;
@@ -262,9 +281,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     _scheduleResultSub?.cancel();
     _filesChangeSub?.cancel();
     _bridgeEventSub?.cancel();
+    _fsmountSub?.cancel();
     if (_currentConversationRoom != null) {
       _sessionsRepo.leaveConversation(_currentConversationRoom!);
     }
+    _panelHeaderNotifier.dispose();
+    _exploreTargetNotifier.dispose();
     super.dispose();
   }
 
@@ -346,7 +368,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
 
   Future<void> _refreshClaudeInteraction() async {
     final session = _activeSession;
-    if (session == null || session.source != 'claude-cli') {
+    final canHaveClaudePending =
+        session != null &&
+        (session.source == 'claude-cli' ||
+            (isPeerModel(_effectiveModel) &&
+                _sourceFromModel(_effectiveModel) == 'claude-cli'));
+    if (!canHaveClaudePending) {
       if (_pendingClaudeInteraction != null) {
         setState(() => _pendingClaudeInteraction = null);
       }
@@ -720,6 +747,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       _isLoading = false;
       _syncDefaultSelections();
     });
+    _syncExploreTarget();
     _refreshActiveInteractions();
     // Setup file changes listener và join conversation room
     _setupFileChangesListener();
@@ -854,6 +882,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     setState(() => _isLoading = true);
     _connectionRepo.connectSocket(_serverAddress);
     unawaited(_refreshQuota());
+    unawaited(_refreshLocalMounts());
     unawaited(_runSetupCheck());
     await _refreshSessions(silent: false);
   }
@@ -1007,10 +1036,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
         : _modelFromHistory(currentSess);
     if (remembered != null &&
         _availableModels.contains(remembered) &&
-        _sourceFromModel(remembered) == provider) {
+        (isPeerModel(remembered) || _sourceFromModel(remembered) == provider)) {
       _selectedModel = remembered;
     } else if (historyModel != null &&
-        _sourceFromModel(historyModel) == provider) {
+        (isPeerModel(historyModel) ||
+            _sourceFromModel(historyModel) == provider)) {
       _selectedModel = historyModel;
     } else {
       _selectedModel = _defaultModelFor(provider);
@@ -1087,6 +1117,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   }
 
   void _bindPeerStreams() {
+    _fsmountSub?.cancel();
+    _fsmountSub = _fsmountRepo.changes.listen((_) {
+      if (!mounted) return;
+      unawaited(_refreshLocalMounts());
+    });
     _bridgeEventSub = _bridgeRepo.watchEvents().listen((event) {
       if (!mounted) return;
       final data = event.data;
@@ -1096,6 +1131,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
           _onPeerStatus(BridgeStatus.fromJson(data));
         case 'bridge:session:update':
           _handlePeerSession(data);
+        case 'bridge:fsmount:update':
+          unawaited(_refreshPeerMounts());
       }
     });
   }
@@ -1111,9 +1148,119 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     final wasConnected = _peerConnected;
     setState(() {
       _peerConnected = status.connected;
+      _peerConfigured = status.url.isNotEmpty;
     });
-    // Vừa kết nối (hoặc kết nối lại): lấy lại model và danh sách conversation của máy phụ
-    if (status.connected && !wasConnected) unawaited(_loadPeerData());
+    // Vừa kết nối (hoặc kết nối lại): lấy lại model, conversation và mount của máy phụ
+    if (status.connected && !wasConnected) {
+      unawaited(_loadPeerData());
+      unawaited(_refreshPeerMounts());
+    }
+  }
+
+  /// Đọc danh sách mount trên máy đang kết nối. Không polling: làm mới khi có sự kiện hoặc sau thao tác.
+  Future<void> _refreshLocalMounts() async {
+    final res = await _fsmountRepo.listLocal(_serverAddress);
+    if (!mounted || !res.ok) return;
+    setState(() {
+      _localMounts = res.mounts;
+      _localMountsLoaded = true;
+    });
+  }
+
+  /// Đọc danh sách mount trên máy phụ (chỉ khi đang kết nối)
+  Future<void> _refreshPeerMounts() async {
+    if (!_peerConnected) return;
+    final res = await _fsmountRepo.listPeer(_serverAddress);
+    if (!mounted || !res.ok) return;
+    setState(() {
+      _peerMounts = res.mounts;
+    });
+  }
+
+  Future<void> _refreshMounts() async {
+    await Future.wait([_refreshLocalMounts(), _refreshPeerMounts()]);
+  }
+
+  /// Bấm icon mount của project. Máy chính (`peer: true`): mount lên máy phụ nếu chưa gắn, gỡ nếu đang gắn.
+  /// Máy phụ (`peer: false`, project mount trên máy này): chỉ gỡ khi đang gắn, không tự mount.
+  /// Icon chỉ đổi khi máy chủ xác nhận, sau đó đọc lại danh sách để đối soát.
+  Future<void> _toggleProjectMount(
+    ProjectWorkspace project, {
+    required bool peer,
+  }) async {
+    final key = '${peer ? 'peer' : 'local'}:${project.path}';
+    if (_mountBusyKeys.contains(key)) return;
+    final MountAction action;
+    if (peer) {
+      final entry = findMountForProject(_peerMounts, project.path);
+      action = mountActionFor(mountStateOf(entry));
+    } else {
+      final entry = findMountAt(_localMounts, project.path);
+      final localAction = localMountToggleAction(mountStateOf(entry));
+      if (localAction == null) return; // chưa gắn: máy phụ không tự mount
+      action = localAction;
+    }
+    setState(() => _mountBusyKeys.add(key));
+    final MountActionResult res;
+    if (peer) {
+      res = action == MountAction.mount
+          ? await _fsmountRepo.mountPeer(_serverAddress,
+              projectPath: project.path)
+          : await _fsmountRepo.unmountPeer(_serverAddress,
+              projectPath: project.path);
+    } else {
+      res = await _fsmountRepo.unmountLocal(_serverAddress,
+          mountPoint: project.path);
+    }
+    if (!mounted) return;
+    setState(() => _mountBusyKeys.remove(key));
+    if (!res.ok) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(
+          content: Text(
+            action == MountAction.mount
+                ? 'Không mount được: ${res.error}'
+                : 'Không gỡ được mount: ${res.error}',
+          ),
+          backgroundColor: context.scheme.error,
+        ),
+      );
+    } else if (!peer) {
+      // Mount trên máy này đổi: đồng bộ lại danh sách project (khóa khung chat theo trạng thái mount)
+      _sessionsRepo.requestSync();
+    }
+    await _refreshMounts();
+  }
+
+  /// Icon mount của một hàng project. Project mount trên máy này: chỉ gỡ khi đang gắn. Project thường:
+  /// mount / gỡ lên máy phụ qua cầu nối, khi máy phụ đang kết nối (không cần đã tải được danh sách).
+  Widget? _buildMountToggle(ProjectWorkspace project) {
+    if (project.isMount) {
+      final MountState state = _localMountsLoaded
+          ? mountStateOf(findMountAt(_localMounts, project.path))
+          : (project.mountLive ? MountState.mounted : MountState.unmounted);
+      final action = localMountToggleAction(state);
+      return MountToggleButton(
+        state: state,
+        busy: _mountBusyKeys.contains('local:${project.path}'),
+        enabled: action != null,
+        disabledReason:
+            'Chỉ máy chính mount project lên đây. Ở đây chỉ gỡ khi đang gắn.',
+        onPressed: () => unawaited(_toggleProjectMount(project, peer: false)),
+      );
+    }
+    if (!_peerConfigured) return null;
+    final MountState state = mountStateOf(
+      findMountForProject(_peerMounts, project.path),
+    );
+    final enabled = peerMountToggleEnabled(peerConnected: _peerConnected);
+    return MountToggleButton(
+      state: state,
+      busy: _mountBusyKeys.contains('peer:${project.path}'),
+      enabled: enabled,
+      disabledReason: 'Máy phụ chưa kết nối',
+      onPressed: () => unawaited(_toggleProjectMount(project, peer: true)),
+    );
   }
 
   /// Model và conversation của máy phụ. Khi mất kết nối thì giữ dữ liệu đã có để chọn lại được.
@@ -1171,6 +1318,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       _sessions = next;
       _syncDefaultSelections();
     });
+    _syncExploreTarget();
   }
 
   /// `bridge:session:update` hoặc chi tiết conversation máy phụ
@@ -1183,6 +1331,88 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     final json = await _bridgeRepo.fetchPeerSession(_serverAddress, id: cid);
     if (!mounted || json == null) return;
     _handlePeerSession(json);
+  }
+
+  /// Lượt gửi tới model máy phụ có tiếp tục một conversation của máy chính không (qua cầu nối)
+  bool _isContinuingOnPeer(String model, String conversationId) =>
+      isPeerModel(model) &&
+      conversationId.isNotEmpty &&
+      !_peerSessionIds.contains(conversationId);
+
+  /// Gửi một lượt tới đúng đích theo model, dùng chung cho gửi mới và gửi lại tin lỗi:
+  /// máy chính, tiếp tục conversation máy chính trên máy phụ, hoặc conversation trên máy phụ.
+  Future<ChatSendResult> _dispatchPrompt({
+    required String prompt,
+    required String projectPath,
+    required String conversationId,
+    required String model,
+    required List<ChatImageAttachment> images,
+    required String agentName,
+    required String clientMessageId,
+  }) {
+    if (!isPeerModel(model)) {
+      return _chatRepo.sendRemoteChatPrompt(
+        address: _serverAddress,
+        prompt: prompt,
+        projectPath: projectPath,
+        conversationId: conversationId,
+        agentName: agentName,
+        model: model,
+        images: images,
+        clientMessageId: clientMessageId,
+      );
+    }
+    if (_isContinuingOnPeer(model, conversationId)) {
+      return _continueOnPeer(
+        prompt: prompt,
+        projectPath: projectPath,
+        conversationId: conversationId,
+        model: model,
+        images: images,
+        agentName: agentName,
+      );
+    }
+    return _sendToPeer(
+      prompt: prompt,
+      projectPath: projectPath,
+      conversationId: conversationId,
+      model: model,
+      images: images,
+    );
+  }
+
+  /// Gọi model trên máy phụ để tiếp tục thực thi một conversation đang có trên máy chính (qua cầu nối).
+  Future<ChatSendResult> _continueOnPeer({
+    required String prompt,
+    required String projectPath,
+    required String conversationId,
+    required String model,
+    required List<ChatImageAttachment> images,
+    required String agentName,
+  }) async {
+    final res = await _bridgeRepo.continueConversation(
+      _serverAddress,
+      conversationId: conversationId,
+      prompt: prompt,
+      projectPath: projectPath,
+      model: remoteModelId(model),
+      agentName: agentName,
+      images: [for (final image in images) image.toJson()],
+    );
+    if (!res.ok) {
+      return ChatSendResult(
+        ok: false,
+        conversationId: '',
+        projectPath: projectPath,
+        error: res.error.isEmpty ? 'Máy phụ không nhận được lệnh' : res.error,
+      );
+    }
+    return ChatSendResult(
+      ok: true,
+      conversationId: conversationId,
+      projectPath: projectPath,
+      source: res.source,
+    );
   }
 
   /// Gửi lượt chat tới máy phụ qua cầu nối (prompt gửi nguyên văn).
@@ -1278,63 +1508,54 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     final effectiveModel = (model != null && model.isNotEmpty)
         ? model
         : _sendModel;
-    final isPeer = isPeerModel(effectiveModel);
-    // Tin nhắn hiện ngay trên khung chat (đang gửi) trước khi máy chủ trả lời. Máy phụ chưa hỗ trợ mã tin nhắn nên không dùng.
-    final outgoing = isPeer
-        ? null
-        : OutgoingMessage(
-            id: newOutgoingId(),
-            text: promptText,
-            images: images,
-            targetKey: optKey,
-            projectPath: targetProjectPath,
-            model: effectiveModel,
-            agentName: _selectedAgent,
-            baselineCount: countMatchingUserSteps(
-              promptText,
-              _activeSession?.steps ?? const [],
-            ),
-            createdAt: DateTime.now(),
-          );
+    // Tin nhắn hiện ngay trên khung chat (đang gửi) trước khi máy chủ trả lời. Máy chính và máy phụ
+    // dùng cùng cách này: chỉ đổi trạng thái khi máy chủ xác nhận (xem _settleOutgoing).
+    final outgoing = OutgoingMessage(
+      id: newOutgoingId(),
+      text: promptText,
+      images: images,
+      targetKey: optKey,
+      projectPath: targetProjectPath,
+      model: effectiveModel,
+      agentName: _selectedAgent,
+      baselineCount: countMatchingUserSteps(
+        promptText,
+        _activeSession?.steps ?? const [],
+      ),
+      createdAt: DateTime.now(),
+    );
     setState(() {
       _isSendingPrompt = true;
       if (!runningNow) {
         _activeStreams = {..._activeStreams, optKey: optState};
       }
-      if (outgoing != null) {
-        _addOutgoing(outgoing);
-      }
+      _addOutgoing(outgoing);
     });
 
-    final result = isPeer
-        ? await _sendToPeer(
-            prompt: promptText,
-            projectPath: targetProjectPath,
-            conversationId: targetConvId,
-            model: effectiveModel,
-            images: images,
-          )
-        : await _chatRepo.sendRemoteChatPrompt(
-            address: _serverAddress,
-            prompt: promptText,
-            projectPath: targetProjectPath,
-            conversationId: targetConvId,
-            agentName: _selectedAgent,
-            model: effectiveModel,
-            images: images,
-            clientMessageId: outgoing?.id,
-          );
+    final isContinuingLocalOnPeer = _isContinuingOnPeer(
+      effectiveModel,
+      targetConvId,
+    );
+    final result = await _dispatchPrompt(
+      prompt: promptText,
+      projectPath: targetProjectPath,
+      conversationId: targetConvId,
+      model: effectiveModel,
+      images: images,
+      agentName: _selectedAgent,
+      clientMessageId: outgoing.id,
+    );
 
     if (!mounted) return;
     setState(() => _isSendingPrompt = false);
-    if (outgoing != null) {
-      _settleOutgoing(outgoing, result);
-    }
+    _settleOutgoing(outgoing, result);
 
     if (result.ok) {
       setState(() {
         _isNewConversationMode = false;
-        if (result.conversationId.isNotEmpty && result.source.isNotEmpty) {
+        if (result.conversationId.isNotEmpty &&
+            result.source.isNotEmpty &&
+            !isContinuingLocalOnPeer) {
           _sourceByConversation[result.conversationId] = result.source;
         }
         if (result.conversationId.isNotEmpty) {
@@ -1359,6 +1580,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
         }
       });
       _sessionsRepo.requestSync();
+      if (isContinuingLocalOnPeer) {
+        unawaited(_refreshRetryState(conversationId: targetConvId));
+      }
     } else {
       setState(() {
         final currentOpt = _activeStreams[optKey] ?? optState;
@@ -1453,14 +1677,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     final convId = failed.conversationId.isNotEmpty
         ? failed.conversationId
         : (failed.targetKey == 'pending_optimistic' ? '' : failed.targetKey);
-    final result = await _chatRepo.sendRemoteChatPrompt(
-      address: _serverAddress,
+    final result = await _dispatchPrompt(
       prompt: failed.text,
       projectPath: failed.projectPath,
       conversationId: convId,
-      agentName: failed.agentName,
       model: failed.model,
       images: failed.images,
+      agentName: failed.agentName,
       clientMessageId: failed.id,
     );
     if (!mounted) return;
@@ -1917,6 +2140,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     );
   }
 
+  Future<List<CustomAgentSpec>?> _handleFetchMcpTools() {
+    return _projectsRepo.fetchMcpTools(address: _serverAddress);
+  }
+
   Future<bool?> _handleLoadOlderHistory() async {
     final active = _activeSession;
     // Đợi nạp xong chi tiết ban đầu thay vì gửi beforeStep=null và khóa nhầm phân trang
@@ -2041,7 +2268,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   }
 
   void _startNewConversationInProject(ProjectWorkspace? project) {
-    _closePanelPages();
+    _closeNonSplitPanelPages();
     setState(() {
       _isNewConversationMode = true;
       _selectedSessionId = null;
@@ -2049,6 +2276,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
         _activeChatProject = project;
       }
     });
+    _syncExploreTarget();
   }
 
   void _openServerFileBrowser({int initialTab = 0}) {
@@ -2525,13 +2753,16 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   /// rỗng ở màn chung (chưa chọn cuộc chat).
   String get _quotaScope {
     if (!_isNewConversationMode && _activeSession == null) return '';
-    final provider = _activeSource == 'claude-cli'
+    // Model máy phụ: quota lấy từ máy phụ theo provider của chính model máy phụ đó
+    if (isPeerModel(_effectiveModel)) {
+      final peerProvider = _sourceFromModel(_effectiveModel) == 'claude-cli'
+          ? kQuotaProviderClaude
+          : kQuotaProviderAgy;
+      return '$kPeerQuotaScopePrefix$peerProvider';
+    }
+    return _activeSource == 'claude-cli'
         ? kQuotaProviderClaude
         : kQuotaProviderAgy;
-    // Model máy phụ: quota lấy từ máy phụ, không dùng quota máy này
-    return isPeerModel(_effectiveModel)
-        ? '$kPeerQuotaScopePrefix$provider'
-        : provider;
   }
 
   /// Lấy quota đúng cho màn đang mở: chat Claude → `/api/quota/claude`, chat agy → `/api/quota/agy`,
@@ -2597,6 +2828,21 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     }
   }
 
+  /// Kiểm tra lại trạng thái xác minh tài khoản agy sau khi người dùng mở link xác minh trên trình duyệt.
+  /// Đối soát lại quota từ máy chủ để chắc chắn giao diện khớp trạng thái thật (không chỉ dựa vào socket).
+  Future<AgyVerificationRecheckResult> _recheckAgyVerification() async {
+    final res = await recheckAgyVerification(_serverAddress);
+    if (!mounted) return res;
+    if (res.ok && res.verified) {
+      setState(() {
+        _activeStreams = Map<String, ChatTurnStreamState>.from(_activeStreams)
+          ..removeWhere((_, s) => !s.isRunning && s.needsVerification);
+      });
+    }
+    await _refreshQuota();
+    return res;
+  }
+
   /// Đổi màn (chọn cuộc chat, cuộc chat mới, đổi provider) thì tải lại quota đúng phạm vi.
   /// Gọi trong build vì nhiều chỗ đổi session; việc tải được đẩy sang sau khung hình.
   void _ensureQuotaForScope() {
@@ -2644,11 +2890,24 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
               ),
             );
     } else {
+      final splitTools = ref.watch(splitToolsProvider);
+      final activeTool = _panelPages.isEmpty ? null : _activePanelTool;
+      final bool? panelSplitEnabled = activeTool == null
+          ? null
+          : splitTools.isEnabled(activeTool);
       scaffoldBody = PanelScope(
         open: _openPanel,
         close: _closeTopPanel,
+        splitEnabled: panelSplitEnabled,
+        sharedHeader: panelSplitEnabled == true,
+        headerNotifier: _panelHeaderNotifier,
+        onSplitChanged: activeTool == null
+            ? null
+            : (enabled) => ref
+                .read(splitToolsProvider.notifier)
+                .setToolEnabled(activeTool, enabled),
         child: SafeArea(
-          child: _buildDesktopLayout(context, activeSession, width),
+          child: _buildDesktopLayout(context, activeSession, width, splitTools),
         ),
       );
     }
@@ -2674,21 +2933,33 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     );
   }
 
-  /// Mở SSH / Docker từ sidebar. Desktop: vào vùng chính bên phải. Mobile: push full-screen.
+  /// Mở SSH / Docker / Tiến trình / Màn hình từ sidebar.
+  /// Desktop: vào vùng chính bên phải (chia đôi với chat nếu bật tuỳ biến). Mobile: push full-screen.
   /// Không dùng [openPanelPage] ở đây vì context của State nằm phía trên [PanelScope].
-  Future<void> _openFromSidebar(BuildContext context, Widget page) {
+  Future<void> _openFromSidebar(
+    BuildContext context,
+    Widget page, {
+    SplitToolKind? tool,
+  }) {
     final desktop = MediaQuery.sizeOf(context).width >= 760;
-    if (desktop) return _showPanel(page, replace: true);
+    if (desktop) return _showPanel(page, replace: true, tool: tool);
     return Navigator.of(context)
         .push(MaterialPageRoute<void>(builder: (_) => page));
   }
 
   /// Mount một trang vào vùng chính desktop (không push route). [replace]: thay toàn bộ trang panel
   /// đang mở (bấm sidebar); không thì xếp thêm lên trên (trang mở từ trong một panel).
-  Future<void> _showPanel(Widget page, {required bool replace}) {
-    final entry = _PanelEntry(ValueKey('panel-${_panelSeq++}'), page);
+  Future<void> _showPanel(
+    Widget page, {
+    required bool replace,
+    SplitToolKind? tool,
+  }) {
+    final entry = _PanelEntry(GlobalKey(), page);
     setState(() {
-      if (replace) _completeAndClearPanels();
+      if (replace) {
+        _completeAndClearPanels();
+        _activePanelTool = tool;
+      }
       _panelPages.add(entry);
     });
     return entry.done.future;
@@ -2702,6 +2973,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     if (_panelPages.isEmpty) return;
     final entry = _panelPages.removeLast();
     if (!entry.done.isCompleted) entry.done.complete();
+    if (_panelPages.isEmpty) _activePanelTool = null;
     setState(() {});
   }
 
@@ -2710,33 +2982,86 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       if (!e.done.isCompleted) e.done.complete();
     }
     _panelPages.clear();
+    _activePanelTool = null;
   }
 
-  /// Quay về màn hình chính (explorer + chat): đóng mọi trang panel đang mở.
+  bool get _isSplitPanelOpen {
+    if (_panelPages.isEmpty || _activePanelTool == null) return false;
+    return ref.read(splitToolsProvider).isEnabled(_activePanelTool!);
+  }
+
+  /// Chỉ đóng panel đang mở nếu nó KHÔNG ở chế độ chia đôi (vd Cài đặt, hoặc panel toàn màn hình).
+  /// Khi đang chia đôi với chat, bấm chọn conversation vẫn giữ nguyên màn hình chia đôi.
+  void _closeNonSplitPanelPages() {
+    if (_isSplitPanelOpen) return;
+    _closePanelPages();
+  }
+
+  void _syncExploreTarget() {
+    final session = _activeSession;
+    final projectRoot =
+        _activeChatProject?.path ?? session?.projectPath ?? '';
+    final projectName =
+        _activeChatProject?.name ?? session?.projectName ?? '';
+    _exploreTargetNotifier.value = ExploreTarget(
+      projectRoot: projectRoot,
+      projectName: projectName,
+      fileStatuses: _explorerFileStatuses(session),
+    );
+  }
+
+  /// Quay về màn hình chính: đóng mọi trang panel đang mở.
   void _closePanelPages() {
     if (_panelPages.isEmpty) return;
     setState(_completeAndClearPanels);
   }
 
-  /// Vùng content desktop: chat luôn được giữ trong cây (Offstage) để không mất nháp/vị trí cuộn;
-  /// trang panel đang chọn được mount đè lên, không push route.
-  /// `Offstage` không tắt animation, nên chat bị che còn được bọc `TickerMode(enabled: false)`:
-  /// spinner, robot và gõ chữ trong đó tạm dừng (không dựng lại, không buộc frame).
-  Widget _buildPanelStack({required Widget chat}) {
+  /// Vùng content desktop:
+  /// - Không có panel: hiện chat (hoặc split FileViewer | Chat).
+  /// - Có panel và bật chia đôi: hiện split Panel | Chat bằng [ResizableSplitView].
+  /// - Có panel và không chia đôi: giữ chat ở [Offstage] + [TickerMode(enabled: false)] để không
+  ///   mất nháp/cuộn, đồng thời không tốn frame khi bị che, rồi mount panel toàn vùng phía trên.
+  /// Nhờ [_chatHostKey] và `top.key` là [GlobalKey], việc bật/tắt checkbox chia đôi không làm mất state.
+  Widget _buildDesktopContent({
+    required Widget chat,
+    required bool viewerOpen,
+    required bool panelSplit,
+  }) {
     final top = _panelPages.isEmpty ? null : _panelPages.last;
-    return Stack(
-      children: [
-        Positioned.fill(
-          child: TickerMode(
-            enabled: top == null,
-            child: Offstage(offstage: top != null, child: chat),
+    if (top != null && !panelSplit) {
+      return Stack(
+        children: [
+          Positioned.fill(
+            child: TickerMode(
+              enabled: false,
+              child: Offstage(offstage: true, child: chat),
+            ),
           ),
-        ),
-        if (top != null)
           Positioned.fill(
             child: KeyedSubtree(key: top.key, child: top.page),
           ),
-      ],
+        ],
+      );
+    }
+
+    final Widget? leftPane = panelSplit && top != null
+        ? KeyedSubtree(key: top.key, child: top.page)
+        : (viewerOpen
+              ? FileDiffAndContentPane(
+                  key: ValueKey(_viewerFilePath),
+                  serverAddress: _serverAddress,
+                  filePath: _viewerFilePath!,
+                  onDownloadFile: _downloadFileDirectly,
+                  onClose: () => setState(() => _viewerFilePath = null),
+                )
+              : null);
+
+    return ResizableSplitView(
+      showLeft: leftPane != null,
+      minLeftWidth: panelSplit ? 300 : 280,
+      minRightWidth: panelSplit ? 360 : 420,
+      left: leftPane ?? const SizedBox.shrink(),
+      right: chat,
     );
   }
 
@@ -2762,33 +3087,28 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     BuildContext context,
     ConversationSession? activeSession,
     double width,
+    SplitToolsConfig splitTools,
   ) {
-    final colorScheme = Theme.of(context).colorScheme;
-    // Khi đang mở trang SSH/Docker/log, vùng bên phải thuộc về trang đó: ẩn cây thư mục
-    final showExplorer =
-        _panelPages.isEmpty && (_explorerOverride ?? width >= 1200);
-    final viewerOpen = _viewerFilePath != null;
-    final projectRoot =
-        _activeChatProject?.path ?? activeSession?.projectPath ?? '';
-    final useFloatingHeader =
-        _panelPages.isEmpty &&
-        !viewerOpen &&
+    final panelOpen = _panelPages.isNotEmpty;
+    final panelSplit =
+        panelOpen &&
+        _activePanelTool != null &&
+        splitTools.isEnabled(_activePanelTool!);
+    final viewerOpen = !panelOpen && _viewerFilePath != null;
+    final canUseChatFloatingHeader =
         !(_isLoading && activeSession == null && !_isNewConversationMode) &&
         (_isRemoteConnected || _isSocketLive || activeSession != null);
+    final useFloatingHeader =
+        !panelOpen && !viewerOpen && canUseChatFloatingHeader;
 
     const double outerMargin = 12.0;
     const double sidebarWidth = 280.0;
-    const double explorerWidth = 240.0;
-    const double panelGap = 10.0;
     final double sidebarLeftExtent =
         outerMargin +
         (_showDesktopSidebar
             ? sidebarWidth
             : DesktopConversationRail.collapsedWidth);
-    final double explorerLeft = sidebarLeftExtent + panelGap;
-    final double leftOverlayWidth = showExplorer
-        ? explorerLeft + explorerWidth + 6.0
-        : sidebarLeftExtent + 6.0;
+    final double leftOverlayWidth = sidebarLeftExtent + 6.0;
 
     final railConversations = [
       for (final s in _filteredSessions)
@@ -2818,26 +3138,19 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
               context,
               activeSession,
               isMobile: false,
-              hideHeader: useFloatingHeader || _panelPages.isNotEmpty,
-              // Header chat giữ nguyên ở trên khi mở panel/split viewer; khi ở màn chat thuần thì dùng header nổi Liquid Glass
-              content: _buildPanelStack(
-                chat: ResizableSplitView(
-                  showLeft: viewerOpen,
-                  left: viewerOpen
-                      ? FileDiffAndContentPane(
-                          key: ValueKey(_viewerFilePath),
-                          serverAddress: _serverAddress,
-                          filePath: _viewerFilePath!,
-                          onDownloadFile: _downloadFileDirectly,
-                          onClose: () => setState(() => _viewerFilePath = null),
-                        )
-                      : const SizedBox.shrink(),
-                  right: _buildChatArea(
+              hideHeader: useFloatingHeader || (panelOpen && !panelSplit),
+              panelSplit: panelSplit,
+              activeTool: _activePanelTool,
+              // Header chat chỉ dùng header nổi khi ở màn chat thuần; khi chia đôi dùng chung 1 AppBar ở trên.
+              content: _buildDesktopContent(
+                viewerOpen: viewerOpen,
+                panelSplit: panelSplit,
+                chat: KeyedSubtree(
+                  key: _chatHostKey,
+                  child: _buildChatArea(
                     context,
                     activeSession,
-                    desktopLeftInset: useFloatingHeader
-                        ? leftOverlayWidth
-                        : 0.0,
+                    desktopLeftInset: useFloatingHeader ? leftOverlayWidth : 0.0,
                     floatingHeader: useFloatingHeader
                         ? _buildFloatingGlassTopHeader(
                             context,
@@ -2894,40 +3207,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                   ),
           ),
         ),
-        // Explorer cây thư mục nổi Liquid Glass cạnh Sidebar/Rail
-        if (showExplorer)
-          Positioned(
-            top: outerMargin,
-            bottom: outerMargin,
-            left: explorerLeft,
-            width: explorerWidth,
-            child: _buildFloatingDesktopGlassPanel(
-              key: const Key('desktop-floating-explorer'),
-              context: context,
-              child: projectRoot.isEmpty
-                  ? Center(
-                      child: Padding(
-                        padding: const EdgeInsets.all(16),
-                        child: Text(
-                          'Chọn một project để xem cây thư mục',
-                          textAlign: TextAlign.center,
-                          style: Theme.of(context).textTheme.bodySmall
-                              ?.copyWith(color: colorScheme.onSurfaceVariant),
-                        ),
-                      ),
-                    )
-                  : ProjectTreeExplorer(
-                      serverAddress: _serverAddress,
-                      rootPath: projectRoot,
-                      selectedFilePath: _viewerFilePath,
-                      fileStatuses: _explorerFileStatuses(activeSession),
-                      onOpenFile: (path) =>
-                          setState(() => _viewerFilePath = path),
-                      onCollapse: () =>
-                          setState(() => _explorerOverride = false),
-                    ),
-            ),
-          ),
         // Rail mở rộng khi hover: nổi lên trên cùng, không đẩy nội dung
         if (_railHovered && !_showDesktopSidebar)
           Positioned(
@@ -2967,7 +3246,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
 
   /// Chọn một conversation từ rail (giống thao tác trong sidebar)
   void _selectConversation(ConversationSession session) {
-    _closePanelPages();
+    _closeNonSplitPanelPages();
     final matchedProj = _projects.firstWhere(
       (p) => p.name == session.projectName,
       orElse: () => ProjectWorkspace(
@@ -2984,6 +3263,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       _activeChatProject = matchedProj;
       _syncDefaultSelections();
     });
+    _syncExploreTarget();
     _refreshActiveInteractions();
     if (session.steps.isEmpty) {
       _loadFullSessionDetail(session.id);
@@ -2997,6 +3277,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     required bool isMobile,
     required Widget content,
     bool hideHeader = false,
+    bool panelSplit = false,
+    SplitToolKind? activeTool,
   }) {
     if (hideHeader) {
       return RepaintBoundary(child: content);
@@ -3004,9 +3286,182 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     return RepaintBoundary(
       child: Column(
         children: [
-          _buildMinimalTopHeader(context, activeSession, isMobile: isMobile),
+          _buildMinimalTopHeader(
+            context,
+            activeSession,
+            isMobile: isMobile,
+            panelSplit: panelSplit,
+            activeTool: activeTool,
+          ),
           if (_pendingAIQuestions.isNotEmpty) _buildAIQuestionBanner(context),
           Expanded(child: content),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildHeaderMoreMenuButton(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    return PopupMenuButton<String>(
+      tooltip: 'Tùy chọn & Công cụ',
+      padding: EdgeInsets.zero,
+      constraints: const BoxConstraints(minWidth: 42, minHeight: 42),
+      icon: Icon(
+        Icons.more_vert_rounded,
+        size: 20,
+        color: colorScheme.onSurface,
+      ),
+      onSelected: (value) {
+        switch (value) {
+          case 'new':
+            _startNewConversationInProject(_activeChatProject);
+            break;
+          case 'agent_map':
+            _openAgentMapScreen();
+            break;
+          case 'sftp':
+            _openServerFileBrowser(initialTab: 0);
+            break;
+          case 'git':
+            _openActiveGitHistory();
+            break;
+          case 'theme':
+            widget.onToggleTheme();
+            break;
+          case 'palette':
+            _showThemeColorPicker(context);
+            break;
+          case 'settings':
+            _openSettings();
+            break;
+        }
+      },
+      itemBuilder: (ctx) => [
+        const PopupMenuItem(
+          value: 'new',
+          child: ListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            leading: Icon(Icons.add_rounded, size: 19),
+            title: Text('Cuộc hội thoại mới'),
+          ),
+        ),
+        const PopupMenuItem(
+          value: 'agent_map',
+          child: ListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            leading: Icon(Icons.hub_outlined, size: 19),
+            title: Text('Agent map'),
+          ),
+        ),
+        const PopupMenuItem(
+          value: 'sftp',
+          child: ListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            leading: Icon(Icons.folder_special_outlined, size: 19),
+            title: Text('Duyệt SFTP Server'),
+          ),
+        ),
+        const PopupMenuItem(
+          value: 'git',
+          child: ListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            leading: Icon(Icons.account_tree_outlined, size: 19),
+            title: Text('Git Tree & History'),
+          ),
+        ),
+        const PopupMenuDivider(),
+        PopupMenuItem(
+          value: 'theme',
+          child: ListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            leading: Icon(
+              widget.isDarkMode
+                  ? Icons.light_mode_outlined
+                  : Icons.dark_mode_outlined,
+              size: 19,
+            ),
+            title: Text(widget.isDarkMode ? 'Chế độ Sáng' : 'Chế độ Tối'),
+          ),
+        ),
+        PopupMenuItem(
+          value: 'palette',
+          child: ListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            leading: Icon(
+              Icons.palette_outlined,
+              size: 19,
+              color: colorScheme.primary,
+            ),
+            title: const Text('Giao diện & Hình nền'),
+          ),
+        ),
+        const PopupMenuItem(
+          value: 'settings',
+          child: ListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            leading: Icon(Icons.settings_outlined, size: 19),
+            title: Text('Cài đặt Server'),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildHeaderQuickActionsRow(BuildContext context) {
+    return SizedBox(
+      height: 42,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const SizedBox(width: 4),
+          IconButton(
+            tooltip: 'New Conversation',
+            visualDensity: VisualDensity.compact,
+            onPressed: () =>
+                _startNewConversationInProject(_activeChatProject),
+            icon: const Icon(Icons.add_rounded, size: 20),
+          ),
+          IconButton(
+            tooltip: 'Duyệt SFTP & Tải File từ Rust Server',
+            visualDensity: VisualDensity.compact,
+            onPressed: () => _openServerFileBrowser(initialTab: 0),
+            icon: const Icon(Icons.folder_special_outlined, size: 18),
+          ),
+          IconButton(
+            tooltip: 'Xem Git Tree & Lịch sử Commit',
+            visualDensity: VisualDensity.compact,
+            onPressed: _openActiveGitHistory,
+            icon: const Icon(Icons.account_tree_outlined, size: 18),
+          ),
+          IconButton(
+            tooltip: 'Giao diện & Hình nền',
+            visualDensity: VisualDensity.compact,
+            onPressed: () => _showThemeColorPicker(context),
+            icon: Icon(
+              Icons.palette_outlined,
+              size: 18,
+              color: context.scheme.primary,
+            ),
+          ),
+          IconButton(
+            tooltip: 'Đổi giao diện Sáng/Tối',
+            visualDensity: VisualDensity.compact,
+            onPressed: widget.onToggleTheme,
+            icon: Icon(
+              widget.isDarkMode
+                  ? Icons.light_mode_outlined
+                  : Icons.dark_mode_outlined,
+              size: 18,
+            ),
+          ),
+          const SizedBox(width: 4),
         ],
       ),
     );
@@ -3140,176 +3595,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       ),
     );
 
-    final Widget rightPill;
-    if (isMobile) {
-      rightPill = LiquidGlassPill(
+    Widget buildRightPill({required bool compact}) {
+      return LiquidGlassPill(
         cornerRadius: 21,
         shadowBlur: 10,
-        child: PopupMenuButton<String>(
-          tooltip: 'Tùy chọn & Công cụ',
-          padding: EdgeInsets.zero,
-          constraints: const BoxConstraints(minWidth: 42, minHeight: 42),
-          icon: Icon(
-            Icons.more_vert_rounded,
-            size: 20,
-            color: colorScheme.onSurface,
-          ),
-          onSelected: (value) {
-            switch (value) {
-              case 'new':
-                _startNewConversationInProject(_activeChatProject);
-                break;
-              case 'agent_map':
-                _openAgentMapScreen();
-                break;
-              case 'sftp':
-                _openServerFileBrowser(initialTab: 0);
-                break;
-              case 'git':
-                _openActiveGitHistory();
-                break;
-              case 'theme':
-                widget.onToggleTheme();
-                break;
-              case 'palette':
-                _showThemeColorPicker(context);
-                break;
-              case 'settings':
-                _openSettings();
-                break;
-            }
-          },
-          itemBuilder: (ctx) => [
-            const PopupMenuItem(
-              value: 'new',
-              child: ListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                leading: Icon(Icons.add_rounded, size: 19),
-                title: Text('Cuộc hội thoại mới'),
-              ),
-            ),
-            const PopupMenuItem(
-              value: 'agent_map',
-              child: ListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                leading: Icon(Icons.hub_outlined, size: 19),
-                title: Text('Agent map'),
-              ),
-            ),
-            const PopupMenuItem(
-              value: 'sftp',
-              child: ListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                leading: Icon(Icons.folder_special_outlined, size: 19),
-                title: Text('Duyệt SFTP Server'),
-              ),
-            ),
-            const PopupMenuItem(
-              value: 'git',
-              child: ListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                leading: Icon(Icons.account_tree_outlined, size: 19),
-                title: Text('Git Tree & History'),
-              ),
-            ),
-            const PopupMenuDivider(),
-            PopupMenuItem(
-              value: 'theme',
-              child: ListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                leading: Icon(
-                  widget.isDarkMode
-                      ? Icons.light_mode_outlined
-                      : Icons.dark_mode_outlined,
-                  size: 19,
-                ),
-                title: Text(widget.isDarkMode ? 'Chế độ Sáng' : 'Chế độ Tối'),
-              ),
-            ),
-            PopupMenuItem(
-              value: 'palette',
-              child: ListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                leading: Icon(
-                  Icons.palette_outlined,
-                  size: 19,
-                  color: colorScheme.primary,
-                ),
-                title: const Text('Giao diện & Hình nền'),
-              ),
-            ),
-            const PopupMenuItem(
-              value: 'settings',
-              child: ListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                leading: Icon(Icons.settings_outlined, size: 19),
-                title: Text('Cài đặt Server'),
-              ),
-            ),
-          ],
-        ),
-      );
-    } else {
-      rightPill = LiquidGlassPill(
-        cornerRadius: 21,
-        shadowBlur: 10,
-        child: SizedBox(
-          height: 42,
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const SizedBox(width: 4),
-              IconButton(
-                tooltip: 'New Conversation',
-                visualDensity: VisualDensity.compact,
-                onPressed: () =>
-                    _startNewConversationInProject(_activeChatProject),
-                icon: const Icon(Icons.add_rounded, size: 20),
-              ),
-              IconButton(
-                tooltip: 'Duyệt SFTP & Tải File từ Rust Server',
-                visualDensity: VisualDensity.compact,
-                onPressed: () => _openServerFileBrowser(initialTab: 0),
-                icon: const Icon(Icons.folder_special_outlined, size: 18),
-              ),
-              IconButton(
-                tooltip: 'Xem Git Tree & Lịch sử Commit',
-                visualDensity: VisualDensity.compact,
-                onPressed: _openActiveGitHistory,
-                icon: const Icon(Icons.account_tree_outlined, size: 18),
-              ),
-              IconButton(
-                tooltip: 'Giao diện & Hình nền',
-                visualDensity: VisualDensity.compact,
-                onPressed: () => _showThemeColorPicker(context),
-                icon: Icon(
-                  Icons.palette_outlined,
-                  size: 18,
-                  color: context.scheme.primary,
-                ),
-              ),
-              IconButton(
-                tooltip: 'Đổi giao diện Sáng/Tối',
-                visualDensity: VisualDensity.compact,
-                onPressed: widget.onToggleTheme,
-                icon: Icon(
-                  widget.isDarkMode
-                      ? Icons.light_mode_outlined
-                      : Icons.dark_mode_outlined,
-                  size: 18,
-                ),
-              ),
-              const SizedBox(width: 4),
-            ],
-          ),
-        ),
+        child: compact
+            ? _buildHeaderMoreMenuButton(context)
+            : _buildHeaderQuickActionsRow(context),
       );
     }
 
@@ -3323,42 +3615,35 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Row(
-            children: [
-              glassIconBtn(
-                icon: isMobile
-                    ? Icons.menu_rounded
-                    : Icons.view_sidebar_outlined,
-                tooltip: isMobile ? 'Mở danh sách Project' : 'Ẩn/Hiện Sidebar',
-                onTap: () {
-                  if (isMobile) {
-                    _scaffoldKey.currentState?.openDrawer();
-                  } else {
-                    setState(() => _showDesktopSidebar = !_showDesktopSidebar);
-                  }
-                },
-              ),
-              if (!isMobile) ...[
-                const SizedBox(width: 8),
-                glassIconBtn(
-                  icon:
-                      (_explorerOverride ??
-                          MediaQuery.sizeOf(context).width >= 1200)
-                      ? Icons.account_tree_rounded
-                      : Icons.account_tree_outlined,
-                  tooltip: 'Ẩn/Hiện explorer thư mục',
-                  onTap: () => setState(() {
-                    _explorerOverride =
-                        !(_explorerOverride ??
-                            MediaQuery.sizeOf(context).width >= 1200);
-                  }),
-                ),
-              ],
-              const SizedBox(width: 8),
-              Expanded(child: centerPill),
-              const SizedBox(width: 8),
-              rightPill,
-            ],
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final compactHeader = isMobile || constraints.maxWidth < 520;
+              return Row(
+                children: [
+                  glassIconBtn(
+                    icon: isMobile
+                        ? Icons.menu_rounded
+                        : Icons.view_sidebar_outlined,
+                    tooltip: isMobile
+                        ? 'Mở danh sách Project'
+                        : 'Ẩn/Hiện Sidebar',
+                    onTap: () {
+                      if (isMobile) {
+                        _scaffoldKey.currentState?.openDrawer();
+                      } else {
+                        setState(
+                          () => _showDesktopSidebar = !_showDesktopSidebar,
+                        );
+                      }
+                    },
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(child: centerPill),
+                  const SizedBox(width: 8),
+                  buildRightPill(compact: compactHeader),
+                ],
+              );
+            },
           ),
           if (_pendingAIQuestions.isNotEmpty)
             Padding(
@@ -3423,7 +3708,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       lastDownloadedFilePath: _lastDownloadedFilePath,
       pendingClaudeInteraction: _pendingClaudeInteraction,
       onRespondClaudeInteraction: _respondClaudeInteraction,
-      onSelectProject: (p) {
+        onSelectProject: (p) {
         // Đang mở conversation: đổi project = chuyển sang conversation mới trong project đó,
         // để project hiển thị luôn khớp với nơi prompt được gửi.
         if (_openConversationExact != null) {
@@ -3431,6 +3716,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
           return;
         }
         setState(() => _activeChatProject = p);
+        _syncExploreTarget();
       },
       onSelectAgent: (a) {
         setState(() => _selectedAgent = a);
@@ -3440,12 +3726,17 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
           _selectedModel = m;
           _modelBySession[_modelMemoryKey] = m;
         });
+        if (isPeerQuotaScope(_quotaScope) &&
+            !_quotaReports.containsKey(_quotaScope)) {
+          unawaited(_refreshQuota());
+        }
       },
       onStartNewConversation: () =>
           _startNewConversationInProject(_activeChatProject),
       onSendMessage: _handleSendPrompt,
       serverBaseUrl: normalizeBaseUrl(_serverAddress),
       onStopTurn: _handleStopTurn,
+      onRecheckAgyVerification: _recheckAgyVerification,
       pendingRetry: _pendingRetryFor(_selectedSessionId),
       onCancelRetry: _selectedSessionId == null
           ? null
@@ -3487,6 +3778,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       onCancelPlan: _handleCancelPlan,
       onLoadOlderHistory: _handleLoadOlderHistory,
       onFetchClaudeExtensions: _handleFetchClaudeExtensions,
+      onFetchMcpTools: _handleFetchMcpTools,
       onOpenAgentMap: _openAgentMapScreen,
       onOpenCreateProject: () => _showCreateProjectDialog(context),
       onGitPush: _handleGitPush,
@@ -3495,11 +3787,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     );
   }
 
-  /// Thanh Header tối giản nổi kiểu viên kính giống thanh Header khung chat (dùng khi mở split viewer / mất kết nối).
+  /// Thanh Header dùng chung ở trên cùng (dùng khi chia đôi màn hình, xem file, hoặc mất kết nối).
+  /// Khi [panelSplit] = true, màn hình chia đôi và chat dùng chung đúng 1 AppBar này.
   Widget _buildMinimalTopHeader(
     BuildContext context,
     ConversationSession? activeSession, {
     required bool isMobile,
+    bool panelSplit = false,
+    SplitToolKind? activeTool,
   }) {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
@@ -3535,6 +3830,81 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       );
     }
 
+    final chatTitlePill = GlassHeaderSurface(
+      borderRadius: 22,
+      padding: const EdgeInsets.symmetric(horizontal: 10),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(22),
+        onTap: _openSettings,
+        child: SizedBox(
+          width: double.infinity,
+          height: 44,
+          child: Row(
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(13),
+                child: Image.asset(
+                  'assets/images/logo.png',
+                  width: 26,
+                  height: 26,
+                  fit: BoxFit.cover,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: textTheme.titleSmall?.copyWith(
+                        fontSize: isMobile ? 13 : 14,
+                        fontWeight: FontWeight.w700,
+                        color: colorScheme.onSurface,
+                        height: 1.15,
+                      ),
+                    ),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          width: 6,
+                          height: 6,
+                          decoration: BoxDecoration(
+                            color: live
+                                ? context.status.success
+                                : context.status.warning,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        Flexible(
+                          child: Text(
+                            projectName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: textTheme.labelSmall?.copyWith(
+                              fontSize: 10.5,
+                              color: colorScheme.onSurfaceVariant,
+                              fontWeight: FontWeight.w600,
+                              height: 1.15,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+
     return Padding(
       padding: EdgeInsets.fromLTRB(
         isMobile ? 10 : 16,
@@ -3542,167 +3912,155 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
         isMobile ? 10 : 16,
         6,
       ),
-      child: Row(
-        children: [
-          circlePillBtn(
-            tooltip: isMobile ? 'Mở danh sách Project' : 'Ẩn/Hiện Sidebar',
-            icon: isMobile ? Icons.menu_rounded : Icons.view_sidebar_outlined,
-            onPressed: () {
-              if (isMobile) {
-                _scaffoldKey.currentState?.openDrawer();
-              } else {
-                setState(() => _showDesktopSidebar = !_showDesktopSidebar);
-              }
-            },
-          ),
-          if (!isMobile) ...[
-            const SizedBox(width: 8),
-            circlePillBtn(
-              tooltip: 'Ẩn/Hiện explorer thư mục',
-              icon:
-                  (_explorerOverride ??
-                      MediaQuery.sizeOf(context).width >= 1200)
-                  ? Icons.account_tree_rounded
-                  : Icons.account_tree_outlined,
-              onPressed: () => setState(() {
-                _explorerOverride =
-                    !(_explorerOverride ??
-                        MediaQuery.sizeOf(context).width >= 1200);
-              }),
-            ),
-          ],
-          const SizedBox(width: 8),
-          Expanded(
-            child: GlassHeaderSurface(
-              borderRadius: 22,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              child: InkWell(
-                borderRadius: BorderRadius.circular(22),
-                onTap: _openSettings,
-                child: SizedBox(
-                  width: double.infinity,
-                  height: 44,
-                  child: Row(
-                    children: [
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(13),
-                        child: Image.asset(
-                          'assets/images/logo.png',
-                          width: 26,
-                          height: 26,
-                          fit: BoxFit.cover,
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: textTheme.titleSmall?.copyWith(
-                                fontSize: isMobile ? 13 : 14,
-                                fontWeight: FontWeight.w700,
-                                color: colorScheme.onSurface,
-                                height: 1.15,
-                              ),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final compactActions =
+              isMobile ||
+              (panelSplit
+                  ? constraints.maxWidth < 940
+                  : constraints.maxWidth < 520);
+          final compactSplitLabel = constraints.maxWidth < 720;
+
+          return Row(
+            children: [
+              circlePillBtn(
+                tooltip: isMobile ? 'Mở danh sách Project' : 'Ẩn/Hiện Sidebar',
+                icon: isMobile
+                    ? Icons.menu_rounded
+                    : Icons.view_sidebar_outlined,
+                onPressed: () {
+                  if (isMobile) {
+                    _scaffoldKey.currentState?.openDrawer();
+                  } else {
+                    setState(() => _showDesktopSidebar = !_showDesktopSidebar);
+                  }
+                },
+              ),
+              if (panelSplit) ...[
+                const SizedBox(width: 8),
+                circlePillBtn(
+                  tooltip: _panelPages.length > 1 ? 'Quay lại' : 'Đóng',
+                  icon: Icons.arrow_back_rounded,
+                  onPressed: _closeTopPanel,
+                ),
+                const SizedBox(width: 8),
+                Flexible(
+                  flex: 2,
+                  child: ValueListenableBuilder<PanelHeaderData?>(
+                    valueListenable: _panelHeaderNotifier,
+                    builder: (context, header, _) {
+                      final titleWidget =
+                          header?.titleWidget ??
+                          Text(
+                            header?.title ?? activeTool?.label ?? '',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: textTheme.titleSmall?.copyWith(
+                              fontWeight: FontWeight.w700,
+                              color: colorScheme.onSurface,
                             ),
-                            Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Container(
-                                  width: 6,
-                                  height: 6,
-                                  decoration: BoxDecoration(
-                                    color: live
-                                        ? context.status.success
-                                        : context.status.warning,
-                                    shape: BoxShape.circle,
-                                  ),
+                          );
+                      final actions = header?.actions ?? const <Widget>[];
+                      return GlassHeaderSurface(
+                        key: const Key('shared-split-tool-header'),
+                        borderRadius: 22,
+                        padding: const EdgeInsets.only(left: 12, right: 4),
+                        child: SizedBox(
+                          height: 44,
+                          child: Row(
+                            children: [
+                              if (activeTool != null) ...[
+                                Icon(
+                                  activeTool.icon,
+                                  size: 16,
+                                  color: colorScheme.primary,
                                 ),
-                                const SizedBox(width: 4),
-                                Flexible(
-                                  child: Text(
-                                    projectName,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: textTheme.labelSmall?.copyWith(
-                                      fontSize: 10.5,
-                                      color: colorScheme.onSurfaceVariant,
-                                      fontWeight: FontWeight.w600,
-                                      height: 1.15,
-                                    ),
-                                  ),
-                                ),
+                                const SizedBox(width: 8),
                               ],
-                            ),
-                          ],
+                              Expanded(
+                                child: DefaultTextStyle.merge(
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: textTheme.titleSmall?.copyWith(
+                                    fontWeight: FontWeight.w700,
+                                    color: colorScheme.onSurface,
+                                  ),
+                                  child: titleWidget,
+                                ),
+                              ),
+                              if (actions.isNotEmpty) ...actions,
+                            ],
+                          ),
                         ),
-                      ),
-                    ],
+                      );
+                    },
                   ),
                 ),
-              ),
-            ),
-          ),
-          const SizedBox(width: 8),
-          GlassHeaderSurface(
-            borderRadius: 21,
-            child: SizedBox(
-              height: 42,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const SizedBox(width: 4),
-                  IconButton(
-                    tooltip: 'New Conversation',
-                    visualDensity: VisualDensity.compact,
-                    onPressed: () =>
-                        _startNewConversationInProject(_activeChatProject),
-                    icon: const Icon(Icons.add_rounded, size: 20),
-                  ),
-                  IconButton(
-                    tooltip: 'Duyệt SFTP & Tải File từ Rust Server',
-                    visualDensity: VisualDensity.compact,
-                    onPressed: () => _openServerFileBrowser(initialTab: 0),
-                    icon: const Icon(Icons.folder_special_outlined, size: 18),
-                  ),
-                  IconButton(
-                    tooltip: 'Xem Git Tree & Lịch sử Commit',
-                    visualDensity: VisualDensity.compact,
-                    onPressed: _openActiveGitHistory,
-                    icon: const Icon(Icons.account_tree_outlined, size: 18),
-                  ),
-                  IconButton(
-                    tooltip: 'Giao diện & Hình nền',
-                    visualDensity: VisualDensity.compact,
-                    onPressed: () => _showThemeColorPicker(context),
-                    icon: Icon(
-                      Icons.palette_outlined,
-                      size: 18,
-                      color: context.scheme.primary,
+              ],
+              const SizedBox(width: 8),
+              Expanded(flex: 3, child: chatTitlePill),
+              if (panelSplit && activeTool != null) ...[
+                const SizedBox(width: 8),
+                Tooltip(
+                  message: 'Chia đôi màn hình với chat',
+                  child: GlassHeaderSurface(
+                    key: const Key('panel-split-pill'),
+                    borderRadius: 21,
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(21),
+                      onTap: () => ref
+                          .read(splitToolsProvider.notifier)
+                          .setToolEnabled(activeTool, false),
+                      child: SizedBox(
+                        height: 42,
+                        child: Padding(
+                          padding: EdgeInsets.only(
+                            left: 4,
+                            right: compactSplitLabel ? 4 : 12,
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Checkbox(
+                                key: const Key('panel-split-checkbox'),
+                                value: true,
+                                onChanged: (v) {
+                                  if (v != null) {
+                                    ref
+                                        .read(splitToolsProvider.notifier)
+                                        .setToolEnabled(activeTool, v);
+                                  }
+                                },
+                                visualDensity: VisualDensity.compact,
+                                materialTapTargetSize:
+                                    MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              if (!compactSplitLabel)
+                                Text(
+                                  'Chia đôi',
+                                  style: textTheme.labelMedium?.copyWith(
+                                    fontWeight: FontWeight.w600,
+                                    color: colorScheme.onSurface,
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
                     ),
                   ),
-                  IconButton(
-                    tooltip: 'Đổi giao diện Sáng/Tối',
-                    visualDensity: VisualDensity.compact,
-                    onPressed: widget.onToggleTheme,
-                    icon: Icon(
-                      widget.isDarkMode
-                          ? Icons.light_mode_outlined
-                          : Icons.dark_mode_outlined,
-                      size: 18,
-                    ),
-                  ),
-                  const SizedBox(width: 4),
-                ],
+                ),
+              ],
+              const SizedBox(width: 8),
+              GlassHeaderSurface(
+                borderRadius: 21,
+                child: compactActions
+                    ? _buildHeaderMoreMenuButton(context)
+                    : _buildHeaderQuickActionsRow(context),
               ),
-            ),
-          ),
-        ],
+            ],
+          );
+        },
       ),
     );
   }
@@ -3784,96 +4142,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
           ),
         ),
 
-        // Menu SSH và Docker: mở màn quản lý máy SSH đã lưu / phiên Docker trên các máy đó
-        Padding(
-          padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
-          child: Wrap(
-            spacing: 4,
-            children: [
-              TextButton.icon(
-                style: TextButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 4,
-                  ),
-                ),
-                onPressed: () {
-                  if (Navigator.of(context).canPop() && isMobileDrawer) {
-                    Navigator.of(context).pop();
-                  }
-                  _openFromSidebar(context, SshHostsScreen());
-                },
-                icon: Icon(
-                  Icons.terminal_rounded,
-                  size: 16,
-                  color: colorScheme.primary,
-                ),
-                label: Text(
-                  'SSH',
-                  style: textTheme.labelMedium?.copyWith(
-                    color: colorScheme.primary,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-              TextButton.icon(
-                style: TextButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 4,
-                  ),
-                ),
-                onPressed: () {
-                  if (Navigator.of(context).canPop() && isMobileDrawer) {
-                    Navigator.of(context).pop();
-                  }
-                  _openFromSidebar(context, DockerHostsScreen());
-                },
-                icon: Icon(
-                  Icons.view_in_ar_rounded,
-                  size: 16,
-                  color: colorScheme.primary,
-                ),
-                label: Text(
-                  'Docker',
-                  style: textTheme.labelMedium?.copyWith(
-                    color: colorScheme.primary,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-              TextButton.icon(
-                style: TextButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 4,
-                  ),
-                ),
-                onPressed: () {
-                  if (Navigator.of(context).canPop() && isMobileDrawer) {
-                    Navigator.of(context).pop();
-                  }
-                  _openFromSidebar(context, const ScreenStreamScreen());
-                },
-                icon: Icon(
-                  Icons.cast_rounded,
-                  size: 16,
-                  color: colorScheme.primary,
-                ),
-                label: Text(
-                  'Màn hình',
-                  style: textTheme.labelMedium?.copyWith(
-                    color: colorScheme.primary,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
+        // Menu SSH, Docker, Tiến trình, Màn hình + tuỳ biến checkbox chia đôi màn hình với chat
+        _buildSidebarToolsSection(context, isMobileDrawer: isMobileDrawer),
 
         // 2. Ô tìm kiếm gọn
         Padding(
@@ -4053,6 +4323,223 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     );
   }
 
+  Widget _buildSidebarToolsSection(
+    BuildContext context, {
+    required bool isMobileDrawer,
+  }) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+    final splitTools = ref.watch(splitToolsProvider);
+    final activeTool = _panelPages.isEmpty ? null : _activePanelTool;
+    final reduceMotion = reduceMotionOf(context);
+
+    Widget buildToolPage(SplitToolKind kind) {
+      _syncExploreTarget();
+      return switch (kind) {
+        SplitToolKind.ssh => const SshHostsScreen(),
+        SplitToolKind.docker => const DockerHostsScreen(),
+        SplitToolKind.processes => const ProcessHostsScreen(),
+        SplitToolKind.screen => const ScreenStreamScreen(),
+        SplitToolKind.explore => ExplorePanelScreen(
+          targetListenable: _exploreTargetNotifier,
+          onDownloadFile: _downloadFileDirectly,
+        ),
+      };
+    }
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Wrap(
+            spacing: 4,
+            children: [
+              for (final kind in SplitToolKind.values)
+                TextButton.icon(
+                  key: Key('sidebar-tool-${kind.id}'),
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
+                    backgroundColor: activeTool == kind
+                        ? colorScheme.primaryContainer.withAlpha(140)
+                        : null,
+                  ),
+                  onPressed: () {
+                    if (Navigator.of(context).canPop() && isMobileDrawer) {
+                      Navigator.of(context).pop();
+                    }
+                    _openFromSidebar(
+                      context,
+                      buildToolPage(kind),
+                      tool: kind,
+                    );
+                  },
+                  icon: Icon(
+                    kind.icon,
+                    size: 16,
+                    color: colorScheme.primary,
+                  ),
+                  label: Text(
+                    kind.label,
+                    style: textTheme.labelMedium?.copyWith(
+                      color: colorScheme.primary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          if (!isMobileDrawer) ...[
+            const SizedBox(height: 2),
+            InkWell(
+              key: const Key('split-customizer-toggle'),
+              borderRadius: BorderRadius.circular(8),
+              onTap: () => setState(
+                () => _isSplitCustomizerExpanded = !_isSplitCustomizerExpanded,
+              ),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.vertical_split_rounded,
+                      size: 14,
+                      color: colorScheme.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        'Chia đôi với chat',
+                        style: textTheme.labelSmall?.copyWith(
+                          color: colorScheme.onSurfaceVariant,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 1,
+                      ),
+                      decoration: BoxDecoration(
+                        color: colorScheme.surfaceContainerHighest.withAlpha(
+                          110,
+                        ),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Text(
+                        '${splitTools.enabledCount}/${SplitToolKind.values.length}',
+                        style: textTheme.labelSmall?.copyWith(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                          color: colorScheme.primary,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 2),
+                    Icon(
+                      _isSplitCustomizerExpanded
+                          ? Icons.expand_less_rounded
+                          : Icons.expand_more_rounded,
+                      size: 16,
+                      color: colorScheme.onSurfaceVariant,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            AnimatedSize(
+              duration: reduceMotion
+                  ? Duration.zero
+                  : const Duration(milliseconds: 180),
+              curve: Curves.easeOutCubic,
+              alignment: Alignment.topCenter,
+              child: _isSplitCustomizerExpanded
+                  ? Container(
+                      key: const Key('split-customizer-list'),
+                      margin: const EdgeInsets.only(top: 4),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: colorScheme.surfaceContainerHighest.withAlpha(
+                          65,
+                        ),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: colorScheme.outlineVariant.withAlpha(70),
+                          width: 0.8,
+                        ),
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          for (final kind in SplitToolKind.values)
+                            InkWell(
+                              borderRadius: BorderRadius.circular(6),
+                              onTap: () => ref
+                                  .read(splitToolsProvider.notifier)
+                                  .toggleTool(kind),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 4,
+                                  vertical: 2,
+                                ),
+                                child: Row(
+                                  children: [
+                                    Checkbox(
+                                      key: Key(
+                                        'split-tool-checkbox-${kind.id}',
+                                      ),
+                                      value: splitTools.isEnabled(kind),
+                                      onChanged: (v) {
+                                        if (v != null) {
+                                          ref
+                                              .read(splitToolsProvider.notifier)
+                                              .setToolEnabled(kind, v);
+                                        }
+                                      },
+                                      visualDensity: VisualDensity.compact,
+                                      materialTapTargetSize:
+                                          MaterialTapTargetSize.shrinkWrap,
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Icon(
+                                      kind.icon,
+                                      size: 14,
+                                      color: colorScheme.onSurfaceVariant,
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Expanded(
+                                      child: Text(
+                                        kind.label,
+                                        style: textTheme.labelMedium?.copyWith(
+                                          color: colorScheme.onSurface,
+                                          fontWeight: FontWeight.w500,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    )
+                  : const SizedBox.shrink(),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   Widget _buildWorkspaceFolder(
     BuildContext context,
     ProjectWorkspace project,
@@ -4127,6 +4614,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                 ],
               ),
             ),
+            if (_buildMountToggle(project) case final Widget toggle) toggle,
             if (project.gitSyncStatus?.isAhead == true &&
                 project.gitSyncStatus!.aheadCount > 0) ...[
               Container(
@@ -4343,7 +4831,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       child: InkWell(
         borderRadius: BorderRadius.circular(8),
         onTap: () {
-          _closePanelPages();
+          _closeNonSplitPanelPages();
           final matchedProj = _projects.firstWhere(
             (p) => p.name == session.projectName,
             orElse: () => ProjectWorkspace(
@@ -4360,6 +4848,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
             _activeChatProject = matchedProj;
             _syncDefaultSelections();
           });
+          _syncExploreTarget();
           _refreshActiveInteractions();
           if (session.steps.isEmpty) {
             _loadFullSessionDetail(session.id);
@@ -4464,15 +4953,16 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                 ),
               ),
               const SizedBox(height: 14),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
+              Wrap(
+                alignment: WrapAlignment.center,
+                spacing: 8,
+                runSpacing: 8,
                 children: [
                   FilledButton.tonalIcon(
                     onPressed: _openSettings,
                     icon: const Icon(Icons.settings_ethernet_rounded, size: 16),
                     label: const Text('Cài đặt máy chủ'),
                   ),
-                  const SizedBox(width: 8),
                   OutlinedButton.icon(
                     onPressed: () {
                       _connectionRepo.connectSocket(_serverAddress);
@@ -4495,7 +4985,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
 class _PanelEntry {
   _PanelEntry(this.key, this.page);
 
-  final ValueKey<String> key;
+  final GlobalKey key;
   final Widget page;
   final Completer<void> done = Completer<void>();
 }

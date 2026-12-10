@@ -1,5 +1,5 @@
 use crate::agy_auth;
-use crate::models::{AgyAuthEvent, AgyLoginSubmitRequest};
+use crate::models::{AgyAuthEvent, AgyLoginSubmitRequest, AgyVerificationRecheckResponse};
 use axum::Json;
 
 /// Chạy việc chặn luồng (curl, SSH, chờ) ngoài event loop của Axum, rồi trả trạng thái hiện tại.
@@ -55,4 +55,42 @@ pub async fn handle_agy_login_submit(Json(req): Json<AgyLoginSubmitRequest>) -> 
 /// Hủy đăng nhập đang chờ (đóng terminal)
 pub async fn handle_agy_login_cancel() -> Json<AgyAuthEvent> {
     run(agy_auth::cancel_login).await
+}
+
+/// Kiểm tra lại trạng thái xác minh tài khoản agy (`POST /api/agy/verification/recheck`).
+/// Gọi sau khi người dùng đã mở link xác minh trên trình duyệt.
+pub async fn handle_agy_verification_recheck() -> Json<AgyVerificationRecheckResponse> {
+    let res = tokio::task::spawn_blocking(crate::agy_account::recheck_verification).await;
+    match res {
+        Ok(Ok(None)) => Json(AgyVerificationRecheckResponse {
+            ok: true,
+            verified: true,
+            verification_url: String::new(),
+            message: "Tài khoản Antigravity đã được xác minh.".to_string(),
+            error: String::new(),
+        }),
+        Ok(Ok(Some(info))) => Json(AgyVerificationRecheckResponse {
+            ok: true,
+            verified: false,
+            verification_url: info.url,
+            message: info.message,
+            error: String::new(),
+        }),
+        Ok(Err(e)) => Json(AgyVerificationRecheckResponse {
+            ok: false,
+            verified: false,
+            verification_url: crate::agy_account::verification_required()
+                .map(|v| v.url)
+                .unwrap_or_default(),
+            message: String::new(),
+            error: e,
+        }),
+        Err(_) => Json(AgyVerificationRecheckResponse {
+            ok: false,
+            verified: false,
+            verification_url: String::new(),
+            message: String::new(),
+            error: "Không kiểm tra được trạng thái xác minh agy".to_string(),
+        }),
+    }
 }

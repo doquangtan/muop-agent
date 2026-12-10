@@ -95,4 +95,47 @@ void main() {
       'Tạo file mèo',
     );
   });
+
+  test('conversation máy chính cho phép chọn thêm model máy phụ để tiếp tục qua bridge', () {
+    const all = [
+      'claude-cli:claude-sonnet-5-5-low',
+      'agy:gemini-4-argon-low',
+      'peer:claude-cli:claude-opus-5-5-high',
+      'peer:agy:gemini-4-hydrogen-medium',
+    ];
+    // Conversation máy chính dùng claude-cli: giữ claude-cli cục bộ + toàn bộ model máy phụ
+    expect(
+      modelsForConversation(
+        availableModels: all,
+        isNewConversation: false,
+        isPeerSession: false,
+        sessionSource: 'claude-cli',
+      ),
+      [
+        'claude-cli:claude-sonnet-5-5-low',
+        'peer:claude-cli:claude-opus-5-5-high',
+        'peer:agy:gemini-4-hydrogen-medium',
+      ],
+    );
+    // Conversation máy phụ dùng agy: chỉ giữ model máy phụ thuộc agy
+    expect(
+      modelsForConversation(
+        availableModels: all,
+        isNewConversation: false,
+        isPeerSession: true,
+        sessionSource: 'agy',
+      ),
+      ['peer:agy:gemini-4-hydrogen-medium'],
+    );
+    // Conversation mới: giữ tất cả
+    expect(
+      modelsForConversation(
+        availableModels: all,
+        isNewConversation: true,
+        isPeerSession: false,
+        sessionSource: 'agy',
+      ),
+      all,
+    );
+  });
 }
