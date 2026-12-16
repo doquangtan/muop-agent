@@ -21,7 +21,8 @@ class ServerConfigSection extends ConsumerStatefulWidget {
   const ServerConfigSection({super.key});
 
   @override
-  ConsumerState<ServerConfigSection> createState() => _ServerConfigSectionState();
+  ConsumerState<ServerConfigSection> createState() =>
+      _ServerConfigSectionState();
 }
 
 class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
@@ -35,6 +36,7 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
   int scanTotal = 0;
   List<LanServer> lanServers = const [];
   List<String> saved = [];
+
   /// Tên máy (hostname) của từng địa chỉ đã lưu, hiện ngay dưới IP
   Map<String, String> serverNames = {};
   bool _socketLive = false;
@@ -81,10 +83,7 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
   /// Dòng phụ của máy đã lưu: tên máy dưới IP, kèm "Đang dùng" nếu là máy hiện tại
   Widget? _savedSubtitle(String addr, String current) {
     final name = serverNames[addr] ?? '';
-    final parts = [
-      if (name.isNotEmpty) name,
-      if (addr == current) 'Đang dùng',
-    ];
+    final parts = [if (name.isNotEmpty) name, if (addr == current) 'Đang dùng'];
     if (parts.isEmpty) return null;
     return Text(parts.join(' · '));
   }
@@ -132,7 +131,9 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
     final ran = await runSetupFlow(navigator, clean);
     if (!ran) {
       messenger.showSnackBar(
-        const SnackBar(content: Text('Đang kiểm tra một máy chủ khác, thử lại sau')),
+        const SnackBar(
+          content: Text('Đang kiểm tra một máy chủ khác, thử lại sau'),
+        ),
       );
       return;
     }
@@ -140,51 +141,50 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
     if (mounted) await Navigator.of(context).maybePop();
   }
 
-    Future<void> testPing() async {
-      setState(() {
-        isPinging = true;
-        pingResult = null;
-      });
-      final res = await _connectionRepo.pingRemoteServer(ipController.text);
-      if (res.isOnline && res.hostname.trim().isNotEmpty) {
-        await _connectionRepo.saveServerName(
-          _cleanAddress(ipController.text),
-          res.hostname,
-        );
-      }
-      if (!mounted) return;
-      setState(() {
-        isPinging = false;
-        pingResult = res;
-      });
-      await _loadSaved();
-    }
-
-    Future<void> scanLan() async {
-      setState(() {
-        isScanning = true;
-        scanned = false;
-        scanDone = 0;
-        scanTotal = 0;
-        lanServers = const [];
-      });
-      final found = await _connectionRepo.scanLanServers(
-        onProgress: (done, total) {
-                    if (!mounted) return;
-          setState(() {
-            scanDone = done;
-            scanTotal = total;
-          });
-        },
+  Future<void> testPing() async {
+    setState(() {
+      isPinging = true;
+      pingResult = null;
+    });
+    final res = await _connectionRepo.pingRemoteServer(ipController.text);
+    if (res.isOnline && res.hostname.trim().isNotEmpty) {
+      await _connectionRepo.saveServerName(
+        _cleanAddress(ipController.text),
+        res.hostname,
       );
-      if (!mounted) return;
-      setState(() {
-        isScanning = false;
-        scanned = true;
-        lanServers = found;
-      });
     }
+    if (!mounted) return;
+    setState(() {
+      isPinging = false;
+      pingResult = res;
+    });
+    await _loadSaved();
+  }
 
+  Future<void> scanLan() async {
+    setState(() {
+      isScanning = true;
+      scanned = false;
+      scanDone = 0;
+      scanTotal = 0;
+      lanServers = const [];
+    });
+    final found = await _connectionRepo.scanLanServers(
+      onProgress: (done, total) {
+        if (!mounted) return;
+        setState(() {
+          scanDone = done;
+          scanTotal = total;
+        });
+      },
+    );
+    if (!mounted) return;
+    setState(() {
+      isScanning = false;
+      scanned = true;
+      lanServers = found;
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -201,207 +201,216 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
               Text(
                 'Máy chủ Rust (Socket.IO). Đang dùng: $serverAddress'
                 '${(serverNames[serverAddress] ?? '').isEmpty ? '' : ' (${serverNames[serverAddress]})'}',
-                style: textTheme.bodySmall?.copyWith(color: colorScheme.onSurfaceVariant),
+                style: textTheme.bodySmall?.copyWith(
+                  color: colorScheme.onSurfaceVariant,
+                ),
               ),
               const SizedBox(height: 12),
-                    Container(
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: (_socketLive ? context.status.success : context.status.warning)
-                            .withAlpha(25),
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(
-                          color: (_socketLive ? context.status.success : context.status.warning)
-                              .withAlpha(120),
-                        ),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              Icon(
-                                _socketLive
-                                    ? Icons.sensors_rounded
-                                    : Icons.sync_problem_rounded,
-                                size: 16,
-                                color:
-                                    _socketLive ? context.status.success : context.status.warning,
-                              ),
-                              const SizedBox(width: 6),
-                              Expanded(
-                                child: Text(
-                                  _socketLive
-                                      ? 'Socket.IO Realtime đang kết nối!'
-                                      : 'Đang chờ kết nối Socket.IO...',
-                                  style: textTheme.labelMedium?.copyWith(
-                                    fontWeight: FontWeight.w800,
-                                    color: _socketLive
-                                        ? context.status.success
-                                        : context.status.warning,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                    if (saved.isNotEmpty) ...[
-                      const SizedBox(height: 14),
-                      Text(
-                        'Đã kết nối trước đây',
-                        style: textTheme.labelLarge?.copyWith(
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      for (final addr in saved)
-                        ListTile(
-                          dense: true,
-                          contentPadding: const EdgeInsets.symmetric(horizontal: 4),
-                          leading: Icon(
-                            addr == serverAddress
-                                ? Icons.check_circle_rounded
-                                : Icons.dns_outlined,
-                            size: 20,
-                            color: addr == serverAddress
-                                ? context.status.success
-                                : colorScheme.onSurfaceVariant,
-                          ),
-                          title: Text(
-                            addr,
-                            style: const TextStyle(
-                              fontFamily: 'monospace',
-                              fontSize: 13,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                          subtitle: _savedSubtitle(addr, serverAddress),
-                          onTap: () {
-                            unawaited(_connect(addr));
-                          },
-                          trailing: IconButton(
-                            tooltip: 'Xóa khỏi danh sách',
-                            icon: Icon(
-                              Icons.delete_outline_rounded,
-                              size: 18,
-                              color: colorScheme.error,
-                            ),
-                            onPressed: () async {
-                              await _connectionRepo.removeSavedServer(addr);
-                              setState(() {
-                                saved.remove(addr);
-                              });
-                            },
-                          ),
-                        ),
-                      const Divider(height: 20),
-                    ] else
-                      const SizedBox(height: 14),
-                    TextField(
-                      controller: ipController,
-                      keyboardType: TextInputType.url,
-                      decoration: InputDecoration(
-                        labelText: 'Địa chỉ IP máy chủ (cổng 8787)',
-                        hintText: 'localhost',
-                        prefixIcon: const Icon(Icons.dns_rounded),
-                        suffixIcon: IconButton(
-                          icon: const Icon(Icons.clear_rounded, size: 18),
-                          onPressed: () => ipController.clear(),
-                        ),
-                        filled: true,
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    SizedBox(
-                      width: double.infinity,
-                      child: OutlinedButton.icon(
-                        onPressed: isPinging ? null : testPing,
-                        icon: isPinging
-                            ? const ThrottledSpinner(size: 14, strokeWidth: 2)
-                            : const Icon(Icons.network_check_rounded, size: 17),
-                        label: Text(
-                          isPinging ? 'Đang kiểm tra...' : 'Kiểm tra kết nối',
-                        ),
-                      ),
-                    ),
-                    if (pingResult != null) ...[
-                      const SizedBox(height: 10),
-                      Text(
-                        pingResult!.isOnline
-                            ? '✓ Kết nối thành công tới ${pingResult!.hostname} (${pingResult!.latencyMs}ms)'
-                            : '✕ Lỗi kết nối: ${pingResult!.errorMessage}',
-                        style: textTheme.bodySmall?.copyWith(
-                          fontWeight: FontWeight.w700,
-                          color: pingResult!.isOnline
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color:
+                      (_socketLive
                               ? context.status.success
-                              : context.scheme.error,
+                              : context.status.warning)
+                          .withAlpha(25),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color:
+                        (_socketLive
+                                ? context.status.success
+                                : context.status.warning)
+                            .withAlpha(120),
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(
+                          _socketLive
+                              ? Icons.sensors_rounded
+                              : Icons.sync_problem_rounded,
+                          size: 16,
+                          color: _socketLive
+                              ? context.status.success
+                              : context.status.warning,
                         ),
-                      ),
-                    ],
-                    const SizedBox(height: 10),
-                    SizedBox(
-                      width: double.infinity,
-                      child: OutlinedButton.icon(
-                        onPressed: isScanning ? null : scanLan,
-                        icon: isScanning
-                            ? const ThrottledSpinner(size: 14, strokeWidth: 2)
-                            : const Icon(Icons.wifi_find_rounded, size: 17),
-                        label: Text(
-                          isScanning
-                              ? (scanTotal == 0
-                                  ? 'Đang quét…'
-                                  : 'Đang quét $scanDone/$scanTotal…')
-                              : 'Quét mạng LAN tìm máy chủ',
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            _socketLive
+                                ? 'Socket.IO Realtime đang kết nối!'
+                                : 'Đang chờ kết nối Socket.IO...',
+                            style: textTheme.labelMedium?.copyWith(
+                              fontWeight: FontWeight.w800,
+                              color: _socketLive
+                                  ? context.status.success
+                                  : context.status.warning,
+                            ),
+                          ),
                         ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              if (saved.isNotEmpty) ...[
+                const SizedBox(height: 14),
+                Text(
+                  'Đã kết nối trước đây',
+                  style: textTheme.labelLarge?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                for (final addr in saved)
+                  ListTile(
+                    dense: true,
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                    leading: Icon(
+                      addr == serverAddress
+                          ? Icons.check_circle_rounded
+                          : Icons.dns_outlined,
+                      size: 20,
+                      color: addr == serverAddress
+                          ? context.status.success
+                          : colorScheme.onSurfaceVariant,
+                    ),
+                    title: Text(
+                      addr,
+                      style: const TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
                       ),
                     ),
-                    if (scanned) ...[
-                      const SizedBox(height: 8),
-                      if (lanServers.isEmpty)
-                        Text(
-                          'Không tìm thấy máy chủ muop-agent nào trên mạng LAN (cổng 8787).',
-                          style: textTheme.bodySmall?.copyWith(
-                            color: colorScheme.onSurfaceVariant,
-                          ),
-                        )
-                      else ...[
-                        Text(
-                          'Tìm thấy ${lanServers.length} máy chủ (bấm để kết nối)',
-                          style: textTheme.labelLarge?.copyWith(
-                            fontWeight: FontWeight.w700,
-                          ),
+                    subtitle: _savedSubtitle(addr, serverAddress),
+                    onTap: () {
+                      unawaited(_connect(addr));
+                    },
+                    trailing: IconButton(
+                      tooltip: 'Xóa khỏi danh sách',
+                      icon: Icon(
+                        Icons.delete_outline_rounded,
+                        size: 18,
+                        color: colorScheme.error,
+                      ),
+                      onPressed: () async {
+                        await _connectionRepo.removeSavedServer(addr);
+                        setState(() {
+                          saved.remove(addr);
+                        });
+                      },
+                    ),
+                  ),
+                const Divider(height: 20),
+              ] else
+                const SizedBox(height: 14),
+              TextField(
+                controller: ipController,
+                keyboardType: TextInputType.url,
+                decoration: InputDecoration(
+                  labelText: 'Địa chỉ IP máy chủ (cổng 8787)',
+                  hintText: 'localhost',
+                  prefixIcon: const Icon(Icons.dns_rounded),
+                  suffixIcon: IconButton(
+                    icon: const Icon(Icons.clear_rounded, size: 18),
+                    onPressed: () => ipController.clear(),
+                  ),
+                  filled: true,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  onPressed: isPinging ? null : testPing,
+                  icon: isPinging
+                      ? const ThrottledSpinner(size: 14, strokeWidth: 2)
+                      : const Icon(Icons.network_check_rounded, size: 17),
+                  label: Text(
+                    isPinging ? 'Đang kiểm tra...' : 'Kiểm tra kết nối',
+                  ),
+                ),
+              ),
+              if (pingResult != null) ...[
+                const SizedBox(height: 10),
+                Text(
+                  pingResult!.isOnline
+                      ? '✓ Kết nối thành công tới ${pingResult!.hostname} (${pingResult!.latencyMs}ms)'
+                      : '✕ Lỗi kết nối: ${pingResult!.errorMessage}',
+                  style: textTheme.bodySmall?.copyWith(
+                    fontWeight: FontWeight.w700,
+                    color: pingResult!.isOnline
+                        ? context.status.success
+                        : context.scheme.error,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 10),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  onPressed: isScanning ? null : scanLan,
+                  icon: isScanning
+                      ? const ThrottledSpinner(size: 14, strokeWidth: 2)
+                      : const Icon(Icons.wifi_find_rounded, size: 17),
+                  label: Text(
+                    isScanning
+                        ? (scanTotal == 0
+                              ? 'Đang quét…'
+                              : 'Đang quét $scanDone/$scanTotal…')
+                        : 'Quét mạng LAN tìm máy chủ',
+                  ),
+                ),
+              ),
+              if (scanned) ...[
+                const SizedBox(height: 8),
+                if (lanServers.isEmpty)
+                  Text(
+                    'Không tìm thấy máy chủ muop-agent nào trên mạng LAN (cổng 8787).',
+                    style: textTheme.bodySmall?.copyWith(
+                      color: colorScheme.onSurfaceVariant,
+                    ),
+                  )
+                else ...[
+                  Text(
+                    'Tìm thấy ${lanServers.length} máy chủ (bấm để kết nối)',
+                    style: textTheme.labelLarge?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  for (final server in lanServers)
+                    ListTile(
+                      dense: true,
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                      leading: Icon(
+                        Icons.dns_rounded,
+                        size: 20,
+                        color: colorScheme.primary,
+                      ),
+                      title: Text(
+                        server.ip,
+                        style: const TextStyle(
+                          fontFamily: 'monospace',
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
                         ),
-                        for (final server in lanServers)
-                          ListTile(
-                            dense: true,
-                            contentPadding: const EdgeInsets.symmetric(horizontal: 4),
-                            leading: Icon(
-                              Icons.dns_rounded,
-                              size: 20,
-                              color: colorScheme.primary,
-                            ),
-                            title: Text(
-                              server.ip,
-                              style: const TextStyle(
-                                fontFamily: 'monospace',
-                                fontSize: 13,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                            subtitle: server.hostname.isEmpty
-                                ? null
-                                : Text(server.hostname),
-                            onTap: () {
-                              unawaited(_connect(server.ip));
-                            },
-                          ),
-                      ],
-                    ],
+                      ),
+                      subtitle: server.hostname.isEmpty
+                          ? null
+                          : Text(server.hostname),
+                      onTap: () {
+                        unawaited(_connect(server.ip));
+                      },
+                    ),
+                ],
+              ],
             ],
           ),
         ),

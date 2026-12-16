@@ -25,9 +25,32 @@ pub(super) struct TurnCtx {
     pub(super) provider: Provider,
     /// Project gốc của máy gửi (khi lượt chạy qua mount); rỗng nếu là project của máy này
     pub(super) origin_project: String,
+    /// Lượt do CLI tự sinh (tác vụ nền xong thì CLI đánh thức model), không có tin nhắn người dùng.
+    /// Không tự gửi lại khi lỗi giới hạn và không coi "không có câu trả lời" là lỗi.
+    pub(super) autonomous: bool,
 }
 
 impl TurnCtx {
+    /// Ngữ cảnh cho lượt CLI tự sinh, dựng từ lượt gần nhất của cùng cuộc hội thoại
+    pub(super) fn for_autonomous(&self) -> TurnCtx {
+        let mut request = self.request.clone();
+        request.prompt = String::new();
+        request.images.clear();
+        TurnCtx {
+            state: self.state.clone(),
+            pid: self.pid,
+            cwd: self.cwd.clone(),
+            prompt: String::new(),
+            started_at: chrono::Utc::now().to_rfc3339(),
+            model: self.model.clone(),
+            request,
+            attempt: 0,
+            provider: self.provider,
+            origin_project: self.origin_project.clone(),
+            autonomous: true,
+        }
+    }
+
     pub(super) fn emit(&self, cid: &str, text: String, step: &str, thinking: String) {
         // Số token thinking chỉ có ý nghĩa trong block thinking: giữ giá trị đang có khi còn
         // ở bước thinking, ngoài ra đặt lại về 0
@@ -53,6 +76,8 @@ impl TurnCtx {
                     thinking_tokens,
                     awaiting_answer,
                     verification_url: String::new(),
+                    permission_request: None,
+                    background_tasks: Vec::new(),
                 },
             );
         }
@@ -138,6 +163,9 @@ pub(super) struct TurnState {
     pub(super) asked_question: bool,
     /// Lượt đã nhận sự kiện kết quả (`result`) từ CLI
     pub(super) result_seen: bool,
+    /// Tác vụ nền còn chạy lúc lượt kết thúc: nếu không rỗng thì stream chuyển sang `background_wait`
+    /// (còn đang chạy) thay vì `done`.
+    pub(super) background_tasks: Vec<crate::models::BackgroundTask>,
 }
 
 /// Ghép một `text_delta` của agy vào văn bản đã chốt. Khi sang bước trả lời khác (chỉ số bước đổi),

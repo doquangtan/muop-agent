@@ -3,6 +3,7 @@ pub mod bridge;
 pub mod chat;
 pub mod claude;
 pub mod claude_auth;
+pub mod deletion;
 pub mod docker;
 pub mod files;
 pub mod fsmount;
@@ -12,6 +13,7 @@ pub mod lsp;
 pub mod mcp;
 pub mod meta;
 pub mod models;
+pub mod openapi;
 pub mod plans;
 pub mod processes;
 pub mod projects;
@@ -21,6 +23,7 @@ pub mod sessions;
 pub mod setup;
 pub mod sftp;
 pub mod ssh;
+pub mod trash;
 pub mod verify_job;
 
 use crate::chat::AppState;
@@ -56,8 +59,16 @@ pub fn router() -> Router<AppState> {
         .route("/ping", get(meta::handle_ping))
         .route("/health", get(meta::handle_ping))
         .route("/api/ping", get(meta::handle_ping))
+        .route("/api/openapi.json", get(openapi::handle_openapi_json))
+        .route("/openapi.json", get(openapi::handle_openapi_json))
+        .route("/api/swagger.json", get(openapi::handle_openapi_json))
         .route("/api/chat/send", post(chat::handle_chat_send))
         .route("/api/chat/stop", post(chat::handle_chat_stop))
+        .route("/api/chat/permission", post(chat::handle_chat_permission))
+        .route(
+            "/api/settings/permission",
+            get(chat::handle_permission_mode_get).post(chat::handle_permission_mode_set),
+        )
         .route("/api/chat/attachment", get(chat::handle_chat_attachment))
         .route(
             "/api/chat/retry/cancel",
@@ -232,6 +243,14 @@ pub fn router() -> Router<AppState> {
             post(models::handle_model_context_limit_set),
         )
         .route("/api/project/create", post(projects::handle_project_create))
+        .route("/api/project/delete", post(deletion::handle_project_delete))
+        .route(
+            "/api/conversation/delete",
+            post(deletion::handle_conversation_delete),
+        )
+        .route("/api/trash", get(trash::handle_trash_list))
+        .route("/api/trash/restore", post(trash::handle_trash_restore))
+        .route("/api/trash/purge", post(trash::handle_trash_purge))
         .route("/api/project/agents", get(projects::handle_project_agents))
         .route(
             "/api/claude/extensions",

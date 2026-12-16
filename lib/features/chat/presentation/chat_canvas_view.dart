@@ -12,8 +12,10 @@ import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/features/agy_auth/data/agy_verification_api.dart';
 import 'package:muop_agent/features/agy_auth/presentation/agy_verification_banner.dart';
 import 'package:muop_agent/features/chat/domain/ask_questions.dart';
+import 'package:muop_agent/features/chat/domain/checklist_steps.dart';
 import 'package:muop_agent/core/theme/chat_theme_painter.dart';
 import 'package:muop_agent/core/widgets/liquid_glass.dart';
+import 'package:muop_agent/core/widgets/mermaid/mermaid_diagram_view.dart';
 import 'package:muop_agent/core/widgets/spinning_icon.dart';
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
@@ -23,6 +25,9 @@ import 'package:muop_agent/features/chat/domain/outgoing_message.dart';
 import 'package:muop_agent/features/chat/presentation/composer_clipboard_image.dart';
 import 'package:muop_agent/features/chat/presentation/composer_image_picker.dart';
 import 'package:muop_agent/features/chat/presentation/outgoing_message_bubble.dart';
+import 'package:muop_agent/features/chat/presentation/permission_request_card.dart';
+import 'package:muop_agent/features/chat/presentation/permission_mode_chip.dart';
+import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/features/bridge/domain/peer_models.dart';
 import 'package:muop_agent/features/chat/presentation/quota_detail_sheet.dart';
 import 'package:muop_agent/features/chat/presentation/run_command_dialog.dart';
@@ -38,12 +43,14 @@ import 'package:muop_agent/features/quota/domain/quota_entities.dart';
 import 'package:muop_agent/features/projects/domain/project_entities.dart';
 import 'package:muop_agent/features/server_files/presentation/server_file_browser_sheet.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
+import 'package:muop_agent/features/sessions/domain/step_merge.dart';
 import 'package:muop_agent/features/sessions/presentation/agent_presentation.dart';
 
 part 'canvas/ask_question_card.dart';
 part 'canvas/blocks.dart';
 part 'canvas/canvas_models.dart';
 part 'canvas/chat_wallpaper.dart';
+part 'canvas/checklist_card.dart';
 part 'canvas/composer.dart';
 part 'canvas/composer_pill.dart';
 part 'canvas/dialogs.dart';
@@ -111,6 +118,7 @@ class ChatCanvasView extends StatefulWidget {
     this.peerHost = '',
     this.isPeerSession = false,
     required this.onStopTurn,
+    this.onAnswerPermission,
     required this.onOpenFileBrowser,
     required this.onOpenChangesTab,
     required this.onInspectFileChange,
@@ -196,6 +204,11 @@ class ChatCanvasView extends StatefulWidget {
   /// Conversation đang mở chạy trên máy phụ: chỉ hiện model của máy phụ
   final bool isPeerSession;
   final VoidCallback onStopTurn;
+
+  /// Trả lời yêu cầu quyền dùng tool của Claude (`true` = cho phép). Trả về `null` khi máy chủ nhận,
+  /// hoặc thông báo lỗi. Không truyền thì thẻ quyền không hiện.
+  final Future<String?> Function(String requestId, bool allow)?
+  onAnswerPermission;
 
   /// Lịch tự gửi lại sau rate limit của conversation đang mở (null nếu không có)
   final PendingRetry? pendingRetry;
@@ -330,7 +343,6 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
   bool _isTaskRunningExpanded = false;
   String? _dismissedGitAheadHash;
   bool _isPushingGit = false;
-  bool _composerRevealed = false;
 
   /// Lưu trạng thái mở rộng (show full) của từng đoạn response theo turnIndex
   final Set<int> _expandedResponseTurns = {};
@@ -382,13 +394,9 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
     super.didUpdateWidget(oldWidget);
     final oldId = oldWidget.session?.id;
     final newId = widget.session?.id;
-    if (_isTurnRunning(oldWidget) && !_isTurnRunning(widget)) {
-      _composerRevealed = false;
-    }
     if (oldId != newId ||
         oldWidget.isNewConversationMode != widget.isNewConversationMode) {
       _switchDraft(oldWidget);
-      _composerRevealed = false;
       _loadedTurnCount = _pageSize;
       _isLoadingMoreTurns = false;
       _hasLoadedAllServerHistory = false;
@@ -433,10 +441,11 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
           );
           _scheduleOlderTurnsCheck();
         }
+        // Có bước mới ở cuối (khóa bước cuối đổi). Không so `stepIndex`: agy có thể ghi chỉ số lùi/trùng
         final appendedNewer =
             newSteps.isNotEmpty &&
             oldSteps.isNotEmpty &&
-            newSteps.last.stepIndex > oldSteps.last.stepIndex;
+            stepKey(newSteps.last) != stepKey(oldSteps.last);
         // Chỉ tự động cuộn xuống đáy khi có bước mới ở cuối và người dùng đang ở gần đáy (pixels < 120)
         if (!_isLoadingMoreTurns &&
             appendedNewer &&
@@ -523,11 +532,27 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
     final currentStepsSignature = Object.hash(
       session?.steps.length ?? 0,
       firstStepForSig?.stepIndex,
-      lastStepForSig?.stepIndex,
+      lastStepForSig == null ? null : stepKey(lastStepForSig),
       lastStepForSig?.status,
       lastStepForSig?.content.length,
       lastStepForSig?.thinking.length,
       lastStepForSig?.toolCalls.length,
+      lastStepForSig?.toolCalls
+          .where((t) => isChecklistTool(t.name))
+          .lastOrNull
+          ?.args['steps'],
+      lastStepForSig?.toolCalls
+          .where((t) => isChecklistTool(t.name))
+          .lastOrNull
+          ?.args['todos'],
+      lastStepForSig?.toolCalls
+          .where((t) => isChecklistTool(t.name))
+          .lastOrNull
+          ?.args['status'],
+      lastStepForSig?.toolCalls
+          .where((t) => isChecklistTool(t.name))
+          .lastOrNull
+          ?.resultBrief,
       session?.updatedAt.millisecondsSinceEpoch,
       session?.status,
       widget.activeStream?.isRunning,
@@ -538,6 +563,7 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
       widget.activeStream?.activeStepType,
       // Cờ chờ đáp án đổi thì thẻ câu hỏi phải được dựng lại dù transcript chưa đổi
       widget.activeStream?.awaitingAnswer,
+      widget.activeStream?.backgroundTasks.length,
     );
     // Tin đang gửi/lỗi là dữ liệu của khung chat: đổi trạng thái thì khối chat phải dựng lại
     final currentOutgoingHash = Object.hashAll(

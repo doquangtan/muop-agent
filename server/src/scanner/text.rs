@@ -129,6 +129,18 @@ pub(super) fn build_tool_summary_label(tool_name: &str, args: &HashMap<String, V
             let p = args.get("Pattern").and_then(|v| v.as_str()).unwrap_or("");
             format!("Tìm tệp \"{}\"", p)
         }
+        "update_steps" => {
+            if let Some(raw) = args.get("steps").and_then(|v| v.as_str()) {
+                if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) {
+                    let done = items
+                        .iter()
+                        .filter(|i| i.get("status").and_then(|s| s.as_str()) == Some("done"))
+                        .count();
+                    return format!("Cập nhật checklist ({}/{})", done, items.len());
+                }
+            }
+            "Cập nhật checklist".to_string()
+        }
         _ => tool_name.to_string(),
     }
 }

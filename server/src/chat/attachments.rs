@@ -151,9 +151,12 @@ pub fn claude_stream_input_line(prompt: &str, images: &[PreparedImage]) -> Strin
     if !prompt.trim().is_empty() {
         content.push(json!({"type": "text", "text": prompt}));
     }
+    // Cùng dạng dòng user mà extension Claude Code ghi vào stdin (`parent_tool_use_id: null` = tin gốc của người
+    // dùng, không phải phản hồi của một tool). Đã kiểm chứng dạng này với CLI 2.1.341.
     let msg = json!({
         "type": "user",
         "message": {"role": "user", "content": content},
+        "parent_tool_use_id": null,
     });
     format!("{msg}\n")
 }

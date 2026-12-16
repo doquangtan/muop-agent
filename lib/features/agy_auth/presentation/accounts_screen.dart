@@ -284,7 +284,7 @@ class _AccountsScreenState extends State<AccountsScreenView> {
               ],
               if (_state!.loggedIn)
                 AccountLogoutButton(busy: _busy, onLogout: _confirmLogout)
-              else if (_state!.terminalOpen)
+              else if (_state!.loginFlowActive)
                 AgyLoginPanel(
                   state: _state!,
                   busy: _busy,

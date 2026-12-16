@@ -1,6 +1,7 @@
 use super::*;
 
-pub fn scan_all_sessions(
+/// Mọi conversation trên đĩa, kể cả đã ẩn (dùng cho thùng rác và xóa vĩnh viễn)
+pub fn scan_all_sessions_unfiltered(
     active_streams: &HashMap<String, ChatTurnStreamState>,
     active_id: Option<&str>,
     max_sessions: usize,
@@ -345,5 +346,22 @@ pub fn scan_all_sessions(
     sessions.extend(crate::claude::code::scan_sessions(active_streams));
     // Trả bộ nhớ của các bản parse tạm về hệ điều hành (glibc giữ lại trong arena)
     crate::infra::platform::release_unused_memory();
+    sessions
+}
+
+/// Conversation hiển thị trong muop: bỏ conversation đã ẩn và conversation thuộc project đã ẩn
+pub fn scan_all_sessions(
+    active_streams: &HashMap<String, ChatTurnStreamState>,
+    active_id: Option<&str>,
+    max_sessions: usize,
+) -> Vec<ConversationSession> {
+    let mut sessions = scan_all_sessions_unfiltered(active_streams, active_id, max_sessions);
+    let hidden_convs = crate::infra::store::hidden_conversation_ids();
+    let hidden_projects = crate::infra::store::hidden_project_names();
+    if !hidden_convs.is_empty() || !hidden_projects.is_empty() {
+        sessions.retain(|s| {
+            !hidden_convs.contains(&s.id) && !hidden_projects.contains(&s.project_name)
+        });
+    }
     sessions
 }

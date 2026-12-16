@@ -145,11 +145,57 @@ pub fn account_state() -> Result<AccountState, String> {
             }
         }
     }
-    let state = query_account_state()?;
+    // Hỏi hub trước, như extension Antigravity (`GetUserStatus`). ACP chỉ dùng khi hub không trả lời được.
+    let state = match account_state_via_hub() {
+        Ok(state) => state,
+        Err(_) => query_account_state()?,
+    };
     if let Ok(mut guard) = ACCOUNT_CACHE.lock() {
         *guard = Some((Instant::now(), state.clone()));
     }
     Ok(state)
+}
+
+/// Trạng thái tài khoản qua hub: `GetUserStatus` (cùng RPC extension dùng). Lỗi hub trả `Err` để dùng ACP dự phòng.
+pub fn account_state_via_hub() -> Result<AccountState, String> {
+    let client = crate::agy_account::login_hub_client()?;
+    let v = client.call(
+        "GetUserStatus",
+        &json!({}),
+        std::time::Duration::from_secs(10),
+    )?;
+    parse_hub_account_state(&v)
+}
+
+/// Đọc `GetUserStatus` của hub (hàm thuần, có test). Có email: đã đăng nhập, gói lấy từ `planName`.
+/// Thông báo "not logged into" trong `cascadeModelConfigData`: chưa đăng nhập. Khác: `Err`.
+pub(crate) fn parse_hub_account_state(v: &Value) -> Result<AccountState, String> {
+    let email = v
+        .pointer("/userStatus/email")
+        .and_then(Value::as_str)
+        .filter(|e| !e.is_empty());
+    if email.is_some() {
+        let tier = v
+            .pointer("/userStatus/planStatus/planInfo/planName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        return Ok(AccountState {
+            logged_in: true,
+            tier,
+        });
+    }
+    let err = v
+        .pointer("/userStatus/cascadeModelConfigData/errorMessage")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if err.contains("not logged into") {
+        return Ok(AccountState {
+            logged_in: false,
+            tier: String::new(),
+        });
+    }
+    Err(format!("hub chưa trả trạng thái tài khoản: {err}"))
 }
 
 /// Bỏ cache trạng thái tài khoản (gọi khi đăng nhập hoặc đăng xuất đổi trạng thái)
@@ -201,6 +247,72 @@ pub(crate) fn tier_name(result: &Value) -> Option<String> {
 /// Danh sách model của tài khoản (id, tên hiển thị) từ `session/new`. Phiên tạm được đóng ngay và không gửi
 /// prompt nên không tốn quota. Chưa đăng nhập thì ACP trả lỗi và hàm này trả `Err` (người gọi giữ danh sách cũ).
 pub fn list_models() -> Result<Vec<(String, String)>, String> {
+    // Hỏi hub trước (`GetAvailableModels`, cùng RPC extension dùng). ACP chỉ dùng khi hub không trả được.
+    match list_models_via_hub() {
+        Ok(models) => Ok(models),
+        Err(_) => list_models_via_acp(),
+    }
+}
+
+/// Danh sách model qua hub (`GetAvailableModels`), đã lọc bằng [`hub_chat_models`].
+pub fn list_models_via_hub() -> Result<Vec<(String, String)>, String> {
+    let client = crate::agy_account::login_hub_client()?;
+    let v = client.call(
+        "GetAvailableModels",
+        &json!({}),
+        std::time::Duration::from_secs(20),
+    )?;
+    let models = hub_chat_models(&v);
+    if models.is_empty() {
+        return Err("hub không trả danh sách model".into());
+    }
+    Ok(models)
+}
+
+/// Danh sách đầy đủ model của `GetAvailableModels` (không lọc), sắp theo phiên bản mới nhất trước.
+/// Model không có số phiên bản (ví dụ `tab_*`) xếp cuối. Hàm thuần, có test.
+pub(crate) fn hub_chat_models(v: &Value) -> Vec<(String, String)> {
+    let Some(models) = v.pointer("/response/models").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, String)> = models
+        .iter()
+        .map(|(id, info)| {
+            let name = info
+                .get("displayName")
+                .and_then(Value::as_str)
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or(id)
+                .trim()
+                .to_string();
+            (id.clone(), name)
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        model_version_key(&b.0)
+            .cmp(&model_version_key(&a.0))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    out
+}
+
+/// Số phiên bản của model id để sắp xếp: `claude-opus-5-5-high` → [5,5], `gemini-3.1-flash` → [3,1],
+/// `gemini-4-hydrogen` → [4]. Id không có số (ví dụ `tab_flash_lite_preview`) → [] (xếp cuối khi giảm dần).
+pub(crate) fn model_version_key(id: &str) -> Vec<u64> {
+    let mut out = Vec::new();
+    for part in id.split('-') {
+        let is_version = !part.is_empty()
+            && part
+                .split('.')
+                .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if is_version {
+            out.extend(part.split('.').filter_map(|n| n.parse::<u64>().ok()));
+        }
+    }
+    out
+}
+
+fn list_models_via_acp() -> Result<Vec<(String, String)>, String> {
     let mut acp = AcpProcess::start()?;
     acp.request(
         "initialize",
@@ -253,6 +365,16 @@ pub fn touch_auth() -> Result<(), String> {
 /// Đăng xuất qua ACP (`auth.logout` trong `agentCapabilities` của agy). Chỉ gửi lệnh: việc token đã bị xóa
 /// được kiểm tra bằng [`account_state`] ở nơi gọi. Xóa cache trạng thái để lần hỏi sau không dùng kết quả cũ.
 pub fn logout() -> Result<(), String> {
+    // Đăng xuất qua hub (`AuthLogout`) trước; ACP chỉ dùng khi hub không làm được
+    if let Ok(client) = crate::agy_account::login_hub_client() {
+        if client
+            .call("AuthLogout", &json!({}), std::time::Duration::from_secs(30))
+            .is_ok()
+        {
+            invalidate_account_cache();
+            return Ok(());
+        }
+    }
     let mut acp = AcpProcess::start()?;
     acp.request(
         "initialize",
@@ -281,5 +403,78 @@ mod tests {
             tier_name(&json!({"_meta": {"antigravity": {"tier": {"name": ""}}}})),
             None
         );
+    }
+
+    #[test]
+    fn hub_user_status_logged_in_reads_email_and_plan() {
+        let v = json!({"userStatus": {"email": "a@b.c", "planStatus": {"planInfo": {"planName": "Pro"}}}});
+        let s = parse_hub_account_state(&v).unwrap();
+        assert!(s.logged_in);
+        assert_eq!(s.tier, "Pro");
+    }
+
+    #[test]
+    fn hub_user_status_logged_out_is_not_an_error() {
+        let v = json!({"userStatus": {"cascadeModelConfigData": {"errorMessage": "error getting token source: You are not logged into Antigravity."}}});
+        let s = parse_hub_account_state(&v).unwrap();
+        assert!(!s.logged_in);
+    }
+
+    #[test]
+    fn hub_user_status_unknown_shape_falls_back() {
+        let v = json!({"userStatus": {}});
+        assert!(parse_hub_account_state(&v).is_err());
+    }
+
+    #[test]
+    fn hub_chat_models_lists_all_models_newest_first() {
+        let v = json!({"response": {"models": {
+            "gemini-4-neon-high": {"displayName": "Gemini 4 Neon (High)"},
+            "gemini-2.5-flash": {"displayName": "Gemini 2.5 Flash"},
+            "gemini-3.1-flash-lite": {"displayName": "Gemini 3.1 Flash Lite"},
+            "gemini-3.8-flash-tiered": {"displayName": "Gemini 3.8 Flash"},
+            "claude-opus-5-5-high": {"displayName": "Claude Opus 5.5 (High)"},
+            "tab_flash_lite_preview": {"displayName": "Tab"},
+            "gemini-pro-orchestrator": {"displayName": "Orchestrator"},
+            "gemini-4-hydrogen-low": {}
+        }}});
+        let out = hub_chat_models(&v);
+        let ids: Vec<&str> = out.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "claude-opus-5-5-high",
+                "gemini-4-hydrogen-low",
+                "gemini-4-neon-high",
+                "gemini-3.8-flash-tiered",
+                "gemini-3.1-flash-lite",
+                "gemini-2.5-flash",
+                "gemini-pro-orchestrator",
+                "tab_flash_lite_preview",
+            ]
+        );
+        // Thiếu displayName thì dùng id làm tên
+        let hydro = out
+            .iter()
+            .find(|(id, _)| id == "gemini-4-hydrogen-low")
+            .unwrap();
+        assert_eq!(hydro.1, "gemini-4-hydrogen-low");
+    }
+
+    #[test]
+    fn model_version_key_reads_numeric_segments() {
+        assert_eq!(model_version_key("claude-opus-5-5-high"), vec![5, 5]);
+        assert_eq!(model_version_key("gemini-3.1-flash-lite"), vec![3, 1]);
+        assert_eq!(model_version_key("gemini-4-hydrogen-tiered-xhigh"), vec![4]);
+        assert!(model_version_key("tab_flash_lite_preview").is_empty());
+        assert!(
+            model_version_key("gemini-3.8-flash-tiered")
+                > model_version_key("gemini-3.1-flash-lite")
+        );
+    }
+
+    #[test]
+    fn hub_chat_models_empty_response_is_empty() {
+        assert!(hub_chat_models(&json!({})).is_empty());
     }
 }

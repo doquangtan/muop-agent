@@ -44,195 +44,199 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
             mainAxisSize: MainAxisSize.min,
             children: [
               Align(
-            alignment: Alignment.centerRight,
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: isMobile ? 320 : 660),
-              // Content Layer: dùng bề mặt đục/gradient nhẹ theo theme widget User, tránh hiệu ứng nặng trong ListView
-              child: Container(
-                key: const Key('chat-user-bubble'),
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: chatTheme.userBubbleGradient,
-                  ),
-                  borderRadius: const BorderRadius.only(
-                    topLeft: Radius.circular(18),
-                    topRight: Radius.circular(18),
-                    bottomLeft: Radius.circular(18),
-                    bottomRight: Radius.circular(4),
-                  ),
-                  border: Border.all(
-                    color: chatTheme.userBubbleBorder,
-                    width: 0.85,
-                  ),
-                ),
-                padding: EdgeInsets.symmetric(
-                  horizontal: isMobile ? 14 : 18,
-                  vertical: isMobile ? 10 : 12,
-                ),
-                child: LayoutBuilder(
-                  builder: (context, boxConstraints) {
-                    final textStyle = TextStyle(
-                      fontSize: isMobile ? 13.5 : 14,
-                      height: 1.45,
-                      color: chatTheme.userBubbleText,
-                      fontWeight: FontWeight.w500,
-                    );
-
-                    final textDirection = Directionality.of(context);
-                    final cacheKey = Object.hash(
-                      promptContent,
-                      boxConstraints.maxWidth.round(),
-                      isMobile,
-                      textDirection,
-                    );
-                    var layout = _promptLayoutCache[cacheKey];
-                    if (layout == null) {
-                      final textSpan = TextSpan(
-                        text: promptContent,
-                        style: textStyle,
-                      );
-                      final textPainter = TextPainter(
-                        text: textSpan,
-                        maxLines: 5,
-                        textDirection: textDirection,
-                      )..layout(maxWidth: boxConstraints.maxWidth);
-                      final exceedsFiveLines = textPainter.didExceedMaxLines;
-                      if (!exceedsFiveLines) {
-                        layout = _CollapsedPromptLayout(
-                          exceedsFiveLines: false,
-                          hiddenLines: 0,
-                          collapsedText: promptContent,
+                alignment: Alignment.centerRight,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: isMobile ? 320 : 660),
+                  // Content Layer: dùng bề mặt đục/gradient nhẹ theo theme widget User, tránh hiệu ứng nặng trong ListView
+                  child: Container(
+                    key: const Key('chat-user-bubble'),
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: chatTheme.userBubbleGradient,
+                      ),
+                      borderRadius: const BorderRadius.only(
+                        topLeft: Radius.circular(18),
+                        topRight: Radius.circular(18),
+                        bottomLeft: Radius.circular(18),
+                        bottomRight: Radius.circular(4),
+                      ),
+                      border: Border.all(
+                        color: chatTheme.userBubbleBorder,
+                        width: 0.85,
+                      ),
+                    ),
+                    padding: EdgeInsets.symmetric(
+                      horizontal: isMobile ? 14 : 18,
+                      vertical: isMobile ? 10 : 12,
+                    ),
+                    child: LayoutBuilder(
+                      builder: (context, boxConstraints) {
+                        final textStyle = TextStyle(
+                          fontSize: isMobile ? 13.5 : 14,
+                          height: 1.45,
+                          color: chatTheme.userBubbleText,
+                          fontWeight: FontWeight.w500,
                         );
-                      } else {
-                        final fullPainter = TextPainter(
-                          text: textSpan,
-                          textDirection: textDirection,
-                        )..layout(maxWidth: boxConstraints.maxWidth);
-                        final totalLines =
-                            fullPainter.computeLineMetrics().length;
-                        final hiddenPromptLines = math.max(0, totalLines - 5);
-                        layout = _CollapsedPromptLayout(
-                          exceedsFiveLines: true,
-                          hiddenLines: hiddenPromptLines,
-                          collapsedText: textFromVisualLine(
-                            fullPainter,
-                            promptContent,
-                            hiddenPromptLines,
-                          ),
-                        );
-                      }
-                      if (_promptLayoutCache.length > 200) {
-                        _promptLayoutCache.clear();
-                      }
-                      _promptLayoutCache[cacheKey] = layout;
-                    }
-                    final exceedsFiveLines = layout.exceedsFiveLines;
-                    final hiddenPromptLines = layout.hiddenLines;
-                    final collapsedPrompt = layout.collapsedText;
 
-                    return Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        // Nút xem toàn bộ nằm trên cùng, căn phải
-                        if (exceedsFiveLines) ...[
-                          Align(
-                            alignment: Alignment.centerRight,
-                            child: InkWell(
-                              onTap: () {
-                                _applyState(() {
-                                  if (isExpanded) {
-                                    _expandedPromptTurns.remove(turnIndex);
-                                  } else {
-                                    _expandedPromptTurns.add(turnIndex);
-                                  }
-                                });
-                              },
-                              borderRadius: BorderRadius.circular(4),
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 6,
-                                  vertical: 3,
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Text(
-                                      isExpanded
-                                          ? 'Thu gọn'
-                                          : 'Xem toàn bộ ($hiddenPromptLines dòng ẩn)',
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.w600,
-                                        color: chatTheme.userBubbleLink,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 2),
-                                    Icon(
-                                      isExpanded
-                                          ? Icons.unfold_less_rounded
-                                          : Icons.unfold_more_rounded,
-                                      size: 16,
-                                      color: chatTheme.userBubbleLink,
-                                    ),
-                                  ],
-                                ),
+                        final textDirection = Directionality.of(context);
+                        final cacheKey = Object.hash(
+                          promptContent,
+                          boxConstraints.maxWidth.round(),
+                          isMobile,
+                          textDirection,
+                        );
+                        var layout = _promptLayoutCache[cacheKey];
+                        if (layout == null) {
+                          final textSpan = TextSpan(
+                            text: promptContent,
+                            style: textStyle,
+                          );
+                          final textPainter = TextPainter(
+                            text: textSpan,
+                            maxLines: 5,
+                            textDirection: textDirection,
+                          )..layout(maxWidth: boxConstraints.maxWidth);
+                          final exceedsFiveLines =
+                              textPainter.didExceedMaxLines;
+                          if (!exceedsFiveLines) {
+                            layout = _CollapsedPromptLayout(
+                              exceedsFiveLines: false,
+                              hiddenLines: 0,
+                              collapsedText: promptContent,
+                            );
+                          } else {
+                            final fullPainter = TextPainter(
+                              text: textSpan,
+                              textDirection: textDirection,
+                            )..layout(maxWidth: boxConstraints.maxWidth);
+                            final totalLines = fullPainter
+                                .computeLineMetrics()
+                                .length;
+                            final hiddenPromptLines = math.max(
+                              0,
+                              totalLines - 5,
+                            );
+                            layout = _CollapsedPromptLayout(
+                              exceedsFiveLines: true,
+                              hiddenLines: hiddenPromptLines,
+                              collapsedText: textFromVisualLine(
+                                fullPainter,
+                                promptContent,
+                                hiddenPromptLines,
                               ),
-                            ),
-                          ),
-                          const SizedBox(height: 4),
-                        ],
-                        if (userStep.imageUrls.isNotEmpty) ...[
-                          Align(
-                            alignment: Alignment.centerRight,
-                            child: _UserAttachmentThumbs(
-                              urls: userStep.imageUrls,
-                              baseUrl: widget.serverBaseUrl,
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                        ] else if (userStep.imageCount > 0) ...[
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                Icons.image_outlined,
-                                size: 14,
-                                color: chatTheme.userBubbleText.withValues(
-                                  alpha: 0.78,
-                                ),
-                              ),
-                              const SizedBox(width: 4),
-                              Text(
-                                '${userStep.imageCount} ảnh đính kèm',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w600,
-                                  color: chatTheme.userBubbleText.withValues(
-                                    alpha: 0.78,
+                            );
+                          }
+                          if (_promptLayoutCache.length > 200) {
+                            _promptLayoutCache.clear();
+                          }
+                          _promptLayoutCache[cacheKey] = layout;
+                        }
+                        final exceedsFiveLines = layout.exceedsFiveLines;
+                        final hiddenPromptLines = layout.hiddenLines;
+                        final collapsedPrompt = layout.collapsedText;
+
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            // Nút xem toàn bộ nằm trên cùng, căn phải
+                            if (exceedsFiveLines) ...[
+                              Align(
+                                alignment: Alignment.centerRight,
+                                child: InkWell(
+                                  onTap: () {
+                                    _applyState(() {
+                                      if (isExpanded) {
+                                        _expandedPromptTurns.remove(turnIndex);
+                                      } else {
+                                        _expandedPromptTurns.add(turnIndex);
+                                      }
+                                    });
+                                  },
+                                  borderRadius: BorderRadius.circular(4),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 6,
+                                      vertical: 3,
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text(
+                                          isExpanded
+                                              ? 'Thu gọn'
+                                              : 'Xem toàn bộ ($hiddenPromptLines dòng ẩn)',
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w600,
+                                            color: chatTheme.userBubbleLink,
+                                          ),
+                                        ),
+                                        const SizedBox(width: 2),
+                                        Icon(
+                                          isExpanded
+                                              ? Icons.unfold_less_rounded
+                                              : Icons.unfold_more_rounded,
+                                          size: 16,
+                                          color: chatTheme.userBubbleLink,
+                                        ),
+                                      ],
+                                    ),
                                   ),
                                 ),
                               ),
+                              const SizedBox(height: 4),
                             ],
-                          ),
-                          const SizedBox(height: 6),
-                        ],
-                        // Thu gọn: hiện 5 dòng cuối; mở rộng: toàn bộ nội dung
-                        Text(
-                          (isExpanded || !exceedsFiveLines)
-                              ? promptContent
-                              : collapsedPrompt,
-                          style: textStyle,
-                        ),
-                      ],
-                    );
-                  },
+                            if (userStep.imageUrls.isNotEmpty) ...[
+                              Align(
+                                alignment: Alignment.centerRight,
+                                child: _UserAttachmentThumbs(
+                                  urls: userStep.imageUrls,
+                                  baseUrl: widget.serverBaseUrl,
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                            ] else if (userStep.imageCount > 0) ...[
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.image_outlined,
+                                    size: 14,
+                                    color: chatTheme.userBubbleText.withValues(
+                                      alpha: 0.78,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    '${userStep.imageCount} ảnh đính kèm',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: chatTheme.userBubbleText
+                                          .withValues(alpha: 0.78),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                            ],
+                            // Thu gọn: hiện 5 dòng cuối; mở rộng: toàn bộ nội dung
+                            Text(
+                              (isExpanded || !exceedsFiveLines)
+                                  ? promptContent
+                                  : collapsedPrompt,
+                              style: textStyle,
+                            ),
+                          ],
+                        );
+                      },
+                    ),
+                  ),
                 ),
               ),
-            ),
-          ),
               _buildShareButton(context, userStep.stepIndex),
             ],
           ),
@@ -280,6 +284,14 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
     required bool isMobile,
   }) {
     if (block.isCode) {
+      final langFirst = block.language
+          .trim()
+          .split(RegExp(r'\s+'))
+          .first
+          .toUpperCase();
+      if (langFirst == 'MERMAID') {
+        return MermaidBlockCard(code: block.text, isMobile: isMobile);
+      }
       return Container(
         margin: const EdgeInsets.symmetric(vertical: 6),
         decoration: BoxDecoration(
@@ -528,10 +540,7 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
           decoration: BoxDecoration(
             color: chatTheme.aiBubbleBackground,
             borderRadius: BorderRadius.circular(16),
-            border: Border.all(
-              color: chatTheme.aiBubbleBorder,
-              width: 0.85,
-            ),
+            border: Border.all(color: chatTheme.aiBubbleBorder, width: 0.85),
           ),
           padding: EdgeInsets.fromLTRB(
             isMobile ? 12 : 16,
@@ -561,6 +570,16 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
         stream.thinkingTokens,
       );
       return 'Đang suy nghĩ… ~$tokens token';
+    }
+    if (stream.activeStepType == 'background_wait') {
+      // Lượt đã xong nhưng còn tác vụ nền: model sẽ tự trả lời tiếp khi tác vụ xong
+      final tasks = stream.backgroundTasks;
+      if (tasks.isEmpty) return 'Đang chờ tác vụ nền…';
+      final first = tasks.first.description.trim();
+      final label = first.isEmpty
+          ? 'Đang chờ tác vụ nền'
+          : 'Đang chờ tác vụ nền: $first';
+      return tasks.length > 1 ? '$label (+${tasks.length - 1})' : label;
     }
     return lastStepTitle ?? 'Đang xử lý...';
   }
@@ -639,7 +658,9 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
         ? liveText
         : turn.finalAgentResponse;
     final hasTools = turn.totalToolCount > 0 || turn.totalThoughtCount > 0;
+    final checklistSteps = turn.latestChecklistSteps;
     final isSessionRunning = widget.session?.status == AgentStatus.running;
+    final isTurnActive = isLastTurn && (liveStream != null || isSessionRunning);
     final lastStep = turn.agentSteps.isNotEmpty ? turn.agentSteps.last : null;
 
     final allLines = responseText.trimRight().split('\n');
@@ -716,6 +737,20 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
         // Lượt phản hồi cuối cùng của AI là dạng hỏi (agy hoặc Claude): luôn render bộ câu hỏi,
         // không kiểm tra điều kiện luồng stream hay cờ awaitingAnswer. Điều kiện luồng stream chỉ
         // kiểm tra khi người dùng gửi đáp án (nếu luồng đã dừng thì gửi như một lượt chat mới).
+        // Yêu cầu quyền dùng tool đang chờ người dùng (Claude `can_use_tool`): thẻ cho phép / từ chối
+        if (isLastTurn &&
+            liveStream?.permissionRequest != null &&
+            widget.onAnswerPermission != null) ...[
+          const SizedBox(height: 10),
+          PermissionRequestCard(
+            key: ValueKey('perm_${liveStream!.permissionRequest!.requestId}'),
+            request: liveStream.permissionRequest!,
+            onAnswer: (allow) => widget.onAnswerPermission!(
+              liveStream.permissionRequest!.requestId,
+              allow,
+            ),
+          ),
+        ],
         if (isLastTurn && turn.pendingAskQuestions.isNotEmpty) ...[
           const SizedBox(height: 10),
           _AskQuestionCard(
@@ -746,6 +781,14 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
             textTheme,
             lastStep?.vietnameseTitle ?? 'Đang xử lý...',
           ),
+        if (checklistSteps.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          _UpdateStepsChecklistCard(
+            key: ValueKey('chat-turn-checklist-${turn.turnIndex}'),
+            steps: checklistSteps,
+            isTurnActive: isTurnActive,
+          ),
+        ],
         if (hasTools || turn.groupedFiles.isNotEmpty) ...[
           const SizedBox(height: 10),
           // Wrap: trên màn hình hẹp nút tool action và chip file tự xuống dòng thay vì tràn
@@ -801,8 +844,7 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
                   ),
                 ),
               ),
-            if (shareFrom != null)
-              _buildShareButton(context, shareFrom),
+            if (shareFrom != null) _buildShareButton(context, shareFrom),
           ],
         ),
       ],

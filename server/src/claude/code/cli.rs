@@ -213,10 +213,9 @@ mod effort_tests {
 }
 
 // ---------------------------------------------------------------------------
-// Danh sách model lấy từ API Anthropic (không hardcode)
+// Danh sách model lấy từ `initialize` của CLI (không hardcode)
 // ---------------------------------------------------------------------------
 
-const CLAUDE_MODELS_URL: &str = "https://api.anthropic.com/v1/models?limit=100";
 const CLAUDE_MODELS_TTL: Duration = Duration::from_secs(600);
 const CLAUDE_MODELS_EMPTY_TTL: Duration = Duration::from_secs(60);
 
@@ -246,89 +245,32 @@ pub fn claude_base_models() -> Vec<String> {
     ids
 }
 
+/// Model từ `initialize` của CLI (kênh điều khiển, xem `control.rs`). Không gọi API và không đọc token OAuth.
 fn fetch_claude_base_models() -> Option<Vec<String>> {
-    let token = claude_oauth_token()?;
-    // curl thay vì reqwest: reqwest của dự án không bật TLS. Token đi qua stdin (`-K -`), không lộ trên dòng lệnh.
-    let config = format!(
-        "url = \"{CLAUDE_MODELS_URL}\"\n\
-         header = \"Authorization: Bearer {token}\"\n\
-         header = \"anthropic-version: 2023-06-01\"\n\
-         header = \"anthropic-beta: oauth-2025-04-20\"\n"
-    );
-    let mut child = std::process::Command::new("curl")
-        .args(["-s", "-f", "-m", "10", "-K", "-"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
-        let _ = stdin.write_all(config.as_bytes());
-    }
-    let out = child.wait_with_output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let body: Value = serde_json::from_slice(&out.stdout).ok()?;
-    Some(parse_claude_model_ids(&body))
+    let replies = super::control::query(&[]).ok()?;
+    Some(parse_init_model_ids(&replies.init))
 }
 
-/// Access token OAuth của Claude Code CLI. Trên macOS CLI giữ token thật trong Keychain (mục
-/// "Claude Code-credentials"); file `~/.claude/.credentials.json` là bản sao không được CLI ghi lại khi làm mới,
-/// nên hết hạn sớm (đã gặp: 401 trên Mac trong khi CLI vẫn đăng nhập). Thử Keychain trước, rồi file;
-/// token hết hạn hoặc không hợp lệ thì bỏ qua. Keychain khóa (ví dụ phiên SSH) thì không đọc được và dùng file.
-fn claude_oauth_token() -> Option<String> {
-    let mut sources = Vec::new();
-    if crate::infra::platform::IS_MACOS {
-        sources.extend(keychain_credentials());
-    }
-    sources.extend(file_credentials());
-    sources
-        .iter()
-        .find_map(|raw| token_from_credentials(raw, chrono::Utc::now().timestamp_millis()))
-}
-
-/// Nội dung `.credentials.json` từ file của CLI
-fn file_credentials() -> Option<String> {
-    let path = crate::infra::paths::home_dir().join(".claude/.credentials.json");
-    std::fs::read_to_string(path).ok()
-}
-
-/// Nội dung mục Keychain "Claude Code-credentials" (JSON có cùng cấu trúc với file). Lỗi (khóa, không có mục) thì None.
-pub(crate) fn keychain_credentials() -> Option<String> {
-    let out = std::process::Command::new("security")
-        .args([
-            "find-generic-password",
-            "-s",
-            "Claude Code-credentials",
-            "-w",
-        ])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8(out.stdout).ok()
-}
-
-/// Lấy access token còn hạn từ nội dung credentials (hàm thuần; `now_ms` là thời điểm hiện tại tính bằng ms)
-pub(crate) fn token_from_credentials(raw: &str, now_ms: i64) -> Option<String> {
-    let v: Value = serde_json::from_str(raw.trim()).ok()?;
-    let oauth = v.get("claudeAiOauth")?;
-    let token = oauth.get("accessToken")?.as_str()?.to_string();
-    let expires_ms = oauth.get("expiresAt")?.as_i64()?;
-    // Token được ghép vào file cấu hình của curl: chỉ nhận ký tự an toàn
-    let token_ok = !token.is_empty()
-        && token
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-    if expires_ms <= now_ms || !token_ok {
-        return None;
-    }
-    Some(token)
+/// Id model gốc từ phản hồi `initialize`: lấy `resolvedModel` (ID đầy đủ có version) của mỗi model, bỏ alias
+/// (`default`, `opus`...). Cùng bộ lọc với `parse_claude_model_ids`.
+pub(crate) fn parse_init_model_ids(init: &Value) -> Vec<String> {
+    let data: Vec<Value> = init
+        .get("models")
+        .and_then(Value::as_array)
+        .map(|models| {
+            models
+                .iter()
+                .filter_map(|m| {
+                    let id = m
+                        .get("resolvedModel")
+                        .or_else(|| m.get("value"))
+                        .and_then(Value::as_str)?;
+                    Some(serde_json::json!({ "id": id }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    parse_claude_model_ids(&serde_json::json!({ "data": data }))
 }
 
 /// Lọc phản hồi `GET /v1/models`: chỉ id `claude-*`, bỏ bản ghi có hậu tố ngày (`-20251101`, trùng alias), giữ thứ tự, bỏ trùng
@@ -453,6 +395,34 @@ mod claude_model_list_tests {
         assert_eq!(claude_display_name("claude-opus-5"), "Claude Opus 5");
     }
 
+    /// Phản hồi `initialize` thật (rút gọn) của CLI 2.1.341: alias và ID đầy đủ có cùng `resolvedModel`
+    #[test]
+    fn init_models_keep_full_ids_and_drop_aliases_and_dated() {
+        let init = serde_json::json!({"models": [
+            {"value": "default", "resolvedModel": "claude-opus-5-5"},
+            {"value": "opus", "resolvedModel": "claude-opus-5-5"},
+            {"value": "sonnet", "resolvedModel": "claude-sonnet-5-5"},
+            {"value": "haiku", "resolvedModel": "claude-haiku-5-5"},
+            {"value": "claude-haiku-4-5-20251001", "resolvedModel": "claude-haiku-4-5-20251001"},
+            {"value": "claude-opus-4-6", "resolvedModel": "claude-opus-4-6"},
+        ]});
+        let ids = parse_init_model_ids(&init);
+        assert_eq!(
+            ids,
+            vec![
+                "claude-sonnet-5-5",
+                "claude-opus-5-5",
+                "claude-haiku-5-5",
+                "claude-opus-4-6"
+            ]
+        );
+    }
+
+    #[test]
+    fn init_without_models_gives_no_models() {
+        assert!(parse_init_model_ids(&serde_json::json!({"account": {}})).is_empty());
+    }
+
     #[test]
     fn missing_data_gives_no_models() {
         assert!(parse_claude_model_ids(&json!({"error": "x"})).is_empty());
@@ -464,39 +434,14 @@ mod claude_model_list_tests {
         assert!(!is_dated_snapshot("claude-opus-4-5"));
         assert!(!is_dated_snapshot("claude-fable-5-2"));
     }
-}
 
-#[cfg(test)]
-mod credential_tests {
-    use super::*;
-
-    fn creds(token: &str, expires_ms: i64) -> String {
-        format!(r#"{{"claudeAiOauth":{{"accessToken":"{token}","expiresAt":{expires_ms}}}}}"#)
-    }
-
+    /// Chạy Claude Code CLI thật (không gọi model). Chạy: `cargo test live_ -- --ignored`
     #[test]
-    fn fresh_token_is_used() {
-        assert_eq!(
-            token_from_credentials(&creds("sk-ant-oat01-abc", 2_000), 1_000).as_deref(),
-            Some("sk-ant-oat01-abc")
-        );
-    }
-
-    #[test]
-    fn expired_token_is_rejected() {
-        assert_eq!(token_from_credentials(&creds("abc", 1_000), 1_000), None);
-        assert_eq!(token_from_credentials(&creds("abc", 500), 1_000), None);
-    }
-
-    #[test]
-    fn unsafe_token_chars_are_rejected() {
-        assert_eq!(token_from_credentials(&creds("a b", 2_000), 1_000), None);
-        assert_eq!(token_from_credentials(&creds("a\"b", 2_000), 1_000), None);
-    }
-
-    #[test]
-    fn bad_json_is_rejected() {
-        assert_eq!(token_from_credentials("not json", 1_000), None);
-        assert_eq!(token_from_credentials("{}", 1_000), None);
+    #[ignore = "chạy Claude Code CLI thật"]
+    fn live_models_come_from_cli_initialize() {
+        let ids = super::claude_base_models();
+        eprintln!("live models: {ids:?}");
+        assert!(ids.iter().any(|id| id.starts_with("claude-")));
+        assert!(ids.iter().all(|id| id.starts_with("claude-")));
     }
 }

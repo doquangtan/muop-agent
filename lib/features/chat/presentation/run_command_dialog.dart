@@ -4,7 +4,15 @@ import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/features/ssh/domain/ssh_entities.dart';
 import 'package:muop_agent/features/ssh/presentation/ssh_terminal_panel.dart';
 
-const _shellLanguages = {'', 'bash', 'sh', 'shell', 'zsh', 'console', 'terminal'};
+const _shellLanguages = {
+  '',
+  'bash',
+  'sh',
+  'shell',
+  'zsh',
+  'console',
+  'terminal',
+};
 
 /// Khối mã có thể chạy trong shell: ngôn ngữ là shell (hoặc không ghi) và có nội dung.
 bool isRunnableShellBlock(String language, String text) {
@@ -42,9 +50,9 @@ Future<void> showRunCommandDialog(
   }
   if (!context.mounted) return;
   if (local == null) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(error ?? 'Không mở được terminal')),
-    );
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(error ?? 'Không mở được terminal')));
     return;
   }
   final host = local;

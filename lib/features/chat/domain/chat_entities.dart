@@ -1,4 +1,3 @@
-
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -39,6 +38,70 @@ class ChatSendResult {
   final String source;
 }
 
+/// Yêu cầu dùng tool đang chờ người dùng cho phép hoặc từ chối (Claude `can_use_tool`, như extension Claude Code)
+class PermissionRequest {
+  const PermissionRequest({
+    required this.requestId,
+    required this.toolName,
+    required this.input,
+    required this.createdAt,
+  });
+
+  final String requestId;
+  final String toolName;
+  final Map<String, dynamic> input;
+  final DateTime createdAt;
+
+  /// Tóm tắt ngắn để người dùng biết tool làm gì: lệnh, đường dẫn tệp hoặc một trường đầu tiên có chữ
+  String get summary {
+    // Khóa của Claude (snake_case) và của agy (PascalCase: CommandLine, Path)
+    for (final key in const [
+      'command',
+      'CommandLine',
+      'file_path',
+      'path',
+      'Path',
+      'url',
+      'pattern',
+      'description',
+    ]) {
+      final value = input[key];
+      if (value is String && value.trim().isNotEmpty) {
+        return value.trim();
+      }
+    }
+    if (input.isEmpty) return '';
+    return input.entries
+        .map((e) => '${e.key}: ${e.value}')
+        .join(', ')
+        .clipChars(240);
+  }
+
+  Map<String, dynamic> toJson() => {
+    'requestId': requestId,
+    'toolName': toolName,
+    'input': input,
+    'createdAt': createdAt.toIso8601String(),
+  };
+
+  factory PermissionRequest.fromJson(Map<String, dynamic> json) {
+    final rawInput = json['input'];
+    return PermissionRequest(
+      requestId: '${json['requestId'] ?? ''}',
+      toolName: '${json['toolName'] ?? ''}',
+      input: rawInput is Map
+          ? Map<String, dynamic>.from(rawInput)
+          : <String, dynamic>{},
+      createdAt:
+          DateTime.tryParse('${json['createdAt'] ?? ''}') ?? DateTime.now(),
+    );
+  }
+}
+
+extension _ClipChars on String {
+  String clipChars(int max) => length <= max ? this : '${substring(0, max)}…';
+}
+
 class ChatTurnStreamState {
   const ChatTurnStreamState({
     required this.conversationId,
@@ -53,7 +116,16 @@ class ChatTurnStreamState {
     this.thinkingTokens = 0,
     this.awaitingAnswer = false,
     this.verificationUrl = '',
+    this.permissionRequest,
+    this.backgroundTasks = const [],
   });
+
+  /// Yêu cầu quyền dùng tool đang chờ người dùng (`null` khi không có)
+  final PermissionRequest? permissionRequest;
+
+  /// Tác vụ nền còn chạy. Khi lượt đã xong mà còn tác vụ, `activeStepType == 'background_wait'` và
+  /// `isRunning == true` cho tới khi tác vụ xong và lượt tự sinh (CLI đánh thức model) trả lời xong.
+  final List<BackgroundTask> backgroundTasks;
 
   final String conversationId;
   final String projectPath;
@@ -91,6 +163,9 @@ class ChatTurnStreamState {
     int? thinkingTokens,
     bool? awaitingAnswer,
     String? verificationUrl,
+    PermissionRequest? permissionRequest,
+    bool clearPermissionRequest = false,
+    List<BackgroundTask>? backgroundTasks,
   }) {
     return ChatTurnStreamState(
       conversationId: conversationId ?? this.conversationId,
@@ -105,6 +180,10 @@ class ChatTurnStreamState {
       thinkingTokens: thinkingTokens ?? this.thinkingTokens,
       awaitingAnswer: awaitingAnswer ?? this.awaitingAnswer,
       verificationUrl: verificationUrl ?? this.verificationUrl,
+      permissionRequest: clearPermissionRequest
+          ? null
+          : (permissionRequest ?? this.permissionRequest),
+      backgroundTasks: backgroundTasks ?? this.backgroundTasks,
     );
   }
 
@@ -121,6 +200,8 @@ class ChatTurnStreamState {
         'thinkingTokens': thinkingTokens,
         'awaitingAnswer': awaitingAnswer,
         'verificationUrl': verificationUrl,
+    'permissionRequest': permissionRequest?.toJson(),
+    'backgroundTasks': backgroundTasks.map((t) => t.toJson()).toList(),
       };
 
   factory ChatTurnStreamState.fromJson(Map<String, dynamic> json) {
@@ -138,6 +219,48 @@ class ChatTurnStreamState {
       thinkingTokens: (json['thinkingTokens'] as num?)?.toInt() ?? 0,
       awaitingAnswer: json['awaitingAnswer'] == true,
       verificationUrl: '${json['verificationUrl'] ?? ''}',
+      permissionRequest: json['permissionRequest'] is Map
+          ? PermissionRequest.fromJson(
+              Map<String, dynamic>.from(json['permissionRequest'] as Map),
+            )
+          : null,
+      backgroundTasks: json['backgroundTasks'] is List
+          ? (json['backgroundTasks'] as List)
+                .whereType<Map>()
+                .map(
+                  (m) => BackgroundTask.fromJson(Map<String, dynamic>.from(m)),
+                )
+                .toList()
+          : const [],
+    );
+  }
+}
+
+/// Một tác vụ nền đang chạy (lệnh `run_in_background`, lệnh dài bị CLI chuyển nền)
+class BackgroundTask {
+  const BackgroundTask({
+    required this.id,
+    required this.description,
+    this.startedAt = '',
+  });
+
+  final String id;
+  final String description;
+
+  /// Thời điểm bắt đầu (RFC3339, UTC)
+  final String startedAt;
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'description': description,
+    'startedAt': startedAt,
+  };
+
+  factory BackgroundTask.fromJson(Map<String, dynamic> json) {
+    return BackgroundTask(
+      id: '${json['id'] ?? ''}',
+      description: '${json['description'] ?? ''}',
+      startedAt: '${json['startedAt'] ?? ''}',
     );
   }
 }

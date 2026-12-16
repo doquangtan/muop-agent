@@ -183,6 +183,21 @@ fn has_ask_question_tool(map: &Value) -> bool {
         })
 }
 
+/// Bước có tool `update_steps` bị cắt bớt tham số `steps` không (chỉ cần đọc bản đầy đủ khi `steps` không còn là JSON hợp lệ)
+fn has_truncated_update_steps_tool(map: &Value) -> bool {
+    map.get("tool_calls")
+        .and_then(|v| v.as_array())
+        .is_some_and(|calls| {
+            calls.iter().any(|c| {
+                c.get("name").and_then(|v| v.as_str()) == Some("update_steps")
+                    && c.get("args")
+                        .and_then(|a| a.get("steps"))
+                        .and_then(|s| s.as_str())
+                        .is_some_and(|s| !is_json_container(s))
+            })
+        })
+}
+
 /// Khôi phục nội dung agy đã cắt bớt trong `transcript.jsonl`.
 ///
 /// Khi nội dung dài (ví dụ kế hoạch gần 10.000 ký tự, hoặc danh sách câu hỏi `ask_question` dài),
@@ -196,9 +211,11 @@ pub(super) fn restore_truncated_fields(map: &mut Value, step_index: usize, trans
                 .into_iter()
                 .filter(|f| truncated.contains(f))
                 .collect();
-            // Chỉ khôi phục `tool_calls` bị cắt cho bước hỏi người dùng để bộ câu hỏi giữ nguyên JSON hợp lệ,
+            // Chỉ khôi phục `tool_calls` bị cắt cho bước hỏi người dùng hoặc `update_steps` bị cắt JSON,
             // tránh đọc file đầy đủ và phình payload cho các bước write_file/edit_file lớn.
-            if truncated.contains(&"tool_calls") && has_ask_question_tool(map) {
+            if truncated.contains(&"tool_calls")
+                && (has_ask_question_tool(map) || has_truncated_update_steps_tool(map))
+            {
                 fields.push("tool_calls");
             }
             fields
@@ -389,6 +406,46 @@ mod restore_truncated_tests {
             map["tool_calls"][0]["args"]["Content"],
             "CUT\n<truncated 99 bytes>"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn restores_truncated_update_steps_tool_calls_from_full_file() {
+        let dir = logs_dir();
+        let transcript = dir.join("transcript.jsonl");
+        let full = serde_json::json!({
+            "step_index": 72,
+            "tool_calls": [{
+                "name": "update_steps",
+                "args": {
+                    "steps": "[{\"status\":\"done\",\"title\":\"Bước 1\"},{\"status\":\"in_progress\",\"title\":\"Bước 2\"}]"
+                }
+            }]
+        });
+        std::fs::write(dir.join("transcript_full.jsonl"), format!("{full}\n")).unwrap();
+
+        let mut map = serde_json::json!({
+            "step_index": 72,
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [{
+                "name": "update_steps",
+                "args": {
+                    "steps": "[{\"status\":\"done\",\"title\":\"Bước 1...\n<truncated 80 bytes>"
+                }
+            }],
+            "truncated_fields": ["tool_calls"]
+        });
+        restore_truncated_fields(&mut map, 72, &transcript);
+        let step = parse_single_agent_step(&map, 72, Utc::now());
+        let raw = step.tool_calls[0]
+            .args
+            .get("steps")
+            .and_then(|v| v.as_str())
+            .expect("steps là chuỗi JSON");
+        let parsed: Value = serde_json::from_str(raw).expect("JSON hợp lệ sau khi khôi phục");
+        assert_eq!(parsed[0]["status"], "done");
+        assert_eq!(parsed[1]["status"], "in_progress");
+        assert_eq!(parsed[1]["title"], "Bước 2");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

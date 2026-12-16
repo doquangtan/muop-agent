@@ -12,9 +12,9 @@ use crate::scanner::parse_markdown_frontmatter;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -23,6 +23,7 @@ pub const CLAUDE_LIMIT_GROUP_PREFIX: &str = "Claude Code CLI";
 
 mod cache;
 mod cli;
+mod control;
 mod extensions;
 mod file_changes;
 mod lanes;

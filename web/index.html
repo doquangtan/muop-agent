@@ -32,6 +32,27 @@
   -->
   <!-- <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover"> -->
 
+  <!--
+    Khóa phóng to/thu nhỏ trang (app không cần zoom).
+    - viewport: Android/Chrome và các trình duyệt tôn trọng user-scalable=no.
+    - touch-action: pan-x pan-y: bỏ pinch-zoom và double-tap zoom (Chrome, Safari mới).
+    - gesture*: iOS Safari (từ iOS 10) bỏ qua user-scalable=no, nên chặn cử chỉ pinch ở JS.
+      Chỉ chặn sự kiện gesture của Safari, không đụng touch/pointer mà Flutter dùng.
+  -->
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <style>
+    /* iOS Safari tự zoom khi focus ô nhập có font dưới 16px. Flutter web đặt
+       font-size inline cho ô input/textarea ẩn; !important ghi đè giá trị đó.
+       Ô này trong suốt (chữ do Flutter vẽ), nên không đổi giao diện. */
+    input, textarea { font-size: 16px !important; }
+    html, body { touch-action: pan-x pan-y; }
+  </style>
+  <script>
+    ['gesturestart', 'gesturechange', 'gestureend'].forEach(function (type) {
+      document.addEventListener(type, function (e) { e.preventDefault(); }, { passive: false });
+    });
+  </script>
+
   <!-- iOS meta tags & icons -->
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="theme-color" content="#141519">

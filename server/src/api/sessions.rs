@@ -48,6 +48,10 @@ pub async fn handle_session_detail(
         .unwrap_or_default();
     streams.extend(crate::bridge::active_peer_streams());
     let sess = tokio::task::spawn_blocking(move || {
+        // Conversation đã xóa (ẩn) không còn tồn tại với muop
+        if crate::infra::store::hidden_conversation_ids().contains(&session_id) {
+            return None;
+        }
         scanner::get_single_session_with_streams(&session_id, &streams)
     })
     .await

@@ -74,8 +74,10 @@ class OutgoingMessage {
 /// Mã ngẫu nhiên cho mỗi tin nhắn gửi đi (đủ duy nhất trong một app)
 String newOutgoingId() {
   final rnd = Random.secure();
-  final salt = List.generate(4, (_) => rnd.nextInt(1 << 16).toRadixString(36))
-      .join();
+  final salt = List.generate(
+    4,
+    (_) => rnd.nextInt(1 << 16).toRadixString(36),
+  ).join();
   return '${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}-$salt';
 }
 
@@ -114,8 +116,7 @@ List<OutgoingMessage> visibleOutgoing(
   return messages.where((m) {
     if (m.status != OutgoingStatus.sent) return true;
     if (now.difference(m.createdAt) > kSentOutgoingKeep) return false;
-    final matched =
-        countMatchingUserSteps(m.text, stepList) > m.baselineCount;
+    final matched = countMatchingUserSteps(m.text, stepList) > m.baselineCount;
     return !matched;
   }).toList();
 }

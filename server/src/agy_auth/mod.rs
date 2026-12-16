@@ -12,6 +12,7 @@
 pub(crate) mod acp;
 mod flow;
 pub(crate) mod host;
+mod rpc;
 pub mod socket;
 pub(crate) mod tui;
 
@@ -163,7 +164,7 @@ fn terminal_alive(sid: &str) -> bool {
 
 /// Đang có terminal đăng nhập còn sống. Trong lúc đó host không được mở thêm agy:
 /// hub do `discover_hub` chọn là một hub bất kỳ, nên hai agy cùng chạy sẽ cho trạng thái sai.
-pub(super) fn login_active() -> bool {
+pub(crate) fn login_active() -> bool {
     terminal_session().is_some_and(|(sid, _)| terminal_alive(&sid))
 }
 
@@ -342,6 +343,17 @@ fn end_login(sid: &str, outcome: Outcome) {
 /// Trả về trạng thái hiện tại. Lỗi nhập (mã trống, có khoảng trắng, không có terminal...) nằm trong
 /// `error` với `ok = false` và không đổi phase: terminal vẫn sống để nhập lại. Kết quả xác thực đến qua watcher.
 pub fn submit_code(raw: &str) -> AgyAuthEvent {
+    if rpc::active() {
+        return match rpc::submit(raw) {
+            Ok(()) => current(),
+            Err(e) => {
+                let mut ev = current();
+                ev.ok = false;
+                ev.error = e;
+                ev
+            }
+        };
+    }
     match submit_inner(raw) {
         Ok(()) => current(),
         Err(e) => {
@@ -384,6 +396,10 @@ fn submit_inner(raw: &str) -> Result<(), String> {
 
 /// Hủy đăng nhập đang chờ: đóng terminal (agy thoát). Không có thì không làm gì.
 pub fn cancel_login() {
+    if rpc::active() {
+        rpc::cancel();
+        return;
+    }
     let taken = terminal_slot().take();
     reset_login_state();
     if let Some((sid, _)) = taken {
@@ -422,14 +438,29 @@ fn publish_if_changed(phase: &str, logged_in: bool, error: &str) -> bool {
     changed
 }
 
+/// Trạng thái đăng nhập lần gần nhất đã xử lý (`None` = chưa có)
+static LAST_LOGIN_STATE: Mutex<Option<bool>> = Mutex::new(None);
+
+/// Trạng thái đăng nhập vừa đổi so với lần trước không. Lần đầu sau khi khởi động chỉ ghi nhận, không tính là đổi
+/// (để hub được nhận lại từ lần chạy trước không bị dừng ngay).
+fn login_state_changed(logged_in: bool) -> bool {
+    let mut last = LAST_LOGIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = matches!(*last, Some(prev) if prev != logged_in);
+    *last = Some(logged_in);
+    changed
+}
+
 /// Ghi trạng thái, nhớ nội dung đã phát và gửi cho mọi client
 fn emit(ev: &AgyAuthEvent) {
     emit_quiet(ev);
     if ev.phase == "logged_in" || ev.phase == "logged_out" {
         // Trạng thái đã đổi: bỏ cache hỏi tài khoản để lần hỏi sau đọc lại từ agy
         acp::invalidate_account_cache();
-        // Tài khoản đổi: watcher của agy_account xóa hoặc lấy lại thông tin, rồi đẩy model và quota mới
-        crate::agy_account::on_login_changed(ev.logged_in);
+        // Chỉ khi tài khoản thật sự đổi: `on_login_changed` dừng hub, không được làm khi chỉ một trường khác đổi
+        // (ví dụ lúc khởi động, hoặc đổi nội dung terminal), vì hub đang chạy lượt chat sẽ bị hủy.
+        if login_state_changed(ev.logged_in) {
+            crate::agy_account::on_login_changed(ev.logged_in);
+        }
         push_models_after_account_change();
     }
 }
@@ -516,6 +547,10 @@ fn signed_in() -> Result<bool, String> {
 /// Trạng thái đăng nhập: terminal đăng nhập đang chạy thì lấy từ terminal; không thì hỏi ACP (`agy acp`).
 /// Không phát event: dùng cho client hỏi bằng `agy:auth:status`.
 pub fn query() -> AgyAuthEvent {
+    // Đăng nhập qua hub (RPC): trạng thái đã phát gần nhất, không hỏi lại
+    if rpc::active() {
+        return current();
+    }
     // Đang đăng nhập trong terminal: trạng thái lấy từ terminal (watcher). Không hỏi hub:
     // hub của agy đang đăng nhập có thể đang bận (OAuth) và làm lời gọi treo.
     if login_active() {
@@ -605,6 +640,11 @@ fn begin_login_inner() -> Result<(), String> {
     if matches!(signed_in(), Ok(true)) {
         return Err("Agy đang đăng nhập. Hãy đăng xuất trước khi đăng nhập lại.".to_string());
     }
+    // Ưu tiên đăng nhập qua hub (không cần terminal). Lỗi thì rơi về terminal cũ.
+    match rpc::start() {
+        Ok(_) => return Ok(()),
+        Err(e) => eprintln!("[AGY_AUTH] đăng nhập qua hub lỗi, dùng terminal: {e}"),
+    }
     open_login_terminal().map(|_| ())
 }
 
@@ -644,6 +684,17 @@ pub fn accounts_status() -> AccountsStatus {
 #[cfg(test)]
 mod publish_tests {
     use super::*;
+
+    // Lần đầu chỉ ghi nhận; chỉ đổi đăng nhập mới báo "đổi" (không dừng hub khi chỉ nội dung khác đổi)
+    #[test]
+    fn login_state_change_ignores_first_observation_and_repeats() {
+        *LAST_LOGIN_STATE.lock().unwrap() = None;
+        assert!(!login_state_changed(true));
+        assert!(!login_state_changed(true));
+        assert!(login_state_changed(false));
+        assert!(!login_state_changed(false));
+        assert!(login_state_changed(true));
+    }
 
     // Một test duy nhất: `LAST_EMITTED` là biến toàn cục, test song song sẽ giẫm lên nhau
     #[test]

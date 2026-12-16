@@ -10,6 +10,8 @@ pub fn cleanup_stale() {
     // SAFETY: getuid không có điều kiện nào và không thể lỗi
     let me = unsafe { libc::getuid() };
     let needle = format!("{MARK_ENV}=1");
+    // Hub mà server mở lần trước còn sống: giữ lại để lần này nhận lại (không tắt)
+    let keep = crate::agy_account::recorded_hub_pids();
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return;
     };
@@ -21,6 +23,9 @@ pub fn cleanup_stale() {
         else {
             continue;
         };
+        if keep.contains(&(pid as u32)) {
+            continue;
+        }
         let dir = entry.path();
         match std::fs::metadata(&dir) {
             Ok(meta) if meta.uid() == me => {}

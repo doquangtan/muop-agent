@@ -144,10 +144,8 @@ class _ShareHistorySheetState extends State<ShareHistorySheet> {
     });
   }
 
-  ShareTargetConversation? get _selectedConversation => widget
-      .conversations
-      .where((c) => c.id == _conversationId)
-      .firstOrNull;
+  ShareTargetConversation? get _selectedConversation =>
+      widget.conversations.where((c) => c.id == _conversationId).firstOrNull;
 
   bool get _canSend =>
       _page != null &&

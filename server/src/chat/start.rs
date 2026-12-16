@@ -1,3 +1,5 @@
+use super::agy_cascade;
+use super::claude_session;
 use super::*;
 use crate::models::ChatImage;
 use attachments::PreparedImage;
@@ -64,7 +66,7 @@ pub(super) fn spawn_agy_sync(cid: String, delay_ms: u64) {
 /// trả lời qua tin nhắn tiếp theo (xem `claude_channel::try_answer`). Các tool khác cần quyền bị từ chối:
 /// máy chủ không có người duyệt, và tiến trình không được treo chờ.
 /// Trả về `true` khi yêu cầu là câu hỏi của người dùng (đang chờ đáp án).
-async fn handle_claude_control(
+pub(super) async fn handle_claude_control(
     state: &AppState,
     stdin: &SharedStdin,
     cid: &str,
@@ -94,6 +96,11 @@ async fn handle_claude_control(
     if tool == ASK_USER_TOOL && !cid.is_empty() {
         set_pending(state, cid, &request_id, &input);
         return true;
+    }
+    // Tool khác cần quyền: hỏi người dùng cho phép hoặc từ chối, như extension Claude Code. Chưa có kênh
+    // của conversation thì không có chỗ để hỏi, nên từ chối.
+    if !cid.is_empty() && set_permission_pending(state, cid, &request_id, tool, &input) {
+        return false;
     }
     let message = "Máy chủ không cho phép tool này trong lượt chat.";
     let _ = write_line(stdin, &deny_line(&request_id, message)).await;
@@ -225,6 +232,11 @@ pub async fn start_chat_turn_attempt(
     // `stdin_payload`: nội dung gửi qua stdin (Claude stream-json khi có ảnh); None = không dùng stdin
     // Nội dung gửi qua ACP cho lượt agy (đã ghép ghi chú project và đường dẫn ảnh)
     let mut agy_prompt: Option<String> = None;
+    // Agy ở chế độ hỏi (preset toàn cục không phải toàn quyền): đi qua ACP để agy gửi yêu cầu quyền cho người dùng
+    let agy_ask = provider == Provider::Agy
+        && tokio::task::spawn_blocking(crate::chat::agy_permission_is_ask)
+            .await
+            .unwrap_or(false);
     let (bin, args, stdin_payload) = match provider {
         Provider::ClaudeCli => {
             let (plan_mode, body) = strip_plan_command(&prompt_for_cli);
@@ -245,7 +257,13 @@ pub async fn start_chat_turn_attempt(
             };
             (
                 bin,
-                claude_args(&model, resume_id, &effective_cwd, plan_mode),
+                claude_args(
+                    &model,
+                    resume_id,
+                    &effective_cwd,
+                    plan_mode,
+                    claude_full_access(),
+                ),
                 payload,
             )
         }
@@ -264,7 +282,7 @@ pub async fn start_chat_turn_attempt(
                 Err(e) => return tool_missing_response(&req, e),
             };
             agy_prompt = Some(attachments::agy_prompt(&agy_text, &images));
-            (bin, agy_acp_args(req.agent_name.trim()), None)
+            (bin, agy_acp_args(req.agent_name.trim(), !agy_ask), None)
         }
     };
 
@@ -303,6 +321,148 @@ pub async fn start_chat_turn_attempt(
         }
     }
 
+    // Claude: tiến trình của cuộc hội thoại còn sống và đúng cấu hình thì ghi lượt mới vào stdin, không spawn lại
+    if provider == Provider::ClaudeCli && is_resume {
+        let spec = claude_session::spec_of(&args);
+        match claude_session::lookup(&clean_conv_id, &spec, &effective_cwd).await {
+            claude_session::Lookup::Busy(session) => {
+                // Lượt đang chạy: xếp hàng tin nhắn vào tiến trình (như extension), không báo lỗi
+                let payload = stdin_payload.clone().unwrap_or_default();
+                if let Err(error) = session.queue_payload(&payload).await {
+                    if let (Some(id), 0) = (client_id.as_deref(), attempt) {
+                        crate::infra::store::release_client_message(id);
+                    }
+                    return ChatSendResponse {
+                        ok: false,
+                        conversation_id: clean_conv_id,
+                        project_path: effective_cwd,
+                        error,
+                        source: provider_source(provider).to_string(),
+                    };
+                }
+                eprintln!(
+                    "[CLAUDE_SESSION] conv='{clean_conv_id}' xếp hàng tin nhắn vào lượt đang chạy"
+                );
+                if !peer_commits.is_empty() {
+                    crate::bridge::commit_peer_delta(&clean_conv_id, &peer_commits);
+                }
+                if let (Some(id), 0) = (client_id.as_deref(), attempt) {
+                    crate::infra::store::set_client_message_conversation(id, &clean_conv_id);
+                }
+                return ChatSendResponse {
+                    ok: true,
+                    conversation_id: clean_conv_id,
+                    project_path: effective_cwd,
+                    error: String::new(),
+                    source: provider_source(provider).to_string(),
+                };
+            }
+            claude_session::Lookup::Reuse(session) => {
+                let payload = stdin_payload.clone().unwrap_or_default();
+                let ctx = TurnCtx {
+                    state: state.clone(),
+                    pid: session.pid(),
+                    cwd: effective_cwd.clone(),
+                    prompt: user_text.clone(),
+                    started_at: Utc::now().to_rfc3339(),
+                    model: model.clone(),
+                    request: request_snapshot,
+                    attempt,
+                    provider,
+                    origin_project,
+                    autonomous: false,
+                };
+                ctx.register(&clean_conv_id);
+                ctx.emit(&clean_conv_id, String::new(), "starting", String::new());
+                let st = claude_session::fresh_state(clean_conv_id.clone(), None);
+                if let Err(error) = session.start_turn(ctx, st, &payload).await {
+                    if let (Some(id), 0) = (client_id.as_deref(), attempt) {
+                        crate::infra::store::release_client_message(id);
+                    }
+                    return ChatSendResponse {
+                        ok: false,
+                        conversation_id: clean_conv_id,
+                        project_path: effective_cwd,
+                        error,
+                        source: provider_source(provider).to_string(),
+                    };
+                }
+                if !peer_commits.is_empty() {
+                    crate::bridge::commit_peer_delta(&clean_conv_id, &peer_commits);
+                }
+                if let (Some(id), 0) = (client_id.as_deref(), attempt) {
+                    crate::infra::store::set_client_message_conversation(id, &clean_conv_id);
+                }
+                return ChatSendResponse {
+                    ok: true,
+                    conversation_id: clean_conv_id,
+                    project_path: effective_cwd,
+                    error: String::new(),
+                    source: provider_source(provider).to_string(),
+                };
+            }
+            claude_session::Lookup::Spawn => {}
+        }
+    }
+
+    // agy: lượt đi qua hub (RPC Cascade, như extension Antigravity) khi hub đang chạy, không có ảnh và không
+    // chọn agent riêng. Không dùng được thì rơi xuống đường ACP bên dưới.
+    let agent_is_default = matches!(req.agent_name.trim(), "" | "Coordinator" | "default");
+    // Ảnh không cần đường riêng: `agy_prompt` đã ghép đường dẫn ảnh vào prompt cho cả hai đường. Mọi lượt agy
+    // mặc định đi qua hub để không trộn hai cách đánh số bước (ACP và Cascade) trong cùng một conversation.
+    if provider == Provider::Agy && agent_is_default && !agy_ask {
+        if let Some(client) = crate::agy_account::chat_hub_client() {
+            let request = agy_cascade::Request {
+                conversation_id: clean_conv_id.clone(),
+                project_uri: format!("file://{effective_cwd}"),
+                model_id: model.clone(),
+                text: agy_prompt.clone().unwrap_or_default(),
+            };
+            match agy_cascade::start(client.clone(), request).await {
+                Ok(started) => {
+                    let cid = started.cascade_id.clone();
+                    let ctx = TurnCtx {
+                        state: state.clone(),
+                        pid: 0,
+                        cwd: effective_cwd.clone(),
+                        prompt: user_text.clone(),
+                        started_at: Utc::now().to_rfc3339(),
+                        model: model.clone(),
+                        request: request_snapshot,
+                        attempt,
+                        provider,
+                        origin_project,
+                        autonomous: false,
+                    };
+                    ctx.register(&cid);
+                    ctx.emit(&cid, String::new(), "starting", String::new());
+                    crate::agy_account::request_refresh();
+                    spawn_agy_sync(cid.clone(), 2200);
+                    if !peer_commits.is_empty() {
+                        crate::bridge::commit_peer_delta(&cid, &peer_commits);
+                    }
+                    if let (Some(id), 0) = (client_id.as_deref(), attempt) {
+                        crate::infra::store::set_client_message_conversation(id, &cid);
+                    }
+                    let st = claude_session::fresh_state(cid.clone(), None);
+                    agy_cascade::spawn_run(ctx, st, client, cid.clone(), started.cursor);
+                    return ChatSendResponse {
+                        ok: true,
+                        conversation_id: cid,
+                        project_path: effective_cwd,
+                        error: String::new(),
+                        source: provider_source(provider).to_string(),
+                    };
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[AGY_CASCADE] không dùng được hub cho lượt này, chuyển sang ACP: {e}"
+                    );
+                }
+            }
+        }
+    }
+
     // systemd-run (nếu dò được bằng which): chạy agent trong scope riêng, tách khỏi tiến trình server
     let mut cmd = match crate::infra::tools::resolve("systemd-run") {
         Some(systemd_run) => {
@@ -321,6 +481,14 @@ pub async fn start_chat_turn_attempt(
         }
     };
 
+    if provider == Provider::ClaudeCli {
+        // Bản CLI hiện tại không có TodoWrite; chỉ khi bật biến này mới có TaskCreate/TaskUpdate (checklist)
+        cmd.env("CLAUDE_CODE_ENABLE_TODO_TOOLS", "1");
+        // Lệnh foreground chờ được lâu trong cùng lượt (mặc định CLI chuyển nền sau 120 giây)
+        let bash_ms = claude_bash_timeout_ms().to_string();
+        cmd.env("BASH_DEFAULT_TIMEOUT_MS", &bash_ms);
+        cmd.env("BASH_MAX_TIMEOUT_MS", &bash_ms);
+    }
     let mut child = match cmd
         .current_dir(&effective_cwd)
         .stdin(if stdin_payload.is_some() || provider == Provider::Agy {
@@ -369,6 +537,7 @@ pub async fn start_chat_turn_attempt(
         attempt,
         provider,
         origin_project,
+        autonomous: false,
     };
 
     // Quota agy lấy khi bắt đầu lượt (không chờ): watcher lấy từ API/hub rồi đẩy `quotas:update`
@@ -395,6 +564,8 @@ pub async fn start_chat_turn_attempt(
         prompt,
     });
 
+    let claude_spec = claude_session::spec_of(&args);
+    let claude_cwd = effective_cwd.clone();
     tokio::spawn(async move {
         let mut st = TurnState {
             tracked_id: initial_cid,
@@ -409,7 +580,30 @@ pub async fn start_chat_turn_attempt(
             thoughts: Vec::new(),
             asked_question: false,
             result_seen: false,
+            background_tasks: Vec::new(),
         };
+
+        if provider == Provider::ClaudeCli {
+            // Claude: tiến trình sống qua nhiều lượt, luồng đọc do `claude_session` đảm nhận
+            match (stdin_pipe.take(), stdout) {
+                (Some(stdin), Some(out)) => {
+                    let spawned = claude_session::Spawned {
+                        child,
+                        stdin,
+                        stdout: out,
+                        stderr,
+                    };
+                    let payload = stdin_payload.unwrap_or_default();
+                    claude_session::adopt(ctx, st, spawned, claude_spec, claude_cwd, &payload)
+                        .await;
+                }
+                _ => {
+                    st.result_error = Some("Không mở được kênh đọc/ghi tới Claude".to_string());
+                    finish_turn(&ctx, st, false, String::new(), provider);
+                }
+            }
+            return;
+        }
 
         match (provider, agy_turn, stdout) {
             // agy: lượt đi qua ACP để công cụ hỏi (`ask_question`) chờ người dùng trả lời
@@ -425,72 +619,6 @@ pub async fn start_chat_turn_attempt(
                 }
                 // Đóng stdin để `agy acp` kết thúc sau lượt
                 drop(stdin_pipe.take());
-            }
-            (_, _, Some(out)) => {
-                // Claude: nội dung lượt ghi qua stdin. stdin giữ mở để trả lời câu hỏi (AskUserQuestion),
-                // đóng khi lượt có kết quả để tiến trình thoát.
-                let stdin: Option<SharedStdin> = stdin_pipe
-                    .take()
-                    .map(|pipe| Arc::new(tokio::sync::Mutex::new(pipe)));
-                if let (Some(payload), Some(pipe)) = (stdin_payload, stdin.as_ref()) {
-                    if let Err(e) = write_line(pipe, &payload).await {
-                        st.result_error = Some(e);
-                    }
-                }
-                let mut registered: Option<String> = None;
-                let mut reader = BufReader::new(out).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let Ok(map) = serde_json::from_str::<Value>(trimmed) else {
-                        continue;
-                    };
-                    if let Some(pipe) = stdin.as_ref() {
-                        let cid = st.tracked_id.clone();
-                        if !cid.is_empty()
-                            && cid != "new"
-                            && registered.as_deref() != Some(cid.as_str())
-                        {
-                            register(&ctx.state, &cid, pipe);
-                            registered = Some(cid);
-                        }
-                    }
-                    let kind = map.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    if kind == "control_request" {
-                        if let Some(pipe) = stdin.as_ref() {
-                            let cid = registered.clone().unwrap_or_default();
-                            if handle_claude_control(&ctx.state, pipe, &cid, &map).await {
-                                // Văn bản trước câu hỏi đã có trong transcript (bước trợ lý), nên bỏ khỏi
-                                // luồng đang stream. Phần nói sau câu trả lời bắt đầu từ đầu, không lặp lại
-                                // đoạn trước câu hỏi.
-                                st.committed.clear();
-                                st.live.clear();
-                                st.thinking_text.clear();
-                                // Đã có câu hỏi để người dùng trả lời: lượt không bị coi là "không có câu trả lời"
-                                st.asked_question = true;
-                                if !st.tracked_id.is_empty() {
-                                    let tid = st.tracked_id.clone();
-                                    ctx.emit(&tid, String::new(), "tool_use", String::new());
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    handle_claude_event(&ctx, &mut st, &map);
-                    if kind == "result" {
-                        st.result_seen = true;
-                        if let Some(pipe) = stdin.as_ref() {
-                            let _ = pipe.lock().await.shutdown().await;
-                        }
-                        // Lượt đã có kết quả. CLI có thể giữ stdout mở (tiến trình con), nên không đợi EOF.
-                        break;
-                    }
-                }
-                if let (Some(pipe), Some(cid)) = (stdin.as_ref(), registered.as_ref()) {
-                    unregister(&ctx.state, cid, pipe);
-                }
             }
             _ => {}
         }
@@ -508,17 +636,8 @@ pub async fn start_chat_turn_attempt(
         let stderr_start = stderr_lines.len().saturating_sub(20);
         let stderr_msg = stderr_lines[stderr_start..].join("\n");
 
-        let status = if st.result_seen {
-            match timeout(Duration::from_secs(10), child.wait()).await {
-                Ok(status) => status,
-                Err(_) => {
-                    let _ = child.kill().await;
-                    child.wait().await
-                }
-            }
-        } else {
-            child.wait().await
-        };
+        // Chờ CLI tự thoát. Không kill: việc dừng lượt là do người dùng (chat:stop) quyết định.
+        let status = child.wait().await;
         if provider == Provider::Agy {
             eprintln!(
                 "[AGY_ACP] conv='{}' thoát: {:?}, stderr: {}",

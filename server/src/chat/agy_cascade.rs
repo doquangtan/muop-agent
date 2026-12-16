@@ -1,0 +1,1165 @@
+//! Chat agy qua hub (RPC Cascade), giống cách extension Antigravity gọi hub.
+//!
+//! - Cuộc hội thoại mới: `StartCascade` (id cascade chính là id cuộc hội thoại). Cuộc cũ: giữ id.
+//! - Gửi tin: `SendUserCascadeMessage` với model trong `cascadeConfig.plannerConfig.planModel`.
+//! - Theo dõi: `GetCascadeTrajectory` (status `CASCADE_RUN_STATUS_RUNNING` / `IDLE`) và
+//!   `GetCascadeTrajectorySteps` (các bước từ `stepOffset`). Văn bản đi vào cùng sự kiện `step_update`
+//!   như đường ACP, nên phần kết thúc lượt (`finish_turn`) không đổi.
+//! - Câu hỏi của agy (bước `ASK_QUESTION` ở trạng thái WAITING) kết thúc lượt, như đường ACP. Tin nhắn kế
+//!   tiếp của người dùng là đáp án và được gửi bằng `HandleCascadeUserInteraction` (`writeInResponse`).
+//! - Dừng: `CancelCascadeInvocation`.
+//! - Ảnh đính kèm, hoặc hub không chạy, hoặc model không có trong hub: dùng đường ACP cũ (xem `start.rs`).
+
+use super::acp::step_update;
+use super::events::handle_agy_event;
+use super::finish::finish_turn;
+use super::provider::Provider;
+use super::state::AppState;
+use super::turn::{TurnCtx, TurnState};
+use crate::agy_hub::HubClient;
+use crate::models::BackgroundTask;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const POLL_EVERY: Duration = Duration::from_millis(400);
+/// Khoảng hỏi khi agent điều phối đã dừng để chờ subagent chạy nền
+const SUBAGENT_POLL: Duration = Duration::from_secs(2);
+/// Sau khi subagent đã xong, chờ thêm để agent điều phối kịp tiếp tục (nhận kết quả subagent)
+const SUBAGENT_GRACE: Duration = Duration::from_secs(15);
+/// Quá thời gian này thì lượt được coi là lỗi (tránh treo luồng nền mãi). Gồm cả thời gian chờ subagent.
+const TURN_LIMIT: Duration = Duration::from_secs(60 * 60);
+const RPC_TIMEOUT: Duration = Duration::from_secs(60);
+/// Số lỗi RPC liên tiếp chịu được trong lúc theo dõi trước khi báo lỗi lượt
+const MAX_POLL_ERRORS: u32 = 10;
+const MODELS_TTL: Duration = Duration::from_secs(600);
+
+const SOURCE_CLI: &str = "CORTEX_TRAJECTORY_SOURCE_CLI";
+const RUN_IDLE: &str = "CASCADE_RUN_STATUS_IDLE";
+const RUN_RUNNING: &str = "CASCADE_RUN_STATUS_RUNNING";
+const STEP_USER: &str = "CORTEX_STEP_TYPE_USER_INPUT";
+const STEP_PLANNER: &str = "CORTEX_STEP_TYPE_PLANNER_RESPONSE";
+const STEP_INVOKE_SUBAGENT: &str = "CORTEX_STEP_TYPE_INVOKE_SUBAGENT";
+const STEP_ASK: &str = "CORTEX_STEP_TYPE_ASK_QUESTION";
+const STEP_ERROR: &str = "CORTEX_STEP_TYPE_ERROR_MESSAGE";
+const STATUS_DONE: &str = "CORTEX_STEP_STATUS_DONE";
+
+/// Một câu hỏi của agy đang chờ đáp án
+#[derive(Clone)]
+struct Question {
+    trajectory_id: String,
+    step_index: u64,
+    questions: Vec<String>,
+}
+
+/// Lượt đang theo dõi trên hub
+struct LiveTurn {
+    cancel: AtomicBool,
+    client: HubClient,
+}
+
+#[derive(Default)]
+struct Registry {
+    turns: HashMap<String, Arc<LiveTurn>>,
+    questions: HashMap<String, Question>,
+}
+
+fn registry() -> &'static Mutex<Registry> {
+    static REG: OnceLock<Mutex<Registry>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(Registry::default()))
+}
+
+/// Bảng model của hub: id (như `gemini-4-hydrogen-low`) → enum `Model` của Cascade (`MODEL_PLACEHOLDER_M527`)
+fn models_cache() -> &'static Mutex<Option<(Instant, HashMap<String, String>)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, HashMap<String, String>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Yêu cầu một lượt agy
+pub(crate) struct Request {
+    /// Id cuộc hội thoại (rỗng hoặc `new` cho cuộc mới)
+    pub conversation_id: String,
+    /// `file://` của thư mục project
+    pub project_uri: String,
+    /// Model dạng id của agy (không có tiền tố `agy:`)
+    pub model_id: String,
+    pub text: String,
+}
+
+/// Kết quả khởi động lượt: id cuộc hội thoại và chỉ số bước cần đọc từ đó
+pub(crate) struct Started {
+    pub cascade_id: String,
+    pub cursor: u64,
+}
+
+/// Enum model của Cascade cho một id model (hoặc `None` nếu hub không có model đó)
+fn model_enum(client: &HubClient, model_id: &str) -> Result<Option<String>, String> {
+    let fresh = models_cache().lock().ok().and_then(|c| {
+        c.as_ref()
+            .filter(|(at, _)| at.elapsed() < MODELS_TTL)
+            .map(|(_, m)| m.clone())
+    });
+    let map = match fresh {
+        Some(map) => map,
+        None => {
+            let root = client.call("GetAvailableModels", &json!({}), RPC_TIMEOUT)?;
+            let mut map = HashMap::new();
+            if let Some(models) = root.pointer("/response/models").and_then(Value::as_object) {
+                for (id, info) in models {
+                    if let Some(e) = info.get("model").and_then(Value::as_str) {
+                        map.insert(id.clone(), e.to_string());
+                    }
+                }
+            }
+            if let Ok(mut c) = models_cache().lock() {
+                *c = Some((Instant::now(), map.clone()));
+            }
+            map
+        }
+    };
+    Ok(map.get(model_id).cloned())
+}
+
+/// Số bước đã có trong cuộc hội thoại (0 nếu chưa có: proto3 bỏ giá trị 0)
+fn total_steps(client: &HubClient, cid: &str) -> Result<u64, String> {
+    let root = client.call(
+        "GetCascadeTrajectory",
+        &json!({ "cascadeId": cid }),
+        RPC_TIMEOUT,
+    )?;
+    Ok(root
+        .get("numTotalSteps")
+        .and_then(Value::as_u64)
+        .unwrap_or(0))
+}
+
+/// Bắt đầu lượt: StartCascade (nếu cuộc mới) và SendUserCascadeMessage, hoặc đáp án cho câu hỏi đang chờ.
+/// Chạy trong luồng blocking (RPC đồng bộ).
+pub(crate) async fn start(client: HubClient, req: Request) -> Result<Started, String> {
+    tokio::task::spawn_blocking(move || start_blocking(&client, req))
+        .await
+        .map_err(|e| format!("lỗi nội bộ khi gửi lượt agy: {e}"))?
+}
+
+fn start_blocking(client: &HubClient, req: Request) -> Result<Started, String> {
+    let cid_in = req.conversation_id.trim().to_string();
+    let known = !cid_in.is_empty() && cid_in != "new" && !cid_in.starts_with("sim-");
+    if known {
+        let pending = registry()
+            .lock()
+            .ok()
+            .and_then(|r| r.questions.get(&cid_in).cloned());
+        if let Some(q) = pending {
+            let cursor = total_steps(client, &cid_in)?;
+            answer_blocking(client, &cid_in, &q, &req.text)?;
+            if let Ok(mut r) = registry().lock() {
+                r.questions.remove(&cid_in);
+            }
+            return Ok(Started {
+                cascade_id: cid_in,
+                cursor,
+            });
+        }
+    }
+    let Some(enum_name) = model_enum(client, &req.model_id)? else {
+        return Err(format!("hub agy không có model {}", req.model_id));
+    };
+    let cid = if known {
+        cid_in
+    } else {
+        let root = client.call(
+            "StartCascade",
+            &json!({ "source": SOURCE_CLI, "workspaceUris": [req.project_uri] }),
+            RPC_TIMEOUT,
+        )?;
+        root.get("cascadeId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or("hub agy không trả về mã cuộc hội thoại")?
+            .to_string()
+    };
+    let cursor = total_steps(client, &cid)?;
+    client.call(
+        "SendUserCascadeMessage",
+        &json!({
+            "cascadeId": cid,
+            "items": [{ "text": req.text }],
+            "cascadeConfig": { "plannerConfig": { "planModel": enum_name } },
+        }),
+        RPC_TIMEOUT,
+    )?;
+    Ok(Started {
+        cascade_id: cid,
+        cursor,
+    })
+}
+
+/// Đáp án (`writeInResponse`) cho từng câu hỏi của agy. Tin nhắn có dòng `- <câu hỏi>: <đáp án>` (định dạng app gửi
+/// khi trả lời nhiều câu) thì lấy đúng đáp án của từng câu. Không có dòng nào khớp thì toàn bộ tin nhắn là đáp án
+/// của câu đầu, các câu sau để trống để agy hỏi lại (như trước).
+pub(crate) fn writein_answers(text: &str, questions: &[String]) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let structured = |q: &str| -> Option<String> {
+        let prefix = format!("- {q}: ");
+        lines
+            .iter()
+            .find_map(|l| l.strip_prefix(prefix.as_str()))
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
+    };
+    let any_structured = questions.iter().any(|q| structured(q).is_some());
+    questions
+        .iter()
+        .enumerate()
+        .map(|(i, q)| {
+            if any_structured {
+                structured(q).unwrap_or_default()
+            } else if i == 0 {
+                text.trim().to_string()
+            } else {
+                String::new()
+            }
+        })
+        .collect()
+}
+
+fn answer_blocking(client: &HubClient, cid: &str, q: &Question, text: &str) -> Result<(), String> {
+    let answers = writein_answers(text, &q.questions);
+    let responses: Vec<Value> = q
+        .questions
+        .iter()
+        .zip(answers)
+        .map(|(question, answer)| json!({ "question": question, "writeInResponse": answer }))
+        .collect();
+    client.call(
+        "HandleCascadeUserInteraction",
+        &json!({
+            "cascadeId": cid,
+            "interaction": {
+                "trajectoryId": q.trajectory_id,
+                "stepIndex": q.step_index,
+                "askQuestion": { "responses": responses },
+            },
+        }),
+        RPC_TIMEOUT,
+    )?;
+    Ok(())
+}
+
+/// Chạy nền việc theo dõi một lượt đã bắt đầu, rồi kết thúc lượt. `ctx` và `st` đã được chuẩn bị.
+pub(crate) fn spawn_run(ctx: TurnCtx, st: TurnState, client: HubClient, cid: String, cursor: u64) {
+    tokio::task::spawn_blocking(move || run(ctx, st, client, cid, cursor));
+}
+
+/// Mã subagent trong một bước: bước tạo subagent (`Created the following subagent: {conversationId: ...}`)
+/// hoặc danh sách subagent đang hoạt động (`You have N active subagent(s): [...]`).
+fn subagent_ids(step: &Value) -> Vec<String> {
+    // Bước gọi subagent của hub: `invokeSubagent.results[].conversationId`
+    let invoke = step.get("type").and_then(Value::as_str) == Some(STEP_INVOKE_SUBAGENT);
+    let text = step.to_string();
+    if !invoke
+        && !text.contains("Created the following subagent")
+        && !text.contains("active subagent(s)")
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    collect_conversation_ids(step, &mut out);
+    out
+}
+
+/// Số bước phía trước để tìm subagent đang hoạt động khi lượt bắt đầu
+const SUBAGENT_LOOKBACK: u64 = 200;
+
+/// Subagent đang hoạt động khi lượt bắt đầu: lấy từ các bước trước lượt (danh sách hoặc lần tạo gần nhất).
+/// Lượt "tiếp tục" thường chỉ nhận kết quả của subagent đã tạo ở lượt trước.
+fn recent_subagent_ids(client: &HubClient, cid: &str, cursor: u64) -> Vec<String> {
+    let from = cursor.saturating_sub(SUBAGENT_LOOKBACK);
+    let Ok(v) = client.call(
+        "GetCascadeTrajectorySteps",
+        &json!({ "cascadeId": cid, "stepOffset": from }),
+        RPC_TIMEOUT,
+    ) else {
+        return Vec::new();
+    };
+    let steps = v
+        .get("steps")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for step in steps.iter().take((cursor - from) as usize) {
+        for id in subagent_ids(step) {
+            push_unique(&id, &mut out);
+        }
+    }
+    out
+}
+
+fn collect_conversation_ids(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Object(map) => {
+            for (key, val) in map {
+                if key == "conversationId" {
+                    push_unique(val.as_str().unwrap_or(""), out);
+                }
+                collect_conversation_ids(val, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_conversation_ids(item, out);
+            }
+        }
+        // Bước của agy thường ghi JSON trong chuỗi văn bản: `"conversationId": "<id>"`
+        Value::String(text) => {
+            let mut rest = text.as_str();
+            while let Some(pos) = rest.find("\"conversationId\"") {
+                rest = &rest[pos + "\"conversationId\"".len()..];
+                let Some(after_colon) = rest.trim_start().strip_prefix(':') else {
+                    continue;
+                };
+                let Some(quoted) = after_colon.trim_start().strip_prefix('"') else {
+                    continue;
+                };
+                if let Some(end) = quoted.find('"') {
+                    push_unique(&quoted[..end], out);
+                    rest = &quoted[end..];
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push_unique(id: &str, out: &mut Vec<String>) {
+    if !id.is_empty() && !out.iter().any(|x| x == id) {
+        out.push(id.to_string());
+    }
+}
+
+/// Có subagent nào trong danh sách còn đang làm việc không (lỗi khi hỏi thì coi như không làm việc, không treo lượt).
+/// Không dùng riêng `status` của run: khi subagent đang chờ một lệnh nền, run có thể báo IDLE trong khi bước lệnh
+/// vẫn RUNNING. Vì vậy xem thêm trạng thái các bước cuối: còn bước đang chạy thì subagent còn việc.
+fn any_subagent_running(client: &HubClient, ids: &[String]) -> bool {
+    ids.iter().any(|id| {
+        let Ok(root) = client.call(
+            "GetCascadeTrajectory",
+            &json!({ "cascadeId": id }),
+            RPC_TIMEOUT,
+        ) else {
+            return false;
+        };
+        if root.get("status").and_then(Value::as_str) == Some(RUN_RUNNING) {
+            return true;
+        }
+        let total = root
+            .get("numTotalSteps")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let Ok(tail) = client.call(
+            "GetCascadeTrajectorySteps",
+            &json!({ "cascadeId": id, "stepOffset": total.saturating_sub(STEP_TAIL) }),
+            RPC_TIMEOUT,
+        ) else {
+            return false;
+        };
+        tail.get("steps")
+            .and_then(Value::as_array)
+            .is_some_and(|steps| {
+                steps.iter().any(|s| {
+                    s.get("status")
+                        .and_then(Value::as_str)
+                        .is_some_and(step_in_progress)
+                })
+            })
+    })
+}
+
+/// Số bước cuối của subagent cần xem khi kiểm tra có đang làm việc không
+const STEP_TAIL: u64 = 4;
+
+/// Trạng thái bước còn đang thực hiện (chưa xong)
+fn step_in_progress(status: &str) -> bool {
+    matches!(
+        status,
+        "CORTEX_STEP_STATUS_RUNNING"
+            | "CORTEX_STEP_STATUS_ACTIVE"
+            | "CORTEX_STEP_STATUS_PENDING"
+            | "CORTEX_STEP_STATUS_WAITING"
+    )
+}
+
+/// Số bước cuối của agent chính cần xem khi tìm tác vụ nền (agent có thể làm thêm vài bước sau khi chạy lệnh nền)
+const MAIN_TAIL: u64 = 40;
+
+/// Bước lệnh shell
+const STEP_RUN_COMMAND: &str = "CORTEX_STEP_TYPE_RUN_COMMAND";
+
+/// Tác vụ nền của agent chính trong một đoạn bước: lệnh shell agy tự chuyển nền (có `taskDetails`) mà bước vẫn
+/// chưa xong. Lúc đó cascade báo `IDLE` (agent đã kết thúc lượt theo chỉ dẫn của agy) nhưng lệnh còn chạy, và agy sẽ
+/// tự đánh thức agent khi lệnh xong. Hàm thuần, có test.
+pub(crate) fn background_tasks_in(steps: &[Value]) -> Vec<BackgroundTask> {
+    steps
+        .iter()
+        .filter(|s| s.get("type").and_then(Value::as_str) == Some(STEP_RUN_COMMAND))
+        .filter(|s| {
+            s.get("status")
+                .and_then(Value::as_str)
+                .is_some_and(step_in_progress)
+        })
+        .filter_map(|s| {
+            let task = s.get("taskDetails")?;
+            let id = task.get("id").and_then(Value::as_str)?.to_string();
+            let text =
+                |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let description = {
+                let d = text(task.get("description"));
+                if d.is_empty() {
+                    text(s.pointer("/runCommand/commandLine"))
+                } else {
+                    d
+                }
+            };
+            Some(BackgroundTask {
+                id,
+                description,
+                started_at: text(task.get("movedToBackgroundAt")),
+            })
+        })
+        .collect()
+}
+
+/// Tác vụ nền đang chạy của agent chính (lỗi khi hỏi thì coi như không có, không treo lượt)
+fn main_background_tasks(client: &HubClient, cid: &str) -> Vec<BackgroundTask> {
+    let Ok(root) = client.call(
+        "GetCascadeTrajectory",
+        &json!({ "cascadeId": cid }),
+        RPC_TIMEOUT,
+    ) else {
+        return Vec::new();
+    };
+    let total = root
+        .get("numTotalSteps")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let Ok(tail) = client.call(
+        "GetCascadeTrajectorySteps",
+        &json!({ "cascadeId": cid, "stepOffset": total.saturating_sub(MAIN_TAIL) }),
+        RPC_TIMEOUT,
+    ) else {
+        return Vec::new();
+    };
+    tail.get("steps")
+        .and_then(Value::as_array)
+        .map(|steps| background_tasks_in(steps))
+        .unwrap_or_default()
+}
+
+/// Báo stream đang `background_wait` kèm danh sách tác vụ (chỉ phát lại khi danh sách đổi)
+fn publish_background_wait(
+    ctx: &TurnCtx,
+    st: &TurnState,
+    cid: &str,
+    tasks: &[BackgroundTask],
+    last: &mut Vec<BackgroundTask>,
+) {
+    if last.as_slice() == tasks {
+        return;
+    }
+    *last = tasks.to_vec();
+    ctx.emit(
+        cid,
+        super::turn::compose_text(&st.committed, &st.live),
+        "background_wait",
+        String::new(),
+    );
+    let updated = ctx.state.active_streams.lock().ok().and_then(|mut m| {
+        m.get_mut(cid).map(|s| {
+            s.background_tasks = tasks.to_vec();
+            s.clone()
+        })
+    });
+    if let Some(s) = updated {
+        ctx.state.broadcast_stream_state(&s);
+    }
+}
+
+/// Số cuộc hội thoại agy đang có lượt chạy hoặc đang chờ trả lời câu hỏi. Lượt chờ trả lời không có thời hạn: chỉ
+/// người dùng dừng hoặc trả lời mới kết thúc, nên được tính như lượt đang chạy.
+pub(crate) fn active_turns() -> usize {
+    registry()
+        .lock()
+        .map(|r| {
+            let mut ids: std::collections::HashSet<&String> = r.turns.keys().collect();
+            ids.extend(r.questions.keys());
+            ids.len()
+        })
+        .unwrap_or(0)
+}
+
+/// Kết quả phân loại một bước
+#[derive(Debug, PartialEq)]
+pub(crate) enum StepKind {
+    User,
+    Planner { text: String, done: bool },
+    Ask(Vec<String>),
+    Error(String),
+    Other,
+}
+
+/// Phân loại một bước của Cascade (hàm thuần, có test)
+pub(crate) fn classify(step: &Value) -> StepKind {
+    let ty = step.get("type").and_then(Value::as_str).unwrap_or("");
+    let done = step.get("status").and_then(Value::as_str) == Some(STATUS_DONE);
+    match ty {
+        STEP_USER => StepKind::User,
+        STEP_PLANNER => {
+            let resp = step
+                .pointer("/plannerResponse/response")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            StepKind::Planner {
+                text: resp.to_string(),
+                done,
+            }
+        }
+        STEP_ASK => StepKind::Ask(question_texts(step)),
+        STEP_ERROR => StepKind::Error(error_text(step)),
+        _ => StepKind::Other,
+    }
+}
+
+/// Câu hỏi trong `toolCall.argumentsJson` của bước ASK_QUESTION
+pub(crate) fn question_texts(step: &Value) -> Vec<String> {
+    let args = step
+        .pointer("/metadata/toolCall/argumentsJson")
+        .and_then(Value::as_str)
+        .unwrap_or("{}");
+    let parsed: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+    parsed
+        .get("questions")
+        .and_then(Value::as_array)
+        .map(|qs| {
+            qs.iter()
+                .filter_map(|q| q.get("question").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Thông báo lỗi của bước ERROR_MESSAGE: ưu tiên thông báo của model (có mã lỗi như RESOURCE_EXHAUSTED)
+pub(crate) fn error_text(step: &Value) -> String {
+    let model = step
+        .pointer("/errorMessage/error/modelErrorMessage")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let user = step
+        .pointer("/errorMessage/error/userErrorMessage")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let full = step
+        .pointer("/errorMessage/error/fullError")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    [model, user, full]
+        .into_iter()
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or("Agent gặp lỗi không rõ")
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Vòng theo dõi một lượt. Kết thúc khi run về IDLE sau khi đã chạy (hoặc có bước trả lời/lỗi), khi có câu hỏi,
+/// khi bị dừng, hoặc khi quá giờ. Nếu agent điều phối đã dừng nhưng subagent của lượt còn chạy nền thì tiếp tục
+/// theo dõi đến khi chúng xong.
+/// Văn bản hiện tại của các bước trả lời đã đổi (chỉ số bước, văn bản đầy đủ đến lúc đó)
+type TextBatch = Vec<(u64, String)>;
+
+/// Phát phần văn bản MỚI của một bước trả lời so với lần phát trước. Văn bản phải tiếp nối phần đã phát;
+/// nếu không tiếp nối (bước bị viết lại) thì bỏ qua để không phát trùng.
+fn emit_growth(
+    ctx: &TurnCtx,
+    st: &mut TurnState,
+    cid: &str,
+    emitted: &mut HashMap<u64, String>,
+    index: u64,
+    text: &str,
+) {
+    let sent = emitted.entry(index).or_default();
+    if text.len() <= sent.len() || !text.starts_with(sent.as_str()) {
+        return;
+    }
+    let delta = text[sent.len()..].to_string();
+    *sent = text.to_string();
+    handle_agy_event(
+        ctx,
+        st,
+        &step_update(cid, index, json!({ "text_delta": delta })),
+    );
+}
+
+/// Các bước trả lời đã đổi trong một khung của `StreamAgentStateUpdates`: chỉ số và văn bản hiện tại của từng bước.
+/// Khung gồm `update.mainTrajectoryUpdate.stepsUpdate` với `indices[i]` tương ứng `steps[i]` (đã kiểm chứng).
+pub(crate) fn planner_texts_of_frame(frame: &Value) -> TextBatch {
+    let Some(su) = frame.pointer("/update/mainTrajectoryUpdate/stepsUpdate") else {
+        return Vec::new();
+    };
+    let indices = su
+        .get("indices")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let steps = su
+        .get("steps")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    indices
+        .iter()
+        .zip(steps.iter())
+        .filter_map(|(i, st)| {
+            if st.get("type").and_then(Value::as_str) != Some(STEP_PLANNER) {
+                return None;
+            }
+            let index = i.as_u64()?;
+            let text = st
+                .pointer("/plannerResponse/response")
+                .and_then(Value::as_str)?;
+            Some((index, text.to_string()))
+        })
+        .collect()
+}
+
+/// Luồng nền đọc `StreamAgentStateUpdates` của cuộc hội thoại và gửi văn bản các bước trả lời của lượt
+/// (từ `from` trở đi) qua `tx`. Lỗi hoặc `stop` thì luồng thoát; vòng theo dõi chính vẫn chạy bằng poll.
+fn spawn_text_stream(
+    client: HubClient,
+    cid: String,
+    from: u64,
+    stop: Arc<AtomicBool>,
+    tx: Sender<TextBatch>,
+) {
+    std::thread::spawn(move || {
+        let body = json!({ "conversationId": cid, "subscriberId": format!("muop-{cid}-{from}") });
+        let log_cid = cid.clone();
+        let result = client.stream("StreamAgentStateUpdates", &body, &stop, |frame| {
+            let texts: TextBatch = planner_texts_of_frame(&frame)
+                .into_iter()
+                .filter(|(i, _)| *i >= from)
+                .collect();
+            if texts.is_empty() {
+                return true;
+            }
+            tx.send(texts).is_ok()
+        });
+        if let Err(e) = result {
+            eprintln!("[AGY_CASCADE] cid={log_cid} luồng văn bản dừng, dùng poll: {e}");
+        }
+    });
+}
+
+fn run(ctx: TurnCtx, mut st: TurnState, client: HubClient, cid: String, mut cursor: u64) {
+    let live = Arc::new(LiveTurn {
+        cancel: AtomicBool::new(false),
+        client: client.clone(),
+    });
+    if let Ok(mut r) = registry().lock() {
+        r.turns.insert(cid.clone(), Arc::clone(&live));
+    }
+    st.tracked_id = cid.clone();
+    let started = Instant::now();
+    let mut seen_running = false;
+    let mut planner_seen = false;
+    let mut errors = 0u32;
+    let mut stopped = false;
+    // Subagent đang hoạt động của cuộc hội thoại: agent điều phối có thể dừng để chờ chúng chạy nền
+    let mut subagents: Vec<String> = recent_subagent_ids(&client, &cid, cursor);
+    let mut waiting = false;
+    let mut idle_since: Option<Instant> = None;
+    // Đang chờ tác vụ nền (lệnh shell agy chuyển nền): không tính vào TURN_LIMIT, vì lệnh build có thể rất lâu
+    let mut bg_waiting = false;
+    let mut bg_published: Vec<BackgroundTask> = Vec::new();
+    // Văn bản đã phát cho từng bước trả lời (chung cho luồng stream và poll, không phát trùng)
+    let mut emitted: HashMap<u64, String> = HashMap::new();
+    // Luồng văn bản theo token: chỉ các bước từ đầu lượt trở đi (khung đầu là snapshot của cả cuộc hội thoại)
+    let turn_start = cursor;
+    let stream_stop = Arc::new(AtomicBool::new(false));
+    let (text_tx, text_rx) = mpsc::channel::<TextBatch>();
+    spawn_text_stream(
+        client.clone(),
+        cid.clone(),
+        turn_start,
+        Arc::clone(&stream_stop),
+        text_tx,
+    );
+    loop {
+        if live.cancel.load(Ordering::SeqCst) {
+            stopped = true;
+            break;
+        }
+        if !bg_waiting && started.elapsed() > TURN_LIMIT {
+            st.result_error = Some("Lượt agy quá thời gian".to_string());
+            break;
+        }
+        // Chờ đến lần poll kế tiếp nhưng phát văn bản stream ngay khi có (token theo token)
+        let pause = if waiting { SUBAGENT_POLL } else { POLL_EVERY };
+        let deadline = Instant::now() + pause;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match text_rx.recv_timeout(left) {
+                Ok(batch) => {
+                    for (index, text) in batch {
+                        emit_growth(&ctx, &mut st, &cid, &mut emitted, index, &text);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => {
+                    std::thread::sleep(left);
+                    break;
+                }
+            }
+        }
+        // Đọc trạng thái TRƯỚC khi đọc bước: nếu lúc đó đã IDLE thì các bước đã có đầy đủ trong lần đọc bước sau đó
+        let status_before = client
+            .call(
+                "GetCascadeTrajectory",
+                &json!({ "cascadeId": cid }),
+                RPC_TIMEOUT,
+            )
+            .ok()
+            .and_then(|root| {
+                root.get("status")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+        let steps = match client.call(
+            "GetCascadeTrajectorySteps",
+            &json!({ "cascadeId": cid, "stepOffset": cursor }),
+            RPC_TIMEOUT,
+        ) {
+            Ok(v) => {
+                errors = 0;
+                v.get("steps")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+            }
+            Err(e) => {
+                errors += 1;
+                if errors >= MAX_POLL_ERRORS {
+                    st.result_error = Some(e);
+                    break;
+                }
+                continue;
+            }
+        };
+        let mut question: Option<Question> = None;
+        let new_steps = steps.len();
+        for step in &steps {
+            let index = cursor;
+            cursor += 1;
+            for id in subagent_ids(step) {
+                if !subagents.contains(&id) {
+                    subagents.push(id);
+                }
+            }
+            match classify(step) {
+                StepKind::User => {}
+                StepKind::Planner { text, .. } => {
+                    planner_seen = true;
+                    if !text.trim().is_empty() {
+                        emit_growth(&ctx, &mut st, &cid, &mut emitted, index, &text);
+                    }
+                }
+                StepKind::Ask(questions) => {
+                    let trajectory_id = step
+                        .pointer("/metadata/sourceTrajectoryStepInfo/trajectoryId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if !questions.is_empty() {
+                        question = Some(Question {
+                            trajectory_id,
+                            step_index: index,
+                            questions,
+                        });
+                    }
+                }
+                StepKind::Error(message) => {
+                    st.result_error = Some(message);
+                }
+                StepKind::Other => {
+                    ctx.emit(&cid, String::new(), "tool_use", String::new());
+                }
+            }
+        }
+        if let Some(q) = question {
+            if let Ok(mut r) = registry().lock() {
+                r.questions.insert(cid.clone(), q);
+            }
+            st.asked_question = true;
+            break;
+        }
+        if st.result_error.is_some() {
+            break;
+        }
+        if new_steps > 0 || status_before.as_deref() == Some(RUN_RUNNING) {
+            idle_since = None;
+            // Agent chạy lại (tác vụ nền xong, hoặc đang làm việc): không còn ở trạng thái chờ tác vụ nền
+            bg_waiting = false;
+        }
+        waiting = false;
+        match status_before.as_deref() {
+            Some(RUN_RUNNING) => seen_running = true,
+            Some(RUN_IDLE) if new_steps == 0 && (seen_running || planner_seen) => {
+                // Agent đã kết thúc lượt nhưng lệnh shell nền còn chạy: giữ lượt, agy sẽ tự đánh thức agent khi lệnh
+                // xong (SYSTEM_MESSAGE rồi câu trả lời). Hết tác vụ mà agent không tiếp tục thì kết thúc như thường.
+                let bg = main_background_tasks(&client, &cid);
+                bg_waiting = !bg.is_empty();
+                if bg_waiting {
+                    publish_background_wait(&ctx, &st, &cid, &bg, &mut bg_published);
+                    idle_since = None;
+                    waiting = true;
+                    continue;
+                }
+                bg_published.clear();
+                if subagents.is_empty() {
+                    break;
+                }
+                // Agent điều phối dừng để chờ subagent: vẫn theo dõi khi còn subagent chạy, hoặc trong thời gian
+                // ngắn sau khi chúng xong (agy tự tiếp tục khi subagent báo kết quả)
+                let running = any_subagent_running(&client, &subagents);
+                eprintln!(
+                    "[AGY_CASCADE] cid={cid} IDLE: subagent={} đang chạy={running} cursor={cursor}",
+                    subagents.len()
+                );
+                if running {
+                    idle_since = None;
+                    waiting = true;
+                } else {
+                    let since = *idle_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= SUBAGENT_GRACE {
+                        break;
+                    }
+                    waiting = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    stream_stop.store(true, Ordering::SeqCst);
+    eprintln!(
+        "[AGY_CASCADE] cid={cid} kết thúc theo dõi, dừng={stopped}, subagent={}",
+        subagents.len()
+    );
+    if let Ok(mut r) = registry().lock() {
+        r.turns.remove(&cid);
+    }
+    let ok = !stopped && st.result_error.is_none();
+    finish_turn(&ctx, st, ok, String::new(), Provider::Agy);
+}
+
+/// Dừng lượt đang chạy, hoặc câu hỏi đang chờ trả lời, trên hub lượt chat: gửi `CancelCascadeInvocation`.
+/// Trả về `false` nếu cuộc hội thoại này không có lượt hub nào đang chạy hoặc chờ.
+pub(crate) fn stop_turn(state: &AppState, cid: &str) -> bool {
+    let (live, waiting) = match registry().lock() {
+        Ok(r) => (r.turns.get(cid).cloned(), r.questions.contains_key(cid)),
+        Err(_) => return false,
+    };
+    if live.is_none() && !waiting {
+        return false;
+    }
+    let client = match &live {
+        Some(live) => {
+            live.cancel.store(true, Ordering::SeqCst);
+            Some(live.client.clone())
+        }
+        // Câu hỏi chờ trả lời: luồng theo dõi đã kết thúc, chỉ còn hub giữ bước đang chờ
+        None => crate::agy_account::chat_hub_running(),
+    };
+    if let Some(client) = client {
+        if let Err(e) = client.call(
+            "CancelCascadeInvocation",
+            &json!({ "cascadeId": cid }),
+            RPC_TIMEOUT,
+        ) {
+            eprintln!("[AGY_CASCADE] conv='{cid}' hủy lượt không thành công: {e}");
+        }
+    }
+    if let Ok(mut r) = registry().lock() {
+        r.questions.remove(cid);
+    }
+    let mut updated = None;
+    if let Ok(mut streams) = state.active_streams.lock() {
+        if let Some(prev) = streams.get_mut(cid) {
+            prev.is_running = false;
+            prev.awaiting_answer = false;
+            prev.active_step_type = "stopped".to_string();
+            updated = Some(prev.clone());
+        }
+    }
+    if let Some(st) = updated {
+        state.broadcast_stream_state(&st);
+        state.broadcast_session_update(cid);
+        state.spawn_quotas_update(true, false);
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn planner(text: &str, status: &str) -> Value {
+        json!({
+            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+            "status": status,
+            "plannerResponse": { "response": text }
+        })
+    }
+
+    #[test]
+    fn planner_done_step_carries_text() {
+        assert_eq!(
+            classify(&planner("OK", "CORTEX_STEP_STATUS_DONE")),
+            StepKind::Planner {
+                text: "OK".into(),
+                done: true
+            }
+        );
+        assert_eq!(
+            classify(&planner("", "CORTEX_STEP_STATUS_ACTIVE")),
+            StepKind::Planner {
+                text: String::new(),
+                done: false
+            }
+        );
+    }
+
+    #[test]
+    fn ask_step_yields_question_texts() {
+        let step = json!({
+            "type": "CORTEX_STEP_TYPE_ASK_QUESTION",
+            "status": "CORTEX_STEP_STATUS_WAITING",
+            "metadata": { "toolCall": { "name": "ask_question",
+                "argumentsJson": "{\"questions\":[{\"question\":\"Bạn chọn màu nào?\",\"options\":[\"Đỏ\",\"Xanh\"]}]}" } }
+        });
+        assert_eq!(
+            classify(&step),
+            StepKind::Ask(vec!["Bạn chọn màu nào?".into()])
+        );
+    }
+
+    #[test]
+    fn error_prefers_model_message_and_takes_first_line() {
+        let step = json!({
+            "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+            "errorMessage": { "error": {
+                "userErrorMessage": "Agent execution terminated due to error.",
+                "modelErrorMessage": "RESOURCE_EXHAUSTED: quota hết\nchi tiết dòng 2",
+                "fullError": "x"
+            }}
+        });
+        assert_eq!(error_text(&step), "RESOURCE_EXHAUSTED: quota hết");
+        assert_eq!(
+            classify(&step),
+            StepKind::Error("RESOURCE_EXHAUSTED: quota hết".into())
+        );
+    }
+
+    #[test]
+    fn unknown_step_is_other() {
+        let step = json!({ "type": "CORTEX_STEP_TYPE_RUN_COMMAND" });
+        assert_eq!(classify(&step), StepKind::Other);
+    }
+
+    #[test]
+    fn subagent_creation_step_yields_conversation_id() {
+        // Dạng thật: JSON nằm trong chuỗi văn bản của bước
+        let step = json!({
+            "type": "CORTEX_STEP_TYPE_GENERIC",
+            "generic": { "content": "Created the following subagent:\n{\n  \"conversationId\":  \"3cc165f1-3b6c-42a8-a146-a55fb8efc805\",\n  \"logAbsoluteUri\": \"file:///x\"\n}" }
+        });
+        assert_eq!(
+            subagent_ids(&step),
+            vec!["3cc165f1-3b6c-42a8-a146-a55fb8efc805".to_string()]
+        );
+    }
+
+    #[test]
+    fn running_step_status_counts_as_in_progress() {
+        assert!(step_in_progress("CORTEX_STEP_STATUS_RUNNING"));
+        assert!(step_in_progress("CORTEX_STEP_STATUS_ACTIVE"));
+        assert!(!step_in_progress("CORTEX_STEP_STATUS_DONE"));
+        assert!(!step_in_progress("CORTEX_STEP_STATUS_ERROR"));
+        assert!(!step_in_progress("CORTEX_STEP_STATUS_CANCELED"));
+    }
+
+    #[test]
+    fn invoke_subagent_step_yields_result_conversation_id() {
+        // Cấu trúc thật của bước gọi subagent trên hub
+        let step = json!({
+            "type": "CORTEX_STEP_TYPE_INVOKE_SUBAGENT",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "invokeSubagent": {
+                "subagents": [{ "typeName": "erp-server-agent", "role": "Command Runner" }],
+                "results": [{ "conversationId": "334055ff-4318-4e05-91ac-52289af3f147" }]
+            }
+        });
+        assert_eq!(
+            subagent_ids(&step),
+            vec!["334055ff-4318-4e05-91ac-52289af3f147".to_string()]
+        );
+    }
+
+    #[test]
+    fn active_subagent_list_yields_ids_and_plain_steps_yield_nothing() {
+        // Kết quả `manage_subagents list` liệt kê các subagent đang hoạt động (trạng thái được kiểm tra khi theo dõi)
+        let list = json!({
+            "generic": { "content": "You have 1 active subagent(s): [{\"conversationId\":\"aaaaaaaa-0000-0000-0000-000000000000\",\"state\":\"idle\"}]" }
+        });
+        assert_eq!(
+            subagent_ids(&list),
+            vec!["aaaaaaaa-0000-0000-0000-000000000000".to_string()]
+        );
+        let plain = json!({ "generic": { "content": "Command exited with code 0." } });
+        assert!(subagent_ids(&plain).is_empty());
+    }
+
+    #[test]
+    fn duplicate_subagent_ids_are_collected_once() {
+        let text = "Created the following subagent: {\"conversationId\": \"bbbbbbbb-0000-0000-0000-000000000000\"} and again {\"conversationId\": \"bbbbbbbb-0000-0000-0000-000000000000\"}";
+        let step = json!({ "generic": { "content": text } });
+        assert_eq!(subagent_ids(&step).len(), 1);
+    }
+
+    #[test]
+    fn structured_answers_map_to_each_question() {
+        let qs = vec!["Màu nào?".to_string(), "Size?".to_string()];
+        let text = "Trả lời câu hỏi:\n- Màu nào?: Xanh\n- Size?: S, M";
+        assert_eq!(writein_answers(text, &qs), vec!["Xanh", "S, M"]);
+    }
+
+    #[test]
+    fn free_text_goes_to_first_question_only() {
+        let qs = vec!["Màu nào?".to_string(), "Size?".to_string()];
+        assert_eq!(writein_answers("Đỏ", &qs), vec!["Đỏ", ""]);
+    }
+
+    #[test]
+    fn partially_structured_answer_leaves_missing_questions_empty() {
+        let qs = vec!["Màu nào?".to_string(), "Size?".to_string()];
+        let text = "- Size?: M";
+        assert_eq!(writein_answers(text, &qs), vec!["", "M"]);
+    }
+
+    #[test]
+    fn stream_frame_yields_planner_text_per_changed_step() {
+        // Dạng khung đã ghi từ hub thật: `indices[i]` ứng với `steps[i]`, bước USER không có văn bản trả lời
+        let frame = json!({
+            "update": {
+                "status": "CASCADE_RUN_STATUS_RUNNING",
+                "mainTrajectoryUpdate": {
+                    "stepsUpdate": {
+                        "indices": [0, 1],
+                        "steps": [
+                            { "type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE" },
+                            { "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                              "status": "CORTEX_STEP_STATUS_RUNNING",
+                              "plannerResponse": { "response": "Biển xanh." } }
+                        ],
+                        "totalLength": 2
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            planner_texts_of_frame(&frame),
+            vec![(1, "Biển xanh.".to_string())]
+        );
+        // Khung không có bước đổi thì không có văn bản
+        assert!(
+            planner_texts_of_frame(&json!({"update": {"status": "CASCADE_RUN_STATUS_IDLE"}}))
+                .is_empty()
+        );
+    }
+
+    fn run_command_step(status: &str, with_task: bool) -> Value {
+        let mut step = json!({
+            "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+            "status": status,
+            "runCommand": {"commandLine": "make build", "waitMsBeforeAsync": "5000"},
+        });
+        if with_task {
+            step["taskDetails"] = json!({
+                "id": "cid/task-2", "title": "Run build", "description": "make build",
+                "movedToBackgroundAt": "2026-12-11T10:49:14Z"
+            });
+        }
+        step
+    }
+
+    #[test]
+    fn background_task_is_a_running_run_command_step_with_task_details() {
+        let steps = vec![
+            json!({"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"}),
+            run_command_step("CORTEX_STEP_STATUS_RUNNING", true),
+        ];
+        let tasks = background_tasks_in(&steps);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, "cid/task-2");
+        assert_eq!(tasks[0].description, "make build");
+        assert_eq!(tasks[0].started_at, "2026-12-11T10:49:14Z");
+    }
+
+    #[test]
+    fn finished_or_foreground_commands_are_not_background_tasks() {
+        // Lệnh đã xong
+        assert!(
+            background_tasks_in(&[run_command_step("CORTEX_STEP_STATUS_DONE", true)]).is_empty()
+        );
+        // Bị hủy
+        assert!(
+            background_tasks_in(&[run_command_step("CORTEX_STEP_STATUS_CANCELED", true)])
+                .is_empty()
+        );
+        // Đang chạy nhưng chưa chuyển nền (không có taskDetails)
+        assert!(
+            background_tasks_in(&[run_command_step("CORTEX_STEP_STATUS_RUNNING", false)])
+                .is_empty()
+        );
+        // Bước loại khác đang chạy không phải tác vụ nền
+        let planner = json!({"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_RUNNING"});
+        assert!(background_tasks_in(&[planner]).is_empty());
+    }
+
+    #[test]
+    fn description_falls_back_to_the_command_line() {
+        let mut step = run_command_step("CORTEX_STEP_STATUS_RUNNING", true);
+        step["taskDetails"]["description"] = json!("");
+        let tasks = background_tasks_in(&[step]);
+        assert_eq!(tasks[0].description, "make build");
+    }
+
+    #[test]
+    fn several_background_tasks_are_all_reported() {
+        let mut second = run_command_step("CORTEX_STEP_STATUS_RUNNING", true);
+        second["taskDetails"]["id"] = json!("cid/task-5");
+        let tasks =
+            background_tasks_in(&[run_command_step("CORTEX_STEP_STATUS_RUNNING", true), second]);
+        assert_eq!(
+            tasks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            ["cid/task-2", "cid/task-5"]
+        );
+    }
+}

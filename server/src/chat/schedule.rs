@@ -124,7 +124,11 @@ fn turn_running(state: &AppState, conversation_id: &str) -> bool {
         .active_streams
         .lock()
         .ok()
-        .and_then(|map| map.get(conversation_id).map(|s| s.is_running))
+        // Chỉ còn tác vụ nền (dev server...) thì vẫn gửi được: tin xếp hàng thay vì chờ mãi
+        .and_then(|map| {
+            map.get(conversation_id)
+                .map(|s| s.is_running && s.active_step_type != "background_wait")
+        })
         .unwrap_or(false)
 }
 

@@ -15,7 +15,9 @@ extension _CanvasExtWelcome on _ChatCanvasViewState {
             const SizedBox(height: 14),
             Text(
               'Đang tải lịch sử hội thoại…',
-              style: textTheme.bodyMedium?.copyWith(color: scheme.onSurfaceVariant),
+              style: textTheme.bodyMedium?.copyWith(
+                color: scheme.onSurfaceVariant,
+              ),
             ),
           ],
         ),

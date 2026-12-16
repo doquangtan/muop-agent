@@ -41,6 +41,9 @@ class AgyAuthState {
   /// Terminal SSH chạy agy đang mở: người dùng đăng nhập ngay trong terminal đó
   bool get terminalOpen => phase == 'login_terminal' && sshSessionId.isNotEmpty;
 
+  /// Đang đăng nhập: qua terminal, hoặc qua hub (link + ô nhập mã, không có terminal)
+  bool get loginFlowActive => terminalOpen || phase == 'awaiting_token';
+
   bool get hasLoginUrl => loginUrl.isNotEmpty;
 
   /// Tài khoản agy đang cần xác minh trên trình duyệt

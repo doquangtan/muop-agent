@@ -69,7 +69,9 @@ class OutgoingMessageBubble extends StatelessWidget {
 
     // Đang gửi thì mờ nhẹ; chuyển sang đã gửi/lỗi có animation (trừ khi bật giảm chuyển động)
     final body = AnimatedOpacity(
-      duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 220),
+      duration: reduceMotion
+          ? Duration.zero
+          : const Duration(milliseconds: 220),
       opacity: sending ? 0.72 : 1,
       child: bubble,
     );
@@ -114,7 +116,11 @@ class OutgoingMessageBubble extends StatelessWidget {
                 ? _StatusRow(
                     key: const ValueKey('failed'),
                     children: [
-                      Icon(Icons.error_outline_rounded, size: 15, color: scheme.error),
+                      Icon(
+                        Icons.error_outline_rounded,
+                        size: 15,
+                        color: scheme.error,
+                      ),
                       const SizedBox(width: 6),
                       Flexible(
                         child: Text(

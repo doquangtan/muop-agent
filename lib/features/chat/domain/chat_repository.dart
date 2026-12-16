@@ -21,4 +21,12 @@ abstract class ChatRepository {
     required String address,
     required String conversationId,
   });
+
+  /// Trả lời yêu cầu quyền dùng tool. Trả về `null` khi máy chủ nhận, hoặc thông báo lỗi.
+  Future<String?> answerRemotePermission({
+    required String address,
+    required String conversationId,
+    required String requestId,
+    required bool allow,
+  });
 }

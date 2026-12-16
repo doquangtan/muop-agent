@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:muop_agent/core/config/server_config.dart';
 import 'package:muop_agent/core/network/json_utils.dart';
 import 'package:muop_agent/core/network/rest_client.dart';
+import 'package:muop_agent/core/network/server_action.dart';
 import 'package:muop_agent/core/network/socket_gateway.dart';
 import 'package:muop_agent/features/chat/domain/chat_entities.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
@@ -22,7 +23,9 @@ class SessionRepositoryImpl implements SessionRepository {
         if (map['sessions'] is List) {
           for (final item in map['sessions'] as List) {
             if (item is Map) {
-              list.add(ConversationSession.fromJson(Map<String, dynamic>.from(item)));
+              list.add(
+                ConversationSession.fromJson(Map<String, dynamic>.from(item)),
+              );
             }
           }
         }
@@ -99,7 +102,8 @@ class SessionRepositoryImpl implements SessionRepository {
   final StreamController<ServerMeta> _metaController =
       StreamController<ServerMeta>.broadcast();
 
-  final StreamController<Map<String, ChatTurnStreamState>> _activeStreamsController =
+  final StreamController<Map<String, ChatTurnStreamState>>
+  _activeStreamsController =
       StreamController<Map<String, ChatTurnStreamState>>.broadcast();
 
   final StreamController<String> _sessionRemovedController =
@@ -116,7 +120,8 @@ class SessionRepositoryImpl implements SessionRepository {
 
   /// Tóm tắt toàn bộ conversation (`sessions:list`), không kèm steps
   @override
-  Stream<List<ConversationSession>> get sessionsListStream => _sessionsListController.stream;
+  Stream<List<ConversationSession>> get sessionsListStream =>
+      _sessionsListController.stream;
 
   /// Metadata server: project, model, máy chủ (`meta:update`)
   @override
@@ -124,7 +129,8 @@ class SessionRepositoryImpl implements SessionRepository {
 
   /// Các lượt chat đang chạy (`streams:update`), là danh sách đầy đủ tại thời điểm phát
   @override
-  Stream<Map<String, ChatTurnStreamState>> get activeStreamsStream => _activeStreamsController.stream;
+  Stream<Map<String, ChatTurnStreamState>> get activeStreamsStream =>
+      _activeStreamsController.stream;
 
   /// Id conversation vừa bị xoá khỏi đĩa (`session:removed`)
   @override
@@ -138,7 +144,8 @@ class SessionRepositoryImpl implements SessionRepository {
   Stream<void> get quotasChangedStream => _quotasChangedController.stream;
 
   @override
-  Stream<ConversationSession> get filesChangeStream => _filesChangeController.stream;
+  Stream<ConversationSession> get filesChangeStream =>
+      _filesChangeController.stream;
 
   /// Join vào room conversation để nhận file changes updates từ server
   @override
@@ -163,11 +170,24 @@ class SessionRepositoryImpl implements SessionRepository {
     if (map == null || map['sessions'] is! List) return null;
     return [
       for (final item in map['sessions'] as List)
-        if (item is Map) ConversationSession.fromJson(Map<String, dynamic>.from(item)),
+        if (item is Map)
+          ConversationSession.fromJson(Map<String, dynamic>.from(item)),
     ];
   }
 
   /// Metadata server qua HTTP `/api/meta`
+  @override
+  Future<ServerActionResult> deleteConversation({
+    required String address,
+    required String conversationId,
+  }) {
+    return postServerAction(
+      Uri.parse('${normalizeBaseUrl(address)}/api/conversation/delete'),
+      {'conversationId': conversationId},
+      failureMessage: 'Không xóa được conversation',
+    );
+  }
+
   @override
   Future<ServerMeta?> fetchRemoteMeta(String address) async {
     final map = await restGetJson(address, '/api/meta');
@@ -177,7 +197,9 @@ class SessionRepositoryImpl implements SessionRepository {
 
   /// Các lượt đang chạy qua HTTP `/api/streams`
   @override
-  Future<Map<String, ChatTurnStreamState>?> fetchRemoteStreams(String address) async {
+  Future<Map<String, ChatTurnStreamState>?> fetchRemoteStreams(
+    String address,
+  ) async {
     final map = await restGetJson(address, '/api/streams');
     if (map == null) return null;
     return parseActiveStreams(map['activeStreams']);
@@ -222,7 +244,11 @@ class SessionRepositoryImpl implements SessionRepository {
           'limit': limit.toString(),
         },
       );
-      final reply = await httpRequest('GET', uri, timeout: const Duration(seconds: 15));
+      final reply = await httpRequest(
+        'GET',
+        uri,
+        timeout: const Duration(seconds: 15),
+      );
       if (reply.status == 200) {
         final map = jsonDecode(reply.text) as Map<String, dynamic>;
         return SessionStepsPageResult.fromJson(map);

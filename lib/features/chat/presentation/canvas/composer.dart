@@ -57,7 +57,6 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     if ((text.isEmpty && images.isEmpty) || widget.isSending) return;
     _promptController.clear();
     _applyState(() {
-      _composerRevealed = false;
       _pendingImages = const [];
     });
     widget.onSendMessage(text, images);
@@ -102,7 +101,6 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     if (result.ok) {
       // Chỉ xóa nếu người dùng chưa gõ thêm gì trong lúc chờ
       if (_promptController.text.trim() == text) _promptController.clear();
-      _applyState(() => _composerRevealed = false);
     } else {
       _showComposerNotice(result.message);
     }
@@ -441,6 +439,8 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                 builder: (context, constraints) {
                   final compactControls =
                       isMobile || constraints.maxWidth < 540;
+                  final composerLocked =
+                      _composerBlockReason() != null || isTurnRunning;
                   final continuingViaBridge =
                       isPeerModel(widget.selectedModel) &&
                       !widget.isPeerSession &&
@@ -453,7 +453,12 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                     key: const Key('composer-text-field'),
                     controller: _promptController,
                     focusNode: _inputFocusNode,
-                    enabled: _composerBlockReason() == null,
+                    // Đang chạy: khung nhập vẫn hiện nhưng khóa (không ẩn); nút gửi là nút dừng.
+                    // Khi đang chạy không tắt field (enabled=false): TextField bọc decoration (icon trong
+                    // khung, gồm nút dừng) bằng IgnorePointer khi bị tắt, làm nút dừng không bấm được.
+                    // Khi đang chạy thì chỉ đọc (readOnly) để icon vẫn bấm được.
+                    enabled: _composerBlockReason() == null || isTurnRunning,
+                    readOnly: composerLocked,
                     minLines: 1,
                     maxLines: 5,
                     keyboardType: TextInputType.multiline,
@@ -515,6 +520,17 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                               ),
                               size: isMobile ? 28 : 32,
                             ),
+                            // Quyền dùng tool (hỏi / toàn quyền) của provider đang chọn, ngay trong khung chat
+                            if (permissionProviderOf(widget.selectedModel)
+                                case final provider?)
+                              IgnorePointer(
+                                ignoring: composerLocked,
+                                child: PermissionModeChip(
+                                  serverAddress: widget.serverBaseUrl,
+                                  provider: provider,
+                                  repository: AppDependencies.permissionMode,
+                                ),
+                              ),
                             // Màn hẹp / chia đôi: menu gọn project/agent; màn rộng: hai pill đầy đủ
                             if (compactControls)
                               _buildCompactContextMenuButton(
@@ -575,45 +591,67 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                               size: isMobile ? 28 : 32,
                             ),
                             const SizedBox(width: 3),
-                            if (isTurnRunning)
-                              IconButton.filledTonal(
-                                tooltip: 'Dừng lượt chạy (Stop)',
-                                onPressed: widget.onStopTurn,
-                                style: IconButton.styleFrom(
-                                  backgroundColor: colorScheme.error.withAlpha(
-                                    45,
-                                  ),
-                                  foregroundColor: colorScheme.error,
-                                  minimumSize: const Size(32, 32),
-                                  maximumSize: const Size(32, 32),
-                                  shape: const CircleBorder(),
-                                  padding: EdgeInsets.zero,
-                                  tapTargetSize:
-                                      MaterialTapTargetSize.shrinkWrap,
-                                ),
-                                icon: const Icon(Icons.stop_rounded, size: 17),
-                              )
-                            else
-                              IconButton.filled(
-                                tooltip: 'Gửi tin nhắn (Enter)',
-                                onPressed: _composerBlockReason() != null
-                                    ? null
-                                    : _handleSend,
-                                style: IconButton.styleFrom(
-                                  backgroundColor: colorScheme.primary,
-                                  foregroundColor: colorScheme.onPrimary,
-                                  minimumSize: const Size(32, 32),
-                                  maximumSize: const Size(32, 32),
-                                  shape: const CircleBorder(),
-                                  padding: EdgeInsets.zero,
-                                  tapTargetSize:
-                                      MaterialTapTargetSize.shrinkWrap,
-                                ),
-                                icon: const Icon(
-                                  Icons.arrow_upward_rounded,
-                                  size: 17,
-                                ),
+                            // Đang chạy: nút gửi thành nút dừng, quanh nút có vòng quay (cùng widget spinner dùng chung)
+                            SizedBox(
+                              width: 32,
+                              height: 32,
+                              child: Stack(
+                                clipBehavior: Clip.none,
+                                alignment: Alignment.center,
+                                children: [
+                                  if (isTurnRunning)
+                                    ThrottledSpinner(
+                                      key: const Key('composer-stop-spinner'),
+                                      size: 38,
+                                      strokeWidth: 2,
+                                      color: colorScheme.error,
+                                    ),
+                                  if (isTurnRunning)
+                                    IconButton.filledTonal(
+                                      key: const Key('composer-stop-button'),
+                                      tooltip: 'Dừng lượt chạy (Stop)',
+                                      onPressed: widget.onStopTurn,
+                                      style: IconButton.styleFrom(
+                                        backgroundColor: colorScheme.error
+                                            .withAlpha(45),
+                                        foregroundColor: colorScheme.error,
+                                        minimumSize: const Size(32, 32),
+                                        maximumSize: const Size(32, 32),
+                                        shape: const CircleBorder(),
+                                        padding: EdgeInsets.zero,
+                                        tapTargetSize:
+                                            MaterialTapTargetSize.shrinkWrap,
+                                      ),
+                                      icon: const Icon(
+                                        Icons.stop_rounded,
+                                        size: 17,
+                                      ),
+                                    )
+                                  else
+                                    IconButton.filled(
+                                      key: const Key('composer-send-button'),
+                                      tooltip: 'Gửi tin nhắn (Enter)',
+                                      onPressed: _composerBlockReason() != null
+                                          ? null
+                                          : _handleSend,
+                                      style: IconButton.styleFrom(
+                                        backgroundColor: colorScheme.primary,
+                                        foregroundColor: colorScheme.onPrimary,
+                                        minimumSize: const Size(32, 32),
+                                        maximumSize: const Size(32, 32),
+                                        shape: const CircleBorder(),
+                                        padding: EdgeInsets.zero,
+                                        tapTargetSize:
+                                            MaterialTapTargetSize.shrinkWrap,
+                                      ),
+                                      icon: const Icon(
+                                        Icons.arrow_upward_rounded,
+                                        size: 17,
+                                      ),
+                                    ),
+                                ],
                               ),
+                            ),
                           ],
                         ),
                       ),

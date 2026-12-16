@@ -187,6 +187,33 @@ class _AntigravityTrajectorySectionState
         actionVerb = 'Searched';
         targetBadge = '${tc.args['Query'] ?? tc.args['Pattern'] ?? ''}';
         break;
+      case 'update_steps':
+      case 'TodoWrite':
+        icon = Icons.checklist_rounded;
+        actionVerb = 'Checklist';
+        final parsed = parseSnapshotChecklist(tc);
+        if (parsed != null && parsed.isNotEmpty) {
+          final done = parsed.where((e) => e.isDone).length;
+          targetBadge = '$done/${parsed.length} bước xong';
+        } else {
+          targetBadge = tc.summaryLabel;
+        }
+        break;
+      case 'TaskCreate':
+        icon = Icons.checklist_rounded;
+        actionVerb = 'Task +';
+        final subject = '${tc.args['subject'] ?? ''}'.trim();
+        targetBadge = subject.isNotEmpty ? subject : tc.summaryLabel;
+        break;
+      case 'TaskUpdate':
+        icon = Icons.checklist_rounded;
+        actionVerb = 'Task';
+        final taskId = '${tc.args['taskId'] ?? ''}'.trim();
+        final status = '${tc.args['status'] ?? ''}'.trim();
+        targetBadge = taskId.isNotEmpty
+            ? (status.isNotEmpty ? '#$taskId → $status' : '#$taskId')
+            : tc.summaryLabel;
+        break;
     }
 
     return Row(

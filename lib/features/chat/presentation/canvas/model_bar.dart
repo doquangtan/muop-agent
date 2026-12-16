@@ -593,53 +593,53 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
       onTap: () => _showQuotaSheet(context),
       child: primaryGroup == null
           ? needsVerification
-              ? Tooltip(
-                  message: resolved.error,
-                  child: Container(
-                    key: const Key('quota-verification-chip'),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 7,
-                      vertical: 3,
-                    ),
-                    decoration: BoxDecoration(
-                      color: context.status.warning.withAlpha(32),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(
-                        color: context.status.warning.withAlpha(150),
+                ? Tooltip(
+                    message: resolved.error,
+                    child: Container(
+                      key: const Key('quota-verification-chip'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: context.status.warning.withAlpha(32),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: context.status.warning.withAlpha(150),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.verified_user_outlined,
+                            size: 12,
+                            color: context.status.warning,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            'Cần xác minh',
+                            style: textTheme.labelSmall?.copyWith(
+                              fontSize: 10.5,
+                              color: context.status.warning,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.verified_user_outlined,
-                          size: 12,
-                          color: context.status.warning,
-                        ),
-                        const SizedBox(width: 4),
-                        Text(
-                          'Cần xác minh',
-                          style: textTheme.labelSmall?.copyWith(
-                            fontSize: 10.5,
-                            color: context.status.warning,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ],
+                  )
+                : Tooltip(
+                    message: resolved.error,
+                    child: Text(
+                      quotaLoading ? 'Quota…' : 'Quota —',
+                      style: textTheme.labelSmall?.copyWith(
+                        fontSize: 10.5,
+                        color: colorScheme.onSurfaceVariant,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
-                  ),
-                )
-              : Tooltip(
-                  message: resolved.error,
-                  child: Text(
-                    quotaLoading ? 'Quota…' : 'Quota —',
-                    style: textTheme.labelSmall?.copyWith(
-                      fontSize: 10.5,
-                      color: colorScheme.onSurfaceVariant,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                )
+                  )
           : _buildCompactQuotaStrip(
               colorScheme,
               textTheme,
@@ -865,13 +865,9 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     final providers = widget.quotaScope.isEmpty
         ? const [kQuotaProviderAgy, kQuotaProviderClaude]
         : [widget.quotaScope];
-    showQuotaDetailSheet(
-      context,
-      [
-        for (final p in providers)
-          widget.quotaReports[p] ?? QuotaReport.missing(p),
-      ],
-      onRecheckAgyVerification: widget.onRecheckAgyVerification,
-    );
+    showQuotaDetailSheet(context, [
+      for (final p in providers)
+        widget.quotaReports[p] ?? QuotaReport.missing(p),
+    ], onRecheckAgyVerification: widget.onRecheckAgyVerification);
   }
 }

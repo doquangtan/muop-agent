@@ -2,7 +2,7 @@ part of '../chat_canvas_view.dart';
 
 extension _CanvasExtTurns on _ChatCanvasViewState {
   static final RegExp _codeBlockRegex = RegExp(
-    r'```([a-zA-Z0-9_-]*)\n([\s\S]*?)```',
+    r'```([^\n`]*)\r?\n([\s\S]*?)```',
   );
   static final RegExp _paragraphSplitRegex = RegExp(r'\n\s*\n');
 

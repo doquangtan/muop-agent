@@ -48,6 +48,37 @@ pub struct ChatTurnStreamState {
     /// URL xác minh tài khoản Google khi agy gặp lỗi `VALIDATION_REQUIRED` (Verification Required)
     #[serde(default)]
     pub verification_url: String,
+    /// Yêu cầu dùng tool đang chờ người dùng cho phép hoặc từ chối (Claude `can_use_tool`, như extension
+    /// Claude Code). `None` khi không có yêu cầu nào đang chờ.
+    #[serde(default)]
+    pub permission_request: Option<PermissionRequest>,
+    /// Tác vụ nền (lệnh `run_in_background`, lệnh dài bị CLI chuyển nền) đang chạy của conversation.
+    /// Khi lượt đã `result` mà còn tác vụ thì `active_step_type = "background_wait"` và `is_running = true`.
+    #[serde(default)]
+    pub background_tasks: Vec<BackgroundTask>,
+}
+
+/// Một tác vụ nền đang chạy
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundTask {
+    pub id: String,
+    pub description: String,
+    /// Thời điểm bắt đầu (RFC3339, UTC)
+    #[serde(default)]
+    pub started_at: String,
+}
+
+/// Yêu cầu quyền dùng tool đang chờ quyết định của người dùng
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionRequest {
+    pub request_id: String,
+    pub tool_name: String,
+    /// `input` gốc của tool, gửi lại trong `updatedInput` khi cho phép
+    pub input: serde_json::Value,
+    /// Thời điểm yêu cầu được ghi nhận (RFC 3339)
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
