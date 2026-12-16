@@ -63,6 +63,11 @@ class _ChatTurnGroup {
         .toList();
   }
 
+  /// Danh sách bước mới nhất từ tool `update_steps` trong lượt AI này.
+  List<ChecklistStepItem> get latestChecklistSteps {
+    return extractLatestChecklistSteps(agentSteps);
+  }
+
   int get totalToolCount {
     var count = 0;
     for (final s in agentSteps) {

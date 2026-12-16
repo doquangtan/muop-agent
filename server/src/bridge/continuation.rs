@@ -44,6 +44,8 @@ pub fn set_peer_stream_starting(local_cid: &str, project_path: &str, prompt: &st
         thinking_tokens: 0,
         awaiting_answer: false,
         verification_url: String::new(),
+        permission_request: None,
+        background_tasks: Vec::new(),
     };
     if let Ok(mut map) = peer_streams().lock() {
         map.insert(local_cid.to_string(), state);

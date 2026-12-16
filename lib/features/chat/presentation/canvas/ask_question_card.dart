@@ -49,9 +49,9 @@ class _AskQuestionCardState extends State<_AskQuestionCard> {
     return parts.join(', ');
   }
 
-  bool get _allAnswered => [
-    for (var i = 0; i < widget.questions.length; i++) _answerFor(i),
-  ].every((a) => a.isNotEmpty);
+  bool get _allAnswered =>
+      [for (var i = 0; i < widget.questions.length; i++) _answerFor(i)]
+          .every((a) => a.isNotEmpty);
 
   void _toggle(int i, String option) {
     setState(() {
@@ -112,7 +112,9 @@ class _AskQuestionCardState extends State<_AskQuestionCard> {
             const SizedBox(height: 12),
             Text(
               widget.questions[i].question,
-              style: textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w700),
+              style: textTheme.bodyMedium?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
             ),
             const SizedBox(height: 6),
             Wrap(
@@ -171,11 +173,11 @@ class _AskQuestionCardState extends State<_AskQuestionCard> {
     }
     return ChoiceChip(
       label: Text(
-          option,
-          softWrap: true,
-          maxLines: 20,
-          overflow: TextOverflow.clip,
-        ),
+        option,
+        softWrap: true,
+        maxLines: 20,
+        overflow: TextOverflow.clip,
+      ),
       selected: selected,
       onSelected: enabled ? (_) => _toggle(i, option) : null,
     );

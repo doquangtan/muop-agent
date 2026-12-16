@@ -41,7 +41,8 @@ extension _CanvasExtDock on _ChatCanvasViewState {
       return null;
     }
     final key = scope.isEmpty ? kQuotaProviderAgy : scope;
-    final report = widget.quotaReports[key] ?? widget.quotaReports[kQuotaProviderAgy];
+    final report =
+        widget.quotaReports[key] ?? widget.quotaReports[kQuotaProviderAgy];
     if (report != null && report.needsVerification) {
       return (url: report.verificationUrl, message: report.error);
     }
@@ -58,8 +59,9 @@ extension _CanvasExtDock on _ChatCanvasViewState {
   ) {
     final agyVerification = _activeAgyVerification();
     final reduceMotion = reduceMotionOf(context);
-    final verifDuration =
-        reduceMotion ? Duration.zero : const Duration(milliseconds: 240);
+    final verifDuration = reduceMotion
+        ? Duration.zero
+        : const Duration(milliseconds: 240);
     final Widget verificationArea = AnimatedSize(
       duration: verifDuration,
       curve: Curves.easeOutCubic,
@@ -313,8 +315,7 @@ extension _CanvasExtDock on _ChatCanvasViewState {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (!(isMobile && keyboardOpen) &&
-              !(isTurnRunning && !_composerRevealed)) ...[
+          if (!(isMobile && keyboardOpen)) ...[
             _buildModelUsageMiddleBar(context, isMobile),
             Divider(
               height: 10,
@@ -324,24 +325,7 @@ extension _CanvasExtDock on _ChatCanvasViewState {
                   : Colors.black.withValues(alpha: 0.08),
             ),
           ],
-          if (isTurnRunning && !_composerRevealed)
-            _buildHiddenComposerBar(context)
-          else ...[
-            if (isTurnRunning)
-              Align(
-                alignment: Alignment.centerRight,
-                child: TextButton.icon(
-                  onPressed: () => _applyState(() => _composerRevealed = false),
-                  icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 16),
-                  label: const Text('Ẩn khung chat'),
-                  style: TextButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                  ),
-                ),
-              ),
-            _buildAntigravityComposer(context, isMobile, isTurnRunning),
-          ],
+          _buildAntigravityComposer(context, isMobile, isTurnRunning),
         ],
       ),
     );
@@ -404,78 +388,6 @@ extension _CanvasExtDock on _ChatCanvasViewState {
         onSubmit: (answers) => respond(interaction, answers, '', ''),
       );
     }
-  }
-
-  Widget _buildHiddenComposerBar(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final textTheme = Theme.of(context).textTheme;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-
-    return Container(
-      padding: const EdgeInsets.fromLTRB(14, 6, 6, 6),
-      decoration: BoxDecoration(
-        color: isDark
-            ? Colors.black.withValues(alpha: 0.22)
-            : Colors.white.withValues(alpha: 0.42),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-          color: isDark
-              ? Colors.white.withValues(alpha: 0.12)
-              : Colors.white.withValues(alpha: 0.65),
-          width: 0.9,
-        ),
-      ),
-      child: Row(
-        children: [
-          SizedBox(
-            width: 14,
-            height: 14,
-            child: ThrottledSpinner(strokeWidth: 2, color: colorScheme.primary),
-          ),
-          const SizedBox(width: 10),
-          // Flexible (không Expanded) để mỗi phần lấy đúng bề rộng cần, màn hẹp thì co lại
-          // thay vì tràn; nhãn nút co bằng dấu … chứ không đẩy nút ra khỏi dải.
-          Flexible(
-            child: Text(
-              'Đang chạy...',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: textTheme.bodySmall?.copyWith(
-                color: colorScheme.onSurfaceVariant,
-              ),
-            ),
-          ),
-          IconButton(
-            tooltip: 'Dừng lượt chạy (Stop)',
-            onPressed: widget.onStopTurn,
-            visualDensity: VisualDensity.compact,
-            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-            padding: EdgeInsets.zero,
-            icon: Icon(
-              Icons.stop_rounded,
-              size: 18,
-              color: context.scheme.error,
-            ),
-          ),
-          Flexible(
-            child: TextButton.icon(
-              onPressed: () => _applyState(() => _composerRevealed = true),
-              icon: const Icon(Icons.keyboard_arrow_up_rounded, size: 18),
-              label: const Text(
-                'Hiện khung chat',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-              style: TextButton.styleFrom(
-                visualDensity: VisualDensity.compact,
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
   }
 
   /// [0.3] Cảnh báo tiến trình Agent bị ngắt đột ngột (server restart / cli crash)

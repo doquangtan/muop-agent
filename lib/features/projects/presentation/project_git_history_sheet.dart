@@ -35,6 +35,7 @@ class ProjectGitHistorySheet extends ConsumerWidget {
       initialBranch: initialBranch,
     );
   }
+
   static Future<void> show(
     BuildContext context, {
     required String projectPath,
@@ -48,7 +49,10 @@ class ProjectGitHistorySheet extends ConsumerWidget {
         context: context,
         builder: (ctx) => Dialog(
           backgroundColor: Colors.transparent,
-          insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+          insetPadding: const EdgeInsets.symmetric(
+            horizontal: 24,
+            vertical: 20,
+          ),
           child: ClipRRect(
             borderRadius: BorderRadius.circular(16),
             child: SizedBox(
@@ -84,7 +88,6 @@ class ProjectGitHistorySheet extends ConsumerWidget {
       ),
     );
   }
-
 }
 
 class ProjectGitHistorySheetView extends StatefulWidget {
@@ -101,7 +104,8 @@ class ProjectGitHistorySheetView extends StatefulWidget {
   final String? initialBranch;
 
   @override
-  State<ProjectGitHistorySheetView> createState() => _ProjectGitHistorySheetState();
+  State<ProjectGitHistorySheetView> createState() =>
+      _ProjectGitHistorySheetState();
 }
 
 class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
@@ -150,7 +154,9 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
         _isLoading = false;
         _history = res;
         if (_selectedBranch.isEmpty) {
-          _selectedBranch = res.currentBranch.isNotEmpty ? res.currentBranch : 'HEAD';
+          _selectedBranch = res.currentBranch.isNotEmpty
+              ? res.currentBranch
+              : 'HEAD';
         }
         // Tự động chọn commit đầu tiên nếu chưa chọn
         if (_selectedCommit == null && res.commits.isNotEmpty) {
@@ -244,7 +250,8 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
     final isDesktop = MediaQuery.of(context).size.width >= 900;
-    final projectName = widget.projectName ??
+    final projectName =
+        widget.projectName ??
         (_history?.projectName.isNotEmpty == true
             ? _history!.projectName
             : widget.projectPath.split('/').last);
@@ -285,7 +292,10 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
                     ),
                     const SizedBox(width: 8),
                     Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 1.5,
+                      ),
                       decoration: BoxDecoration(
                         color: colorScheme.primaryContainer,
                         borderRadius: BorderRadius.circular(4),
@@ -360,13 +370,16 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(Icons.error_outline_rounded, size: 48, color: context.scheme.error),
+              Icon(
+                Icons.error_outline_rounded,
+                size: 48,
+                color: context.scheme.error,
+              ),
               const SizedBox(height: 12),
               Text(
                 'Lỗi nạp kho lưu trữ Git',
-                style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                      fontWeight: FontWeight.w700,
-                    ),
+                style: Theme.of(context).textTheme.titleMedium
+                    ?.copyWith(fontWeight: FontWeight.w700),
               ),
               const SizedBox(height: 8),
               Text(
@@ -407,11 +420,12 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
               ],
             ),
           ),
-          VerticalDivider(width: 1, color: colorScheme.outlineVariant.withAlpha(80)),
-          // Cột 2: Chi tiết Commit đã chọn và Diff Inspector
-          Expanded(
-            child: _buildCommitDetailPanel(context, isDesktop: true),
+          VerticalDivider(
+            width: 1,
+            color: colorScheme.outlineVariant.withAlpha(80),
           ),
+          // Cột 2: Chi tiết Commit đã chọn và Diff Inspector
+          Expanded(child: _buildCommitDetailPanel(context, isDesktop: true)),
         ],
       );
     }
@@ -448,7 +462,10 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
               // Dropdown Branch
               Expanded(
                 child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 2,
+                  ),
                   decoration: BoxDecoration(
                     color: colorScheme.surface,
                     borderRadius: BorderRadius.circular(8),
@@ -457,21 +474,35 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
                   child: DropdownButtonHideUnderline(
                     child: DropdownButton<String>(
                       isExpanded: true,
-                      value: branches.contains(_selectedBranch) ? _selectedBranch : null,
+                      value: branches.contains(_selectedBranch)
+                          ? _selectedBranch
+                          : null,
                       hint: Row(
                         children: [
-                          Icon(Icons.merge_type_rounded, size: 16, color: context.status.success),
+                          Icon(
+                            Icons.merge_type_rounded,
+                            size: 16,
+                            color: context.status.success,
+                          ),
                           const SizedBox(width: 6),
                           Text(
-                            _selectedBranch.isNotEmpty ? _selectedBranch : 'Tất cả Branches',
-                            style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                            _selectedBranch.isNotEmpty
+                                ? _selectedBranch
+                                : 'Tất cả Branches',
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                            ),
                           ),
                         ],
                       ),
                       items: [
                         const DropdownMenuItem(
                           value: 'HEAD',
-                          child: Text('HEAD (Mặc định)', style: TextStyle(fontSize: 12.5)),
+                          child: Text(
+                            'HEAD (Mặc định)',
+                            style: TextStyle(fontSize: 12.5),
+                          ),
                         ),
                         for (final b in branches)
                           DropdownMenuItem(
@@ -533,7 +564,10 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
                         },
                       )
                     : null,
-                contentPadding: const EdgeInsets.symmetric(vertical: 0, horizontal: 10),
+                contentPadding: const EdgeInsets.symmetric(
+                  vertical: 0,
+                  horizontal: 10,
+                ),
                 filled: true,
                 fillColor: colorScheme.surface,
                 border: OutlineInputBorder(
@@ -542,7 +576,9 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
                 ),
                 enabledBorder: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(8),
-                  borderSide: BorderSide(color: colorScheme.outlineVariant.withAlpha(100)),
+                  borderSide: BorderSide(
+                    color: colorScheme.outlineVariant.withAlpha(100),
+                  ),
                 ),
               ),
             ),
@@ -558,7 +594,9 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
         padding: const EdgeInsets.all(24),
         child: Text(
           'Không tìm thấy commit nào khớp với "$_searchQuery"',
-          style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
+          style: TextStyle(
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+          ),
         ),
       ),
     );
@@ -617,7 +655,9 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
         }
       },
       child: Container(
-        color: isSelected ? colorScheme.primaryContainer.withAlpha(50) : Colors.transparent,
+        color: isSelected
+            ? colorScheme.primaryContainer.withAlpha(50)
+            : Colors.transparent,
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -630,7 +670,9 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
                   Container(
                     width: 2,
                     height: 8,
-                    color: isFirst ? Colors.transparent : colorScheme.outlineVariant,
+                    color: isFirst
+                        ? Colors.transparent
+                        : colorScheme.outlineVariant,
                   ),
                   Container(
                     width: isMerge ? 14 : 11,
@@ -639,7 +681,9 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
                       shape: BoxShape.circle,
                       color: nodeColor,
                       border: Border.all(
-                        color: commit.isHead ? context.scheme.onPrimary : colorScheme.surface,
+                        color: commit.isHead
+                            ? context.scheme.onPrimary
+                            : colorScheme.surface,
                         width: 2,
                       ),
                       boxShadow: commit.isHead
@@ -648,7 +692,7 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
                                 color: context.status.success.withAlpha(140),
                                 blurRadius: 6,
                                 spreadRadius: 1,
-                              )
+                              ),
                             ]
                           : null,
                     ),
@@ -665,7 +709,9 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
                   Container(
                     width: 2,
                     height: 52,
-                    color: isLast ? Colors.transparent : colorScheme.outlineVariant,
+                    color: isLast
+                        ? Colors.transparent
+                        : colorScheme.outlineVariant,
                   ),
                 ],
               ),
@@ -682,12 +728,18 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
                     children: [
                       Expanded(
                         child: Text(
-                          commit.subject.isNotEmpty ? commit.subject : 'No commit message',
+                          commit.subject.isNotEmpty
+                              ? commit.subject
+                              : 'No commit message',
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
                           style: textTheme.labelLarge?.copyWith(
-                            fontWeight: isSelected ? FontWeight.w800 : FontWeight.w600,
-                            color: isSelected ? colorScheme.primary : colorScheme.onSurface,
+                            fontWeight: isSelected
+                                ? FontWeight.w800
+                                : FontWeight.w600,
+                            color: isSelected
+                                ? colorScheme.primary
+                                : colorScheme.onSurface,
                             fontSize: 12.5,
                           ),
                         ),
@@ -700,18 +752,25 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
                           Clipboard.setData(ClipboardData(text: commit.hash));
                           ScaffoldMessenger.of(context).showSnackBar(
                             SnackBar(
-                              content: Text('Đã sao chép hash: ${commit.shortHash}'),
+                              content: Text(
+                                'Đã sao chép hash: ${commit.shortHash}',
+                              ),
                               duration: const Duration(seconds: 1),
                               behavior: SnackBarBehavior.floating,
                             ),
                           );
                         },
                         child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 5,
+                            vertical: 1.5,
+                          ),
                           decoration: BoxDecoration(
                             color: colorScheme.surfaceContainerHighest,
                             borderRadius: BorderRadius.circular(4),
-                            border: Border.all(color: colorScheme.outlineVariant.withAlpha(80)),
+                            border: Border.all(
+                              color: colorScheme.outlineVariant.withAlpha(80),
+                            ),
                           ),
                           child: Text(
                             commit.shortHash,
@@ -735,7 +794,10 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
                         final isHeadRef = r.contains('HEAD');
                         final isTag = r.contains('tag:');
                         return Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 5,
+                            vertical: 1,
+                          ),
                           decoration: BoxDecoration(
                             color: isHeadRef
                                 ? context.status.success.withAlpha(35)
@@ -776,7 +838,9 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
                         radius: 8,
                         backgroundColor: colorScheme.primary.withAlpha(35),
                         child: Text(
-                          commit.authorName.isNotEmpty ? commit.authorName[0].toUpperCase() : 'A',
+                          commit.authorName.isNotEmpty
+                              ? commit.authorName[0].toUpperCase()
+                              : 'A',
                           style: TextStyle(
                             fontSize: 8.5,
                             fontWeight: FontWeight.w800,
@@ -796,7 +860,10 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
                       const SizedBox(width: 8),
                       Text(
                         '•',
-                        style: TextStyle(color: colorScheme.outlineVariant, fontSize: 10),
+                        style: TextStyle(
+                          color: colorScheme.outlineVariant,
+                          fontSize: 10,
+                        ),
                       ),
                       const SizedBox(width: 8),
                       Text(
@@ -817,7 +884,10 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
     );
   }
 
-  Widget _buildCommitDetailPanel(BuildContext context, {required bool isDesktop}) {
+  Widget _buildCommitDetailPanel(
+    BuildContext context, {
+    required bool isDesktop,
+  }) {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
 
@@ -868,7 +938,9 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
             decoration: BoxDecoration(
               color: colorScheme.surfaceContainerLow,
               border: Border(
-                bottom: BorderSide(color: colorScheme.outlineVariant.withAlpha(60)),
+                bottom: BorderSide(
+                  color: colorScheme.outlineVariant.withAlpha(60),
+                ),
               ),
             ),
             child: Column(
@@ -889,21 +961,29 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
                     // Nút Copy Full Hash
                     OutlinedButton.icon(
                       style: OutlinedButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 4,
+                        ),
                         visualDensity: VisualDensity.compact,
                       ),
                       onPressed: () {
                         Clipboard.setData(ClipboardData(text: detail.hash));
                         ScaffoldMessenger.of(context).showSnackBar(
                           SnackBar(
-                            content: Text('Đã sao chép hash đầy đủ: ${detail.hash}'),
+                            content: Text(
+                              'Đã sao chép hash đầy đủ: ${detail.hash}',
+                            ),
                             duration: const Duration(seconds: 2),
                             behavior: SnackBarBehavior.floating,
                           ),
                         );
                       },
                       icon: const Icon(Icons.copy_rounded, size: 13),
-                      label: Text(detail.shortHash, style: const TextStyle(fontFamily: 'monospace')),
+                      label: Text(
+                        detail.shortHash,
+                        style: const TextStyle(fontFamily: 'monospace'),
+                      ),
                     ),
                   ],
                 ),
@@ -915,7 +995,9 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
                     decoration: BoxDecoration(
                       color: colorScheme.surface,
                       borderRadius: BorderRadius.circular(6),
-                      border: Border.all(color: colorScheme.outlineVariant.withAlpha(60)),
+                      border: Border.all(
+                        color: colorScheme.outlineVariant.withAlpha(60),
+                      ),
                     ),
                     child: SelectableText(
                       detail.body.trim(),
@@ -926,7 +1008,11 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
                 const SizedBox(height: 10),
                 Row(
                   children: [
-                    Icon(Icons.person_outline_rounded, size: 14, color: colorScheme.primary),
+                    Icon(
+                      Icons.person_outline_rounded,
+                      size: 14,
+                      color: colorScheme.primary,
+                    ),
                     const SizedBox(width: 4),
                     Text(
                       '${detail.authorName} <${detail.authorEmail}>',
@@ -937,13 +1023,23 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
                       ),
                     ),
                     const Spacer(),
-                    Icon(Icons.access_time_rounded, size: 14, color: colorScheme.onSurfaceVariant),
+                    Icon(
+                      Icons.access_time_rounded,
+                      size: 14,
+                      color: colorScheme.onSurfaceVariant,
+                    ),
                     const SizedBox(width: 4),
                     Text(
                       detail.committedAt.isNotEmpty
-                          ? detail.committedAt.split('+').first.replaceAll('T', ' ')
+                          ? detail.committedAt
+                                .split('+')
+                                .first
+                                .replaceAll('T', ' ')
                           : detail.relativeTime,
-                      style: TextStyle(fontSize: 11.5, color: colorScheme.onSurfaceVariant),
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: colorScheme.onSurfaceVariant,
+                      ),
                     ),
                   ],
                 ),
@@ -979,7 +1075,10 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
     );
   }
 
-  Widget _buildFilesListTab(BuildContext context, GitCommitDetailResponse detail) {
+  Widget _buildFilesListTab(
+    BuildContext context,
+    GitCommitDetailResponse detail,
+  ) {
     final colorScheme = Theme.of(context).colorScheme;
 
     if (detail.files.isEmpty) {
@@ -1085,7 +1184,10 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
     );
   }
 
-  Widget _buildDiffViewerTab(BuildContext context, GitCommitDetailResponse detail) {
+  Widget _buildDiffViewerTab(
+    BuildContext context,
+    GitCommitDetailResponse detail,
+  ) {
     final colorScheme = Theme.of(context).colorScheme;
 
     if (detail.diff.trim().isEmpty) {
@@ -1109,23 +1211,33 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
             children: [
               Text(
                 '${diffLines.length} dòng diff',
-                style: TextStyle(fontSize: 11, color: colorScheme.onSurfaceVariant),
+                style: TextStyle(
+                  fontSize: 11,
+                  color: colorScheme.onSurfaceVariant,
+                ),
               ),
               const Spacer(),
               TextButton.icon(
-                style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                ),
                 onPressed: () {
                   Clipboard.setData(ClipboardData(text: detail.diff));
                   ScaffoldMessenger.of(context).showSnackBar(
                     const SnackBar(
-                      content: Text('Đã sao chép toàn bộ Git diff vào bộ nhớ tạm'),
+                      content: Text(
+                        'Đã sao chép toàn bộ Git diff vào bộ nhớ tạm',
+                      ),
                       duration: Duration(seconds: 1),
                       behavior: SnackBarBehavior.floating,
                     ),
                   );
                 },
                 icon: const Icon(Icons.copy_rounded, size: 14),
-                label: const Text('Sao chép Diff', style: TextStyle(fontSize: 11.5)),
+                label: const Text(
+                  'Sao chép Diff',
+                  style: TextStyle(fontSize: 11.5),
+                ),
               ),
             ],
           ),
@@ -1159,7 +1271,10 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
 
                   return Container(
                     color: bgColor,
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1.5),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 1.5,
+                    ),
                     child: Row(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
@@ -1197,7 +1312,10 @@ class _ProjectGitHistorySheetState extends State<ProjectGitHistorySheetView> {
     );
   }
 
-  void _showMobileCommitDetailSheet(BuildContext context, GitCommitSummary commit) {
+  void _showMobileCommitDetailSheet(
+    BuildContext context,
+    GitCommitSummary commit,
+  ) {
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -1251,7 +1369,8 @@ class _MobileCommitDetailSheetView extends StatefulWidget {
       _MobileCommitDetailSheetState();
 }
 
-class _MobileCommitDetailSheetState extends State<_MobileCommitDetailSheetView> {
+class _MobileCommitDetailSheetState
+    extends State<_MobileCommitDetailSheetView> {
   bool _isLoading = true;
   GitCommitDetailResponse? _detail;
   String? _errorMessage;
@@ -1308,7 +1427,9 @@ class _MobileCommitDetailSheetState extends State<_MobileCommitDetailSheetView> 
             children: [
               Text(
                 'Chi tiết Commit',
-                style: textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                style: textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
               ),
               Text(
                 widget.commit.shortHash,
@@ -1358,7 +1479,11 @@ class _MobileCommitDetailSheetState extends State<_MobileCommitDetailSheetView> 
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(Icons.error_outline_rounded, size: 40, color: context.scheme.error),
+              Icon(
+                Icons.error_outline_rounded,
+                size: 40,
+                color: context.scheme.error,
+              ),
               const SizedBox(height: 10),
               Text(
                 _errorMessage!,
@@ -1382,7 +1507,9 @@ class _MobileCommitDetailSheetState extends State<_MobileCommitDetailSheetView> 
       return const SizedBox.shrink();
     }
 
-    final diffLines = detail.diff.isNotEmpty ? detail.diff.split('\n') : <String>[];
+    final diffLines = detail.diff.isNotEmpty
+        ? detail.diff.split('\n')
+        : <String>[];
 
     return DefaultTabController(
       length: 2,
@@ -1395,7 +1522,9 @@ class _MobileCommitDetailSheetState extends State<_MobileCommitDetailSheetView> 
             decoration: BoxDecoration(
               color: colorScheme.surfaceContainerLow,
               border: Border(
-                bottom: BorderSide(color: colorScheme.outlineVariant.withAlpha(60)),
+                bottom: BorderSide(
+                  color: colorScheme.outlineVariant.withAlpha(60),
+                ),
               ),
             ),
             child: Column(
@@ -1417,7 +1546,10 @@ class _MobileCommitDetailSheetState extends State<_MobileCommitDetailSheetView> 
                     // Nút Copy Full Hash
                     OutlinedButton.icon(
                       style: OutlinedButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
                         visualDensity: VisualDensity.compact,
                       ),
                       onPressed: () {
@@ -1431,7 +1563,13 @@ class _MobileCommitDetailSheetState extends State<_MobileCommitDetailSheetView> 
                         );
                       },
                       icon: const Icon(Icons.copy_rounded, size: 12),
-                      label: Text(detail.shortHash, style: const TextStyle(fontFamily: 'monospace', fontSize: 11)),
+                      label: Text(
+                        detail.shortHash,
+                        style: const TextStyle(
+                          fontFamily: 'monospace',
+                          fontSize: 11,
+                        ),
+                      ),
                     ),
                   ],
                 ),
@@ -1443,7 +1581,9 @@ class _MobileCommitDetailSheetState extends State<_MobileCommitDetailSheetView> 
                     decoration: BoxDecoration(
                       color: colorScheme.surface,
                       borderRadius: BorderRadius.circular(6),
-                      border: Border.all(color: colorScheme.outlineVariant.withAlpha(60)),
+                      border: Border.all(
+                        color: colorScheme.outlineVariant.withAlpha(60),
+                      ),
                     ),
                     child: SelectableText(
                       detail.body.trim(),
@@ -1454,7 +1594,11 @@ class _MobileCommitDetailSheetState extends State<_MobileCommitDetailSheetView> 
                 const SizedBox(height: 8),
                 Row(
                   children: [
-                    Icon(Icons.person_outline_rounded, size: 13, color: colorScheme.primary),
+                    Icon(
+                      Icons.person_outline_rounded,
+                      size: 13,
+                      color: colorScheme.primary,
+                    ),
                     const SizedBox(width: 4),
                     Expanded(
                       child: Text(
@@ -1468,13 +1612,23 @@ class _MobileCommitDetailSheetState extends State<_MobileCommitDetailSheetView> 
                         ),
                       ),
                     ),
-                    Icon(Icons.access_time_rounded, size: 13, color: colorScheme.onSurfaceVariant),
+                    Icon(
+                      Icons.access_time_rounded,
+                      size: 13,
+                      color: colorScheme.onSurfaceVariant,
+                    ),
                     const SizedBox(width: 4),
                     Text(
                       detail.committedAt.isNotEmpty
-                          ? detail.committedAt.split('+').first.replaceAll('T', ' ')
+                          ? detail.committedAt
+                                .split('+')
+                                .first
+                                .replaceAll('T', ' ')
                           : detail.relativeTime,
-                      style: TextStyle(fontSize: 10.5, color: colorScheme.onSurfaceVariant),
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        color: colorScheme.onSurfaceVariant,
+                      ),
                     ),
                   ],
                 ),
@@ -1535,11 +1689,16 @@ class _MobileCommitDetailSheetState extends State<_MobileCommitDetailSheetView> 
 
                           return Container(
                             margin: const EdgeInsets.only(bottom: 6),
-                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 7,
+                            ),
                             decoration: BoxDecoration(
                               color: colorScheme.surfaceContainerHigh,
                               borderRadius: BorderRadius.circular(8),
-                              border: Border.all(color: colorScheme.outlineVariant.withAlpha(60)),
+                              border: Border.all(
+                                color: colorScheme.outlineVariant.withAlpha(60),
+                              ),
                             ),
                             child: Row(
                               children: [
@@ -1550,7 +1709,10 @@ class _MobileCommitDetailSheetState extends State<_MobileCommitDetailSheetView> 
                                   decoration: BoxDecoration(
                                     color: statusColor.withAlpha(35),
                                     borderRadius: BorderRadius.circular(4),
-                                    border: Border.all(color: statusColor, width: 0.8),
+                                    border: Border.all(
+                                      color: statusColor,
+                                      width: 0.8,
+                                    ),
                                   ),
                                   child: Text(
                                     statusLabel,
@@ -1612,29 +1774,47 @@ class _MobileCommitDetailSheetState extends State<_MobileCommitDetailSheetView> 
                     : Column(
                         children: [
                           Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 6,
+                            ),
                             color: colorScheme.surfaceContainerLow,
                             child: Row(
                               children: [
                                 Text(
                                   '${diffLines.length} dòng diff',
-                                  style: TextStyle(fontSize: 11, color: colorScheme.onSurfaceVariant),
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: colorScheme.onSurfaceVariant,
+                                  ),
                                 ),
                                 const Spacer(),
                                 TextButton.icon(
-                                  style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                                  style: TextButton.styleFrom(
+                                    visualDensity: VisualDensity.compact,
+                                  ),
                                   onPressed: () {
-                                    Clipboard.setData(ClipboardData(text: detail.diff));
+                                    Clipboard.setData(
+                                      ClipboardData(text: detail.diff),
+                                    );
                                     ScaffoldMessenger.of(context).showSnackBar(
                                       const SnackBar(
-                                        content: Text('Đã sao chép toàn bộ Git diff'),
+                                        content: Text(
+                                          'Đã sao chép toàn bộ Git diff',
+                                        ),
                                         duration: Duration(seconds: 1),
                                         behavior: SnackBarBehavior.floating,
                                       ),
                                     );
                                   },
-                                  icon: const Icon(Icons.copy_rounded, size: 13),
-                                  label: const Text('Sao chép Diff', style: TextStyle(fontSize: 11)),
+                                  icon: const Icon(
+                                    Icons.copy_rounded,
+                                    size: 13,
+                                  ),
+                                  label: const Text(
+                                    'Sao chép Diff',
+                                    style: TextStyle(fontSize: 11),
+                                  ),
                                 ),
                               ],
                             ),
@@ -1646,31 +1826,44 @@ class _MobileCommitDetailSheetState extends State<_MobileCommitDetailSheetView> 
                                 width: 900,
                                 child: ListView.builder(
                                   itemCount: diffLines.length,
-                                  padding: const EdgeInsets.symmetric(vertical: 4),
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 4,
+                                  ),
                                   itemBuilder: (ctx, idx) {
                                     final line = diffLines[idx];
                                     Color? bgColor;
                                     Color textColor = colorScheme.onSurface;
 
-                                    if (line.startsWith('+') && !line.startsWith('+++')) {
-                                      bgColor = context.status.success.withAlpha(35);
+                                    if (line.startsWith('+') &&
+                                        !line.startsWith('+++')) {
+                                      bgColor = context.status.success
+                                          .withAlpha(35);
                                       textColor = context.status.success;
-                                    } else if (line.startsWith('-') && !line.startsWith('---')) {
-                                      bgColor = context.scheme.error.withAlpha(35);
+                                    } else if (line.startsWith('-') &&
+                                        !line.startsWith('---')) {
+                                      bgColor = context.scheme.error.withAlpha(
+                                        35,
+                                      );
                                       textColor = context.scheme.error;
                                     } else if (line.startsWith('@@')) {
-                                      bgColor = context.scheme.secondary.withAlpha(30);
+                                      bgColor = context.scheme.secondary
+                                          .withAlpha(30);
                                       textColor = context.scheme.secondary;
                                     } else if (line.startsWith('diff --git')) {
-                                      bgColor = colorScheme.surfaceContainerHighest;
+                                      bgColor =
+                                          colorScheme.surfaceContainerHighest;
                                       textColor = colorScheme.primary;
                                     }
 
                                     return Container(
                                       color: bgColor,
-                                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1.5),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 8,
+                                        vertical: 1.5,
+                                      ),
                                       child: Row(
-                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
                                         children: [
                                           SizedBox(
                                             width: 38,
@@ -1679,7 +1872,8 @@ class _MobileCommitDetailSheetState extends State<_MobileCommitDetailSheetView> 
                                               style: TextStyle(
                                                 fontFamily: 'monospace',
                                                 fontSize: 10,
-                                                color: colorScheme.outlineVariant,
+                                                color:
+                                                    colorScheme.outlineVariant,
                                               ),
                                             ),
                                           ),

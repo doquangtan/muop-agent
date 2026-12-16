@@ -10,8 +10,10 @@
 //! đang xử lý, nên phần còn lại của lượt (kết thúc, lỗi, tự gửi lại, quota) không đổi.
 
 use super::*;
+use std::sync::Mutex as StdMutex;
 use tokio::io::{AsyncWriteExt, Lines};
 use tokio::process::{ChildStdin, ChildStdout};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 /// Thời gian chờ mỗi bước bắt tay (khởi tạo, mở phiên, đổi model). Lượt chat (`session/prompt`) không giới hạn.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -20,12 +22,12 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const ASK_QUESTION_TOOL: &str = "ask_question";
 
 /// Dòng lệnh `agy acp` cho một lượt. `--agent` chỉ khi là agent khác mặc định.
-pub(super) fn agy_acp_args(agent: &str) -> Vec<String> {
-    let mut args = vec![
-        "acp".to_string(),
-        AGY_APP_DATA_ARG.to_string(),
-        "--dangerously-skip-permissions".to_string(),
-    ];
+pub(super) fn agy_acp_args(agent: &str, skip_permissions: bool) -> Vec<String> {
+    let mut args = vec!["acp".to_string(), AGY_APP_DATA_ARG.to_string()];
+    // Toàn quyền: agy tự duyệt mọi tool. Chế độ hỏi: để agy gửi session/request_permission cho người dùng
+    if skip_permissions {
+        args.push("--dangerously-skip-permissions".to_string());
+    }
     if !agent.is_empty() && agent != "Coordinator" && agent != "default" {
         args.push("--agent".to_string());
         args.push(agent.to_string());
@@ -42,7 +44,7 @@ pub(super) struct AcpTurn {
 }
 
 /// Sự kiện stream-json `step_update` cho một đoạn văn bản hoặc suy nghĩ của bước `step`
-fn step_update(cid: &str, step: u64, extra: Value) -> Value {
+pub(super) fn step_update(cid: &str, step: u64, extra: Value) -> Value {
     let mut su = json!({
         "conversation_id": cid,
         "step_index": step,
@@ -80,10 +82,71 @@ pub(super) fn update_to_events(update: &Value, cid: &str, step: u64) -> (Vec<Val
     }
 }
 
+/// Quyết định cho một yêu cầu quyền của agy: (id JSON-RPC của yêu cầu, optionId được chọn hoặc `None` = hủy)
+type PermDecision = (Value, Option<String>);
+
+/// Yêu cầu quyền agy đang chờ người dùng
+struct AcpPending {
+    rpc_id: Value,
+    /// (optionId, kind) do agy đưa ra, ví dụ (`allow`, `allow_once`)
+    options: Vec<(String, String)>,
+    tx: UnboundedSender<PermDecision>,
+}
+
+/// Yêu cầu quyền đang chờ theo phiên (conversation id): (request_id hiển thị, yêu cầu)
+fn acp_pending() -> &'static StdMutex<HashMap<String, (String, AcpPending)>> {
+    static PENDING: std::sync::OnceLock<StdMutex<HashMap<String, (String, AcpPending)>>> =
+        std::sync::OnceLock::new();
+    PENDING.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+/// Trả lời một yêu cầu quyền của agy (ACP). Trả `None` nếu không phải yêu cầu của agy (để người gọi thử đường khác).
+pub(crate) fn answer_acp_permission(
+    state: &AppState,
+    cid: &str,
+    request_id: &str,
+    allow: bool,
+    _message: &str,
+) -> Option<Result<(), String>> {
+    let entry = {
+        let mut map = acp_pending().lock().ok()?;
+        match map.get(cid) {
+            Some((rid, _)) if rid == request_id => map.remove(cid),
+            _ => None,
+        }
+    }?;
+    let (_, pending) = entry;
+    // Chọn option: cho phép → kind bắt đầu bằng allow; từ chối → reject; không có thì hủy
+    let option = if allow {
+        pending
+            .options
+            .iter()
+            .find(|(_, k)| k.starts_with("allow"))
+            .or_else(|| pending.options.first())
+            .map(|(id, _)| id.clone())
+    } else {
+        pending
+            .options
+            .iter()
+            .find(|(_, k)| k.starts_with("reject"))
+            .map(|(id, _)| id.clone())
+    };
+    crate::chat::set_acp_stream_permission(state, cid, None);
+    Some(
+        pending
+            .tx
+            .send((pending.rpc_id, option))
+            .map_err(|_| "Lượt agy đã kết thúc, không còn chờ quyết định".to_string()),
+    )
+}
+
 /// Kết nối JSON-RPC tới một tiến trình `agy acp` (một yêu cầu tại một thời điểm)
 struct AcpConn<'a> {
     stdin: &'a mut ChildStdin,
     lines: &'a mut Lines<tokio::io::BufReader<ChildStdout>>,
+    /// Quyết định quyền từ người dùng (qua REST), được ghi vào stdin trong vòng đọc
+    perm_tx: UnboundedSender<PermDecision>,
+    perm_rx: UnboundedReceiver<PermDecision>,
     next_id: u64,
     /// Mã phiên (= conversation id), dùng cho sự kiện `step_update`
     cid: String,
@@ -95,6 +158,105 @@ struct AcpConn<'a> {
 }
 
 impl AcpConn<'_> {
+    /// Ghi phản hồi cho một yêu cầu quyền: optionId đã chọn, hoặc hủy khi `None`
+    async fn write_decision(
+        &mut self,
+        rpc_id: Value,
+        option: Option<String>,
+    ) -> Result<(), String> {
+        let result = match option {
+            Some(id) => json!({ "outcome": { "outcome": "selected", "optionId": id } }),
+            None => json!({ "outcome": { "outcome": "cancelled" } }),
+        };
+        let mut line = json!({ "jsonrpc": "2.0", "id": rpc_id, "result": result }).to_string();
+        line.push('\n');
+        self.stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| format!("Không gửi được quyết định tới agy: {e}"))?;
+        self.stdin
+            .flush()
+            .await
+            .map_err(|e| format!("Không gửi được quyết định tới agy: {e}"))
+    }
+
+    /// Đăng ký yêu cầu `session/request_permission` của agy: hiện trên luồng stream, chờ người dùng quyết định.
+    /// Quá thời gian chờ thì từ chối.
+    fn register_permission(&self, ctx: &TurnCtx, rpc_id: Value, params: &Value) {
+        let cid = params
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&self.cid)
+            .to_string();
+        let tool_call = params.get("toolCall").cloned().unwrap_or(Value::Null);
+        let options: Vec<(String, String)> = params
+            .get("options")
+            .and_then(|v| v.as_array())
+            .map(|opts| {
+                opts.iter()
+                    .filter_map(|o| {
+                        let id = o.get("optionId")?.as_str()?.to_string();
+                        let kind = o
+                            .get("kind")
+                            .and_then(|k| k.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        Some((id, kind))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let raw_id = match &rpc_id {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        let request_id = format!("acp-{raw_id}");
+        let tool_name = tool_call
+            .get("title")
+            .and_then(|v| v.as_str())
+            .or_else(|| tool_call.get("kind").and_then(|v| v.as_str()))
+            .unwrap_or("tool")
+            .to_string();
+        let input = tool_call.get("rawInput").cloned().unwrap_or(Value::Null);
+        if let Ok(mut map) = acp_pending().lock() {
+            map.insert(
+                cid.clone(),
+                (
+                    request_id.clone(),
+                    AcpPending {
+                        rpc_id,
+                        options,
+                        tx: self.perm_tx.clone(),
+                    },
+                ),
+            );
+        }
+        crate::chat::set_acp_stream_permission(
+            &ctx.state,
+            &cid,
+            Some(crate::models::PermissionRequest {
+                request_id: request_id.clone(),
+                tool_name,
+                input,
+                created_at: Utc::now().to_rfc3339(),
+            }),
+        );
+        // Hết thời gian chờ thì từ chối để lượt không treo mãi
+        let state = ctx.state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(crate::chat::PERMISSION_WAIT).await;
+            if let Some(res) = answer_acp_permission(
+                &state,
+                &cid,
+                &request_id,
+                false,
+                "Hết thời gian chờ người dùng cho phép dùng tool này.",
+            ) {
+                let _ = res;
+            }
+        });
+    }
+
     /// Gửi một yêu cầu và xử lý thông báo đến trong lúc chờ phản hồi của nó.
     async fn request(
         &mut self,
@@ -120,11 +282,16 @@ impl AcpConn<'_> {
 
         let wait = async {
             loop {
-                let raw = self
-                    .lines
-                    .next_line()
-                    .await
-                    .map_err(|e| format!("Lỗi đọc phản hồi của agy: {e}"))?;
+                // Vừa đọc stdout vừa nhận quyết định quyền: quyết định được ghi vào stdin ngay khi có
+                let raw = tokio::select! {
+                    biased;
+                    Some((rpc_id, option)) = self.perm_rx.recv() => {
+                        self.write_decision(rpc_id, option).await?;
+                        continue;
+                    }
+                    line = self.lines.next_line() => line
+                        .map_err(|e| format!("Lỗi đọc phản hồi của agy: {e}"))?,
+                };
                 let Some(raw) = raw else {
                     return Err("agy đã thoát trước khi trả lời".to_string());
                 };
@@ -167,7 +334,15 @@ impl AcpConn<'_> {
                             self.dispatch_update(ctx, st, &update);
                         }
                     }
-                    // Agent gọi ngược về client (quyền, file, terminal): client không khai báo hỗ trợ nào
+                    // Agent hỏi quyền dùng tool: chờ người dùng quyết định qua thẻ duyệt
+                    Some(req_id) if method == "session/request_permission" => {
+                        self.register_permission(
+                            ctx,
+                            req_id,
+                            msg.get("params").unwrap_or(&Value::Null),
+                        );
+                    }
+                    // Agent gọi ngược về client (file, terminal): client không khai báo hỗ trợ nào
                     Some(req_id) => {
                         let reply = json!({
                             "jsonrpc": "2.0",
@@ -219,9 +394,12 @@ pub(super) async fn run_agy_acp_turn(
     lines: &mut Lines<tokio::io::BufReader<ChildStdout>>,
     turn: &AcpTurn,
 ) -> Result<(), String> {
+    let (perm_tx, perm_rx) = tokio::sync::mpsc::unbounded_channel::<PermDecision>();
     let mut conn = AcpConn {
         stdin,
         lines,
+        perm_tx,
+        perm_rx,
         next_id: 0,
         cid: String::new(),
         step: 0,
@@ -307,19 +485,19 @@ mod tests {
     #[test]
     fn agy_acp_args_default_agent_has_no_flag() {
         assert_eq!(
-            agy_acp_args("Coordinator"),
+            agy_acp_args("Coordinator", true),
             vec![
                 "acp".to_string(),
                 AGY_APP_DATA_ARG.to_string(),
                 "--dangerously-skip-permissions".to_string(),
             ]
         );
-        assert!(!agy_acp_args("default").contains(&"--agent".to_string()));
+        assert!(!agy_acp_args("default", true).contains(&"--agent".to_string()));
     }
 
     #[test]
     fn agy_acp_args_named_agent_adds_flag() {
-        let args = agy_acp_args("Researcher");
+        let args = agy_acp_args("Researcher", true);
         let pos = args
             .iter()
             .position(|a| a == "--agent")
@@ -373,5 +551,55 @@ mod tests {
         let (events, new_step) = update_to_events(&usage, "c", 0);
         assert!(events.is_empty());
         assert!(!new_step);
+    }
+
+    #[tokio::test]
+    async fn acp_permission_answer_picks_allow_or_reject_option() {
+        let (_layer, io) = socketioxide::SocketIo::new_layer();
+        let state = AppState::new(io);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PermDecision>();
+        let opts = vec![
+            ("allow".to_string(), "allow_once".to_string()),
+            ("reject".to_string(), "reject_once".to_string()),
+        ];
+        acp_pending().lock().unwrap().insert(
+            "cid-acp".to_string(),
+            (
+                "acp-7".to_string(),
+                AcpPending {
+                    rpc_id: json!(7),
+                    options: opts.clone(),
+                    tx: tx.clone(),
+                },
+            ),
+        );
+        let answered = answer_acp_permission(&state, "cid-acp", "acp-7", true, "");
+        assert!(matches!(answered, Some(Ok(()))));
+        let (rpc, option) = rx.recv().await.expect("quyết định");
+        assert_eq!(rpc, json!(7));
+        assert_eq!(option.as_deref(), Some("allow"));
+
+        // Đã trả lời rồi: lần hai không còn yêu cầu nào để trả lời
+        assert!(answer_acp_permission(&state, "cid-acp", "acp-7", true, "").is_none());
+
+        // Từ chối chọn option reject
+        acp_pending().lock().unwrap().insert(
+            "cid-acp".to_string(),
+            (
+                "acp-8".to_string(),
+                AcpPending {
+                    rpc_id: json!("8"),
+                    options: opts,
+                    tx,
+                },
+            ),
+        );
+        assert!(matches!(
+            answer_acp_permission(&state, "cid-acp", "acp-8", false, ""),
+            Some(Ok(()))
+        ));
+        let (rpc, option) = rx.recv().await.expect("quyết định");
+        assert_eq!(rpc, json!("8"));
+        assert_eq!(option.as_deref(), Some("reject"));
     }
 }

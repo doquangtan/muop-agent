@@ -29,8 +29,11 @@ class ExploreTarget {
           mapEquals(fileStatuses, other.fileStatuses);
 
   @override
-  int get hashCode =>
-      Object.hash(projectRoot, projectName, Object.hashAll(fileStatuses.entries));
+  int get hashCode => Object.hash(
+    projectRoot,
+    projectName,
+    Object.hashAll(fileStatuses.entries),
+  );
 }
 
 /// Màn Explore cây thư mục của project mở từ mục chức năng ở sidebar.

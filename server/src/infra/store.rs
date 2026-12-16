@@ -48,6 +48,20 @@ fn open() -> Option<Connection> {
              project_path TEXT NOT NULL,
              updated_at TEXT NOT NULL
          );
+         CREATE TABLE IF NOT EXISTS hidden_conversations (
+             conversation_id TEXT PRIMARY KEY,
+             hidden_at TEXT NOT NULL,
+             title TEXT NOT NULL DEFAULT '',
+             project_name TEXT NOT NULL DEFAULT '',
+             project_path TEXT NOT NULL DEFAULT '',
+             source TEXT NOT NULL DEFAULT ''
+         );
+         CREATE TABLE IF NOT EXISTS hidden_projects (
+             project_name TEXT PRIMARY KEY,
+             hidden_at TEXT NOT NULL,
+             project_path TEXT NOT NULL DEFAULT '',
+             session_count INTEGER NOT NULL DEFAULT 0
+         );
          CREATE TABLE IF NOT EXISTS transcript_meta (
              kind TEXT NOT NULL,
              conversation_id TEXT NOT NULL,
@@ -192,11 +206,53 @@ fn open() -> Option<Connection> {
              ON bridge_continuations (peer_conversation_id);",
     )
     .ok()?;
+    migrate_schema(&conn);
     import_legacy_agy_turn_models(&conn);
     seed_claude_context_limits(&conn);
     // Database chứa mật khẩu và SSH key: chỉ người dùng hiện tại được đọc/ghi
     restrict_file_permissions(&path);
     Some(conn)
+}
+
+/// Nâng cấp bảng đã tồn tại từ phiên bản cũ: `CREATE TABLE IF NOT EXISTS` không thêm cột mới vào bảng có sẵn.
+/// Thiếu bước này thì mọi truy vấn dùng cột mới đều lỗi âm thầm (đã gặp với bảng `hidden_*`).
+fn migrate_schema(conn: &Connection) {
+    add_missing_columns(
+        conn,
+        "hidden_conversations",
+        &[
+            ("title", "TEXT NOT NULL DEFAULT ''"),
+            ("project_name", "TEXT NOT NULL DEFAULT ''"),
+            ("project_path", "TEXT NOT NULL DEFAULT ''"),
+            ("source", "TEXT NOT NULL DEFAULT ''"),
+        ],
+    );
+    add_missing_columns(
+        conn,
+        "hidden_projects",
+        &[
+            ("project_path", "TEXT NOT NULL DEFAULT ''"),
+            ("session_count", "INTEGER NOT NULL DEFAULT 0"),
+        ],
+    );
+}
+
+/// Thêm các cột còn thiếu vào một bảng (không đụng cột đã có)
+fn add_missing_columns(conn: &Connection, table: &str, columns: &[(&str, &str)]) {
+    let existing: std::collections::HashSet<String> = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .ok()
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| r.get::<_, String>(1))
+                .ok()
+                .map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default();
+    for (name, ddl) in columns {
+        if !existing.contains(*name) {
+            let _ = conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {name} {ddl}"), []);
+        }
+    }
 }
 
 fn restrict_file_permissions(path: &std::path::Path) {
@@ -752,6 +808,170 @@ pub fn conversation_project(conversation_id: &str) -> Option<(String, String)> {
         )
         .ok()
     })
+}
+
+/// Metadata của conversation đã ẩn, lưu lúc ẩn để thùng rác hiển thị được
+#[derive(Debug, Clone, Default)]
+pub struct HiddenConversationInfo {
+    pub title: String,
+    pub project_name: String,
+    pub project_path: String,
+    pub source: String,
+}
+
+/// Một dòng trong danh sách conversation đã ẩn
+#[derive(Debug, Clone)]
+pub struct HiddenConversationRow {
+    pub conversation_id: String,
+    pub hidden_at: String,
+    pub info: HiddenConversationInfo,
+}
+
+/// Một dòng trong danh sách project đã ẩn
+#[derive(Debug, Clone)]
+pub struct HiddenProjectRow {
+    pub name: String,
+    pub hidden_at: String,
+    pub project_path: String,
+    pub session_count: i64,
+}
+
+/// Ẩn conversation khỏi danh sách của muop (không xóa transcript gốc trên đĩa)
+pub fn hide_conversation(conversation_id: &str, info: &HiddenConversationInfo) -> bool {
+    with_db(|c| {
+        c.execute(
+            "INSERT OR REPLACE INTO hidden_conversations
+                 (conversation_id, hidden_at, title, project_name, project_path, source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                conversation_id,
+                chrono::Utc::now().to_rfc3339(),
+                info.title,
+                info.project_name,
+                info.project_path,
+                info.source
+            ],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+/// Bỏ ẩn một conversation
+pub fn unhide_conversation(conversation_id: &str) -> bool {
+    with_db(|c| {
+        c.execute(
+            "DELETE FROM hidden_conversations WHERE conversation_id = ?1",
+            params![conversation_id],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+/// Các conversation đã ẩn (kèm metadata lúc ẩn)
+pub fn list_hidden_conversations() -> Vec<HiddenConversationRow> {
+    with_db(|c| {
+        let mut stmt = c
+            .prepare(
+                "SELECT conversation_id, hidden_at, title, project_name, project_path, source
+                 FROM hidden_conversations ORDER BY hidden_at DESC",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(HiddenConversationRow {
+                    conversation_id: r.get(0)?,
+                    hidden_at: r.get(1)?,
+                    info: HiddenConversationInfo {
+                        title: r.get(2)?,
+                        project_name: r.get(3)?,
+                        project_path: r.get(4)?,
+                        source: r.get(5)?,
+                    },
+                })
+            })
+            .ok()?;
+        Some(rows.flatten().collect())
+    })
+    .unwrap_or_default()
+}
+
+/// Các conversation đã ẩn
+pub fn hidden_conversation_ids() -> std::collections::HashSet<String> {
+    with_db(|c| {
+        let mut stmt = c
+            .prepare("SELECT conversation_id FROM hidden_conversations")
+            .ok()?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).ok()?;
+        Some(rows.flatten().collect())
+    })
+    .unwrap_or_default()
+}
+
+/// Ẩn project (theo tên thư mục) khỏi danh sách của muop (không xóa thư mục trên đĩa)
+pub fn hide_project(name: &str, project_path: &str, session_count: i64) -> bool {
+    with_db(|c| {
+        c.execute(
+            "INSERT OR REPLACE INTO hidden_projects
+                 (project_name, hidden_at, project_path, session_count)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                name,
+                chrono::Utc::now().to_rfc3339(),
+                project_path,
+                session_count
+            ],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+/// Bỏ ẩn project (khi khôi phục hoặc tạo lại project cùng tên)
+pub fn unhide_project(name: &str) -> bool {
+    with_db(|c| {
+        c.execute(
+            "DELETE FROM hidden_projects WHERE project_name = ?1",
+            params![name],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+/// Các project đã ẩn (kèm metadata lúc ẩn)
+pub fn list_hidden_projects() -> Vec<HiddenProjectRow> {
+    with_db(|c| {
+        let mut stmt = c
+            .prepare(
+                "SELECT project_name, hidden_at, project_path, session_count
+                 FROM hidden_projects ORDER BY hidden_at DESC",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(HiddenProjectRow {
+                    name: r.get(0)?,
+                    hidden_at: r.get(1)?,
+                    project_path: r.get(2)?,
+                    session_count: r.get(3)?,
+                })
+            })
+            .ok()?;
+        Some(rows.flatten().collect())
+    })
+    .unwrap_or_default()
+}
+
+/// Các project đã ẩn (theo tên)
+pub fn hidden_project_names() -> std::collections::HashSet<String> {
+    with_db(|c| {
+        let mut stmt = c.prepare("SELECT project_name FROM hidden_projects").ok()?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).ok()?;
+        Some(rows.flatten().collect())
+    })
+    .unwrap_or_default()
 }
 
 /// Model đã lưu cho một conversation, None nếu chưa có
@@ -1730,5 +1950,51 @@ mod bridge_continuation_tests {
             .unwrap();
         assert_eq!(stored.0, 8);
         assert_eq!(stored.1, "{\"id\":\"peer-1\"}");
+    }
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+
+    #[test]
+    fn migrate_schema_upgrades_old_hidden_tables_and_keeps_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Schema cũ (chỉ 2 cột) với dữ liệu người dùng đã ẩn từ trước
+        conn.execute_batch(
+            "CREATE TABLE hidden_conversations (conversation_id TEXT PRIMARY KEY, hidden_at TEXT NOT NULL);
+             CREATE TABLE hidden_projects (project_name TEXT PRIMARY KEY, hidden_at TEXT NOT NULL);
+             INSERT INTO hidden_conversations VALUES ('c1', '2026-12-11T00:00:00Z');
+             INSERT INTO hidden_projects VALUES ('old-proj', '2026-12-11T00:00:00Z');",
+        )
+        .unwrap();
+        migrate_schema(&conn);
+        // Chạy lại lần nữa không được lỗi (idempotent)
+        migrate_schema(&conn);
+
+        let (title, source): (String, String) = conn
+            .query_row(
+                "SELECT title, source FROM hidden_conversations WHERE conversation_id = 'c1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((title.as_str(), source.as_str()), ("", ""));
+        let count: i64 = conn
+            .query_row(
+                "SELECT session_count FROM hidden_projects WHERE project_name = 'old-proj'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+        // Ghi bản ghi mới với đủ cột phải chạy được
+        conn.execute(
+            "INSERT INTO hidden_conversations
+                 (conversation_id, hidden_at, title, project_name, project_path, source)
+             VALUES ('c2', 'x', 't', 'p', '/p', 'agy')",
+            [],
+        )
+        .unwrap();
     }
 }

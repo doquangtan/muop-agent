@@ -9,7 +9,13 @@ library;
 
 /// Mức suy luận dự phòng, chỉ dùng khi server chưa gửi danh sách mức (`effortLevels` trong meta).
 /// Nguồn chính là CLI của server (`claude --help`), nên danh sách thực tế do server quyết định.
-const List<String> kFallbackEffortLevels = ['low', 'medium', 'high', 'xhigh', 'max'];
+const List<String> kFallbackEffortLevels = [
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+];
 
 /// Danh sách mức đang dùng: lấy từ server, hoặc dự phòng khi server chưa gửi
 List<String> resolveEffortLevels(List<String> fromServer) =>
@@ -52,7 +58,8 @@ class ModelGroup {
   /// Các lựa chọn trong nhóm, sắp theo mức tăng dần
   final List<ModelOption> options;
 
-  bool get hasEffortChoices => options.length > 1 || options.first.effort != null;
+  bool get hasEffortChoices =>
+      options.length > 1 || options.first.effort != null;
 
   /// Lựa chọn có đúng mức [effort]; null nếu nhóm không có mức đó
   ModelOption? optionWithEffort(String? effort) {
@@ -114,7 +121,11 @@ String _fallbackGroupLabel(String groupId) {
   return bare
       .split(RegExp(r'[-_]'))
       .where((w) => w.isNotEmpty)
-      .map((w) => w.length == 1 ? w.toUpperCase() : w[0].toUpperCase() + w.substring(1))
+      .map(
+        (w) => w.length == 1
+            ? w.toUpperCase()
+            : w[0].toUpperCase() + w.substring(1),
+      )
       .join(' ');
 }
 
@@ -135,17 +146,24 @@ List<ModelGroup> groupModels(
       effort: parsed.effort,
       label: labels[id] ?? '',
     );
-    byGroup.putIfAbsent(parsed.groupId, () {
-      order.add(parsed.groupId);
-      return <ModelOption>[];
-    }).add(option);
+    byGroup
+        .putIfAbsent(parsed.groupId, () {
+          order.add(parsed.groupId);
+          return <ModelOption>[];
+        })
+        .add(option);
   }
 
   return [
     for (final groupId in order)
       () {
         final options = byGroup[groupId]!
-          ..sort((a, b) => _effortRank(a.effort, effortLevels).compareTo(_effortRank(b.effort, effortLevels)));
+          ..sort(
+            (a, b) => _effortRank(
+              a.effort,
+              effortLevels,
+            ).compareTo(_effortRank(b.effort, effortLevels)),
+          );
         final sample = options.firstWhere(
           (o) => o.label.isNotEmpty,
           orElse: () => options.first,

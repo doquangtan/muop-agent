@@ -1,5 +1,6 @@
 mod agy_account;
 mod agy_auth;
+mod agy_hub;
 mod api;
 mod bridge;
 mod chat;
@@ -23,6 +24,7 @@ mod sftp;
 mod socket;
 mod ssh;
 mod tool_brief;
+mod trash;
 mod verify_job;
 mod web;
 

@@ -487,7 +487,7 @@ void main() {
   });
 
   testWidgets(
-    'mobile đang chạy: "Ẩn khung chat" nằm trên ô nhập và thanh ghim không vượt 28% màn hình',
+    'mobile đang chạy: khung nhập khóa (không ẩn), nút dừng có vòng quay, thanh ghim không vượt 28% màn hình',
     (tester) async {
       tester.view.physicalSize = const Size(360 * 2.0, 640 * 2.0);
       tester.view.devicePixelRatio = 2.0;
@@ -543,26 +543,15 @@ void main() {
         lessThanOrEqualTo(640 * 0.28 + 0.5),
       );
 
-      // ignore: avoid_print
-      // Đang chạy mặc định thu gọn khung nhập: chỉ còn dải "Hiện khung chat"
-      expect(find.byKey(const Key('composer-text-field')), findsNothing);
-      await tester.tap(find.text('Hiện khung chat'));
-      await tester.pumpAndSettle();
-
-      // Khung nhập mở: nút ẩn là dòng riêng phía trên ô nhập, không nằm trong ô chữ
-      final hideButton = find.text('Ẩn khung chat');
-      expect(hideButton, findsOneWidget);
-      expect(
-        tester.getCenter(hideButton).dy,
-        lessThan(
-          tester.getCenter(find.byKey(const Key('composer-text-field'))).dy,
-        ),
-      );
-
-      await tester.tap(hideButton);
-      await tester.pumpAndSettle();
-      expect(find.byKey(const Key('composer-text-field')), findsNothing);
-      expect(find.text('Hiện khung chat'), findsOneWidget);
+      // Đang chạy: khung nhập vẫn hiện nhưng bị khóa, nút gửi thành nút dừng; không còn thanh thu gọn
+      final field = find.byKey(const Key('composer-text-field'));
+      expect(field, findsOneWidget);
+      // Đang chạy: chỉ đọc (không tắt field, để nút dừng trong khung vẫn bấm được)
+      expect(tester.widget<TextField>(field).readOnly, isTrue);
+      expect(find.byKey(const Key('composer-stop-button')), findsOneWidget);
+      expect(find.byKey(const Key('composer-stop-spinner')), findsOneWidget);
+      expect(find.text('Hiện khung chat'), findsNothing);
+      expect(find.text('Ẩn khung chat'), findsNothing);
       expect(tester.takeException(), isNull);
     },
   );

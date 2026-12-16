@@ -4,12 +4,13 @@ pub fn discover_projects(sessions: &[ConversationSession]) -> Vec<ProjectWorkspa
     let mut project_map: HashMap<String, (String, usize, usize, Option<String>)> = HashMap::new();
 
     // Chưa khởi tạo (hoặc chưa chọn thư mục project) thì không quét project nào
+    let hidden_projects = crate::infra::store::hidden_project_names();
     if let Some(root) = crate::setup::workspace_root() {
         for entry in fs::read_dir(root).into_iter().flatten().flatten() {
             let path = entry.path();
             if path.is_dir() {
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if !name.starts_with('.') {
+                    if !name.starts_with('.') && !hidden_projects.contains(name) {
                         project_map.insert(
                             name.to_string(),
                             (path.to_string_lossy().to_string(), 0, 0, None),

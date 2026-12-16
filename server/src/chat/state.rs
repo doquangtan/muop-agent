@@ -150,6 +150,27 @@ impl AppState {
         }
     }
 
+    /// Phát lại danh sách conversation và project sau khi xóa/ẩn (đồng bộ nhiều máy và tab)
+    pub fn broadcast_lists_after_change(&self) {
+        let streams = self
+            .active_streams
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let sessions = scanner::scan_all_sessions(&streams, None, 500);
+        let summaries = scanner::summarize_sessions(&sessions, &streams);
+        let projects = scanner::discover_projects(&sessions);
+        if let Some(ns) = self.io.of("/") {
+            let _ = ns.emit(
+                "sessions:list",
+                &serde_json::json!({ "sessions": summaries }),
+            );
+        }
+        if let (Some(ns), Ok(val)) = (self.io.of("/"), serde_json::to_value(&projects)) {
+            let _ = ns.emit("projects:update", &val);
+        }
+    }
+
     /// Phát event cập nhật danh sách projects khi có thay đổi
     pub fn broadcast_projects_update(&self) {
         let streams = self

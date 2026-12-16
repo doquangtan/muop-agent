@@ -1,4 +1,3 @@
-
 import 'package:muop_agent/features/interactions/domain/interaction_entities.dart';
 import 'package:muop_agent/features/projects/domain/project_entities.dart';
 
@@ -69,6 +68,7 @@ class ToolCallInfo {
     required this.summaryLabel,
     this.targetPath,
     required this.repoTag,
+    this.resultBrief = '',
   });
 
   final String name;
@@ -76,6 +76,7 @@ class ToolCallInfo {
   final String summaryLabel;
   final String? targetPath;
   final String repoTag;
+  final String resultBrief;
 
   Map<String, dynamic> toJson() => {
         'name': name,
@@ -83,6 +84,7 @@ class ToolCallInfo {
         'summaryLabel': summaryLabel,
         'targetPath': targetPath,
         'repoTag': repoTag,
+    if (resultBrief.isNotEmpty) 'resultBrief': resultBrief,
       };
 
   factory ToolCallInfo.fromJson(Map<String, dynamic> json) {
@@ -97,6 +99,7 @@ class ToolCallInfo {
       summaryLabel: '${json['summaryLabel'] ?? ''}',
       targetPath: json['targetPath'] as String?,
       repoTag: '${json['repoTag'] ?? 'system'}',
+      resultBrief: '${json['resultBrief'] ?? ''}',
     );
   }
 }
@@ -200,8 +203,8 @@ class AgentStep {
       vietnameseDetail: '${json['vietnameseDetail'] ?? ''}',
       model: '${json['model'] ?? ''}',
       imageCount: (json['imageCount'] as num?)?.toInt() ?? 0,
-      imageUrls: (json['imageUrls'] as List?)?.map((e) => '$e').toList() ??
-          const [],
+      imageUrls:
+          (json['imageUrls'] as List?)?.map((e) => '$e').toList() ?? const [],
     );
   }
 }
@@ -250,7 +253,9 @@ class SubagentLane {
   /// Lane cũ của một session đã dừng: lane còn đang chạy/chờ thì chuyển sang trạng thái kết thúc,
   /// để không hiển thị subagent "đang chạy" khi conversation đã hoàn tất hoặc bị gián đoạn.
   SubagentLane settledFor(AgentStatus sessionStatus) {
-    if (status != AgentStatus.running && status != AgentStatus.waiting) return this;
+    if (status != AgentStatus.running && status != AgentStatus.waiting) {
+      return this;
+    }
     final next = sessionStatus == AgentStatus.interrupted
         ? AgentStatus.interrupted
         : AgentStatus.completed;
@@ -316,8 +321,9 @@ class SubagentLane {
       role: '${json['role'] ?? ''}',
       targetRepo: '${json['targetRepo'] ?? ''}',
       status: AgentStatus.fromName(json['status'] as String?),
-      currentPhase:
-          AgentWorkflowPhase.fromName(json['currentPhase'] as String?),
+      currentPhase: AgentWorkflowPhase.fromName(
+        json['currentPhase'] as String?,
+      ),
       currentStepIndex: (json['currentStepIndex'] as num?)?.toInt() ?? 0,
       currentActionText: '${json['currentActionText'] ?? ''}',
       currentToolName: '${json['currentToolName'] ?? 'standby'}',
@@ -367,7 +373,10 @@ class FileTouchRecord {
   }
 
   bool get isModifiedOrCreated =>
-      action == 'EDIT' || action == 'WRITE' || addedLines > 0 || removedLines > 0;
+      action == 'EDIT' ||
+      action == 'WRITE' ||
+      addedLines > 0 ||
+      removedLines > 0;
 
   Map<String, dynamic> toJson() => {
         'path': path,
@@ -502,10 +511,13 @@ class ConversationSession {
   final List<String> availableAgents;
   final bool hasParallelFlow;
   final String source;
+
   /// Số token context đang dùng ở lượt gọi model gần nhất (0 = chưa rõ)
   final int contextTokens;
+
   /// Model id (có tiền tố provider) của lượt gần nhất, dùng để tra giới hạn context
   final String contextModel;
+
   /// Model kèm mức đã chọn cho conversation (vd. claude-cli:claude-haiku-5-5-high), rỗng nếu chưa ghi nhận
   final String selectedModel;
 
@@ -668,8 +680,9 @@ class ConversationSession {
       updatedAt:
           DateTime.tryParse('${json['updatedAt'] ?? ''}') ?? DateTime.now(),
       status: AgentStatus.fromName(json['status'] as String?),
-      currentPhase:
-          AgentWorkflowPhase.fromName(json['currentPhase'] as String?),
+      currentPhase: AgentWorkflowPhase.fromName(
+        json['currentPhase'] as String?,
+      ),
       steps: steps,
       subagentLanes: lanes,
       lanesLoaded: json['lanesLoaded'] == true,
@@ -684,7 +697,10 @@ class ConversationSession {
       pendingPlans: (json['pendingPlans'] is List)
           ? (json['pendingPlans'] as List)
               .whereType<Map>()
-              .map((e) => PlanArtifactInfo.fromJson(Map<String, dynamic>.from(e)))
+                .map(
+                  (e) =>
+                      PlanArtifactInfo.fromJson(Map<String, dynamic>.from(e)),
+                )
               .toList()
           : const [],
       gitSyncStatus: json['gitSyncStatus'] is Map
@@ -737,7 +753,8 @@ class ModelQuotaBucket {
   factory ModelQuotaBucket.fromJson(Map<String, dynamic> json) {
     final frac =
         (json['remainingFraction'] as num?)?.toDouble().clamp(0.0, 1.0) ?? 1.0;
-    final pct = (json['remainingPercent'] as num?)?.toDouble() ??
+    final pct =
+        (json['remainingPercent'] as num?)?.toDouble() ??
         (frac * 100.0).roundToDouble();
     return ModelQuotaBucket(
       bucketId: '${json['bucketId'] ?? ''}',
@@ -787,9 +804,7 @@ class ModelQuotaGroup {
     if (json['buckets'] is List) {
       for (final item in json['buckets'] as List) {
         if (item is Map) {
-          list.add(
-            ModelQuotaBucket.fromJson(Map<String, dynamic>.from(item)),
-          );
+          list.add(ModelQuotaBucket.fromJson(Map<String, dynamic>.from(item)));
         }
       }
     }
@@ -818,13 +833,16 @@ class ServerMeta {
 
   final List<ProjectWorkspace> projects;
   final List<String> availableModels;
+
   /// Nhãn hiển thị theo id model, lấy từ `agy models`
   final Map<String, String> modelLabels;
+
   /// Giới hạn context theo model id (ví dụ `agy:gemini-4-argon-medium` → 256000)
   final Map<String, int> modelContextLimits;
   final String hostname;
   final List<String> lanIps;
   final int port;
+
   /// Mức suy nghĩ (effort) mà CLI của server hỗ trợ, theo thứ tự từ thấp đến cao; rỗng nếu không rõ
   final List<String> effortLevels;
 
@@ -839,7 +857,9 @@ class ServerMeta {
     if (json['projects'] is List) {
       for (final item in json['projects'] as List) {
         if (item is Map) {
-          projects.add(ProjectWorkspace.fromJson(Map<String, dynamic>.from(item)));
+          projects.add(
+            ProjectWorkspace.fromJson(Map<String, dynamic>.from(item)),
+          );
         }
       }
     }

@@ -95,7 +95,8 @@ class _AnimatedThinkingRobotIcon extends StatefulWidget {
       _AnimatedThinkingRobotIconState();
 }
 
-class _AnimatedThinkingRobotIconState extends State<_AnimatedThinkingRobotIcon> {
+class _AnimatedThinkingRobotIconState
+    extends State<_AnimatedThinkingRobotIcon> {
   /// Một chu kỳ phóng to/thu nhỏ (đi rồi về)
   static const Duration _cycle = Duration(milliseconds: 1400);
 

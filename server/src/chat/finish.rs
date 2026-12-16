@@ -12,13 +12,16 @@ pub(super) fn finish_turn(
         return;
     }
     let state = &ctx.state;
+    // Người dùng đã bấm dừng: lượt kết thúc ở trạng thái `stopped`, không phải lỗi và không tự gửi lại
+    let stopped = was_stopped(state, &st.tracked_id);
     if let Ok(mut pids) = state.running_pids.lock() {
         pids.remove(&st.tracked_id);
     }
     crate::infra::store::delete_running_turn(&st.tracked_id);
     // `/compact` của agy: việc nén đã xong nếu transcript có CHECKPOINT sau lệnh compact,
     // dù lượt sau đó có thể lỗi định dạng function call.
-    let compacted = !is_ok
+    let compacted = !stopped
+        && !is_ok
         && provider == Provider::Agy
         && ctx.prompt.trim() == "/compact"
         && agy_compact_checkpoint_written(&st.tracked_id);
@@ -28,26 +31,28 @@ pub(super) fn finish_turn(
     // cũng coi là lỗi giới hạn để vào luồng gửi lại.
     let empty_answer =
         st.committed.trim().is_empty() && st.live.trim().is_empty() && !st.asked_question;
-    let no_answer = is_ok
+    let no_answer = !stopped
+        && is_ok
         && !compacted
+        && !ctx.autonomous
         && empty_answer
         && (provider == Provider::Agy || (provider == Provider::ClaudeCli && st.rate_limited));
     // Lỗi giới hạn in như văn bản trả lời (`error: ... RESOURCE_EXHAUSTED ...`, `AGY_ERROR: {...}`,
     // hoặc `You've hit your 5-hour limit...`), không qua result_error hay stderr: coi là lượt thất bại.
-    let text_error = if is_ok && !compacted {
+    let text_error = if is_ok && !compacted && !stopped {
         provider_text_error(provider, &st.committed)
             .or_else(|| provider_text_error(provider, &st.live))
     } else {
         None
     };
-    let is_ok = (is_ok || compacted) && !no_answer && text_error.is_none();
+    let is_ok = !stopped && (is_ok || compacted) && !no_answer && text_error.is_none();
     let raw_for_verif = text_error
         .clone()
         .or_else(|| st.result_error.clone())
         .unwrap_or_else(|| stderr_msg.clone());
     // agy: nếu lượt thành công thì xóa cảnh báo cần xác minh (nếu có);
     // nếu lượt thất bại hoặc không có câu trả lời thì kiểm tra xem có phải `Verification Required` không.
-    let verification = if provider == Provider::Agy {
+    let verification = if provider == Provider::Agy && !stopped {
         if is_ok {
             crate::agy_account::clear_verification_required();
             None
@@ -66,7 +71,7 @@ pub(super) fn finish_turn(
         .map(|v| v.url.clone())
         .unwrap_or_default();
     let is_verification_err = verification.is_some();
-    let error = if is_ok {
+    let error = if is_ok || stopped {
         String::new()
     } else if let Some(v) = verification.as_ref() {
         v.display_message()
@@ -83,12 +88,17 @@ pub(super) fn finish_turn(
             friendly_error(&raw)
         }
     };
+    // Lượt xong nhưng còn tác vụ nền: stream giữ trạng thái đang chạy (`background_wait`) cho tới khi tác vụ xong
+    // và lượt tự sinh (CLI đánh thức model) trả lời xong, thay vì báo `done` rồi im lặng.
+    let waiting = is_ok && !stopped && !st.background_tasks.is_empty();
     let mut streaming_text = compose_text(&st.committed, &st.live);
     if compacted {
         streaming_text.push_str("\n\n✅ Đã nén ngữ cảnh (/compact) thành công.");
     }
     // Khi cần xác minh tài khoản thì KHÔNG hẹn tự gửi lại (gửi lại khi chưa xác minh vẫn sẽ 403)
     if !is_ok
+        && !stopped
+        && !ctx.autonomous
         && !is_verification_err
         && (no_answer || st.rate_limited || crate::chat::retry::is_rate_limit_error(&error))
     {
@@ -107,9 +117,13 @@ pub(super) fn finish_turn(
         project_path: ctx.cwd.clone(),
         user_prompt: ctx.prompt.clone(),
         streaming_text,
-        is_running: false,
-        active_step_type: if is_ok {
+        is_running: waiting,
+        active_step_type: if waiting {
+            "background_wait".to_string()
+        } else if is_ok {
             "done".to_string()
+        } else if stopped {
+            "stopped".to_string()
         } else if is_verification_err {
             "verification_required".to_string()
         } else {
@@ -121,6 +135,12 @@ pub(super) fn finish_turn(
         thinking_tokens: 0,
         awaiting_answer: false,
         verification_url,
+        permission_request: None,
+        background_tasks: if waiting {
+            st.background_tasks
+        } else {
+            Vec::new()
+        },
     };
     if let Ok(mut streams) = state.active_streams.lock() {
         streams.insert(st.tracked_id.clone(), final_state.clone());
@@ -171,7 +191,11 @@ fn process_alive(pid: u32) -> bool {
 /// Dừng tiến trình lượt chat và các tiến trình con: SIGTERM cho cả nhóm (pgid = pid khi khởi chạy
 /// bằng `process_group(0)`) và cho chính PID (tiến trình cũ trước khi có nhóm riêng). Sau STOP_GRACE
 /// nếu vẫn còn sống thì SIGKILL. Chạy trên luồng riêng để không chặn socket/REST.
-fn terminate_turn_process(pid: u32) {
+pub(super) fn terminate_turn_process(pid: u32) {
+    // pid 0 không phải tiến trình thật: `kill -- -0` sẽ gửi tín hiệu tới chính nhóm của server
+    if pid == 0 {
+        return;
+    }
     let group = format!("-{pid}");
     let send = |sig: &str, target: &str| {
         let _ = std::process::Command::new("kill")
@@ -208,6 +232,10 @@ pub fn stop_chat_turn(state: &AppState, conversation_id: &str) -> bool {
     if cid.is_empty() {
         return false;
     }
+    // Lượt agy qua hub (RPC Cascade) không có tiến trình riêng: dừng bằng CancelCascadeInvocation
+    if super::agy_cascade::stop_turn(state, cid) {
+        return true;
+    }
     let pid_opt = state
         .running_pids
         .lock()
@@ -220,26 +248,45 @@ pub fn stop_chat_turn(state: &AppState, conversation_id: &str) -> bool {
     crate::infra::store::delete_running_turn(cid);
     clear_channel(state, cid);
 
-    if let Some(pid) = pid_opt {
+    // Claude (tiến trình sống nhiều lượt): dừng bằng interrupt và GIỮ tiến trình, như extension Claude Code.
+    // Không có kênh đó thì dừng theo pid như trước.
+    // Dừng cả tác vụ nền (đang chờ `background_wait` hoặc còn chạy sau khi dừng lượt)
+    let stopped_tasks = super::claude_session::stop_background(cid);
+    if !super::claude_session::interrupt(cid) && !stopped_tasks {
+        let Some(pid) = pid_opt else {
+            return false;
+        };
         terminate_turn_process(pid);
-
-        let mut updated_stream: Option<ChatTurnStreamState> = None;
-        if let Ok(mut streams) = state.active_streams.lock() {
-            if let Some(prev) = streams.get_mut(cid) {
-                prev.is_running = false;
-                prev.awaiting_answer = false;
-                prev.active_step_type = "stopped".to_string();
-                updated_stream = Some(prev.clone());
-            }
-        }
-        if let Some(st) = updated_stream {
-            state.broadcast_stream_state(&st);
-            state.broadcast_session_update(cid);
-            state.spawn_quotas_update(true, false);
-        }
-        return true;
     }
-    false
+
+    let mut updated_stream: Option<ChatTurnStreamState> = None;
+    if let Ok(mut streams) = state.active_streams.lock() {
+        if let Some(prev) = streams.get_mut(cid) {
+            prev.is_running = false;
+            prev.awaiting_answer = false;
+            prev.permission_request = None;
+            prev.background_tasks.clear();
+            prev.active_step_type = "stopped".to_string();
+            updated_stream = Some(prev.clone());
+        }
+    }
+    if let Some(st) = updated_stream {
+        state.broadcast_stream_state(&st);
+        state.broadcast_session_update(cid);
+        state.spawn_quotas_update(true, false);
+    }
+    true
+}
+
+/// Lượt đã bị người dùng dừng: luồng stream đang ở trạng thái `stopped` (đặt khi dừng, trước khi lượt kết thúc).
+/// Dùng khi chốt lượt để không ghi đè thành lỗi (ví dụ `result` với `aborted_streaming` của Claude, hoặc lỗi rỗng của agy).
+pub(super) fn was_stopped(state: &AppState, cid: &str) -> bool {
+    state
+        .active_streams
+        .lock()
+        .ok()
+        .and_then(|streams| streams.get(cid).map(|s| s.active_step_type == "stopped"))
+        .unwrap_or(false)
 }
 
 /// Lỗi giới hạn in ra như văn bản trả lời (`error: ...`, `AGY_ERROR: {...}`, hoặc
@@ -524,6 +571,41 @@ mod stop_tests {
     use std::os::unix::process::CommandExt;
 
     /// Tiến trình bỏ qua SIGTERM và có tiến trình con (như agy): phải bị SIGKILL sau STOP_GRACE, cả con
+    #[test]
+    fn was_stopped_reads_only_the_stopped_marker() {
+        let (_layer, io) = socketioxide::SocketIo::new_layer();
+        let state = AppState::new(io);
+        let mk = |step: &str| ChatTurnStreamState {
+            conversation_id: "c".to_string(),
+            project_path: String::new(),
+            user_prompt: String::new(),
+            streaming_text: String::new(),
+            is_running: false,
+            active_step_type: step.to_string(),
+            started_at: String::new(),
+            error: String::new(),
+            thinking_text: String::new(),
+            thinking_tokens: 0,
+            awaiting_answer: false,
+            verification_url: String::new(),
+            permission_request: None,
+            background_tasks: Vec::new(),
+        };
+        state
+            .active_streams
+            .lock()
+            .unwrap()
+            .insert("c".to_string(), mk("stopped"));
+        assert!(was_stopped(&state, "c"));
+        state
+            .active_streams
+            .lock()
+            .unwrap()
+            .insert("c".to_string(), mk("error"));
+        assert!(!was_stopped(&state, "c"));
+        assert!(!was_stopped(&state, "khac"));
+    }
+
     #[test]
     fn stop_kills_term_ignoring_process_and_children() {
         let mut child = std::process::Command::new("sh")

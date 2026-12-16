@@ -102,6 +102,8 @@ pub async fn handle_project_create(
 ) -> impl IntoResponse {
     match scanner::create_new_project(&req.name, &req.template, &req.description) {
         Ok(project) => {
+            // Tạo lại project cùng tên thì không còn bị ẩn
+            crate::infra::store::unhide_project(&project.name);
             state.broadcast_projects_update();
             (
                 StatusCode::OK,

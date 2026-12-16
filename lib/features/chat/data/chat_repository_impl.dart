@@ -95,6 +95,37 @@ class ChatRepositoryImpl implements ChatRepository {
     }
   }
 
+  /// Trả lời yêu cầu quyền dùng tool qua `POST /api/chat/permission`
+  @override
+  Future<String?> answerRemotePermission({
+    required String address,
+    required String conversationId,
+    required String requestId,
+    required bool allow,
+  }) async {
+    final baseUrl = normalizeBaseUrl(address);
+    try {
+      final reply = await httpRequest(
+        'POST',
+        Uri.parse('$baseUrl/api/chat/permission'),
+        json: {
+          'conversationId': conversationId,
+          'requestId': requestId,
+          'behavior': allow ? 'allow' : 'deny',
+        },
+        timeout: const Duration(seconds: 8),
+      );
+      final body = reply.text.isEmpty ? null : jsonDecode(reply.text);
+      if (reply.status == 200 && body is Map && body['ok'] == true) {
+        return null;
+      }
+      final error = body is Map ? '${body['error'] ?? ''}' : '';
+      return error.isNotEmpty ? error : 'Không gửi được quyết định tới máy chủ';
+    } catch (_) {
+      return 'Không kết nối được máy chủ. Thử lại sau.';
+    }
+  }
+
   /// Dừng lượt chạy Agent qua Rust Server
   @override
   Future<bool> stopRemoteChatTurn({

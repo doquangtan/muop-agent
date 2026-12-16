@@ -9,6 +9,35 @@ pub(super) fn line_count(s: &str) -> usize {
 }
 
 pub(super) fn tool_summary(name: &str, args: &HashMap<String, Value>) -> String {
+    match name {
+        "TodoWrite" => {
+            if let Some(items) = args.get("todos").and_then(|v| v.as_array()) {
+                let done = items
+                    .iter()
+                    .filter(|i| i.get("status").and_then(|s| s.as_str()) == Some("completed"))
+                    .count();
+                return format!("Cập nhật checklist ({done}/{})", items.len());
+            }
+            return "Cập nhật checklist".to_string();
+        }
+        "TaskCreate" => {
+            if let Some(subject) = args.get("subject").and_then(|v| v.as_str()) {
+                let short: String = subject.chars().take(70).collect();
+                return format!("Tạo task: {short}");
+            }
+            return "Tạo task".to_string();
+        }
+        "TaskUpdate" => {
+            let id = args.get("taskId").and_then(|v| v.as_str()).unwrap_or("");
+            let status = args.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            return match (id.is_empty(), status.is_empty()) {
+                (false, false) => format!("Cập nhật task #{id} ({status})"),
+                (false, true) => format!("Cập nhật task #{id}"),
+                _ => "Cập nhật task".to_string(),
+            };
+        }
+        _ => {}
+    }
     let detail = ["file_path", "path", "command", "pattern", "description"]
         .iter()
         .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
@@ -59,5 +88,41 @@ pub(super) fn make_step(
         model: String::new(),
         image_count: 0,
         image_urls: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tool_summary_tests {
+    use super::*;
+
+    #[test]
+    fn summarizes_todo_write_and_task_tools() {
+        let mut todo_args = HashMap::new();
+        todo_args.insert(
+            "todos".to_string(),
+            serde_json::json!([
+                {"content": "Bước 1", "activeForm": "Đang làm 1", "status": "completed"},
+                {"content": "Bước 2", "activeForm": "Đang làm 2", "status": "in_progress"}
+            ]),
+        );
+        assert_eq!(
+            tool_summary("TodoWrite", &todo_args),
+            "Cập nhật checklist (1/2)"
+        );
+
+        let mut create_args = HashMap::new();
+        create_args.insert("subject".to_string(), serde_json::json!("Sửa parser"));
+        assert_eq!(
+            tool_summary("TaskCreate", &create_args),
+            "Tạo task: Sửa parser"
+        );
+
+        let mut update_args = HashMap::new();
+        update_args.insert("taskId".to_string(), serde_json::json!("3"));
+        update_args.insert("status".to_string(), serde_json::json!("completed"));
+        assert_eq!(
+            tool_summary("TaskUpdate", &update_args),
+            "Cập nhật task #3 (completed)"
+        );
     }
 }

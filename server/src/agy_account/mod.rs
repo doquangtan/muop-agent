@@ -1,23 +1,20 @@
 //! Thông tin tài khoản agy (email, gói, quota) lưu vào DB, watcher nền cập nhật định kỳ.
 //!
-//! Nguồn: trước hết là token OAuth trong thư mục dữ liệu agy + API quota của Google (`oauth.rs`, không cần
-//! hub). Không có file token (ví dụ Linux, token trong keyring) thì hỏi hub do server tự khởi động
-//! (`GetUserStatus`, `RetrieveUserQuotaSummary`). Client chỉ đọc DB, không hỏi hub hay API.
+//! Mọi thông tin đi qua hub dùng chung của server (`hub.rs`), giống extension Antigravity: `GetUserStatus` (email),
+//! `RetrieveUserQuotaSummary` (quota), `GetAuthStatus` (xác minh). Client chỉ đọc DB, không gọi hub hay API.
 //! Đăng xuất: xóa dữ liệu trong DB và dừng hub. Đăng nhập lại: watcher lấy thông tin của tài khoản mới.
 
-mod oauth;
+mod hub;
+
+pub(crate) use hub::recorded_pids as recorded_hub_pids;
 pub mod verification;
 
 pub use verification::AgyVerificationRequired;
 
-use crate::agy_auth::tui::{self, Session};
-use crate::chat::context_window::rpc_post;
+use crate::agy_hub::HubClient;
 use crate::infra::store;
 use crate::models::ModelQuotaGroup;
-use std::io::Read;
-use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,20 +24,6 @@ const TICK: Duration = Duration::from_secs(5);
 const REFRESH_EVERY: Duration = Duration::from_secs(300);
 /// Sau lỗi thì chờ trước khi thử lại (ngắn để màn Tài khoản có dữ liệu sớm sau khi đăng nhập)
 const RETRY_AFTER: Duration = Duration::from_secs(15);
-/// Thời gian tối đa chờ hub trả lời sau khi khởi động
-const HUB_READY_TIMEOUT: Duration = Duration::from_secs(60);
-const USER_STATUS: &str = "/exa.language_server_pb.LanguageServerService/GetUserStatus";
-
-/// Hub do server khởi động: phiên PTY đang chạy agy `--hub`, cổng và token CSRF
-struct OwnedHub {
-    session: Session,
-    port: u16,
-    token: String,
-}
-
-static HUB: Mutex<Option<OwnedHub>> = Mutex::new(None);
-/// Chỉ một luồng được khởi động hub tại một thời điểm (hub dùng chung, xem `ensure_hub`)
-static HUB_START: Mutex<()> = Mutex::new(());
 /// Sau khi hub không khởi động được, chờ bấy lâu mới thử lại (watcher không bị chặn liên tục)
 const HUB_RETRY_AFTER: Duration = RETRY_AFTER;
 /// Yêu cầu lấy lại thông tin ngay (sau khi đăng nhập, hoặc khi server vừa khởi động)
@@ -51,10 +34,6 @@ pub struct AccountSnapshot {
     pub email: String,
     pub plan: String,
     pub quota: Vec<ModelQuotaGroup>,
-}
-
-fn hub_slot() -> MutexGuard<'static, Option<OwnedHub>> {
-    HUB.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Thông tin tài khoản từ DB (không hỏi hub)
@@ -73,11 +52,13 @@ pub fn start() {
     thread::spawn(watch);
 }
 
-/// Gọi khi trạng thái đăng nhập agy đổi. Dừng hub cũ, và khi đăng nhập thì watcher lấy thông tin của tài khoản
-/// mới ở lượt kế tiếp. KHÔNG xóa DB khi báo chưa đăng nhập: trạng thái tạm thời lúc khởi động (agy chưa sẵn sàng)
-/// từng làm mất email và gói đã lưu. Xóa thông tin chỉ khi đăng xuất thành công (`clear_on_logout`).
+/// Gọi khi trạng thái đăng nhập agy đổi. Dựng lại hub tài khoản, hub lượt chat dựng lại khi không còn lượt chờ
+/// (không ngắt lượt hay câu hỏi đang chờ trả lời). Khi đăng nhập thì watcher lấy thông tin của tài khoản mới ở
+/// lượt kế tiếp. KHÔNG xóa DB khi báo chưa đăng nhập: trạng thái tạm thời lúc khởi động (agy chưa sẵn sàng) từng
+/// làm mất email và gói đã lưu. Xóa thông tin chỉ khi đăng xuất thành công (`clear_on_logout`).
 pub fn on_login_changed(logged_in: bool) {
-    stop_hub();
+    hub::shutdown_account();
+    hub::request_chat_restart();
     if logged_in {
         FORCE.store(true, Ordering::SeqCst);
     }
@@ -124,7 +105,7 @@ pub fn detect_for_chat_turn(
     })?;
 
     if detected.url.is_empty() {
-        if let Ok(Some(fresh)) = oauth::probe_verification() {
+        if let Ok(Some(fresh)) = probe_hub_verification() {
             if !fresh.url.is_empty() {
                 detected = fresh;
             }
@@ -153,7 +134,7 @@ pub fn detect_for_chat_turn(
 /// - `Err(e)`: không kiểm tra được (mất mạng, chưa đăng nhập, lỗi hệ thống).
 pub fn recheck_verification() -> Result<Option<AgyVerificationRequired>, String> {
     crate::scanner::clear_antigravity_quota_cache();
-    match oauth::probe_verification() {
+    match probe_hub_verification() {
         Ok(None) => {
             verification::clear();
             let _ = refresh();
@@ -204,7 +185,7 @@ fn watch() {
         if hub_retry_at.is_none_or(|t| Instant::now() >= t) {
             let signed_in = matches!(crate::agy_auth::status(), Ok(true));
             if signed_in {
-                match ensure_hub() {
+                match hub::account_client() {
                     Ok(_) => hub_retry_at = None,
                     Err(e) => {
                         eprintln!("agy_account: hub chưa sẵn sàng: {e}");
@@ -240,13 +221,36 @@ fn watch() {
     }
 }
 
-/// Hub duy nhất của server (mở nếu chưa có). Mọi lời gọi RPC tới agy (tài khoản, quota, context, đăng xuất)
-/// đều đi qua hub này, không mở thêm hub khác. `None` khi chưa đăng nhập hoặc hub không lên.
-pub fn hub_endpoint() -> Option<(u16, String)> {
-    if !crate::agy_auth::current().logged_in {
+/// Hub tài khoản (mở nếu chưa có): quota, email, quyền, context window. Lượt chat không dùng hub này.
+/// `None` khi chưa đăng nhập hoặc hub không lên.
+pub fn hub_client() -> Option<HubClient> {
+    // Hỏi đăng nhập qua ACP (có cache), không đọc trạng thái đã lưu: lúc khởi động trạng thái đó chưa được cập nhật
+    if !logged_in_for_hub() {
         return None;
     }
-    ensure_hub().ok()
+    hub::account_client().ok()
+}
+
+/// Hub lượt chat đang chạy (không mở hub mới). Dùng để hủy lượt hoặc câu hỏi đang chờ, khi hub đó còn giữ bước.
+pub(crate) fn chat_hub_running() -> Option<HubClient> {
+    hub::chat_client_running()
+}
+
+/// Hub lượt chat (mở nếu chưa có). Chỉ dùng để bắt đầu lượt agy qua RPC Cascade. `None` khi chưa đăng nhập.
+pub(crate) fn chat_hub_client() -> Option<HubClient> {
+    if !logged_in_for_hub() {
+        return None;
+    }
+    hub::chat_client().ok()
+}
+
+fn logged_in_for_hub() -> bool {
+    matches!(crate::agy_auth::status(), Ok(true))
+}
+
+/// Client của hub tài khoản để đăng nhập qua RPC: không cần đang đăng nhập (hub được mở nếu chưa có)
+pub(crate) fn login_hub_client() -> Result<HubClient, String> {
+    hub::account_client()
 }
 
 /// Lấy tài khoản và quota ngay (không chờ watcher), ghi DB. Dùng khi client cần quota mà DB chưa có.
@@ -259,44 +263,31 @@ pub fn request_refresh() {
     FORCE.store(true, Ordering::SeqCst);
 }
 
-/// Lấy email, gói và quota rồi ghi DB. Email và gói lưu ngay (nhanh); quota lưu sau khi lấy được.
-/// - gói: ACP `authenticate` (native);
-/// - email: file token (macOS, qua SSH) hoặc log của CLI (Linux, token trong keyring);
-/// - quota: API bằng token file, không có thì hub (chậm, có thể lỗi; khi lỗi thì quota để trống).
+/// Lấy email, gói và quota rồi ghi DB, đều qua hub (như extension Antigravity):
+/// - gói: ACP `authenticate` (native, chỉ để kiểm tra đăng nhập và lấy tên gói);
+/// - email: RPC `GetUserStatus`;
+/// - quota: RPC `RetrieveUserQuotaSummary` (có cả nhóm Gemini và Claude/GPT);
+/// - xác minh tài khoản: RPC `GetAuthStatus` (`authResult.verificationRequired`).
+/// Hub được dựng lại nếu đã sống quá `REFRESH_EVERY`, vì số quota của hub là số lúc nó khởi động.
 fn refresh() -> Result<(), String> {
     let state = crate::agy_auth::acp::account_state()?;
     if !state.logged_in {
         return Err("agy chưa đăng nhập".into());
     }
-    let (email, quota) = match oauth::account() {
-        Ok((email, quota)) => {
-            verification::clear();
-            (email, Some(quota))
+    let client = hub::account_fresh_client(REFRESH_EVERY)?;
+    if let Some(info) = hub_verification(&client)? {
+        // Tài khoản cần xác minh: ghi email và gói để màn Tài khoản hiện ngay, quota để trống
+        let msg = info.display_message();
+        verification::set(info);
+        if let Some(email) = hub_email(&client) {
+            let _ = save_account(&email, &state.tier, &[]);
         }
-        Err(oauth::QuotaApiError::VerificationRequired(info)) => {
-            let msg = info.display_message();
-            verification::set(info);
-            let email = oauth::email_from_logs()
-                .or_else(|| store::load_agy_account().map(|a| a.email))
-                .unwrap_or_default();
-            if !email.is_empty() {
-                let _ = save_account(&email, &state.tier, &[]);
-            }
-            crate::scanner::clear_antigravity_quota_cache();
-            crate::agy_auth::republish_logged_in();
-            crate::agy_auth::push_quotas();
-            return Err(msg);
-        }
-        Err(oauth::QuotaApiError::Other(_)) => (oauth::email_from_logs().unwrap_or_default(), None),
-    };
-    if email.is_empty() {
-        return Err("Chưa đọc được email tài khoản".into());
+        crate::scanner::clear_antigravity_quota_cache();
+        crate::agy_auth::republish_logged_in();
+        crate::agy_auth::push_quotas();
+        return Err(msg);
     }
-    if let Some(quota) = quota {
-        // API trực tiếp không trả nhóm Gemini (đã đo: chỉ có "Claude and GPT models"), hub thì có: bổ sung nhóm còn thiếu.
-        let quota = merge_hub_groups(quota);
-        return save_account(&email, &state.tier, &quota);
-    }
+    let email = hub_email(&client).ok_or("Chưa đọc được email tài khoản")?;
     // Lần đầu (hoặc đổi tài khoản): ghi email và gói trước để màn Tài khoản hiện ngay, quota để trống.
     // Làm mới cùng tài khoản thì giữ quota cũ trong lúc hub khởi động lại, không xóa để tránh báo lỗi nhấp nháy.
     let same_account =
@@ -304,12 +295,12 @@ fn refresh() -> Result<(), String> {
     if !same_account {
         save_account(&email, &state.tier, &[])?;
     }
-    match hub_quota() {
-        Ok(quota) => {
+    match crate::scanner::call_retrieve_user_quota_summary(&client) {
+        Some(quota) => {
             verification::clear();
             save_account(&email, &state.tier, &quota)
         }
-        Err(e) => {
+        None => {
             // Không dùng số cũ khi lấy được số mới thất bại: xóa quota để báo lỗi thay vì hiện con số sai
             save_account(&email, &state.tier, &[])?;
             if let Some(info) =
@@ -322,9 +313,64 @@ fn refresh() -> Result<(), String> {
                 crate::agy_auth::push_quotas();
                 return Err(msg);
             }
-            Err(e)
+            Err("Hub chưa trả quota".into())
         }
     }
+}
+
+/// Email của tài khoản đang đăng nhập, từ `GetUserStatus` của hub
+fn hub_email(client: &crate::agy_hub::HubClient) -> Option<String> {
+    let v = client
+        .call(
+            "GetUserStatus",
+            &serde_json::json!({}),
+            Duration::from_secs(10),
+        )
+        .ok()?;
+    v.pointer("/userStatus/email")
+        .and_then(serde_json::Value::as_str)
+        .filter(|e| !e.is_empty())
+        .map(str::to_string)
+}
+
+/// Tài khoản có đang bị Google yêu cầu xác minh không, từ `GetAuthStatus` của hub
+fn hub_verification(
+    client: &crate::agy_hub::HubClient,
+) -> Result<Option<AgyVerificationRequired>, String> {
+    let v = client.call(
+        "GetAuthStatus",
+        &serde_json::json!({}),
+        Duration::from_secs(10),
+    )?;
+    let Some(required) = v
+        .pointer("/authResult/verificationRequired")
+        .filter(|x| x.is_object())
+    else {
+        return Ok(None);
+    };
+    let url = required
+        .get("verificationUrl")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let message = v
+        .pointer("/authResult/uiMessage")
+        .and_then(serde_json::Value::as_str)
+        .filter(|m| !m.is_empty())
+        .unwrap_or("Tài khoản cần xác minh")
+        .to_string();
+    Ok(Some(AgyVerificationRequired {
+        url,
+        message,
+        link_text: "Xác minh tài khoản".to_string(),
+        detected_at: chrono::Utc::now().to_rfc3339(),
+    }))
+}
+
+/// Kiểm tra xác minh qua hub (dùng khi không có URL từ lỗi của lượt chat)
+fn probe_hub_verification() -> Result<Option<AgyVerificationRequired>, String> {
+    let client = hub::account_client()?;
+    hub_verification(&client)
 }
 
 fn save_account(email: &str, plan: &str, quota: &[ModelQuotaGroup]) -> Result<(), String> {
@@ -336,161 +382,35 @@ fn save_account(email: &str, plan: &str, quota: &[ModelQuotaGroup]) -> Result<()
     }
 }
 
-/// Bổ sung vào `direct` các nhóm quota chỉ hub có. Hub lỗi thì giữ nguyên `direct` (không làm lỗi cả lần làm mới).
-fn merge_hub_groups(direct: Vec<ModelQuotaGroup>) -> Vec<ModelQuotaGroup> {
-    match hub_quota() {
-        Ok(hub) => merge_missing_groups(direct, hub),
-        Err(e) => {
-            eprintln!("agy_account: không bổ sung được nhóm quota từ hub: {e}");
-            direct
-        }
-    }
-}
-
-/// Ghép các nhóm của `extra` không có trong `base` (so theo tên hiển thị). Giữ thứ tự `base`, nhóm mới nối cuối.
-fn merge_missing_groups(
-    mut base: Vec<ModelQuotaGroup>,
-    extra: Vec<ModelQuotaGroup>,
-) -> Vec<ModelQuotaGroup> {
-    for group in extra {
-        if !base.iter().any(|b| b.display_name == group.display_name) {
-            base.push(group);
-        }
-    }
-    base
-}
-
-/// Quota từ hub dùng chung của server.
-/// CHÚ Ý: hub giữ số liệu quota của lúc nó khởi động và không tự làm mới (đã đo: hub chạy lâu báo nhóm đã 0%
-/// với thời điểm reset đã qua). Hub dùng chung không được dừng mỗi lần làm mới nên số quota từ hub có thể cũ
-/// cho tới khi hub được dựng lại (khi server khởi động lại, đăng nhập lại, hoặc hub chết).
-fn hub_quota() -> Result<Vec<ModelQuotaGroup>, String> {
-    let (port, token) = ensure_hub()?;
-    crate::scanner::call_retrieve_user_quota_summary(port, &token)
-        .ok_or_else(|| "Hub chưa trả quota".to_string())
-}
-
-/// Hub dùng chung: đang sống thì dùng lại; không thì khởi động hub mới và chờ nó trả lời.
-/// Khóa `HUB_START` giữ suốt lần khởi động để watcher và các RPC không cùng mở hai hub.
-fn ensure_hub() -> Result<(u16, String), String> {
-    let _starting = HUB_START.lock().unwrap_or_else(|e| e.into_inner());
-    {
-        let mut slot = hub_slot();
-        if let Some(hub) = slot.as_ref() {
-            if tui::session_alive(&hub.session) {
-                return Ok((hub.port, hub.token.clone()));
-            }
-        }
-        if let Some(dead) = slot.take() {
-            tui::close_session(dead.session);
-        }
-    }
-    let port = free_port()?;
-    let token = random_token()?;
-    // AGY_ENABLE_HUB=1: chế độ hub cho phép xác thực tương tác (logout qua hub cũ, nay còn cho quota/context). Thiếu biến này RPC báo
-    // failed_precondition ("unavailable in cli, standalone, or stubby-auth modes").
-    let session = tui::spawn_agy(
-        &[
-            "--hub",
-            &format!("--hub-port={port}"),
-            crate::chat::AGY_APP_DATA_ARG,
-            &format!("--csrf_token={token}"),
-        ],
-        &[("AGY_ENABLE_HUB", "1")],
-    )?;
-    *hub_slot() = Some(OwnedHub {
-        session,
-        port,
-        token: token.clone(),
-    });
-    // Chờ ngoài khóa: dừng hub từ luồng khác không bị treo trong lúc chờ
-    let deadline = Instant::now() + HUB_READY_TIMEOUT;
-    loop {
-        if rpc_post(port, &token, USER_STATUS, "{}").is_ok() {
-            return Ok((port, token));
-        }
-        if Instant::now() >= deadline {
-            stop_hub();
-            return Err("Hub agy không sẵn sàng".into());
-        }
-        thread::sleep(Duration::from_secs(1));
-    }
-}
-
-/// Dừng hub do server khởi động (nếu có)
-fn stop_hub() {
-    if let Some(hub) = hub_slot().take() {
-        tui::close_session(hub.session);
-    }
-}
-
 /// Đóng hub dùng chung khi server tắt (SIGTERM/Ctrl+C, nút Dừng, tray Thoát), để không để lại tiến trình agy.
 /// Chặn luồng tới ~2 giây: gọi từ `spawn_blocking` hoặc ngay trước khi thoát.
 pub fn shutdown_hub() {
-    stop_hub();
-}
-
-/// Cổng TCP trống trên loopback (hub nghe trên đó)
-fn free_port() -> Result<u16, String> {
-    let listener =
-        TcpListener::bind("127.0.0.1:0").map_err(|e| format!("Không chọn được cổng: {e}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| format!("Không đọc được cổng: {e}"))?
-        .port();
-    Ok(port)
-}
-
-/// Token CSRF ngẫu nhiên (hex) cho RPC của hub
-fn random_token() -> Result<String, String> {
-    let mut bytes = [0u8; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .map_err(|e| format!("Không đọc được bộ sinh số ngẫu nhiên: {e}"))?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    hub::shutdown();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Chạy hub agy thật và đọc email, quota, trạng thái xác minh qua RPC (không ghi DB, không in email).
+    /// Chạy: `cargo test live_ -- --ignored`
     #[test]
-    fn token_is_32_hex_chars() {
-        let token = random_token().expect("đọc /dev/urandom");
-        assert_eq!(token.len(), 32);
-        assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_ne!(token, random_token().unwrap());
-    }
-
-    #[test]
-    fn free_port_is_a_real_port() {
-        assert!(free_port().expect("chọn cổng") > 0);
-    }
-
-    fn group(name: &str) -> ModelQuotaGroup {
-        ModelQuotaGroup {
-            display_name: name.to_string(),
-            description: String::new(),
-            buckets: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn merge_adds_hub_only_groups_after_direct_ones() {
-        let merged = merge_missing_groups(
-            vec![group("Claude and GPT models")],
-            vec![group("Gemini Models"), group("Claude and GPT models")],
+    #[ignore = "chạy hub agy thật"]
+    fn live_hub_serves_email_quota_and_verification() {
+        let client = hub::account_fresh_client(Duration::from_secs(300)).expect("khởi động hub");
+        let email = hub_email(&client).expect("GetUserStatus có email");
+        assert!(email.contains('@'));
+        let quota = crate::scanner::call_retrieve_user_quota_summary(&client).expect("quota");
+        eprintln!(
+            "live quota groups: {:?}",
+            quota
+                .iter()
+                .map(|g| g.display_name.clone())
+                .collect::<Vec<_>>()
         );
-        let names: Vec<&str> = merged.iter().map(|g| g.display_name.as_str()).collect();
-        assert_eq!(names, ["Claude and GPT models", "Gemini Models"]);
-    }
-
-    #[test]
-    fn merge_keeps_direct_group_when_hub_has_same_name() {
-        let mut direct = group("Gemini Models");
-        direct.description = "trực tiếp".to_string();
-        let merged = merge_missing_groups(vec![direct], vec![group("Gemini Models")]);
-        assert_eq!(merged.len(), 1);
-        assert_eq!(merged[0].description, "trực tiếp");
+        assert!(!quota.is_empty());
+        let verification = hub_verification(&client).expect("GetAuthStatus");
+        eprintln!("live verification required: {}", verification.is_some());
+        hub::shutdown();
     }
 }

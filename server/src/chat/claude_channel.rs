@@ -9,6 +9,8 @@
 //! đang chờ được ghi thành `control_response` vào đúng tiến trình đó, không khởi tạo lượt mới.
 
 use super::*;
+use crate::models::PermissionRequest;
+use chrono::Utc;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::process::ChildStdin;
@@ -17,7 +19,11 @@ use tokio::process::ChildStdin;
 pub(crate) const ASK_USER_TOOL: &str = "AskUserQuestion";
 
 /// Stdin của một tiến trình Claude, dùng chung giữa luồng đọc lượt và luồng nhận đáp án
-pub(crate) type SharedStdin = Arc<tokio::sync::Mutex<ChildStdin>>;
+/// `None` khi đã đóng (CLI nhận EOF). tokio không đóng pipe khi gọi `shutdown()`, nên phải drop `ChildStdin`.
+pub(crate) type SharedStdin = Arc<tokio::sync::Mutex<Option<ChildStdin>>>;
+
+/// Thời gian chờ người dùng quyết định một yêu cầu quyền dùng tool. Hết thời gian thì từ chối để lượt tiếp tục.
+pub(crate) const PERMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// Yêu cầu hỏi đang chờ đáp án
 #[derive(Clone)]
@@ -27,10 +33,20 @@ pub(crate) struct PendingAsk {
     pub input: Value,
 }
 
+/// Yêu cầu quyền dùng tool đang chờ người dùng cho phép hoặc từ chối
+#[derive(Clone)]
+pub(crate) struct PendingPermission {
+    pub request_id: String,
+    pub tool_name: String,
+    /// `input` gốc của tool, gửi lại trong `updatedInput` khi cho phép
+    pub input: Value,
+}
+
 #[derive(Clone)]
 pub(crate) struct ClaudeChannel {
     pub stdin: SharedStdin,
     pub pending: Option<PendingAsk>,
+    pub permission: Option<PendingPermission>,
 }
 
 /// Các kênh đang mở, theo conversation id
@@ -44,6 +60,7 @@ pub(crate) fn register(state: &AppState, cid: &str, stdin: &SharedStdin) {
             .or_insert_with(|| ClaudeChannel {
                 stdin: stdin.clone(),
                 pending: None,
+                permission: None,
             });
     }
 }
@@ -171,6 +188,14 @@ pub(crate) fn answer_line(request_id: &str, input: &Value, answers: &[(String, S
     )
 }
 
+/// Dòng JSON `control_response` cho phép dùng tool, giữ nguyên `input` gốc
+pub(crate) fn allow_line(request_id: &str, input: &Value) -> String {
+    response_line(
+        request_id,
+        json!({ "behavior": "allow", "updatedInput": input }),
+    )
+}
+
 /// Dòng JSON `control_response` từ chối một yêu cầu quyền (tool không được hỏi từ máy chủ)
 pub(crate) fn deny_line(request_id: &str, message: &str) -> String {
     response_line(
@@ -193,9 +218,143 @@ fn response_line(request_id: &str, response: Value) -> String {
     line
 }
 
+/// Đặt (hoặc xóa) yêu cầu quyền đang chờ trên luồng stream của conversation, rồi phát lại cho client
+pub(crate) fn set_stream_permission(
+    state: &AppState,
+    cid: &str,
+    request: Option<PermissionRequest>,
+) {
+    let updated = match state.active_streams.lock() {
+        Ok(mut streams) => match streams.get_mut(cid) {
+            Some(stream) => {
+                stream.permission_request = request;
+                true
+            }
+            None => false,
+        },
+        Err(_) => false,
+    };
+    if updated {
+        state.broadcast_stream_throttled(cid);
+    }
+}
+
+/// Ghi nhận yêu cầu quyền dùng tool của conversation: hiện trên luồng stream để người dùng quyết định.
+/// Trả `false` khi conversation chưa có kênh (khi đó người gọi từ chối ngay). Quá [`PERMISSION_WAIT`] thì từ chối.
+pub(crate) fn set_permission_pending(
+    state: &AppState,
+    cid: &str,
+    request_id: &str,
+    tool_name: &str,
+    input: &Value,
+) -> bool {
+    let registered = match state.claude_channels.lock() {
+        Ok(mut map) => match map.get_mut(cid) {
+            Some(channel) => {
+                channel.permission = Some(PendingPermission {
+                    request_id: request_id.to_string(),
+                    tool_name: tool_name.to_string(),
+                    input: input.clone(),
+                });
+                true
+            }
+            None => false,
+        },
+        Err(_) => false,
+    };
+    if !registered {
+        return false;
+    }
+    set_stream_permission(
+        state,
+        cid,
+        Some(PermissionRequest {
+            request_id: request_id.to_string(),
+            tool_name: tool_name.to_string(),
+            input: input.clone(),
+            created_at: Utc::now().to_rfc3339(),
+        }),
+    );
+    let state_timeout = state.clone();
+    let cid_timeout = cid.to_string();
+    let rid_timeout = request_id.to_string();
+    tokio::spawn(async move {
+        tokio::time::sleep(PERMISSION_WAIT).await;
+        let still_waiting = state_timeout
+            .claude_channels
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&cid_timeout).and_then(|c| c.permission.clone()))
+            .is_some_and(|p| p.request_id == rid_timeout);
+        if still_waiting {
+            let _ = answer_permission(
+                &state_timeout,
+                &cid_timeout,
+                &rid_timeout,
+                false,
+                "Hết thời gian chờ người dùng cho phép dùng tool này.",
+            )
+            .await;
+        }
+    });
+    true
+}
+
+/// Trả lời yêu cầu quyền đang chờ: cho phép (giữ `input` gốc) hoặc từ chối kèm lý do gửi cho Claude.
+/// Lỗi khi không có yêu cầu đang chờ đúng mã (đã trả lời, đã dừng, hoặc hết thời gian).
+pub(crate) async fn answer_permission(
+    state: &AppState,
+    cid: &str,
+    request_id: &str,
+    allow: bool,
+    message: &str,
+) -> Result<(), String> {
+    // Yêu cầu của agy (ACP) trước: không đi qua kênh của Claude
+    if let Some(result) = super::acp::answer_acp_permission(state, cid, request_id, allow, message)
+    {
+        return result;
+    }
+    let (stdin, pending) =
+        {
+            let mut map = state
+                .claude_channels
+                .lock()
+                .map_err(|_| "không khóa được kênh Claude".to_string())?;
+            let channel = map.get_mut(cid).ok_or(
+                "Không có yêu cầu quyền đang chờ (có thể đã hết thời gian hoặc lượt đã dừng)",
+            )?;
+            match channel.permission.take() {
+                Some(p) if p.request_id == request_id => (channel.stdin.clone(), p),
+                Some(other) => {
+                    channel.permission = Some(other);
+                    return Err("Yêu cầu quyền này không còn đang chờ".to_string());
+                }
+                None => return Err(
+                    "Không có yêu cầu quyền đang chờ (có thể đã hết thời gian hoặc lượt đã dừng)"
+                        .to_string(),
+                ),
+            }
+        };
+    set_stream_permission(state, cid, None);
+    let line = if allow {
+        allow_line(&pending.request_id, &pending.input)
+    } else {
+        deny_line(&pending.request_id, message)
+    };
+    write_line(&stdin, &line).await
+}
+
+/// Đóng stdin của tiến trình để CLI thấy EOF và tự thoát khi hết việc.
+pub(crate) async fn close_stdin(stdin: &SharedStdin) {
+    stdin.lock().await.take();
+}
+
 /// Ghi một dòng vào stdin của tiến trình
 pub(crate) async fn write_line(stdin: &SharedStdin, line: &str) -> Result<(), String> {
-    let mut pipe = stdin.lock().await;
+    let mut guard = stdin.lock().await;
+    let pipe = guard
+        .as_mut()
+        .ok_or_else(|| "Không gửi được đáp án tới Claude: luồng đã đóng".to_string())?;
     pipe.write_all(line.as_bytes())
         .await
         .map_err(|e| format!("Không gửi được đáp án tới Claude: {e}"))?;
@@ -327,6 +486,8 @@ mod tests {
                     thinking_tokens: 0,
                     awaiting_answer: is_running,
                     verification_url: String::new(),
+                    permission_request: None,
+                    background_tasks: Vec::new(),
                 },
             );
         }
@@ -344,7 +505,8 @@ mod tests {
             .stdout(Stdio::piped())
             .spawn()
             .expect("spawn cat");
-        let stdin: SharedStdin = Arc::new(tokio::sync::Mutex::new(child.stdin.take().unwrap()));
+        let stdin: SharedStdin =
+            Arc::new(tokio::sync::Mutex::new(Some(child.stdin.take().unwrap())));
         let mut stdout = child.stdout.take().unwrap();
 
         register(&state, cid, &stdin);
@@ -391,7 +553,8 @@ mod tests {
             .stdout(Stdio::null())
             .spawn()
             .expect("spawn cat");
-        let stdin: SharedStdin = Arc::new(tokio::sync::Mutex::new(child.stdin.take().unwrap()));
+        let stdin: SharedStdin =
+            Arc::new(tokio::sync::Mutex::new(Some(child.stdin.take().unwrap())));
 
         register(&state, cid, &stdin);
         set_pending(&state, cid, "req-11", &input());
@@ -417,7 +580,8 @@ mod tests {
             .stdin(Stdio::piped())
             .spawn()
             .expect("spawn true");
-        let stdin: SharedStdin = Arc::new(tokio::sync::Mutex::new(child.stdin.take().unwrap()));
+        let stdin: SharedStdin =
+            Arc::new(tokio::sync::Mutex::new(Some(child.stdin.take().unwrap())));
         // Đợi tiến trình thoát hẳn để pipe stdin bị đóng
         let _ = child.wait().await;
 
@@ -430,5 +594,80 @@ mod tests {
             "tiến trình đã chết phải rơi xuống gửi lượt chat mới"
         );
         assert!(state.claude_channels.lock().unwrap().get(cid).is_none());
+    }
+
+    #[tokio::test]
+    async fn permission_allow_keeps_original_input_and_clears_request() {
+        use tokio::io::AsyncReadExt;
+
+        let cid = "cid-perm";
+        let state = test_state(cid, true);
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn cat");
+        let stdin: SharedStdin =
+            Arc::new(tokio::sync::Mutex::new(Some(child.stdin.take().unwrap())));
+        let mut stdout = child.stdout.take().unwrap();
+        register(&state, cid, &stdin);
+
+        let input = json!({"command": "echo hi"});
+        assert!(set_permission_pending(
+            &state, cid, "perm-1", "Bash", &input
+        ));
+        let shown = state
+            .active_streams
+            .lock()
+            .unwrap()
+            .get(cid)
+            .unwrap()
+            .permission_request
+            .clone()
+            .expect("yêu cầu quyền phải hiện trên luồng");
+        assert_eq!(shown.tool_name, "Bash");
+
+        answer_permission(&state, cid, "perm-1", true, "")
+            .await
+            .expect("cho phép");
+        assert!(
+            answer_permission(&state, cid, "perm-1", true, "")
+                .await
+                .is_err(),
+            "trả lời lần hai phải báo lỗi"
+        );
+
+        drop(stdin);
+        clear_channel(&state, cid);
+        let mut written = String::new();
+        stdout.read_to_string(&mut written).await.unwrap();
+        let _ = child.wait().await;
+        let v: Value = serde_json::from_str(written.trim()).expect("json");
+        assert_eq!(v["response"]["request_id"], "perm-1");
+        assert_eq!(v["response"]["response"]["behavior"], "allow");
+        assert_eq!(
+            v["response"]["response"]["updatedInput"]["command"],
+            "echo hi"
+        );
+        assert!(state
+            .active_streams
+            .lock()
+            .unwrap()
+            .get(cid)
+            .unwrap()
+            .permission_request
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn permission_without_channel_is_not_pending() {
+        let state = test_state("cid-none", true);
+        assert!(!set_permission_pending(
+            &state,
+            "cid-none",
+            "perm-9",
+            "Bash",
+            &json!({})
+        ));
     }
 }

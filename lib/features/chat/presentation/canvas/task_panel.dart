@@ -300,6 +300,28 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
           coordinatorActionDetail =
               lastTool.args['Prompt']?.toString() ?? lastStep.vietnameseDetail;
           break;
+        case 'update_steps':
+        case 'TodoWrite':
+          coordinatorBadgeColor = colorScheme.primary;
+          coordinatorActionIcon = Icons.checklist_rounded;
+          final items = parseSnapshotChecklist(lastTool) ?? const [];
+          final done = items.where((e) => e.isDone).length;
+          final active = items.where((e) => e.isInProgress).toList();
+          coordinatorActionTitle = items.isNotEmpty
+              ? 'Bước #$currentStepIndex: Cập nhật checklist ($done/${items.length})'
+              : 'Bước #$currentStepIndex: Cập nhật checklist';
+          coordinatorActionDetail = active.isNotEmpty
+              ? 'Đang làm: ${active.map((e) => e.activeForm.isNotEmpty ? e.activeForm : e.title).join(', ')}'
+              : lastStep.vietnameseDetail;
+          break;
+        case 'TaskCreate':
+        case 'TaskUpdate':
+          coordinatorBadgeColor = colorScheme.primary;
+          coordinatorActionIcon = Icons.checklist_rounded;
+          coordinatorActionTitle =
+              'Bước #$currentStepIndex: ${lastStep.vietnameseTitle.isNotEmpty ? lastStep.vietnameseTitle : lastTool.summaryLabel}';
+          coordinatorActionDetail = lastTool.summaryLabel;
+          break;
         default:
           coordinatorBadgeColor = context.scheme.tertiary;
           coordinatorActionIcon = Icons.build_circle_outlined;

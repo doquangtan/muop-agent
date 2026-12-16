@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:muop_agent/core/network/server_action.dart';
 import 'package:muop_agent/features/projects/domain/project_entities.dart';
 
 /// Interface (domain) của feature projects. Presentation chỉ phụ thuộc interface này.
@@ -11,6 +12,12 @@ abstract class ProjectsRepository {
     required String name,
     String template = 'standard',
     String description = '',
+  });
+
+  /// Xóa (ẩn) project và conversation của nó khỏi muop. Thư mục trên máy chủ không bị xóa.
+  Future<ServerActionResult> deleteProject({
+    required String address,
+    required String name,
   });
 
   Future<ProjectAgentsResponse?> fetchProjectAgents({

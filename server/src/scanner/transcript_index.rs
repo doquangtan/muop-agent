@@ -443,6 +443,95 @@ pub(super) fn attach_agy_tool_results(steps: &mut [AgentStep]) {
     }
 }
 
+/// Câu hỏi (`question`) của bước `ask_question` theo thứ tự agy gửi. Giữ cả câu rỗng để chỉ số khớp với `A<n>`.
+fn ask_question_texts(step: &AgentStep) -> Option<Vec<String>> {
+    let call = step.tool_calls.iter().find(|t| t.name == "ask_question")?;
+    let raw = call.args.get("questions")?;
+    let parsed: Value = match raw {
+        Value::String(s) => serde_json::from_str(s).ok()?,
+        other => other.clone(),
+    };
+    let list = parsed.as_array()?;
+    Some(
+        list.iter()
+            .map(|q| {
+                q.get("question")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            })
+            .collect(),
+    )
+}
+
+/// Đáp án theo số thứ tự từ các dòng `A<n>: <đáp án>` của bước ghi đáp án (`n` bắt đầu từ 1)
+fn ask_answer_lines(content: &str) -> std::collections::HashMap<usize, String> {
+    let mut out = std::collections::HashMap::new();
+    for line in content.lines() {
+        let Some(rest) = line.trim().strip_prefix('A') else {
+            continue;
+        };
+        let Some((num, answer)) = rest.split_once(':') else {
+            continue;
+        };
+        if let Ok(n) = num.parse::<usize>() {
+            let answer = answer.trim();
+            if n >= 1 && !answer.is_empty() {
+                out.insert(n, answer.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// agy không ghi đáp án câu hỏi thành tin người dùng: bước `GENERIC` ngay sau bước `ask_question` chứa các dòng
+/// `A1: …`, `A2: …` theo thứ tự câu hỏi. Dựng lại thành bước `USER_INPUT` đúng định dạng app gửi
+/// (`Trả lời câu hỏi:` + `- <câu hỏi>: <đáp án>`), để bong bóng trả lời còn sau khi tải lại, giống Claude.
+/// Phải chạy SAU `attach_agy_tool_results` (hàng đợi FIFO vẫn còn bước hỏi đến lúc đó).
+pub(super) fn attach_agy_ask_answers(steps: &mut [AgentStep]) {
+    for i in 1..steps.len() {
+        if steps[i].step_type != "GENERIC" || steps[i - 1].step_type != "PLANNER_RESPONSE" {
+            continue;
+        }
+        let Some(questions) = ask_question_texts(&steps[i - 1]) else {
+            continue;
+        };
+        let answers = ask_answer_lines(&steps[i].content);
+        if answers.is_empty() {
+            continue;
+        }
+        let lines: Vec<String> = questions
+            .iter()
+            .enumerate()
+            .filter(|(_, q)| !q.is_empty())
+            .filter_map(|(k, q)| answers.get(&(k + 1)).map(|a| format!("- {q}: {a}")))
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+        let text = format!("Trả lời câu hỏi:\n{}", lines.join("\n"));
+        steps[i] = user_answer_step(&steps[i], &text);
+    }
+}
+
+/// Bước `USER_INPUT` thay cho bước ghi đáp án: cùng số thứ tự và thời điểm, nội dung là tin trả lời.
+fn user_answer_step(base: &AgentStep, text: &str) -> AgentStep {
+    let created = DateTime::parse_from_rfc3339(&base.created_at)
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now());
+    let map = serde_json::json!({
+        "type": "USER_INPUT",
+        "source": "USER_EXPLICIT",
+        "status": "DONE",
+        "content": text,
+        "created_at": base.created_at,
+    });
+    let mut step = parse_single_agent_step(&map, base.step_index, created);
+    step.created_at = base.created_at.clone();
+    step
+}
+
 /// Steps cuối của transcript, đọc theo chỉ mục (seek tới từng dòng), không parse cả file
 pub(super) fn tail_steps(id: &str, n: usize, file_modified: DateTime<Utc>) -> Vec<AgentStep> {
     if n == 0 {
@@ -508,6 +597,7 @@ pub(super) fn load_parsed(
     }
     let mut steps = tail_steps(id, tail, file_modified);
     attach_agy_tool_results(&mut steps);
+    attach_agy_ask_answers(&mut steps);
     let (files, commands) = match with_files.then(|| load_state(id)).flatten() {
         Some(state) => (state.files, state.commands),
         None => (Vec::new(), Vec::new()),
@@ -580,5 +670,82 @@ mod agy_tool_result_tests {
         let brief = &steps[2].tool_calls[0].result_brief;
         assert!(brief.contains("jobId=job-9"), "{brief}");
         assert!(brief.contains("ok=true"), "{brief}");
+    }
+
+    fn ask_planner(idx: usize, questions_json: &str) -> AgentStep {
+        let mut s = planner(idx, &["ask_question"]);
+        s.tool_calls[0].args.insert(
+            "questions".into(),
+            serde_json::Value::String(questions_json.into()),
+        );
+        s
+    }
+
+    fn with_time(mut s: AgentStep) -> AgentStep {
+        s.created_at = "2026-12-16T18:02:44+00:00".into();
+        s
+    }
+
+    const TWO_QUESTIONS: &str = r#"[{"question":"Bạn thích màu gì?","options":["Đỏ","Vàng"]},{"question":"Size?","options":["S"]}]"#;
+
+    #[test]
+    fn ask_answer_becomes_user_input_in_app_format() {
+        let mut steps = vec![
+            ask_planner(11, TWO_QUESTIONS),
+            with_time(blank_step(
+                12,
+                "GENERIC",
+                "Created At: 2026-12-17T01:02:44+07:00\nCompleted At: 2026-12-17T01:04:29+07:00\nDuration: 1m44s\nA1: Vàng\nA2: S",
+            )),
+        ];
+        attach_agy_ask_answers(&mut steps);
+        assert_eq!(steps[1].step_type, "USER_INPUT");
+        assert_eq!(steps[1].step_index, 12);
+        assert_eq!(steps[1].created_at, "2026-12-16T18:02:44+00:00");
+        assert_eq!(
+            steps[1].content,
+            "Trả lời câu hỏi:\n- Bạn thích màu gì?: Vàng\n- Size?: S"
+        );
+    }
+
+    #[test]
+    fn partial_and_empty_questions_follow_agy_numbering() {
+        let questions = r#"[{"question":"","options":[]},{"question":"Size?","options":["S"]}]"#;
+        let mut steps = vec![
+            ask_planner(1, questions),
+            with_time(blank_step(2, "GENERIC", "A1: \nA2: M")),
+        ];
+        attach_agy_ask_answers(&mut steps);
+        assert_eq!(steps[1].step_type, "USER_INPUT");
+        assert_eq!(steps[1].content, "Trả lời câu hỏi:\n- Size?: M");
+    }
+
+    #[test]
+    fn generic_step_without_answer_lines_is_unchanged() {
+        let mut steps = vec![
+            ask_planner(1, TWO_QUESTIONS),
+            with_time(blank_step(2, "GENERIC", "Showing lines 1-5 of file")),
+        ];
+        attach_agy_ask_answers(&mut steps);
+        assert_eq!(steps[1].step_type, "GENERIC");
+    }
+
+    #[test]
+    fn answer_step_does_not_steal_mcp_result_from_later_call() {
+        let mut steps = vec![
+            ask_planner(1, TWO_QUESTIONS),
+            blank_step(2, "GENERIC", "A1: Đỏ\nA2: S"),
+            planner(3, &["call_mcp_tool"]),
+            blank_step(
+                4,
+                "GENERIC",
+                "{\n  \"jobId\": \"job-9\",\n  \"ok\": true\n}",
+            ),
+        ];
+        attach_agy_tool_results(&mut steps);
+        attach_agy_ask_answers(&mut steps);
+        assert_eq!(steps[1].step_type, "USER_INPUT");
+        let brief = &steps[2].tool_calls[0].result_brief;
+        assert!(brief.contains("jobId=job-9"), "{brief}");
     }
 }

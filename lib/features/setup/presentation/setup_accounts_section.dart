@@ -291,7 +291,7 @@ class _SetupAccountsSectionState extends State<SetupAccountsSection> {
         const SizedBox(height: 12),
         if (_state!.loggedIn)
           _LoggedInSection(busy: _busy, onLogout: _confirmLogout)
-        else if (_state!.terminalOpen)
+        else if (_state!.loginFlowActive)
           AgyLoginPanel(
             state: _state!,
             busy: _busy,

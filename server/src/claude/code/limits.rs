@@ -3,16 +3,10 @@ use serde::{Deserialize, Serialize};
 
 /// Thời gian giữ dữ liệu usage lấy từ endpoint OAuth trước khi gọi lại
 pub(super) const LIMITS_CACHE_TTL: Duration = Duration::from_secs(60);
-/// Sau khi endpoint usage trả rate limit, không gọi lại trong khoảng này
-pub(super) const USAGE_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(300);
-/// Sau lỗi khác (mạng, định dạng), chờ ngắn trước khi thử lại
+/// Sau lỗi khi lấy usage từ CLI (không chạy được, định dạng lạ...), chờ trước khi thử lại
 pub(super) const USAGE_ERROR_BACKOFF: Duration = Duration::from_secs(60);
-pub(super) const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 /// Khoá `app_settings` lưu trạng thái usage (cửa sổ đã biết, backoff, lỗi gần nhất) để sống qua khởi động lại
 const USAGE_STATE_KEY: &str = "claude_usage_state";
-/// Giới hạn cho thời gian chờ đọc từ `retry-after` của server
-const RETRY_AFTER_MIN_MS: i64 = 60_000;
-const RETRY_AFTER_MAX_MS: i64 = 6 * 3600 * 1000;
 
 /// Một cửa sổ limit của tài khoản Claude (phiên 5 giờ, tuần, tuần Sonnet, theo model...)
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -93,14 +87,6 @@ pub fn invalidate_limits_cache() {
     if let Ok(mut s) = limits_state().lock() {
         s.usage_fetched_at = None;
     }
-}
-
-/// Lỗi khi gọi endpoint usage
-pub(super) struct UsageError {
-    pub(super) message: String,
-    pub(super) rate_limited: bool,
-    /// Thời gian chờ do server yêu cầu (`retry-after`), ms
-    pub(super) retry_after_ms: Option<i64>,
 }
 
 /// Nhãn và loại cửa sổ theo khoá của `rate_limit_info.unifiedWindows` / `rate_limits`
@@ -313,9 +299,9 @@ pub fn windows_from_usage(usage: &Value, now_ms: i64) -> Vec<LimitWindow> {
     out
 }
 
-/// Gọi endpoint usage nếu đã đến lúc: không trong TTL, không trong backoff. Backoff nằm trong DB nên
-/// còn hiệu lực sau khi server khởi động lại. Không giữ lock khi gọi mạng (curl có thể mất tới 15 giây).
-pub(super) fn refresh_usage_if_due(token: &str) {
+/// Lấy usage từ CLI nếu đã đến lúc: không trong TTL, không trong backoff. Backoff nằm trong DB nên còn hiệu lực
+/// sau khi server khởi động lại. Không giữ lock khi chạy CLI.
+pub(super) fn refresh_usage_if_due() {
     let now = Instant::now();
     {
         let Ok(s) = limits_state().lock() else {
@@ -330,7 +316,7 @@ pub(super) fn refresh_usage_if_due(token: &str) {
             return;
         }
     }
-    let result = fetch_usage_json(token);
+    let result = fetch_usage();
     let Ok(mut s) = limits_state().lock() else {
         return;
     };
@@ -345,192 +331,30 @@ pub(super) fn refresh_usage_if_due(token: &str) {
             s.last_error.clear();
             s.last_error_at_ms = 0;
         }
-        Err(err) => {
-            // Bị rate limit: chờ đúng `retry-after` nếu server cho biết, không thì 5 phút
-            let wait_ms = if err.rate_limited {
-                err.retry_after_ms
-                    .unwrap_or(USAGE_RATE_LIMIT_BACKOFF.as_millis() as i64)
-            } else {
-                USAGE_ERROR_BACKOFF.as_millis() as i64
-            };
-            s.backoff_until_ms = now_ms + wait_ms;
-            s.last_error = err.message;
+        Err(message) => {
+            s.backoff_until_ms = now_ms + USAGE_ERROR_BACKOFF.as_millis() as i64;
+            s.last_error = message;
             s.last_error_at_ms = now_ms;
         }
     }
     persist(&s);
 }
 
-/// Đọc accessToken OAuth của Claude Code CLI, cùng nguồn với danh sách model (`cli::claude_oauth_token`):
-/// trên macOS thử Keychain trước, rồi tới `~/.claude/.credentials.json`. Trả về `(token, subscriptionType)`.
-/// Không ghi log token.
-pub(super) fn read_oauth_credentials() -> Result<(String, String), String> {
-    let mut sources: Vec<String> = Vec::new();
-    if crate::infra::platform::IS_MACOS {
-        sources.extend(super::cli::keychain_credentials());
-    }
-    if let Ok(raw) = fs::read_to_string(home_dir().join(".claude/.credentials.json")) {
-        sources.push(raw);
-    }
-    if sources.is_empty() {
-        return Err("Chưa đăng nhập Claude Code CLI (không tìm thấy credentials)".to_string());
-    }
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    let mut last_err = String::new();
-    for raw in &sources {
-        match parse_oauth_credentials(raw, now_ms) {
-            Ok(found) => return Ok(found),
-            Err(e) => last_err = e,
-        }
-    }
-    Err(last_err)
-}
-
-/// Phân tích một nguồn credentials (hàm thuần): token, gói; lỗi nếu thiếu hoặc đã hết hạn
-pub(super) fn parse_oauth_credentials(raw: &str, now_ms: i64) -> Result<(String, String), String> {
-    let v: Value = serde_json::from_str(raw)
-        .map_err(|_| "File credentials của Claude Code CLI không hợp lệ".to_string())?;
-    let oauth = v
-        .get("claudeAiOauth")
-        .ok_or_else(|| "Không có thông tin OAuth của Claude Code CLI".to_string())?;
-    let token = oauth
-        .get("accessToken")
-        .and_then(|x| x.as_str())
-        .ok_or_else(|| "Thiếu accessToken của Claude Code CLI".to_string())?
-        .to_string();
-    let expires_at = oauth.get("expiresAt").and_then(|x| x.as_i64()).unwrap_or(0);
-    if expires_at > 0 && expires_at <= now_ms {
-        return Err("Token Claude đã hết hạn — mở Claude Code CLI một lần để làm mới".to_string());
-    }
-    let plan = oauth
-        .get("subscriptionType")
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .to_string();
-    Ok((token, plan))
-}
-
-#[cfg(test)]
-mod oauth_source_tests {
-    use super::*;
-
-    #[test]
-    fn expired_source_is_rejected_and_fresh_one_returns_plan() {
-        let expired =
-            r#"{"claudeAiOauth":{"accessToken":"a","expiresAt":1000,"subscriptionType":"pro"}}"#;
-        let fresh =
-            r#"{"claudeAiOauth":{"accessToken":"b","expiresAt":9000,"subscriptionType":"max"}}"#;
-        assert!(parse_oauth_credentials(expired, 5000).is_err());
-        assert_eq!(
-            parse_oauth_credentials(fresh, 5000),
-            Ok(("b".to_string(), "max".to_string()))
-        );
-    }
-}
-
-/// Tách đầu ra của `curl -i -w "\n%{http_code}"`: mã HTTP, header, body
-pub(super) fn split_usage_response(raw: &str) -> (u16, String, String) {
-    let (rest, code) = raw.rsplit_once('\n').unwrap_or(("", raw));
-    let status = code.trim().parse().unwrap_or(0);
-    let (headers, body) = rest
-        .split_once("\r\n\r\n")
-        .or_else(|| rest.split_once("\n\n"))
-        .unwrap_or(("", rest));
-    (status, headers.to_string(), body.to_string())
-}
-
-/// `retry-after` (số giây) trong header, đổi sang ms và giới hạn trong [1 phút, 6 giờ]
-pub(super) fn parse_retry_after_ms(headers: &str) -> Option<i64> {
-    let value = headers.lines().find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.trim()
-            .eq_ignore_ascii_case("retry-after")
-            .then(|| value.trim().to_string())
-    })?;
-    let secs: i64 = value.parse().ok()?;
-    Some((secs * 1000).clamp(RETRY_AFTER_MIN_MS, RETRY_AFTER_MAX_MS))
-}
-
-/// Gọi endpoint usage (cùng nguồn với `/usage` của Claude Code). Token được đưa qua stdin của curl
-/// (`-K -`) để không lộ trên dòng lệnh. Đọc cả mã HTTP và header để nhận rate limit (429) và `retry-after`.
-pub(super) fn fetch_usage_json(token: &str) -> Result<Value, UsageError> {
-    let config = format!(
-        "header = \"Authorization: Bearer {}\"\nheader = \"anthropic-beta: oauth-2025-04-20\"\nuser-agent = \"muop-agent\"\n",
-        token
-    );
-    let failure = |message: String, rate_limited: bool, retry_after_ms: Option<i64>| UsageError {
-        message,
-        rate_limited,
-        retry_after_ms,
-    };
-    let mut child = Command::new("curl")
-        .args([
-            "-s",
-            "-i",
-            "-m",
-            "15",
-            "-K",
-            "-",
-            "-w",
-            "\n%{http_code}",
-            USAGE_URL,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| failure(format!("Không chạy được curl: {}", e), false, None))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(config.as_bytes());
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| failure(format!("curl lỗi: {}", e), false, None))?;
-    let raw = String::from_utf8_lossy(&out.stdout);
-    let (status, headers, body) = split_usage_response(&raw);
-    let parsed: Option<Value> = serde_json::from_str(&body).ok();
-    let error_type: Option<String> = parsed
-        .as_ref()
-        .and_then(|v| v.pointer("/error/type"))
-        .and_then(|x| x.as_str())
-        .map(str::to_string);
-    if status == 429 || error_type.as_deref() == Some("rate_limit_error") {
-        return Err(failure(
-            "Anthropic API bị rate limit (usage), thử lại sau".to_string(),
-            true,
-            parse_retry_after_ms(&headers),
-        ));
-    }
-    let Some(v) = parsed else {
-        return Err(failure(
-            format!(
-                "Không đọc được phản hồi usage từ Anthropic (HTTP {})",
-                status
-            ),
-            false,
-            None,
-        ));
-    };
-    if let Some(err) = v.get("error") {
-        let error_msg = err
-            .get("message")
-            .and_then(|x| x.as_str())
-            .or(error_type.as_deref())
-            .unwrap_or("unknown");
-        return Err(failure(
-            format!("Lỗi từ Anthropic: {}", error_msg),
-            false,
-            None,
-        ));
-    }
-    if status >= 400 {
-        return Err(failure(
-            format!("Anthropic trả HTTP {}", status),
-            false,
-            None,
-        ));
-    }
-    Ok(v)
+/// `rate_limits` của `get_usage` (kênh điều khiển của CLI, cùng nguồn với `/usage` của Claude Code).
+/// Không gọi model và không đọc token OAuth: CLI tự giữ đăng nhập và tự làm mới token.
+pub(super) fn fetch_usage() -> Result<Value, String> {
+    let replies = super::control::query(&["get_usage"])?;
+    let (_, reply) = replies
+        .replies
+        .into_iter()
+        .next()
+        .ok_or("CLI không trả lời get_usage")?;
+    let response = reply?;
+    response
+        .get("rate_limits")
+        .filter(|v| v.is_object())
+        .cloned()
+        .ok_or_else(|| "CLI không trả giới hạn sử dụng".to_string())
 }
 
 /// Thứ tự hiển thị các cửa sổ: phiên 5 giờ, tuần tất cả model, tuần Sonnet/Opus, theo model
@@ -615,42 +439,28 @@ pub fn claude_account() -> (bool, String) {
 }
 
 /// Limit Claude Code CLI dưới dạng `ModelQuotaGroup` để dùng chung luồng quota với Antigravity.
-/// Dữ liệu gộp từ hai nguồn: sự kiện `rate_limit_event` của các lượt chat và endpoint usage
-/// (gọi tối đa mỗi `LIMITS_CACHE_TTL`). Trả về `None` nếu chưa từng đăng nhập Claude Code CLI.
+/// Dữ liệu gộp từ hai nguồn: sự kiện `rate_limit_event` của các lượt chat và `get_usage` của CLI
+/// (gọi tối đa mỗi `LIMITS_CACHE_TTL`). Trả về `None` khi chưa đăng nhập và chưa có cửa sổ nào đã lưu.
 pub fn fetch_limit_group() -> Option<ModelQuotaGroup> {
-    let has_creds_file = home_dir().join(".claude/.credentials.json").exists();
-    if !has_creds_file && !crate::infra::platform::IS_MACOS {
-        let has_windows = limits_state()
-            .lock()
-            .map(|s| !s.windows.is_empty())
-            .unwrap_or(false);
-        if !has_windows {
-            return None;
-        }
-    }
-    let creds = read_oauth_credentials();
-    let plan = match &creds {
-        Ok((_, plan)) => plan.clone(),
-        Err(_) => String::new(),
-    };
-    if let Ok((token, _)) = &creds {
-        refresh_usage_if_due(token);
+    let (logged_in, plan) = claude_account();
+    if logged_in {
+        refresh_usage_if_due();
     }
     let (windows, last_error) = match limits_state().lock() {
         Ok(s) => (s.windows.clone(), s.last_error.clone()),
         Err(_) => (Vec::new(), String::new()),
     };
-    if windows.is_empty() && creds.is_err() && !has_creds_file {
+    if !logged_in && windows.is_empty() {
         return None;
     }
     let mut group = build_limit_group(&windows, &plan, chrono::Utc::now());
     if group.buckets.is_empty() {
-        group.description = match creds {
-            Err(msg) => msg,
-            Ok(_) if !last_error.is_empty() => last_error,
-            Ok(_) => {
-                "Chưa có dữ liệu limit — hãy chạy một lượt Claude Code CLI để cập nhật".to_string()
-            }
+        group.description = if !logged_in {
+            "Claude Code CLI chưa đăng nhập".to_string()
+        } else if !last_error.is_empty() {
+            last_error
+        } else {
+            "Chưa có dữ liệu limit — hãy chạy một lượt Claude Code CLI để cập nhật".to_string()
         };
     }
     Some(group)
@@ -837,33 +647,6 @@ mod usage_persistence_tests {
     use super::*;
 
     #[test]
-    fn curl_output_is_split_into_status_headers_and_body() {
-        let raw = "HTTP/2 429 \r\ncontent-type: application/json\r\nretry-after: 120\r\n\r\n{\"error\":{\"type\":\"rate_limit_error\"}}\n429";
-        let (status, headers, body) = split_usage_response(raw);
-        assert_eq!(status, 429);
-        assert!(headers.contains("retry-after: 120"));
-        assert_eq!(body, "{\"error\":{\"type\":\"rate_limit_error\"}}");
-    }
-
-    #[test]
-    fn retry_after_seconds_are_read_and_clamped() {
-        assert_eq!(parse_retry_after_ms("Retry-After: 120\r\n"), Some(120_000));
-        assert_eq!(
-            parse_retry_after_ms("retry-after: 1"),
-            Some(RETRY_AFTER_MIN_MS)
-        );
-        assert_eq!(
-            parse_retry_after_ms("retry-after: 999999"),
-            Some(RETRY_AFTER_MAX_MS)
-        );
-        assert_eq!(parse_retry_after_ms("content-type: json"), None);
-        assert_eq!(
-            parse_retry_after_ms("retry-after: Wed, 21 Oct 2026 07:28:00 GMT"),
-            None
-        );
-    }
-
-    #[test]
     fn persisted_state_keeps_windows_backoff_and_error() {
         let saved = PersistedUsage {
             windows: vec![LimitWindow {
@@ -891,5 +674,18 @@ mod usage_persistence_tests {
         let back: PersistedUsage = serde_json::from_str("{}").unwrap();
         assert!(back.windows.is_empty());
         assert_eq!(back.backoff_until_ms, 0);
+    }
+
+    /// Lấy usage thật từ Claude Code CLI (không gọi model). Chạy: `cargo test live_ -- --ignored`
+    #[test]
+    #[ignore = "chạy Claude Code CLI thật"]
+    fn live_usage_comes_from_cli_get_usage() {
+        let usage = fetch_usage().expect("get_usage");
+        eprintln!(
+            "live rate_limits keys: {:?}",
+            usage.as_object().map(|o| o.keys().collect::<Vec<_>>())
+        );
+        let windows = windows_from_usage(&usage, chrono::Utc::now().timestamp_millis());
+        assert!(windows.iter().any(|w| w.key == "five_hour"));
     }
 }

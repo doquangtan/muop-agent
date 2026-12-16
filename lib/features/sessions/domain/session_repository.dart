@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:muop_agent/core/network/server_action.dart';
 import 'package:muop_agent/features/chat/domain/chat_entities.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 import 'package:muop_agent/features/sessions/domain/session_share.dart';
@@ -26,6 +27,12 @@ abstract class SessionRepository {
   void leaveConversation(String conversationId);
 
   Future<List<ConversationSession>?> fetchRemoteSessions(String address);
+
+  /// Xóa (ẩn) conversation khỏi muop. Chỉ thành công khi máy chủ xác nhận.
+  Future<ServerActionResult> deleteConversation({
+    required String address,
+    required String conversationId,
+  });
 
   Future<ServerMeta?> fetchRemoteMeta(String address);
 

@@ -6,12 +6,40 @@
 //!   mỗi khi thay đổi. Client không cần hỏi lại theo chu kỳ.
 
 mod login;
+mod rpc;
 pub mod socket;
 
-pub use login::{
-    cancel as login_cancel, cli_auth_status, pending_url, start as login_start,
-    submit as login_submit,
-};
+pub use login::cli_auth_status;
+
+/// Link đăng nhập đang chờ (kênh điều khiển, hoặc terminal dự phòng)
+pub fn pending_url() -> Option<String> {
+    rpc::url().or_else(login::pending_url)
+}
+
+/// Bắt đầu đăng nhập qua kênh điều khiển của CLI; lỗi thì dùng terminal PTY cũ
+fn login_start() -> Result<String, String> {
+    match rpc::start() {
+        Ok(url) => Ok(url),
+        Err(e) => {
+            eprintln!("[CLAUDE_AUTH] đăng nhập qua kênh điều khiển lỗi, dùng terminal: {e}");
+            login::start()
+        }
+    }
+}
+
+/// Gửi mã: qua kênh điều khiển nếu đang có phiên RPC, không thì qua terminal
+fn login_submit(code: &str) -> Result<(), String> {
+    if rpc::active() {
+        rpc::submit(code)
+    } else {
+        login::submit(code)
+    }
+}
+
+pub fn login_cancel() {
+    rpc::cancel();
+    login::cancel();
+}
 
 use crate::models::ClaudeAuthEvent;
 use socketioxide::SocketIo;

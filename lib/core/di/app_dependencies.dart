@@ -1,4 +1,5 @@
 import 'package:muop_agent/core/network/socket_gateway.dart';
+import 'package:muop_agent/features/api_docs/data/openapi_repository.dart';
 import 'package:muop_agent/features/explore/data/explore_repository_impl.dart';
 import 'package:muop_agent/features/explore/domain/explore_repository.dart';
 import 'package:muop_agent/features/agy_auth/data/agy_auth_repository_impl.dart';
@@ -11,6 +12,8 @@ import 'package:muop_agent/features/fsmount/data/fsmount_repository_impl.dart';
 import 'package:muop_agent/features/fsmount/domain/fsmount_repository.dart';
 import 'package:muop_agent/features/chat/data/chat_repository_impl.dart';
 import 'package:muop_agent/features/chat/domain/chat_repository.dart';
+import 'package:muop_agent/features/settings/data/permission_mode_repository_impl.dart';
+import 'package:muop_agent/features/settings/domain/permission_mode_repository.dart';
 import 'package:muop_agent/features/connection/data/connection_repository_impl.dart';
 import 'package:muop_agent/features/connection/domain/connection_repository.dart';
 import 'package:muop_agent/features/sftp/data/local_sftp.dart';
@@ -26,6 +29,8 @@ import 'package:muop_agent/features/interactions/domain/interactions_repository.
 import 'package:muop_agent/features/lsp/data/lsp_repository_impl.dart';
 import 'package:muop_agent/features/lsp/domain/lsp_repository.dart';
 import 'package:muop_agent/features/projects/data/projects_repository_impl.dart';
+import 'package:muop_agent/features/trash/data/trash_repository_impl.dart';
+import 'package:muop_agent/features/trash/domain/trash_repository.dart';
 import 'package:muop_agent/features/quota/data/quota_repository_impl.dart';
 import 'package:muop_agent/features/quota/domain/quota_repository.dart';
 import 'package:muop_agent/features/projects/domain/projects_repository.dart';
@@ -47,29 +52,40 @@ class AppDependencies {
 
   static final SocketGateway socket = SocketGateway();
 
-  static final ConnectionRepository connection =
-      ConnectionRepositoryImpl(socket);
+  static final ConnectionRepository connection = ConnectionRepositoryImpl(
+    socket,
+  );
   static final SessionRepository sessions = SessionRepositoryImpl(socket);
   static final ChatRepository chat = ChatRepositoryImpl(socket);
-  static final InteractionsRepository interactions =
-      InteractionsRepositoryImpl(socket);
+  static const PermissionModeRepository permissionMode =
+      PermissionModeRepositoryImpl();
+  static final InteractionsRepository interactions = InteractionsRepositoryImpl(
+    socket,
+  );
   static final ProjectsRepository projects = ProjectsRepositoryImpl(socket);
+  static final TrashRepository trash = TrashRepositoryImpl();
   static final ExploreRepository explore = ExploreRepositoryImpl(socket);
-  static final ServerFilesRepository serverFiles =
-      ServerFilesRepositoryImpl(localSftp, sftpTransfers);
+  static final ServerFilesRepository serverFiles = ServerFilesRepositoryImpl(
+    localSftp,
+    sftpTransfers,
+  );
   static final SshRepository ssh = SshRepositoryImpl(socket);
   static final DockerRepository docker = DockerRepositoryImpl(socket);
   static final ProcessRepository processes = ProcessRepositoryImpl(socket);
   static final SftpRepository sftp = SftpRepositoryImpl();
+
   /// Phiên "Máy này" và luồng tải xuống dùng chung cho mọi tính năng file (duyệt, chat, cây project)
   static final LocalSftp localSftp = LocalSftp(sftp);
   static final SftpTransfers sftpTransfers = SftpTransfers(sftp);
   static final LspRepository lsp = LspRepositoryImpl();
   static final BridgeRepository bridge = BridgeRepositoryImpl(socket);
+  static final OpenApiRepository apiDocs = OpenApiRepository();
   static final FsmountRepository fsmount = FsmountRepositoryImpl(socket);
   static final QuotaRepository quota = QuotaRepositoryImpl();
   static final ScreenRepository screen = ScreenRepositoryImpl(socket);
   static final AgyAuthRepository agyAuth = AgyAuthRepositoryImpl(socket);
-  static final ClaudeAuthRepository claudeAuth = ClaudeAuthRepositoryImpl(socket);
+  static final ClaudeAuthRepository claudeAuth = ClaudeAuthRepositoryImpl(
+    socket,
+  );
   static final SetupRepository setup = SetupRepositoryImpl(socket);
 }

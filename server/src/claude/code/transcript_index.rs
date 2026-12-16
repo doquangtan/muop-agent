@@ -68,7 +68,7 @@ pub(super) fn session_id_of(path: &Path) -> Option<String> {
 }
 
 /// Phiên bản cách dựng chỉ mục transcript Claude. Tăng khi đổi cách đọc dòng (làm chỉ mục cũ không còn đúng).
-pub(super) const INDEX_VERSION: u32 = 3;
+pub(super) const INDEX_VERSION: u32 = 4;
 
 /// Khóa fingerprint lưu trong metadata. Có phiên bản nên đổi `INDEX_VERSION` làm mọi chỉ mục cũ bị dựng lại.
 pub(super) fn fp_key(fp: (u64, u64)) -> String {
@@ -263,6 +263,42 @@ fn build_user_step(v: &Value, idx: usize, ts_str: String, session_id: &str) -> O
             .collect();
     }
     Some(step)
+}
+
+/// Nội dung tin nhắn gửi khi lượt đang chạy. CLI không ghi dòng `user` cho tin này: nó ghi
+/// `queue-operation` với `operation: "remove"` và `reason: "absorbed_mid_turn"` kèm `content` (đã kiểm chứng).
+fn queued_user_text(v: &Value) -> Option<String> {
+    if v.get("type")?.as_str()? != "queue-operation" {
+        return None;
+    }
+    if v.get("operation")?.as_str()? != "remove"
+        || v.get("reason")?.as_str()? != "absorbed_mid_turn"
+    {
+        return None;
+    }
+    let text = v.get("content")?.as_str()?.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// Bước USER_INPUT cho tin nhắn gửi khi lượt đang chạy (xem [`queued_user_text`]). Không mở lượt mới.
+fn build_queued_user_step(v: &Value, idx: usize, ts_str: String) -> Option<AgentStep> {
+    let text = crate::chat::attachments::strip_bridge_context(&queued_user_text(v)?);
+    if text.is_empty() {
+        return None;
+    }
+    Some(make_step(
+        idx,
+        "USER_INPUT",
+        "USER_EXPLICIT",
+        "user",
+        ts_str,
+        text,
+        String::new(),
+        Vec::new(),
+        0,
+        0,
+        0,
+    ))
 }
 
 /// Dựng bước PLANNER_RESPONSE từ dòng assistant. None khi không có text, thinking hay tool call.
@@ -516,6 +552,20 @@ fn advance(
                     );
                 }
             }
+            "queue-operation" => {
+                let idx = state.steps_count;
+                if let Some(step) = build_queued_user_step(&v, idx, ts_str) {
+                    push_step(
+                        state,
+                        rows,
+                        &step,
+                        line_offset,
+                        n,
+                        (0, 0, 0),
+                        repo.as_deref(),
+                    );
+                }
+            }
             "assistant" => {
                 let Some(msg) = v.get("message") else {
                     continue;
@@ -674,6 +724,7 @@ fn read_steps(path: &Path, session_id: &str, rows: &[IndexRow]) -> Vec<AgentStep
         let idx = step_index as usize;
         let step = match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
             "user" => build_user_step(&v, idx, ts_str, session_id),
+            "queue-operation" => build_queued_user_step(&v, idx, ts_str),
             "assistant" => {
                 build_assistant_step(&v, idx, ts_str, inp as u64, o as u64, cache as u64)
             }
@@ -971,6 +1022,7 @@ mod ask_answer_tests {
 #[cfg(test)]
 mod tool_result_tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn brief_keeps_short_scalar_fields_of_json_results() {
@@ -1033,5 +1085,34 @@ mod tool_result_tests {
         }];
         attach_tool_results(&mut steps, &results);
         assert!(steps[0].tool_calls[0].result_brief.contains("jobId=job-7"));
+    }
+
+    #[test]
+    fn queued_message_absorbed_mid_turn_becomes_user_step() {
+        let line = json!({
+            "type": "queue-operation",
+            "operation": "remove",
+            "timestamp": "2026-12-11T04:22:41.710Z",
+            "content": "Tin thứ hai: trả lời đúng một từ: BETA",
+            "reason": "absorbed_mid_turn",
+        });
+        assert_eq!(
+            queued_user_text(&line).as_deref(),
+            Some("Tin thứ hai: trả lời đúng một từ: BETA")
+        );
+        let step = build_queued_user_step(&line, 5, "2026-12-11T04:22:41.710Z".to_string())
+            .expect("bước người dùng");
+        assert_eq!(step.step_type, "USER_INPUT");
+        assert_eq!(step.content, "Tin thứ hai: trả lời đúng một từ: BETA");
+    }
+
+    #[test]
+    fn other_queue_operations_are_not_user_steps() {
+        let enqueue = json!({"type": "queue-operation", "operation": "enqueue"});
+        let dequeue = json!({"type": "queue-operation", "operation": "dequeue"});
+        let cancelled = json!({"type": "queue-operation", "operation": "remove", "reason": "cancelled", "content": "x"});
+        assert!(queued_user_text(&enqueue).is_none());
+        assert!(queued_user_text(&dequeue).is_none());
+        assert!(queued_user_text(&cancelled).is_none());
     }
 }

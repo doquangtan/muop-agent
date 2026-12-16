@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/theme/app_theme.dart';
+import 'package:muop_agent/core/widgets/mermaid/mermaid_diagram_view.dart';
 
 /// Trình hiển thị tài liệu Markdown hoàn chỉnh (Complete Markdown Document View)
 /// Hỗ trợ đầy đủ:
@@ -185,7 +186,14 @@ class CompleteMarkdownDocView extends StatelessWidget {
     ColorScheme colorScheme,
   ) {
     final langUpper = block.language.toUpperCase().trim();
-    final isMermaid = langUpper == 'MERMAID';
+    final langFirst = langUpper.split(RegExp(r'\s+')).first;
+    final isMermaid = langFirst == 'MERMAID';
+    if (isMermaid) {
+      return MermaidBlockCard(
+        code: block.code,
+        isMobile: isMobile,
+      );
+    }
     final lineCount = block.code.split('\n').length;
 
     return Container(
@@ -194,9 +202,7 @@ class CompleteMarkdownDocView extends StatelessWidget {
         color: context.scheme.surfaceContainerLowest,
         borderRadius: BorderRadius.circular(10),
         border: Border.all(
-          color: isMermaid
-              ? context.scheme.tertiary.withAlpha(120)
-              : context.scheme.outlineVariant,
+          color: context.scheme.outlineVariant,
           width: 1,
         ),
         boxShadow: const [
@@ -214,15 +220,11 @@ class CompleteMarkdownDocView extends StatelessWidget {
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
             decoration: BoxDecoration(
-              color: isMermaid
-                  ? context.scheme.tertiary.withAlpha(45)
-                  : context.scheme.surfaceContainerLow,
+              color: context.scheme.surfaceContainerLow,
               borderRadius: const BorderRadius.vertical(top: Radius.circular(9)),
               border: Border(
                 bottom: BorderSide(
-                  color: isMermaid
-                      ? context.scheme.tertiary.withAlpha(80)
-                      : context.scheme.outlineVariant,
+                  color: context.scheme.outlineVariant,
                   width: 0.8,
                 ),
               ),
@@ -230,24 +232,18 @@ class CompleteMarkdownDocView extends StatelessWidget {
             child: Row(
               children: [
                 Icon(
-                  isMermaid
-                      ? Icons.account_tree_outlined
-                      : Icons.code_rounded,
+                  Icons.code_rounded,
                   size: 14,
-                  color: isMermaid ? context.scheme.tertiary : context.scheme.onSurfaceVariant,
+                  color: context.scheme.onSurfaceVariant,
                 ),
                 const SizedBox(width: 6),
                 Text(
-                  isMermaid
-                      ? 'MERMAID WORKFLOW GRAPH'
-                      : (langUpper.isNotEmpty ? langUpper : 'CODE'),
+                  langUpper.isNotEmpty ? langUpper : 'CODE',
                   style: TextStyle(
                     fontFamily: 'monospace',
                     fontSize: 11,
                     fontWeight: FontWeight.w800,
-                    color: isMermaid
-                        ? context.scheme.tertiary
-                        : context.scheme.onSurfaceVariant,
+                    color: context.scheme.onSurfaceVariant,
                     letterSpacing: 0.6,
                   ),
                 ),
@@ -892,16 +888,21 @@ class CompleteMarkdownDocView extends StatelessWidget {
       final line = lines[i];
       final trimmed = line.trim();
 
-      // 1. Fenced Code Block
-      if (trimmed.startsWith('```')) {
-        final lang = trimmed.substring(3).trim();
+      // 1. Fenced Code Block (``` hoặc ~~~)
+      final fenceMatch = RegExp(r'^(`{3,}|~{3,})(.*)$').firstMatch(trimmed);
+      if (fenceMatch != null) {
+        final fence = fenceMatch.group(1)!;
+        final fenceChar = fence[0];
+        final fenceLen = fence.length;
+        final lang = (fenceMatch.group(2) ?? '').trim();
         final codeBuffer = StringBuffer();
         i++;
-        while (i < lines.length && !lines[i].trim().startsWith('```')) {
+        final closeRegex = RegExp('^$fenceChar{$fenceLen,}\\s*\$');
+        while (i < lines.length && !closeRegex.hasMatch(lines[i].trim())) {
           codeBuffer.writeln(lines[i]);
           i++;
         }
-        if (i < lines.length) i++; // Bỏ qua dòng đóng ```
+        if (i < lines.length) i++; // Bỏ qua dòng đóng fence
         blocks.add(_CodeBlock(language: lang, code: codeBuffer.toString().trimRight()));
         continue;
       }

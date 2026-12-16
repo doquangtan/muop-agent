@@ -1,4 +1,3 @@
-
 class GitSyncStatus {
   const GitSyncStatus({
     required this.projectPath,
@@ -308,7 +307,9 @@ class GitCommitSummary {
       relativeTime: '${json['relativeTime'] ?? ''}',
       subject: '${json['subject'] ?? ''}',
       body: '${json['body'] ?? ''}',
-      parentHashes: (json['parentHashes'] as List?)?.map((e) => '$e').toList() ?? const [],
+      parentHashes:
+          (json['parentHashes'] as List?)?.map((e) => '$e').toList() ??
+          const [],
       refs: (json['refs'] as List?)?.map((e) => '$e').toList() ?? const [],
       isHead: json['isHead'] == true,
       filesCount: (json['filesCount'] as num?)?.toInt() ?? 0,
@@ -342,12 +343,16 @@ class GitHistoryResponse {
     if (json['commits'] is List) {
       for (final item in json['commits'] as List) {
         if (item is Map) {
-          commitList.add(GitCommitSummary.fromJson(Map<String, dynamic>.from(item)));
+          commitList.add(
+            GitCommitSummary.fromJson(Map<String, dynamic>.from(item)),
+          );
         }
       }
     }
 
-    final branchList = (json['branches'] as List?)?.map((e) => '$e').toList() ?? const <String>[];
+    final branchList =
+        (json['branches'] as List?)?.map((e) => '$e').toList() ??
+        const <String>[];
 
     return GitHistoryResponse(
       ok: json['ok'] == true,
@@ -355,7 +360,8 @@ class GitHistoryResponse {
       projectName: '${json['projectName'] ?? ''}',
       currentBranch: '${json['currentBranch'] ?? ''}',
       branches: branchList,
-      totalCommits: (json['totalCommits'] as num?)?.toInt() ?? commitList.length,
+      totalCommits:
+          (json['totalCommits'] as num?)?.toInt() ?? commitList.length,
       commits: commitList,
       error: json['error']?.toString(),
     );
@@ -425,7 +431,9 @@ class GitCommitDetailResponse {
     if (json['files'] is List) {
       for (final item in json['files'] as List) {
         if (item is Map) {
-          fileList.add(GitCommitFileChange.fromJson(Map<String, dynamic>.from(item)));
+          fileList.add(
+            GitCommitFileChange.fromJson(Map<String, dynamic>.from(item)),
+          );
         }
       }
     }
@@ -441,7 +449,9 @@ class GitCommitDetailResponse {
       relativeTime: '${json['relativeTime'] ?? ''}',
       subject: '${json['subject'] ?? ''}',
       body: '${json['body'] ?? ''}',
-      parentHashes: (json['parentHashes'] as List?)?.map((e) => '$e').toList() ?? const [],
+      parentHashes:
+          (json['parentHashes'] as List?)?.map((e) => '$e').toList() ??
+          const [],
       refs: (json['refs'] as List?)?.map((e) => '$e').toList() ?? const [],
       files: fileList,
       diff: '${json['diff'] ?? ''}',

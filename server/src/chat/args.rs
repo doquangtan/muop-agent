@@ -27,6 +27,97 @@ pub(super) fn strip_plan_command(prompt: &str) -> (bool, &str) {
     }
 }
 
+/// Khóa cài đặt (bảng `app_settings`) lưu chế độ quyền của Claude: `ask` (hỏi từng tool, mặc định) hoặc `full`
+pub const CLAUDE_PERMISSION_KEY: &str = "claude_permission_mode";
+
+/// Khóa cấu hình thời gian chờ tối đa của lệnh Bash foreground (mili giây)
+pub const BASH_TIMEOUT_KEY: &str = "bash_timeout_ms";
+/// Mặc định 10 phút. CLI tự chuyển lệnh foreground sang nền sau 120 giây nếu không đặt, khiến model kết thúc
+/// lượt trong khi lệnh (ví dụ build) còn chạy.
+pub const DEFAULT_BASH_TIMEOUT_MS: u64 = 600_000;
+const MIN_BASH_TIMEOUT_MS: u64 = 10_000;
+const MAX_BASH_TIMEOUT_MS: u64 = 3_600_000;
+
+/// Thời gian chờ lệnh Bash từ giá trị cấu hình (hàm thuần có test): không đọc được hoặc ngoài khoảng thì dùng mặc định
+pub(crate) fn parse_bash_timeout_ms(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| (MIN_BASH_TIMEOUT_MS..=MAX_BASH_TIMEOUT_MS).contains(v))
+        .unwrap_or(DEFAULT_BASH_TIMEOUT_MS)
+}
+
+/// Thời gian chờ lệnh Bash truyền cho tiến trình Claude (`BASH_DEFAULT_TIMEOUT_MS`, `BASH_MAX_TIMEOUT_MS`)
+pub(crate) fn claude_bash_timeout_ms() -> u64 {
+    parse_bash_timeout_ms(crate::infra::store::get_app_setting(BASH_TIMEOUT_KEY).as_deref())
+}
+pub const CLAUDE_PERMISSION_ASK: &str = "ask";
+pub const CLAUDE_PERMISSION_FULL: &str = "full";
+
+/// Toàn quyền: Claude chạy mọi tool mà không hỏi từng lệnh. Mặc định là hỏi.
+pub fn claude_full_access() -> bool {
+    crate::infra::store::get_app_setting(CLAUDE_PERMISSION_KEY).as_deref()
+        == Some(CLAUDE_PERMISSION_FULL)
+}
+
+/// Preset toàn cục của hub agy coi là "toàn quyền" (agy không hỏi lệnh nào)
+pub fn agy_preset_is_full(preset: &str) -> bool {
+    matches!(
+        preset,
+        "AGENT_PERMISSION_PRESET_TURBO"
+            | "AGENT_PERMISSION_PRESET_AUTO"
+            | "AGENT_PERMISSION_PRESET_NONE"
+    )
+}
+
+/// Đọc preset toàn cục của hub agy và trả `true` nếu agy đang hỏi trước khi chạy lệnh.
+/// Không gọi được hub thì coi là toàn quyền (hành vi cũ).
+pub fn agy_permission_is_ask() -> bool {
+    let Some(client) = crate::agy_account::hub_client() else {
+        return false;
+    };
+    client
+        .call(
+            "GetPermissionSettings",
+            &serde_json::json!({}),
+            std::time::Duration::from_secs(5),
+        )
+        .ok()
+        .and_then(|v| {
+            v.get("globalPreset")
+                .and_then(|p| p.as_str())
+                .map(agy_preset_is_full)
+        })
+        .map(|full| !full)
+        .unwrap_or(false)
+}
+
+/// Đặt preset toàn cục của hub agy: toàn quyền (TURBO) hoặc hỏi (DEFAULT). Áp dụng cho cả Antigravity IDE.
+pub fn agy_set_preset(full: bool) -> Result<(), String> {
+    let client = crate::agy_account::hub_client()
+        .ok_or_else(|| "Chưa đăng nhập agy hoặc hub chưa chạy".to_string())?;
+    let preset = if full {
+        "AGENT_PERMISSION_PRESET_TURBO"
+    } else {
+        "AGENT_PERMISSION_PRESET_DEFAULT"
+    };
+    client
+        .call(
+            "UpdatePermissionSettings",
+            &serde_json::json!({ "preset": preset }),
+            std::time::Duration::from_secs(10),
+        )
+        .map(|_| ())
+}
+
+/// Lưu chế độ quyền của Claude. Trả `false` khi không ghi được DB.
+pub fn set_claude_full_access(full: bool) -> bool {
+    let mode = if full {
+        CLAUDE_PERMISSION_FULL
+    } else {
+        CLAUDE_PERMISSION_ASK
+    };
+    crate::infra::store::set_app_setting(CLAUDE_PERMISSION_KEY, mode)
+}
+
 /// Tham số `claude`. Nội dung lượt (chữ + ảnh) luôn được gửi qua stdin dạng stream-json, nên không có
 /// prompt trong argv. `--permission-prompt-tool stdio` để CLI hỏi người dùng qua control protocol
 /// (tool `AskUserQuestion`): tiến trình chờ đáp án trên stdin trong cùng lượt.
@@ -35,19 +126,16 @@ pub(super) fn claude_args(
     conv_id: Option<&str>,
     cwd: &str,
     plan_mode: bool,
+    full_access: bool,
 ) -> Vec<String> {
     // Claude Code không tự nhận thư mục làm việc từ tiến trình cha một cách đáng tin cậy,
     // nên đưa đường dẫn project vào system prompt và cấp quyền truy cập thư mục đó tường minh.
     let cwd_prompt = format!(
-        "Thư mục project đang làm việc là: {cwd}. Mọi thao tác đọc/ghi file và lệnh shell phải thực hiện trong thư mục này. Khi người dùng hỏi về thư mục hiện tại, hãy trả lời theo đường dẫn trên."
+        "Thư mục project đang làm việc là: {cwd}. Mọi thao tác đọc/ghi file và lệnh shell phải thực hiện trong thư mục này. Khi người dùng hỏi về thư mục hiện tại, hãy trả lời theo đường dẫn trên.\n\nKhi thực hiện tác vụ có từ 3 bước trở lên hoặc nhiều công đoạn, hãy chủ động dùng tool `TaskCreate` (tham số `subject`, `description`) để tạo từng bước và tool `TaskUpdate` (tham số `taskId`, `status`: `in_progress`, `completed`) để cập nhật trạng thái theo tiến trình thực tế, giúp người dùng theo dõi. Nếu chưa thấy schema của hai tool này thì gọi `ToolSearch` với query `select:TaskCreate,TaskUpdate` trước."
     );
     // Mức suy nghĩ nằm ở hậu tố của id model (ví dụ `...-high`): tách ra và truyền bằng --effort
     let (base_model, effort) = crate::claude::code::split_effort(model);
-    let mut args: Vec<String> = vec![
-        "-p".to_string(),
-        "--input-format".to_string(),
-        "stream-json".to_string(),
-    ];
+    let mut args: Vec<String> = vec!["--input-format".to_string(), "stream-json".to_string()];
     args.extend([
         "--output-format".to_string(),
         "stream-json".to_string(),
@@ -64,12 +152,13 @@ pub(super) fn claude_args(
     args.push(cwd_prompt);
     args.push("--permission-prompt-tool".to_string());
     args.push("stdio".to_string());
+    // Chế độ quyền mặc định như extension Claude Code: tool cần quyền được hỏi người dùng qua
+    // `can_use_tool` (xem `chat::claude_channel`). Plan mode thêm `--permission-mode plan` (không đi kèm bypass).
+    // Toàn quyền (cài đặt của người dùng): không hỏi từng tool.
     if plan_mode {
-        // Plan mode chỉ có hiệu lực khi không đi kèm --dangerously-skip-permissions
         args.push("--permission-mode".to_string());
         args.push("plan".to_string());
-    } else {
-        // CLI chạy không hỏi quyền (không có người trả lời prompt)
+    } else if full_access {
         args.push("--dangerously-skip-permissions".to_string());
     }
     if let Some(cid) = conv_id {
@@ -137,7 +226,7 @@ mod claude_effort_args_tests {
 
     #[test]
     fn model_without_suffix_has_no_effort_flag() {
-        let args = claude_args("claude-opus-5-5", None, "/tmp", false);
+        let args = claude_args("claude-opus-5-5", None, "/tmp", false, false);
         assert_eq!(
             arg_after(&args, "--model").as_deref(),
             Some("claude-opus-5-5")
@@ -147,8 +236,8 @@ mod claude_effort_args_tests {
 
     #[test]
     fn claude_always_streams_input_and_asks_via_stdio() {
-        let args = claude_args("claude-haiku-5-5", Some("cid-1"), "/tmp", false);
-        assert!(args.iter().any(|a| a == "-p"));
+        let args = claude_args("claude-haiku-5-5", Some("cid-1"), "/tmp", false, false);
+        assert!(!args.iter().any(|a| a == "-p"));
         assert_eq!(
             arg_after(&args, "--input-format").as_deref(),
             Some("stream-json")
@@ -158,16 +247,54 @@ mod claude_effort_args_tests {
             Some("stdio")
         );
         assert_eq!(arg_after(&args, "--resume").as_deref(), Some("cid-1"));
-        assert!(args.iter().any(|a| a == "--dangerously-skip-permissions"));
+        // Không tự duyệt mọi tool: tool cần quyền được hỏi người dùng
+        assert!(!args.iter().any(|a| a == "--dangerously-skip-permissions"));
     }
 
     #[test]
     fn plan_mode_has_no_bypass_flag() {
-        let args = claude_args("claude-haiku-5-5", None, "/tmp", true);
+        let args = claude_args("claude-haiku-5-5", None, "/tmp", true, false);
         assert!(!args.iter().any(|a| a == "--dangerously-skip-permissions"));
         assert_eq!(
             arg_after(&args, "--permission-mode").as_deref(),
             Some("plan")
+        );
+    }
+
+    #[test]
+    fn full_access_adds_bypass_flag_only_outside_plan_mode() {
+        let full = claude_args("claude-haiku-5-5", None, "/tmp", false, true);
+        assert!(full.iter().any(|a| a == "--dangerously-skip-permissions"));
+        // Plan mode không đi kèm bypass, kể cả khi bật toàn quyền
+        let plan = claude_args("claude-haiku-5-5", None, "/tmp", true, true);
+        assert!(!plan.iter().any(|a| a == "--dangerously-skip-permissions"));
+        assert_eq!(
+            arg_after(&plan, "--permission-mode").as_deref(),
+            Some("plan")
+        );
+    }
+
+    #[test]
+    fn claude_prompt_enables_task_checklist() {
+        let args = claude_args("claude-haiku-5-5", None, "/tmp", false, false);
+        let prompt = arg_after(&args, "--append-system-prompt").unwrap_or_default();
+        // CLI không có TodoWrite: checklist đi qua TaskCreate/TaskUpdate (bật bằng CLAUDE_CODE_ENABLE_TODO_TOOLS)
+        assert!(prompt.contains("TaskCreate"));
+        assert!(prompt.contains("TaskUpdate"));
+        assert!(!prompt.contains("TodoWrite"));
+    }
+
+    #[test]
+    fn bash_timeout_parses_with_default_and_bounds() {
+        assert_eq!(parse_bash_timeout_ms(None), DEFAULT_BASH_TIMEOUT_MS);
+        assert_eq!(parse_bash_timeout_ms(Some("abc")), DEFAULT_BASH_TIMEOUT_MS);
+        assert_eq!(parse_bash_timeout_ms(Some("300000")), 300_000);
+        assert_eq!(parse_bash_timeout_ms(Some(" 900000 ")), 900_000);
+        // Ngoài khoảng cho phép thì dùng mặc định thay vì giá trị vô lý
+        assert_eq!(parse_bash_timeout_ms(Some("5")), DEFAULT_BASH_TIMEOUT_MS);
+        assert_eq!(
+            parse_bash_timeout_ms(Some("99999999999")),
+            DEFAULT_BASH_TIMEOUT_MS
         );
     }
 }

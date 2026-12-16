@@ -17,9 +17,7 @@ use chrono::{DateTime, FixedOffset};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -34,11 +32,10 @@ pub struct AgyContextUsage {
     pub max_context_tokens: u64,
 }
 
-const RPC_PATH: &str =
-    "/exa.language_server_pb.LanguageServerService/GetCascadeTrajectoryGeneratorMetadata";
+const RPC_METHOD: &str = "GetCascadeTrajectoryGeneratorMetadata";
 const RPC_BACKOFF: Duration = Duration::from_secs(30);
 /// Response của conversation dài có thể tới ~12MB, nên cho thời gian đủ lớn
-const RPC_TIMEOUT_SECS: &str = "120";
+const RPC_TIMEOUT: Duration = Duration::from_secs(120);
 const RPC_SOURCE: &str = "agy-rpc";
 const GEN_METADATA_SOURCE: &str = "agy-gen-metadata";
 
@@ -235,9 +232,11 @@ fn fetch_latest_generation(
     conversation_id: &str,
     label_to_id: &HashMap<String, String>,
 ) -> Result<Option<AgyContextUsage>, ()> {
-    let (port, token) = crate::agy_account::hub_endpoint().ok_or(())?;
-    let body = json!({ "cascadeId": conversation_id }).to_string();
-    let response = rpc_post(port, &token, RPC_PATH, &body)?;
+    let client = crate::agy_account::hub_client().ok_or(())?;
+    let body = json!({ "cascadeId": conversation_id });
+    let response = client
+        .call(RPC_METHOD, &body, RPC_TIMEOUT)
+        .map_err(|e| eprintln!("[agy context] {e}"))?;
     let generations = response
         .get("generatorMetadata")
         .and_then(Value::as_array)
@@ -289,33 +288,6 @@ fn fetch_latest_generation(
 /// protobuf JSON trả số dưới dạng số hoặc chuỗi tùy trường
 fn json_u64(v: &Value) -> Option<u64> {
     v.as_u64().or_else(|| v.as_str()?.parse().ok())
-}
-
-/// Gọi RPC bằng curl. Token và body đi qua stdin (`-K -`) để không lộ trên dòng lệnh.
-/// `path` là đường dẫn RPC đầy đủ (`/exa.language_server_pb.LanguageServerService/<Method>`).
-pub(crate) fn rpc_post(port: u16, token: &str, path: &str, body: &str) -> Result<Value, ()> {
-    let escaped_body = body.replace('\\', "\\\\").replace('"', "\\\"");
-    let config = format!(
-        "url = \"http://127.0.0.1:{port}{path}\"\n\
-         header = \"Content-Type: application/json\"\n\
-         header = \"x-codeium-csrf-token: {token}\"\n\
-         data = \"{escaped_body}\"\n"
-    );
-    let mut child = Command::new("curl")
-        .args(["-s", "-m", RPC_TIMEOUT_SECS, "-K", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| ())?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(config.as_bytes());
-    }
-    let out = child.wait_with_output().map_err(|_| ())?;
-    if !out.status.success() {
-        return Err(());
-    }
-    serde_json::from_slice::<Value>(&out.stdout).map_err(|_| ())
 }
 
 // ---------------------------------------------------------------------------

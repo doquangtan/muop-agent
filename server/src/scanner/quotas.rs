@@ -214,37 +214,15 @@ mod quota_report_tests {
 }
 
 pub(crate) fn call_retrieve_user_quota_summary(
-    port: u16,
-    csrf_token: &str,
+    client: &crate::agy_hub::HubClient,
 ) -> Option<Vec<ModelQuotaGroup>> {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(600)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(900)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(600)));
-
-    let req = format!(
-        "POST /exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary HTTP/1.1\r\n\
-         Host: 127.0.0.1:{}\r\n\
-         Content-Type: application/json\r\n\
-         Connect-Protocol-Version: 1\r\n\
-         x-codeium-csrf-token: {}\r\n\
-         Content-Length: 2\r\n\
-         Connection: close\r\n\r\n{{}}",
-        port, csrf_token
-    );
-
-    stream.write_all(req.as_bytes()).ok()?;
-    let mut resp_bytes = Vec::new();
-    stream.read_to_end(&mut resp_bytes).ok()?;
-    let resp_str = String::from_utf8_lossy(&resp_bytes);
-    let (_, body) = resp_str.split_once("\r\n\r\n")?;
-    let body_trimmed = body.trim();
-    // Handle chunked or direct JSON
-    let json_start = body_trimmed.find('{')?;
-    let json_end = body_trimmed.rfind('}')?;
-    let json_slice = &body_trimmed[json_start..=json_end];
-
-    let root: Value = serde_json::from_str(json_slice).ok()?;
+    let root = client
+        .call(
+            "RetrieveUserQuotaSummary",
+            &serde_json::json!({}),
+            Duration::from_secs(5),
+        )
+        .ok()?;
     parse_quota_groups(&root)
 }
 

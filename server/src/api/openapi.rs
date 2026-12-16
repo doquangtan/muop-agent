@@ -1,0 +1,3187 @@
+//! Đặc tả OpenAPI 3.0.3 (Swagger) cho toàn bộ REST API và sự kiện Socket.IO của `muop-agent-server`.
+//! Endpoint: `GET /api/openapi.json` (và alias `/openapi.json`, `/api/swagger.json`).
+
+use crate::scanner;
+use axum::{http::HeaderMap, response::IntoResponse, Json};
+use serde_json::{json, Map, Value};
+
+/// Trả về tài liệu OpenAPI 3.0.3 hoàn chỉnh, tự điền URL máy chủ theo header `Host` và LAN IP.
+pub async fn handle_openapi_json(headers: HeaderMap) -> impl IntoResponse {
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Json(build_openapi_spec(host.as_deref()))
+}
+
+pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
+    let port = scanner::listen_port();
+    let mut servers = Vec::new();
+    if let Some(h) = request_host {
+        let url = if h.starts_with("http://") || h.starts_with("https://") {
+            h.to_string()
+        } else {
+            format!("http://{h}")
+        };
+        servers.push(json!({
+            "url": url,
+            "description": "Máy chủ hiện tại (theo Host header)"
+        }));
+    }
+    for ip in scanner::detect_lan_ips() {
+        let url = format!("http://{ip}:{port}");
+        if !servers
+            .iter()
+            .any(|s| s.get("url").and_then(Value::as_str) == Some(url.as_str()))
+        {
+            servers.push(json!({
+                "url": url,
+                "description": "Địa chỉ LAN"
+            }));
+        }
+    }
+    let local_url = format!("http://127.0.0.1:{port}");
+    if !servers
+        .iter()
+        .any(|s| s.get("url").and_then(Value::as_str) == Some(local_url.as_str()))
+    {
+        servers.push(json!({
+            "url": local_url,
+            "description": "Localhost"
+        }));
+    }
+
+    let mut paths = Map::new();
+
+    // --- 1. Meta & Health ---
+    add_path(
+        &mut paths,
+        "/ping",
+        "get",
+        op(
+            "Meta & Health",
+            "pingRoot",
+            "Kiểm tra máy chủ hoạt động",
+            "Trả về trạng thái sống của Rust Server, hostname, LAN IPs và cổng lắng nghe.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("PingResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/health",
+        "get",
+        op(
+            "Meta & Health",
+            "healthCheck",
+            "Kiểm tra sức khỏe máy chủ",
+            "Alias của /ping.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("PingResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/ping",
+        "get",
+        op(
+            "Meta & Health",
+            "apiPing",
+            "Kiểm tra máy chủ (/api/ping)",
+            "Alias của /ping.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("PingResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/openapi.json",
+        "get",
+        op(
+            "Meta & Health",
+            "getOpenApiSpec",
+            "Tải đặc tả OpenAPI 3.0.3 (JSON)",
+            "Trả về toàn bộ tài liệu OpenAPI/Swagger của muop-agent-server.",
+            vec![],
+            None,
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(&mut paths, "/api/meta", "get", op(
+        "Meta & Health",
+        "getMeta",
+        "Lấy metadata workspace, model và môi trường",
+        "Trả về danh sách projects, availableModels, effortLevels, modelLabels, modelContextLimits, hostname, lanIps.",
+        vec![],
+        None,
+        json_ok_schema(schema_ref("MetaPayload")),
+    ));
+    add_path(
+        &mut paths,
+        "/api/streams",
+        "get",
+        op(
+            "Meta & Health",
+            "getActiveStreams",
+            "Danh sách các lượt chat đang chạy",
+            "Trả về map activeStreams theo conversationId.",
+            vec![],
+            None,
+            json_ok_schema(json!({
+                "type": "object",
+                "properties": {
+                    "activeStreams": { "type": "object", "additionalProperties": { "$ref": "#/components/schemas/ChatTurnStreamState" } }
+                }
+            })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/quota",
+        "get",
+        op(
+            "Meta & Health",
+            "getQuotaAll",
+            "Lấy quota của agy và claude",
+            "Đọc song song quota Antigravity và Claude Code.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("QuotaSnapshot")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/quota/agy",
+        "get",
+        op(
+            "Meta & Health",
+            "getQuotaAgy",
+            "Lấy quota Antigravity (agy)",
+            "Đọc quota agy từ hub/SQLite.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("QuotaReport")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/quota/claude",
+        "get",
+        op(
+            "Meta & Health",
+            "getQuotaClaude",
+            "Lấy quota Claude Code",
+            "Đọc quota Claude Code CLI.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("QuotaReport")),
+        ),
+    );
+
+    // --- 2. Sessions & History ---
+    add_path(
+        &mut paths,
+        "/api/sessions",
+        "get",
+        op(
+            "Sessions & History",
+            "listSessions",
+            "Danh sách tóm tắt các conversation",
+            "Trả về tối đa 500 SessionSummary (không kèm steps, files, lanes).",
+            vec![],
+            None,
+            json_ok_schema(json!({
+                "type": "object",
+                "properties": {
+                    "sessions": { "type": "array", "items": schema_ref("SessionSummary") }
+                }
+            })),
+        ),
+    );
+    add_path(&mut paths, "/api/session", "get", op(
+        "Sessions & History",
+        "getSession",
+        "Chi tiết một conversation",
+        "Trả về ConversationSession (tối đa 100 steps gần nhất, subagentLanes, filesTouched, contextTokens).",
+        vec![q_param("id", "string", true, "ID của conversation")],
+        None,
+        json_ok_schema(schema_ref("ConversationSession")),
+    ));
+    add_path(
+        &mut paths,
+        "/api/session/detail",
+        "get",
+        op(
+            "Sessions & History",
+            "getSessionDetail",
+            "Chi tiết conversation (alias)",
+            "Alias của GET /api/session?id=...",
+            vec![q_param("id", "string", true, "ID của conversation")],
+            None,
+            json_ok_schema(schema_ref("ConversationSession")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/session/steps",
+        "get",
+        op(
+            "Sessions & History",
+            "getSessionSteps",
+            "Phân trang lịch sử steps cũ hơn",
+            "Lấy limit bước (mặc định 50) nằm trước stepIndex before_step.",
+            vec![
+                q_param("id", "string", true, "ID conversation"),
+                q_param(
+                    "before_step",
+                    "integer",
+                    false,
+                    "Chỉ số bước mốc để lấy các bước trước đó",
+                ),
+                q_param("limit", "integer", false, "Số bước mỗi trang (mặc định 50)"),
+            ],
+            None,
+            json_ok_schema(schema_ref("SessionStepsPageResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/session/share",
+        "get",
+        op(
+            "Sessions & History",
+            "getSessionShare",
+            "Đọc lịch sử chia sẻ tiến tới theo trang",
+            "Đọc từ from_step tiến dần về mới nhất để agent/model đọc lại ngữ cảnh.",
+            vec![
+                q_param("id", "string", true, "ID conversation"),
+                q_param("from_step", "integer", false, "Step bắt đầu (mặc định 0)"),
+                q_param("page", "integer", false, "Số trang (từ 0)"),
+                q_param(
+                    "limit",
+                    "integer",
+                    false,
+                    "Kích thước trang (mặc định 50, tối đa 100)",
+                ),
+            ],
+            None,
+            json_ok_schema(schema_ref("SessionShareResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/conversation/model",
+        "get",
+        op(
+            "Sessions & History",
+            "getConversationModel",
+            "Lấy model đã lưu của conversation",
+            "Đọc model đang gắn cho conversation trong SQLite.",
+            vec![q_param("id", "string", true, "ID conversation")],
+            None,
+            json_ok_schema(json!({
+                "type": "object",
+                "properties": {
+                    "conversationId": { "type": "string" },
+                    "model": { "type": "string" }
+                }
+            })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/conversation/model",
+        "post",
+        op(
+            "Sessions & History",
+            "setConversationModel",
+            "Lưu model cho conversation",
+            "Gắn model mặc định cho một conversation.",
+            vec![],
+            Some(json_body(
+                json!({
+                    "type": "object",
+                    "required": ["conversationId", "model"],
+                    "properties": {
+                        "conversationId": { "type": "string" },
+                        "model": { "type": "string" }
+                    }
+                }),
+                json!({ "conversationId": "conv-123", "model": "claude-cli:claude-sonnet-4-5" }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/model/context-limit",
+        "post",
+        op(
+            "Sessions & History",
+            "setModelContextLimit",
+            "Đặt giới hạn context thủ công cho model",
+            "Lưu giới hạn token context vào SQLite với nguồn manual.",
+            vec![],
+            Some(json_body(
+                json!({
+                    "type": "object",
+                    "required": ["model", "limit"],
+                    "properties": {
+                        "model": { "type": "string" },
+                        "limit": { "type": "integer", "minimum": 1 }
+                    }
+                }),
+                json!({ "model": "claude-cli:claude-sonnet-4-5", "limit": 1000000 }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+
+    // --- 3. Chat & Scheduling ---
+    add_path(&mut paths, "/api/chat/send", "post", op(
+        "Chat & Scheduling",
+        "chatSend",
+        "Gửi prompt tới AI Agent (agy hoặc claude-cli)",
+        "Khởi chạy một lượt xử lý bất đồng bộ; tiến độ stream qua Socket.IO `chat:stream`. Để conversationId rỗng sẽ tạo hội thoại mới.",
+        vec![],
+        Some(json_body(
+            schema_ref("ChatSendRequest"),
+            json!({
+                "prompt": "Kiểm tra trạng thái git và giải thích kiến trúc server",
+                "projectPath": "/home/john/Documents/muop-ecosystem/muop-agent",
+                "conversationId": "",
+                "agentName": "Coordinator",
+                "model": "claude-cli:claude-sonnet-4-5",
+                "images": []
+            }),
+        )),
+        json_ok_schema(schema_ref("ChatSendResponse")),
+    ));
+    add_path(
+        &mut paths,
+        "/api/chat/stop",
+        "post",
+        op(
+            "Chat & Scheduling",
+            "chatStop",
+            "Dừng khẩn cấp lượt chat đang chạy",
+            "Hủy lượt xử lý đang chạy của conversation.",
+            vec![],
+            Some(json_body(
+                schema_ref("ConversationIdRequest"),
+                json!({ "conversationId": "conv-123" }),
+            )),
+            json_ok_schema(json!({
+                "type": "object",
+                "properties": { "ok": { "type": "boolean" }, "stopped": { "type": "boolean" } }
+            })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/chat/attachment",
+        "get",
+        op(
+            "Chat & Scheduling",
+            "getChatAttachment",
+            "Tải ảnh đính kèm trong lịch sử chat",
+            "Hỗ trợ agy (?path=...) hoặc Claude (?cid=...&uuid=...&i=0).",
+            vec![
+                q_param("path", "string", false, "Đường dẫn ảnh upload (agy)"),
+                q_param("cid", "string", false, "Session ID (Claude)"),
+                q_param("uuid", "string", false, "UUID bước user (Claude)"),
+                q_param("i", "integer", false, "Chỉ số ảnh (Claude)"),
+            ],
+            None,
+            binary_ok("image/*"),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/chat/permission",
+        "post",
+        op(
+            "Chat & Scheduling",
+            "answerChatPermission",
+            "Trả lời yêu cầu cấp quyền dùng tool (Claude)",
+            "Cho phép (allow) hoặc từ chối (deny) tool request đang chờ.",
+            vec![],
+            Some(json_body(
+                schema_ref("ChatPermissionRequest"),
+                json!({
+                    "conversationId": "conv-123",
+                    "requestId": "req-1",
+                    "behavior": "allow",
+                    "message": ""
+                }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/settings/permission",
+        "get",
+        op(
+            "Chat & Scheduling",
+            "getPermissionMode",
+            "Xem chế độ quyền hiện tại của provider",
+            "Provider: claude hoặc agy.",
+            vec![q_param("provider", "string", true, "claude hoặc agy")],
+            None,
+            json_ok_schema(schema_ref("PermissionModeResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/settings/permission",
+        "post",
+        op(
+            "Chat & Scheduling",
+            "setPermissionMode",
+            "Đổi chế độ quyền cho provider (claude)",
+            "Đặt mode full hoặc ask cho Claude.",
+            vec![],
+            Some(json_body(
+                json!({
+                    "type": "object",
+                    "required": ["provider", "mode"],
+                    "properties": {
+                        "provider": { "type": "string", "enum": ["claude"] },
+                        "mode": { "type": "string" }
+                    }
+                }),
+                json!({ "provider": "claude", "mode": "ask" }),
+            )),
+            json_ok_schema(schema_ref("PermissionModeResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/chat/schedule",
+        "post",
+        op(
+            "Chat & Scheduling",
+            "scheduleChatSend",
+            "Hẹn giờ gửi tin nhắn (lưu SQLite)",
+            "delaySeconds từ 1 đến 604800 (7 ngày), prompt tối đa 8000 ký tự.",
+            vec![],
+            Some(json_body(
+                schema_ref("ChatScheduleRequest"),
+                json!({
+                    "conversationId": "conv-123",
+                    "projectPath": "/path/to/project",
+                    "model": "claude-cli:claude-sonnet-4-5",
+                    "agentName": "Coordinator",
+                    "prompt": "Tiếp tục kiểm tra test",
+                    "delaySeconds": 300
+                }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/chat/schedule/cancel",
+        "post",
+        op(
+            "Chat & Scheduling",
+            "cancelScheduledSend",
+            "Hủy lịch hẹn gửi tin",
+            "Hủy lịch theo id.",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["id"], "properties": { "id": { "type": "string" } } }),
+                json!({ "id": "sched-1" }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/chat/retry/confirm",
+        "post",
+        op(
+            "Chat & Scheduling",
+            "confirmRetry",
+            "Xác nhận hẹn gửi lại lượt bị rate-limit",
+            "Có thể bật autoRetry cho các lần sau.",
+            vec![],
+            Some(json_body(
+                json!({
+                    "type": "object",
+                    "required": ["conversationId"],
+                    "properties": {
+                        "conversationId": { "type": "string" },
+                        "autoRetry": { "type": "boolean" }
+                    }
+                }),
+                json!({ "conversationId": "conv-123", "autoRetry": false }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/chat/retry/dismiss",
+        "post",
+        op(
+            "Chat & Scheduling",
+            "dismissRetry",
+            "Bỏ qua quyết định retry đang chờ",
+            "Đóng thẻ hỏi retry cho conversation.",
+            vec![],
+            Some(json_body(
+                schema_ref("ConversationIdRequest"),
+                json!({ "conversationId": "conv-123" }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/chat/retry/cancel",
+        "post",
+        op(
+            "Chat & Scheduling",
+            "cancelRetry",
+            "Hủy lịch tự gửi lại đang đếm ngược",
+            "Hủy bộ đếm ngược retry sau rate limit.",
+            vec![],
+            Some(json_body(
+                schema_ref("ConversationIdRequest"),
+                json!({ "conversationId": "conv-123" }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/chat/retry/send-now",
+        "post",
+        op(
+            "Chat & Scheduling",
+            "retrySendNow",
+            "Gửi ngay lịch retry không đợi hết giờ",
+            "Chạy ngay lượt retry đang chờ.",
+            vec![],
+            Some(json_body(
+                schema_ref("ConversationIdRequest"),
+                json!({ "conversationId": "conv-123" }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/chat/retry/config",
+        "get",
+        op(
+            "Chat & Scheduling",
+            "getRetryConfig",
+            "Đọc cấu hình tự gửi lại của conversation",
+            "Trả về RetryConfigDto.",
+            vec![q_param("id", "string", true, "ID conversation")],
+            None,
+            json_ok_schema(schema_ref("RetryConfigDto")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/chat/retry/config",
+        "post",
+        op(
+            "Chat & Scheduling",
+            "saveRetryConfig",
+            "Lưu cấu hình tự gửi lại của conversation",
+            "Áp dụng ngay cho lịch đang chờ.",
+            vec![],
+            Some(json_body(
+                schema_ref("RetryConfigDto"),
+                json!({
+                    "conversationId": "conv-123",
+                    "enabled": true,
+                    "prompt": "",
+                    "maxAttempts": 8,
+                    "intervalMinutes": 5,
+                    "useQuotaReset": true
+                }),
+            )),
+            json_ok_schema(schema_ref("RetryConfigDto")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/chat/retry/state",
+        "get",
+        op(
+            "Chat & Scheduling",
+            "getRetryState",
+            "Đọc trạng thái retry và hẹn giờ hiện tại",
+            "Dùng để đối soát sau khi thao tác từ client.",
+            vec![q_param("id", "string", false, "ID conversation (tùy chọn)")],
+            None,
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+
+    // --- 4. Projects & Trash ---
+    add_path(
+        &mut paths,
+        "/api/project/create",
+        "post",
+        op(
+            "Projects & Trash",
+            "createProject",
+            "Tạo thư mục project mới trong workspace",
+            "Tạo project mới theo template.",
+            vec![],
+            Some(json_body(
+                schema_ref("CreateProjectRequest"),
+                json!({ "name": "my-new-app", "template": "standard", "description": "Mô tả project" }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/project/delete",
+        "post",
+        op(
+            "Projects & Trash",
+            "deleteProject",
+            "Ẩn project (đưa vào Thùng rác)",
+            "Ẩn project và các conversation thuộc project đó.",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["name"], "properties": { "name": { "type": "string" } } }),
+                json!({ "name": "my-project" }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/conversation/delete",
+        "post",
+        op(
+            "Projects & Trash",
+            "deleteConversation",
+            "Ẩn conversation (đưa vào Thùng rác)",
+            "Ẩn conversation khỏi danh sách chính.",
+            vec![],
+            Some(json_body(
+                schema_ref("ConversationIdRequest"),
+                json!({ "conversationId": "conv-123" }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/project/agents",
+        "get",
+        op(
+            "Projects & Trash",
+            "getProjectAgents",
+            "Danh sách agents, skills và rules của project",
+            "Đọc từ .agents và cấu hình project.",
+            vec![
+                q_param("path", "string", false, "Đường dẫn project"),
+                q_param("name", "string", false, "Tên project (alias)"),
+            ],
+            None,
+            json_ok_schema(schema_ref("ProjectAgentsResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/claude/extensions",
+        "get",
+        op(
+            "Projects & Trash",
+            "getClaudeExtensions",
+            "Danh sách skill/agent/command Claude Code",
+            "Quét extension Claude Code trong project và user scope.",
+            vec![q_param("path", "string", false, "Đường dẫn project")],
+            None,
+            json_ok_schema(
+                json!({ "type": "object", "properties": { "ok": { "type": "boolean" }, "items": { "type": "array", "items": { "type": "object" } } } }),
+            ),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/mcp/tools",
+        "get",
+        op(
+            "Projects & Trash",
+            "listMcpTools",
+            "Danh mục MCP tools của máy chủ",
+            "Phục vụ menu `/` trên thanh chat.",
+            vec![],
+            None,
+            json_ok_schema(
+                json!({ "type": "object", "properties": { "items": { "type": "array", "items": { "type": "object" } } } }),
+            ),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/trash",
+        "get",
+        op(
+            "Projects & Trash",
+            "listTrash",
+            "Danh sách conversation và project trong Thùng rác",
+            "Trả về conversations và projects đã ẩn kèm thời điểm ẩn.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("TrashListResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/trash/restore",
+        "post",
+        op(
+            "Projects & Trash",
+            "restoreTrashItem",
+            "Khôi phục item từ Thùng rác",
+            "kind: conversation hoặc project.",
+            vec![],
+            Some(json_body(
+                schema_ref("TrashActionRequest"),
+                json!({ "kind": "conversation", "id": "conv-123" }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/trash/purge",
+        "post",
+        op(
+            "Projects & Trash",
+            "purgeTrashItem",
+            "Xóa vĩnh viễn item khỏi máy chủ",
+            "Xóa file thật trên đĩa (không thể hoàn tác).",
+            vec![],
+            Some(json_body(
+                schema_ref("TrashActionRequest"),
+                json!({ "kind": "conversation", "id": "conv-123" }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+
+    // --- 5. Git ---
+    add_path(
+        &mut paths,
+        "/api/git/history",
+        "get",
+        op(
+            "Git",
+            "getGitHistory",
+            "Lịch sử commit Git của project",
+            "Trả về nhánh hiện tại, danh sách nhánh và danh sách commit.",
+            vec![
+                q_param(
+                    "projectPath",
+                    "string",
+                    true,
+                    "Đường dẫn tuyệt đối tới project",
+                ),
+                q_param("branch", "string", false, "Tên nhánh"),
+                q_param(
+                    "limit",
+                    "integer",
+                    false,
+                    "Số commit tối đa (mặc định 100, max 500)",
+                ),
+            ],
+            None,
+            json_ok_schema(schema_ref("GitHistoryResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/git/status",
+        "get",
+        op(
+            "Git",
+            "getGitStatus",
+            "Trạng thái file thay đổi so với HEAD",
+            "Trả về map đường dẫn -> created | modified | deleted.",
+            vec![q_param("projectPath", "string", true, "Đường dẫn project")],
+            None,
+            json_ok_schema(schema_ref("GitStatusResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/git/commit",
+        "get",
+        op(
+            "Git",
+            "getGitCommit",
+            "Chi tiết và danh sách file đổi của một commit",
+            "hash phải là chuỗi hex 4-40 ký tự.",
+            vec![
+                q_param("projectPath", "string", true, "Đường dẫn project"),
+                q_param("hash", "string", true, "Commit hash"),
+            ],
+            None,
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/git/push",
+        "post",
+        op(
+            "Git",
+            "gitPush",
+            "Đẩy commit lên remote (git push)",
+            "Thực hiện git push cho nhánh đã chọn.",
+            vec![],
+            Some(json_body(
+                json!({
+                    "type": "object",
+                    "required": ["projectPath", "branch"],
+                    "properties": { "projectPath": { "type": "string" }, "branch": { "type": "string" } }
+                }),
+                json!({ "projectPath": "/path/to/project", "branch": "main" }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+
+    // --- 6. Plans & Interactions ---
+    add_path(
+        &mut paths,
+        "/api/plan/pending",
+        "get",
+        op(
+            "Plans & Interactions",
+            "getPendingPlans",
+            "Danh sách Plan artifact đang chờ duyệt",
+            "Tìm các file kế hoạch trong brain có RequestFeedback: true.",
+            vec![q_param("id", "string", true, "ID conversation")],
+            None,
+            json_ok_schema(
+                json!({ "type": "object", "properties": { "ok": { "type": "boolean" }, "plans": { "type": "array", "items": { "type": "object" } } } }),
+            ),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/plan/action",
+        "post",
+        op(
+            "Plans & Interactions",
+            "performPlanAction",
+            "Duyệt, từ chối hoặc hủy kế hoạch",
+            "action: approve | reject | cancel.",
+            vec![],
+            Some(json_body(
+                schema_ref("PlanActionRequest"),
+                json!({
+                    "conversationId": "conv-123",
+                    "fileName": "implementation_plan.md",
+                    "action": "approve",
+                    "feedback": "",
+                    "model": "agy:default"
+                }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/claude/pending",
+        "get",
+        op(
+            "Plans & Interactions",
+            "getClaudePending",
+            "Lấy tương tác AskUserQuestion / ExitPlanMode đang chờ",
+            "Trả về pending = null nếu không có gì chờ.",
+            vec![q_param("id", "string", true, "ID conversation")],
+            None,
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/claude/respond",
+        "post",
+        op(
+            "Plans & Interactions",
+            "respondClaudePending",
+            "Trả lời câu hỏi hoặc duyệt kế hoạch của Claude Code",
+            "Gửi answers hoặc decision (approve | cancel | feedback).",
+            vec![],
+            Some(json_body(
+                schema_ref("ClaudeInteractionResponse"),
+                json!({
+                    "conversationId": "conv-123",
+                    "toolUseId": "toolu_01ABC",
+                    "projectPath": "/path/to/project",
+                    "model": "claude-cli:claude-sonnet-4-5",
+                    "decision": "approve",
+                    "feedback": "",
+                    "answers": []
+                }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/ai-questions",
+        "get",
+        op(
+            "Plans & Interactions",
+            "getAiQuestions",
+            "Danh sách câu hỏi AI (agy) của conversation",
+            "Trả về mảng AIQuestion.",
+            vec![q_param("conversationId", "string", true, "ID conversation")],
+            None,
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/ai-questions/answer",
+        "post",
+        op(
+            "Plans & Interactions",
+            "answerAiQuestion",
+            "Ghi câu trả lời cho câu hỏi AI (agy)",
+            "Cập nhật trạng thái đã trả lời và phát socket ai-question:answered.",
+            vec![],
+            Some(json_body(
+                json!({
+                    "type": "object",
+                    "required": ["questionId", "answer"],
+                    "properties": { "questionId": { "type": "string" }, "answer": { "type": "string" } }
+                }),
+                json!({ "questionId": "q-1", "answer": "Đồng ý" }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+
+    // --- 7. Files & FS Ops ---
+    add_path(
+        &mut paths,
+        "/api/fs/stat",
+        "get",
+        op(
+            "Files & FS Ops",
+            "fsStat",
+            "Lấy metadata của tệp/thư mục trong workspace",
+            "Kiểm tra tồn tại, kích thước, mtime, mode (trong phạm vi workspaceRoot).",
+            vec![q_param("path", "string", true, "Đường dẫn tuyệt đối")],
+            None,
+            json_ok_schema(schema_ref("FsStatResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/fs/list",
+        "get",
+        op(
+            "Files & FS Ops",
+            "fsList",
+            "Liệt kê thư mục trong workspace",
+            "Sắp xếp theo tên.",
+            vec![q_param(
+                "path",
+                "string",
+                true,
+                "Đường dẫn thư mục tuyệt đối",
+            )],
+            None,
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/fs/read",
+        "get",
+        op(
+            "Files & FS Ops",
+            "fsRead",
+            "Đọc tệp dạng nhị phân theo offset/length",
+            "length tối đa 16MB mỗi lần; trả header X-Fs-Size và X-Fs-Eof.",
+            vec![
+                q_param("path", "string", true, "Đường dẫn tệp"),
+                q_param("offset", "integer", false, "Byte bắt đầu"),
+                q_param("length", "integer", false, "Số byte đọc (max 16MB)"),
+            ],
+            None,
+            binary_ok("application/octet-stream"),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/fs/write",
+        "put",
+        op(
+            "Files & FS Ops",
+            "fsWrite",
+            "Ghi nội dung nhị phân vào tệp",
+            "Ghi tệp tạm rồi rename atomic.",
+            vec![q_param("path", "string", true, "Đường dẫn tệp")],
+            Some(json!({
+                "required": true,
+                "content": { "application/octet-stream": { "schema": { "type": "string", "format": "binary" } } }
+            })),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/fs/patch",
+        "put",
+        op(
+            "Files & FS Ops",
+            "fsPatch",
+            "Ghi từng đoạn nhị phân tại chỗ (dùng cho FUSE mount)",
+            "Body gồm các khung offset(u64 LE) + length(u32 LE) + bytes.",
+            vec![
+                q_param("path", "string", true, "Đường dẫn tệp"),
+                q_param("truncate", "integer", false, "Kích thước cắt trước khi ghi"),
+            ],
+            Some(json!({
+                "required": true,
+                "content": { "application/octet-stream": { "schema": { "type": "string", "format": "binary" } } }
+            })),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/fs/mkdir",
+        "post",
+        op(
+            "Files & FS Ops",
+            "fsMkdir",
+            "Tạo thư mục mới",
+            "Tạo thư mục trong phạm vi workspace.",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["path"], "properties": { "path": { "type": "string" } } }),
+                json!({ "path": "/path/to/dir" }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/fs/delete",
+        "post",
+        op(
+            "Files & FS Ops",
+            "fsDelete",
+            "Xóa tệp hoặc thư mục",
+            "recursive=false với thư mục có con sẽ trả 409 not_empty.",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["path"], "properties": { "path": { "type": "string" }, "recursive": { "type": "boolean" } } }),
+                json!({ "path": "/path/to/target", "recursive": false }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/fs/rename",
+        "post",
+        op(
+            "Files & FS Ops",
+            "fsRename",
+            "Đổi tên hoặc di chuyển tệp/thư mục",
+            "Hỗ trợ overwrite=true cho tệp.",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["from", "to"], "properties": { "from": { "type": "string" }, "to": { "type": "string" }, "overwrite": { "type": "boolean" } } }),
+                json!({ "from": "/path/a.txt", "to": "/path/b.txt", "overwrite": false }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/files/list",
+        "get",
+        op(
+            "Files & FS Ops",
+            "filesList",
+            "Liệt kê thư mục trên server (legacy)",
+            "Trả danh sách ServerFileEntry.",
+            vec![
+                q_param("path", "string", false, "Đường dẫn thư mục"),
+                q_param("showHidden", "boolean", false, "Hiện tệp ẩn"),
+            ],
+            None,
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/files/read",
+        "get",
+        op(
+            "Files & FS Ops",
+            "filesRead",
+            "Đọc toàn bộ tệp văn bản kèm gitDiff",
+            "Phù hợp tệp nhỏ và Markdown.",
+            vec![q_param("path", "string", true, "Đường dẫn tệp")],
+            None,
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/files/lines",
+        "get",
+        op(
+            "Files & FS Ops",
+            "filesReadLines",
+            "Đọc tệp lớn theo từng đoạn dòng (có index)",
+            "limit mặc định 200, tối đa 400 dòng/lần.",
+            vec![
+                q_param("path", "string", true, "Đường dẫn tệp"),
+                q_param("offset", "integer", false, "Dòng bắt đầu (từ 0)"),
+                q_param(
+                    "limit",
+                    "integer",
+                    false,
+                    "Số dòng (mặc định 200, tối đa 400)",
+                ),
+            ],
+            None,
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/files/download",
+        "get",
+        op(
+            "Files & FS Ops",
+            "filesDownload",
+            "Tải xuống tệp (nhị phân / xem ảnh)",
+            "Trả nội dung tệp kèm Content-Type.",
+            vec![q_param("path", "string", true, "Đường dẫn tệp")],
+            None,
+            binary_ok("application/octet-stream"),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/fsmount/ensure",
+        "post",
+        op(
+            "Files & FS Ops",
+            "fsmountEnsure",
+            "Đảm bảo mount FUSE tới project máy khác",
+            "Kiểm tra FUSE và mount project về máy hiện tại.",
+            vec![],
+            Some(json_body(
+                schema_ref("RemoteProject"),
+                json!({ "urls": ["http://192.168.1.10:8787"], "projectPath": "/path/to/proj", "originHost": "host-a" }),
+            )),
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/fsmount/register",
+        "post",
+        op(
+            "Files & FS Ops",
+            "fsmountRegister",
+            "Đăng ký và thăm dò kết nối máy chính",
+            "Kiểm tra khả năng stat project trên máy chính.",
+            vec![],
+            Some(json_body(
+                schema_ref("RemoteProject"),
+                json!({ "urls": ["http://192.168.1.10:8787"], "projectPath": "/path/to/proj", "originHost": "host-a" }),
+            )),
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/fsmount/list",
+        "get",
+        op(
+            "Files & FS Ops",
+            "fsmountList",
+            "Danh sách điểm mount FUSE đang hoạt động",
+            "Liệt kê các mount đang mở trên máy chủ.",
+            vec![],
+            None,
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/fsmount/unmount",
+        "post",
+        op(
+            "Files & FS Ops",
+            "fsmountUnmount",
+            "Gỡ một điểm mount FUSE",
+            "Gỡ mount theo mountPoint.",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["mountPoint"], "properties": { "mountPoint": { "type": "string" } } }),
+                json!({ "mountPoint": "/home/user/.local/share/muop-agent/mounts/abc" }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+
+    // --- 8. LSP & Code ---
+    add_path(
+        &mut paths,
+        "/api/lsp/settings",
+        "get",
+        op(
+            "LSP & Code",
+            "getLspSettings",
+            "Lấy trạng thái Language Server (Go, Dart, Rust)",
+            "Trả về đường dẫn phát hiện/cấu hình của gopls, dart, rust-analyzer.",
+            vec![],
+            None,
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/lsp/settings",
+        "post",
+        op(
+            "LSP & Code",
+            "setLspSettings",
+            "Cấu hình đường dẫn Language Server",
+            "language: go | dart | rust.",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["language", "path"], "properties": { "language": { "type": "string" }, "path": { "type": "string" } } }),
+                json!({ "language": "rust", "path": "/usr/bin/rust-analyzer" }),
+            )),
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/code/fold",
+        "get",
+        op(
+            "LSP & Code",
+            "getCodeFold",
+            "Lấy vùng gấp code (folding ranges) từ LSP",
+            "Hỗ trợ tệp Go, Dart, Rust.",
+            vec![q_param("path", "string", true, "Đường dẫn tệp")],
+            None,
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/code/symbols",
+        "get",
+        op(
+            "LSP & Code",
+            "getCodeSymbols",
+            "Lấy danh sách ký hiệu/hàm trong tệp",
+            "Dòng đếm từ 0.",
+            vec![q_param("path", "string", true, "Đường dẫn tệp")],
+            None,
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/code/tokens",
+        "get",
+        op(
+            "LSP & Code",
+            "getCodeTokens",
+            "Lấy semantic tokens tô màu cú pháp",
+            "Trả kinds và mảng data bộ 4 số.",
+            vec![q_param("path", "string", true, "Đường dẫn tệp")],
+            None,
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/code/definition",
+        "post",
+        op(
+            "LSP & Code",
+            "gotoCodeDefinition",
+            "Nhảy tới định nghĩa (Go to Definition)",
+            "Tọa độ line, character đếm từ 0.",
+            vec![],
+            Some(json_body(
+                schema_ref("CodePositionRequest"),
+                json!({ "path": "/path/to/main.rs", "line": 10, "character": 5 }),
+            )),
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/code/references",
+        "post",
+        op(
+            "LSP & Code",
+            "findCodeReferences",
+            "Tìm tất cả nơi tham chiếu (References)",
+            "Tọa độ line, character đếm từ 0.",
+            vec![],
+            Some(json_body(
+                schema_ref("CodePositionRequest"),
+                json!({ "path": "/path/to/main.rs", "line": 10, "character": 5 }),
+            )),
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/code/hover",
+        "post",
+        op(
+            "LSP & Code",
+            "getCodeHover",
+            "Xem thông tin kiểu/tài liệu khi trỏ chuột (Hover)",
+            "Trả về contents Markdown từ LSP.",
+            vec![],
+            Some(json_body(
+                schema_ref("CodePositionRequest"),
+                json!({ "path": "/path/to/main.rs", "line": 10, "character": 5 }),
+            )),
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+
+    // --- 9. SSH, SFTP & Processes ---
+    add_path(
+        &mut paths,
+        "/api/ssh/hosts",
+        "get",
+        op(
+            "SSH, SFTP & Processes",
+            "listSshHosts",
+            "Danh sách máy SSH đã lưu (gồm Máy này)",
+            "Trả về mảng SshHostDto.",
+            vec![],
+            None,
+            json_ok_schema(json!({ "type": "array", "items": schema_ref("SshHostDto") })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/ssh/sessions",
+        "get",
+        op(
+            "SSH, SFTP & Processes",
+            "listSshSessions",
+            "Danh sách phiên terminal SSH đang mở",
+            "Trả về mảng SshSessionInfo.",
+            vec![],
+            None,
+            json_ok_schema(json!({ "type": "array", "items": { "type": "object" } })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/ssh/hosts/save",
+        "post",
+        op(
+            "SSH, SFTP & Processes",
+            "saveSshHost",
+            "Thêm hoặc sửa thông tin máy SSH",
+            "authType: password | key | local.",
+            vec![],
+            Some(json_body(
+                schema_ref("SshHostSaveRequest"),
+                json!({ "id": 0, "name": "Prod Server", "host": "192.168.1.50", "port": 22, "username": "ubuntu", "authType": "key", "password": "", "privateKey": "" }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/ssh/hosts/delete",
+        "post",
+        op(
+            "SSH, SFTP & Processes",
+            "deleteSshHost",
+            "Xóa máy SSH theo id",
+            "Không thể xóa Máy này (builtin).",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["id"], "properties": { "id": { "type": "integer" } } }),
+                json!({ "id": 2 }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/ssh/exec",
+        "post",
+        op(
+            "SSH, SFTP & Processes",
+            "execSshCommand",
+            "Chạy lệnh shell một lần trên máy SSH hoặc Máy này",
+            "Hỗ trợ password/sudo password và timeoutSecs.",
+            vec![],
+            Some(json_body(
+                schema_ref("SshExecRequest"),
+                json!({ "hostId": 1, "command": "uname -a", "timeoutSecs": 30 }),
+            )),
+            json_ok_schema(schema_ref("SshExecResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/processes",
+        "get",
+        op(
+            "SSH, SFTP & Processes",
+            "getProcessesSnapshot",
+            "Snapshot tiến trình CPU/RAM của một máy",
+            "hostId mặc định 0/1 cho Máy này hoặc id máy SSH.",
+            vec![q_param("hostId", "integer", false, "ID máy SSH")],
+            None,
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/processes/kill",
+        "post",
+        op(
+            "SSH, SFTP & Processes",
+            "killProcess",
+            "Dừng tiến trình (TERM/KILL) trên máy đã chọn",
+            "Gửi tín hiệu dừng tới PID.",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["hostId", "pid"], "properties": { "hostId": { "type": "integer" }, "pid": { "type": "integer" }, "force": { "type": "boolean" } } }),
+                json!({ "hostId": 1, "pid": 12345, "force": false }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/sftp/open",
+        "post",
+        op(
+            "SSH, SFTP & Processes",
+            "sftpOpen",
+            "Mở phiên SFTP tới máy SSH",
+            "Tạo hoặc gắn lại ControlMaster cho hostId.",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["hostId"], "properties": { "hostId": { "type": "integer" } } }),
+                json!({ "hostId": 2 }),
+            )),
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/sftp/local",
+        "post",
+        op(
+            "SSH, SFTP & Processes",
+            "sftpOpenLocal",
+            "Mở phiên duyệt tệp trực tiếp trên Máy này",
+            "Không cần sshd.",
+            vec![],
+            None,
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/sftp/close",
+        "post",
+        op(
+            "SSH, SFTP & Processes",
+            "sftpClose",
+            "Đóng phiên SFTP",
+            "Đóng ControlMaster và xóa socket tạm.",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["sessionId"], "properties": { "sessionId": { "type": "string" } } }),
+                json!({ "sessionId": "sftp-1" }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/sftp/list",
+        "post",
+        op(
+            "SSH, SFTP & Processes",
+            "sftpList",
+            "Liệt kê thư mục trong phiên SFTP",
+            "Trả danh sách tệp/thư mục.",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["sessionId", "path"], "properties": { "sessionId": { "type": "string" }, "path": { "type": "string" } } }),
+                json!({ "sessionId": "sftp-1", "path": "/home/user" }),
+            )),
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/sftp/op",
+        "post",
+        op(
+            "SSH, SFTP & Processes",
+            "sftpOp",
+            "Thao tác mkdir / delete / rename qua SFTP",
+            "op: mkdir | delete | rename.",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["sessionId", "op"], "properties": { "sessionId": { "type": "string" }, "op": { "type": "string" }, "path": { "type": "string" }, "targetPath": { "type": "string" } } }),
+                json!({ "sessionId": "sftp-1", "op": "mkdir", "path": "/home/user/newdir" }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/sftp/upload",
+        "post",
+        op(
+            "SSH, SFTP & Processes",
+            "sftpUpload",
+            "Tải tệp lên máy qua SFTP",
+            "Gửi dữ liệu base64 lên remotePath.",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["sessionId", "path", "dataBase64"], "properties": { "sessionId": { "type": "string" }, "path": { "type": "string" }, "dataBase64": { "type": "string" } } }),
+                json!({ "sessionId": "sftp-1", "path": "/tmp/a.txt", "dataBase64": "aGVsbG8=" }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/sftp/read",
+        "post",
+        op(
+            "SSH, SFTP & Processes",
+            "sftpRead",
+            "Đọc nhanh nội dung tệp văn bản qua SFTP",
+            "Trả về nội dung text để xem trước.",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["sessionId", "path"], "properties": { "sessionId": { "type": "string" }, "path": { "type": "string" } } }),
+                json!({ "sessionId": "sftp-1", "path": "/tmp/a.txt" }),
+            )),
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/sftp/download/prepare",
+        "post",
+        op(
+            "SSH, SFTP & Processes",
+            "sftpPrepareDownload",
+            "Chuẩn bị tải xuống qua SFTP và trả về download id",
+            "Dùng id gọi GET /api/sftp/download/{id}.",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["sessionId", "path"], "properties": { "sessionId": { "type": "string" }, "path": { "type": "string" } } }),
+                json!({ "sessionId": "sftp-1", "path": "/tmp/a.bin" }),
+            )),
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/sftp/download/{id}",
+        "get",
+        op(
+            "SSH, SFTP & Processes",
+            "sftpDownloadGet",
+            "Tải luồng tệp đã chuẩn bị theo id",
+            "Trả về nhị phân kèm Content-Length.",
+            vec![p_param(
+                "id",
+                "string",
+                "ID tải xuống từ /api/sftp/download/prepare",
+            )],
+            None,
+            binary_ok("application/octet-stream"),
+        ),
+    );
+
+    // --- 10. Docker & Screen ---
+    add_path(
+        &mut paths,
+        "/api/docker/sessions",
+        "get",
+        op(
+            "Docker & Screen",
+            "listDockerSessions",
+            "Danh sách phiên Docker đang mở",
+            "Trả mảng DockerSessionDto.",
+            vec![],
+            None,
+            json_ok_schema(json!({ "type": "array", "items": schema_ref("DockerSessionDto") })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/docker/sessions/open",
+        "post",
+        op(
+            "Docker & Screen",
+            "openDockerSession",
+            "Mở phiên Docker cho một máy SSH",
+            "Tạo hoặc tái sử dụng phiên hiện có.",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["hostId"], "properties": { "hostId": { "type": "integer" } } }),
+                json!({ "hostId": 1 }),
+            )),
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/docker/sessions/scan",
+        "post",
+        op(
+            "Docker & Screen",
+            "scanDockerSession",
+            "Quét lại danh sách container đang chạy",
+            "Cập nhật containers trong session.",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["sessionId"], "properties": { "sessionId": { "type": "string" } } }),
+                json!({ "sessionId": "docker-1" }),
+            )),
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/docker/sessions/action",
+        "post",
+        op(
+            "Docker & Screen",
+            "actionDockerContainers",
+            "Thực hiện stop hoặc restart trên container",
+            "containerIds phải là hex 12-64 ký tự.",
+            vec![],
+            Some(json_body(
+                json!({
+                    "type": "object",
+                    "required": ["sessionId", "action", "containerIds"],
+                    "properties": {
+                        "sessionId": { "type": "string" },
+                        "action": { "type": "string", "enum": ["stop", "restart"] },
+                        "containerIds": { "type": "array", "items": { "type": "string" } }
+                    }
+                }),
+                json!({ "sessionId": "docker-1", "action": "restart", "containerIds": ["a1b2c3d4e5f6"] }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/docker/sessions/close",
+        "post",
+        op(
+            "Docker & Screen",
+            "closeDockerSession",
+            "Đóng phiên Docker",
+            "Dọn ControlMaster và thư mục tạm.",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["sessionId"], "properties": { "sessionId": { "type": "string" } } }),
+                json!({ "sessionId": "docker-1" }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/screen/status",
+        "get",
+        op(
+            "Docker & Screen",
+            "getScreenStatus",
+            "Trạng thái chia sẻ/quay màn hình server",
+            "Trả streaming, starting, height, fps, viewerUrl.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("ScreenStatus")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/screen/toggle",
+        "post",
+        op(
+            "Docker & Screen",
+            "toggleScreenStream",
+            "Bật hoặc tắt chia sẻ màn hình server",
+            "Đảo trạng thái stream màn hình.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("ScreenStatus")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/screen/enable-control",
+        "post",
+        op(
+            "Docker & Screen",
+            "enableScreenControl",
+            "Bật chế độ điều khiển chuột/phím từ xa",
+            "Cấp quyền điều khiển remote control.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("ScreenStatus")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/screen/frame",
+        "get",
+        op(
+            "Docker & Screen",
+            "getScreenFrame",
+            "Long-poll lấy khung hình JPEG mới nhất",
+            "Trả 200 image/jpeg kèm X-Frame-Seq hoặc 204 khi không đổi.",
+            vec![
+                q_param("after", "integer", false, "Số thứ tự frame trước đó"),
+                q_param(
+                    "wait",
+                    "integer",
+                    false,
+                    "Thời gian chờ ms (mặc định 2500, tối đa 10000)",
+                ),
+            ],
+            None,
+            binary_ok("image/jpeg"),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/screen/stream",
+        "get",
+        op(
+            "Docker & Screen",
+            "getScreenMjpegStream",
+            "Luồng MJPEG liên tục (multipart/x-mixed-replace)",
+            "Phát trực tiếp trong trình duyệt hoặc viewer.",
+            vec![],
+            None,
+            binary_ok("multipart/x-mixed-replace"),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/screen/tiles",
+        "get",
+        op(
+            "Docker & Screen",
+            "getScreenTiles",
+            "Lấy danh sách tile vùng thay đổi màn hình",
+            "Phục vụ render màn hình hiệu năng cao.",
+            vec![],
+            None,
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/server/restart",
+        "post",
+        op(
+            "Docker & Screen",
+            "restartServer",
+            "Khởi động lại muop-agent-server",
+            "Kích hoạt restart dịch vụ máy chủ.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/server/shutdown",
+        "post",
+        op(
+            "Docker & Screen",
+            "shutdownServer",
+            "Tắt muop-agent-server",
+            "Dừng tiến trình máy chủ.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+
+    // --- 11. Auth & Setup ---
+    add_path(
+        &mut paths,
+        "/api/agy/auth/status",
+        "get",
+        op(
+            "Auth & Setup",
+            "getAgyAuthStatus",
+            "Trạng thái đăng nhập Antigravity (agy)",
+            "Trả AgyAuthEvent.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("AgyAuthEvent")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/agy/auth/check",
+        "post",
+        op(
+            "Auth & Setup",
+            "checkAgyAuth",
+            "Kiểm tra lại phiên đăng nhập agy",
+            "Xác nhận đăng nhập từ terminal hoặc keychain.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("AgyAuthEvent")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/agy/auth/logout",
+        "post",
+        op(
+            "Auth & Setup",
+            "logoutAgy",
+            "Đăng xuất tài khoản agy",
+            "Gọi RPC AuthLogout của hub.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("AgyAuthEvent")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/agy/auth/login/start",
+        "post",
+        op(
+            "Auth & Setup",
+            "startAgyLogin",
+            "Bắt đầu luồng đăng nhập agy",
+            "Mở phiên đăng nhập và trả loginUrl.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("AgyAuthEvent")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/agy/auth/login/submit",
+        "post",
+        op(
+            "Auth & Setup",
+            "submitAgyLoginCode",
+            "Gửi mã xác thực Google cho agy",
+            "Nhập mã OAuth từ trình duyệt.",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["code"], "properties": { "code": { "type": "string" } } }),
+                json!({ "code": "4/0A..." }),
+            )),
+            json_ok_schema(schema_ref("AgyAuthEvent")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/agy/auth/login/cancel",
+        "post",
+        op(
+            "Auth & Setup",
+            "cancelAgyLogin",
+            "Hủy luồng đăng nhập agy",
+            "Đóng terminal đăng nhập.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("AgyAuthEvent")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/agy/verification/recheck",
+        "post",
+        op(
+            "Auth & Setup",
+            "recheckAgyVerification",
+            "Kiểm tra lại trạng thái xác minh tài khoản agy",
+            "Dùng sau khi người dùng mở link xác minh trên trình duyệt.",
+            vec![],
+            None,
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/claude/auth/status",
+        "get",
+        op(
+            "Auth & Setup",
+            "getClaudeAuthStatus",
+            "Trạng thái đăng nhập Claude Code",
+            "Trả ClaudeAuthResponse.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("ClaudeAuthResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/claude/auth/logout",
+        "post",
+        op(
+            "Auth & Setup",
+            "logoutClaude",
+            "Đăng xuất Claude Code",
+            "Xóa phiên đăng nhập Claude CLI.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("ClaudeAuthResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/claude/auth/login/start",
+        "post",
+        op(
+            "Auth & Setup",
+            "startClaudeLogin",
+            "Bắt đầu đăng nhập Claude Code",
+            "Alias: /api/claude/auth/start.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("ClaudeAuthResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/claude/auth/login/submit",
+        "post",
+        op(
+            "Auth & Setup",
+            "submitClaudeLoginCode",
+            "Gửi mã xác thực Anthropic cho Claude Code",
+            "Alias: /api/claude/auth/submit.",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["code"], "properties": { "code": { "type": "string" } } }),
+                json!({ "code": "code#state" }),
+            )),
+            json_ok_schema(schema_ref("ClaudeAuthResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/claude/auth/login/cancel",
+        "post",
+        op(
+            "Auth & Setup",
+            "cancelClaudeLogin",
+            "Hủy luồng đăng nhập Claude Code",
+            "Alias: /api/claude/auth/cancel.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("ClaudeAuthResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/setup/status",
+        "get",
+        op(
+            "Auth & Setup",
+            "getSetupStatus",
+            "Trạng thái khởi tạo công cụ & workspace",
+            "Trả về tools, completed, workspaceRoot, workspaceReady.",
+            vec![],
+            None,
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/setup/install",
+        "post",
+        op(
+            "Auth & Setup",
+            "installSetupTool",
+            "Cài đặt CLI agy hoặc claude trên server",
+            "tool: agy | claude.",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["tool"], "properties": { "tool": { "type": "string", "enum": ["agy", "claude"] } } }),
+                json!({ "tool": "claude" }),
+            )),
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/setup/select",
+        "post",
+        op(
+            "Auth & Setup",
+            "selectSetupClis",
+            "Lưu danh sách CLI đã chọn",
+            "clis: mảng tên CLI.",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["clis"], "properties": { "clis": { "type": "array", "items": { "type": "string" } } } }),
+                json!({ "clis": ["agy", "claude"] }),
+            )),
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/setup/workspace",
+        "post",
+        op(
+            "Auth & Setup",
+            "setSetupWorkspace",
+            "Đặt thư mục gốc workspace",
+            "Đường dẫn tuyệt đối, tồn tại trên đĩa.",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["path"], "properties": { "path": { "type": "string" } } }),
+                json!({ "path": "/home/john/Documents/muop-ecosystem" }),
+            )),
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/setup/tool-path",
+        "post",
+        op(
+            "Auth & Setup",
+            "setSetupToolPath",
+            "Đặt đường dẫn binary thủ công cho công cụ",
+            "Để rỗng path để dò lại bằng which.",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["tool", "path"], "properties": { "tool": { "type": "string" }, "path": { "type": "string" } } }),
+                json!({ "tool": "agy", "path": "/home/john/.local/bin/agy" }),
+            )),
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/setup/complete",
+        "post",
+        op(
+            "Auth & Setup",
+            "completeSetup",
+            "Đánh dấu hoàn tất wizard khởi tạo",
+            "Yêu cầu workspaceReady = true.",
+            vec![],
+            None,
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/verify/start",
+        "post",
+        op(
+            "Auth & Setup",
+            "startVerifyJob",
+            "Khởi chạy job kiểm tra dự án (MCP verify)",
+            "Chạy build/test/analyze tự động cho projectPath.",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["projectPath"], "properties": { "projectPath": { "type": "string" } } }),
+                json!({ "projectPath": "/path/to/project" }),
+            )),
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/verify/status",
+        "get",
+        op(
+            "Auth & Setup",
+            "getVerifyJobStatus",
+            "Kiểm tra trạng thái job verify theo id",
+            "Trả về log và kết quả của job.",
+            vec![q_param("id", "string", true, "ID job verify")],
+            None,
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/verify/cancel",
+        "post",
+        op(
+            "Auth & Setup",
+            "cancelVerifyJob",
+            "Hủy job verify đang chạy",
+            "Dừng job kiểm tra theo id.",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["id"], "properties": { "id": { "type": "string" } } }),
+                json!({ "id": "verify-1" }),
+            )),
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+
+    // --- 12. Bridge ---
+    add_path(
+        &mut paths,
+        "/api/bridge/status",
+        "get",
+        op(
+            "Bridge",
+            "getBridgeStatus",
+            "Trạng thái cầu nối tới máy A",
+            "Trả url, connected, error.",
+            vec![],
+            None,
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/bridge/peer",
+        "post",
+        op(
+            "Bridge",
+            "setBridgePeer",
+            "Đặt hoặc ngắt địa chỉ máy A trong cầu nối",
+            "Truyền url rỗng để ngắt kết nối.",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["url"], "properties": { "url": { "type": "string" } } }),
+                json!({ "url": "http://192.168.1.10:8787" }),
+            )),
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/bridge/send",
+        "post",
+        op(
+            "Bridge",
+            "bridgeSend",
+            "Gửi prompt tới máy A qua cầu nối",
+            "Tự gắn remoteProject để máy A mount workspace của máy B.",
+            vec![],
+            Some(json_body(
+                schema_ref("ChatSendRequest"),
+                json!({ "prompt": "Chạy kiểm tra trên máy A", "projectPath": "/path/to/project", "conversationId": "", "agentName": "Coordinator", "model": "claude-cli:claude-sonnet-4-5" }),
+            )),
+            json_ok_schema(schema_ref("ChatSendResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/bridge/continue",
+        "post",
+        op(
+            "Bridge",
+            "bridgeContinue",
+            "Chuyển tiếp conversation sang model trên máy A",
+            "Tự chèn ngữ cảnh tóm tắt lần đầu và giữ conversationId cục bộ.",
+            vec![],
+            Some(json_body(
+                schema_ref("ChatSendRequest"),
+                json!({ "conversationId": "conv-local", "prompt": "Làm tiếp bước 2", "projectPath": "/path/to/project", "model": "claude-cli:claude-sonnet-4-5" }),
+            )),
+            json_ok_schema(schema_ref("ChatSendResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/bridge/stop",
+        "post",
+        op(
+            "Bridge",
+            "bridgeStop",
+            "Dừng lượt chạy trên máy A",
+            "Proxy chat:stop sang máy A.",
+            vec![],
+            Some(json_body(
+                schema_ref("ConversationIdRequest"),
+                json!({ "conversationId": "conv-123" }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/bridge/respond",
+        "post",
+        op(
+            "Bridge",
+            "bridgeRespond",
+            "Proxy trả lời tương tác Claude trên máy A",
+            "Tương đương POST /api/claude/respond trên máy A.",
+            vec![],
+            Some(json_body(
+                schema_ref("ClaudeInteractionResponse"),
+                json!({ "conversationId": "conv-123", "toolUseId": "toolu_01", "decision": "approve" }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/bridge/pending",
+        "get",
+        op(
+            "Bridge",
+            "bridgePending",
+            "Proxy lấy tương tác chờ của máy A",
+            "Kiểm tra pending của conversation trên máy A.",
+            vec![q_param("conversationId", "string", true, "ID conversation")],
+            None,
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/bridge/meta",
+        "get",
+        op(
+            "Bridge",
+            "bridgeMeta",
+            "Proxy metadata model từ máy A",
+            "Lấy availableModels, modelLabels, hostname của máy A.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("MetaPayload")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/bridge/quota",
+        "get",
+        op(
+            "Bridge",
+            "bridgeQuota",
+            "Proxy quota của máy A theo provider",
+            "provider: agy | claude.",
+            vec![q_param("provider", "string", true, "agy hoặc claude")],
+            None,
+            json_ok_schema(schema_ref("QuotaReport")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/bridge/sessions",
+        "get",
+        op(
+            "Bridge",
+            "bridgeSessions",
+            "Proxy danh sách conversation trên máy A",
+            "Trả về sessions summary của máy A.",
+            vec![],
+            None,
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/bridge/session",
+        "get",
+        op(
+            "Bridge",
+            "bridgeSession",
+            "Proxy chi tiết conversation từ máy A",
+            "Trả về ConversationSession từ máy A.",
+            vec![q_param("id", "string", true, "ID conversation")],
+            None,
+            json_ok_schema(schema_ref("ConversationSession")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/bridge/attachment",
+        "get",
+        op(
+            "Bridge",
+            "bridgeAttachment",
+            "Proxy ảnh đính kèm của máy A",
+            "Truyền path hoặc cid + uuid + i.",
+            vec![
+                q_param("path", "string", false, "Đường dẫn ảnh (agy)"),
+                q_param("cid", "string", false, "Session ID (Claude)"),
+                q_param("uuid", "string", false, "UUID bước user"),
+                q_param("i", "integer", false, "Chỉ số ảnh"),
+            ],
+            None,
+            binary_ok("image/*"),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/bridge/fsmount",
+        "get",
+        op(
+            "Bridge",
+            "bridgeFsmountList",
+            "Danh sách mount FUSE trên máy A",
+            "Proxy danh sách mount từ máy peer.",
+            vec![],
+            None,
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/bridge/fsmount/mount",
+        "post",
+        op(
+            "Bridge",
+            "bridgeFsmountMount",
+            "Mount workspace về máy A qua bridge",
+            "Yêu cầu máy A mount thư mục project.",
+            vec![],
+            Some(json_body(
+                schema_ref("RemoteProject"),
+                json!({ "urls": ["http://192.168.1.20:8787"], "projectPath": "/path/to/proj", "originHost": "host-b" }),
+            )),
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/bridge/fsmount/unmount",
+        "post",
+        op(
+            "Bridge",
+            "bridgeFsmountUnmount",
+            "Gỡ mount trên máy A qua bridge",
+            "Gỡ điểm mount theo mountPoint.",
+            vec![],
+            Some(json_body(
+                json!({ "type": "object", "required": ["mountPoint"], "properties": { "mountPoint": { "type": "string" } } }),
+                json!({ "mountPoint": "/path/to/mount" }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+
+    json!({
+        "openapi": "3.0.3",
+        "info": {
+            "title": "Mướp Agent Server API",
+            "version": env!("CARGO_PKG_VERSION"),
+            "description": "REST API (JSON camelCase, tối đa 64MB body, CORS mở trong LAN) và giao thức Socket.IO v4 thời gian thực của Mướp Agent Monitor.",
+            "contact": {
+                "name": "muop-agent"
+            }
+        },
+        "servers": servers,
+        "tags": [
+            { "name": "Meta & Health", "description": "Kiểm tra kết nối, metadata, streams và quota model" },
+            { "name": "Sessions & History", "description": "Danh sách, chi tiết, phân trang và model của conversation" },
+            { "name": "Chat & Scheduling", "description": "Gửi/dừng lượt chat, hẹn giờ, tự gửi lại và chế độ quyền" },
+            { "name": "Projects & Trash", "description": "Quản lý project, agent/extension, MCP tools và Thùng rác" },
+            { "name": "Git", "description": "Lịch sử commit, trạng thái thay đổi và git push" },
+            { "name": "Plans & Interactions", "description": "Duyệt kế hoạch (Plan) và trả lời câu hỏi AI" },
+            { "name": "Files & FS Ops", "description": "Đọc/ghi tệp trong workspace và FUSE mount" },
+            { "name": "LSP & Code", "description": "Go to definition, references, hover, symbols và semantic tokens" },
+            { "name": "SSH, SFTP & Processes", "description": "Quản lý máy SSH, SFTP và tiến trình CPU/RAM" },
+            { "name": "Docker & Screen", "description": "Quản lý container Docker qua SSH và luồng chia sẻ màn hình" },
+            { "name": "Auth & Setup", "description": "Đăng nhập agy/Claude, wizard khởi tạo và job verify" },
+            { "name": "Bridge", "description": "Cầu nối điều khiển giữa máy B và máy A" }
+        ],
+        "paths": Value::Object(paths),
+        "components": {
+            "schemas": build_schemas()
+        },
+        "x-socketio-events": {
+            "namespace": "/",
+            "transport": "websocket",
+            "clientToServer": [
+                { "event": "request-sessions", "payload": null, "ack": "Phát sessions:list" },
+                { "event": "request-meta", "payload": null, "ack": "Phát meta:update" },
+                { "event": "request-streams", "payload": null, "ack": "Phát streams:update" },
+                { "event": "chat:send", "payload": "ChatSendRequest", "ack": "ChatSendResponse" },
+                { "event": "chat:stop", "payload": "{ conversationId }", "ack": "{ ok, stopped }" },
+                { "event": "join-conversation", "payload": "{ conversationId }", "ack": "Phát joined-conversation, vào room conv:<id>" },
+                { "event": "leave-conversation", "payload": "{ conversationId }", "ack": "Rời room" },
+                { "event": "ssh:open", "payload": "{ hostId, cols, rows }", "ack": "{ ok, sessionId, error }" },
+                { "event": "ssh:attach", "payload": "{ sessionId }", "ack": "{ ok, sessionId, hostName, buffer }" },
+                { "event": "docker:logs:open", "payload": "{ sessionId, containerId, tail }", "ack": "{ ok, streamId, error }" },
+                { "event": "explore:watch", "payload": "{ path }", "ack": "{ ok, room, error }" }
+            ],
+            "serverToClient": [
+                { "event": "sessions:list", "payload": "{ sessions: [SessionSummary] }" },
+                { "event": "meta:update", "payload": "MetaPayload" },
+                { "event": "streams:update", "payload": "{ activeStreams }" },
+                { "event": "chat:stream", "payload": "ChatTurnStreamState" },
+                { "event": "session:update", "payload": "ConversationSession" },
+                { "event": "session:removed", "payload": "{ id }" },
+                { "event": "quotas:update", "payload": "QuotaSnapshot" },
+                { "event": "schedule:update", "payload": "[ScheduledSendDto]" },
+                { "event": "retry:update", "payload": "[PendingRetryDto]" },
+                { "event": "retry:decision:update", "payload": "[RetryDecisionDto]" },
+                { "event": "screen:status", "payload": "ScreenStatus" }
+            ]
+        }
+    })
+}
+
+fn add_path(paths: &mut Map<String, Value>, path: &str, method: &str, operation: Value) {
+    let entry = paths
+        .entry(path.to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Value::Object(map) = entry {
+        map.insert(method.to_string(), operation);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn op(
+    tag: &str,
+    operation_id: &str,
+    summary: &str,
+    description: &str,
+    parameters: Vec<Value>,
+    request_body: Option<Value>,
+    ok_response: Value,
+) -> Value {
+    let mut map = Map::new();
+    map.insert("tags".into(), json!([tag]));
+    map.insert("operationId".into(), json!(operation_id));
+    map.insert("summary".into(), json!(summary));
+    map.insert("description".into(), json!(description));
+    if !parameters.is_empty() {
+        map.insert("parameters".into(), Value::Array(parameters));
+    }
+    if let Some(body) = request_body {
+        map.insert("requestBody".into(), body);
+    }
+    map.insert(
+        "responses".into(),
+        json!({
+            "200": ok_response,
+            "400": {
+                "description": "Yêu cầu không hợp lệ",
+                "content": { "application/json": { "schema": schema_ref("ErrorResponse") } }
+            }
+        }),
+    );
+    Value::Object(map)
+}
+
+fn q_param(name: &str, typ: &str, required: bool, description: &str) -> Value {
+    json!({
+        "name": name,
+        "in": "query",
+        "required": required,
+        "description": description,
+        "schema": { "type": typ }
+    })
+}
+
+fn p_param(name: &str, typ: &str, description: &str) -> Value {
+    json!({
+        "name": name,
+        "in": "path",
+        "required": true,
+        "description": description,
+        "schema": { "type": typ }
+    })
+}
+
+fn json_body(schema: Value, example: Value) -> Value {
+    json!({
+        "required": true,
+        "content": {
+            "application/json": {
+                "schema": schema,
+                "example": example
+            }
+        }
+    })
+}
+
+fn json_ok_schema(schema: Value) -> Value {
+    json!({
+        "description": "Thành công",
+        "content": {
+            "application/json": {
+                "schema": schema
+            }
+        }
+    })
+}
+
+fn binary_ok(mime: &str) -> Value {
+    json!({
+        "description": "Dữ liệu nhị phân / luồng",
+        "content": {
+            mime: {
+                "schema": { "type": "string", "format": "binary" }
+            }
+        }
+    })
+}
+
+fn schema_ref(name: &str) -> Value {
+    json!({ "$ref": format!("#/components/schemas/{name}") })
+}
+
+fn build_schemas() -> Value {
+    let mut s = Map::new();
+    let mut put = |name: &str, schema: Value| {
+        s.insert(name.to_string(), schema);
+    };
+
+    put(
+        "OkResponse",
+        json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "error": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "ErrorResponse",
+        json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean", "example": false },
+                "error": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "ConversationIdRequest",
+        json!({
+            "type": "object",
+            "required": ["conversationId"],
+            "properties": {
+                "conversationId": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "PingResponse",
+        json!({
+            "type": "object",
+            "properties": {
+                "status": { "type": "string", "example": "ok" },
+                "app": { "type": "string" },
+                "engine": { "type": "string" },
+                "hostname": { "type": "string" },
+                "ips": { "type": "array", "items": { "type": "string" } },
+                "port": { "type": "integer" },
+                "timestamp": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    put(
+        "MetaPayload",
+        json!({
+            "type": "object",
+            "properties": {
+                "projects": { "type": "array", "items": { "type": "object" } },
+                "availableModels": { "type": "array", "items": { "type": "string" } },
+                "effortLevels": { "type": "array", "items": { "type": "string" } },
+                "modelLabels": { "type": "object", "additionalProperties": { "type": "string" } },
+                "modelContextLimits": { "type": "object", "additionalProperties": { "type": "integer" } },
+                "hostname": { "type": "string" },
+                "lanIps": { "type": "array", "items": { "type": "string" } },
+                "port": { "type": "integer" },
+                "timestamp": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "QuotaBucket",
+        json!({
+            "type": "object",
+            "properties": {
+                "bucketId": { "type": "string" },
+                "displayName": { "type": "string" },
+                "remainingPercent": { "type": "number" },
+                "resetTime": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "QuotaGroup",
+        json!({
+            "type": "object",
+            "properties": {
+                "displayName": { "type": "string" },
+                "description": { "type": "string" },
+                "buckets": { "type": "array", "items": schema_ref("QuotaBucket") }
+            }
+        }),
+    );
+    put(
+        "QuotaReport",
+        json!({
+            "type": "object",
+            "properties": {
+                "provider": { "type": "string" },
+                "groups": { "type": "array", "items": schema_ref("QuotaGroup") },
+                "error": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "QuotaSnapshot",
+        json!({
+            "type": "object",
+            "properties": {
+                "agy": schema_ref("QuotaReport"),
+                "claude": schema_ref("QuotaReport")
+            }
+        }),
+    );
+    put(
+        "SessionSummary",
+        json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "title": { "type": "string" },
+                "projectName": { "type": "string" },
+                "projectPath": { "type": "string" },
+                "status": { "type": "string" },
+                "source": { "type": "string" },
+                "updatedAt": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "AgentStep",
+        json!({
+            "type": "object",
+            "properties": {
+                "stepIndex": { "type": "integer" },
+                "type": { "type": "string" },
+                "status": { "type": "string" },
+                "content": { "type": "string" },
+                "thinking": { "type": "string" },
+                "agentName": { "type": "string" },
+                "inputTokens": { "type": "integer" },
+                "outputTokens": { "type": "integer" }
+            }
+        }),
+    );
+    put(
+        "ConversationSession",
+        json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "title": { "type": "string" },
+                "status": { "type": "string" },
+                "projectPath": { "type": "string" },
+                "selectedModel": { "type": "string" },
+                "contextTokens": { "type": "integer" },
+                "steps": { "type": "array", "items": schema_ref("AgentStep") }
+            }
+        }),
+    );
+    put(
+        "SessionStepsPageResponse",
+        json!({
+            "type": "object",
+            "properties": {
+                "sessionId": { "type": "string" },
+                "steps": { "type": "array", "items": schema_ref("AgentStep") },
+                "hasMore": { "type": "boolean" },
+                "earliestStepIndex": { "type": "integer" },
+                "totalSteps": { "type": "integer" }
+            }
+        }),
+    );
+    put(
+        "SessionShareResponse",
+        json!({
+            "type": "object",
+            "properties": {
+                "sessionId": { "type": "string" },
+                "fromStep": { "type": "integer" },
+                "page": { "type": "integer" },
+                "pageSize": { "type": "integer" },
+                "totalPages": { "type": "integer" },
+                "hasMore": { "type": "boolean" },
+                "steps": { "type": "array", "items": schema_ref("AgentStep") }
+            }
+        }),
+    );
+    put(
+        "ChatTurnStreamState",
+        json!({
+            "type": "object",
+            "properties": {
+                "conversationId": { "type": "string" },
+                "projectPath": { "type": "string" },
+                "streamingText": { "type": "string" },
+                "thinkingText": { "type": "string" },
+                "isRunning": { "type": "boolean" },
+                "error": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "ChatImageAttachment",
+        json!({
+            "type": "object",
+            "required": ["name", "mimeType", "dataBase64"],
+            "properties": {
+                "name": { "type": "string" },
+                "mimeType": { "type": "string" },
+                "dataBase64": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "RemoteProject",
+        json!({
+            "type": "object",
+            "required": ["urls", "projectPath", "originHost"],
+            "properties": {
+                "urls": { "type": "array", "items": { "type": "string" } },
+                "projectPath": { "type": "string" },
+                "originHost": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "ChatSendRequest",
+        json!({
+            "type": "object",
+            "required": ["prompt"],
+            "properties": {
+                "prompt": { "type": "string" },
+                "projectPath": { "type": "string" },
+                "conversationId": { "type": "string" },
+                "agentName": { "type": "string" },
+                "model": { "type": "string" },
+                "images": { "type": "array", "items": schema_ref("ChatImageAttachment") },
+                "remoteProject": schema_ref("RemoteProject")
+            }
+        }),
+    );
+    put(
+        "ChatSendResponse",
+        json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "conversationId": { "type": "string" },
+                "projectPath": { "type": "string" },
+                "source": { "type": "string" },
+                "error": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "ChatPermissionRequest",
+        json!({
+            "type": "object",
+            "required": ["conversationId", "requestId", "behavior"],
+            "properties": {
+                "conversationId": { "type": "string" },
+                "requestId": { "type": "string" },
+                "behavior": { "type": "string", "enum": ["allow", "deny"] },
+                "message": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "PermissionModeResponse",
+        json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "provider": { "type": "string" },
+                "mode": { "type": "string" },
+                "editable": { "type": "boolean" },
+                "error": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "ChatScheduleRequest",
+        json!({
+            "type": "object",
+            "required": ["conversationId", "prompt", "delaySeconds"],
+            "properties": {
+                "conversationId": { "type": "string" },
+                "projectPath": { "type": "string" },
+                "model": { "type": "string" },
+                "agentName": { "type": "string" },
+                "prompt": { "type": "string" },
+                "delaySeconds": { "type": "integer", "minimum": 1, "maximum": 604800 }
+            }
+        }),
+    );
+    put(
+        "RetryConfigDto",
+        json!({
+            "type": "object",
+            "required": ["conversationId"],
+            "properties": {
+                "conversationId": { "type": "string" },
+                "enabled": { "type": "boolean" },
+                "prompt": { "type": "string" },
+                "maxAttempts": { "type": "integer" },
+                "intervalMinutes": { "type": "integer" },
+                "useQuotaReset": { "type": "boolean" }
+            }
+        }),
+    );
+    put(
+        "CreateProjectRequest",
+        json!({
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": { "type": "string" },
+                "template": { "type": "string" },
+                "description": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "ProjectAgentsResponse",
+        json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "projectPath": { "type": "string" },
+                "projectName": { "type": "string" },
+                "availableAgents": { "type": "array", "items": { "type": "string" } },
+                "customAgents": { "type": "array", "items": { "type": "object" } },
+                "skills": { "type": "array", "items": { "type": "object" } },
+                "rules": { "type": "array", "items": { "type": "object" } },
+                "error": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "TrashActionRequest",
+        json!({
+            "type": "object",
+            "required": ["kind", "id"],
+            "properties": {
+                "kind": { "type": "string", "enum": ["conversation", "project"] },
+                "id": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "TrashListResponse",
+        json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "conversations": { "type": "array", "items": { "type": "object" } },
+                "projects": { "type": "array", "items": { "type": "object" } }
+            }
+        }),
+    );
+    put(
+        "GitHistoryResponse",
+        json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "projectPath": { "type": "string" },
+                "currentBranch": { "type": "string" },
+                "branches": { "type": "array", "items": { "type": "string" } },
+                "totalCommits": { "type": "integer" },
+                "commits": { "type": "array", "items": { "type": "object" } },
+                "error": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "GitStatusResponse",
+        json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "isRepo": { "type": "boolean" },
+                "kinds": { "type": "object", "additionalProperties": { "type": "string" } },
+                "truncated": { "type": "boolean" },
+                "error": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "PlanActionRequest",
+        json!({
+            "type": "object",
+            "required": ["conversationId", "action"],
+            "properties": {
+                "conversationId": { "type": "string" },
+                "fileName": { "type": "string" },
+                "action": { "type": "string", "enum": ["approve", "reject", "cancel"] },
+                "feedback": { "type": "string" },
+                "model": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "ClaudeInteractionResponse",
+        json!({
+            "type": "object",
+            "required": ["conversationId", "toolUseId"],
+            "properties": {
+                "conversationId": { "type": "string" },
+                "toolUseId": { "type": "string" },
+                "projectPath": { "type": "string" },
+                "model": { "type": "string" },
+                "decision": { "type": "string", "enum": ["approve", "cancel", "feedback"] },
+                "feedback": { "type": "string" },
+                "answers": { "type": "array", "items": { "type": "object" } }
+            }
+        }),
+    );
+    put(
+        "FsStatResponse",
+        json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "path": { "type": "string" },
+                "name": { "type": "string" },
+                "isDir": { "type": "boolean" },
+                "size": { "type": "integer" },
+                "mtime": { "type": "integer" },
+                "mode": { "type": "integer" }
+            }
+        }),
+    );
+    put(
+        "CodePositionRequest",
+        json!({
+            "type": "object",
+            "required": ["path", "line", "character"],
+            "properties": {
+                "path": { "type": "string" },
+                "line": { "type": "integer" },
+                "character": { "type": "integer" }
+            }
+        }),
+    );
+    put(
+        "SshHostDto",
+        json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "integer" },
+                "name": { "type": "string" },
+                "host": { "type": "string" },
+                "port": { "type": "integer" },
+                "username": { "type": "string" },
+                "authType": { "type": "string" },
+                "builtin": { "type": "boolean" }
+            }
+        }),
+    );
+    put(
+        "SshHostSaveRequest",
+        json!({
+            "type": "object",
+            "required": ["name", "host", "username", "authType"],
+            "properties": {
+                "id": { "type": "integer" },
+                "name": { "type": "string" },
+                "host": { "type": "string" },
+                "port": { "type": "integer" },
+                "username": { "type": "string" },
+                "authType": { "type": "string", "enum": ["password", "key", "local"] },
+                "password": { "type": "string" },
+                "privateKey": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "SshExecRequest",
+        json!({
+            "type": "object",
+            "required": ["hostId", "command"],
+            "properties": {
+                "hostId": { "type": "integer" },
+                "command": { "type": "string" },
+                "timeoutSecs": { "type": "integer" },
+                "password": { "type": "string" },
+                "savePassword": { "type": "boolean" }
+            }
+        }),
+    );
+    put(
+        "SshExecResponse",
+        json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "exitCode": { "type": "integer" },
+                "stdout": { "type": "string" },
+                "stderr": { "type": "string" },
+                "error": { "type": "string" },
+                "needsPassword": { "type": "boolean" },
+                "passwordKind": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "DockerSessionDto",
+        json!({
+            "type": "object",
+            "properties": {
+                "sessionId": { "type": "string" },
+                "hostId": { "type": "integer" },
+                "hostName": { "type": "string" },
+                "connected": { "type": "boolean" },
+                "containers": { "type": "array", "items": { "type": "object" } }
+            }
+        }),
+    );
+    put(
+        "ScreenStatus",
+        json!({
+            "type": "object",
+            "properties": {
+                "streaming": { "type": "boolean" },
+                "starting": { "type": "boolean" },
+                "error": { "type": "string" },
+                "height": { "type": "integer" },
+                "fps": { "type": "integer" },
+                "viewerUrl": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "AgyAuthEvent",
+        json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "phase": { "type": "string" },
+                "loggedIn": { "type": "boolean" },
+                "loginUrl": { "type": "string" },
+                "error": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "ClaudeAuthResponse",
+        json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "loggedIn": { "type": "boolean" },
+                "email": { "type": "string" },
+                "subscriptionType": { "type": "string" },
+                "loginUrl": { "type": "string" },
+                "error": { "type": "string" }
+            }
+        }),
+    );
+
+    Value::Object(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect_refs(val: &Value, out: &mut Vec<String>) {
+        match val {
+            Value::Object(map) => {
+                if let Some(Value::String(r)) = map.get("$ref") {
+                    out.push(r.clone());
+                }
+                for v in map.values() {
+                    collect_refs(v, out);
+                }
+            }
+            Value::Array(arr) => {
+                for v in arr {
+                    collect_refs(v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn openapi_spec_is_valid_and_all_refs_resolve() {
+        let spec = build_openapi_spec(Some("127.0.0.1:8787"));
+        assert_eq!(spec.get("openapi").and_then(Value::as_str), Some("3.0.3"));
+
+        let paths = spec.get("paths").and_then(Value::as_object).unwrap();
+        assert!(paths.len() >= 80, "Thiếu route: chỉ có {}", paths.len());
+        for path in paths.keys() {
+            assert!(path.starts_with('/'), "Path không bắt đầu bằng /: {path}");
+        }
+
+        let schemas = spec
+            .pointer("/components/schemas")
+            .and_then(Value::as_object)
+            .unwrap();
+        let mut refs = Vec::new();
+        collect_refs(&spec, &mut refs);
+        assert!(!refs.is_empty());
+        for r in refs {
+            let name = r
+                .strip_prefix("#/components/schemas/")
+                .expect("Ref phải trỏ vào #/components/schemas/");
+            assert!(schemas.contains_key(name), "Thiếu schema cho $ref: {r}");
+        }
+    }
+}

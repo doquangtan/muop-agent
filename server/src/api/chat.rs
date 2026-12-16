@@ -301,6 +301,147 @@ pub async fn handle_chat_retry_config_save(
     (StatusCode::OK, Json(json!({"ok": true, "config": cfg})))
 }
 
+/// Trả lời yêu cầu quyền dùng tool của Claude (`can_use_tool`): `behavior` là `allow` hoặc `deny`
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatPermissionRequest {
+    pub conversation_id: String,
+    pub request_id: String,
+    pub behavior: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+pub async fn handle_chat_permission(
+    State(state): State<AppState>,
+    Json(req): Json<ChatPermissionRequest>,
+) -> impl IntoResponse {
+    let allow = match req.behavior.trim() {
+        "allow" => true,
+        "deny" => false,
+        _ => {
+            return Json(json!({"ok": false, "error": "behavior phải là allow hoặc deny"}));
+        }
+    };
+    let reason = if req.message.trim().is_empty() {
+        "Người dùng không cho phép dùng tool này."
+    } else {
+        req.message.trim()
+    };
+    match crate::chat::answer_claude_permission(
+        &state,
+        req.conversation_id.trim(),
+        req.request_id.trim(),
+        allow,
+        reason,
+    )
+    .await
+    {
+        Ok(()) => Json(json!({"ok": true, "error": ""})),
+        Err(error) => Json(json!({"ok": false, "error": error})),
+    }
+}
+
+/// Chế độ quyền theo provider: `claude` (lưu trên máy chủ, đổi được) hoặc `agy` (preset toàn cục của hub,
+/// chỉ đọc ở đây: đổi nó ảnh hưởng cả Antigravity IDE)
+#[derive(Debug, serde::Deserialize)]
+pub struct PermissionModeQuery {
+    #[serde(default)]
+    pub provider: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionModeRequest {
+    pub provider: String,
+    pub mode: String,
+}
+
+pub async fn handle_permission_mode_get(Query(q): Query<PermissionModeQuery>) -> impl IntoResponse {
+    match q.provider.trim() {
+        "claude" => {
+            let mode = if crate::chat::claude_full_access() {
+                crate::chat::CLAUDE_PERMISSION_FULL
+            } else {
+                crate::chat::CLAUDE_PERMISSION_ASK
+            };
+            Json(
+                json!({"ok": true, "provider": "claude", "mode": mode, "editable": true, "error": ""}),
+            )
+        }
+        "agy" => {
+            let hub = crate::agy_account::hub_client();
+            let reply = tokio::task::spawn_blocking(move || {
+                hub.ok_or_else(|| "Chưa đăng nhập agy hoặc hub chưa chạy".to_string())
+                    .and_then(|c| {
+                        c.call(
+                            "GetPermissionSettings",
+                            &json!({}),
+                            std::time::Duration::from_secs(10),
+                        )
+                    })
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            match reply {
+                Ok(v) => {
+                    let preset = v
+                        .get("globalPreset")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("AGENT_PERMISSION_PRESET_UNSPECIFIED")
+                        .to_string();
+                    let mode = if crate::chat::agy_preset_is_full(&preset) {
+                        crate::chat::CLAUDE_PERMISSION_FULL
+                    } else {
+                        crate::chat::CLAUDE_PERMISSION_ASK
+                    };
+                    Json(
+                        json!({"ok": true, "provider": "agy", "mode": mode, "preset": preset, "editable": true, "error": ""}),
+                    )
+                }
+                Err(error) => Json(
+                    json!({"ok": false, "provider": "agy", "mode": "", "editable": false, "error": error}),
+                ),
+            }
+        }
+        _ => Json(json!({"ok": false, "error": "provider phải là claude hoặc agy"})),
+    }
+}
+
+pub async fn handle_permission_mode_set(
+    Json(req): Json<PermissionModeRequest>,
+) -> impl IntoResponse {
+    let full = match req.mode.trim() {
+        crate::chat::CLAUDE_PERMISSION_FULL => true,
+        crate::chat::CLAUDE_PERMISSION_ASK => false,
+        _ => {
+            return Json(json!({"ok": false, "error": "mode phải là ask hoặc full"}));
+        }
+    };
+    let provider = req.provider.trim().to_string();
+    let mode = if full {
+        crate::chat::CLAUDE_PERMISSION_FULL
+    } else {
+        crate::chat::CLAUDE_PERMISSION_ASK
+    };
+    match provider.as_str() {
+        "claude" => {
+            if !crate::chat::set_claude_full_access(full) {
+                return Json(json!({"ok": false, "error": "Không lưu được chế độ quyền"}));
+            }
+            Json(json!({"ok": true, "provider": "claude", "mode": mode, "error": ""}))
+        }
+        // Quyền agy là preset toàn cục của hub: đặt trên hub đang chạy (dùng chung với Antigravity IDE)
+        "agy" => match tokio::task::spawn_blocking(move || crate::chat::agy_set_preset(full)).await
+        {
+            Ok(Ok(())) => Json(json!({"ok": true, "provider": "agy", "mode": mode, "error": ""})),
+            Ok(Err(error)) => Json(json!({"ok": false, "provider": "agy", "error": error})),
+            Err(e) => Json(json!({"ok": false, "provider": "agy", "error": e.to_string()})),
+        },
+        _ => Json(json!({"ok": false, "error": "provider phải là claude hoặc agy"})),
+    }
+}
+
 pub async fn handle_chat_stop(
     State(state): State<AppState>,
     Json(req): Json<ChatStopRequest>,

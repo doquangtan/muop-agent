@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:muop_agent/core/config/server_config.dart';
 import 'package:muop_agent/core/network/rest_client.dart';
+import 'package:muop_agent/core/network/server_action.dart';
 import 'package:muop_agent/core/network/socket_gateway.dart';
 import 'package:muop_agent/features/projects/domain/project_entities.dart';
 import 'package:muop_agent/features/projects/domain/projects_repository.dart';
@@ -21,9 +22,13 @@ class ProjectsRepositoryImpl implements ProjectsRepository {
         }
         if (list != null) {
           final projects = list
-              .map((item) => ProjectWorkspace.fromJson(item is Map<String, dynamic>
-                  ? item
-                  : Map<String, dynamic>.from(item as Map)))
+              .map(
+                (item) => ProjectWorkspace.fromJson(
+                  item is Map<String, dynamic>
+                      ? item
+                      : Map<String, dynamic>.from(item as Map),
+                ),
+              )
               .toList();
           _projectsUpdateController.add(projects);
         }
@@ -69,6 +74,19 @@ class ProjectsRepositoryImpl implements ProjectsRepository {
     }
   }
 
+  /// Xóa (ẩn) project trên máy chủ (`/api/project/delete`)
+  @override
+  Future<ServerActionResult> deleteProject({
+    required String address,
+    required String name,
+  }) {
+    return postServerAction(
+      Uri.parse('${normalizeBaseUrl(address)}/api/project/delete'),
+      {'name': name},
+      failureMessage: 'Không xóa được project',
+    );
+  }
+
   /// Lấy thông tin agents và skills của dự án (`/api/project/agents`)
   @override
   Future<ProjectAgentsResponse?> fetchProjectAgents({
@@ -85,10 +103,14 @@ class ProjectsRepositoryImpl implements ProjectsRepository {
       if (projectName != null && projectName.trim().isNotEmpty) {
         queryParams['name'] = projectName.trim();
       }
-      final uri = Uri.parse('$baseUrl/api/project/agents').replace(
-        queryParameters: queryParams.isNotEmpty ? queryParams : null,
+      final uri = Uri.parse(
+        '$baseUrl/api/project/agents',
+      ).replace(queryParameters: queryParams.isNotEmpty ? queryParams : null);
+      final reply = await httpRequest(
+        'GET',
+        uri,
+        timeout: const Duration(seconds: 6),
       );
-      final reply = await httpRequest('GET', uri, timeout: const Duration(seconds: 6));
       if (reply.status == 200) {
         final map = jsonDecode(reply.text) as Map<String, dynamic>;
         return ProjectAgentsResponse.fromJson(map);
@@ -101,11 +123,17 @@ class ProjectsRepositoryImpl implements ProjectsRepository {
 
   /// Tool MCP của máy chủ (`/api/mcp/tools`), cùng dạng `CustomAgentSpec` (kind `mcp`)
   @override
-  Future<List<CustomAgentSpec>?> fetchMcpTools({required String address}) async {
+  Future<List<CustomAgentSpec>?> fetchMcpTools({
+    required String address,
+  }) async {
     final baseUrl = normalizeBaseUrl(address);
     try {
       final uri = Uri.parse('$baseUrl/api/mcp/tools');
-      final reply = await httpRequest('GET', uri, timeout: const Duration(seconds: 6));
+      final reply = await httpRequest(
+        'GET',
+        uri,
+        timeout: const Duration(seconds: 6),
+      );
       if (reply.status == 200) {
         final map = jsonDecode(reply.text) as Map<String, dynamic>;
         final raw = map['items'];
@@ -133,10 +161,14 @@ class ProjectsRepositoryImpl implements ProjectsRepository {
       if (projectPath != null && projectPath.trim().isNotEmpty) {
         queryParams['path'] = projectPath.trim();
       }
-      final uri = Uri.parse('$baseUrl/api/claude/extensions').replace(
-        queryParameters: queryParams.isNotEmpty ? queryParams : null,
+      final uri = Uri.parse(
+        '$baseUrl/api/claude/extensions',
+      ).replace(queryParameters: queryParams.isNotEmpty ? queryParams : null);
+      final reply = await httpRequest(
+        'GET',
+        uri,
+        timeout: const Duration(seconds: 6),
       );
-      final reply = await httpRequest('GET', uri, timeout: const Duration(seconds: 6));
       if (reply.status == 200) {
         final map = jsonDecode(reply.text) as Map<String, dynamic>;
         final raw = map['items'];
@@ -164,10 +196,7 @@ class ProjectsRepositoryImpl implements ProjectsRepository {
       final reply = await httpRequest(
         'POST',
         Uri.parse('$baseUrl/api/git/push'),
-        json: {
-          'projectPath': projectPath.trim(),
-          'branch': branch.trim(),
-        },
+        json: {'projectPath': projectPath.trim(), 'branch': branch.trim()},
         timeout: const Duration(seconds: 35),
       );
       final map = jsonDecode(reply.text) as Map<String, dynamic>;
@@ -199,7 +228,11 @@ class ProjectsRepositoryImpl implements ProjectsRepository {
           'limit': limit.toString(),
         },
       );
-      final reply = await httpRequest('GET', uri, timeout: const Duration(seconds: 12));
+      final reply = await httpRequest(
+        'GET',
+        uri,
+        timeout: const Duration(seconds: 12),
+      );
       final map = jsonDecode(reply.text) as Map<String, dynamic>;
       return GitHistoryResponse.fromJson(map);
     } catch (e) {
@@ -231,7 +264,11 @@ class ProjectsRepositoryImpl implements ProjectsRepository {
           'hash': hash.trim(),
         },
       );
-      final reply = await httpRequest('GET', uri, timeout: const Duration(seconds: 15));
+      final reply = await httpRequest(
+        'GET',
+        uri,
+        timeout: const Duration(seconds: 15),
+      );
       final map = jsonDecode(reply.text) as Map<String, dynamic>;
       return GitCommitDetailResponse.fromJson(map);
     } catch (e) {

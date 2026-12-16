@@ -102,6 +102,8 @@ mod unfinished_turn_tests {
                 thinking_tokens: 0,
                 awaiting_answer: false,
                 verification_url: String::new(),
+                permission_request: None,
+                background_tasks: Vec::new(),
             },
         );
         m

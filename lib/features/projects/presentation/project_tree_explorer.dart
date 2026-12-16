@@ -1,4 +1,5 @@
 import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
@@ -44,6 +45,7 @@ class ProjectTreeExplorer extends StatefulWidget {
   final String rootPath;
   final String? selectedFilePath;
   final ValueChanged<String> onOpenFile;
+
   /// Thay đổi do agent ghi trong conversation (đường dẫn tuyệt đối). Chỉ dùng khi project không phải git repo.
   final Map<String, ExplorerChangeStatus> fileStatuses;
   final VoidCallback? onCollapse;
@@ -57,13 +59,16 @@ class _ProjectTreeExplorerState extends State<ProjectTreeExplorer> {
   bool _loadingRoot = false;
   String? _rootError;
   bool _showHidden = false;
+
   /// Các thư mục đang mở, để giữ lại khi làm mới hoặc đổi chế độ hiện file ẩn
   final Set<String> _expandedPaths = {};
+
   /// Trạng thái theo git (so với HEAD). Chỉ dùng khi project là git repository.
   Map<String, ExplorerChangeStatus> _gitStatuses = {};
   bool _gitLoaded = false;
   bool _isGitRepo = false;
   int _gitRequest = 0;
+
   /// Thư mục explorer đang đăng ký theo dõi trên server (gốc và các thư mục đang mở)
   final Set<String> _watching = {};
   StreamSubscription<String>? _changedSub;
@@ -94,7 +99,10 @@ class _ProjectTreeExplorerState extends State<ProjectTreeExplorer> {
       _releaseAllWatches();
       _expandedPaths.clear();
       _loadRoot();
-    } else if (_agentStatusChanged(oldWidget.fileStatuses, widget.fileStatuses)) {
+    } else if (_agentStatusChanged(
+      oldWidget.fileStatuses,
+      widget.fileStatuses,
+    )) {
       // Agent vừa sửa file: cập nhật lại màu theo git
       _loadGitStatus();
     }
@@ -185,7 +193,9 @@ class _ProjectTreeExplorerState extends State<ProjectTreeExplorer> {
       if (node == null || !node.expanded || node.loading) return;
       final fresh = await _fetchChildren(path, node.depth + 1);
       if (!mounted) return;
-      setState(() => node.children = _mergeNodes(node.children ?? const [], fresh));
+      setState(
+        () => node.children = _mergeNodes(node.children ?? const [], fresh),
+      );
     } catch (_) {
       // Lỗi đọc tạm thời: giữ danh sách hiện tại, lần thay đổi sau sẽ nạp lại
     }
@@ -226,11 +236,11 @@ class _ProjectTreeExplorerState extends State<ProjectTreeExplorer> {
     if (!res.ok) {
       throw res.error.isEmpty ? 'Không đọc được thư mục' : res.error;
     }
-    final entries = res.entries.where((e) {
+    final entries =
+        res.entries.where((e) {
       // Chỉ ẩn file/thư mục có dấu chấm ở đầu tên, trừ khi bật hiện file ẩn
       return _showHidden || !e.name.startsWith('.');
-    }).toList()
-      ..sort((a, b) {
+        }).toList()..sort((a, b) {
         if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
         return a.name.toLowerCase().compareTo(b.name.toLowerCase());
       });
@@ -370,7 +380,8 @@ class _ProjectTreeExplorerState extends State<ProjectTreeExplorer> {
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
-    final rootName = widget.rootPath.split('/').where((s) => s.isNotEmpty).lastOrNull ?? '/';
+    final rootName =
+        widget.rootPath.split('/').where((s) => s.isNotEmpty).lastOrNull ?? '/';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -380,7 +391,11 @@ class _ProjectTreeExplorerState extends State<ProjectTreeExplorer> {
           padding: const EdgeInsets.only(left: 12, right: 4),
           child: Row(
             children: [
-              Icon(Icons.folder_open_rounded, size: 16, color: colorScheme.primary),
+              Icon(
+                Icons.folder_open_rounded,
+                size: 16,
+                color: colorScheme.primary,
+              ),
               const SizedBox(width: 8),
               Expanded(
                 child: Tooltip(
@@ -389,7 +404,9 @@ class _ProjectTreeExplorerState extends State<ProjectTreeExplorer> {
                     rootName,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w800),
+                    style: textTheme.labelLarge?.copyWith(
+                      fontWeight: FontWeight.w800,
+                    ),
                   ),
                 ),
               ),
@@ -397,7 +414,9 @@ class _ProjectTreeExplorerState extends State<ProjectTreeExplorer> {
                 tooltip: _showHidden ? 'Ẩn file ẩn (.*)' : 'Hiện file ẩn (.*)',
                 visualDensity: VisualDensity.compact,
                 icon: Icon(
-                  _showHidden ? Icons.visibility_rounded : Icons.visibility_off_outlined,
+                  _showHidden
+                      ? Icons.visibility_rounded
+                      : Icons.visibility_off_outlined,
                   size: 18,
                 ),
                 onPressed: _loadingRoot ? null : _toggleHidden,
@@ -445,7 +464,9 @@ class _ProjectTreeExplorerState extends State<ProjectTreeExplorer> {
       return Center(
         child: Text(
           'Thư mục trống',
-          style: textTheme.bodySmall?.copyWith(color: colorScheme.onSurfaceVariant),
+          style: textTheme.bodySmall?.copyWith(
+            color: colorScheme.onSurfaceVariant,
+          ),
         ),
       );
     }
@@ -458,7 +479,11 @@ class _ProjectTreeExplorerState extends State<ProjectTreeExplorer> {
     );
   }
 
-  Widget _buildRow(BuildContext context, _TreeNode node, Map<String, _FolderCounts> counts) {
+  Widget _buildRow(
+    BuildContext context,
+    _TreeNode node,
+    Map<String, _FolderCounts> counts,
+  ) {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
     final path = node.entry.path;
@@ -505,7 +530,9 @@ class _ProjectTreeExplorerState extends State<ProjectTreeExplorer> {
         : (changeColor ?? colorScheme.onSurface);
 
     return Material(
-      color: isSelected ? colorScheme.primary.withAlpha(28) : Colors.transparent,
+      color: isSelected
+          ? colorScheme.primary.withAlpha(28)
+          : Colors.transparent,
       child: InkWell(
         onTap: () => _toggle(node),
         child: Padding(
@@ -514,7 +541,9 @@ class _ProjectTreeExplorerState extends State<ProjectTreeExplorer> {
             children: [
               if (node.entry.isDir)
                 Icon(
-                  node.expanded ? Icons.expand_more_rounded : Icons.chevron_right_rounded,
+                  node.expanded
+                      ? Icons.expand_more_rounded
+                      : Icons.chevron_right_rounded,
                   size: 16,
                   color: colorScheme.onSurfaceVariant,
                 )
@@ -529,7 +558,9 @@ class _ProjectTreeExplorerState extends State<ProjectTreeExplorer> {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: textTheme.bodySmall?.copyWith(
-                    fontWeight: isSelected || changeColor != null ? FontWeight.w700 : FontWeight.w500,
+                    fontWeight: isSelected || changeColor != null
+                        ? FontWeight.w700
+                        : FontWeight.w500,
                     color: nameColor,
                   ),
                 ),

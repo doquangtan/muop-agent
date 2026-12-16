@@ -63,13 +63,20 @@ class DesktopConversationRail extends StatelessWidget {
               onPressed: onNewConversation,
             ),
             _RailButton(
-              tooltip: isPinned ? 'Bỏ ghim danh sách' : 'Ghim danh sách hội thoại',
+              tooltip: isPinned
+                  ? 'Bỏ ghim danh sách'
+                  : 'Ghim danh sách hội thoại',
               icon: isPinned ? Icons.push_pin_rounded : Icons.push_pin_outlined,
               color: colorScheme.onSurfaceVariant,
               selected: isPinned,
               onPressed: onTogglePin,
             ),
-            Divider(height: 12, indent: 12, endIndent: 12, color: colorScheme.outlineVariant),
+            Divider(
+              height: 12,
+              indent: 12,
+              endIndent: 12,
+              color: colorScheme.outlineVariant,
+            ),
             Expanded(
               child: ListView.builder(
                 padding: const EdgeInsets.only(bottom: 8),
@@ -119,7 +126,9 @@ class _RailButton extends StatelessWidget {
         message: tooltip,
         waitDuration: const Duration(milliseconds: 250),
         child: Material(
-          color: selected ? colorScheme.primary.withAlpha(36) : Colors.transparent,
+          color: selected
+              ? colorScheme.primary.withAlpha(36)
+              : Colors.transparent,
           borderRadius: BorderRadius.circular(10),
           child: InkWell(
             borderRadius: BorderRadius.circular(10),
@@ -127,7 +136,11 @@ class _RailButton extends StatelessWidget {
             child: SizedBox(
               width: 40,
               height: 40,
-              child: Icon(icon, size: 20, color: selected ? colorScheme.primary : color),
+              child: Icon(
+                icon,
+                size: 20,
+                color: selected ? colorScheme.primary : color,
+              ),
             ),
           ),
         ),
