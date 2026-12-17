@@ -1119,6 +1119,7 @@ mod tests {
             context_tokens: 0,
             context_model: String::new(),
             selected_model: String::new(),
+            pinned: false,
         }
     }
 

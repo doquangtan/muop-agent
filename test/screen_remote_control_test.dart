@@ -37,6 +37,9 @@ class _FakeScreenRepository implements ScreenRepository {
     bool? initialRemote,
     this.onEnableControl,
     this.onFetchStatus,
+    this.onSelectScreen,
+    this.onReselectScreens,
+    this.onStopScreen,
   })  : _current = initialStatus,
         _isRemote = initialRemote;
 
@@ -44,6 +47,9 @@ class _FakeScreenRepository implements ScreenRepository {
   final bool? _isRemote;
   final List<String> localIps;
   final Future<ScreenStatus> Function()? onEnableControl;
+  final Future<ScreenStatus> Function(int index)? onSelectScreen;
+  final Future<ScreenStatus> Function()? onReselectScreens;
+  final Future<ScreenStatus> Function()? onStopScreen;
 
   final List<Map<String, dynamic>> sentInputs = [];
   int refreshCalls = 0;
@@ -150,6 +156,39 @@ class _FakeScreenRepository implements ScreenRepository {
   }
 
   @override
+  Future<ScreenStatus> selectScreen(int index) async {
+    final handler = onSelectScreen;
+    if (handler != null) {
+      final next = await handler(index);
+      pushStatus(next);
+      return next;
+    }
+    return _current;
+  }
+
+  @override
+  Future<ScreenStatus> reselectScreens() async {
+    final handler = onReselectScreens;
+    if (handler != null) {
+      final next = await handler();
+      pushStatus(next);
+      return next;
+    }
+    return _current;
+  }
+
+  @override
+  Future<ScreenStatus> stopScreen() async {
+    final handler = onStopScreen;
+    if (handler != null) {
+      final next = await handler();
+      pushStatus(next);
+      return next;
+    }
+    return _current;
+  }
+
+  @override
   Future<ScreenStatus> fetchStatus() async {
     if (onFetchStatus != null) return onFetchStatus!();
     return _current;
@@ -189,6 +228,17 @@ class _FakeBridgeRepository implements BridgeRepository {
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+Future<void> _tapScrollable(WidgetTester tester, Finder finder) async {
+  await tester.scrollUntilVisible(
+    finder,
+    120,
+    scrollable: find.byType(Scrollable).first,
+  );
+  await tester.ensureVisible(finder);
+  await tester.pumpAndSettle();
+  await tester.tap(finder);
 }
 
 Widget _wrapApp(
@@ -351,9 +401,16 @@ void main() {
 
       // Nút bật điều khiển xuất hiện khi kết nối sang máy khác
       final toggleBtn = find.byKey(const Key('remote-control-toggle-btn'));
-      expect(toggleBtn, findsOneWidget);
-      await tester.tap(toggleBtn);
+      await _tapScrollable(tester, toggleBtn);
       await tester.pumpAndSettle();
+
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('remote-tile-custom-paint')),
+        -120,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.ensureVisible(find.byKey(const Key('remote-tile-custom-paint')));
+      await tester.pump();
 
       // Hồi quy lỗi đen màn hình: bật Remote Control xong vẫn giữ nguyên ảnh nền và nhận delta tile
       final paintFinder = find.byKey(const Key('remote-tile-custom-paint'));
@@ -479,10 +536,9 @@ void main() {
       await tester.pump();
 
       final enableBtn = find.byKey(const Key('remote-enable-control-btn'));
-      expect(enableBtn, findsOneWidget);
 
       // Quy tắc 00.1: bấm xong phản hồi bận ngay trước khi server trả lời
-      await tester.tap(enableBtn);
+      await _tapScrollable(tester, enableBtn);
       await tester.pump();
       expect(find.text('Đang yêu cầu quyền điều khiển…'), findsOneWidget);
 
@@ -524,7 +580,10 @@ void main() {
       await tester.pumpWidget(_wrapApp(container, repo));
       await tester.pump();
 
-      await tester.tap(find.byKey(const Key('remote-enable-control-btn')));
+      await _tapScrollable(
+        tester,
+        find.byKey(const Key('remote-enable-control-btn')),
+      );
       await tester.pumpAndSettle();
 
       expect(find.text('Người dùng đã hủy hộp thoại cấp quyền.'), findsOneWidget);
@@ -552,7 +611,10 @@ void main() {
       await tester.pumpWidget(_wrapApp(container, repo));
       await tester.pump();
 
-      await tester.tap(find.byKey(const Key('remote-control-toggle-btn')));
+      await _tapScrollable(
+        tester,
+        find.byKey(const Key('remote-control-toggle-btn')),
+      );
       await tester.pumpAndSettle();
       expect(find.text('Đang điều khiển (Bấm để tắt)'), findsOneWidget);
 
@@ -639,15 +701,15 @@ void main() {
       await tester.pump();
 
       final toggleBtn = find.byKey(const Key('remote-control-toggle-btn'));
-      expect(toggleBtn, findsOneWidget);
-      await tester.ensureVisible(toggleBtn);
-      await tester.pumpAndSettle();
-      await tester.tap(toggleBtn);
+      await _tapScrollable(tester, toggleBtn);
       await tester.pumpAndSettle();
 
       final surface = find.byKey(const Key('remote-control-pointer-surface'));
-      expect(surface, findsOneWidget);
-      await tester.ensureVisible(surface);
+      await tester.scrollUntilVisible(
+        surface,
+        -120,
+        scrollable: find.byType(Scrollable).first,
+      );
       await tester.pumpAndSettle();
       final gesture = await tester.startGesture(
         tester.getCenter(surface),
@@ -713,6 +775,266 @@ void main() {
 
       expect(find.textContaining('Không kết nối được máy cầu nối'), findsOneWidget);
       expect(find.byKey(const Key('screen-retry-target-btn')), findsOneWidget);
+    });
+  });
+
+  group('Multi-screen selection UI', () {
+    testWidgets('hiện các nút chọn màn hình, phản hồi bận ngay khi bấm và đổi theo xác nhận server',
+        (tester) async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      container.read(serverAddressProvider.notifier).change('localhost:8787');
+
+      const screens = [
+        ScreenDisplayInfo(index: 0, name: 'Màn hình #1', width: 2560, height: 1440, active: true),
+        ScreenDisplayInfo(index: 1, name: 'Màn hình #2', width: 1920, height: 1080, active: false),
+      ];
+      final switchCompleter = Completer<ScreenStatus>();
+      int? selectedIndex;
+
+      final repo = _FakeScreenRepository(
+        initialStatus: const ScreenStatus(
+          streaming: true,
+          width: 2560,
+          height: 1440,
+          controlAvailable: true,
+          activeScreen: 0,
+          screens: screens,
+        ),
+        onSelectScreen: (idx) {
+          selectedIndex = idx;
+          return switchCompleter.future;
+        },
+      );
+      addTearDown(repo.dispose);
+
+      await tester.pumpWidget(_wrapApp(container, repo));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('screen-display-selector')), findsOneWidget);
+      expect(find.byKey(const Key('screen-select-0')), findsOneWidget);
+      expect(find.byKey(const Key('screen-select-1')), findsOneWidget);
+      expect(find.byKey(const Key('screen-reselect-btn')), findsOneWidget);
+      expect(find.text('Chọn lại'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('screen-select-1')));
+      await tester.pump();
+
+      expect(selectedIndex, 1);
+      expect(find.text('Đang chuyển sang màn hình #2…'), findsOneWidget);
+      final chip0 = tester.widget<ChoiceChip>(find.byKey(const Key('screen-select-0')));
+      expect(chip0.onSelected, isNull);
+
+      switchCompleter.complete(
+        const ScreenStatus(
+          streaming: true,
+          width: 1920,
+          height: 1080,
+          controlAvailable: true,
+          activeScreen: 1,
+          screens: [
+            ScreenDisplayInfo(index: 0, name: 'Màn hình #1', width: 2560, height: 1440, active: false),
+            ScreenDisplayInfo(index: 1, name: 'Màn hình #2', width: 1920, height: 1080, active: true),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Đang chuyển sang màn hình #2…'), findsNothing);
+      final chip1After = tester.widget<ChoiceChip>(find.byKey(const Key('screen-select-1')));
+      expect(chip1After.selected, isTrue);
+      expect(chip1After.onSelected, isNotNull);
+    });
+
+    testWidgets('lỗi khi chuyển màn hình tắt trạng thái bận và hiện lỗi tiếng Việt',
+        (tester) async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      container.read(serverAddressProvider.notifier).change('localhost:8787');
+
+      const screens = [
+        ScreenDisplayInfo(index: 0, name: 'Màn hình #1', width: 2560, height: 1440, active: true),
+        ScreenDisplayInfo(index: 1, name: 'Màn hình #2', width: 1920, height: 1080, active: false),
+      ];
+
+      final repo = _FakeScreenRepository(
+        initialStatus: const ScreenStatus(
+          streaming: true,
+          activeScreen: 0,
+          screens: screens,
+        ),
+        onSelectScreen: (_) async => throw StateError('screen select failed'),
+      );
+      addTearDown(repo.dispose);
+
+      await tester.pumpWidget(_wrapApp(container, repo));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('screen-select-1')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Đang chuyển sang màn hình #2…'), findsNothing);
+      expect(find.textContaining('screen select failed'), findsOneWidget);
+      final chip0 = tester.widget<ChoiceChip>(find.byKey(const Key('screen-select-0')));
+      expect(chip0.onSelected, isNotNull);
+    });
+
+    testWidgets('chỉ có 1 màn hình hiện nút Chọn nhiều màn hình và gọi reselectScreens khi bấm',
+        (tester) async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      container.read(serverAddressProvider.notifier).change('localhost:8787');
+
+      var reselectCalled = 0;
+      final reselectCompleter = Completer<ScreenStatus>();
+
+      final repo = _FakeScreenRepository(
+        initialStatus: const ScreenStatus(
+          streaming: true,
+          activeScreen: 0,
+          screens: [
+            ScreenDisplayInfo(index: 0, name: 'Màn hình #1', width: 1920, height: 1080, active: true),
+          ],
+        ),
+        onReselectScreens: () {
+          reselectCalled++;
+          return reselectCompleter.future;
+        },
+      );
+      addTearDown(repo.dispose);
+
+      await tester.pumpWidget(_wrapApp(container, repo));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('screen-display-selector')), findsOneWidget);
+      expect(find.byKey(const Key('screen-reselect-btn')), findsOneWidget);
+      expect(find.text('Chọn nhiều màn hình'), findsOneWidget);
+      expect(find.byKey(const Key('screen-select-0')), findsNothing);
+
+      await tester.tap(find.byKey(const Key('screen-reselect-btn')));
+      await tester.pump();
+      expect(reselectCalled, 1);
+      expect(find.text('Đang mở chọn màn hình trên máy chủ…'), findsOneWidget);
+
+      reselectCompleter.complete(
+        const ScreenStatus(
+          streaming: true,
+          activeScreen: 0,
+          screens: [
+            ScreenDisplayInfo(index: 0, name: 'Màn hình #1', width: 2560, height: 1440, active: true),
+            ScreenDisplayInfo(index: 1, name: 'Màn hình #2', width: 1920, height: 1080, active: false),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Đang mở chọn màn hình trên máy chủ…'), findsNothing);
+      expect(find.byKey(const Key('screen-select-0')), findsOneWidget);
+      expect(find.byKey(const Key('screen-select-1')), findsOneWidget);
+      expect(find.text('Chọn lại'), findsOneWidget);
+    });
+
+    testWidgets('trạng thái chờ xác nhận (starting=true) có nút Hủy chờ phản hồi ngay và gỡ kẹt',
+        (tester) async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      container.read(serverAddressProvider.notifier).change('localhost:8787');
+
+      final stopCompleter = Completer<ScreenStatus>();
+      var stopCalls = 0;
+
+      final repo = _FakeScreenRepository(
+        initialStatus: const ScreenStatus(streaming: false, starting: true),
+        onStopScreen: () {
+          stopCalls++;
+          return stopCompleter.future;
+        },
+      );
+      addTearDown(repo.dispose);
+
+      await tester.pumpWidget(_wrapApp(container, repo));
+      await tester.pump();
+
+      expect(find.byKey(const Key('screen-starting-actions')), findsOneWidget);
+      expect(find.byKey(const Key('screen-cancel-start-btn')), findsOneWidget);
+      expect(find.byKey(const Key('screen-reopen-select-btn')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('screen-cancel-start-btn')));
+      await tester.pump();
+
+      expect(stopCalls, 1);
+      expect(find.text('Đang hủy chờ…'), findsOneWidget);
+
+      stopCompleter.complete(
+        const ScreenStatus(streaming: false, starting: false),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('screen-starting-actions')), findsNothing);
+      expect(find.byKey(const Key('screen-start-btn')), findsOneWidget);
+      expect(find.text('Bắt đầu chia sẻ / Chọn màn hình'), findsOneWidget);
+    });
+
+    testWidgets('đổi màn hình xoá khung cũ nếu màn mới chưa kịp gửi khung, rồi vẽ khung mới khi có',
+        (tester) async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      container.read(serverAddressProvider.notifier).change('localhost:8787');
+
+      const screens = [
+        ScreenDisplayInfo(index: 0, name: '1 (2560×1080)', width: 2560, height: 1080, active: true),
+        ScreenDisplayInfo(index: 1, name: '0 (1920×1080)', width: 1920, height: 1080, active: false),
+      ];
+
+      final repo = _FakeScreenRepository(
+        initialStatus: const ScreenStatus(
+          streaming: true,
+          width: 2560,
+          height: 1080,
+          activeScreen: 0,
+          screens: screens,
+        ),
+        onSelectScreen: (idx) async => ScreenStatus(
+          streaming: true,
+          width: idx == 1 ? 1920 : 2560,
+          height: 1080,
+          activeScreen: idx,
+          screens: [
+            ScreenDisplayInfo(index: 0, name: '1 (2560×1080)', width: 2560, height: 1080, active: idx == 0),
+            ScreenDisplayInfo(index: 1, name: '0 (1920×1080)', width: 1920, height: 1080, active: idx == 1),
+          ],
+        ),
+      );
+      addTearDown(repo.dispose);
+
+      await tester.pumpWidget(_wrapApp(container, repo));
+      await tester.pump();
+      repo.pushFrame(_validTinyPng);
+      for (var i = 0; i < 3; i++) {
+        await tester.pump();
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 25)));
+      }
+      await tester.pump();
+
+      final painterBefore = tester
+          .widget<CustomPaint>(find.byKey(const Key('remote-tile-custom-paint')))
+          .painter! as TileCanvasPainter;
+      expect(painterBefore.controller.hasImage, isTrue);
+
+      await tester.tap(find.byKey(const Key('screen-select-1')));
+      await tester.pumpAndSettle();
+
+      // Chưa có khung mới từ màn 0 -> đã xoá khung cũ của màn 1
+      expect(painterBefore.controller.hasImage, isFalse);
+
+      // Khi màn 0 đẩy khung mới -> hiển thị bình thường
+      repo.pushFrame(_validTinyPng);
+      for (var i = 0; i < 3; i++) {
+        await tester.pump();
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 25)));
+      }
+      await tester.pump();
+      expect(painterBefore.controller.hasImage, isTrue);
     });
   });
 }

@@ -78,6 +78,7 @@ final class TrayController: NSObject {
         copyItem.isEnabled = false
         menu.addItem(.separator())
         openItem.target = self
+        openItem.isHidden = !uiInstalled()
         menu.addItem(openItem)
         restartItem.target = self
         menu.addItem(restartItem)
@@ -97,7 +98,14 @@ final class TrayController: NSObject {
             helperExit()
             return
         }
+        // Mục "Mở Mướp Agents" chỉ hiện khi đã cài app (gói muop-agent-ui); kiểm tra lại mỗi nhịp để cài sau vẫn hiện
+        openItem.isHidden = !uiInstalled()
         refresh()
+    }
+
+    /// Đã cài app Mướp Agents (đường dẫn cố định của gói .pkg)
+    private func uiInstalled() -> Bool {
+        FileManager.default.fileExists(atPath: "/Applications/Mướp Agents.app")
     }
 
     private func refresh() {

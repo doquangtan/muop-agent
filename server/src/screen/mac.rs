@@ -20,18 +20,53 @@ pub const PERMISSION_MSG: &str =
      Quyền riêng tư & Bảo mật → Ghi màn hình, bật \"Mướp Agents Server\", rồi bấm Quay màn hình lại \
      (nếu vẫn lỗi, khởi động lại máy chủ: launchctl kickstart -k gui/$(id -u)/vn.muop.agent-server)";
 
-/// Chỉ số màn hình trong danh sách thiết bị avfoundation (dòng `[N] Capture screen M`).
+/// Một màn hình macOS có thể quay qua avfoundation
+#[derive(Debug, Clone)]
+pub struct MacScreenDevice {
+    pub avfoundation_index: u32,
+    pub screen_num: u32,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub display_id: u32,
+}
+
+/// Phân tích toàn bộ màn hình trong đầu ra `ffmpeg -f avfoundation -list_devices true -i ""`:
+/// trả về `(avfoundation_index, screen_num, display_name)`.
+pub fn parse_screen_devices(listing: &str) -> Vec<(u32, u32, String)> {
+    let mut out = Vec::new();
+    for line in listing.lines() {
+        let Some(pos) = line.find("Capture screen") else {
+            continue;
+        };
+        let before = &line[..pos];
+        let Some(open) = before.rfind('[') else {
+            continue;
+        };
+        let Some(rel_close) = before[open..].find(']') else {
+            continue;
+        };
+        let Ok(av_idx) = before[open + 1..open + rel_close].trim().parse::<u32>() else {
+            continue;
+        };
+        let label = line[pos..].trim();
+        let screen_num = label
+            .strip_prefix("Capture screen")
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(out.len() as u32);
+        out.push((av_idx, screen_num, label.to_string()));
+    }
+    out
+}
+
+/// Chỉ số màn hình đầu tiên trong danh sách thiết bị avfoundation (dòng `[N] Capture screen M`).
 /// Hàm thuần để kiểm thử; danh sách là đầu ra stderr của `ffmpeg -f avfoundation -list_devices true -i ""`.
 pub fn parse_screen_index(listing: &str) -> Option<u32> {
-    for line in listing.lines() {
-        if let Some(pos) = line.find("Capture screen") {
-            let before = &line[..pos];
-            let open = before.rfind('[')?;
-            let close = open + before[open..].find(']')?;
-            return before[open + 1..close].trim().parse().ok();
-        }
-    }
-    None
+    parse_screen_devices(listing)
+        .into_iter()
+        .next()
+        .map(|(idx, _, _)| idx)
 }
 
 /// Tham số ffmpeg tối ưu 1080p độ trễ thấp: chụp màn hình `screen` không đệm (`nobuffer`/`low_delay`),
@@ -97,17 +132,21 @@ extern "C" {
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGRequestScreenCaptureAccess() -> bool;
     fn CGMainDisplayID() -> u32;
+    fn CGGetActiveDisplayList(
+        max_displays: u32,
+        active_displays: *mut u32,
+        display_count: *mut u32,
+    ) -> i32;
     fn CGDisplayCopyDisplayMode(display: u32) -> *const std::ffi::c_void;
     fn CGDisplayModeGetPixelWidth(mode: *const std::ffi::c_void) -> usize;
     fn CGDisplayModeGetPixelHeight(mode: *const std::ffi::c_void) -> usize;
     fn CGDisplayModeRelease(mode: *const std::ffi::c_void);
 }
 
-/// Kích thước pixel vật lý của màn hình chính trên macOS (để tính đúng tỉ lệ khung 1080p).
 #[cfg(target_os = "macos")]
-pub fn main_display_size() -> (u32, u32) {
+fn display_pixel_size(display_id: u32) -> (u32, u32) {
     unsafe {
-        let mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
+        let mode = CGDisplayCopyDisplayMode(display_id);
         if mode.is_null() {
             return (1920, TARGET_HEIGHT);
         }
@@ -122,9 +161,41 @@ pub fn main_display_size() -> (u32, u32) {
     }
 }
 
+/// Kích thước pixel vật lý của màn hình chính trên macOS (để tính đúng tỉ lệ khung 1080p).
+#[cfg(target_os = "macos")]
+pub fn main_display_size() -> (u32, u32) {
+    display_pixel_size(unsafe { CGMainDisplayID() })
+}
+
+/// Danh sách `(display_id, pixel_w, pixel_h)` của các màn hình đang bật trên macOS (màn chính đầu tiên).
+#[cfg(target_os = "macos")]
+pub fn active_display_infos() -> Vec<(u32, u32, u32)> {
+    const MAX_DISPLAYS: usize = 16;
+    let mut ids = [0u32; MAX_DISPLAYS];
+    let mut count = 0u32;
+    let rc = unsafe { CGGetActiveDisplayList(MAX_DISPLAYS as u32, ids.as_mut_ptr(), &mut count) };
+    if rc != 0 || count == 0 {
+        let id = unsafe { CGMainDisplayID() };
+        let (w, h) = display_pixel_size(id);
+        return vec![(id, w, h)];
+    }
+    ids.into_iter()
+        .take((count as usize).min(MAX_DISPLAYS))
+        .map(|id| {
+            let (w, h) = display_pixel_size(id);
+            (id, w, h)
+        })
+        .collect()
+}
+
 #[cfg(not(target_os = "macos"))]
 pub fn main_display_size() -> (u32, u32) {
     (1920, TARGET_HEIGHT)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn active_display_infos() -> Vec<(u32, u32, u32)> {
+    vec![(0, 1920, TARGET_HEIGHT)]
 }
 
 /// Đã được cấp quyền Ghi màn hình chưa (macOS). Nơi khác không cần quyền.
@@ -164,15 +235,6 @@ pub fn open_screen_recording_settings() {
 
 #[cfg(not(target_os = "macos"))]
 pub fn open_screen_recording_settings() {}
-
-/// Khi máy chủ khởi động (sau khi đăng nhập): nếu chưa có quyền thì hiện hộp thoại yêu cầu ngay,
-/// vì máy chủ chạy nền và người dùng không có nút nào để kích hoạt yêu cầu quyền.
-pub fn prompt_screen_access_at_startup() {
-    if !screen_access_granted() {
-        tracing::info!("📺 Chưa có quyền Ghi màn hình: yêu cầu quyền cho \"Mướp Agents Server\"");
-        request_screen_access();
-    }
-}
 
 /// Nhãn LaunchAgent của máy chủ trên macOS (`packaging/macos`, `vn.muop.agent-server`)
 pub const LAUNCH_LABEL: &str = "vn.muop.agent-server";
@@ -299,8 +361,8 @@ pub fn bundled_web_dir(exe: &std::path::Path) -> Option<PathBuf> {
     dir.join("index.html").is_file().then_some(dir)
 }
 
-/// Lấy chỉ số màn hình đầu tiên từ ffmpeg (danh sách thiết bị được in ra stderr)
-async fn find_screen(ffmpeg: &str) -> Result<u32, String> {
+/// Liệt kê toàn bộ màn hình avfoundation kèm độ phân giải thực trên macOS
+pub async fn list_screens(ffmpeg: &str) -> Result<Vec<MacScreenDevice>, String> {
     let out = Command::new(ffmpeg)
         .args([
             "-hide_banner",
@@ -315,12 +377,38 @@ async fn find_screen(ffmpeg: &str) -> Result<u32, String> {
         .await
         .map_err(|e| format!("Không chạy được ffmpeg: {e}"))?;
     let listing = String::from_utf8_lossy(&out.stderr);
-    parse_screen_index(&listing)
-        .ok_or_else(|| "Không tìm thấy màn hình để quay (avfoundation)".into())
+    let parsed = parse_screen_devices(&listing);
+    if parsed.is_empty() {
+        return Err("Không tìm thấy màn hình để quay (avfoundation)".into());
+    }
+    let displays = active_display_infos();
+    let fallback = main_display_size();
+    Ok(parsed
+        .into_iter()
+        .enumerate()
+        .map(|(i, (av_idx, screen_num, name))| {
+            let (display_id, w, h) = displays
+                .get(screen_num as usize)
+                .or_else(|| displays.get(i))
+                .copied()
+                .unwrap_or((0, fallback.0, fallback.1));
+            MacScreenDevice {
+                avfoundation_index: av_idx,
+                screen_num,
+                name,
+                width: w,
+                height: h,
+                display_id,
+            }
+        })
+        .collect())
 }
 
-/// Bật chụp màn hình 1080p RGB24. Trả về `(child, stdout, out_w, out_h)` để đọc khung thô.
-pub async fn start() -> Result<(Child, ChildStdout, u32, u32), String> {
+/// Bật chụp màn hình 1080p RGB24 cho chỉ số màn hình `screen_index`.
+/// Trả về `(child, stdout, out_w, out_h, chosen_index, screens)`.
+pub async fn start_screen(
+    screen_index: usize,
+) -> Result<(Child, ChildStdout, u32, u32, usize, Vec<MacScreenDevice>), String> {
     let ffmpeg = crate::infra::tools::require("ffmpeg")?;
     if !screen_access_granted() {
         // Yêu cầu quyền và mở đúng trang System Settings, để người dùng bật ngay từ lần bấm này
@@ -329,11 +417,19 @@ pub async fn start() -> Result<(Child, ChildStdout, u32, u32), String> {
         return Err(PERMISSION_MSG.into());
     }
     kill_orphan_captures();
-    let screen = find_screen(&ffmpeg).await?;
-    let (src_w, src_h) = main_display_size();
+    let screens = list_screens(&ffmpeg).await?;
+    let chosen = screen_index.min(screens.len() - 1);
+    let dev = &screens[chosen];
+    let (src_w, src_h) = (dev.width, dev.height);
     let (out_w, out_h) = output_size(src_w, src_h);
     let mut child = Command::new(&ffmpeg)
-        .args(ffmpeg_args(screen, src_w, src_h, out_w, out_h))
+        .args(ffmpeg_args(
+            dev.avfoundation_index,
+            src_w,
+            src_h,
+            out_w,
+            out_h,
+        ))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -353,7 +449,7 @@ pub async fn start() -> Result<(Child, ChildStdout, u32, u32), String> {
         .stdout
         .take()
         .ok_or("Không lấy được stdout của ffmpeg")?;
-    Ok((child, stdout, out_w, out_h))
+    Ok((child, stdout, out_w, out_h, chosen, screens))
 }
 
 #[cfg(test)]
@@ -367,8 +463,16 @@ mod tests {
         [AVFoundation indev @ 0x7f8] AVFoundation audio devices:\n";
 
     #[test]
-    fn picks_first_screen_index() {
+    fn picks_first_screen_index_and_lists_all_screens() {
         assert_eq!(parse_screen_index(LISTING), Some(2));
+        let all = parse_screen_devices(LISTING);
+        assert_eq!(
+            all,
+            vec![
+                (2, 0, "Capture screen 0".to_string()),
+                (3, 1, "Capture screen 1".to_string()),
+            ]
+        );
     }
 
     #[test]

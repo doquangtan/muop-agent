@@ -34,6 +34,7 @@ mod claude_session;
 mod events;
 mod finish;
 mod provider;
+pub(crate) mod queue;
 mod start;
 mod state;
 mod turn;

@@ -281,6 +281,37 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
             }
         });
 
+        // Đổi màn hình đang stream (0, 1, ...)
+        let screen_sel_state = connect_state.clone();
+        socket.on(
+            "screen:select",
+            move |_s: SocketRef, Data::<serde_json::Value>(data), ack: AckSender| {
+                let st = screen_sel_state.clone();
+                async move {
+                    let Some(index) = data.get("index").and_then(serde_json::Value::as_u64) else {
+                        let _ = ack.send(&json!({
+                            "ok": false,
+                            "error": "Thiếu tham số index",
+                            "status": st.screen.status(),
+                        }));
+                        return;
+                    };
+                    match st.screen.select_screen(index as usize).await {
+                        Ok(status) => {
+                            let _ = ack.send(&json!({ "ok": true, "status": status }));
+                        }
+                        Err(error) => {
+                            let _ = ack.send(&json!({
+                                "ok": false,
+                                "error": error,
+                                "status": st.screen.status(),
+                            }));
+                        }
+                    }
+                }
+            },
+        );
+
         let streams_state = connect_state.clone();
         socket.on("request-streams", move |s: SocketRef| {
             let st = streams_state.clone();

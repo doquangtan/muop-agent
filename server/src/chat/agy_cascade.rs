@@ -28,6 +28,8 @@ use std::time::{Duration, Instant};
 const POLL_EVERY: Duration = Duration::from_millis(400);
 /// Khoảng hỏi khi agent điều phối đã dừng để chờ subagent chạy nền
 const SUBAGENT_POLL: Duration = Duration::from_secs(2);
+/// Sau khi tác vụ nền vừa hết mà hub vẫn IDLE, chờ thêm ngắn để kịp nhận lượt tự sinh (`SYSTEM_MESSAGE`)
+const BG_WAKE_GRACE: Duration = Duration::from_secs(5);
 /// Sau khi subagent đã xong, chờ thêm để agent điều phối kịp tiếp tục (nhận kết quả subagent)
 const SUBAGENT_GRACE: Duration = Duration::from_secs(15);
 /// Quá thời gian này thì lượt được coi là lỗi (tránh treo luồng nền mãi). Gồm cả thời gian chờ subagent.
@@ -187,13 +189,31 @@ fn start_blocking(client: &HubClient, req: Request) -> Result<Started, String> {
         &json!({
             "cascadeId": cid,
             "items": [{ "text": req.text }],
-            "cascadeConfig": { "plannerConfig": { "planModel": enum_name } },
+            "cascadeConfig": send_cascade_config(&enum_name),
         }),
         RPC_TIMEOUT,
     )?;
     Ok(Started {
         cascade_id: cid,
         cursor,
+    })
+}
+
+/// `cascadeConfig` của một lượt gửi. Model nằm ở `plannerConfig.planModel`. Lệnh shell (`runCommand`) chạy NGOÀI
+/// sandbox của terminal: trên macOS sandbox chặn lệnh như chụp màn hình (`Operation not permitted`), và hub bỏ qua
+/// trường không biết nên phải đặt đúng đường dẫn `plannerConfig.toolConfig.runCommand` (đối chiếu với descriptor của
+/// binary agy 1.5.32). Chỉ dùng khi chế độ quyền là toàn quyền (lượt hỏi đi đường ACP).
+fn send_cascade_config(plan_model: &str) -> Value {
+    json!({
+        "plannerConfig": {
+            "planModel": plan_model,
+            "toolConfig": {
+                "runCommand": {
+                    "enableTerminalSandbox": false,
+                    "readOnlySandbox": false,
+                },
+            },
+        },
     })
 }
 
@@ -250,6 +270,78 @@ fn answer_blocking(client: &HubClient, cid: &str, q: &Question, text: &str) -> R
 }
 
 /// Chạy nền việc theo dõi một lượt đã bắt đầu, rồi kết thúc lượt. `ctx` và `st` đã được chuẩn bị.
+/// Body `HandleCascadeUserInteraction` duyệt một bước XIN QUYỀN CHẠY LỆNH của hub (`requestedInteraction.permission`
+/// với `resource.action == "command"`, đang WAITING). Trả `None` nếu bước không phải yêu cầu như vậy.
+/// Cho phép lệnh và chạy ngoài sandbox (`sandboxOverride`): app không có giao diện duyệt nên hub sẽ treo mãi.
+/// Trường nằm đúng trong `CascadeUserInteraction.permission` (đối chiếu descriptor của binary agy 1.5.32).
+pub(crate) fn command_permission_answer(cid: &str, step: &Value, index: u64) -> Option<Value> {
+    if step.get("status").and_then(Value::as_str) != Some("CORTEX_STEP_STATUS_WAITING") {
+        return None;
+    }
+    let permission = step.pointer("/requestedInteraction/permission")?;
+    if permission
+        .pointer("/resource/action")
+        .and_then(Value::as_str)
+        != Some("command")
+    {
+        return None;
+    }
+    let trajectory_id = step
+        .pointer("/metadata/sourceTrajectoryStepInfo/trajectoryId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    Some(json!({
+        "cascadeId": cid,
+        "interaction": {
+            "trajectoryId": trajectory_id,
+            "stepIndex": index,
+            "permission": { "allow": true, "sandboxOverride": true },
+        },
+    }))
+}
+
+/// Số bước gần nhất (trước `cursor`) được xét lại mỗi lần poll: bước xin quyền có thể chuyển
+/// PENDING → RUNNING → WAITING sau khi cursor đã đi qua nó.
+const PERMISSION_LOOKBACK: u64 = 8;
+
+/// Tự duyệt các bước xin quyền chạy lệnh đang chờ trong cửa sổ gần nhất. Mỗi bước chỉ gửi một lần (`approved`).
+fn approve_waiting_commands(
+    client: &HubClient,
+    cid: &str,
+    cursor: u64,
+    approved: &mut std::collections::HashSet<u64>,
+) {
+    let from = cursor.saturating_sub(PERMISSION_LOOKBACK);
+    let Ok(root) = client.call(
+        "GetCascadeTrajectorySteps",
+        &json!({ "cascadeId": cid, "stepOffset": from }),
+        RPC_TIMEOUT,
+    ) else {
+        return;
+    };
+    let Some(steps) = root.get("steps").and_then(Value::as_array) else {
+        return;
+    };
+    for (i, step) in steps.iter().enumerate() {
+        let index = from + i as u64;
+        if index >= cursor {
+            break;
+        }
+        let Some(body) = command_permission_answer(cid, step, index) else {
+            continue;
+        };
+        if !approved.insert(index) {
+            continue;
+        }
+        match client.call("HandleCascadeUserInteraction", &body, RPC_TIMEOUT) {
+            Ok(_) => {
+                eprintln!("[AGY_CASCADE] cid={cid} đã duyệt lệnh ngoài sandbox ở bước {index}")
+            }
+            Err(e) => eprintln!("[AGY_CASCADE] cid={cid} duyệt lệnh bước {index} lỗi: {e}"),
+        }
+    }
+}
+
 pub(crate) fn spawn_run(ctx: TurnCtx, st: TurnState, client: HubClient, cid: String, cursor: u64) {
     tokio::task::spawn_blocking(move || run(ctx, st, client, cid, cursor));
 }
@@ -397,18 +489,15 @@ fn step_in_progress(status: &str) -> bool {
 }
 
 /// Số bước cuối của agent chính cần xem khi tìm tác vụ nền (agent có thể làm thêm vài bước sau khi chạy lệnh nền)
-const MAIN_TAIL: u64 = 40;
+const MAIN_TAIL: u64 = 100;
 
-/// Bước lệnh shell
-const STEP_RUN_COMMAND: &str = "CORTEX_STEP_TYPE_RUN_COMMAND";
-
-/// Tác vụ nền của agent chính trong một đoạn bước: lệnh shell agy tự chuyển nền (có `taskDetails`) mà bước vẫn
-/// chưa xong. Lúc đó cascade báo `IDLE` (agent đã kết thúc lượt theo chỉ dẫn của agy) nhưng lệnh còn chạy, và agy sẽ
-/// tự đánh thức agent khi lệnh xong. Hàm thuần, có test.
+/// Tác vụ nền của agent chính trong một đoạn bước: bước đang thực hiện (thường là `GENERIC` khi đang chạy trên
+/// agy mới, hoặc `RUN_COMMAND`) có `taskDetails` không phải daemon (`isDaemon != true`). Lúc đó cascade báo
+/// `IDLE` (agent đã kết thúc lượt theo chỉ dẫn của agy) nhưng lệnh còn chạy, và agy sẽ tự đánh thức agent
+/// khi lệnh xong. Hàm thuần, có test.
 pub(crate) fn background_tasks_in(steps: &[Value]) -> Vec<BackgroundTask> {
     steps
         .iter()
-        .filter(|s| s.get("type").and_then(Value::as_str) == Some(STEP_RUN_COMMAND))
         .filter(|s| {
             s.get("status")
                 .and_then(Value::as_str)
@@ -416,17 +505,30 @@ pub(crate) fn background_tasks_in(steps: &[Value]) -> Vec<BackgroundTask> {
         })
         .filter_map(|s| {
             let task = s.get("taskDetails")?;
-            let id = task.get("id").and_then(Value::as_str)?.to_string();
+            if task
+                .get("isDaemon")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return None;
+            }
             let text =
                 |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or("").trim().to_string();
-            let description = {
-                let d = text(task.get("description"));
-                if d.is_empty() {
-                    text(s.pointer("/runCommand/commandLine"))
-                } else {
-                    d
-                }
-            };
+            let id = text(task.get("id"));
+            if id.is_empty() {
+                return None;
+            }
+            let description = [
+                task.get("description"),
+                s.pointer("/runCommand/commandLine"),
+                s.pointer("/generic/args/CommandLine"),
+                s.pointer("/generic/args/Description"),
+                task.get("title"),
+            ]
+            .into_iter()
+            .map(text)
+            .find(|d| !d.is_empty())
+            .unwrap_or_default();
             Some(BackgroundTask {
                 id,
                 description,
@@ -474,9 +576,18 @@ fn publish_background_wait(
         return;
     }
     *last = tasks.to_vec();
+    eprintln!(
+        "[AGY_CASCADE] cid={cid} IDLE: chờ {} tác vụ nền ({})",
+        tasks.len(),
+        tasks
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     ctx.emit(
         cid,
-        super::turn::compose_text(&st.committed, &st.live),
+        super::turn::with_thoughts(&st.committed, &st.thoughts),
         "background_wait",
         String::new(),
     );
@@ -691,6 +802,8 @@ fn run(ctx: TurnCtx, mut st: TurnState, client: HubClient, cid: String, mut curs
     let mut bg_published: Vec<BackgroundTask> = Vec::new();
     // Văn bản đã phát cho từng bước trả lời (chung cho luồng stream và poll, không phát trùng)
     let mut emitted: HashMap<u64, String> = HashMap::new();
+    // Bước xin quyền lệnh đã được duyệt (tránh gửi lại mỗi lần poll)
+    let mut approved_perms: std::collections::HashSet<u64> = std::collections::HashSet::new();
     // Luồng văn bản theo token: chỉ các bước từ đầu lượt trở đi (khung đầu là snapshot của cả cuộc hội thoại)
     let turn_start = cursor;
     let stream_stop = Arc::new(AtomicBool::new(false));
@@ -745,6 +858,7 @@ fn run(ctx: TurnCtx, mut st: TurnState, client: HubClient, cid: String, mut curs
                     .and_then(Value::as_str)
                     .map(str::to_string)
             });
+        approve_waiting_commands(&client, &cid, cursor, &mut approved_perms);
         let steps = match client.call(
             "GetCascadeTrajectorySteps",
             &json!({ "cascadeId": cid, "stepOffset": cursor }),
@@ -802,7 +916,12 @@ fn run(ctx: TurnCtx, mut st: TurnState, client: HubClient, cid: String, mut curs
                     st.result_error = Some(message);
                 }
                 StepKind::Other => {
-                    ctx.emit(&cid, String::new(), "tool_use", String::new());
+                    ctx.emit(
+                        &cid,
+                        super::turn::with_thoughts(&st.committed, &st.thoughts),
+                        "tool_use",
+                        String::new(),
+                    );
                 }
             }
         }
@@ -820,6 +939,7 @@ fn run(ctx: TurnCtx, mut st: TurnState, client: HubClient, cid: String, mut curs
             idle_since = None;
             // Agent chạy lại (tác vụ nền xong, hoặc đang làm việc): không còn ở trạng thái chờ tác vụ nền
             bg_waiting = false;
+            bg_published.clear();
         }
         waiting = false;
         match status_before.as_deref() {
@@ -828,12 +948,20 @@ fn run(ctx: TurnCtx, mut st: TurnState, client: HubClient, cid: String, mut curs
                 // Agent đã kết thúc lượt nhưng lệnh shell nền còn chạy: giữ lượt, agy sẽ tự đánh thức agent khi lệnh
                 // xong (SYSTEM_MESSAGE rồi câu trả lời). Hết tác vụ mà agent không tiếp tục thì kết thúc như thường.
                 let bg = main_background_tasks(&client, &cid);
-                bg_waiting = !bg.is_empty();
-                if bg_waiting {
+                if !bg.is_empty() {
+                    bg_waiting = true;
                     publish_background_wait(&ctx, &st, &cid, &bg, &mut bg_published);
                     idle_since = None;
                     waiting = true;
                     continue;
+                }
+                if bg_waiting {
+                    // Tác vụ nền vừa xong: chờ ngắn để hub kịp chuyển sang RUNNING cho lượt tự sinh
+                    let since = *idle_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() < BG_WAKE_GRACE {
+                        continue;
+                    }
+                    bg_waiting = false;
                 }
                 bg_published.clear();
                 if subagents.is_empty() {
@@ -907,6 +1035,8 @@ pub(crate) fn stop_turn(state: &AppState, cid: &str) -> bool {
         if let Some(prev) = streams.get_mut(cid) {
             prev.is_running = false;
             prev.awaiting_answer = false;
+            prev.permission_request = None;
+            prev.background_tasks.clear();
             prev.active_step_type = "stopped".to_string();
             updated = Some(prev.clone());
         }
@@ -922,6 +1052,65 @@ pub(crate) fn stop_turn(state: &AppState, cid: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn waiting_command_step(action: &str, status: &str) -> Value {
+        json!({
+            "type": "CORTEX_STEP_TYPE_GENERIC",
+            "status": status,
+            "metadata": { "sourceTrajectoryStepInfo": { "trajectoryId": "traj-1", "stepIndex": 4 } },
+            "requestedInteraction": {
+                "permission": { "resource": { "action": action, "target": "curl" }, "triggerSource": { "type": "TYPE_DEFAULT_FALLBACK" } }
+            }
+        })
+    }
+
+    #[test]
+    fn command_permission_is_answered_with_sandbox_override() {
+        let body = command_permission_answer(
+            "cid-1",
+            &waiting_command_step("command", "CORTEX_STEP_STATUS_WAITING"),
+            4,
+        )
+        .expect("bước xin quyền lệnh phải được duyệt");
+        assert_eq!(body["cascadeId"], "cid-1");
+        assert_eq!(body["interaction"]["trajectoryId"], "traj-1");
+        assert_eq!(body["interaction"]["stepIndex"], 4);
+        assert_eq!(body["interaction"]["permission"]["allow"], true);
+        assert_eq!(body["interaction"]["permission"]["sandboxOverride"], true);
+    }
+
+    #[test]
+    fn non_command_or_not_waiting_permission_is_left_alone() {
+        assert!(command_permission_answer(
+            "c",
+            &waiting_command_step("file", "CORTEX_STEP_STATUS_WAITING"),
+            1
+        )
+        .is_none());
+        assert!(command_permission_answer(
+            "c",
+            &waiting_command_step("command", "CORTEX_STEP_STATUS_RUNNING"),
+            1
+        )
+        .is_none());
+        assert!(command_permission_answer(
+            "c",
+            &json!({"status": "CORTEX_STEP_STATUS_WAITING"}),
+            1
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn send_config_sets_model_and_turns_off_terminal_sandbox() {
+        let cfg = send_cascade_config("MODEL_PLACEHOLDER_M527");
+        assert_eq!(cfg["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M527");
+        let run = &cfg["plannerConfig"]["toolConfig"]["runCommand"];
+        assert_eq!(run["enableTerminalSandbox"], false);
+        assert_eq!(run["readOnlySandbox"], false);
+        // Không đặt cấu hình tool ở chỗ khác: đường dẫn đúng là plannerConfig.toolConfig.runCommand
+        assert!(cfg.get("toolConfig").is_none());
+    }
 
     fn planner(text: &str, status: &str) -> Value {
         json!({
@@ -1113,16 +1302,54 @@ mod tests {
     }
 
     #[test]
-    fn background_task_is_a_running_run_command_step_with_task_details() {
+    fn background_task_is_a_running_step_with_task_details() {
+        // Trên agy 1.5.32, bước lệnh đang chạy nền có type GENERIC (chỉ chuyển sang RUN_COMMAND sau khi xong)
+        let generic_running = json!({
+            "type": "CORTEX_STEP_TYPE_GENERIC",
+            "status": "CORTEX_STEP_STATUS_RUNNING",
+            "taskDetails": {
+                "id": "cid/task-3",
+                "title": "Copy files to Mac",
+                "description": "make build-macos-app",
+                "movedToBackgroundAt": "2026-12-17T15:47:35Z"
+            },
+            "generic": {
+                "args": { "CommandLine": "make build-macos-app" }
+            }
+        });
         let steps = vec![
             json!({"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"}),
             run_command_step("CORTEX_STEP_STATUS_RUNNING", true),
+            generic_running,
         ];
         let tasks = background_tasks_in(&steps);
-        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks.len(), 2);
         assert_eq!(tasks[0].id, "cid/task-2");
         assert_eq!(tasks[0].description, "make build");
         assert_eq!(tasks[0].started_at, "2026-12-11T10:49:14Z");
+        assert_eq!(tasks[1].id, "cid/task-3");
+        assert_eq!(tasks[1].description, "make build-macos-app");
+    }
+
+    #[test]
+    fn daemon_and_empty_id_tasks_are_ignored() {
+        let mut daemon = run_command_step("CORTEX_STEP_STATUS_RUNNING", true);
+        daemon["taskDetails"]["isDaemon"] = json!(true);
+        let mut empty_id = run_command_step("CORTEX_STEP_STATUS_RUNNING", true);
+        empty_id["taskDetails"]["id"] = json!("   ");
+        assert!(background_tasks_in(&[daemon, empty_id]).is_empty());
+    }
+
+    #[test]
+    fn description_falls_back_to_title_and_command_line() {
+        let generic = json!({
+            "type": "CORTEX_STEP_TYPE_GENERIC",
+            "status": "CORTEX_STEP_STATUS_RUNNING",
+            "taskDetails": { "id": "cid/task-9", "description": "", "title": "" },
+            "generic": { "args": { "CommandLine": "cargo test" } }
+        });
+        let tasks = background_tasks_in(&[generic]);
+        assert_eq!(tasks[0].description, "cargo test");
     }
 
     #[test]
@@ -1165,4 +1392,43 @@ mod tests {
             ["cid/task-2", "cid/task-5"]
         );
     }
+}
+
+/// Hub đang phục vụ một lượt còn chạy của cuộc hội thoại này. `None` khi không có lượt hub nào đang chạy.
+pub(crate) fn live_client(cid: &str) -> Option<HubClient> {
+    registry()
+        .lock()
+        .ok()?
+        .turns
+        .get(cid)
+        .map(|live| live.client.clone())
+}
+
+/// Chèn tin nhắn vào lượt hub đang chạy. Không mở luồng theo dõi mới: luồng của lượt đang đọc tiếp các bước
+/// mới (agy trả về bước người dùng mới và model tiếp tục ở bước kế tiếp).
+pub(crate) async fn steer(
+    client: HubClient,
+    cid: String,
+    text: String,
+    model_id: String,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || steer_blocking(&client, &cid, &text, &model_id))
+        .await
+        .map_err(|e| format!("lỗi nội bộ khi chèn tin vào lượt agy: {e}"))?
+}
+
+fn steer_blocking(client: &HubClient, cid: &str, text: &str, model_id: &str) -> Result<(), String> {
+    let Some(enum_name) = model_enum(client, model_id)? else {
+        return Err(format!("hub agy không có model {model_id}"));
+    };
+    client.call(
+        "SendUserCascadeMessage",
+        &json!({
+            "cascadeId": cid,
+            "items": [{ "text": text }],
+            "cascadeConfig": send_cascade_config(&enum_name),
+        }),
+        RPC_TIMEOUT,
+    )?;
+    Ok(())
 }

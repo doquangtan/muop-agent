@@ -21,7 +21,7 @@ STATS_FILE = os.environ.get("STATS_FILE", "/stats/downloads.json")
 INTERVAL = int(os.environ.get("INTERVAL_SECONDS", "300"))
 
 PREFIX = "/assets/downloads/"
-PLATFORM_BY_EXT = {".deb": "linux", ".apk": "android", ".ipa": "ios", ".zip": "macos"}
+PLATFORM_BY_EXT = {".deb": "linux", ".apk": "android", ".ipa": "ios", ".zip": "macos", ".pkg": "macos"}
 KEEP_DAYS = 90
 
 # Khớp format dl_log trong nginx.conf:

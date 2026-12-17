@@ -7,6 +7,9 @@ use tokio::io::AsyncWriteExt;
 
 /// Câu mặc định khi người dùng chỉ gửi ảnh mà không gõ chữ (để lượt chat luôn có nội dung trong lịch sử)
 const DEFAULT_IMAGE_PROMPT: &str = "Hãy mô tả các ảnh đính kèm.";
+/// Lượt chat agy đi qua hub (RPC Cascade) khi hub đang chạy, không chọn agent riêng. Lệnh shell của lượt hub
+/// chạy không sandbox (`send_cascade_config`). Đặt `false` để quay về `agy acp --dangerously-skip-permissions`.
+const AGY_CHAT_VIA_HUB: bool = true;
 
 /// Lỗi khi thiếu công cụ (agy, claude): trả về ngay, client hiển thị và hướng dẫn chọn đường dẫn
 fn tool_missing_response(req: &ChatSendRequest, error: String) -> ChatSendResponse {
@@ -16,6 +19,7 @@ fn tool_missing_response(req: &ChatSendRequest, error: String) -> ChatSendRespon
         project_path: req.project_path.clone(),
         error,
         source: String::new(),
+        delivery: String::new(),
     }
 }
 
@@ -32,6 +36,31 @@ async fn prepare_images_blocking(images: Vec<ChatImage>) -> Result<Vec<PreparedI
 
 /// Script đồng bộ session của Antigravity IDE, nhúng vào binary: không phụ thuộc vị trí repo khi cài .deb
 const SYNC_IDE_SCRIPT: &str = include_str!("../../scripts/sync_antigravity_ide.py");
+
+/// Xếp tin vào hàng follow-up khi lượt của cuộc hội thoại đang chạy và không chèn được vào lượt đó.
+/// Tin được gửi thành lượt mới khi lượt hiện tại kết thúc (`queue::drain_follow_up`).
+fn enqueue_follow_up(
+    req: ChatSendRequest,
+    cid: &str,
+    project_path: &str,
+    client_id: Option<&str>,
+    attempt: u32,
+    provider: Provider,
+) -> ChatSendResponse {
+    let waiting = queue::push_follow_up(cid, req);
+    eprintln!("[CHAT_QUEUE] conv='{cid}' xếp hàng follow-up (đang chờ {waiting})");
+    if let (Some(id), 0) = (client_id, attempt) {
+        crate::infra::store::set_client_message_conversation(id, cid);
+    }
+    ChatSendResponse {
+        ok: true,
+        conversation_id: cid.to_string(),
+        project_path: project_path.to_string(),
+        error: String::new(),
+        source: provider_source(provider).to_string(),
+        delivery: queue::DELIVERY_FOLLOW_UP.to_string(),
+    }
+}
 
 /// Chạy script đồng bộ session của Antigravity IDE (chỉ dùng cho provider agy).
 /// Script đưa vào `python3 -` qua stdin. Không có python3 thì bỏ qua (tùy chọn).
@@ -137,6 +166,7 @@ pub async fn start_chat_turn_attempt(
                     project_path: remote.project_path,
                     error,
                     source: String::new(),
+                    delivery: String::new(),
                 };
             }
         }
@@ -151,6 +181,7 @@ pub async fn start_chat_turn_attempt(
             project_path: req.project_path,
             error: "Nội dung tin nhắn trống".to_string(),
             source: String::new(),
+            delivery: String::new(),
         };
     }
     // Chuẩn bị ảnh trước khi hủy lịch tự gửi lại: gửi lỗi thì lịch đang chờ vẫn giữ nguyên
@@ -163,6 +194,7 @@ pub async fn start_chat_turn_attempt(
                 project_path: req.project_path,
                 error,
                 source: String::new(),
+                delivery: String::new(),
             };
         }
     };
@@ -184,6 +216,7 @@ pub async fn start_chat_turn_attempt(
             project_path: req.project_path,
             error: "Chưa chọn project hợp lệ cho lượt chat".to_string(),
             source: String::new(),
+            delivery: String::new(),
         };
     }
 
@@ -199,6 +232,7 @@ pub async fn start_chat_turn_attempt(
                 project_path: effective_cwd,
                 error: String::new(),
                 source: provider_source(provider).to_string(),
+                delivery: String::new(),
             };
         }
     }
@@ -232,11 +266,6 @@ pub async fn start_chat_turn_attempt(
     // `stdin_payload`: nội dung gửi qua stdin (Claude stream-json khi có ảnh); None = không dùng stdin
     // Nội dung gửi qua ACP cho lượt agy (đã ghép ghi chú project và đường dẫn ảnh)
     let mut agy_prompt: Option<String> = None;
-    // Agy ở chế độ hỏi (preset toàn cục không phải toàn quyền): đi qua ACP để agy gửi yêu cầu quyền cho người dùng
-    let agy_ask = provider == Provider::Agy
-        && tokio::task::spawn_blocking(crate::chat::agy_permission_is_ask)
-            .await
-            .unwrap_or(false);
     let (bin, args, stdin_payload) = match provider {
         Provider::ClaudeCli => {
             let (plan_mode, body) = strip_plan_command(&prompt_for_cli);
@@ -247,6 +276,7 @@ pub async fn start_chat_turn_attempt(
                     project_path: req.project_path,
                     error: "Nhập nội dung kế hoạch sau /plan".to_string(),
                     source: String::new(),
+                    delivery: String::new(),
                 };
             }
             // Nội dung luôn gửi qua stdin (stream-json): stdin giữ mở để nhận đáp án cho câu hỏi
@@ -282,7 +312,8 @@ pub async fn start_chat_turn_attempt(
                 Err(e) => return tool_missing_response(&req, e),
             };
             agy_prompt = Some(attachments::agy_prompt(&agy_text, &images));
-            (bin, agy_acp_args(req.agent_name.trim(), !agy_ask), None)
+            // Luôn toàn quyền: `agy acp --dangerously-skip-permissions` (agy không hỏi từng lệnh)
+            (bin, agy_acp_args(req.agent_name.trim(), true), None)
         }
     };
 
@@ -317,8 +348,64 @@ pub async fn start_chat_turn_attempt(
                 project_path: effective_cwd,
                 error: String::new(),
                 source: provider_source(provider).to_string(),
+                delivery: String::new(),
             };
         }
+    }
+
+    // Lượt của cuộc hội thoại đang chạy: tin mới đi theo một trong hai hàng đợi (xem `chat::queue`).
+    // agy qua hub: chèn vào lượt hiện tại (hàng steer). agy qua ACP: xếp hàng follow-up, vì mở tiến trình
+    // thứ hai sẽ chạy song song trên cùng cuộc hội thoại. Claude: chèn qua stdin ở nhánh `Busy` bên dưới,
+    // còn không có tiến trình sống thì xếp hàng follow-up (nhánh `Spawn`).
+    let streams = state
+        .active_streams
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    // Chỉ tin luồng đang chạy trong bộ nhớ (không đọc `running_turns`: dòng sót sau lỗi sẽ khiến hàng follow-up không bao giờ được gửi)
+    let running = is_resume
+        && streams
+            .values()
+            .any(|s| s.is_running && s.conversation_id == clean_conv_id);
+    if running && provider == Provider::Agy {
+        let hub_client = if AGY_CHAT_VIA_HUB
+            && matches!(req.agent_name.trim(), "" | "Coordinator" | "default")
+        {
+            agy_cascade::live_client(&clean_conv_id)
+        } else {
+            None
+        };
+        if let Some(client) = hub_client {
+            let steer_text = agy_prompt.clone().unwrap_or_default();
+            match agy_cascade::steer(client, clean_conv_id.clone(), steer_text, model.clone()).await
+            {
+                Ok(()) => {
+                    eprintln!("[CHAT_QUEUE] conv='{clean_conv_id}' chèn tin nhắn vào lượt hub đang chạy (steer)");
+                    if let (Some(id), 0) = (client_id.as_deref(), attempt) {
+                        crate::infra::store::set_client_message_conversation(id, &clean_conv_id);
+                    }
+                    return ChatSendResponse {
+                        ok: true,
+                        conversation_id: clean_conv_id,
+                        project_path: effective_cwd,
+                        error: String::new(),
+                        source: provider_source(provider).to_string(),
+                        delivery: queue::DELIVERY_STEER.to_string(),
+                    };
+                }
+                Err(e) => {
+                    eprintln!("[CHAT_QUEUE] conv='{clean_conv_id}' không chèn được vào hub, xếp hàng: {e}");
+                }
+            }
+        }
+        return enqueue_follow_up(
+            request_snapshot,
+            &clean_conv_id,
+            &effective_cwd,
+            client_id.as_deref(),
+            attempt,
+            provider,
+        );
     }
 
     // Claude: tiến trình của cuộc hội thoại còn sống và đúng cấu hình thì ghi lượt mới vào stdin, không spawn lại
@@ -338,10 +425,11 @@ pub async fn start_chat_turn_attempt(
                         project_path: effective_cwd,
                         error,
                         source: provider_source(provider).to_string(),
+                        delivery: String::new(),
                     };
                 }
                 eprintln!(
-                    "[CLAUDE_SESSION] conv='{clean_conv_id}' xếp hàng tin nhắn vào lượt đang chạy"
+                    "[CLAUDE_SESSION] conv='{clean_conv_id}' chèn tin nhắn vào lượt đang chạy (steer)"
                 );
                 if !peer_commits.is_empty() {
                     crate::bridge::commit_peer_delta(&clean_conv_id, &peer_commits);
@@ -355,6 +443,7 @@ pub async fn start_chat_turn_attempt(
                     project_path: effective_cwd,
                     error: String::new(),
                     source: provider_source(provider).to_string(),
+                    delivery: queue::DELIVERY_STEER.to_string(),
                 };
             }
             claude_session::Lookup::Reuse(session) => {
@@ -385,6 +474,7 @@ pub async fn start_chat_turn_attempt(
                         project_path: effective_cwd,
                         error,
                         source: provider_source(provider).to_string(),
+                        delivery: String::new(),
                     };
                 }
                 if !peer_commits.is_empty() {
@@ -399,18 +489,30 @@ pub async fn start_chat_turn_attempt(
                     project_path: effective_cwd,
                     error: String::new(),
                     source: provider_source(provider).to_string(),
+                    delivery: String::new(),
                 };
             }
-            claude_session::Lookup::Spawn => {}
+            claude_session::Lookup::Spawn => {
+                // Lượt đang chạy nhưng không có tiến trình sống để chèn: không mở tiến trình thứ hai
+                // cho cùng cuộc hội thoại, xếp hàng follow-up thay vào đó
+                if running {
+                    return enqueue_follow_up(
+                        request_snapshot,
+                        &clean_conv_id,
+                        &effective_cwd,
+                        client_id.as_deref(),
+                        attempt,
+                        provider,
+                    );
+                }
+            }
         }
     }
 
-    // agy: lượt đi qua hub (RPC Cascade, như extension Antigravity) khi hub đang chạy, không có ảnh và không
-    // chọn agent riêng. Không dùng được thì rơi xuống đường ACP bên dưới.
+    // agy: lượt đi qua hub (RPC Cascade) khi `AGY_CHAT_VIA_HUB` bật, không chọn agent riêng và hub đang chạy.
+    // Đang tắt: mọi lượt agy đi qua ACP (`agy acp --dangerously-skip-permissions`).
     let agent_is_default = matches!(req.agent_name.trim(), "" | "Coordinator" | "default");
-    // Ảnh không cần đường riêng: `agy_prompt` đã ghép đường dẫn ảnh vào prompt cho cả hai đường. Mọi lượt agy
-    // mặc định đi qua hub để không trộn hai cách đánh số bước (ACP và Cascade) trong cùng một conversation.
-    if provider == Provider::Agy && agent_is_default && !agy_ask {
+    if AGY_CHAT_VIA_HUB && provider == Provider::Agy && agent_is_default {
         if let Some(client) = crate::agy_account::chat_hub_client() {
             let request = agy_cascade::Request {
                 conversation_id: clean_conv_id.clone(),
@@ -452,6 +554,7 @@ pub async fn start_chat_turn_attempt(
                         project_path: effective_cwd,
                         error: String::new(),
                         source: provider_source(provider).to_string(),
+                        delivery: String::new(),
                     };
                 }
                 Err(e) => {
@@ -517,6 +620,7 @@ pub async fn start_chat_turn_attempt(
                 project_path: effective_cwd,
                 error: format!("Không thể khởi chạy {} ({}): {}", label, bin, e),
                 source: provider_source(provider).to_string(),
+                delivery: String::new(),
             };
         }
     };
@@ -668,5 +772,6 @@ pub async fn start_chat_turn_attempt(
         project_path: effective_cwd,
         error: String::new(),
         source: provider_source(provider).to_string(),
+        delivery: String::new(),
     }
 }

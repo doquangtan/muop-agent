@@ -621,7 +621,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 }
 
 /// Thư mục chứa các điểm mount, dưới `$HOME`
-fn mounts_root() -> Result<PathBuf, String> {
+pub(crate) fn mounts_root() -> Result<PathBuf, String> {
     let home = std::env::var("HOME").map_err(|_| "không xác định được $HOME".to_string())?;
     Ok(PathBuf::from(home).join(MOUNTS_SUBDIR))
 }

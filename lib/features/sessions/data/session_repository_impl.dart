@@ -189,6 +189,21 @@ class SessionRepositoryImpl implements SessionRepository {
   }
 
   @override
+  Future<ServerActionResult> setConversationPinned({
+    required String address,
+    required String conversationId,
+    required bool pinned,
+  }) {
+    return postServerAction(
+      Uri.parse('${normalizeBaseUrl(address)}/api/conversation/pin'),
+      {'conversationId': conversationId, 'pinned': pinned},
+      failureMessage: pinned
+          ? 'Không ghim được conversation'
+          : 'Không bỏ ghim được conversation',
+    );
+  }
+
+  @override
   Future<ServerMeta?> fetchRemoteMeta(String address) async {
     final map = await restGetJson(address, '/api/meta');
     if (map == null || map.containsKey('error')) return null;

@@ -1,5 +1,31 @@
 import 'dart:typed_data';
 
+/// Thông tin một màn hình có sẵn trong phiên stream trên server
+class ScreenDisplayInfo {
+  const ScreenDisplayInfo({
+    required this.index,
+    required this.name,
+    required this.width,
+    required this.height,
+    required this.active,
+  });
+
+  final int index;
+  final String name;
+  final int width;
+  final int height;
+  final bool active;
+
+  factory ScreenDisplayInfo.fromJson(Map<String, dynamic> json) =>
+      ScreenDisplayInfo(
+        index: (json['index'] as num?)?.toInt() ?? 0,
+        name: '${json['name'] ?? ''}',
+        width: (json['width'] as num?)?.toInt() ?? 0,
+        height: (json['height'] as num?)?.toInt() ?? 0,
+        active: json['active'] == true,
+      );
+}
+
 /// Trạng thái quay màn hình trên server (`screen:status`)
 class ScreenStatus {
   const ScreenStatus({
@@ -11,6 +37,8 @@ class ScreenStatus {
     this.viewerUrl = '',
     this.controlAvailable = false,
     this.controlError = '',
+    this.activeScreen = 0,
+    this.screens = const [],
   });
 
   /// Luồng đang chạy
@@ -37,6 +65,12 @@ class ScreenStatus {
   /// Lý do máy chủ chưa điều khiển được (rỗng khi sẵn sàng)
   final String controlError;
 
+  /// Chỉ số màn hình đang stream (`0`-based)
+  final int activeScreen;
+
+  /// Danh sách các màn hình trong phiên stream hiện tại
+  final List<ScreenDisplayInfo> screens;
+
   double get aspectRatio {
     if (width > 0 && height > 0) return width / height;
     return 16 / 9;
@@ -46,6 +80,15 @@ class ScreenStatus {
     final height = (json['height'] as num?)?.toInt() ?? 720;
     final rawWidth = (json['width'] as num?)?.toInt() ?? 0;
     final width = rawWidth > 0 ? rawWidth : (height * 16 / 9).round();
+    final rawScreens = json['screens'];
+    final screens = rawScreens is List
+        ? rawScreens
+              .whereType<Map<dynamic, dynamic>>()
+              .map(
+                (m) => ScreenDisplayInfo.fromJson(Map<String, dynamic>.from(m)),
+              )
+              .toList(growable: false)
+        : const <ScreenDisplayInfo>[];
     return ScreenStatus(
       streaming: json['streaming'] == true,
       starting: json['starting'] == true,
@@ -55,6 +98,8 @@ class ScreenStatus {
       viewerUrl: '${json['viewerUrl'] ?? ''}',
       controlAvailable: json['controlAvailable'] == true,
       controlError: '${json['controlError'] ?? ''}',
+      activeScreen: (json['activeScreen'] as num?)?.toInt() ?? 0,
+      screens: screens,
     );
   }
 }

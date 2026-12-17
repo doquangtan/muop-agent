@@ -32,6 +32,15 @@ abstract class ScreenRepository {
   /// Yêu cầu máy chủ bật quyền điều khiển từ xa (và đối soát lại trạng thái thật từ máy chủ)
   Future<ScreenStatus> enableControl();
 
+  /// Chuyển màn hình đang stream sang chỉ số [index] và đối soát trạng thái thật từ máy chủ
+  Future<ScreenStatus> selectScreen(int index);
+
+  /// Mở lại hộp thoại chọn nguồn màn hình (Linux) để chọn lại / thêm nhiều màn hình
+  Future<ScreenStatus> reselectScreens();
+
+  /// Dừng quay màn hình hoặc hủy hộp thoại chờ xác nhận đang mở trên máy chủ
+  Future<ScreenStatus> stopScreen();
+
   /// Đối soát trạng thái màn hình trực tiếp từ REST (`GET /api/screen/status`)
   Future<ScreenStatus> fetchStatus();
 

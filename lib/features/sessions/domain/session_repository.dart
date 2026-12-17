@@ -34,6 +34,13 @@ abstract class SessionRepository {
     required String conversationId,
   });
 
+  /// Ghim hoặc bỏ ghim conversation trong project (lưu trên máy chủ). Chỉ đổi trạng thái khi máy chủ xác nhận.
+  Future<ServerActionResult> setConversationPinned({
+    required String address,
+    required String conversationId,
+    required bool pinned,
+  });
+
   Future<ServerMeta?> fetchRemoteMeta(String address);
 
   Future<Map<String, ChatTurnStreamState>?> fetchRemoteStreams(String address);

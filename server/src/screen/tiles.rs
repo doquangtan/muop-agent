@@ -364,7 +364,9 @@ struct HubState {
 pub struct TileHub {
     state: Mutex<HubState>,
     tx: watch::Sender<u64>,
+    _rx: watch::Receiver<u64>,
     next_seq: AtomicU64,
+    epoch: AtomicU64,
 }
 
 pub enum NextPackets {
@@ -388,8 +390,14 @@ impl TileHub {
                 history: VecDeque::with_capacity(MAX_HISTORY),
             }),
             tx,
+            _rx,
             next_seq: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
         })
+    }
+
+    pub fn current_epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
     }
 
     pub fn subscribe(&self) -> watch::Receiver<u64> {
@@ -398,6 +406,7 @@ impl TileHub {
 
     /// Đăng khung FULL mới (1 ô hoặc lưới 4×2 ô nén song song) kèm buffer RGB gốc.
     /// Trả về `(seq, old_rgb)` để caller tái sử dụng buffer nếu không còn ai giữ.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn publish_full_tiles(
         &self,
         width: u16,
@@ -405,6 +414,21 @@ impl TileHub {
         rgb: Arc<Vec<u8>>,
         tiles: Vec<EncodedTile>,
     ) -> (u64, Option<Arc<Vec<u8>>>) {
+        self.publish_full_tiles_for_epoch(self.current_epoch(), width, height, rgb, tiles)
+    }
+
+    /// Phiên bản kiểm tra `epoch`: bỏ qua nếu `clear()` đã xảy ra trong lúc luồng cũ đang nén.
+    pub fn publish_full_tiles_for_epoch(
+        &self,
+        epoch: u64,
+        width: u16,
+        height: u16,
+        rgb: Arc<Vec<u8>>,
+        tiles: Vec<EncodedTile>,
+    ) -> (u64, Option<Arc<Vec<u8>>>) {
+        if self.epoch.load(Ordering::SeqCst) != epoch {
+            return (0, Some(rgb));
+        }
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let single_jpeg = (tiles.len() == 1).then(|| Arc::new(tiles[0].jpeg.clone()));
         let wire = Arc::new(encode_wire_packet(seq, width, height, true, &tiles));
@@ -414,6 +438,9 @@ impl TileHub {
             wire: wire.clone(),
         });
         let old_rgb = if let Ok(mut st) = self.state.lock() {
+            if self.epoch.load(Ordering::SeqCst) != epoch {
+                return (0, Some(rgb));
+            }
             st.width = width;
             st.height = height;
             st.latest_seq = seq;
@@ -430,7 +457,32 @@ impl TileHub {
         (seq, old_rgb)
     }
 
+    /// Bản chụp RGB24 mới nhất đang lưu trong hub (dùng giữ cache trước khi đổi sang màn khác)
+    pub fn snapshot_latest(&self) -> Option<(u16, u16, Arc<Vec<u8>>)> {
+        let st = self.state.lock().ok()?;
+        let rgb = st.latest_rgb.as_ref()?.clone();
+        (st.width > 0 && st.height > 0).then_some((st.width, st.height, rgb))
+    }
+
+    /// Đăng ngay một khung RGB24 đã đệm sẵn thành khung FULL (dùng khi chuyển màn hình tĩnh).
+    pub fn publish_rgb_snapshot(
+        &self,
+        epoch: u64,
+        width: u16,
+        height: u16,
+        rgb: Arc<Vec<u8>>,
+    ) -> Option<u64> {
+        let tiles =
+            encode_full_parallel_tiles(&rgb, width as u32, height as u32, FULL_SHARP_QUALITY);
+        if tiles.is_empty() {
+            return None;
+        }
+        let (seq, _) = self.publish_full_tiles_for_epoch(epoch, width, height, rgb, tiles);
+        (seq > 0).then_some(seq)
+    }
+
     /// Đăng khung cập nhật các ô bẩn (delta); trả về `(seq, old_rgb)` để tái sử dụng buffer.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn publish_tiles(
         &self,
         width: u16,
@@ -438,6 +490,21 @@ impl TileHub {
         rgb: Arc<Vec<u8>>,
         tiles: Vec<EncodedTile>,
     ) -> (u64, Option<Arc<Vec<u8>>>) {
+        self.publish_tiles_for_epoch(self.current_epoch(), width, height, rgb, tiles)
+    }
+
+    /// Phiên bản kiểm tra `epoch` cho delta tiles.
+    pub fn publish_tiles_for_epoch(
+        &self,
+        epoch: u64,
+        width: u16,
+        height: u16,
+        rgb: Arc<Vec<u8>>,
+        tiles: Vec<EncodedTile>,
+    ) -> (u64, Option<Arc<Vec<u8>>>) {
+        if self.epoch.load(Ordering::SeqCst) != epoch {
+            return (0, Some(rgb));
+        }
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let wire = Arc::new(encode_wire_packet(seq, width, height, false, &tiles));
         let pkt = Arc::new(TilePacket {
@@ -446,6 +513,9 @@ impl TileHub {
             wire,
         });
         let old_rgb = if let Ok(mut st) = self.state.lock() {
+            if self.epoch.load(Ordering::SeqCst) != epoch {
+                return (0, Some(rgb));
+            }
             st.width = width;
             st.height = height;
             st.latest_seq = seq;
@@ -462,8 +532,9 @@ impl TileHub {
         (seq, old_rgb)
     }
 
-    /// Xóa dữ liệu khi luồng dừng
+    /// Xóa dữ liệu khi luồng dừng hoặc đổi màn hình (tăng `epoch` để chặn worker cũ ghi đè).
     pub fn clear(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut st) = self.state.lock() {
             st.latest_rgb = None;
             st.cached_full_wire = None;
@@ -726,5 +797,28 @@ mod tests {
             }
             _ => panic!("client liên tiếp phải nhận Packets"),
         }
+    }
+
+    #[test]
+    fn clear_bumps_epoch_and_blocks_stale_workers() {
+        let hub = TileHub::new();
+        let old_epoch = hub.current_epoch();
+        hub.clear();
+        let new_epoch = hub.current_epoch();
+        assert_ne!(old_epoch, new_epoch);
+
+        let stale_rgb = Arc::new(solid_rgb(256, 128, 10, 20, 30));
+        let stale_tiles = encode_full_parallel_tiles(&stale_rgb, 256, 128, 74);
+        let (stale_seq, _) =
+            hub.publish_full_tiles_for_epoch(old_epoch, 256, 128, stale_rgb, stale_tiles);
+        assert_eq!(stale_seq, 0);
+        assert!(hub.latest_full_jpeg().is_none());
+
+        let fresh_rgb = Arc::new(solid_rgb(320, 240, 40, 50, 60));
+        let seq = hub
+            .publish_rgb_snapshot(new_epoch, 320, 240, fresh_rgb)
+            .expect("phải đăng được snapshot với epoch mới");
+        assert!(seq > 0);
+        assert!(hub.next_for(0).is_some());
     }
 }

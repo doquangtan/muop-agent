@@ -62,6 +62,10 @@ fn open() -> Option<Connection> {
              project_path TEXT NOT NULL DEFAULT '',
              session_count INTEGER NOT NULL DEFAULT 0
          );
+         CREATE TABLE IF NOT EXISTS conversation_pins (
+             conversation_id TEXT PRIMARY KEY,
+             pinned_at TEXT NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS transcript_meta (
              kind TEXT NOT NULL,
              conversation_id TEXT NOT NULL,
@@ -902,6 +906,40 @@ pub fn hidden_conversation_ids() -> std::collections::HashSet<String> {
     with_db(|c| {
         let mut stmt = c
             .prepare("SELECT conversation_id FROM hidden_conversations")
+            .ok()?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).ok()?;
+        Some(rows.flatten().collect())
+    })
+    .unwrap_or_default()
+}
+
+/// Ghim hoặc bỏ ghim conversation. Lưu ở máy chủ để mọi client (Flutter, web, desktop) thấy cùng trạng thái.
+/// Ghim lại conversation đã ghim thì giữ nguyên thời điểm ghim cũ.
+pub fn set_conversation_pinned(conversation_id: &str, pinned: bool) -> bool {
+    with_db(|c| {
+        if pinned {
+            c.execute(
+                "INSERT INTO conversation_pins (conversation_id, pinned_at) VALUES (?1, ?2)
+                 ON CONFLICT(conversation_id) DO NOTHING",
+                params![conversation_id, chrono::Utc::now().to_rfc3339()],
+            )
+            .ok()
+        } else {
+            c.execute(
+                "DELETE FROM conversation_pins WHERE conversation_id = ?1",
+                params![conversation_id],
+            )
+            .ok()
+        }
+    })
+    .is_some()
+}
+
+/// Các conversation đang được ghim
+pub fn pinned_conversation_ids() -> std::collections::HashSet<String> {
+    with_db(|c| {
+        let mut stmt = c
+            .prepare("SELECT conversation_id FROM conversation_pins")
             .ok()?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0)).ok()?;
         Some(rows.flatten().collect())

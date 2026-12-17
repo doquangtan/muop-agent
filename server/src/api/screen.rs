@@ -1,18 +1,22 @@
 //! Điều khiển quay màn hình và tắt server qua REST: menu bar của app macOS dùng; tray Linux gọi trực tiếp `ScreenManager`.
 
 use crate::chat::AppState;
+use crate::screen::input::{canonical_ip, is_supported_key, normalize_key_name, RemoteInputEvent};
 use crate::screen::tiles::NextPackets;
-use crate::screen::ScreenStatus;
+use crate::screen::{ScreenStatus, TimedInputEvent};
 use axum::{
     body::Body,
-    extract::{Query, State},
+    extract::{ConnectInfo, Query, State},
     http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
+use base64::{engine::general_purpose::STANDARD as B64_STANDARD, Engine as _};
 use futures_util::stream;
 use serde::Deserialize;
+use serde_json::json;
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 /// Thời gian đợi tối đa của một lần long-poll (ms)
@@ -223,13 +227,303 @@ pub async fn handle_screen_status(State(st): State<AppState>) -> Json<ScreenStat
 
 /// Bật nếu đang tắt, tắt nếu đang bật. Trả trạng thái ngay (có thể còn `starting`; client hỏi lại).
 pub async fn handle_screen_toggle(State(st): State<AppState>) -> Json<ScreenStatus> {
+    tracing::info!("📺 REST POST /api/screen/toggle");
     st.screen.toggle();
     Json(st.screen.status())
 }
 
 /// Yêu cầu bật quyền điều khiển chuột và bàn phím từ xa cho luồng màn hình.
 pub async fn handle_screen_enable_control(State(st): State<AppState>) -> Json<ScreenStatus> {
+    tracing::info!("📺 REST POST /api/screen/enable-control");
     Json(st.screen.enable_control().await)
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_capture_wait_ms() -> u64 {
+    DEFAULT_FRAME_WAIT_MS
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenStartBody {
+    #[serde(default = "default_true")]
+    pub with_control: bool,
+    #[serde(default)]
+    pub reselect: bool,
+    #[serde(default)]
+    pub screen_index: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenSelectBody {
+    pub index: usize,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenCaptureBody {
+    #[serde(default = "default_true")]
+    pub auto_start: bool,
+    #[serde(default)]
+    pub wait_newer: bool,
+    #[serde(default = "default_capture_wait_ms")]
+    pub wait_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordUnit {
+    #[default]
+    Normalized,
+    Pixel,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenInputItem {
+    #[serde(flatten)]
+    pub event: RemoteInputEvent,
+    #[serde(default)]
+    pub delay_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenInputBody {
+    #[serde(default = "default_true")]
+    pub auto_enable_control: bool,
+    #[serde(default)]
+    pub unit: CoordUnit,
+    #[serde(default)]
+    pub events: Vec<ScreenInputItem>,
+}
+
+fn to_norm(val: f64, span: u32, unit: CoordUnit) -> Result<f64, String> {
+    if !val.is_finite() {
+        return Err("Toạ độ không hợp lệ".to_string());
+    }
+    match unit {
+        CoordUnit::Normalized => Ok(val.clamp(0.0, 1.0)),
+        CoordUnit::Pixel => {
+            if span == 0 {
+                return Err("Chưa biết kích thước màn hình để quy đổi toạ độ pixel".to_string());
+            }
+            Ok((val / span as f64).clamp(0.0, 1.0))
+        }
+    }
+}
+
+/// Chuẩn hoá tên phím và toạ độ (pixel → [0.0, 1.0]) cho một danh sách sự kiện điều khiển.
+pub fn resolve_input_events(
+    items: Vec<ScreenInputItem>,
+    unit: CoordUnit,
+    width: u32,
+    height: u32,
+) -> Result<Vec<TimedInputEvent>, String> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let delay_ms = item.delay_ms.unwrap_or(0);
+        let event = match item.event {
+            RemoteInputEvent::Move { x, y } => RemoteInputEvent::Move {
+                x: to_norm(x, width, unit)?,
+                y: to_norm(y, height, unit)?,
+            },
+            RemoteInputEvent::MouseDown { button, x, y } => RemoteInputEvent::MouseDown {
+                button,
+                x: x.map(|v| to_norm(v, width, unit)).transpose()?,
+                y: y.map(|v| to_norm(v, height, unit)).transpose()?,
+            },
+            RemoteInputEvent::MouseUp { button, x, y } => RemoteInputEvent::MouseUp {
+                button,
+                x: x.map(|v| to_norm(v, width, unit)).transpose()?,
+                y: y.map(|v| to_norm(v, height, unit)).transpose()?,
+            },
+            RemoteInputEvent::KeyDown { key, text } => {
+                let norm = normalize_key_name(&key);
+                if !is_supported_key(&norm) && text.as_deref().unwrap_or("").is_empty() {
+                    return Err(format!("Phím không được hỗ trợ: {key}"));
+                }
+                RemoteInputEvent::KeyDown { key: norm, text }
+            }
+            RemoteInputEvent::KeyUp { key } => {
+                let norm = normalize_key_name(&key);
+                if !is_supported_key(&norm) {
+                    return Err(format!("Phím không được hỗ trợ: {key}"));
+                }
+                RemoteInputEvent::KeyUp { key: norm }
+            }
+            other => other,
+        };
+        out.push(TimedInputEvent { event, delay_ms });
+    }
+    Ok(out)
+}
+
+/// POST /api/screen/start: bật (hoặc mở lại chọn nhiều màn hình với `reselect=true`) luồng quay màn hình
+pub async fn handle_screen_start(
+    State(st): State<AppState>,
+    body: Option<Json<ScreenStartBody>>,
+) -> Json<serde_json::Value> {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    tracing::info!(
+        "📺 REST POST /api/screen/start (with_control={}, reselect={}, screen_index={:?})",
+        req.with_control,
+        req.reselect,
+        req.screen_index
+    );
+    let status = st
+        .screen
+        .ensure_started_opts(req.with_control, req.reselect, req.screen_index)
+        .await;
+    let ok = status.streaming || status.starting || status.error.is_empty();
+    let error = if ok {
+        String::new()
+    } else {
+        status.error.clone()
+    };
+    Json(json!({
+        "ok": ok,
+        "error": error,
+        "status": status,
+    }))
+}
+
+/// POST /api/screen/select: chuyển màn hình đang stream (0, 1, ...)
+pub async fn handle_screen_select(
+    State(st): State<AppState>,
+    Json(body): Json<ScreenSelectBody>,
+) -> Json<serde_json::Value> {
+    match st.screen.select_screen(body.index).await {
+        Ok(status) => Json(json!({
+            "ok": true,
+            "status": status,
+        })),
+        Err(error) => Json(json!({
+            "ok": false,
+            "error": error,
+            "status": st.screen.status(),
+        })),
+    }
+}
+
+/// GET /api/screen/screens: danh sách các màn hình trong phiên stream hiện tại
+pub async fn handle_screen_list(State(st): State<AppState>) -> Json<serde_json::Value> {
+    let status = st.screen.status();
+    Json(json!({
+        "ok": true,
+        "activeScreen": status.active_screen,
+        "screens": status.screens,
+    }))
+}
+
+/// POST /api/screen/stop: tắt luồng quay màn hình
+pub async fn handle_screen_stop(State(st): State<AppState>) -> Json<serde_json::Value> {
+    tracing::info!("📺 REST POST /api/screen/stop");
+    st.screen.stop().await;
+    Json(json!({
+        "ok": true,
+        "status": st.screen.status(),
+    }))
+}
+
+/// POST /api/screen/capture: chụp khung hình JPEG hiện tại (tự bật stream nếu `autoStart=true`)
+pub async fn handle_screen_capture(
+    State(st): State<AppState>,
+    body: Option<Json<ScreenCaptureBody>>,
+) -> Json<serde_json::Value> {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    match st
+        .screen
+        .capture_jpeg(req.auto_start, req.wait_newer, req.wait_ms)
+        .await
+    {
+        Ok(frame) => Json(json!({
+            "ok": true,
+            "seq": frame.seq,
+            "width": frame.width,
+            "height": frame.height,
+            "changed": frame.changed,
+            "viewerUrl": frame.viewer_url,
+            "controlAvailable": frame.control_available,
+            "mimeType": "image/jpeg",
+            "imageBase64": B64_STANDARD.encode(&frame.jpeg),
+        })),
+        Err(error) => Json(json!({
+            "ok": false,
+            "error": error,
+            "status": st.screen.status(),
+        })),
+    }
+}
+
+/// POST /api/screen/input: điều khiển chuột & bàn phím trên chính máy hiện tại (chỉ chấp nhận từ loopback cho MCP,
+/// không bị chặn loopback như socket của app).
+pub async fn handle_screen_input(
+    State(st): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(body): Json<ScreenInputBody>,
+) -> Response {
+    if !canonical_ip(addr.ip()).is_loopback() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "REST /api/screen/input chỉ cho phép gọi từ máy cục bộ (MCP)",
+            })),
+        )
+            .into_response();
+    }
+    if body.events.is_empty() {
+        return Json(json!({
+            "ok": false,
+            "error": "Danh sách events không được rỗng",
+        }))
+        .into_response();
+    }
+    if body.auto_enable_control {
+        if let Err(error) = st.screen.ensure_control_ready().await {
+            return Json(json!({
+                "ok": false,
+                "error": error,
+                "status": st.screen.status(),
+            }))
+            .into_response();
+        }
+    }
+    let current = st.screen.status();
+    let events = match resolve_input_events(body.events, body.unit, current.width, current.height) {
+        Ok(ev) => ev,
+        Err(error) => {
+            return Json(json!({
+                "ok": false,
+                "error": error,
+            }))
+            .into_response();
+        }
+    };
+    let count = events.len();
+    match st
+        .screen
+        .execute_input_batch("mcp-local", false, events)
+        .await
+    {
+        Ok(status) => Json(json!({
+            "ok": true,
+            "applied": count,
+            "status": status,
+        }))
+        .into_response(),
+        Err(error) => Json(json!({
+            "ok": false,
+            "error": error,
+            "status": st.screen.status(),
+        }))
+        .into_response(),
+    }
 }
 
 /// Tắt server theo yêu cầu của menu bar. Trả lời trước, rồi dừng quay màn hình (để ffmpeg con không bị bỏ lại)
@@ -281,5 +575,58 @@ mod tests {
             &chunk[expected_head.len()..],
             &[0xFF, 0xD8, 0xFF, 0xD9, b'\r', b'\n']
         );
+    }
+
+    #[test]
+    fn resolves_pixel_coordinates_and_key_aliases() {
+        let items = vec![
+            ScreenInputItem {
+                event: RemoteInputEvent::Move { x: 960.0, y: 540.0 },
+                delay_ms: Some(10),
+            },
+            ScreenInputItem {
+                event: RemoteInputEvent::KeyDown {
+                    key: "ctrl".into(),
+                    text: None,
+                },
+                delay_ms: None,
+            },
+            ScreenInputItem {
+                event: RemoteInputEvent::KeyUp { key: "c".into() },
+                delay_ms: None,
+            },
+        ];
+        let resolved = resolve_input_events(items, CoordUnit::Pixel, 1920, 1080).unwrap();
+        assert_eq!(resolved[0].event, RemoteInputEvent::Move { x: 0.5, y: 0.5 });
+        assert_eq!(resolved[0].delay_ms, 10);
+        assert_eq!(
+            resolved[1].event,
+            RemoteInputEvent::KeyDown {
+                key: "ControlLeft".into(),
+                text: None,
+            }
+        );
+        assert_eq!(
+            resolved[2].event,
+            RemoteInputEvent::KeyUp { key: "KeyC".into() }
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_key_and_zero_screen_size_for_pixels() {
+        let bad_key = vec![ScreenInputItem {
+            event: RemoteInputEvent::KeyDown {
+                key: "InvalidKeyXYZ".into(),
+                text: None,
+            },
+            delay_ms: None,
+        }];
+        assert!(resolve_input_events(bad_key, CoordUnit::Normalized, 1920, 1080).is_err());
+
+        let px = vec![ScreenInputItem {
+            event: RemoteInputEvent::Move { x: 100.0, y: 100.0 },
+            delay_ms: None,
+        }];
+        assert!(resolve_input_events(px, CoordUnit::Pixel, 0, 0).is_err());
     }
 }

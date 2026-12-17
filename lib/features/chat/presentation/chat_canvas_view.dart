@@ -344,6 +344,9 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
   String? _dismissedGitAheadHash;
   bool _isPushingGit = false;
 
+  /// Người dùng vừa bấm Dừng: nút đổi thành "Đang dừng…" ngay, và tự mở lại sau một lúc nếu lượt chưa dừng
+  bool _stopRequested = false;
+
   /// Lưu trạng thái mở rộng (show full) của từng đoạn response theo turnIndex
   final Set<int> _expandedResponseTurns = {};
 
@@ -392,6 +395,8 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
   @override
   void didUpdateWidget(covariant ChatCanvasView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    // Lượt đã dừng hoặc kết thúc: trạng thái "đang dừng" không còn ý nghĩa
+    if (!_ChatCanvasViewState._isTurnRunning(widget)) _stopRequested = false;
     final oldId = oldWidget.session?.id;
     final newId = widget.session?.id;
     if (oldId != newId ||

@@ -3,7 +3,7 @@
 FLUTTER ?= $(shell if [ -x $(HOME)/flutter/bin/flutter ]; then echo $(HOME)/flutter/bin/flutter; elif command -v flutter >/dev/null 2>&1; then command -v flutter; else echo flutter; fi)
 CARGO ?= $(HOME)/.cargo/bin/cargo
 
-.PHONY: install-desktop-entry run server build-server build-server-mac build build-linux build-apk build-all analyze restart-linux clean start-daemon stop-daemon restart-daemon status-daemon deb deb-server appimage build-web
+.PHONY: mac-import-signing install-desktop-entry run server build-server build-server-mac build build-linux build-apk build-all analyze restart-linux clean start-daemon stop-daemon restart-daemon status-daemon deb deb-server appimage build-web
 
 ## Chạy ứng dụng giao diện Flutter trên Linux Desktop
 run:
@@ -64,11 +64,18 @@ build-server-mac:
 # Ví dụ: make build-macos-app MAC_HOST=user@ip MAC_SSH_KEY=... MAC_FEATURES=mac-fuse 'MAC_PKG_CONFIG_PATH=/Users/<user>/muop-install/pkgconfig'
 # Lưu ý: MAC_PKG_CONFIG_PATH phải là đường dẫn tuyệt đối (make không mở rộng $HOME đúng trong biến này).
 MAC_APP_DIR ?= /Volumes/Untitled/muop-agent
+# Chứng chỉ ký cố định (p12 + mật khẩu) giữ ở máy Linux, ngoài repo. Gửi sang Mac mỗi lần build để ký đúng chữ ký.
+SIGN_CONFIG ?= ../config/signing
+mac-import-signing:
+	@test -f $(SIGN_CONFIG)/muop-agent-signing.p12 -a -f $(SIGN_CONFIG)/p12.pw || (echo "Thiếu $(SIGN_CONFIG)/muop-agent-signing.p12 hoặc p12.pw" && exit 1)
+	@test -n "$(MAC_HOST)" || (echo "Thiếu MAC_HOST" && exit 1)
+	$(MAC_SCP) $(SIGN_CONFIG)/muop-agent-signing.p12 $(SIGN_CONFIG)/p12.pw $(MAC_HOST):/tmp/
+	$(MAC_SSH) $(MAC_HOST) 'sh -s' < packaging/macos/import-signing-identity.sh
 MAC_SCP = scp -o BatchMode=yes -o ConnectTimeout=8 $(if $(MAC_SSH_KEY),-i $(MAC_SSH_KEY) -o IdentitiesOnly=yes)
 APP_VERSION := $(shell sed -n 's/^version: *//p' pubspec.yaml | tr '+' '-')
-build-macos-app: build-server-mac
+build-macos-app: build-server-mac mac-import-signing
 	rsync -az --exclude='.git/' --exclude='build/' --exclude='.dart_tool/' --exclude='server/target/' --exclude='macos/Pods/' --exclude='*.ipa' --exclude='*.pkg' -e "$(MAC_SSH)" ./ $(MAC_HOST):$(MAC_APP_DIR)/
-	$(MAC_SSH) $(MAC_HOST) 'export PATH="/opt/homebrew/bin:$$HOME/flutter/bin:$$PATH"; cd $(MAC_APP_DIR) && flutter pub get && flutter build macos --release && flutter build web --release && APP=build/macos/Build/Products/Release/muop_agent.app && SIGN="-"; if [ -f "$$HOME/muop-install/signing/pw" ] && security unlock-keychain -p "$$(cat $$HOME/muop-install/signing/pw)" "$$HOME/Library/Keychains/muop-signing.keychain-db" 2>/dev/null; then security list-keychains -d user -s "$$HOME/Library/Keychains/muop-signing.keychain-db" "$$HOME/Library/Keychains/login.keychain-db"; SIGN="Muop Agents Local Signing"; fi && codesign --force --deep --sign "$$SIGN" --entitlements macos/Runner/Release.entitlements "$$APP" && echo "signed: $$SIGN" && (cd macos/menubar && swiftc -O -framework AppKit -o "$$HOME/$(MAC_BUILD_DIR)/muop-agent-tray" main.swift) && sh packaging/macos/build-pkg.sh "$$APP" "$$HOME/$(MAC_BUILD_DIR)/server/target/release/muop-agent-server" "$$HOME/$(MAC_BUILD_DIR)/muop-agent-tray" "$(APP_VERSION)" "$(MAC_APP_DIR)/build/macos-pkg/muop-agent-macos-$(APP_VERSION).pkg" "$(MAC_APP_DIR)/build/web" && echo "PKG_BUILT_OK"'
+	$(MAC_SSH) $(MAC_HOST) 'export PATH="/opt/homebrew/bin:$$HOME/flutter/bin:$$PATH"; cd $(MAC_APP_DIR) && flutter pub get && flutter build macos --release && flutter build web --release && APP=build/macos/Build/Products/Release/muop_agent.app && SIGN="-"; if [ -f "$$HOME/muop-install/signing/pw" ] && security unlock-keychain -p "$$(cat $$HOME/muop-install/signing/pw)" "$$HOME/Library/Keychains/muop-signing.keychain-db" 2>/dev/null; then security list-keychains -d user -s "$$HOME/Library/Keychains/muop-signing.keychain-db" "$$HOME/Library/Keychains/login.keychain-db"; SIGN="Muop Agents Local Signing"; fi && codesign --force --deep --sign "$$SIGN" --entitlements macos/Runner/Release.entitlements "$$APP" && echo "signed: $$SIGN" && (cd macos/menubar && swiftc -O -framework AppKit -o "$$HOME/$(MAC_BUILD_DIR)/muop-agent-tray" main.swift) && MUOP_SIGN_ID="$$SIGN" sh packaging/macos/build-pkg.sh "$$APP" "$$HOME/$(MAC_BUILD_DIR)/server/target/release/muop-agent-server" "$$HOME/$(MAC_BUILD_DIR)/muop-agent-tray" "$(APP_VERSION)" "$(MAC_APP_DIR)/build/macos-pkg/muop-agent-macos-$(APP_VERSION).pkg" "$(MAC_APP_DIR)/build/web" && echo "PKG_BUILT_OK"'
 	$(MAC_SCP) $(MAC_HOST):$(MAC_APP_DIR)/build/macos-pkg/muop-agent-macos-$(APP_VERSION).pkg ./
 	@echo "✅ Gói cài đặt: ./muop-agent-macos-$(APP_VERSION).pkg (cài bằng: make install-macos-pkg MAC_HOST=...)"
 
@@ -89,7 +96,7 @@ macos-autostart-off:
 	@test -n "$(MAC_HOST)" || (echo "Thiếu MAC_HOST, ví dụ: make macos-autostart-off MAC_HOST=user@192.168.1.10" && exit 1)
 	$(MAC_SSH) $(MAC_HOST) 'P="$$HOME/Library/LaunchAgents/$(MAC_AUTOSTART_LABEL).plist"; launchctl bootout gui/$$(id -u)/$(MAC_AUTOSTART_LABEL) 2>/dev/null; rm -f "$$P" && echo "autostart: đã tắt"'
 
-## Đóng gói server + ứng dụng Linux thành một file .deb (build/deb/)
+## Đóng gói hai gói .deb: muop-agent-server + muop-agent-ui, kèm install-muop-agent.sh (chọn cài) trong build/deb/
 deb:
 	FLUTTER=$(FLUTTER) CARGO=$(CARGO) bash packaging/build-deb.sh
 
@@ -106,8 +113,16 @@ appimage:
 WEB_DIR ?= $(HOME)/.local/share/muop-agent/web
 build-web:
 	$(FLUTTER) build web --release
-	@rm -rf "$(WEB_DIR)" && mkdir -p "$(WEB_DIR)" && cp -r build/web/. "$(WEB_DIR)/"
+	@tmp=$$(mktemp -d) && { [ -d "$(WEB_DIR)/assets/downloads" ] && mkdir -p "$$tmp/assets" && mv "$(WEB_DIR)/assets/downloads" "$$tmp/assets/" || true; [ -f "$(WEB_DIR)/install.sh" ] && mv "$(WEB_DIR)/install.sh" "$$tmp/" || true; } && rm -rf "$(WEB_DIR)" && mkdir -p "$(WEB_DIR)" && cp -r build/web/. "$(WEB_DIR)/" && { [ -d "$$tmp/assets/downloads" ] && mkdir -p "$(WEB_DIR)/assets" && mv "$$tmp/assets/downloads" "$(WEB_DIR)/assets/" || true; [ -f "$$tmp/install.sh" ] && mv "$$tmp/install.sh" "$(WEB_DIR)/" || true; } && rm -rf "$$tmp"
 	@echo "✅ Bản web đã cập nhật: $(WEB_DIR) (mở http://<IP máy chủ>:8788)"
+
+## Đăng install.sh + gói cài (deb, pkg) lên thư mục web để cài bằng curl. Cần make deb trước (và pkg macOS nếu muốn).
+## Ví dụ: make publish-web PUBLIC_URL=http://192.168.31.96:8788 MAC_PKG=muop-agent-macos-1.1.0-12.pkg
+PUBLIC_URL ?=
+MAC_PKG ?=
+publish-web:
+	@test -n "$(PUBLIC_URL)" || (echo "Thiếu PUBLIC_URL, ví dụ: make publish-web PUBLIC_URL=http://192.168.31.96:8788" && exit 1)
+	sh packaging/publish-web.sh "$(PUBLIC_URL)" "$(WEB_DIR)" "$(APP_VERSION)" "$(MAC_PKG)"
 
 ## Cài desktop entry + icon cho người dùng hiện tại để dock hiện đúng tên "Mướp Agents" và icon
 install-desktop-entry:

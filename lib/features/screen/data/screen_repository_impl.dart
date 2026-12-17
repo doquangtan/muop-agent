@@ -191,6 +191,141 @@ class ScreenRepositoryImpl implements ScreenRepository {
   }
 
   @override
+  Future<ScreenStatus> selectScreen(int index) async {
+    final base = _baseUrlOf();
+    if (base.isEmpty) {
+      throw StateError('Chưa kết nối tới máy chủ.');
+    }
+    String? opError;
+    try {
+      final reply = await httpRequest(
+        'POST',
+        Uri.parse('${normalizeBaseUrl(base)}/api/screen/select'),
+        json: {'index': index},
+        timeout: const Duration(seconds: 15),
+      );
+      if (reply.status != 200) {
+        opError = 'Không đổi được màn hình (HTTP ${reply.status}).';
+      } else {
+        final decoded = jsonDecode(reply.text);
+        if (decoded is Map) {
+          if (decoded['status'] is Map) {
+            _emitStatus(
+              ScreenStatus.fromJson(Map<String, dynamic>.from(decoded['status'])),
+            );
+          }
+          if (decoded['ok'] != true) {
+            final err = '${decoded['error'] ?? ''}'.trim();
+            opError = err.isEmpty ? 'Không đổi được màn hình.' : err;
+          }
+        }
+      }
+    } on TimeoutException {
+      opError = 'Hết thời gian chờ chuyển màn hình trên máy chủ.';
+    } catch (e) {
+      opError = '$e';
+    }
+    // Đối soát trạng thái thật từ máy chủ (quy tắc 00.4)
+    try {
+      final latest = await fetchStatus();
+      if (opError != null && latest.activeScreen != index) {
+        throw StateError(opError);
+      }
+      return latest;
+    } catch (e) {
+      if (opError != null) throw StateError(opError);
+      rethrow;
+    }
+  }
+
+  @override
+  Future<ScreenStatus> reselectScreens() async {
+    final base = _baseUrlOf();
+    if (base.isEmpty) {
+      throw StateError('Chưa kết nối tới máy chủ.');
+    }
+    String? opError;
+    try {
+      final reply = await httpRequest(
+        'POST',
+        Uri.parse('${normalizeBaseUrl(base)}/api/screen/start'),
+        json: {'withControl': true, 'reselect': true},
+        timeout: _enableControlTimeout,
+      );
+      if (reply.status != 200) {
+        opError = 'Không mở lại được hộp thoại chọn màn hình (HTTP ${reply.status}).';
+      } else {
+        final decoded = jsonDecode(reply.text);
+        if (decoded is Map) {
+          if (decoded['status'] is Map) {
+            _emitStatus(
+              ScreenStatus.fromJson(Map<String, dynamic>.from(decoded['status'])),
+            );
+          }
+          if (decoded['ok'] != true) {
+            final err = '${decoded['error'] ?? ''}'.trim();
+            opError = err.isEmpty ? 'Không chọn lại được màn hình.' : err;
+          }
+        }
+      }
+    } on TimeoutException {
+      opError = 'Hết thời gian chờ xác nhận chọn màn hình trên máy chủ.';
+    } catch (e) {
+      opError = '$e';
+    }
+    try {
+      final latest = await fetchStatus();
+      if (opError != null) {
+        throw StateError(opError);
+      }
+      return latest;
+    } catch (e) {
+      if (opError != null) throw StateError(opError);
+      rethrow;
+    }
+  }
+
+  @override
+  Future<ScreenStatus> stopScreen() async {
+    final base = _baseUrlOf();
+    if (base.isEmpty) {
+      throw StateError('Chưa kết nối tới máy chủ.');
+    }
+    String? opError;
+    try {
+      final reply = await httpRequest(
+        'POST',
+        Uri.parse('${normalizeBaseUrl(base)}/api/screen/stop'),
+        timeout: const Duration(seconds: 15),
+      );
+      if (reply.status != 200) {
+        opError = 'Không dừng được luồng màn hình (HTTP ${reply.status}).';
+      } else {
+        final decoded = jsonDecode(reply.text);
+        if (decoded is Map && decoded['status'] is Map) {
+          _emitStatus(
+            ScreenStatus.fromJson(Map<String, dynamic>.from(decoded['status'])),
+          );
+        }
+      }
+    } on TimeoutException {
+      opError = 'Hết thời gian chờ dừng chia sẻ màn hình trên máy chủ.';
+    } catch (e) {
+      opError = '$e';
+    }
+    try {
+      final latest = await fetchStatus();
+      if (opError != null && (latest.streaming || latest.starting)) {
+        throw StateError(opError);
+      }
+      return latest;
+    } catch (e) {
+      if (opError != null) throw StateError(opError);
+      rethrow;
+    }
+  }
+
+  @override
   Stream<ScreenTileUpdate> watchTileStream() {
     if (!_preferStream) {
       return _framesAsFullTiles(watchFrames());

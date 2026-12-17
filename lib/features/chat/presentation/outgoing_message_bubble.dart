@@ -145,6 +145,34 @@ class OutgoingMessageBubble extends StatelessWidget {
                       ),
                     ],
                   )
+                : message.delivery.isNotEmpty
+                ? _StatusRow(
+                    key: ValueKey('delivery-${message.delivery}'),
+                    children: [
+                      Icon(
+                        message.delivery == 'steer'
+                            ? Icons.subdirectory_arrow_left_rounded
+                            : Icons.schedule_rounded,
+                        size: 15,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(
+                          message.delivery == 'steer'
+                              ? 'Đã chèn vào lượt đang chạy'
+                              : 'Đã xếp hàng, sẽ gửi khi lượt hiện tại xong',
+                          key: const Key('outgoing-delivery-label'),
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ],
+                  )
                 : const SizedBox.shrink(key: ValueKey('sent')),
           ),
         ],

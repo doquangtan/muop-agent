@@ -206,6 +206,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   final Set<String> _deletingSessionIds = {};
   final Set<String> _deletingProjectNames = {};
 
+  /// Đang gửi lệnh ghim/bỏ ghim: hiện "Đang ghim…" và khóa menu (chống bấm đúp)
+  final Set<String> _pinningSessionIds = {};
+
   StreamSubscription<List<ConversationSession>>? _sessionsListSub;
   StreamSubscription<ServerMeta>? _metaSub;
   StreamSubscription<Map<String, ChatTurnStreamState>>? _activeStreamsSub;
@@ -861,6 +864,28 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     return confirmed == true;
   }
 
+  /// Ghim hoặc bỏ ghim conversation. Hiện "Đang ghim…" ngay, chỉ đổi trạng thái khi máy chủ xác nhận,
+  /// rồi đối soát bằng GET danh sách (không dựa riêng vào socket).
+  Future<void> _togglePinSession(ConversationSession session) async {
+    if (_pinningSessionIds.contains(session.id)) return;
+    final pinned = !session.pinned;
+    setState(() => _pinningSessionIds.add(session.id));
+    final result = await _sessionsRepo.setConversationPinned(
+      address: _serverAddress,
+      conversationId: session.id,
+      pinned: pinned,
+    );
+    if (!mounted) return;
+    setState(() => _pinningSessionIds.remove(session.id));
+    if (!result.ok) {
+      _showDeleteMessage(result.error);
+      return;
+    }
+    final sessions = await _sessionsRepo.fetchRemoteSessions(_serverAddress);
+    if (!mounted || sessions == null) return;
+    _applySessionsList(sessions);
+  }
+
   /// Xóa (ẩn) conversation. Chỉ đổi danh sách khi máy chủ xác nhận, rồi đối soát bằng GET.
   Future<void> _deleteConversation(ConversationSession session) async {
     if (_deletingSessionIds.contains(session.id)) return;
@@ -1072,64 +1097,93 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     );
   }
 
-  /// Menu "⋯" của một dòng trong sidebar, hoặc chỉ báo đang xóa
-  Widget _buildDeleteMenu({
-    required bool busy,
-    required bool enabled,
-    required Key menuKey,
-    required String label,
-    required Key itemKey,
-    required VoidCallback onDelete,
-  }) {
+  /// Menu "⋯" của một conversation trong sidebar: ghim/bỏ ghim và xóa.
+  /// Đang xử lý thì hiện trạng thái bận tại chỗ (không biến mất rồi hiện lại).
+  Widget _buildConversationMenu(ConversationSession session) {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
-    if (busy) {
-      return Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const ThrottledSpinner(size: 10, strokeWidth: 1.6),
-          const SizedBox(width: 6),
-          Text(
-            'Đang xóa…',
-            style: textTheme.labelSmall?.copyWith(
-              color: colorScheme.onSurfaceVariant,
-            ),
-          ),
-        ],
-      );
-    }
-    return PopupMenuButton<String>(
-      key: menuKey,
-      enabled: enabled,
-      tooltip: 'Tùy chọn',
-      padding: EdgeInsets.zero,
-      iconSize: 15,
-      constraints: const BoxConstraints(minWidth: 36, minHeight: 28),
-      icon: Icon(
-        Icons.more_horiz_rounded,
-        size: 15,
-        color: colorScheme.onSurfaceVariant,
-      ),
-      onSelected: (value) {
-        if (value == 'delete') onDelete();
-      },
-      itemBuilder: (context) => [
-        PopupMenuItem<String>(
-          key: itemKey,
-          value: 'delete',
-          child: Row(
-            children: [
-              Icon(
-                Icons.delete_outline_rounded,
-                size: 17,
-                color: context.scheme.error,
+    final deleting = _deletingSessionIds.contains(session.id);
+    final pinning = _pinningSessionIds.contains(session.id);
+    final busyLabel = deleting
+        ? 'Đang xóa…'
+        : pinning
+        ? (session.pinned ? 'Đang bỏ ghim…' : 'Đang ghim…')
+        : null;
+    return AnimatedSwitcher(
+      duration: reduceMotionOf(context)
+          ? Duration.zero
+          : const Duration(milliseconds: 180),
+      child: busyLabel != null
+          ? Row(
+              key: ValueKey('busy-${session.id}'),
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const ThrottledSpinner(size: 10, strokeWidth: 1.6),
+                const SizedBox(width: 6),
+                Text(
+                  busyLabel,
+                  style: textTheme.labelSmall?.copyWith(
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            )
+          : PopupMenuButton<String>(
+              key: Key('sidebar-session-menu-${session.id}'),
+              enabled: !_isSessionRunningNow(session),
+              tooltip: 'Tùy chọn',
+              padding: EdgeInsets.zero,
+              iconSize: 15,
+              constraints: const BoxConstraints(minWidth: 36, minHeight: 28),
+              icon: Icon(
+                Icons.more_horiz_rounded,
+                size: 15,
+                color: colorScheme.onSurfaceVariant,
               ),
-              const SizedBox(width: 8),
-              Text(label, style: TextStyle(color: context.scheme.error)),
-            ],
-          ),
-        ),
-      ],
+              onSelected: (value) {
+                if (value == 'pin') _togglePinSession(session);
+                if (value == 'delete') _deleteConversation(session);
+              },
+              itemBuilder: (context) => [
+                PopupMenuItem<String>(
+                  key: const Key('sidebar-pin-conversation'),
+                  value: 'pin',
+                  child: Row(
+                    children: [
+                      Icon(
+                        session.pinned
+                            ? Icons.push_pin_rounded
+                            : Icons.push_pin_outlined,
+                        size: 17,
+                        color: colorScheme.onSurface,
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        session.pinned ? 'Bỏ ghim' : 'Ghim lên đầu project',
+                      ),
+                    ],
+                  ),
+                ),
+                PopupMenuItem<String>(
+                  key: const Key('sidebar-delete-conversation'),
+                  value: 'delete',
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.delete_outline_rounded,
+                        size: 17,
+                        color: context.scheme.error,
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        'Xóa conversation',
+                        style: TextStyle(color: context.scheme.error),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
     );
   }
 
@@ -1968,6 +2022,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                   error: '',
                   targetKey: toKey,
                   conversationId: result.conversationId,
+                  delivery: result.delivery,
                 )
               : m.copyWith(status: OutgoingStatus.failed, error: result.error),
         );
@@ -4393,6 +4448,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       }
     }
 
+    // Conversation đã ghim lên đầu trong từng project
+    for (final key in groupedByProject.keys.toList()) {
+      groupedByProject[key] = pinnedFirst(groupedByProject[key]!);
+    }
+
     final projectNames = groupedByProject.keys.toList();
 
     return Column(
@@ -5217,6 +5277,19 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                 ),
                 const SizedBox(width: 8),
               ],
+              if (session.pinned) ...[
+                Tooltip(
+                  message: 'Đã ghim',
+                  child: Icon(
+                    Icons.push_pin_rounded,
+                    size: 11,
+                    color: isSelected
+                        ? colorScheme.primary
+                        : colorScheme.primary.withAlpha(170),
+                  ),
+                ),
+                const SizedBox(width: 4),
+              ],
               Expanded(
                 child: Text(
                   session.title,
@@ -5230,14 +5303,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                   ),
                 ),
               ),
-              _buildDeleteMenu(
-                busy: _deletingSessionIds.contains(session.id),
-                enabled: !_isSessionRunningNow(session),
-                menuKey: Key('sidebar-session-menu-${session.id}'),
-                label: 'Xóa conversation',
-                itemKey: const Key('sidebar-delete-conversation'),
-                onDelete: () => _deleteConversation(session),
-              ),
+              _buildConversationMenu(session),
             ],
           ),
         ),

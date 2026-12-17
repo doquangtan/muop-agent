@@ -67,6 +67,29 @@ async fn serve() {
             1
         });
     }
+    // Kiểm tra quyền Trợ năng trong tiến trình mới (macOS), như `--probe-screen-access`
+    // Kiểm tra quyền Truy cập toàn bộ đĩa và Tự động hóa System Events trong tiến trình mới (macOS)
+    if std::env::args().any(|a| a == "--probe-full-disk") {
+        std::process::exit(if screen::mac_input::full_disk_granted() {
+            0
+        } else {
+            1
+        });
+    }
+    if std::env::args().any(|a| a == "--probe-automation") {
+        std::process::exit(if screen::mac_input::automation_granted() {
+            0
+        } else {
+            1
+        });
+    }
+    if std::env::args().any(|a| a == "--probe-accessibility") {
+        std::process::exit(if screen::mac_input::accessibility_granted() {
+            0
+        } else {
+            1
+        });
+    }
     // Biến SSH của phiên đăng nhập (khi server được chạy qua ssh) bị các tiến trình con kế thừa.
     // agy thấy SSH_CLIENT/SSH_CONNECTION thì chuyển sang lưu token dạng file, nên hub và chat không đọc được
     // tài khoản trong keychain: hub báo "not logged into Antigravity". Server không cần các biến này.

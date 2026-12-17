@@ -487,7 +487,7 @@ void main() {
   });
 
   testWidgets(
-    'mobile đang chạy: khung nhập khóa (không ẩn), nút dừng có vòng quay, thanh ghim không vượt 28% màn hình',
+    'mobile đang chạy: ô nhập vẫn gõ được, nút gửi có vòng quay, nút dừng dưới header, thanh ghim không vượt 28% màn hình',
     (tester) async {
       tester.view.physicalSize = const Size(360 * 2.0, 640 * 2.0);
       tester.view.devicePixelRatio = 2.0;
@@ -543,13 +543,12 @@ void main() {
         lessThanOrEqualTo(640 * 0.28 + 0.5),
       );
 
-      // Đang chạy: khung nhập vẫn hiện nhưng bị khóa, nút gửi thành nút dừng; không còn thanh thu gọn
+      // Đang chạy: ô nhập vẫn gõ được; nút gửi giữ vòng quay (gửi chèn); nút dừng nằm dưới header
       final field = find.byKey(const Key('composer-text-field'));
       expect(field, findsOneWidget);
-      // Đang chạy: chỉ đọc (không tắt field, để nút dừng trong khung vẫn bấm được)
-      expect(tester.widget<TextField>(field).readOnly, isTrue);
+      expect(tester.widget<TextField>(field).readOnly, isFalse);
       expect(find.byKey(const Key('composer-stop-button')), findsOneWidget);
-      expect(find.byKey(const Key('composer-stop-spinner')), findsOneWidget);
+      expect(find.byKey(const Key('composer-send-spinner')), findsOneWidget);
       expect(find.text('Hiện khung chat'), findsNothing);
       expect(find.text('Ẩn khung chat'), findsNothing);
       expect(tester.takeException(), isNull);

@@ -295,6 +295,50 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
     );
     add_path(
         &mut paths,
+        "/api/conversation/pin",
+        "get",
+        op(
+            "Sessions & History",
+            "getConversationPin",
+            "Trạng thái ghim của conversation",
+            "Đọc conversation có đang được ghim trong project không (lưu trong SQLite của máy chủ).",
+            vec![q_param("id", "string", true, "ID conversation")],
+            None,
+            json_ok_schema(json!({
+                "type": "object",
+                "properties": {
+                    "conversationId": { "type": "string" },
+                    "pinned": { "type": "boolean" }
+                }
+            })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/conversation/pin",
+        "post",
+        op(
+            "Sessions & History",
+            "setConversationPin",
+            "Ghim hoặc bỏ ghim conversation",
+            "Ghim/bỏ ghim conversation trong project. Lưu trên máy chủ nên mọi client thấy cùng trạng thái; server phát lại sessions:list sau khi ghi.",
+            vec![],
+            Some(json_body(
+                json!({
+                    "type": "object",
+                    "required": ["conversationId", "pinned"],
+                    "properties": {
+                        "conversationId": { "type": "string" },
+                        "pinned": { "type": "boolean" }
+                    }
+                }),
+                json!({ "conversationId": "conv-123", "pinned": true }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
         "/api/conversation/model",
         "post",
         op(

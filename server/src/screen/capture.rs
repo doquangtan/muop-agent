@@ -293,6 +293,33 @@ impl LatestRawSlot {
     }
 }
 
+/// Đọc nhanh đúng 1 khung RGB24 từ nguồn PipeWire rồi đóng tiến trình con sạch sẽ (chỉ dùng để
+/// lấy ảnh xem trước cho màn hình phụ lúc mở phiên portal, tránh 2 `gst-launch` giữ chung fd).
+pub async fn grab_single_frame(
+    fd: OwnedFd,
+    node_id: u32,
+    width: u32,
+    height: u32,
+    timeout: Duration,
+) -> Option<Arc<Vec<u8>>> {
+    let frame_bytes = (width as usize) * (height as usize) * 3;
+    if frame_bytes == 0 {
+        return None;
+    }
+    let source = pipewire_source(fd.as_raw_fd(), node_id);
+    let args = pipeline_args(&source, width, height);
+    let (mut child, mut stdout) = spawn(args, Some(fd)).ok()?;
+    let mut buf = vec![0u8; frame_bytes];
+    let ok = tokio::time::timeout(timeout, stdout.read_exact(&mut buf))
+        .await
+        .ok()
+        .and_then(|res| res.ok())
+        .is_some();
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    ok.then(|| Arc::new(buf))
+}
+
 /// Đọc liên tục các khung RGB24 kích thước cố định `width * height * 3` từ stdout của GStreamer/ffmpeg,
 /// đưa sang luồng blocking để so sánh ô 128×128 và đăng vào `TileHub` + `FrameHub`.
 pub async fn read_raw_frames(
@@ -324,12 +351,13 @@ pub async fn read_raw_frames(
                 Err(()) => break,
                 Ok(None) => {
                     // Màn hình vừa dừng chuyển động sau khung motion: nâng cấp lên khung 1080p nét
+                    let epoch = worker_tiles.current_epoch();
                     if let Some(full_tiles) = differ.refine_current() {
                         if let Some(rgb_arc) = differ.current_rgb() {
-                            let (_, old_hub) =
-                                worker_tiles.publish_full_tiles(w16, h16, rgb_arc, full_tiles);
+                            let (seq, old_hub) = worker_tiles
+                                .publish_full_tiles_for_epoch(epoch, w16, h16, rgb_arc, full_tiles);
                             worker_pool.recycle_arc(old_hub);
-                            if worker_frames.has_subscribers() {
+                            if seq > 0 && worker_frames.has_subscribers() {
                                 if let Some((_, jpeg)) = worker_tiles.latest_full_jpeg() {
                                     worker_frames.publish((*jpeg).clone());
                                 }
@@ -338,6 +366,7 @@ pub async fn read_raw_frames(
                     }
                 }
                 Ok(Some(raw)) => {
+                    let epoch = worker_tiles.current_epoch();
                     let (output, old_prev) = differ.process(Arc::new(raw));
                     match output {
                         DiffOutput::Unchanged => {
@@ -345,12 +374,14 @@ pub async fn read_raw_frames(
                         }
                         DiffOutput::Full { tiles: full_tiles } => {
                             if let Some(rgb_arc) = differ.current_rgb() {
-                                let (_, old_hub) =
-                                    worker_tiles.publish_full_tiles(w16, h16, rgb_arc, full_tiles);
+                                let (seq, old_hub) = worker_tiles.publish_full_tiles_for_epoch(
+                                    epoch, w16, h16, rgb_arc, full_tiles,
+                                );
                                 worker_pool.recycle_arc(old_hub);
                                 worker_pool.recycle_arc(old_prev);
                                 // Đánh thức `wait_first_frame` ở khung đầu tiên hoặc khi có client MJPEG cũ
-                                if !sent_first_frame || worker_frames.has_subscribers() {
+                                if seq > 0 && (!sent_first_frame || worker_frames.has_subscribers())
+                                {
                                     sent_first_frame = true;
                                     if let Some((_, jpeg)) = worker_tiles.latest_full_jpeg() {
                                         worker_frames.publish((*jpeg).clone());
@@ -362,11 +393,16 @@ pub async fn read_raw_frames(
                         }
                         DiffOutput::Tiles(dirty_tiles) => {
                             if let Some(rgb_arc) = differ.current_rgb() {
-                                let (_, old_hub) =
-                                    worker_tiles.publish_tiles(w16, h16, rgb_arc, dirty_tiles);
+                                let (seq, old_hub) = worker_tiles.publish_tiles_for_epoch(
+                                    epoch,
+                                    w16,
+                                    h16,
+                                    rgb_arc,
+                                    dirty_tiles,
+                                );
                                 worker_pool.recycle_arc(old_hub);
                                 worker_pool.recycle_arc(old_prev);
-                                if worker_frames.has_subscribers() {
+                                if seq > 0 && worker_frames.has_subscribers() {
                                     if let Some((_, jpeg)) = worker_tiles.latest_full_jpeg() {
                                         worker_frames.publish((*jpeg).clone());
                                     }

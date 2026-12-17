@@ -245,6 +245,9 @@ pub struct ConversationSession {
     /// Rỗng nếu chưa ghi nhận (conversation cũ trước khi có tính năng này).
     #[serde(default)]
     pub selected_model: String,
+    /// Conversation được ghim trong project (lưu ở máy chủ, xem `store::set_conversation_pinned`)
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 fn default_source() -> String {
@@ -386,6 +389,10 @@ pub struct ChatSendResponse {
     /// Nguồn provider đã xử lý lượt chat: `claude-cli` hoặc `agy`
     #[serde(default)]
     pub source: String,
+    /// Cách tin được nhận khi lượt đang chạy: `steer` (chèn vào lượt hiện tại), `followUp` (xếp hàng,
+    /// gửi khi lượt hiện tại kết thúc) hoặc rỗng (tin bắt đầu một lượt mới ngay).
+    #[serde(default)]
+    pub delivery: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -402,6 +409,16 @@ pub struct ConversationModelRequest {
     pub conversation_id: String,
     #[serde(default)]
     pub model: String,
+}
+
+/// Ghim/bỏ ghim conversation: `POST /api/conversation/pin`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationPinRequest {
+    #[serde(default)]
+    pub conversation_id: String,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 /// Sửa tay giới hạn context của một model (id có tiền tố provider)
@@ -1123,6 +1140,9 @@ pub struct SessionSummary {
     /// Model kèm mức đã chọn của conversation (xem `ConversationSession::selected_model`)
     #[serde(default)]
     pub selected_model: String,
+    /// Conversation được ghim (xem `ConversationSession::pinned`)
+    #[serde(default)]
+    pub pinned: bool,
     pub is_running: bool,
     pub is_interrupted: bool,
     pub files_count: usize,

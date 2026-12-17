@@ -530,212 +530,233 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
             ),
           ),
 
-          // [Coordinator Running Task Row] Khi Main Agent chạy: bấm vào để xem bên trong đang làm gì
-          if (isCoordinatorRunning) ...[
-            InkWell(
-              borderRadius: BorderRadius.circular(8),
-              onTap: () => _showRunningCoordinatorDetailModal(context),
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(14, 5, 14, 8),
-                child: Row(
-                  children: [
-                    if (coordinatorToolBadge == 'Thinking')
-                      _AnimatedThinkingRobotIcon(
-                        size: 16,
-                        color: context.scheme.tertiary,
-                      )
-                    else
-                      SizedBox(
-                        width: 15,
-                        height: 15,
-                        child: ThrottledSpinner(
-                          strokeWidth: 2,
-                          color: coordinatorBadgeColor,
-                        ),
-                      ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
+          // [Coordinator Running Task Row] Khi Main Agent chạy: bấm vào để xem bên trong đang làm gì; nút dừng icon + spinner đỏ nằm bên phải
+          if (isCoordinatorRunning)
+            Row(
+              children: [
+                Expanded(
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(8),
+                    onTap: () => _showRunningCoordinatorDetailModal(context),
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(14, 5, 6, 8),
+                      child: Row(
                         children: [
-                          // Wrap thay Row: các nhãn không bao giờ tràn, phần đường dẫn
-                          // xuống dòng riêng khi hết chỗ (màn hẹp ~320pt)
-                          Wrap(
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            spacing: 6,
-                            runSpacing: 2,
-                            children: [
-                              Text(
-                                'Coordinator',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: textTheme.labelSmall?.copyWith(
-                                  fontWeight: FontWeight.w700,
-                                  color: colorScheme.primary,
-                                ),
+                          if (coordinatorToolBadge == 'Thinking')
+                            _AnimatedThinkingRobotIcon(
+                              size: 16,
+                              color: context.scheme.tertiary,
+                            )
+                          else
+                            SizedBox(
+                              width: 15,
+                              height: 15,
+                              child: ThrottledSpinner(
+                                strokeWidth: 2,
+                                color: coordinatorBadgeColor,
                               ),
-                              // Mobile: bỏ badge "Bước #n" (đã có ở dòng tiêu đề bên dưới) để đủ chỗ
-                              if (stepBadgeLabel.isNotEmpty && !isMobile)
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 5,
-                                    vertical: 1,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: colorScheme.primaryContainer
-                                        .withAlpha(140),
-                                    borderRadius: BorderRadius.circular(4),
-                                    border: Border.all(
-                                      color: colorScheme.primary.withAlpha(140),
-                                      width: 0.8,
-                                    ),
-                                  ),
-                                  child: Text(
-                                    stepBadgeLabel,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontFamily: 'monospace',
-                                      fontSize: 9.5,
-                                      fontWeight: FontWeight.w800,
-                                      color: colorScheme.onPrimaryContainer,
-                                    ),
-                                  ),
-                                ),
-                              if (coordinatorToolBadge.isNotEmpty) ...[
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 5,
-                                    vertical: 1,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: coordinatorBadgeColor.withAlpha(35),
-                                    borderRadius: BorderRadius.circular(4),
-                                    border: Border.all(
-                                      color: coordinatorBadgeColor.withAlpha(
-                                        120,
+                            ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                // Wrap thay Row: các nhãn không bao giờ tràn, phần đường dẫn
+                                // xuống dòng riêng khi hết chỗ (màn hẹp ~320pt)
+                                Wrap(
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  spacing: 6,
+                                  runSpacing: 2,
+                                  children: [
+                                    Text(
+                                      'Coordinator',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: textTheme.labelSmall?.copyWith(
+                                        fontWeight: FontWeight.w700,
+                                        color: colorScheme.primary,
                                       ),
                                     ),
-                                  ),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Icon(
-                                        coordinatorActionIcon,
-                                        size: 10,
-                                        color: coordinatorBadgeColor,
-                                      ),
-                                      const SizedBox(width: 3),
-                                      Flexible(
+                                    // Mobile: bỏ badge "Bước #n" (đã có ở dòng tiêu đề bên dưới) để đủ chỗ
+                                    if (stepBadgeLabel.isNotEmpty && !isMobile)
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 5,
+                                          vertical: 1,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: colorScheme.primaryContainer
+                                              .withAlpha(140),
+                                          borderRadius: BorderRadius.circular(
+                                            4,
+                                          ),
+                                          border: Border.all(
+                                            color: colorScheme.primary
+                                                .withAlpha(140),
+                                            width: 0.8,
+                                          ),
+                                        ),
                                         child: Text(
-                                          coordinatorToolBadge,
+                                          stepBadgeLabel,
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
                                           style: TextStyle(
+                                            fontFamily: 'monospace',
                                             fontSize: 9.5,
-                                            fontWeight: FontWeight.bold,
-                                            color: coordinatorBadgeColor,
+                                            fontWeight: FontWeight.w800,
+                                            color:
+                                                colorScheme.onPrimaryContainer,
                                           ),
                                         ),
                                       ),
+                                    if (coordinatorToolBadge.isNotEmpty) ...[
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 5,
+                                          vertical: 1,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: coordinatorBadgeColor
+                                              .withAlpha(35),
+                                          borderRadius: BorderRadius.circular(
+                                            4,
+                                          ),
+                                          border: Border.all(
+                                            color: coordinatorBadgeColor
+                                                .withAlpha(120),
+                                          ),
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Icon(
+                                              coordinatorActionIcon,
+                                              size: 10,
+                                              color: coordinatorBadgeColor,
+                                            ),
+                                            const SizedBox(width: 3),
+                                            Flexible(
+                                              child: Text(
+                                                coordinatorToolBadge,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  fontSize: 9.5,
+                                                  fontWeight: FontWeight.bold,
+                                                  color: coordinatorBadgeColor,
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
                                     ],
-                                  ),
+                                    Text(
+                                      '•',
+                                      style: TextStyle(
+                                        color: colorScheme.outlineVariant,
+                                        fontSize: 10,
+                                      ),
+                                    ),
+                                    Text(
+                                      isMobile
+                                          ? taskPath.split('/').last
+                                          : taskPath,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontFamily: 'monospace',
+                                        fontSize: 11,
+                                        color: colorScheme.onSurfaceVariant,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 3),
+                                Row(
+                                  children: [
+                                    if (coordinatorToolBadge == 'Thinking')
+                                      _AnimatedThinkingRobotIcon(
+                                        size: 12,
+                                        color: context.scheme.tertiary,
+                                      )
+                                    else
+                                      Icon(
+                                        coordinatorActionIcon,
+                                        size: 12,
+                                        color: coordinatorBadgeColor,
+                                      ),
+                                    const SizedBox(width: 5),
+                                    Expanded(
+                                      child: Text(
+                                        coordinatorActionDetail.isNotEmpty
+                                            ? '$coordinatorActionTitle — $coordinatorActionDetail'
+                                            : coordinatorActionTitle,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w600,
+                                          color: coordinatorBadgeColor,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ],
-                              Text(
-                                '•',
-                                style: TextStyle(
-                                  color: colorScheme.outlineVariant,
-                                  fontSize: 10,
-                                ),
-                              ),
-                              Text(
-                                isMobile ? taskPath.split('/').last : taskPath,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontFamily: 'monospace',
-                                  fontSize: 11,
-                                  color: colorScheme.onSurfaceVariant,
-                                ),
-                              ),
-                            ],
+                            ),
                           ),
-                          const SizedBox(height: 3),
-                          Row(
-                            children: [
-                              if (coordinatorToolBadge == 'Thinking')
-                                _AnimatedThinkingRobotIcon(
-                                  size: 12,
-                                  color: context.scheme.tertiary,
-                                )
-                              else
-                                Icon(
-                                  coordinatorActionIcon,
-                                  size: 12,
-                                  color: coordinatorBadgeColor,
-                                ),
-                              const SizedBox(width: 5),
-                              Expanded(
-                                child: Text(
-                                  coordinatorActionDetail.isNotEmpty
-                                      ? '$coordinatorActionTitle — $coordinatorActionDetail'
-                                      : coordinatorActionTitle,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w600,
-                                    color: coordinatorBadgeColor,
-                                  ),
-                                ),
-                              ),
-                            ],
+                          const SizedBox(width: 4),
+                          Icon(
+                            Icons.chevron_right_rounded,
+                            size: 16,
+                            color: colorScheme.onSurfaceVariant.withAlpha(140),
                           ),
                         ],
                       ),
                     ),
-                    const SizedBox(width: 6),
-                    Icon(
-                      Icons.chevron_right_rounded,
-                      size: 16,
-                      color: colorScheme.onSurfaceVariant.withAlpha(140),
-                    ),
-                    const SizedBox(width: 8),
-                    // Nút Stop hình tròn viền với ô vuông nhỏ bên trong [■]
-                    InkWell(
-                      borderRadius: BorderRadius.circular(12),
-                      onTap: widget.onStopTurn,
-                      child: Container(
-                        width: 22,
-                        height: 22,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          border: Border.all(
-                            color: colorScheme.onSurfaceVariant.withAlpha(220),
-                            width: 1.5,
-                          ),
-                        ),
-                        child: Center(
-                          child: Container(
-                            width: 8,
-                            height: 8,
-                            decoration: BoxDecoration(
-                              color: colorScheme.onSurfaceVariant.withAlpha(
-                                220,
-                              ),
-                              borderRadius: BorderRadius.circular(1.5),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
-              ),
+                Padding(
+                  padding: const EdgeInsets.only(right: 12),
+                  child: SizedBox(
+                    width: 32,
+                    height: 32,
+                    child: Stack(
+                      alignment: Alignment.center,
+                      children: [
+                        IgnorePointer(
+                          child: ThrottledSpinner(
+                            key: const Key('task-stop-spinner'),
+                            size: 30,
+                            strokeWidth: 2,
+                            color: colorScheme.error,
+                          ),
+                        ),
+                        IconButton(
+                          key: const Key('composer-stop-button'),
+                          tooltip: _stopRequested ? 'Đang dừng…' : 'Dừng',
+                          onPressed: _stopRequested ? null : _requestStopTurn,
+                          style: IconButton.styleFrom(
+                            foregroundColor: colorScheme.error,
+                            disabledForegroundColor:
+                                colorScheme.error.withAlpha(140),
+                            backgroundColor: colorScheme.error.withAlpha(28),
+                            minimumSize: const Size(26, 26),
+                            maximumSize: const Size(26, 26),
+                            padding: EdgeInsets.zero,
+                            shape: const CircleBorder(),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          icon: const Icon(Icons.stop_rounded, size: 15),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
             ),
-          ],
 
           // [Subagent Running Rows] CHỈ hiện Agent nào ĐANG CHẠY: bấm vào để xem chi tiết bên trong
           for (final lane in runningSubagents) ...[

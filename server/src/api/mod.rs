@@ -38,11 +38,17 @@ pub fn router() -> Router<AppState> {
         .route("/api/sessions", get(sessions::handle_sessions_list))
         .route("/api/meta", get(meta::handle_meta))
         .route("/api/screen/status", get(screen::handle_screen_status))
+        .route("/api/screen/screens", get(screen::handle_screen_list))
+        .route("/api/screen/start", post(screen::handle_screen_start))
+        .route("/api/screen/select", post(screen::handle_screen_select))
+        .route("/api/screen/stop", post(screen::handle_screen_stop))
         .route("/api/screen/toggle", post(screen::handle_screen_toggle))
         .route(
             "/api/screen/enable-control",
             post(screen::handle_screen_enable_control),
         )
+        .route("/api/screen/capture", post(screen::handle_screen_capture))
+        .route("/api/screen/input", post(screen::handle_screen_input))
         .route("/api/screen/frame", get(screen::handle_screen_frame))
         .route("/api/screen/stream", get(screen::handle_screen_stream))
         .route("/api/screen/tiles", get(screen::handle_screen_tiles))
@@ -237,6 +243,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/conversation/model",
             get(models::handle_conversation_model_get).post(models::handle_conversation_model_set),
+        )
+        .route(
+            "/api/conversation/pin",
+            get(sessions::handle_conversation_pin_get).post(sessions::handle_conversation_pin_set),
         )
         .route(
             "/api/model/context-limit",

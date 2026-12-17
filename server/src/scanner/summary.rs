@@ -5,6 +5,8 @@ pub fn summarize_sessions(
     sessions: &[ConversationSession],
     streams: &HashMap<String, ChatTurnStreamState>,
 ) -> Vec<crate::models::SessionSummary> {
+    // Một truy vấn cho cả danh sách, thay vì một truy vấn mỗi conversation
+    let pinned = crate::infra::store::pinned_conversation_ids();
     sessions
         .iter()
         .map(|s| crate::models::SessionSummary {
@@ -20,6 +22,7 @@ pub fn summarize_sessions(
             context_tokens: s.context_tokens,
             context_model: s.context_model.clone(),
             selected_model: crate::infra::store::conversation_model(&s.id).unwrap_or_default(),
+            pinned: pinned.contains(&s.id),
             is_running: s.status == "running"
                 || streams
                     .values()

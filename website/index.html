@@ -353,28 +353,44 @@
       <div class="dl-servers">
       <div class="dl-card dl-server">
         <span class="dl-step-tag dl-step-required">Bước 1 · Bắt buộc</span>
-        <div class="dl-os">Server · Linux Ubuntu / Debian</div>
-        <h3>Gói .deb (server và app desktop)</h3>
-        <p class="dl-meta">muop-agent_1.1.0-12_amd64.deb · 28.2 MB · x86_64</p>
-        <p>Cài <strong>server</strong> trước. Server chạy nền trên máy có agent (Claude Code hoặc agy), lắng nghe cổng <code>8787</code>. Gói này cũng cài app desktop Linux. Phần phụ thuộc được apt tự cài.</p>
+        <div class="dl-os">Server · Linux Ubuntu / Debian (amd64)</div>
+        <h3>Cài bằng một lệnh</h3>
+        <p class="dl-meta">muop-agent-server_1.1.0-12 · 17.6 MB · muop-agent-ui_1.1.0-12 · 11.3 MB</p>
+        <p>Chạy lệnh dưới đây trong terminal (cần quyền sudo). Script tự tải đúng gói và hỏi bạn cài <strong>máy chủ</strong>, <strong>ứng dụng</strong> hoặc cả hai. Chạy lại đúng lệnh này để nâng cấp lên bản mới.</p>
         <div class="codeblock">
-          <pre>sudo apt install ./muop-agent_1.1.0-12_amd64.deb</pre>
+          <pre>curl -fsSL https://agents.muop.vn/install.sh | sh</pre>
           <button class="copy" type="button">Sao chép</button>
         </div>
+        <div class="callout" style="margin: 14px 0;">
+          <div class="mark">!</div>
+          <p><strong>Không muốn cài ứng dụng?</strong> Chỉ cần cài <strong>server</strong>, sau đó mở <code>http://&lt;ip-máy-chủ&gt;:8788</code> trên trình duyệt (máy tính hoặc điện thoại cùng mạng LAN) để dùng toàn bộ giao diện web. Cách này tiện hơn khi không muốn cài app.</p>
+        </div>
+        <div style="display: flex; gap: 10px; flex-wrap: wrap; margin: 12px 0;">
+          <a class="btn btn-primary dl-btn" href="assets/downloads/muop-agent-server_1.1.0-12_amd64.deb" download>Tải server .deb</a>
+          <a class="btn btn-ghost dl-btn" href="assets/downloads/muop-agent-ui_1.1.0-12_amd64.deb" download>Tải ứng dụng .deb</a>
+        </div>
         <p class="dl-count"><span data-dl-platform="linux">—</span> lượt tải</p>
-        <a class="btn btn-primary dl-btn" href="assets/downloads/muop-agent_1.1.0-12_amd64.deb" download>Tải .deb</a>
-        <div class="sha">SHA-256 <code>0529f6546d9489ac75c7aace8e18babdffdc300a27f3973872e25c1810d7f136</code></div>
+        <div class="sha">SHA-256 server <code>9a73bf24ea34c889f500180ccef5ab59395fd92924709db2d459eaacae92863d</code></div>
+        <div class="sha">SHA-256 ứng dụng <code>923c30589b245f1b2cdfed1f5be5ac7c110e2083b80f6a37c112f31148dafd10</code></div>
       </div>
       <div class="dl-card dl-server">
         <span class="dl-step-tag dl-step-required">Bước 1 · Bắt buộc</span>
         <div class="dl-os">Server · macOS (Apple Silicon)</div>
         <h3>Gói cài đặt .pkg (có sẵn server)</h3>
-        <p class="dl-meta">muop-agent-macos-1.1.0-12.pkg · 47.7 MB · v1.1.0 (12)</p>
+        <p class="dl-meta">muop-agent-macos-1.1.0-12.pkg · 48.7 MB · v1.1.0 (12)</p>
+        <div class="codeblock">
+          <pre>curl -fsSL https://agents.muop.vn/install.sh | sh</pre>
+          <button class="copy" type="button">Sao chép</button>
+        </div>
+        <div class="callout" style="margin: 14px 0;">
+          <div class="mark">!</div>
+          <p><strong>Không muốn cài ứng dụng?</strong> Trong trình cài đặt, giữ <strong>Máy chủ</strong> và bỏ chọn <strong>Ứng dụng</strong>. Sau đó mở <code>http://&lt;ip-máy-chủ&gt;:8788</code> trên trình duyệt (máy tính hoặc điện thoại cùng mạng LAN) để dùng toàn bộ giao diện web. Cách này tiện hơn khi không muốn cài app.</p>
+        </div>
         <p>Mở file <code>.pkg</code> và làm theo trình cài đặt. Trình cài đặt cài app <strong>Mướp Agents</strong> và <strong>server</strong> đi kèm; server tự chạy nền, không cần cài riêng. Thoát app không tắt server; muốn tắt server thì dùng icon trên thanh menu. Nếu thiếu ffmpeg hoặc FUSE-T, trình cài mở Terminal để cài (cần mật khẩu admin). Bản này chỉ chạy trên Mac chip Apple Silicon.</p>
         <p class="dl-hint">Nếu macOS chặn lần mở đầu, bấm chuột phải vào file và chọn Mở.</p>
         <p class="dl-count"><span data-dl-platform="macos">—</span> lượt tải</p>
         <a class="btn btn-primary dl-btn" href="assets/downloads/muop-agent-macos-1.1.0-12.pkg" download>Tải .pkg</a>
-        <div class="sha">SHA-256 <code>2dfb325597029669e7bf18df346a7116ef20e2e4ed12ded50363165f5c1f625c</code></div>
+        <div class="sha">SHA-256 <code>92e74d0bf5db932953f94e8e750af76376e351aff883f7a8b67af9bfe95ce28f</code></div>
       </div>
       </div>
 
@@ -392,23 +408,23 @@
       <div class="dl-card dl-client">
         <div class="dl-os">Android</div>
         <h3>File .apk</h3>
-        <p class="dl-meta">muop-agent-release.apk · 63.2 MB</p>
+        <p class="dl-meta">muop-agent-release.apk · 65.0 MB</p>
         <p>Mở file APK trên điện thoại. Lần đầu, Android sẽ yêu cầu cho phép cài từ nguồn ngoài Google Play cho trình quản lý file bạn dùng.</p>
         <p class="dl-hint">Khi mở lần đầu, nhập địa chỉ server (cổng 8787).</p>
         <p class="dl-count"><span data-dl-platform="android">—</span> lượt tải</p>
         <a class="btn btn-primary dl-btn" href="assets/downloads/muop-agent-release.apk" download>Tải .apk</a>
-        <div class="sha">SHA-256 <code>521308db253e4d1c6337cc982c089444e8ef7e630e75e6eea56ae04b2753c3fe</code></div>
+        <div class="sha">SHA-256 <code>9b03eaf6ae77cad8f6b0c91cf4c7829373ddc2f82de3d2955978a8877ade475f</code></div>
       </div>
 
       <div class="dl-card dl-client">
         <div class="dl-os">iOS · TrollStore</div>
         <h3>File .ipa</h3>
-        <p class="dl-meta">muop-agent-trollstore.ipa · 11.3 MB</p>
+        <p class="dl-meta">muop-agent-trollstore.ipa · 11.6 MB</p>
         <p>Cài bằng <strong>TrollStore</strong> trên thiết bị đã hỗ trợ. Không dùng để cài trực tiếp qua App Store hay TestFlight.</p>
         <p class="dl-hint">Khi mở lần đầu, nhập địa chỉ server (cổng 8787).</p>
         <p class="dl-count"><span data-dl-platform="ios">—</span> lượt tải</p>
         <a class="btn btn-primary dl-btn" href="assets/downloads/muop-agent-trollstore.ipa" download>Tải .ipa</a>
-        <div class="sha">SHA-256 <code>f2ce6ce6c71fc9d13bb9c0a41624053a70aa6d34e5ad4347258c56d6755d03cf</code></div>
+        <div class="sha">SHA-256 <code>af17c62e2c887515ed5e9254ae7401eb5979450aba7530818950131be1f09bbe</code></div>
       </div>
 
       </div>

@@ -380,6 +380,94 @@ pub fn key_to_macos_keycode(key: &str) -> Option<u16> {
     Some(code)
 }
 
+/// Kiểm tra tên phím chuẩn W3C có được hỗ trợ trên Linux (evdev/keysym) hoặc macOS không
+pub fn is_supported_key(key: &str) -> bool {
+    key_to_evdev(key).is_some()
+        || key_to_keysym(key).is_some()
+        || key_to_macos_keycode(key).is_some()
+}
+
+/// Chuẩn hoá tên phím về mã chuẩn W3C (`ControlLeft`, `KeyA`, `Enter`, ...).
+/// Chấp nhận cả tên viết tắt thường gặp từ AI/MCP như `ctrl`, `cmd`, `alt`, `shift`, `esc`, `enter`, `a`..`z`, `0`..`9`, `f1`..`f12`.
+pub fn normalize_key_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if is_supported_key(trimmed) {
+        return trimmed.to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "ctrl" | "control" | "lctrl" | "control_left" | "controlleft" => "ControlLeft",
+        "rctrl" | "control_right" | "controlright" => "ControlRight",
+        "shift" | "lshift" | "shift_left" | "shiftleft" => "ShiftLeft",
+        "rshift" | "shift_right" | "shiftright" => "ShiftRight",
+        "alt" | "option" | "opt" | "lalt" | "alt_left" | "altleft" => "AltLeft",
+        "ralt" | "roption" | "alt_right" | "altright" => "AltRight",
+        "cmd" | "command" | "meta" | "super" | "win" | "windows" | "lmeta" | "meta_left"
+        | "metaleft" => "MetaLeft",
+        "rcmd" | "rcommand" | "rmeta" | "rsuper" | "meta_right" | "metaright" => "MetaRight",
+        "enter" | "return" | "ret" => "Enter",
+        "esc" | "escape" => "Escape",
+        "tab" => "Tab",
+        "space" | "spacebar" => "Space",
+        "backspace" | "bs" => "Backspace",
+        "del" | "delete" => "Delete",
+        "ins" | "insert" => "Insert",
+        "home" => "Home",
+        "end" => "End",
+        "pageup" | "pgup" | "page_up" => "PageUp",
+        "pagedown" | "pgdn" | "page_down" => "PageDown",
+        "up" | "arrowup" | "arrow_up" => "ArrowUp",
+        "down" | "arrowdown" | "arrow_down" => "ArrowDown",
+        "left" | "arrowleft" | "arrow_left" => "ArrowLeft",
+        "right" | "arrowright" | "arrow_right" => "ArrowRight",
+        "capslock" | "caps_lock" | "caps" => "CapsLock",
+        "numlock" | "num_lock" => "NumLock",
+        "scrolllock" | "scroll_lock" => "ScrollLock",
+        "printscreen" | "prtsc" | "print_screen" => "PrintScreen",
+        "pause" => "Pause",
+        "contextmenu" | "menu" => "ContextMenu",
+        "-" | "minus" => "Minus",
+        "=" | "equal" | "equals" => "Equal",
+        "[" | "bracketleft" => "BracketLeft",
+        "]" | "bracketright" => "BracketRight",
+        ";" | "semicolon" => "Semicolon",
+        "'" | "quote" => "Quote",
+        "`" | "backquote" => "Backquote",
+        "\\" | "backslash" => "Backslash",
+        "," | "comma" => "Comma",
+        "." | "period" => "Period",
+        "/" | "slash" => "Slash",
+        "f1" => "F1",
+        "f2" => "F2",
+        "f3" => "F3",
+        "f4" => "F4",
+        "f5" => "F5",
+        "f6" => "F6",
+        "f7" => "F7",
+        "f8" => "F8",
+        "f9" => "F9",
+        "f10" => "F10",
+        "f11" => "F11",
+        "f12" => "F12",
+        _ => {
+            if raw == " " {
+                return "Space".to_string();
+            }
+            if lower.len() == 1 {
+                let b = lower.as_bytes()[0];
+                if b.is_ascii_lowercase() {
+                    return format!("Key{}", (b as char).to_ascii_uppercase());
+                }
+                if b.is_ascii_digit() {
+                    return format!("Digit{}", b as char);
+                }
+            }
+            return trimmed.to_string();
+        }
+    };
+    mapped.to_string()
+}
+
 /// Chuyển delta cuộn (số dòng/nấc) sang số bước rời rạc khác 0 nếu đủ lớn
 pub fn scroll_steps(delta: f64) -> i32 {
     if delta.abs() < 0.05 {
@@ -512,5 +600,25 @@ mod tests {
         assert_eq!(scroll_steps(-0.3), -1);
         assert_eq!(scroll_steps(3.4), 3);
         assert_eq!(scroll_steps(-50.0), -20);
+    }
+
+    #[test]
+    fn normalizes_common_key_aliases_and_keeps_w3c_codes() {
+        assert_eq!(normalize_key_name("KeyA"), "KeyA");
+        assert_eq!(normalize_key_name("ControlLeft"), "ControlLeft");
+        assert_eq!(normalize_key_name("ctrl"), "ControlLeft");
+        assert_eq!(normalize_key_name("CMD"), "MetaLeft");
+        assert_eq!(normalize_key_name("option"), "AltLeft");
+        assert_eq!(normalize_key_name("shift"), "ShiftLeft");
+        assert_eq!(normalize_key_name("esc"), "Escape");
+        assert_eq!(normalize_key_name("return"), "Enter");
+        assert_eq!(normalize_key_name("a"), "KeyA");
+        assert_eq!(normalize_key_name("7"), "Digit7");
+        assert_eq!(normalize_key_name("f11"), "F11");
+        assert_eq!(normalize_key_name("up"), "ArrowUp");
+        assert_eq!(normalize_key_name(" "), "Space");
+        assert!(is_supported_key(&normalize_key_name("ctrl")));
+        assert!(is_supported_key(&normalize_key_name("v")));
+        assert!(!is_supported_key("NotAKey"));
     }
 }

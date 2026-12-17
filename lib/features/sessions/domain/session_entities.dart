@@ -481,6 +481,7 @@ class ConversationSession {
     this.contextModel = '',
     this.selectedModel = '',
     this.lanesLoaded = false,
+    this.pinned = false,
   });
 
   final String id;
@@ -521,6 +522,9 @@ class ConversationSession {
   /// Model kèm mức đã chọn cho conversation (vd. claude-cli:claude-haiku-5-5-high), rỗng nếu chưa ghi nhận
   final String selectedModel;
 
+  /// Conversation được ghim trong project. Trạng thái nằm trên máy chủ, mọi client thấy cùng một giá trị.
+  final bool pinned;
+
   int get subagentCount => subagentLanes.length;
 
   ConversationSession copyWith({
@@ -552,6 +556,7 @@ class ConversationSession {
     int? contextTokens,
     String? contextModel,
     String? selectedModel,
+    bool? pinned,
   }) {
     return ConversationSession(
       id: id ?? this.id,
@@ -582,6 +587,7 @@ class ConversationSession {
       contextTokens: contextTokens ?? this.contextTokens,
       contextModel: contextModel ?? this.contextModel,
       selectedModel: selectedModel ?? this.selectedModel,
+      pinned: pinned ?? this.pinned,
     );
   }
 
@@ -614,6 +620,7 @@ class ConversationSession {
         'contextTokens': contextTokens,
         'contextModel': contextModel,
         'selectedModel': selectedModel,
+        'pinned': pinned,
       };
 
   factory ConversationSession.fromJson(Map<String, dynamic> json) {
@@ -717,6 +724,7 @@ class ConversationSession {
       contextTokens: (json['contextTokens'] as num?)?.toInt() ?? 0,
       contextModel: '${json['contextModel'] ?? ''}',
       selectedModel: '${json['selectedModel'] ?? ''}',
+      pinned: json['pinned'] == true,
     );
   }
 }
@@ -928,3 +936,9 @@ class SessionStepsPageResult {
     );
   }
 }
+
+/// Đưa conversation đã ghim lên đầu, giữ nguyên thứ tự cũ trong mỗi nhóm (đã ghim / chưa ghim)
+List<ConversationSession> pinnedFirst(List<ConversationSession> sessions) => [
+      ...sessions.where((s) => s.pinned),
+      ...sessions.where((s) => !s.pinned),
+    ];

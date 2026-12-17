@@ -71,11 +71,14 @@ impl Tray for MuopAgentTray {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        launch_linux_app();
+        // Chỉ mở UI khi đã cài (gói muop-agent-ui); server không có UI thì click trái không làm gì
+        if ui_installed() {
+            launch_linux_app();
+        }
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        vec![
+        let mut items: Vec<MenuItem<Self>> = vec![
             StandardItem {
                 label: format!(
                     "🦀 Mướp Agent Server (0.0.0.0:{})",
@@ -86,15 +89,22 @@ impl Tray for MuopAgentTray {
             }
             .into(),
             MenuItem::Separator,
-            StandardItem {
-                label: "🚀 Mở Ứng dụng Desktop (Linux)".to_string(),
-                icon_name: "application-default".to_string(),
-                activate: Box::new(|_| {
-                    launch_linux_app();
-                }),
-                ..Default::default()
-            }
-            .into(),
+        ];
+        // Mục mở UI chỉ có khi đã cài gói muop-agent-ui (không có UI thì không hiện nút)
+        if ui_installed() {
+            items.push(
+                StandardItem {
+                    label: "🚀 Mở Ứng dụng Desktop (Linux)".to_string(),
+                    icon_name: "application-default".to_string(),
+                    activate: Box::new(|_| {
+                        launch_linux_app();
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        items.extend([
             StandardItem {
                 label: "🌐 Xem trạng thái server (/api/meta)".to_string(),
                 icon_name: "web-browser".to_string(),
@@ -143,8 +153,14 @@ impl Tray for MuopAgentTray {
                 ..Default::default()
             }
             .into(),
-        ]
+        ]);
+        items
     }
+}
+
+/// Đã cài ứng dụng Linux Desktop (gói muop-agent-ui) hoặc có bản build dev cạnh server
+fn ui_installed() -> bool {
+    crate::infra::tools::app_launcher().is_some()
 }
 
 /// Nhãn checkbox quay màn hình: hiện trạng thái đang chờ xác nhận hoặc lỗi gần nhất

@@ -27,6 +27,7 @@ class ChatSendResult {
     required this.projectPath,
     this.error = '',
     this.source = '',
+    this.delivery = '',
   });
 
   final bool ok;
@@ -36,6 +37,10 @@ class ChatSendResult {
 
   /// Provider đã xử lý lượt chat: `claude-cli` hoặc `agy`
   final String source;
+
+  /// Cách tin được nhận khi lượt đang chạy: `steer` (chèn vào lượt hiện tại), `followUp` (xếp hàng
+  /// gửi sau khi lượt hiện tại kết thúc), hoặc rỗng khi tin bắt đầu một lượt mới
+  final String delivery;
 }
 
 /// Yêu cầu dùng tool đang chờ người dùng cho phép hoặc từ chối (Claude `can_use_tool`, như extension Claude Code)
