@@ -371,6 +371,13 @@ class OpenApiFallbackSpec {
       'Xóa vĩnh viễn item khỏi máy chủ',
       bodyExample: {'kind': 'conversation', 'id': 'conv-123'},
     );
+    addOp(
+      '/api/trash/purge-all',
+      'post',
+      'Projects & Trash',
+      'purgeAllTrash',
+      'Xóa vĩnh viễn mọi item trong Thùng rác',
+    );
 
     // --- 5. Git ---
     addOp(

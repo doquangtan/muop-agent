@@ -27,6 +27,7 @@ pub const CLAUDE_PREFIX: &str = "claude-cli:";
 mod acp;
 mod agy_cascade;
 pub(crate) use agy_cascade::active_turns as agy_active_turns;
+pub(crate) use agy_cascade::cascade_busy as agy_cascade_busy;
 mod args;
 mod claude_channel;
 mod claude_session;

@@ -48,6 +48,9 @@ class _TrashScreenViewState extends State<TrashScreenView> {
   /// Nhãn trạng thái bận của từng dòng: "restore" hoặc "purge"
   final Map<String, String> _busyAction = {};
 
+  /// Đang xóa vĩnh viễn tất cả: khóa mọi nút trong thùng rác đến khi máy chủ trả lời
+  bool _purgingAll = false;
+
   @override
   void initState() {
     super.initState();
@@ -83,7 +86,7 @@ class _TrashScreenViewState extends State<TrashScreenView> {
 
   Future<void> _restore(String kind, String id) async {
     final key = _keyOf(kind, id);
-    if (_busy.contains(key)) return;
+    if (_busy.contains(key) || _purgingAll) return;
     setState(() {
       _busy.add(key);
       _busyAction[key] = 'restore';
@@ -114,7 +117,7 @@ class _TrashScreenViewState extends State<TrashScreenView> {
     int projectConversations,
   ) async {
     final key = _keyOf(kind, id);
-    if (_busy.contains(key)) return;
+    if (_busy.contains(key) || _purgingAll) return;
     final confirmed = await _confirmPurge(
       kind,
       id,
@@ -142,6 +145,86 @@ class _TrashScreenViewState extends State<TrashScreenView> {
     }
     _showMessage('Đã xóa vĩnh viễn');
     await _load();
+  }
+
+  /// Xóa vĩnh viễn tất cả. Khóa nút ngay khi xác nhận; xong thì đối soát danh sách thật từ máy chủ,
+  /// kể cả khi lỗi (có thể đã xóa một phần).
+  Future<void> _purgeAll(TrashSnapshot snapshot) async {
+    if (_purgingAll || snapshot.isEmpty) return;
+    final confirmed = await _confirmPurgeAll(snapshot);
+    if (!confirmed || !mounted) return;
+    setState(() => _purgingAll = true);
+    final result = await widget.repository.purgeAll(
+      address: widget.serverAddress,
+    );
+    if (!mounted) return;
+    setState(() => _purgingAll = false);
+    _showMessage(
+      result.ok
+          ? (result.message.isNotEmpty
+                ? result.message
+                : 'Đã xóa vĩnh viễn tất cả')
+          : result.error,
+    );
+    await _load();
+  }
+
+  /// Hộp thoại xác nhận xóa tất cả. Phải gõ `XÓA` mới được xác nhận.
+  Future<bool> _confirmPurgeAll(TrashSnapshot snapshot) async {
+    final controller = TextEditingController();
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            final canConfirm = controller.text.trim() == 'XÓA';
+            return AlertDialog(
+              title: const Text('Xóa vĩnh viễn tất cả?'),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Sẽ XÓA khỏi máy chủ ${snapshot.projects.length} project (cùng mọi conversation trong đó) '
+                    'và ${snapshot.conversations.length} conversation đã ẩn. '
+                    'Thư mục và transcript bị xóa thật, không hoàn tác được.',
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    key: const Key('trash-confirm-purge-all-field'),
+                    controller: controller,
+                    autofocus: true,
+                    decoration: const InputDecoration(
+                      labelText: 'Gõ XÓA để xác nhận',
+                    ),
+                    onChanged: (_) => setDialogState(() {}),
+                  ),
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(ctx).pop(false),
+                  child: const Text('Hủy'),
+                ),
+                FilledButton(
+                  key: const Key('trash-confirm-purge-all'),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: Theme.of(ctx).colorScheme.error,
+                    foregroundColor: Theme.of(ctx).colorScheme.onError,
+                  ),
+                  onPressed: canConfirm
+                      ? () => Navigator.of(ctx).pop(true)
+                      : null,
+                  child: const Text('Xóa vĩnh viễn tất cả'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+    controller.dispose();
+    return result == true;
   }
 
   /// Hộp thoại xác nhận xóa vĩnh viễn. Project phải gõ đúng tên mới được xác nhận.
@@ -326,7 +409,7 @@ class _TrashScreenViewState extends State<TrashScreenView> {
       actions: [
         IconButton(
           tooltip: 'Tải lại',
-          onPressed: _loading ? null : _load,
+          onPressed: (_loading || _purgingAll) ? null : _load,
           icon: const Icon(Icons.refresh_rounded),
         ),
       ],
@@ -334,19 +417,60 @@ class _TrashScreenViewState extends State<TrashScreenView> {
         children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: Text(
-                'Khôi phục để đưa lại vào danh sách, hoặc xóa vĩnh viễn (xóa file thật trên máy chủ, không hoàn tác).',
-                style: textTheme.bodySmall?.copyWith(
-                  color: scheme.onSurfaceVariant,
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Khôi phục để đưa lại vào danh sách, hoặc xóa vĩnh viễn (xóa file thật trên máy chủ, không hoàn tác).',
+                    style: textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
                 ),
-              ),
+                if (snapshot != null && !snapshot.isEmpty) ...[
+                  const SizedBox(width: 12),
+                  _purgeAllButton(snapshot, scheme, textTheme),
+                ],
+              ],
             ),
           ),
           Expanded(child: body),
         ],
       ),
+    );
+  }
+
+  /// Nút xóa tất cả ở đầu trang. Khi đang xóa, đổi tại chỗ sang nhãn "Đang xóa vĩnh viễn tất cả…".
+  Widget _purgeAllButton(
+    TrashSnapshot snapshot,
+    ColorScheme scheme,
+    TextTheme textTheme,
+  ) {
+    return AnimatedSwitcher(
+      duration: const Duration(milliseconds: 180),
+      child: _purgingAll
+          ? Row(
+              key: const ValueKey('purge-all-busy'),
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const ThrottledSpinner(size: 12, strokeWidth: 1.8),
+                const SizedBox(width: 6),
+                Text(
+                  'Đang xóa vĩnh viễn tất cả…',
+                  key: const Key('trash-purge-all-busy'),
+                  style: textTheme.labelMedium?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            )
+          : OutlinedButton.icon(
+              key: const ValueKey('purge-all-button'),
+              style: OutlinedButton.styleFrom(foregroundColor: scheme.error),
+              onPressed: _loading ? null : () => _purgeAll(snapshot),
+              icon: const Icon(Icons.delete_forever_rounded, size: 18),
+              label: const Text('Xóa vĩnh viễn tất cả'),
+            ),
     );
   }
 
@@ -441,7 +565,7 @@ class _TrashScreenViewState extends State<TrashScreenView> {
                       children: [
                         TextButton(
                           key: Key('trash-restore-$rowKey'),
-                          onPressed: onRestore,
+                          onPressed: _purgingAll ? null : onRestore,
                           child: const Text('Khôi phục'),
                         ),
                         TextButton(
@@ -449,7 +573,7 @@ class _TrashScreenViewState extends State<TrashScreenView> {
                           style: TextButton.styleFrom(
                             foregroundColor: scheme.error,
                           ),
-                          onPressed: onPurge,
+                          onPressed: _purgingAll ? null : onPurge,
                           child: const Text('Xóa vĩnh viễn'),
                         ),
                       ],

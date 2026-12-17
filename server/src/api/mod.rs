@@ -251,6 +251,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/trash", get(trash::handle_trash_list))
         .route("/api/trash/restore", post(trash::handle_trash_restore))
         .route("/api/trash/purge", post(trash::handle_trash_purge))
+        .route("/api/trash/purge-all", post(trash::handle_trash_purge_all))
         .route("/api/project/agents", get(projects::handle_project_agents))
         .route(
             "/api/claude/extensions",

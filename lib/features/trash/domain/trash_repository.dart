@@ -19,4 +19,7 @@ abstract class TrashRepository {
     required String kind,
     required String id,
   });
+
+  /// Xóa vĩnh viễn mọi mục trong thùng rác (xóa file thật trên máy chủ). Có thể lâu, nên timeout dài hơn.
+  Future<ServerActionResult> purgeAll({required String address});
 }

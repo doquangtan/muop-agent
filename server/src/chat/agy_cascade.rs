@@ -345,28 +345,31 @@ fn push_unique(id: &str, out: &mut Vec<String>) {
 /// Không dùng riêng `status` của run: khi subagent đang chờ một lệnh nền, run có thể báo IDLE trong khi bước lệnh
 /// vẫn RUNNING. Vì vậy xem thêm trạng thái các bước cuối: còn bước đang chạy thì subagent còn việc.
 fn any_subagent_running(client: &HubClient, ids: &[String]) -> bool {
-    ids.iter().any(|id| {
-        let Ok(root) = client.call(
-            "GetCascadeTrajectory",
-            &json!({ "cascadeId": id }),
-            RPC_TIMEOUT,
-        ) else {
-            return false;
-        };
-        if root.get("status").and_then(Value::as_str) == Some(RUN_RUNNING) {
-            return true;
-        }
-        let total = root
-            .get("numTotalSteps")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let Ok(tail) = client.call(
+    ids.iter()
+        .any(|id| cascade_busy(client, id, RPC_TIMEOUT).unwrap_or(false))
+}
+
+/// Một cascade (subagent) còn đang làm việc trên hub: run `RUNNING`, hoặc còn bước cuối đang thực hiện.
+/// `None` khi hub không trả lời (lỗi hoặc quá `timeout`), để người gọi tự chọn cách tin khác.
+pub(crate) fn cascade_busy(client: &HubClient, id: &str, timeout: Duration) -> Option<bool> {
+    let root = client
+        .call("GetCascadeTrajectory", &json!({ "cascadeId": id }), timeout)
+        .ok()?;
+    if root.get("status").and_then(Value::as_str) == Some(RUN_RUNNING) {
+        return Some(true);
+    }
+    let total = root
+        .get("numTotalSteps")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let tail = client
+        .call(
             "GetCascadeTrajectorySteps",
             &json!({ "cascadeId": id, "stepOffset": total.saturating_sub(STEP_TAIL) }),
-            RPC_TIMEOUT,
-        ) else {
-            return false;
-        };
+            timeout,
+        )
+        .ok()?;
+    Some(
         tail.get("steps")
             .and_then(Value::as_array)
             .is_some_and(|steps| {
@@ -375,8 +378,8 @@ fn any_subagent_running(client: &HubClient, ids: &[String]) -> bool {
                         .and_then(Value::as_str)
                         .is_some_and(step_in_progress)
                 })
-            })
-    })
+            }),
+    )
 }
 
 /// Số bước cuối của subagent cần xem khi kiểm tra có đang làm việc không
