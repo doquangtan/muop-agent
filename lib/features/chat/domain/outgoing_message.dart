@@ -25,6 +25,7 @@ class OutgoingMessage {
     this.status = OutgoingStatus.sending,
     this.error = '',
     this.conversationId = '',
+    this.delivery = '',
   });
 
   /// Mã phía app, gửi kèm mỗi lần gửi (kể cả thử lại) để máy chủ không tạo lượt trùng
@@ -46,6 +47,9 @@ class OutgoingMessage {
   final String error;
   final String conversationId;
 
+  /// Hàng máy chủ đã nhận tin vào khi gửi: `steer`, `followUp`, hoặc rỗng (xem [ChatSendResult.delivery])
+  final String delivery;
+
   int get imageCount => images.length;
 
   OutgoingMessage copyWith({
@@ -53,6 +57,7 @@ class OutgoingMessage {
     OutgoingStatus? status,
     String? error,
     String? conversationId,
+    String? delivery,
   }) {
     return OutgoingMessage(
       id: id,
@@ -67,6 +72,7 @@ class OutgoingMessage {
       status: status ?? this.status,
       error: error ?? this.error,
       conversationId: conversationId ?? this.conversationId,
+      delivery: delivery ?? this.delivery,
     );
   }
 }

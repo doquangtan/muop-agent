@@ -11,6 +11,7 @@ pub mod install;
 use std::io::{BufRead, Write};
 use std::time::Duration;
 
+use base64::{engine::general_purpose::STANDARD as B64_STANDARD, Engine as _};
 use serde_json::{json, Value};
 
 /// Tên server trong cấu hình Claude CLI. Tool hiện ra cho model là `mcp__muop-agent__<tool>`.
@@ -74,11 +75,379 @@ impl ToolBackend for RestBackend {
                 .post(format!("{}/api/verify/cancel", self.base))
                 .json(&json!({ "id": job_id }))
                 .send(),
+            "screen_status" => {
+                let resp = self
+                    .http
+                    .get(format!("{}/api/screen/status", self.base))
+                    .send()
+                    .map_err(|e| format!("Không gọi được muop-agent trên máy này: {e}"))?;
+                let status = Self::read_json(resp)?;
+                return Ok(json!({ "ok": true, "status": status }));
+            }
+            "screen_start" => {
+                let with_control = args
+                    .get("withControl")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let reselect = args
+                    .get("reselect")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let screen_index = args
+                    .get("screenIndex")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
+                self.http
+                    .post(format!("{}/api/screen/start", self.base))
+                    .json(&json!({
+                        "withControl": with_control,
+                        "reselect": reselect,
+                        "screenIndex": screen_index,
+                    }))
+                    .send()
+            }
+            "screen_select" => {
+                let index = args
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "Thiếu tham số số nguyên 'index'".to_string())?;
+                self.http
+                    .post(format!("{}/api/screen/select", self.base))
+                    .json(&json!({ "index": index }))
+                    .send()
+            }
+            "screen_stop" => self
+                .http
+                .post(format!("{}/api/screen/stop", self.base))
+                .send(),
+            "screen_capture" => {
+                let auto_start = args
+                    .get("autoStart")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let wait_newer = args
+                    .get("waitNewer")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let wait_ms = args.get("waitMs").and_then(Value::as_u64).unwrap_or(2500);
+                let resp = self
+                    .http
+                    .post(format!("{}/api/screen/capture", self.base))
+                    .json(&json!({
+                        "autoStart": auto_start,
+                        "waitNewer": wait_newer,
+                        "waitMs": wait_ms,
+                    }))
+                    .send()
+                    .map_err(|e| format!("Không gọi được muop-agent trên máy này: {e}"))?;
+                let mut v = Self::read_json(resp)?;
+                if v.get("ok") == Some(&json!(true)) {
+                    let b64 = v
+                        .as_object_mut()
+                        .and_then(|m| m.remove("imageBase64"))
+                        .and_then(|x| x.as_str().map(str::to_string))
+                        .unwrap_or_default();
+                    let mime = v
+                        .as_object_mut()
+                        .and_then(|m| m.remove("mimeType"))
+                        .and_then(|x| x.as_str().map(str::to_string))
+                        .unwrap_or_else(|| "image/jpeg".to_string());
+                    if let Some(save_path) = args
+                        .get("savePath")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                    {
+                        let bytes = B64_STANDARD
+                            .decode(&b64)
+                            .map_err(|e| format!("Không giải mã được ảnh JPEG: {e}"))?;
+                        if let Some(parent) = std::path::Path::new(save_path).parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        std::fs::write(save_path, &bytes)
+                            .map_err(|e| format!("Không lưu được ảnh tới {save_path}: {e}"))?;
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert("savedPath".to_string(), json!(save_path));
+                        }
+                    }
+                    if !b64.is_empty() {
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert(
+                                "_mcpImage".to_string(),
+                                json!({ "data": b64, "mimeType": mime }),
+                            );
+                        }
+                    }
+                }
+                return Ok(v);
+            }
+            "screen_click" => {
+                let body = build_click_payload(args)?;
+                self.http
+                    .post(format!("{}/api/screen/input", self.base))
+                    .json(&body)
+                    .send()
+            }
+            "screen_move" => {
+                let body = build_move_payload(args)?;
+                self.http
+                    .post(format!("{}/api/screen/input", self.base))
+                    .json(&body)
+                    .send()
+            }
+            "screen_scroll" => {
+                let body = build_scroll_payload(args)?;
+                self.http
+                    .post(format!("{}/api/screen/input", self.base))
+                    .json(&body)
+                    .send()
+            }
+            "screen_type" => {
+                let body = build_type_payload(args)?;
+                self.http
+                    .post(format!("{}/api/screen/input", self.base))
+                    .json(&body)
+                    .send()
+            }
+            "screen_key" => {
+                let body = build_key_payload(args)?;
+                self.http
+                    .post(format!("{}/api/screen/input", self.base))
+                    .json(&body)
+                    .send()
+            }
+            "screen_input" => {
+                let body = build_raw_input_payload(args)?;
+                self.http
+                    .post(format!("{}/api/screen/input", self.base))
+                    .json(&body)
+                    .send()
+            }
             other => return Err(format!("Không có tool {other}")),
         }
         .map_err(|e| format!("Không gọi được muop-agent trên máy này: {e}"))?;
         Self::read_json(resp)
     }
+}
+
+fn arg_auto_control(args: &Value) -> bool {
+    args.get("autoEnableControl")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+fn arg_unit(args: &Value) -> Result<&'static str, String> {
+    match args
+        .get("unit")
+        .and_then(Value::as_str)
+        .unwrap_or("normalized")
+        .trim()
+    {
+        "normalized" => Ok("normalized"),
+        "pixel" => Ok("pixel"),
+        other => Err(format!(
+            "unit không hợp lệ: {other} (chỉ nhận normalized hoặc pixel)"
+        )),
+    }
+}
+
+fn arg_button(args: &Value) -> Result<&'static str, String> {
+    match args
+        .get("button")
+        .and_then(Value::as_str)
+        .unwrap_or("left")
+        .trim()
+    {
+        "left" => Ok("left"),
+        "right" => Ok("right"),
+        "middle" => Ok("middle"),
+        other => Err(format!(
+            "button không hợp lệ: {other} (left, right, middle)"
+        )),
+    }
+}
+
+fn req_f64(args: &Value, key: &str) -> Result<f64, String> {
+    args.get(key)
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| format!("Thiếu hoặc sai tham số số '{key}'"))
+}
+
+pub fn build_click_payload(args: &Value) -> Result<Value, String> {
+    let x = req_f64(args, "x")?;
+    let y = req_f64(args, "y")?;
+    let button = arg_button(args)?;
+    let unit = arg_unit(args)?;
+    let clicks = args
+        .get("clicks")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .clamp(1, 3);
+    let mut events = vec![json!({ "type": "move", "x": x, "y": y, "delayMs": 15 })];
+    for i in 0..clicks {
+        events
+            .push(json!({ "type": "mouse_down", "button": button, "x": x, "y": y, "delayMs": 15 }));
+        let gap = if i + 1 < clicks { 40 } else { 0 };
+        events
+            .push(json!({ "type": "mouse_up", "button": button, "x": x, "y": y, "delayMs": gap }));
+    }
+    Ok(json!({
+        "autoEnableControl": arg_auto_control(args),
+        "unit": unit,
+        "events": events,
+    }))
+}
+
+pub fn build_move_payload(args: &Value) -> Result<Value, String> {
+    let x = req_f64(args, "x")?;
+    let y = req_f64(args, "y")?;
+    let unit = arg_unit(args)?;
+    let from_x = args
+        .get("fromX")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite());
+    let from_y = args
+        .get("fromY")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite());
+    let events = match (from_x, from_y) {
+        (Some(fx), Some(fy)) => {
+            let button = arg_button(args)?;
+            let mut seq = vec![
+                json!({ "type": "move", "x": fx, "y": fy, "delayMs": 15 }),
+                json!({ "type": "mouse_down", "button": button, "x": fx, "y": fy, "delayMs": 25 }),
+            ];
+            let steps = 5u32;
+            for i in 1..=steps {
+                let t = i as f64 / steps as f64;
+                let nx = fx + (x - fx) * t;
+                let ny = fy + (y - fy) * t;
+                let delay = if i == steps { 20 } else { 10 };
+                seq.push(json!({ "type": "move", "x": nx, "y": ny, "delayMs": delay }));
+            }
+            seq.push(json!({ "type": "mouse_up", "button": button, "x": x, "y": y }));
+            seq
+        }
+        (None, None) => vec![json!({ "type": "move", "x": x, "y": y })],
+        _ => return Err("Phải truyền cả fromX và fromY khi kéo chuột".to_string()),
+    };
+    Ok(json!({
+        "autoEnableControl": arg_auto_control(args),
+        "unit": unit,
+        "events": events,
+    }))
+}
+
+pub fn build_scroll_payload(args: &Value) -> Result<Value, String> {
+    let dx = args.get("dx").and_then(Value::as_f64).unwrap_or(0.0);
+    let dy = args.get("dy").and_then(Value::as_f64).unwrap_or(0.0);
+    if !dx.is_finite() || !dy.is_finite() {
+        return Err("dx/dy không hợp lệ".to_string());
+    }
+    let unit = arg_unit(args)?;
+    let mut events = Vec::new();
+    match (
+        args.get("x")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite()),
+        args.get("y")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite()),
+    ) {
+        (Some(x), Some(y)) => {
+            events.push(json!({ "type": "move", "x": x, "y": y, "delayMs": 10 }));
+        }
+        (None, None) => {}
+        _ => {
+            return Err("Phải truyền cả x và y nếu muốn di chuyển chuột trước khi cuộn".to_string())
+        }
+    }
+    events.push(json!({ "type": "scroll", "dx": dx, "dy": dy }));
+    Ok(json!({
+        "autoEnableControl": arg_auto_control(args),
+        "unit": unit,
+        "events": events,
+    }))
+}
+
+pub fn build_type_payload(args: &Value) -> Result<Value, String> {
+    let text = args
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Thiếu tham số 'text'".to_string())?;
+    let submit = args.get("submit").and_then(Value::as_bool).unwrap_or(false);
+    let mut events = Vec::new();
+    if !text.is_empty() {
+        events
+            .push(json!({ "type": "text", "text": text, "delayMs": if submit { 15 } else { 0 } }));
+    }
+    if submit {
+        events.push(json!({ "type": "key_down", "key": "Enter", "delayMs": 15 }));
+        events.push(json!({ "type": "key_up", "key": "Enter" }));
+    }
+    if events.is_empty() {
+        return Err("text rỗng và submit=false, không có gì để nhập".to_string());
+    }
+    Ok(json!({
+        "autoEnableControl": arg_auto_control(args),
+        "unit": "normalized",
+        "events": events,
+    }))
+}
+
+pub fn build_key_payload(args: &Value) -> Result<Value, String> {
+    let mut keys: Vec<String> = args
+        .get("keys")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if keys.is_empty() {
+        if let Some(single) = args
+            .get("key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            keys.push(single.to_string());
+        }
+    }
+    if keys.is_empty() {
+        return Err("Thiếu tham số 'key' hoặc 'keys'".to_string());
+    }
+    let mut events = Vec::with_capacity(keys.len() * 2);
+    for (i, k) in keys.iter().enumerate() {
+        let delay = if i + 1 == keys.len() { 20 } else { 5 };
+        events.push(json!({ "type": "key_down", "key": k, "delayMs": delay }));
+    }
+    for k in keys.iter().rev() {
+        events.push(json!({ "type": "key_up", "key": k }));
+    }
+    Ok(json!({
+        "autoEnableControl": arg_auto_control(args),
+        "unit": "normalized",
+        "events": events,
+    }))
+}
+
+pub fn build_raw_input_payload(args: &Value) -> Result<Value, String> {
+    let events = args
+        .get("events")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| "Thiếu hoặc rỗng mảng 'events'".to_string())?;
+    Ok(json!({
+        "autoEnableControl": arg_auto_control(args),
+        "unit": arg_unit(args)?,
+        "events": events,
+    }))
 }
 
 /// Định nghĩa tool gửi cho client qua `tools/list`
@@ -114,6 +483,164 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": { "jobId": { "type": "string" } },
                 "required": ["jobId"]
+            }
+        },
+        {
+            "name": "screen_status",
+            "description": "Xem trạng thái stream màn hình và quyền điều khiển máy hiện tại (streaming, width, height, fps, viewerUrl, controlAvailable, error).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "screen_start",
+            "description": "Bật luồng quay và stream màn hình máy hiện tại (mặc định kèm quyền điều khiển chuột/bàn phím). Hỗ trợ bật lại hộp thoại chọn nhiều màn hình (reselect=true) và chọn screenIndex.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "withControl": {
+                        "type": "boolean",
+                        "description": "Bật kèm quyền điều khiển chuột và bàn phím (mặc định true)."
+                    },
+                    "reselect": {
+                        "type": "boolean",
+                        "description": "Mở lại hộp thoại chọn màn hình trên Linux để chọn nhiều màn hình (mặc định false)."
+                    },
+                    "screenIndex": {
+                        "type": "integer",
+                        "description": "Chỉ số màn hình muốn stream ngay khi bật (0, 1, ...)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "screen_select",
+            "description": "Chuyển màn hình đang stream và điều khiển sang chỉ số index (0, 1, ...) trong danh sách screens từ screen_status.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "index": {
+                        "type": "integer",
+                        "description": "Chỉ số màn hình cần chuyển tới (0-based)."
+                    }
+                },
+                "required": ["index"]
+            }
+        },
+        {
+            "name": "screen_stop",
+            "description": "Tắt luồng quay/stream màn hình máy hiện tại.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "screen_capture",
+            "description": "Chụp/lấy khung hình JPEG mới nhất từ stream màn hình máy hiện tại. Trả về trực tiếp ảnh JPEG kèm kích thước (width, height) và seq để quan sát và tính tọa độ bấm. Nếu stream chưa bật và autoStart=true (mặc định), tự bật stream trước.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "autoStart": { "type": "boolean", "description": "Tự bật stream màn hình nếu đang tắt (mặc định true)." },
+                    "waitNewer": { "type": "boolean", "description": "Chờ khung hình mới hơn sau khi thao tác (mặc định false)." },
+                    "waitMs": { "type": "integer", "description": "Thời gian chờ khung hình mới tính bằng ms (mặc định 2500, tối đa 10000)." },
+                    "savePath": { "type": "string", "description": "Đường dẫn tuyệt đối tuỳ chọn để lưu thêm file .jpg." }
+                }
+            }
+        },
+        {
+            "name": "screen_click",
+            "description": "Di chuyển chuột và click trên chính máy hiện tại (không bị chặn loopback như trên app). Hỗ trợ tọa độ chuẩn hóa [0.0..1.0] hoặc pixel theo kích thước từ screen_capture.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number", "description": "Tọa độ X (0.0..1.0 nếu unit=normalized, hoặc pixel nếu unit=pixel)." },
+                    "y": { "type": "number", "description": "Tọa độ Y (0.0..1.0 nếu unit=normalized, hoặc pixel nếu unit=pixel)." },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Nút chuột (mặc định left)." },
+                    "clicks": { "type": "integer", "description": "Số lần bấm: 1=click, 2=double-click (mặc định 1)." },
+                    "unit": { "type": "string", "enum": ["normalized", "pixel"], "description": "Hệ tọa độ (mặc định normalized)." },
+                    "autoEnableControl": { "type": "boolean", "description": "Tự bật quyền điều khiển nếu chưa bật (mặc định true)." }
+                },
+                "required": ["x", "y"]
+            }
+        },
+        {
+            "name": "screen_move",
+            "description": "Di chuyển con trỏ chuột tới (x, y), hoặc kéo-thả (drag) từ (fromX, fromY) tới (x, y) trên chính máy hiện tại.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "fromX": { "type": "number", "description": "Tọa độ X bắt đầu kéo (tuỳ chọn, truyền cùng fromY)." },
+                    "fromY": { "type": "number", "description": "Tọa độ Y bắt đầu kéo (tuỳ chọn, truyền cùng fromX)." },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Nút chuột giữ khi kéo (mặc định left)." },
+                    "unit": { "type": "string", "enum": ["normalized", "pixel"] },
+                    "autoEnableControl": { "type": "boolean" }
+                },
+                "required": ["x", "y"]
+            }
+        },
+        {
+            "name": "screen_scroll",
+            "description": "Cuộn chuột trên chính máy hiện tại (dy > 0 cuộn xuống, dy < 0 cuộn lên; dx > 0 cuộn phải).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dx": { "type": "number", "description": "Số nấc cuộn ngang (mặc định 0)." },
+                    "dy": { "type": "number", "description": "Số nấc cuộn dọc (mặc định 0; dương=xuống, âm=lên)." },
+                    "x": { "type": "number", "description": "Tọa độ X đưa chuột tới trước khi cuộn (tuỳ chọn)." },
+                    "y": { "type": "number", "description": "Tọa độ Y đưa chuột tới trước khi cuộn (tuỳ chọn)." },
+                    "unit": { "type": "string", "enum": ["normalized", "pixel"] },
+                    "autoEnableControl": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "screen_type",
+            "description": "Nhập chuỗi văn bản UTF-8 (hỗ trợ tiếng Việt, ký tự đặc biệt) vào cửa sổ đang focus trên chính máy hiện tại.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "Nội dung cần gõ." },
+                    "submit": { "type": "boolean", "description": "Nếu true, bấm Enter sau khi gõ xong (mặc định false)." },
+                    "autoEnableControl": { "type": "boolean" }
+                },
+                "required": ["text"]
+            }
+        },
+        {
+            "name": "screen_key",
+            "description": "Nhấn phím đơn (key) hoặc tổ hợp phím (keys, ví dụ [\"ctrl\", \"KeyC\"] hay [\"MetaLeft\", \"Space\"]) trên chính máy hiện tại. Hỗ trợ mã W3C (KeyA, Enter, ControlLeft, MetaLeft...) và tên viết tắt (ctrl, cmd, alt, shift, esc, enter, a..z, f1..f12).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string", "description": "Tên một phím đơn." },
+                    "keys": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Danh sách phím bấm đồng thời thành tổ hợp."
+                    },
+                    "autoEnableControl": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "screen_input",
+            "description": "Gửi hàng loạt sự kiện điều khiển thô (move, mouse_down, mouse_up, scroll, key_down, key_up, text, release_all) kèm delayMs tuỳ chọn giữa các bước trên chính máy hiện tại.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "events": {
+                        "type": "array",
+                        "items": { "type": "object" },
+                        "description": "Danh sách sự kiện RemoteInputEvent, mỗi phần tử có thể kèm delayMs."
+                    },
+                    "unit": { "type": "string", "enum": ["normalized", "pixel"] },
+                    "autoEnableControl": { "type": "boolean" }
+                },
+                "required": ["events"]
             }
         }
     ])
@@ -207,6 +734,37 @@ fn tool_result(text: String, is_error: bool) -> Value {
     })
 }
 
+fn is_known_tool(name: &str) -> bool {
+    tool_definitions().as_array().is_some_and(|list| {
+        list.iter()
+            .any(|t| t.get("name").and_then(Value::as_str) == Some(name))
+    })
+}
+
+fn format_tool_response(mut v: Value) -> Value {
+    let is_error = v.get("ok") != Some(&json!(true));
+    let mut content = Vec::new();
+    if let Some(img) = v.as_object_mut().and_then(|m| m.remove("_mcpImage")) {
+        if let Some(data) = img.get("data").and_then(Value::as_str) {
+            let mime = img
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .unwrap_or("image/jpeg");
+            content.push(json!({
+                "type": "image",
+                "data": data,
+                "mimeType": mime,
+            }));
+        }
+    }
+    let text = serde_json::to_string_pretty(&v).unwrap_or_default();
+    content.push(json!({ "type": "text", "text": text }));
+    json!({
+        "content": content,
+        "isError": is_error,
+    })
+}
+
 fn rpc_result(id: &Value, result: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
@@ -242,16 +800,11 @@ pub fn handle_message(msg: &Value, backend: &dyn ToolBackend) -> Option<Value> {
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            let known = ["verify_start", "verify_status", "verify_cancel"];
-            if !known.contains(&name) {
+            if !is_known_tool(name) {
                 rpc_result(&id, tool_result(format!("Không có tool {name}"), true))
             } else {
                 match backend.call(name, &args) {
-                    Ok(v) => {
-                        let is_error = v.get("ok") != Some(&json!(true));
-                        let text = serde_json::to_string_pretty(&v).unwrap_or_default();
-                        rpc_result(&id, tool_result(text, is_error))
-                    }
+                    Ok(v) => rpc_result(&id, format_tool_response(v)),
                     Err(e) => rpc_result(&id, tool_result(e, true)),
                 }
             }
@@ -330,7 +883,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_exposes_only_verify_tools() {
+    fn tools_list_exposes_verify_and_screen_tools() {
         let b = fake();
         let r = handle_message(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}), &b).unwrap();
         let names: Vec<&str> = r["result"]["tools"]
@@ -341,7 +894,22 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["verify_start", "verify_status", "verify_cancel"]
+            vec![
+                "verify_start",
+                "verify_status",
+                "verify_cancel",
+                "screen_status",
+                "screen_start",
+                "screen_select",
+                "screen_stop",
+                "screen_capture",
+                "screen_click",
+                "screen_move",
+                "screen_scroll",
+                "screen_type",
+                "screen_key",
+                "screen_input",
+            ]
         );
     }
 
@@ -391,7 +959,18 @@ mod tests {
             vec![
                 "mcp__muop-agent__verify_start",
                 "mcp__muop-agent__verify_status",
-                "mcp__muop-agent__verify_cancel"
+                "mcp__muop-agent__verify_cancel",
+                "mcp__muop-agent__screen_status",
+                "mcp__muop-agent__screen_start",
+                "mcp__muop-agent__screen_select",
+                "mcp__muop-agent__screen_stop",
+                "mcp__muop-agent__screen_capture",
+                "mcp__muop-agent__screen_click",
+                "mcp__muop-agent__screen_move",
+                "mcp__muop-agent__screen_scroll",
+                "mcp__muop-agent__screen_type",
+                "mcp__muop-agent__screen_key",
+                "mcp__muop-agent__screen_input",
             ]
         );
         assert!(items.iter().all(|i| i["kind"] == "mcp"));
@@ -437,5 +1016,62 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn screen_capture_emits_image_and_text_content_blocks() {
+        struct ImageBackend;
+        impl ToolBackend for ImageBackend {
+            fn call(&self, _: &str, _: &Value) -> Result<Value, String> {
+                Ok(json!({
+                    "ok": true,
+                    "seq": 7,
+                    "width": 1920,
+                    "height": 1080,
+                    "_mcpImage": { "data": "AQID", "mimeType": "image/jpeg" }
+                }))
+            }
+        }
+        let msg = json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"screen_capture","arguments":{}}});
+        let r = handle_message(&msg, &ImageBackend).unwrap();
+        assert_eq!(r["result"]["isError"], false);
+        let content = r["result"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "image");
+        assert_eq!(content[0]["data"], "AQID");
+        assert_eq!(content[0]["mimeType"], "image/jpeg");
+        assert_eq!(content[1]["type"], "text");
+        assert!(!content[1]["text"].as_str().unwrap().contains("_mcpImage"));
+    }
+
+    #[test]
+    fn builds_click_drag_type_and_key_combo_payloads() {
+        let click =
+            build_click_payload(&json!({ "x": 100, "y": 200, "unit": "pixel", "clicks": 2 }))
+                .unwrap();
+        assert_eq!(click["unit"], "pixel");
+        assert_eq!(click["events"].as_array().unwrap().len(), 5);
+
+        let drag =
+            build_move_payload(&json!({ "fromX": 0.1, "fromY": 0.2, "x": 0.6, "y": 0.7 })).unwrap();
+        let evs = drag["events"].as_array().unwrap();
+        assert_eq!(evs[0]["type"], "move");
+        assert_eq!(evs[1]["type"], "mouse_down");
+        assert_eq!(evs.last().unwrap()["type"], "mouse_up");
+
+        let typed = build_type_payload(&json!({ "text": "Xin chào", "submit": true })).unwrap();
+        let tevs = typed["events"].as_array().unwrap();
+        assert_eq!(tevs[0]["type"], "text");
+        assert_eq!(tevs[1]["key"], "Enter");
+        assert_eq!(tevs[2]["type"], "key_up");
+
+        let combo = build_key_payload(&json!({ "keys": ["ctrl", "KeyC"] })).unwrap();
+        let cevs = combo["events"].as_array().unwrap();
+        assert_eq!(cevs.len(), 4);
+        assert_eq!(cevs[0]["type"], "key_down");
+        assert_eq!(cevs[0]["key"], "ctrl");
+        assert_eq!(cevs[2]["type"], "key_up");
+        assert_eq!(cevs[2]["key"], "KeyC");
+        assert_eq!(cevs[3]["key"], "ctrl");
     }
 }

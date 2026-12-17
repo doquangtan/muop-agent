@@ -77,6 +77,7 @@ class ChatRepositoryImpl implements ChatRepository {
           conversationId: '${map['conversationId'] ?? ''}',
           projectPath: '${map['projectPath'] ?? projectPath}',
           source: '${map['source'] ?? ''}',
+          delivery: '${map['delivery'] ?? ''}',
         );
       }
       return ChatSendResult(

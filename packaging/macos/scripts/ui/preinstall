@@ -1,0 +1,34 @@
+#!/bin/sh
+# Trước khi cài/nâng cấp thành phần ỨNG DỤNG (quyền root): thoát app đang mở và gỡ bản cài cũ có cùng bundle id.
+
+CONSOLE_USER=$(stat -f %Su /dev/console 2>/dev/null)
+CONSOLE_UID=""
+if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ]; then
+  CONSOLE_UID=$(id -u "$CONSOLE_USER" 2>/dev/null)
+fi
+if [ -n "$CONSOLE_UID" ]; then
+  # App thoát nhẹ nhàng (nếu đang mở). Máy chủ không bị ảnh hưởng.
+  launchctl asuser "$CONSOLE_UID" /usr/bin/osascript \
+    -e 'tell application id "vn.muop.agents" to quit' >/dev/null 2>&1
+fi
+
+# Chờ app thoát, rồi dừng tiến trình còn sót
+i=0
+while pgrep -x muop_agent >/dev/null 2>&1 && [ "$i" -lt 20 ]; do
+  sleep 0.5
+  i=$((i + 1))
+done
+pkill -x muop_agent >/dev/null 2>&1
+sleep 1
+
+# Xóa MỌI quyền TCC của app (Ghi màn hình, Trợ năng...): người dùng tự cấp lại khi mở app
+tccutil reset All vn.muop.agents >/dev/null 2>&1
+
+# Bản cài trước đặt app ở /Applications/muop_agent.app: gỡ (cùng bundle id, tránh hai app trùng).
+# Chỉ gỡ khi đúng là app Mướp Agents (bundle id vn.muop.agents), không đụng app khác.
+if [ -f /Applications/muop_agent.app/Contents/Info.plist ] && \
+   [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' /Applications/muop_agent.app/Contents/Info.plist 2>/dev/null)" = "vn.muop.agents" ]; then
+  rm -rf /Applications/muop_agent.app
+fi
+
+exit 0

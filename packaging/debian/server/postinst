@@ -1,5 +1,5 @@
 #!/bin/sh
-# Sau khi cài hoặc nâng cấp: bật unit cho mọi user, khởi động hoặc khởi động lại server đang chạy.
+# Gói muop-agent-server (desktop): bật unit cho mọi user, khởi động hoặc khởi động lại server đang chạy.
 set -e
 
 UNIT=muop-agent-server.service
@@ -23,7 +23,7 @@ case "$1" in
             # Cài mới: khởi động server cho các phiên đang đăng nhập
             each_user_manager start
         fi
-        update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || true
+        # Icon tray (muop-agent-server) nằm trong hicolor của hệ thống
         gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
         ;;
 esac

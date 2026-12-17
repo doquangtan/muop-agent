@@ -116,7 +116,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
   }
 
-  testWidgets('chờ tác vụ nền: hiện nhãn, khung chat khóa, có nút dừng', (
+  testWidgets('chờ tác vụ nền: hiện nhãn, ô nhập vẫn gõ được, có nút dừng', (
     tester,
   ) async {
     await pump(tester, waiting());
@@ -124,8 +124,8 @@ void main() {
     final field = tester.widget<TextField>(
       find.byKey(const Key('composer-text-field')),
     );
-    expect(field.readOnly, isTrue, reason: 'khung chat khóa như đang chạy');
-    // Nút dừng (gọi onStopTurn) đã có test riêng ở composer_stop_tap_test.dart
+    expect(field.readOnly, isFalse, reason: 'đang chạy vẫn gửi chèn được');
+    // Nút dừng nằm ở thanh dưới header (gọi onStopTurn đã có test riêng ở composer_stop_tap_test.dart)
     expect(find.byKey(const Key('composer-stop-button')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });

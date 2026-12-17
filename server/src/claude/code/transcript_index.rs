@@ -822,6 +822,7 @@ fn build_session(
         context_tokens: state.context_tokens,
         context_model: state.context_model.clone(),
         selected_model: String::new(),
+        pinned: false,
     };
     (session, spawns)
 }

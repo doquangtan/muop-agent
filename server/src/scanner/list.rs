@@ -339,6 +339,7 @@ pub fn scan_all_sessions_unfiltered(
             context_tokens: agy_ctx.tokens,
             context_model: agy_ctx.model.clone(),
             selected_model: String::new(),
+            pinned: false,
         });
     }
 

@@ -1,7 +1,7 @@
 use super::*;
 
 /// Đọc đầy đủ session kết hợp kiểm tra trạng thái active_streams hiện thời,
-/// kèm model đã chọn (kèm mức) của conversation
+/// kèm model đã chọn (kèm mức) và trạng thái ghim của conversation
 pub fn get_single_session_with_streams(
     session_id: &str,
     active_streams: &HashMap<String, ChatTurnStreamState>,
@@ -9,6 +9,7 @@ pub fn get_single_session_with_streams(
     let mut session = get_single_session_inner(session_id, active_streams)?;
     session.selected_model =
         crate::infra::store::conversation_model(session_id).unwrap_or_default();
+    session.pinned = crate::infra::store::pinned_conversation_ids().contains(session_id);
     Some(session)
 }
 
@@ -190,6 +191,7 @@ pub(super) fn get_single_session_inner(
         context_tokens: agy_ctx.tokens,
         context_model: agy_ctx.model,
         selected_model: String::new(),
+        pinned: false,
     })
 }
 

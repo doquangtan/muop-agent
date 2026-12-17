@@ -150,6 +150,10 @@ pub(super) fn finish_turn(
     // Lượt chat vừa kết thúc -> quota đã thay đổi, làm mới cache và phát nếu có khác biệt
     state.spawn_quotas_update(true, false);
 
+    // Tin xếp hàng follow-up của cuộc hội thoại được gửi sau khi lượt này đã ghi trạng thái kết thúc
+    // (trạng thái `is_running` đã được cập nhật ở trên). Dừng lượt cũng không xóa hàng này.
+    queue::drain_follow_up(state, &st.tracked_id);
+
     if provider == Provider::Agy {
         spawn_agy_sync(st.tracked_id.clone(), 300);
         // Lượt vừa kết thúc (hoàn tất, lỗi hoặc bị dừng): lấy lại quota sau khi agy đã ghi nhận lượt

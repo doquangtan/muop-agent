@@ -1,0 +1,13 @@
+#!/bin/sh
+# Sau khi cài/nâng cấp thành phần ỨNG DỤNG (quyền root): mở app cho người dùng đang đăng nhập (chạy nền, không giành focus).
+
+CONSOLE_USER=$(stat -f %Su /dev/console 2>/dev/null)
+if [ -z "$CONSOLE_USER" ] || [ "$CONSOLE_USER" = "root" ]; then
+  exit 0
+fi
+CONSOLE_UID=$(id -u "$CONSOLE_USER" 2>/dev/null)
+if [ -n "$CONSOLE_UID" ]; then
+  launchctl asuser "$CONSOLE_UID" /usr/bin/open -g -a "/Applications/Mướp Agents.app" >/dev/null 2>&1
+fi
+
+exit 0

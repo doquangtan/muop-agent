@@ -278,6 +278,19 @@ extension _CanvasExtDock on _ChatCanvasViewState {
     );
   }
 
+  /// Bấm Dừng: đổi trạng thái ngay (không chờ máy chủ). Nếu lượt chưa dừng sau 10 giây thì mở lại nút
+  /// để người dùng bấm lại (không kẹt ở "Đang dừng…").
+  void _requestStopTurn() {
+    if (_stopRequested) return;
+    _applyState(() => _stopRequested = true);
+    widget.onStopTurn();
+    Future<void>.delayed(const Duration(seconds: 10), () {
+      if (mounted && _stopRequested) {
+        _applyState(() => _stopRequested = false);
+      }
+    });
+  }
+
   /// Trên mobile, thanh ghim không được chiếm quá ~28% chiều cao màn hình: phần vượt quá
   /// cuộn được, để vùng chat còn lại vẫn đọc được. Desktop không giới hạn.
   Widget _budgetTopPinnedBar(
@@ -748,3 +761,4 @@ extension _CanvasExtDock on _ChatCanvasViewState {
     );
   }
 }
+

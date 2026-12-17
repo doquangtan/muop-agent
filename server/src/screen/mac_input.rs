@@ -8,6 +8,7 @@
 use super::input::{key_to_macos_keycode, scroll_steps};
 use super::input::{MouseButton, RemoteInputEvent};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
 pub const ACCESSIBILITY_MSG: &str =
@@ -18,7 +19,66 @@ pub const ACCESSIBILITY_MSG: &str =
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: *const std::ffi::c_void) -> bool;
 }
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    static kCFBooleanTrue: *const std::ffi::c_void;
+    static kCFTypeDictionaryKeyCallBacks: u8;
+    static kCFTypeDictionaryValueCallBacks: u8;
+    fn CFStringCreateWithCString(
+        alloc: *const std::ffi::c_void,
+        cstr: *const std::ffi::c_char,
+        encoding: u32,
+    ) -> *const std::ffi::c_void;
+    fn CFDictionaryCreate(
+        alloc: *const std::ffi::c_void,
+        keys: *const *const std::ffi::c_void,
+        values: *const *const std::ffi::c_void,
+        count: isize,
+        key_callbacks: *const std::ffi::c_void,
+        value_callbacks: *const std::ffi::c_void,
+    ) -> *const std::ffi::c_void;
+    fn CFRelease(cf: *const std::ffi::c_void);
+}
+
+/// Hiện hộp thoại yêu cầu quyền Trợ năng của macOS (`AXIsProcessTrustedWithOptions` với
+/// `AXTrustedCheckOptionPrompt`). Người dùng bấm Cho phép trong hộp thoại; chỉ gọi khi chưa có quyền.
+#[cfg(target_os = "macos")]
+pub fn request_accessibility_prompt() {
+    const UTF8: u32 = 0x0800_0100;
+    // SAFETY: mọi con trỏ CF được tạo ở đây và giải phóng trước khi hàm trả về; callbacks là hằng hệ thống
+    unsafe {
+        let key = CFStringCreateWithCString(
+            std::ptr::null(),
+            b"AXTrustedCheckOptionPrompt\0".as_ptr() as *const std::ffi::c_char,
+            UTF8,
+        );
+        if key.is_null() {
+            return;
+        }
+        let keys = [key];
+        let values = [kCFBooleanTrue];
+        let dict = CFDictionaryCreate(
+            std::ptr::null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            1,
+            &kCFTypeDictionaryKeyCallBacks as *const u8 as *const std::ffi::c_void,
+            &kCFTypeDictionaryValueCallBacks as *const u8 as *const std::ffi::c_void,
+        );
+        if !dict.is_null() {
+            AXIsProcessTrustedWithOptions(dict);
+            CFRelease(dict);
+        }
+        CFRelease(key);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn request_accessibility_prompt() {}
 
 /// Đã được cấp quyền Trợ năng (Accessibility) trên macOS chưa.
 #[cfg(target_os = "macos")]
@@ -58,13 +118,19 @@ struct MacState {
 /// Bộ gửi sự kiện chuột/bàn phím trên macOS, giữ trạng thái nút đang nhấn để kéo chuột và tổ hợp phím.
 pub struct MacInputController {
     state: Mutex<MacState>,
+    target_display: AtomicU32,
 }
 
 impl MacInputController {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(MacState::default()),
+            target_display: AtomicU32::new(0),
         }
+    }
+
+    pub fn set_display_id(&self, display_id: u32) {
+        self.target_display.store(display_id, Ordering::Relaxed);
     }
 
     pub fn send_input(&self, event: RemoteInputEvent) -> Result<(), String> {
@@ -168,8 +234,13 @@ mod ffi {
         pub fn CFRelease(cf: *const c_void);
     }
 
-    pub fn display_point(nx: f64, ny: f64) -> CGPoint {
-        let bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+    pub fn display_point(display_id: u32, nx: f64, ny: f64) -> CGPoint {
+        let target = if display_id == 0 {
+            unsafe { CGMainDisplayID() }
+        } else {
+            display_id
+        };
+        let bounds = unsafe { CGDisplayBounds(target) };
         CGPoint {
             x: bounds.origin.x + nx.clamp(0.0, 1.0) * bounds.size.width,
             y: bounds.origin.y + ny.clamp(0.0, 1.0) * bounds.size.height,
@@ -247,6 +318,7 @@ mod ffi {
 #[cfg(target_os = "macos")]
 impl MacInputController {
     fn send_macos(&self, event: RemoteInputEvent) -> Result<(), String> {
+        let display_id = self.target_display.load(Ordering::Relaxed);
         let mut st = self
             .state
             .lock()
@@ -255,7 +327,7 @@ impl MacInputController {
             RemoteInputEvent::Move { x, y } => {
                 st.x = x.clamp(0.0, 1.0);
                 st.y = y.clamp(0.0, 1.0);
-                let pt = ffi::display_point(st.x, st.y);
+                let pt = ffi::display_point(display_id, st.x, st.y);
                 let (ty, btn) = match st.held_button {
                     Some(MouseButton::Left) => (
                         ffi::K_CG_EVENT_LEFT_MOUSE_DRAGGED,
@@ -279,7 +351,7 @@ impl MacInputController {
                     st.y = ny.clamp(0.0, 1.0);
                 }
                 st.held_button = Some(button);
-                let pt = ffi::display_point(st.x, st.y);
+                let pt = ffi::display_point(display_id, st.x, st.y);
                 let (ty, btn) = match button {
                     MouseButton::Left => {
                         (ffi::K_CG_EVENT_LEFT_MOUSE_DOWN, ffi::K_CG_MOUSE_BUTTON_LEFT)
@@ -303,7 +375,7 @@ impl MacInputController {
                 if st.held_button == Some(button) {
                     st.held_button = None;
                 }
-                let pt = ffi::display_point(st.x, st.y);
+                let pt = ffi::display_point(display_id, st.x, st.y);
                 let (ty, btn) = match button {
                     MouseButton::Left => {
                         (ffi::K_CG_EVENT_LEFT_MOUSE_UP, ffi::K_CG_MOUSE_BUTTON_LEFT)
@@ -354,7 +426,7 @@ impl MacInputController {
             }
             RemoteInputEvent::ReleaseAll => {
                 if let Some(btn) = st.held_button.take() {
-                    let pt = ffi::display_point(st.x, st.y);
+                    let pt = ffi::display_point(display_id, st.x, st.y);
                     let (ty, b) = match btn {
                         MouseButton::Left => {
                             (ffi::K_CG_EVENT_LEFT_MOUSE_UP, ffi::K_CG_MOUSE_BUTTON_LEFT)
@@ -380,4 +452,151 @@ impl MacInputController {
         }
         Ok(())
     }
+}
+
+// ---- Tự động hóa (Automation): quyền gửi Apple Events tới System Events (osascript, AppleScript) ----
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct AEDesc {
+    descriptor_type: u32,
+    data_handle: *mut std::ffi::c_void,
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreServices", kind = "framework")]
+extern "C" {
+    fn AECreateDesc(
+        type_code: u32,
+        data_ptr: *const std::ffi::c_void,
+        data_size: isize,
+        result: *mut AEDesc,
+    ) -> i16;
+    fn AEDisposeDesc(desc: *mut AEDesc) -> i16;
+    fn AEDeterminePermissionToAutomateTarget(
+        target: *const AEDesc,
+        event_class: u32,
+        event_id: u32,
+        ask_user_if_needed: u8,
+    ) -> i32;
+}
+
+/// `typeApplicationBundleID` = 'bund'
+#[cfg(target_os = "macos")]
+const TYPE_APPLICATION_BUNDLE_ID: u32 = 0x6275_6E64;
+/// `typeWildCard` = '****': mọi lớp và mọi sự kiện Apple Event
+#[cfg(target_os = "macos")]
+const TYPE_WILDCARD: u32 = 0x2A2A_2A2A;
+/// Mục tiêu của quyền Tự động hóa: System Events (lệnh osascript điều khiển giao diện dùng bundle này)
+#[cfg(target_os = "macos")]
+const SYSTEM_EVENTS_BUNDLE: &[u8] = b"com.apple.systemevents";
+
+/// Trạng thái quyền Tự động hóa tới System Events: 0 = được cấp, -1743 = bị từ chối,
+/// -1744 = chưa quyết định (chỉ khi không hỏi). Với `ask = true` macOS hiện hộp thoại và chờ người dùng.
+#[cfg(target_os = "macos")]
+fn automation_status(ask: bool) -> i32 {
+    // SAFETY: mọi AEDesc được tạo và giải phóng trong hàm; dữ liệu bundle id là chuỗi tĩnh
+    unsafe {
+        let mut target = AEDesc {
+            descriptor_type: 0,
+            data_handle: std::ptr::null_mut(),
+        };
+        if AECreateDesc(
+            TYPE_APPLICATION_BUNDLE_ID,
+            SYSTEM_EVENTS_BUNDLE.as_ptr() as *const std::ffi::c_void,
+            SYSTEM_EVENTS_BUNDLE.len() as isize,
+            &mut target,
+        ) != 0
+        {
+            return -1;
+        }
+        let status =
+            AEDeterminePermissionToAutomateTarget(&target, TYPE_WILDCARD, TYPE_WILDCARD, ask as u8);
+        AEDisposeDesc(&mut target);
+        status
+    }
+}
+
+/// Đã được cấp quyền Tự động hóa tới System Events (không hỏi người dùng).
+#[cfg(target_os = "macos")]
+pub fn automation_granted() -> bool {
+    automation_status(false) == 0
+}
+
+/// Quyền bị từ chối trước đó (người dùng đã bấm Không cho phép): macOS không hỏi lại, phải bật trong Cài đặt.
+#[cfg(target_os = "macos")]
+pub fn automation_denied() -> bool {
+    automation_status(false) == -1743
+}
+
+/// Hiện hộp thoại xin quyền Tự động hóa System Events. Gọi trong luồng riêng vì chờ người dùng trả lời.
+#[cfg(target_os = "macos")]
+pub fn request_automation_prompt() {
+    automation_status(true);
+}
+
+/// Mở trang Tự động hóa trong System Settings (khi quyền đã bị từ chối).
+#[cfg(target_os = "macos")]
+pub fn open_automation_settings() {
+    const URL: &str =
+        "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Automation";
+    if let Err(e) = std::process::Command::new("/usr/bin/open").arg(URL).spawn() {
+        tracing::warn!("Không mở được System Settings (Tự động hóa): {e}");
+    }
+}
+
+/// Mở trang Truy cập toàn bộ đĩa (Full Disk Access) trong System Settings. macOS không cho app tự cấp quyền này.
+#[cfg(target_os = "macos")]
+pub fn open_full_disk_settings() {
+    const URL: &str =
+        "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles";
+    if let Err(e) = std::process::Command::new("/usr/bin/open").arg(URL).spawn() {
+        tracing::warn!("Không mở được System Settings (Truy cập toàn bộ đĩa): {e}");
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn automation_granted() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn automation_denied() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn request_automation_prompt() {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn open_automation_settings() {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn open_full_disk_settings() {}
+
+/// Truy cập toàn bộ đĩa (Full Disk Access): đọc bản ghi TCC của chính máy chủ trong CSDL TCC hệ thống
+/// (`/Library/Application Support/com.apple.TCC/TCC.db`, đọc được không cần quyền). `auth_value = 2` nghĩa là đã cấp.
+/// Thử đọc đường dẫn bảo vệ thì không đáng tin: tiến trình launchd và sshd cũng đọc được trên máy này.
+/// Dùng từ tiến trình con mới (cờ `--probe-full-disk`).
+#[cfg(target_os = "macos")]
+pub fn full_disk_granted() -> bool {
+    const TCC_DB: &str = "/Library/Application Support/com.apple.TCC/TCC.db";
+    let Ok(conn) =
+        rusqlite::Connection::open_with_flags(TCC_DB, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return false;
+    };
+    conn.query_row(
+        "SELECT COUNT(*) FROM access WHERE service = 'kTCCServiceSystemPolicyAllFiles' \
+         AND client = 'vn.muop.agent-server' AND auth_value = 2",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|n| n > 0)
+    .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn full_disk_granted() -> bool {
+    false
 }

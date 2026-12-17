@@ -192,7 +192,7 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
                             if (userStep.imageUrls.isNotEmpty) ...[
                               Align(
                                 alignment: Alignment.centerRight,
-                                child: _UserAttachmentThumbs(
+                                child: _ChatImageThumbs(
                                   urls: userStep.imageUrls,
                                   baseUrl: widget.serverBaseUrl,
                                 ),
@@ -679,6 +679,16 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
       colorScheme: colorScheme,
       isMobile: isMobile,
       children: [
+        // Ảnh agent tạo trong lượt (ví dụ ảnh chụp màn hình) hiện ở đầu thẻ, như ảnh người dùng gửi
+        if (turn.responseImageUrls.isNotEmpty) ...[
+          _ChatImageThumbs(
+            key: ValueKey('ai_images_${turn.turnIndex}'),
+            urls: turn.responseImageUrls,
+            baseUrl: widget.serverBaseUrl,
+            alignEnd: false,
+          ),
+          const SizedBox(height: 10),
+        ],
         // Nội dung trước câu hỏi (kế hoạch...) hiện đầy đủ, không gom dòng
         for (final step in turn.questionResponseSteps) ...[
           _buildResponseSegmentsColumn(
@@ -963,11 +973,19 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
 }
 
 /// Ảnh đính kèm của một tin nhắn người dùng trong lịch sử. Bấm vào một ảnh để xem lớn.
-class _UserAttachmentThumbs extends StatelessWidget {
-  const _UserAttachmentThumbs({required this.urls, required this.baseUrl});
+/// Ảnh đính kèm dạng ô vuông, bấm để xem lớn. Dùng cho ảnh người dùng gửi (căn phải)
+/// và ảnh agent tạo trong lượt phản hồi (căn trái, [alignEnd] = false).
+class _ChatImageThumbs extends StatelessWidget {
+  const _ChatImageThumbs({
+    super.key,
+    required this.urls,
+    required this.baseUrl,
+    this.alignEnd = true,
+  });
 
   final List<String> urls;
   final String baseUrl;
+  final bool alignEnd;
 
   static const double _size = 120;
 
@@ -975,7 +993,7 @@ class _UserAttachmentThumbs extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = context.scheme;
     return Wrap(
-      alignment: WrapAlignment.end,
+      alignment: alignEnd ? WrapAlignment.end : WrapAlignment.start,
       spacing: 6,
       runSpacing: 6,
       children: [

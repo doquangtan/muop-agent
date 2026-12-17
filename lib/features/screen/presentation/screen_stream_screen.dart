@@ -97,6 +97,8 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
   /// hay Phóng to/Thu nhỏ không bao giờ bị đen màn hình.
   final TileCanvasController _canvasController = TileCanvasController();
   double? _frameAspectRatio;
+  int? _lastActiveScreen;
+  int _lastTileSeq = -1;
 
   /// Đang xem toàn màn hình (khung chiếm cả màn hình, có zoom)
   bool _zoomed = false;
@@ -116,6 +118,13 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
   /// Trạng thái đang xin cấp quyền điều khiển trên máy đích
   bool _enablingControl = false;
   String _enableControlError = '';
+
+  /// Trạng thái đang chuyển màn hình / mở lại hộp thoại chọn màn hình / hủy chờ
+  bool _switchingScreen = false;
+  bool _stoppingScreen = false;
+  int _screenOpEpoch = 0;
+  String _switchingScreenLabel = '';
+  String _screenSelectError = '';
 
   final FocusNode _surfaceFocusNode = FocusNode(debugLabel: 'RemoteScreenSurface');
 
@@ -202,6 +211,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
     _remoteSub?.cancel();
     _activeRepo = repo;
     _status = repo.current;
+    _lastActiveScreen = _status.activeScreen;
     _serverIsRemote = repo.isRemoteClient;
     repo.refresh();
     _statusSub = repo.statusStream.listen((s) {
@@ -255,6 +265,9 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
       _targetError = '';
       _enablingControl = false;
       _enableControlError = '';
+      _switchingScreen = false;
+      _switchingScreenLabel = '';
+      _screenSelectError = '';
       _status = const ScreenStatus();
       _serverIsRemote = null;
     });
@@ -404,6 +417,98 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
     }
   }
 
+  Future<void> _runScreenOp({
+    required String busyLabel,
+    required Future<ScreenStatus> Function(ScreenRepository repo) action,
+  }) async {
+    if (_switchingScreen || _stoppingScreen) return;
+    final epoch = ++_screenOpEpoch;
+    setState(() {
+      _switchingScreen = true;
+      _switchingScreenLabel = busyLabel;
+      _screenSelectError = '';
+    });
+    final targetRepo = _activeRepo;
+    try {
+      final latest = await action(targetRepo);
+      if (!mounted || _activeRepo != targetRepo || epoch != _screenOpEpoch) {
+        return;
+      }
+      setState(() {
+        _status = latest;
+        _switchingScreen = false;
+        _switchingScreenLabel = '';
+      });
+      _syncPlayback();
+    } catch (e) {
+      if (!mounted || _activeRepo != targetRepo || epoch != _screenOpEpoch) {
+        return;
+      }
+      setState(() {
+        _switchingScreen = false;
+        _switchingScreenLabel = '';
+        _screenSelectError = '$e'.replaceFirst('Bad state: ', '');
+      });
+    }
+  }
+
+  Future<void> _selectScreen(int index) {
+    if (index == _status.activeScreen) return Future.value();
+    final seqBeforeSwitch = _lastTileSeq;
+    return _runScreenOp(
+      busyLabel: 'Đang chuyển sang màn hình #${index + 1}…',
+      action: (repo) async {
+        final latest = await repo.selectScreen(index);
+        if (mounted &&
+            _activeRepo == repo &&
+            _lastTileSeq == seqBeforeSwitch) {
+          // Chưa có khung mới từ màn hình vừa chuyển tới (ví dụ màn hình tĩnh) -> xoá khung cũ
+          _canvasController.clear();
+          _frameAspectRatio = latest.aspectRatio;
+        }
+        _lastActiveScreen = latest.activeScreen;
+        return latest;
+      },
+    );
+  }
+
+  Future<void> _reselectScreens() => _runScreenOp(
+        busyLabel: 'Đang mở chọn màn hình trên máy chủ…',
+        action: (repo) => repo.reselectScreens(),
+      );
+
+  /// Hủy ngay cả khi `_reselectScreens` / hộp thoại xác nhận trước đó vẫn đang chờ
+  Future<void> _stopScreen() async {
+    if (_stoppingScreen) return;
+    final epoch = ++_screenOpEpoch;
+    setState(() {
+      _stoppingScreen = true;
+      _switchingScreen = false;
+      _switchingScreenLabel = '';
+      _screenSelectError = '';
+    });
+    final targetRepo = _activeRepo;
+    try {
+      final latest = await targetRepo.stopScreen();
+      if (!mounted || _activeRepo != targetRepo || epoch != _screenOpEpoch) {
+        return;
+      }
+      setState(() {
+        _status = latest;
+        _stoppingScreen = false;
+      });
+      _syncPlayback();
+    } catch (e) {
+      if (!mounted || _activeRepo != targetRepo || epoch != _screenOpEpoch) {
+        return;
+      }
+      setState(() {
+        _stoppingScreen = false;
+        _screenSelectError = '$e'.replaceFirst('Bad state: ', '');
+      });
+    }
+  }
+
   void _sendInput(RemoteInputEvent event) {
     if (!_controlActive) return;
     _activeRepo.sendInput(event);
@@ -419,10 +524,23 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
       if (mounted) setState(() {});
       return;
     }
+    if (_lastActiveScreen != null && _status.activeScreen != _lastActiveScreen) {
+      _lastActiveScreen = _status.activeScreen;
+      // Chỉ xoá khi kích thước khung đang giữ không khớp màn hình mới (tránh nhấp nháy nếu khung mới đã về trước status)
+      if (_canvasController.hasImage &&
+          (_canvasController.width != _status.width ||
+              _canvasController.height != _status.height)) {
+        _canvasController.clear();
+        _frameAspectRatio = _status.aspectRatio;
+      }
+    } else {
+      _lastActiveScreen ??= _status.activeScreen;
+    }
     if (_frameSub != null) return;
     final repo = _activeRepo;
     _frameSub = repo.watchTileStream().listen((update) {
       if (!mounted || _activeRepo != repo) return;
+      _lastTileSeq = update.seq;
       _canvasController.applyUpdate(update);
       if (update.width > 0 && update.height > 0) {
         final nextAspect = update.width / update.height;
@@ -438,6 +556,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
   void _stopFrames() {
     _frameSub?.cancel();
     _frameSub = null;
+    _lastTileSeq = -1;
     _canvasController.clear();
     _frameAspectRatio = null;
   }
@@ -513,6 +632,129 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
           setState(() => _surfaceFocused = focused);
         }
       },
+    );
+  }
+
+  /// Thẻ chọn màn hình đang stream (hỗ trợ nhiều màn hình & chọn lại nguồn trên Linux)
+  Widget _buildMonitorSelector(ColorScheme colorScheme, TextTheme textTheme) {
+    final reduceMotion = reduceMotionOf(context);
+    final duration =
+        reduceMotion ? Duration.zero : const Duration(milliseconds: 180);
+    final screens = _status.screens;
+    final activeIdx = _status.activeScreen;
+    final currentLabel = screens.isNotEmpty
+        ? screens
+              .firstWhere(
+                (s) => s.index == activeIdx,
+                orElse: () => screens.first,
+              )
+              .name
+        : '${_status.width}×${_status.height}';
+
+    return Container(
+      key: const Key('screen-display-selector'),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: colorScheme.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: _screenSelectError.isNotEmpty
+              ? colorScheme.error.withAlpha(140)
+              : colorScheme.outlineVariant,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.monitor_rounded,
+                size: 18,
+                color: colorScheme.primary,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  screens.length > 1
+                      ? 'Màn hình (${screens.length})'
+                      : 'Màn hình: $currentLabel',
+                  style: textTheme.labelLarge?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              OutlinedButton.icon(
+                key: const Key('screen-reselect-btn'),
+                onPressed: _switchingScreen ? null : _reselectScreens,
+                style: OutlinedButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                ),
+                icon: const Icon(Icons.desktop_windows_rounded, size: 15),
+                label: Text(
+                  screens.length > 1 ? 'Chọn lại' : 'Chọn nhiều màn hình',
+                  style: const TextStyle(fontSize: 12),
+                ),
+              ),
+            ],
+          ),
+          if (screens.length > 1) ...[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final s in screens)
+                  ChoiceChip(
+                    key: Key('screen-select-${s.index}'),
+                    selected: s.index == activeIdx,
+                    label: Text(s.name),
+                    onSelected: _switchingScreen
+                        ? null
+                        : (_) => _selectScreen(s.index),
+                  ),
+              ],
+            ),
+          ],
+          AnimatedSize(
+            duration: duration,
+            curve: Curves.easeOutCubic,
+            child: _switchingScreen
+                ? Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Row(
+                      children: [
+                        const ThrottledSpinner(size: 14, strokeWidth: 2),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            _switchingScreenLabel,
+                            style: textTheme.bodySmall?.copyWith(
+                              color: colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  )
+                : (_screenSelectError.isNotEmpty
+                    ? Padding(
+                        padding: const EdgeInsets.only(top: 8),
+                        child: Text(
+                          _screenSelectError,
+                          style: textTheme.bodySmall?.copyWith(
+                            color: colorScheme.error,
+                          ),
+                        ),
+                      )
+                    : const SizedBox.shrink()),
+          ),
+        ],
+      ),
     );
   }
 
@@ -633,6 +875,35 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
+          if (_status.screens.length > 1)
+            PopupMenuButton<int>(
+              key: const Key('fullscreen-select-screen'),
+              tooltip: 'Đổi màn hình',
+              enabled: !_switchingScreen,
+              initialValue: _status.activeScreen,
+              onSelected: _selectScreen,
+              itemBuilder: (context) => [
+                for (final s in _status.screens)
+                  PopupMenuItem<int>(
+                    value: s.index,
+                    child: Row(
+                      children: [
+                        Icon(
+                          s.index == _status.activeScreen
+                              ? Icons.check_rounded
+                              : Icons.monitor_rounded,
+                          size: 16,
+                        ),
+                        const SizedBox(width: 8),
+                        Text(s.name),
+                      ],
+                    ),
+                  ),
+              ],
+              icon: _switchingScreen
+                  ? const ThrottledSpinner(size: 18, strokeWidth: 2)
+                  : const Icon(Icons.monitor_rounded, size: 20),
+            ),
           if (_hasBridgePeer)
             IconButton(
               key: const Key('fullscreen-switch-machine'),
@@ -1012,6 +1283,8 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
           ),
         ] else ...[
           if (_live) ...[
+            _buildMonitorSelector(colorScheme, textTheme),
+            const SizedBox(height: 12),
             _buildSurface(fill: false),
             const SizedBox(height: 12),
             _buildRemoteControlSection(colorScheme, textTheme),
@@ -1023,13 +1296,17 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
             ),
             const SizedBox(height: 12),
           ],
-          Icon(
-            icon,
-            size: 40,
-            color: _targetError.isNotEmpty
-                ? colorScheme.error
-                : colorScheme.onSurfaceVariant,
-          ),
+          if (!_live && _status.starting && _targetError.isEmpty) ...[
+            const Center(child: ThrottledSpinner(size: 32, strokeWidth: 2)),
+          ] else ...[
+            Icon(
+              icon,
+              size: 40,
+              color: _targetError.isNotEmpty
+                  ? colorScheme.error
+                  : colorScheme.onSurfaceVariant,
+            ),
+          ],
           const SizedBox(height: 8),
           Text(
             message,
@@ -1052,6 +1329,66 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
                 icon: const Icon(Icons.refresh_rounded, size: 18),
                 label: const Text('Thử lại'),
               ),
+            ),
+          ] else if (!_live && _status.starting) ...[
+            const SizedBox(height: 14),
+            Center(
+              child: Wrap(
+                key: const Key('screen-starting-actions'),
+                spacing: 10,
+                runSpacing: 8,
+                alignment: WrapAlignment.center,
+                children: [
+                  OutlinedButton.icon(
+                    key: const Key('screen-cancel-start-btn'),
+                    onPressed: _stoppingScreen ? null : _stopScreen,
+                    icon: _stoppingScreen
+                        ? const ThrottledSpinner(size: 16, strokeWidth: 2)
+                        : const Icon(Icons.cancel_outlined, size: 18),
+                    label: Text(_stoppingScreen ? 'Đang hủy chờ…' : 'Hủy chờ'),
+                  ),
+                  FilledButton.tonalIcon(
+                    key: const Key('screen-reopen-select-btn'),
+                    onPressed: (_stoppingScreen || _switchingScreen)
+                        ? null
+                        : _reselectScreens,
+                    icon: _switchingScreen
+                        ? const ThrottledSpinner(size: 16, strokeWidth: 2)
+                        : const Icon(Icons.desktop_windows_rounded, size: 18),
+                    label: Text(
+                      _switchingScreen
+                          ? 'Đang mở chọn màn hình…'
+                          : 'Chọn lại màn hình',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ] else if (!_live) ...[
+            const SizedBox(height: 14),
+            Center(
+              child: FilledButton.icon(
+                key: const Key('screen-start-btn'),
+                onPressed: (_stoppingScreen || _switchingScreen)
+                    ? null
+                    : _reselectScreens,
+                icon: _switchingScreen
+                    ? const ThrottledSpinner(size: 16, strokeWidth: 2)
+                    : const Icon(Icons.desktop_windows_rounded, size: 18),
+                label: Text(
+                  _switchingScreen
+                      ? 'Đang mở chọn màn hình trên máy chủ…'
+                      : 'Bắt đầu chia sẻ / Chọn màn hình',
+                ),
+              ),
+            ),
+          ],
+          if (!_live && _screenSelectError.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Text(
+              _screenSelectError,
+              textAlign: TextAlign.center,
+              style: textTheme.bodySmall?.copyWith(color: colorScheme.error),
             ),
           ],
           if (_live && url.isNotEmpty) ...[

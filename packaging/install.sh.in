@@ -1,0 +1,242 @@
+#!/bin/sh
+# Mướp Agents: cài hoặc nâng cấp trên Linux (Debian/Ubuntu amd64) và macOS (Apple Silicon).
+#
+# Cài / nâng cấp:     curl -fsSL __PUBLIC_URL__/install.sh | sh
+# Không hỏi:          curl -fsSL __PUBLIC_URL__/install.sh | sh -s -- --server --ui
+# Chỉ xem kế hoạch:   curl -fsSL __PUBLIC_URL__/install.sh | sh -s -- --dry-run --server --ui
+#
+# Nâng cấp: chạy lại đúng lệnh trên. Script đọc phiên bản mới nhất từ __PUBLIC_URL__/assets/downloads/latest.txt,
+# nên không cần tải lại script khi có bản mới.
+# Phải chọn ít nhất một thành phần: --server (máy chủ muop-agent-server) và/hoặc --ui (ứng dụng).
+# Thành phần đã cài nhưng không được chọn sẽ bị gỡ; dữ liệu ~/.local/share/muop-agent được giữ.
+set -eu
+
+PUBLIC_URL="__PUBLIC_URL__"
+BASE="$PUBLIC_URL/assets/downloads"
+# Phiên bản dự phòng, dùng khi không đọc được latest.txt
+VERSION="__VERSION__"
+
+want_server=0
+want_ui=0
+asked=0
+dry=0
+
+usage() {
+  echo "Dùng: curl -fsSL $PUBLIC_URL/install.sh | sh -s -- [--server] [--ui] [--dry-run]"
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --server) want_server=1; asked=1 ;;
+    --ui) want_ui=1; asked=1 ;;
+    --dry-run) dry=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Tham số không hợp lệ: $1" >&2; usage >&2; exit 2 ;;
+  esac
+  shift
+done
+
+# Hỏi trong terminal khi chạy qua pipe: stdin là pipe nên đọc từ /dev/tty
+if [ "$asked" = 0 ]; then
+  if ! (exec < /dev/tty) 2>/dev/null; then
+    echo "Không có terminal: thêm --server và/hoặc --ui, ví dụ: sh -s -- --server --ui" >&2
+    exit 2
+  fi
+  echo "Chọn thành phần cài đặt Mướp Agent (phải chọn ít nhất một):"
+  while :; do
+    printf "  Cài máy chủ (muop-agent-server, API cổng 8787 và bản web cổng 8788)? [y/n]: "
+    read -r ans < /dev/tty || { echo "Không đọc được lựa chọn." >&2; exit 2; }
+    case "$ans" in y|Y) want_server=1 ;; *) want_server=0 ;; esac
+    printf "  Cài ứng dụng (giao diện: muop-agent-ui trên Linux, Mướp Agents.app trên macOS)? [y/n]: "
+    read -r ans < /dev/tty || { echo "Không đọc được lựa chọn." >&2; exit 2; }
+    case "$ans" in y|Y) want_ui=1 ;; *) want_ui=0 ;; esac
+    if [ "$want_server" = 0 ] && [ "$want_ui" = 0 ]; then
+      echo "Chưa chọn thành phần nào. Chọn ít nhất một để tiếp tục." >&2
+      continue
+    fi
+    break
+  done
+fi
+
+if [ "$want_server" = 0 ] && [ "$want_ui" = 0 ]; then
+  echo "Phải chọn ít nhất một thành phần: --server hoặc --ui." >&2
+  exit 2
+fi
+
+if ! command -v curl >/dev/null 2>&1; then
+  echo "Cần curl." >&2
+  exit 1
+fi
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/muop-install.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT INT TERM
+
+fetch() {
+  curl -fsSL -o "$TMP/$1" "$BASE/$1" || { echo "Không tải được $BASE/$1" >&2; exit 1; }
+}
+
+sha_check() {
+  # Kiểm tra từng file đã tải với SHA256SUMS của máy chủ
+  fetch SHA256SUMS
+  (cd "$TMP" && grep -F -- "$1" SHA256SUMS > "$TMP/one.sum") || { echo "Không có checksum của $1" >&2; exit 1; }
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$TMP" && sha256sum -c one.sum >/dev/null) || { echo "Sai checksum: $1" >&2; exit 1; }
+  else
+    (cd "$TMP" && shasum -a 256 -c one.sum >/dev/null) || { echo "Sai checksum: $1" >&2; exit 1; }
+  fi
+}
+
+# Phiên bản mới nhất trên máy chủ (chỉ nhận chuỗi an toàn, ví dụ 1.1.0-13)
+latest="$(curl -fsSL "$BASE/latest.txt" 2>/dev/null | tr -d ' \t\r\n' || true)"
+case "$latest" in
+  ""|*[!0-9A-Za-z.+-]*) ;;
+  *) VERSION="$latest" ;;
+esac
+
+# Dòng trạng thái cho một thành phần: $1 = phiên bản đang cài (rỗng nếu chưa cài)
+status_line() {
+  if [ -z "$1" ]; then
+    echo "chưa cài, sẽ cài $VERSION"
+  elif [ "$1" = "$VERSION" ]; then
+    echo "đã là $VERSION"
+  else
+    echo "đang là $1, sẽ nâng cấp lên $VERSION"
+  fi
+}
+
+OS="$(uname -s)"
+
+case "$OS" in
+  Linux)
+    if ! command -v dpkg >/dev/null 2>&1 || ! command -v apt-get >/dev/null 2>&1; then
+      echo "Linux này không có apt/dpkg: chỉ hỗ trợ Debian/Ubuntu." >&2
+      exit 1
+    fi
+    if [ "$(dpkg --print-architecture)" != "amd64" ]; then
+      echo "Gói chỉ có bản amd64, máy này là $(dpkg --print-architecture)." >&2
+      exit 1
+    fi
+    # Phiên bản đã cài của từng gói (rỗng nếu chưa cài)
+    installed_deb() {
+      st="$(dpkg-query -W -f='${Status} ${Version}' "$1" 2>/dev/null || true)"
+      case "$st" in
+        "install ok installed "*) printf '%s' "${st##* }" ;;
+      esac
+    }
+    echo "Mướp Agents $VERSION (Linux)"
+    [ "$want_server" = 1 ] && echo "  máy chủ: $(status_line "$(installed_deb muop-agent-server)")"
+    [ "$want_ui" = 1 ] && echo "  ứng dụng: $(status_line "$(installed_deb muop-agent-ui)")"
+    # Bản gộp cũ (một gói "muop-agent" chứa cả máy chủ và ứng dụng): script cài sẽ gỡ nó trước khi cài
+    legacy_old="$(installed_deb muop-agent)"
+    if [ -n "$legacy_old" ]; then
+      echo "  bản gộp cũ muop-agent $legacy_old: sẽ được gỡ trước khi cài"
+    fi
+
+    fetch install-muop-agent.sh
+    sha_check install-muop-agent.sh
+    flags=""
+    [ "$want_server" = 1 ] && flags="$flags --server"
+    [ "$want_ui" = 1 ] && flags="$flags --ui"
+    [ "$dry" = 1 ] && flags="$flags --dry-run"
+    if [ "$want_server" = 1 ]; then
+      fetch "muop-agent-server_${VERSION}_amd64.deb"
+      sha_check "muop-agent-server_${VERSION}_amd64.deb"
+    fi
+    if [ "$want_ui" = 1 ]; then
+      fetch "muop-agent-ui_${VERSION}_amd64.deb"
+      sha_check "muop-agent-ui_${VERSION}_amd64.deb"
+    fi
+    # Script cài của gói tự gọi sudo khi cần quyền root; gói đã cài nhưng bỏ chọn sẽ được gỡ
+    # shellcheck disable=SC2086
+    bash "$TMP/install-muop-agent.sh" $flags
+    ;;
+
+  Darwin)
+    # Binary máy chủ trong gói chỉ có arm64
+    if [ "$(uname -m)" != "arm64" ]; then
+      echo "Máy này là $(uname -m): Mướp Agents chỉ có bản Apple Silicon (arm64)." >&2
+      exit 1
+    fi
+    PKG="muop-agent-macos-${VERSION}.pkg"
+    # Phiên bản đã cài của từng thành phần gói (rỗng nếu chưa cài)
+    installed_pkg() {
+      pkgutil --pkg-info "$1" 2>/dev/null | sed -n 's/^version: //p' | head -n 1 || true
+    }
+    echo "Mướp Agents $VERSION (macOS)"
+    [ "$want_server" = 1 ] && echo "  máy chủ: $(status_line "$(installed_pkg vn.muop.agents.server)")"
+    [ "$want_ui" = 1 ] && echo "  ứng dụng: $(status_line "$(installed_pkg vn.muop.agents.ui)")"
+    legacy_pkg="$(installed_pkg vn.muop.agents)"
+    if [ -n "$legacy_pkg" ]; then
+      echo "  bản gộp cũ vn.muop.agents $legacy_pkg: sẽ được thay thế khi cài"
+    fi
+
+    fetch "$PKG"
+    sha_check "$PKG"
+    server_on=$want_server
+    ui_on=$want_ui
+    if [ "$dry" = 1 ]; then
+      echo "Kế hoạch (macOS): $PKG"
+      echo "  máy chủ: $([ "$server_on" = 1 ] && echo cài || echo bỏ qua)"
+      echo "  ứng dụng: $([ "$ui_on" = 1 ] && echo cài || echo bỏ qua)"
+      exit 0
+    fi
+    # Chọn thành phần qua -applyChoiceChangesXML (bỏ qua thành phần không chọn)
+    cat > "$TMP/choices.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+  <dict>
+    <key>choiceIdentifier</key><string>server</string>
+    <key>choiceAttribute</key><string>selected</string>
+    <key>attributeSetting</key><integer>${server_on}</integer>
+  </dict>
+  <dict>
+    <key>choiceIdentifier</key><string>ui</string>
+    <key>choiceAttribute</key><string>selected</string>
+    <key>attributeSetting</key><integer>${ui_on}</integer>
+  </dict>
+</array>
+</plist>
+PLIST
+    echo "Cần quyền quản trị (sudo) để cài trên macOS:"
+    # Xóa MỌI quyền TCC (Ghi màn hình, Trợ năng, Nhập liệu...) của thành phần sắp cài. Quyền cũ gắn với chữ ký
+    # bản cũ nên không khớp với bản mới: không xóa thì app báo chưa cấp quyền dù trong Cài đặt đã bật.
+    # Người dùng tự cấp lại quyền sau khi cài.
+    if [ "$server_on" = 1 ]; then
+      sudo tccutil reset All vn.muop.agent-server >/dev/null 2>&1 || true
+    fi
+    if [ "$ui_on" = 1 ]; then
+      sudo tccutil reset All vn.muop.agents >/dev/null 2>&1 || true
+    fi
+    sudo installer -pkg "$TMP/$PKG" -target / -applyChoiceChangesXML "$TMP/choices.plist"
+
+    # Installer không gỡ thành phần đã cài nhưng bỏ chọn: làm ở đây.
+    # Dữ liệu ~/.local/share/muop-agent không bị đụng.
+    if [ "$server_on" = 0 ] && [ -e "/Applications/Muop Agents Server.app" ]; then
+      echo "Gỡ máy chủ (không được chọn)..."
+      uid="$(id -u)"
+      launchctl bootout "gui/$uid/vn.muop.agent-server" >/dev/null 2>&1 || true
+      pkill -x muop-agent-tray >/dev/null 2>&1 || true
+      pkill -x muop-agent-server >/dev/null 2>&1 || true
+      sudo rm -f /Library/LaunchAgents/vn.muop.agent-server.plist
+      sudo rm -rf "/Applications/Muop Agents Server.app" \
+        "/Library/Application Support/MuopAgent/install-deps.command" \
+        "/Library/Application Support/MuopAgent/web"
+      sudo pkgutil --forget vn.muop.agents.server >/dev/null 2>&1 || true
+    fi
+    if [ "$ui_on" = 0 ] && [ -e "/Applications/Mướp Agents.app" ]; then
+      echo "Gỡ ứng dụng (không được chọn)..."
+      pkill -x muop_agent >/dev/null 2>&1 || true
+      sudo rm -rf "/Applications/Mướp Agents.app"
+      sudo pkgutil --forget vn.muop.agents.ui >/dev/null 2>&1 || true
+    fi
+
+    echo "✅ Xong. Chạy lại đúng lệnh curl này để nâng cấp lên bản mới sau này."
+    ;;
+
+  *)
+    echo "Hệ điều hành không hỗ trợ: $OS" >&2
+    exit 1
+    ;;
+esac

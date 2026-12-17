@@ -150,3 +150,53 @@ pub async fn handle_session_share(
         ),
     }
 }
+
+/// Trạng thái ghim của một conversation: `GET /api/conversation/pin?id=`
+pub async fn handle_conversation_pin_get(
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let cid = params
+        .get("id")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if cid.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Missing conversation id"})),
+        );
+    }
+    let pinned = crate::infra::store::pinned_conversation_ids().contains(&cid);
+    (
+        StatusCode::OK,
+        Json(json!({"conversationId": cid, "pinned": pinned})),
+    )
+}
+
+/// Ghim hoặc bỏ ghim conversation: `POST /api/conversation/pin` `{conversationId, pinned}`.
+/// Trạng thái lưu trong SQLite của máy chủ; phát lại `sessions:list` để mọi client đồng bộ.
+pub async fn handle_conversation_pin_set(
+    State(state): State<AppState>,
+    Json(req): Json<crate::models::ConversationPinRequest>,
+) -> impl IntoResponse {
+    let cid = req.conversation_id.trim().to_string();
+    if cid.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "Thiếu conversationId"})),
+        );
+    }
+    let pinned = req.pinned;
+    let saved = crate::infra::store::set_conversation_pinned(&cid, pinned);
+    if !saved {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": "Không ghi được vào cơ sở dữ liệu"})),
+        );
+    }
+    let st = state.clone();
+    let _ = tokio::task::spawn_blocking(move || st.broadcast_lists_after_change()).await;
+    (
+        StatusCode::OK,
+        Json(json!({"ok": true, "conversationId": cid, "pinned": pinned})),
+    )
+}

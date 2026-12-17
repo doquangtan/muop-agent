@@ -1,5 +1,5 @@
 #!/bin/sh
-# Khi gỡ hẳn gói: dừng server đang chạy. Khi nâng cấp, postinst sẽ khởi động lại.
+# Khi gỡ gói máy chủ: dừng server đang chạy. Khi nâng cấp, postinst sẽ khởi động lại.
 set -e
 
 UNIT=muop-agent-server.service

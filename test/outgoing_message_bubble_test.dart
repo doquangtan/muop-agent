@@ -96,5 +96,57 @@ void main() {
     expect(find.text('Xin chào'), findsOneWidget);
     expect(find.text('Đang gửi…'), findsNothing);
     expect(find.byKey(const Key('outgoing-retry')), findsNothing);
+    expect(find.byKey(const Key('outgoing-delivery-label')), findsNothing);
+  });
+
+  OutgoingMessage sentWith(String delivery) => OutgoingMessage(
+    id: 'm2',
+    text: 'Bổ sung',
+    images: const [],
+    targetKey: 'c1',
+    projectPath: '/p',
+    model: 'agy:x',
+    agentName: 'Coordinator',
+    baselineCount: 0,
+    createdAt: DateTime(2026, 12, 2, 10),
+    status: OutgoingStatus.sent,
+    delivery: delivery,
+  );
+
+  testWidgets('đã chèn (steer): báo chèn vào lượt đang chạy', (tester) async {
+    await tester.pumpWidget(
+      host(
+        OutgoingMessageBubble(
+          message: sentWith('steer'),
+          isMobile: false,
+          onRetry: () {},
+          onCancel: () {},
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('Đã chèn vào lượt đang chạy'), findsOneWidget);
+    expect(find.textContaining('xếp hàng'), findsNothing);
+  });
+
+  testWidgets('đã xếp hàng (followUp): báo sẽ gửi khi lượt hiện tại xong', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      host(
+        OutgoingMessageBubble(
+          message: sentWith('followUp'),
+          isMobile: false,
+          onRetry: () {},
+          onCancel: () {},
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(
+      find.text('Đã xếp hàng, sẽ gửi khi lượt hiện tại xong'),
+      findsOneWidget,
+    );
+    expect(find.text('Đã chèn vào lượt đang chạy'), findsNothing);
   });
 }

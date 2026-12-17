@@ -1,5 +1,13 @@
 part of '../chat_canvas_view.dart';
 
+/// Đường dẫn file ảnh mà server cho phép đọc qua `/api/chat/attachment` (png, jpg, jpeg, webp)
+bool isImageFilePath(String path) {
+  final dot = path.lastIndexOf('.');
+  if (dot < 0) return false;
+  const exts = {'png', 'jpg', 'jpeg', 'webp'};
+  return exts.contains(path.substring(dot + 1).toLowerCase());
+}
+
 class _ChatTurnGroup {
   _ChatTurnGroup({
     required this.turnIndex,
@@ -12,6 +20,24 @@ class _ChatTurnGroup {
   final AgentStep? userStep;
   final List<AgentStep> agentSteps;
   final List<GroupedFileChange> groupedFiles;
+
+  /// Ảnh của lượt AI, lấy từ danh sách tool của các bước trả lời: tham số đường dẫn của tool call
+  /// (`read_file` của agy, `Read` của Claude) khi đường dẫn là file ảnh. Theo thứ tự xuất hiện, không trùng.
+  /// Chỉ dựng URL; server kiểm tra quyền đọc file. Hiện ở đầu thẻ AI, giống ảnh người dùng gửi.
+  List<String> get responseImageUrls {
+    final urls = <String>[];
+    for (final step in agentSteps) {
+      if (step.type == 'USER_INPUT') continue;
+      for (final call in step.toolCalls) {
+        final path = call.targetPath;
+        if (path == null || !isImageFilePath(path)) continue;
+        final url =
+            '/api/chat/attachment?path=${Uri.encodeQueryComponent(path)}';
+        if (!urls.contains(url)) urls.add(url);
+      }
+    }
+    return urls;
+  }
 
   String get finalAgentResponse {
     for (int i = agentSteps.length - 1; i >= 0; i--) {

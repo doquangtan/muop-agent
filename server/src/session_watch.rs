@@ -55,6 +55,8 @@ fn poll_once(state: &AppState, ws: &mut WatchState) {
     // Lượt đã nhận lại mà tiến trình đã kết thúc: đóng stream và làm mới session
     for cid in crate::chat::recovery::reconcile_adopted_turns(state) {
         state.broadcast_session_update(&cid);
+        // Lượt nhận lại đã kết thúc (không đi qua `finish_turn`): gửi tin đang xếp hàng follow-up của nó
+        crate::chat::queue::drain_follow_up(state, &cid);
     }
     let changes = scanner::detect_changed_sessions(&mut ws.tracker);
 

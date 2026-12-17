@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Gói cài đặt Mướp Agents cho macOS: chọn máy chủ, ứng dụng, hoặc cả hai.
+     Installer tự khóa nút Cài đặt khi không chọn gì. Gỡ thành phần đã cài nhưng bỏ chọn KHÔNG làm trong gói
+     (choices không đọc được trong installation-check); install.sh (curl) làm việc đó. Xem packaging/macos/build-pkg.sh. -->
+<installer-gui-script minSpecVersion="2">
+    <title>Mướp Agents</title>
+    <options customize="always" require-scripts="false" rootVolumeOnly="true"/>
+    <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+    <choices-outline>
+        <line choice="server"/>
+        <line choice="ui"/>
+    </choices-outline>
+    <choice id="server" title="Máy chủ Mướp Agents" start_selected="true"
+            description="Dịch vụ nền (API và Socket.IO, cổng 8787), bản web (cổng 8788), biểu tượng menu bar, quay màn hình và gói phụ thuộc (Homebrew, ffmpeg, FUSE-T). Chạy được khi không cài ứng dụng.">
+        <pkg-ref id="vn.muop.agents.server"/>
+    </choice>
+    <choice id="ui" title="Ứng dụng Mướp Agents" start_selected="true"
+            description="Giao diện macOS. Cần máy chủ để có dữ liệu; có thể kết nối tới máy chủ khác trong LAN.">
+        <pkg-ref id="vn.muop.agents.ui"/>
+    </choice>
+    <pkg-ref id="vn.muop.agents.server" version="__VERSION__" auth="Root">server.pkg</pkg-ref>
+    <pkg-ref id="vn.muop.agents.ui" version="__VERSION__" auth="Root">ui.pkg</pkg-ref>
+</installer-gui-script>
