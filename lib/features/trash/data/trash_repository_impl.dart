@@ -56,4 +56,14 @@ class TrashRepositoryImpl implements TrashRepository {
       failureMessage: 'Không xóa vĩnh viễn được',
     );
   }
+
+  @override
+  Future<ServerActionResult> purgeAll({required String address}) {
+    return postServerAction(
+      Uri.parse('${normalizeBaseUrl(address)}/api/trash/purge-all'),
+      const {},
+      failureMessage: 'Không xóa vĩnh viễn được tất cả',
+      timeout: const Duration(minutes: 5),
+    );
+  }
 }

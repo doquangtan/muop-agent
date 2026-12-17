@@ -135,6 +135,108 @@ pub async fn handle_trash_purge(
     }
 }
 
+/// Kết quả xóa vĩnh viễn tất cả: số mục đã xóa và lý do từng mục không xóa được
+#[derive(Default)]
+struct PurgeAllReport {
+    purged: usize,
+    failed: Vec<String>,
+}
+
+/// Tóm tắt kết quả thành thông điệp: `Ok` khi không mục nào lỗi, `Err` kèm lý do đầu tiên khi còn mục lỗi.
+fn purge_all_outcome(report: &PurgeAllReport) -> Result<String, String> {
+    match report.failed.first() {
+        None if report.purged == 0 => Ok("Thùng rác trống".into()),
+        None => Ok(format!("Đã xóa vĩnh viễn {} mục", report.purged)),
+        Some(first) => Err(format!(
+            "Đã xóa {} mục, còn {} mục chưa xóa được. Lỗi đầu tiên: {first}",
+            report.purged,
+            report.failed.len()
+        )),
+    }
+}
+
+/// Xóa vĩnh viễn mọi mục trong thùng rác: project trước (kéo theo conversation của project), rồi conversation
+/// còn lại. Dùng đúng logic xóa lẻ nên các kiểm tra an toàn (đang chạy, ngoài thư mục project...) vẫn áp dụng.
+/// Mục lỗi được giữ lại và báo, không dừng cả lô.
+fn purge_all(state: &AppState) -> PurgeAllReport {
+    let mut report = PurgeAllReport::default();
+    for p in store::list_hidden_projects() {
+        match purge_project(state, &p.name) {
+            Ok(_) => report.purged += 1,
+            Err((_, msg)) => report.failed.push(format!("project {}: {msg}", p.name)),
+        }
+    }
+    // Lấy sau khi xóa project: conversation đã xóa cùng project không còn ở thùng rác nữa
+    for c in store::list_hidden_conversations() {
+        match purge_conversation(state, &c.conversation_id) {
+            Ok(_) => report.purged += 1,
+            Err((_, msg)) => report
+                .failed
+                .push(format!("conversation {}: {msg}", c.conversation_id)),
+        }
+    }
+    report
+}
+
+/// `POST /api/trash/purge-all`: xóa vĩnh viễn mọi mục trong thùng rác (XÓA FILE THẬT trên máy chủ)
+pub async fn handle_trash_purge_all(State(state): State<AppState>) -> Response {
+    let st = state.clone();
+    let report = tokio::task::spawn_blocking(move || purge_all(&st))
+        .await
+        .unwrap_or_else(|_| PurgeAllReport {
+            purged: 0,
+            failed: vec!["lỗi nội bộ khi xóa".into()],
+        });
+    match purge_all_outcome(&report) {
+        Ok(message) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "message": message })),
+        )
+            .into_response(),
+        Err(msg) => fail(StatusCode::CONFLICT, &msg),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_trash_is_success_with_message() {
+        let report = PurgeAllReport::default();
+        assert_eq!(purge_all_outcome(&report).unwrap(), "Thùng rác trống");
+    }
+
+    #[test]
+    fn all_purged_reports_count() {
+        let report = PurgeAllReport {
+            purged: 3,
+            failed: Vec::new(),
+        };
+        assert_eq!(
+            purge_all_outcome(&report).unwrap(),
+            "Đã xóa vĩnh viễn 3 mục"
+        );
+    }
+
+    #[test]
+    fn partial_failure_keeps_count_and_first_reason() {
+        let report = PurgeAllReport {
+            purged: 2,
+            failed: vec![
+                "project demo: Project đang có lượt chạy".into(),
+                "conversation c1: lỗi khác".into(),
+            ],
+        };
+        let err = purge_all_outcome(&report).unwrap_err();
+        assert!(err.contains("Đã xóa 2 mục, còn 2 mục"), "{err}");
+        assert!(
+            err.contains("project demo: Project đang có lượt chạy"),
+            "{err}"
+        );
+    }
+}
+
 fn agy_conversations_dir() -> PathBuf {
     crate::infra::paths::antigravity_dir().join("conversations")
 }

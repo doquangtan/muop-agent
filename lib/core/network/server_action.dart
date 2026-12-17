@@ -23,14 +23,10 @@ Future<ServerActionResult> postServerAction(
   Uri uri,
   Map<String, Object?> body, {
   required String failureMessage,
+  Duration timeout = const Duration(seconds: 15),
 }) async {
   try {
-    final reply = await httpRequest(
-      'POST',
-      uri,
-      json: body,
-      timeout: const Duration(seconds: 15),
-    );
+    final reply = await httpRequest('POST', uri, json: body, timeout: timeout);
     Map<String, dynamic>? map;
     try {
       final decoded = jsonDecode(reply.text);

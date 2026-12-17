@@ -22,6 +22,10 @@ class FakeTrashRepository implements TrashRepository {
     ok: true,
     message: 'ok',
   );
+  ServerActionResult purgeAllResult = const ServerActionResult(
+    ok: true,
+    message: 'Đã xóa vĩnh viễn 2 mục',
+  );
   Completer<void>? gate;
   final calls = <String>[];
 
@@ -54,6 +58,16 @@ class FakeTrashRepository implements TrashRepository {
     if (gate != null) await gate!.future;
     if (purgeResult.ok) _drop(kind, id);
     return purgeResult;
+  }
+
+  @override
+  Future<ServerActionResult> purgeAll({required String address}) async {
+    calls.add('purgeAll');
+    if (gate != null) await gate!.future;
+    if (purgeAllResult.ok) {
+      snapshot = const TrashSnapshot(conversations: [], projects: []);
+    }
+    return purgeAllResult;
   }
 
   void _drop(String kind, String id) {
@@ -287,6 +301,124 @@ void main() {
     expect(
       find.byKey(const Key('trash-purge-conversation-cid-1')),
       findsOneWidget,
+    );
+  });
+
+  testWidgets(
+    'xóa tất cả chỉ hiện khi thùng rác có mục; hủy thì không gọi máy chủ',
+    (tester) async {
+      final repo = FakeTrashRepository(sample());
+      await pump(tester, repo);
+      expect(find.byKey(const ValueKey('purge-all-button')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('purge-all-button')));
+      await tester.pump();
+      expect(find.text('Xóa vĩnh viễn tất cả?'), findsOneWidget);
+      await tester.tap(find.text('Hủy'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(repo.calls, isNot(contains('purgeAll')));
+    },
+  );
+
+  testWidgets('thùng rác trống thì không có nút xóa tất cả', (tester) async {
+    await pump(
+      tester,
+      FakeTrashRepository(const TrashSnapshot(conversations: [], projects: [])),
+    );
+    expect(find.byKey(const ValueKey('purge-all-button')), findsNothing);
+    expect(find.byKey(const Key('trash-empty')), findsOneWidget);
+  });
+
+  testWidgets(
+    'xóa tất cả: phải gõ XÓA; đang xóa thì khóa các nút, xong thì đối soát',
+    (tester) async {
+      final repo = FakeTrashRepository(sample())..gate = Completer<void>();
+      await pump(tester, repo);
+      await tester.tap(find.byKey(const ValueKey('purge-all-button')));
+      await tester.pump();
+
+      FilledButton confirm() => tester.widget<FilledButton>(
+        find.byKey(const Key('trash-confirm-purge-all')),
+      );
+      expect(confirm().onPressed, isNull);
+      await tester.enterText(
+        find.byKey(const Key('trash-confirm-purge-all-field')),
+        'xóa',
+      );
+      await tester.pump();
+      expect(
+        confirm().onPressed,
+        isNull,
+        reason: 'gõ chữ thường thì chưa cho xóa',
+      );
+      await tester.enterText(
+        find.byKey(const Key('trash-confirm-purge-all-field')),
+        'XÓA',
+      );
+      await tester.pump();
+      expect(confirm().onPressed, isNotNull);
+
+      await tester.tap(find.byKey(const Key('trash-confirm-purge-all')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      // Đang chờ máy chủ: nhãn bận hiện ngay và nút từng dòng bị khóa
+      expect(find.byKey(const Key('trash-purge-all-busy')), findsOneWidget);
+      expect(
+        tester
+            .widget<TextButton>(
+              find.byKey(const Key('trash-restore-project-old-proj')),
+            )
+            .onPressed,
+        isNull,
+      );
+      expect(
+        tester
+            .widget<TextButton>(
+              find.byKey(const Key('trash-purge-conversation-cid-1')),
+            )
+            .onPressed,
+        isNull,
+      );
+
+      repo.gate!.complete();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(repo.calls, contains('purgeAll'));
+      expect(find.byKey(const Key('trash-empty')), findsOneWidget);
+      expect(find.text('Đã xóa vĩnh viễn 2 mục'), findsOneWidget);
+    },
+  );
+
+  testWidgets('xóa tất cả thất bại: giữ danh sách, báo lỗi, mở lại nút', (
+    tester,
+  ) async {
+    final repo = FakeTrashRepository(sample())
+      ..purgeAllResult = const ServerActionResult(
+        ok: false,
+        error: 'Đã xóa 1 mục, còn 1 mục chưa xóa được',
+      );
+    await pump(tester, repo);
+    await tester.tap(find.byKey(const ValueKey('purge-all-button')));
+    await tester.pump();
+    await tester.enterText(
+      find.byKey(const Key('trash-confirm-purge-all-field')),
+      'XÓA',
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('trash-confirm-purge-all')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('Đã xóa 1 mục, còn 1 mục chưa xóa được'), findsOneWidget);
+    // Đối soát: danh sách vẫn còn đủ, nút xóa tất cả bấm lại được
+    expect(find.byKey(const Key('trash-row-project-old-proj')), findsOneWidget);
+    expect(find.byKey(const ValueKey('purge-all-button')), findsOneWidget);
+    expect(
+      tester
+          .widget<OutlinedButton>(
+            find.byKey(const ValueKey('purge-all-button')),
+          )
+          .onPressed,
+      isNotNull,
     );
   });
 }

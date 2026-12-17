@@ -96,6 +96,21 @@ fn child_status(child: &ParsedTranscript) -> String {
     }
 }
 
+/// Thời gian chờ khi hỏi hub về một subagent. Đường đọc danh sách không được treo vì hub.
+const HUB_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Hub có báo subagent còn làm việc không. `None` khi hub không chạy hoặc không trả lời (không mở hub mới).
+fn hub_says_busy(cid: &str) -> Option<bool> {
+    let client = crate::agy_account::chat_hub_running()?;
+    crate::chat::agy_cascade_busy(&client, cid, HUB_QUERY_TIMEOUT)
+}
+
+/// Subagent của lượt đã xong còn chạy hay không: transcript còn việc, và hub (nếu hỏi được) cũng báo còn việc.
+/// Hub không trả lời thì tin transcript.
+fn busy_after_turn(transcript_active: bool, hub: Option<bool>) -> bool {
+    transcript_active && hub.unwrap_or(true)
+}
+
 /// Số tầng subagent lồng nhau tối đa khi dựng lane (agent con gọi agent cháu...)
 const MAX_SPAWN_DEPTH: usize = 4;
 
@@ -116,12 +131,26 @@ fn push_spawned_lanes(
     } else {
         0
     };
-    for spawned in &parent.spawned_subagents[scope_start..] {
+    for (idx, spawned) in parent.spawned_subagents.iter().enumerate() {
         let child_transcript = if !spawned.id.is_empty() {
             all_parsed.get(&spawned.id)
         } else {
             None
         };
+        // Lần gọi của lượt trước chỉ giữ khi subagent vẫn còn chạy: tin người dùng gửi giữa chừng
+        // không được làm mất subagent đang làm việc.
+        let in_turn = idx >= scope_start;
+        let child_active = child_transcript.is_some_and(|ct| child_is_active(ct));
+        // Lượt cha đã xong thì subagent (cascade riêng trên hub) vẫn có thể chạy; hỏi hub để xác nhận
+        let hub = if child_active && !is_session_actually_running {
+            hub_says_busy(&spawned.id)
+        } else {
+            None
+        };
+        let busy = child_active && (is_session_actually_running || busy_after_turn(true, hub));
+        if !in_turn && !busy {
+            continue;
+        }
         let mut child_steps = child_transcript
             .map(|c| c.steps.clone())
             .unwrap_or_else(|| {
@@ -137,19 +166,18 @@ fn push_spawned_lanes(
         }
         let last_child_step = child_steps.last();
 
-        let status = if !is_session_actually_running {
+        let status = if busy {
+            "running".to_string()
+        } else {
             let st = child_transcript
                 .map(child_status)
                 .unwrap_or_else(|| spawned.status.clone());
-            if st == "running" {
+            // Lượt cha đã xong mà subagent vẫn ghi dở thì không còn chạy được: hiện là gián đoạn
+            if !is_session_actually_running && st == "running" {
                 "interrupted".to_string()
             } else {
                 st
             }
-        } else {
-            child_transcript
-                .map(child_status)
-                .unwrap_or_else(|| spawned.status.clone())
         };
 
         let mut modified_files = Vec::new();
@@ -578,4 +606,147 @@ pub(super) fn load_subagent_transcripts(
         }
     }
     loaded
+}
+
+#[cfg(test)]
+mod after_turn_tests {
+    use super::busy_after_turn;
+
+    #[test]
+    fn transcript_idle_means_not_busy_whatever_hub_says() {
+        assert!(!busy_after_turn(false, Some(true)));
+        assert!(!busy_after_turn(false, None));
+    }
+
+    #[test]
+    fn hub_idle_overrides_active_transcript() {
+        // Transcript còn bước dở nhưng hub đã báo không làm việc: không coi là đang chạy
+        assert!(!busy_after_turn(true, Some(false)));
+    }
+
+    #[test]
+    fn hub_busy_or_unknown_keeps_active_transcript_busy() {
+        assert!(busy_after_turn(true, Some(true)));
+        // Không hỏi được hub (không chạy hoặc quá thời gian chờ): tin transcript
+        assert!(busy_after_turn(true, None));
+    }
+}
+
+#[cfg(test)]
+mod lane_scope_tests {
+    use super::*;
+    use crate::models::AgentStep;
+
+    fn step(idx: usize, kind: &str) -> AgentStep {
+        AgentStep {
+            step_index: idx,
+            source: "MODEL".into(),
+            step_type: kind.into(),
+            status: "DONE".into(),
+            created_at: Utc::now().to_rfc3339(),
+            content: String::new(),
+            thinking: String::new(),
+            tool_calls: Vec::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            agent_name: String::new(),
+            phase: String::new(),
+            vietnamese_title: String::new(),
+            vietnamese_detail: String::new(),
+            model: String::new(),
+            image_count: 0,
+            image_urls: Vec::new(),
+        }
+    }
+
+    fn spawn(id: &str, name: &str) -> SpawnedSubagentMeta {
+        SpawnedSubagentMeta {
+            id: id.into(),
+            name: name.into(),
+            role: name.into(),
+            prompt: String::new(),
+            step_index: 0,
+            status: "completed".into(),
+            last_action: String::new(),
+            tool_name: "invoke_subagent".into(),
+        }
+    }
+
+    /// Transcript con: `busy` đúng khi bước cuối là kết quả công cụ (chưa có câu trả lời), không thì đã trả lời xong
+    fn child(id: &str, busy: bool) -> ParsedTranscript {
+        let last = if busy { "GENERIC" } else { "PLANNER_RESPONSE" };
+        let mut t = parent_with(id, Vec::new(), 0);
+        t.steps = vec![step(1, "USER_INPUT"), step(2, last)];
+        t
+    }
+
+    fn parent_with(
+        id: &str,
+        spawned: Vec<SpawnedSubagentMeta>,
+        turn_start: usize,
+    ) -> ParsedTranscript {
+        ParsedTranscript {
+            id: id.into(),
+            title: String::new(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            status: "completed".into(),
+            current_phase: String::new(),
+            steps: Vec::new(),
+            files_touched: Vec::new(),
+            commands_run: Vec::new(),
+            spawned_subagents: spawned,
+            turn_spawn_start: turn_start,
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            total_cache_tokens: 0,
+            project_name: String::new(),
+            project_path: String::new(),
+            total_steps: 0,
+            last_step_type: None,
+            referenced_ids: Vec::new(),
+        }
+    }
+
+    fn lanes_named(lanes: &[SubagentLane]) -> Vec<(String, String)> {
+        lanes
+            .iter()
+            .filter(|l| l.name != "Coordinator")
+            .map(|l| (l.name.clone(), l.status.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn running_subagent_from_earlier_turn_stays_a_running_lane() {
+        // Lượt cha đã xong, subagent gọi ở lượt trước vẫn đang làm việc: phải còn trong lane và là "running"
+        let parent = parent_with(
+            "parent",
+            vec![spawn("old-busy", "translator"), spawn("new", "worker")],
+            1,
+        );
+        let mut raw = HashMap::new();
+        raw.insert("old-busy".to_string(), child("old-busy", true));
+        raw.insert("new".to_string(), child("new", false));
+        let lanes = lanes_named(&build_subagent_lanes(&parent, &raw, false));
+        assert!(
+            lanes.contains(&("translator".into(), "running".into())),
+            "{lanes:?}"
+        );
+    }
+
+    #[test]
+    fn finished_subagent_from_earlier_turn_is_left_in_history() {
+        let parent = parent_with(
+            "parent",
+            vec![spawn("old-done", "old"), spawn("new", "worker")],
+            1,
+        );
+        let mut raw = HashMap::new();
+        raw.insert("old-done".to_string(), child("old-done", false));
+        raw.insert("new".to_string(), child("new", false));
+        let lanes = lanes_named(&build_subagent_lanes(&parent, &raw, false));
+        assert!(lanes.iter().all(|(name, _)| name != "old"), "{lanes:?}");
+        assert!(lanes.iter().any(|(name, _)| name == "worker"), "{lanes:?}");
+    }
 }

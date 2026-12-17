@@ -780,6 +780,21 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
         ),
     );
 
+    add_path(
+        &mut paths,
+        "/api/trash/purge-all",
+        "post",
+        op(
+            "Projects & Trash",
+            "purgeAllTrash",
+            "Xóa vĩnh viễn mọi item trong Thùng rác",
+            "Xóa file thật trên đĩa cho mọi project và conversation đã ẩn (không thể hoàn tác). Project xóa trước, kéo theo conversation của project. Nếu còn mục lỗi (đang chạy, nằm ngoài thư mục project...) thì trả 409 kèm lý do đầu tiên; các mục khác vẫn được xóa.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+
     // --- 5. Git ---
     add_path(
         &mut paths,
