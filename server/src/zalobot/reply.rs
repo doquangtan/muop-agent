@@ -29,9 +29,10 @@ pub fn chat_of_client_id(client_id: &str) -> Option<String> {
     (!chat.is_empty()).then(|| chat.to_string())
 }
 
-/// Gọi khi lượt kết thúc hẳn (không còn lượt tự gửi lại): ghi conversation của nhóm, bỏ đánh dấu
-/// đang chạy, rồi gửi kết quả. Lượt bị dừng thì không gửi gì; lượt lỗi gửi thông báo lỗi.
-/// Chạy trên luồng blocking vì `curl` đồng bộ.
+/// Gọi khi lượt kết thúc. `waiting` = lượt xong nhưng còn tác vụ nền: chưa gửi gì, giữ nhãn và bản chờ để gửi
+/// kết quả cuối khi tác vụ xong (lượt tự sinh của CLI, hoặc [`on_background_settled`]). Lượt thật sự kết thúc
+/// (không còn tác vụ, không còn lượt tự gửi lại): ghi conversation của nhóm, bỏ đánh dấu đang chạy, rồi gửi kết
+/// quả. Lượt bị dừng thì không gửi gì; lượt lỗi gửi thông báo lỗi. Chạy trên luồng blocking vì `curl` đồng bộ.
 pub fn on_turn_finished(
     client_id: &str,
     conversation_id: &str,
@@ -39,20 +40,24 @@ pub fn on_turn_finished(
     answer: &str,
     error: &str,
     stopped: bool,
+    waiting: bool,
 ) {
     let Some(chat_id) = chat_of_client_id(client_id) else {
         return;
     };
-    store::zalo_pending_delete(base_client_id(client_id));
-    // Lượt đầu tiên của nhóm: conversation chỉ biết khi lượt chạy, nên ghi nhận ở đây
-    end_turn(&chat_id);
-    let meta = super::take_turn_meta(client_id);
     if !conversation_id.is_empty() {
         let (chat, cid) = (chat_id.clone(), conversation_id.to_string());
         tokio::task::spawn_blocking(move || {
             store::zalo_group_set_conversation(&chat, &cid);
         });
     }
+    if waiting {
+        // Nhóm vẫn bận (không gọi end_turn) và bản chờ còn trong DB: chưa có kết quả cuối để gửi
+        return;
+    }
+    store::zalo_pending_delete(base_client_id(client_id));
+    end_turn(&chat_id);
+    let meta = super::take_turn_meta(client_id);
     if stopped {
         return;
     }
@@ -78,11 +83,17 @@ pub fn on_recovered_turn_finished(conversation_id: &str) {
         conversation_id,
         &std::collections::HashMap::new(),
     ) {
-        Some(s) if s.status == "interrupted" => {
-            (false, String::new(), "lượt bị gián đoạn khi server khởi động lại".to_string())
-        }
+        Some(s) if s.status == "interrupted" => (
+            false,
+            String::new(),
+            "lượt bị gián đoạn khi server khởi động lại".to_string(),
+        ),
         Some(s) => (true, last_answer(&s.steps), String::new()),
-        None => (false, String::new(), "không đọc được cuộc trò chuyện".to_string()),
+        None => (
+            false,
+            String::new(),
+            "không đọc được cuộc trò chuyện".to_string(),
+        ),
     };
     send_turn_reply(
         &pending.chat_id,
@@ -91,6 +102,26 @@ pub fn on_recovered_turn_finished(conversation_id: &str) {
         error,
         Some((pending.project, pending.footer)),
     );
+}
+
+/// Tác vụ nền của cuộc hội thoại đã hết mà CLI không đánh thức model nữa (`finish_wait`), hoặc người dùng đã
+/// dừng. Lượt Zalo đang chờ được gửi kết quả đang giữ (`answer`/`error`), trừ khi bị dừng thì chỉ mở khóa nhóm.
+/// Chạy trên luồng blocking vì `curl` đồng bộ.
+pub fn on_background_settled(conversation_id: &str, stopped: bool, answer: &str, error: &str) {
+    let Some(pending) = store::zalo_pending_take_by_conversation(conversation_id) else {
+        return;
+    };
+    end_turn(&pending.chat_id);
+    if stopped {
+        return;
+    }
+    let ok = error.trim().is_empty();
+    let (answer, error) = (answer.to_string(), error.to_string());
+    let meta = Some((pending.project, pending.footer));
+    let chat_id = pending.chat_id;
+    tokio::task::spawn_blocking(move || {
+        send_turn_reply(&chat_id, ok, answer, error, meta);
+    });
 }
 
 /// Câu trả lời cuối của lượt: các bước của trợ lý sau tin người dùng gần nhất, có nội dung, nối lại
@@ -109,7 +140,13 @@ fn last_answer(steps: &[crate::models::AgentStep]) -> String {
 }
 
 /// Dựng và gửi tin trả lời của một lượt (đồng bộ: chạy trên luồng blocking)
-fn send_turn_reply(chat_id: &str, ok: bool, answer: String, error: String, meta: Option<(String, String)>) {
+fn send_turn_reply(
+    chat_id: &str,
+    ok: bool,
+    answer: String,
+    error: String,
+    meta: Option<(String, String)>,
+) {
     let body = if ok {
         let lines = html::render_markdown(answer.trim());
         if lines.is_empty() {

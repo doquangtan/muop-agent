@@ -147,7 +147,8 @@ pub(super) fn finish_turn(
     }
     state.broadcast_stream_state(&final_state);
     state.broadcast_session_update(&st.tracked_id);
-    // Lượt từ webhook Zalo: gửi kết quả vào nhóm khi không còn lượt tự gửi lại
+    // Lượt từ webhook Zalo: gửi kết quả vào nhóm khi không còn lượt tự gửi lại và không còn tác vụ nền.
+    // Lượt đang chờ tác vụ nền thì chưa gửi: kết quả cuối đến từ lượt tự sinh hoặc khi tác vụ nền kết thúc.
     if !retry_scheduled {
         crate::zalobot::reply::on_turn_finished(
             ctx.request.client_message_id.as_deref().unwrap_or_default(),
@@ -156,6 +157,7 @@ pub(super) fn finish_turn(
             &final_state.streaming_text,
             &final_state.error,
             stopped,
+            waiting,
         );
     }
     // Lượt chat vừa kết thúc -> quota đã thay đổi, làm mới cache và phát nếu có khác biệt
