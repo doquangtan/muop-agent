@@ -6,10 +6,7 @@
 
 use super::commands::{self, Command};
 use super::html::notice;
-use super::{
-    folder_name, group_folder, load_config, reply,
-    try_begin_turn,
-};
+use super::{folder_name, group_folder, load_config, reply, try_begin_turn};
 use crate::chat::AppState;
 use crate::infra::store::{self, ZaloGroupRow};
 use crate::models::ChatSendRequest;
@@ -217,7 +214,7 @@ pub async fn handle_event(state: AppState, payload: Value, event_id: Option<i64>
         Ok(m) => m,
         Err(e) => {
             mark(event_id, &format!("lỗi: {e}"));
-            reply::on_turn_finished(&client_id, "", false, "", &e, false);
+            reply::on_turn_finished(&client_id, "", false, "", &e, false, false);
             return;
         }
     };
@@ -261,7 +258,7 @@ pub async fn handle_event(state: AppState, payload: Value, event_id: Option<i64>
         state.broadcast_session_update(&res.conversation_id);
     } else {
         mark(event_id, &format!("lỗi: {}", res.error));
-        reply::on_turn_finished(&client_id, "", false, "", &res.error, false);
+        reply::on_turn_finished(&client_id, "", false, "", &res.error, false, false);
     }
     emit_update(&state);
 }

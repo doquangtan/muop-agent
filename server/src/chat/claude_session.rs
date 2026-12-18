@@ -451,6 +451,24 @@ impl ClaudeSession {
         if cid.is_empty() {
             return;
         }
+        // Lượt Zalo đang chờ tác vụ nền: tác vụ đã hết (hoặc bị dừng) mà không có lượt tự sinh nào nữa,
+        // gửi kết quả đang giữ của lượt rồi mở khóa nhóm. Không có lượt Zalo thì không làm gì.
+        let held = self
+            .state
+            .active_streams
+            .lock()
+            .ok()
+            .and_then(|streams| streams.get(&cid).cloned());
+        if let Some(s) = held.as_ref() {
+            if s.active_step_type == "background_wait" || s.active_step_type == "stopped" {
+                let stopped = s.active_step_type == "stopped";
+                let (text, error) = (s.streaming_text.clone(), s.error.clone());
+                let cid_zalo = cid.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::zalobot::reply::on_background_settled(&cid_zalo, stopped, &text, &error);
+                });
+            }
+        }
         let mut updated = None;
         if let Ok(mut streams) = self.state.active_streams.lock() {
             if let Some(s) = streams.get_mut(&cid) {
