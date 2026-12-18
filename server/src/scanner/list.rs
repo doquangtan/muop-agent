@@ -357,6 +357,27 @@ pub fn scan_all_sessions(
     max_sessions: usize,
 ) -> Vec<ConversationSession> {
     let mut sessions = scan_all_sessions_unfiltered(active_streams, active_id, max_sessions);
+    // Chuỗi (bàn giao): thành viên không phải root bị ẩn; root hiện với thời gian cập nhật mới nhất của chuỗi
+    let members = crate::infra::store::thread_member_roots();
+    if !members.is_empty() {
+        let mut latest: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for s in &sessions {
+            let root = members.get(&s.id).cloned().unwrap_or_else(|| s.id.clone());
+            let entry = latest.entry(root).or_default();
+            if s.updated_at > *entry {
+                *entry = s.updated_at.clone();
+            }
+        }
+        for s in sessions.iter_mut() {
+            if let Some(at) = latest.get(&s.id) {
+                if *at > s.updated_at {
+                    s.updated_at = at.clone();
+                }
+            }
+        }
+        sessions.retain(|s| !members.contains_key(&s.id));
+    }
     let hidden_convs = crate::infra::store::hidden_conversation_ids();
     let hidden_projects = crate::infra::store::hidden_project_names();
     if !hidden_convs.is_empty() || !hidden_projects.is_empty() {

@@ -27,6 +27,7 @@ mod tool_brief;
 mod trash;
 mod verify_job;
 mod web;
+mod zalobot;
 
 use crate::chat::AppState;
 use axum::http::header;
@@ -108,6 +109,8 @@ async fn serve() {
         .max_payload(MAX_REQUEST_BODY_BYTES as u64)
         .build_layer();
     let app_state = AppState::new(io.clone());
+    // Chuỗi conversation (bàn giao cũ): dựng từ local_handoffs nếu chưa có bảng conversation_threads
+    chat::thread::backfill();
     chat::schedule::resume_all(&app_state);
     chat::retry::resume_all(&app_state);
     let screen_manager = app_state.screen.clone();

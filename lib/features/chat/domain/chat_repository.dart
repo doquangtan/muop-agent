@@ -17,6 +17,19 @@ abstract class ChatRepository {
     String? clientMessageId,
   });
 
+  /// Gửi lượt sang provider khác với conversation đang mở (agy ↔ Claude) bằng bàn giao
+  /// (`POST /api/chat/handoff`). Thành công thì `conversationId` là conversation đích để chuyển sang.
+  Future<ChatSendResult> sendHandoffPrompt({
+    required String address,
+    required String conversationId,
+    required String prompt,
+    required String projectPath,
+    required String model,
+    String? agentName,
+    List<ChatImageAttachment> images = const [],
+    String? clientMessageId,
+  });
+
   Future<bool> stopRemoteChatTurn({
     required String address,
     required String conversationId,

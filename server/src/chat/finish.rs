@@ -96,12 +96,12 @@ pub(super) fn finish_turn(
         streaming_text.push_str("\n\n✅ Đã nén ngữ cảnh (/compact) thành công.");
     }
     // Khi cần xác minh tài khoản thì KHÔNG hẹn tự gửi lại (gửi lại khi chưa xác minh vẫn sẽ 403)
-    if !is_ok
+    let retry_scheduled = !is_ok
         && !stopped
         && !ctx.autonomous
         && !is_verification_err
-        && (no_answer || st.rate_limited || crate::chat::retry::is_rate_limit_error(&error))
-    {
+        && (no_answer || st.rate_limited || crate::chat::retry::is_rate_limit_error(&error));
+    if retry_scheduled {
         let mut request = ctx.request.clone();
         request.conversation_id = st.tracked_id.clone();
         crate::chat::retry::schedule(
@@ -147,6 +147,17 @@ pub(super) fn finish_turn(
     }
     state.broadcast_stream_state(&final_state);
     state.broadcast_session_update(&st.tracked_id);
+    // Lượt từ webhook Zalo: gửi kết quả vào nhóm khi không còn lượt tự gửi lại
+    if !retry_scheduled {
+        crate::zalobot::reply::on_turn_finished(
+            ctx.request.client_message_id.as_deref().unwrap_or_default(),
+            &st.tracked_id,
+            is_ok,
+            &final_state.streaming_text,
+            &final_state.error,
+            stopped,
+        );
+    }
     // Lượt chat vừa kết thúc -> quota đã thay đổi, làm mới cache và phát nếu có khác biệt
     state.spawn_quotas_update(true, false);
 
@@ -231,11 +242,21 @@ pub(super) fn terminate_turn_process(pid: u32) {
     });
 }
 
+/// Dừng lượt đang chạy của conversation. Với chuỗi (bàn giao), lượt có thể nằm ở thành viên đang hoạt động
+/// trong khi giao diện giữ id của root: dừng mọi thành viên của chuỗi.
 pub fn stop_chat_turn(state: &AppState, conversation_id: &str) -> bool {
     let cid = conversation_id.trim();
     if cid.is_empty() {
         return false;
     }
+    let mut stopped = false;
+    for id in super::thread::chain_conversation_ids(cid) {
+        stopped |= stop_one_turn(state, &id);
+    }
+    stopped
+}
+
+fn stop_one_turn(state: &AppState, cid: &str) -> bool {
     // Lượt agy qua hub (RPC Cascade) không có tiến trình riêng: dừng bằng CancelCascadeInvocation
     if super::agy_cascade::stop_turn(state, cid) {
         return true;

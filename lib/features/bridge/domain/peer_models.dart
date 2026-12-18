@@ -32,6 +32,9 @@ List<String> mergeModelLists(List<String> local, List<String> peer) {
 /// - Conversation chạy trực tiếp trên máy phụ (`isPeerSession`): giữ model máy phụ cùng provider.
 /// - Conversation trên máy chính (`!isPeerSession`): giữ model máy chính cùng provider VÀ toàn bộ
 ///   model máy phụ (`peer:`) để người dùng có thể gọi model máy khác tiếp tục thực thi qua bridge.
+///
+/// Conversation trên máy chính cho chọn mọi model cục bộ (Claude và agy): đổi sang provider khác
+/// thì lượt gửi đi qua bàn giao (`needsHandoff`). Conversation máy phụ chỉ giữ model máy phụ cùng provider.
 List<String> modelsForConversation({
   required List<String> availableModels,
   required bool isNewConversation,
@@ -39,14 +42,37 @@ List<String> modelsForConversation({
   required String sessionSource,
 }) {
   if (isNewConversation) return availableModels;
+  if (!isPeerSession) return availableModels;
   final wantPrefix = sessionSource == 'claude-cli' ? 'claude-cli:' : 'agy:';
   return [
     for (final m in availableModels)
-      if (isPeerSession
-          ? (isPeerModel(m) && remoteModelId(m).startsWith(wantPrefix))
-          : (isPeerModel(m) || m.startsWith(wantPrefix)))
-        m,
+      if (isPeerModel(m) && remoteModelId(m).startsWith(wantPrefix)) m,
   ];
+}
+
+/// Provider (`claude-cli` hoặc `agy`) của một model. Model máy phụ xét theo id gốc trên máy đó.
+String providerOfModel(String id) {
+  final raw = remoteModelId(id).trim();
+  if (raw.startsWith('claude-cli:') ||
+      raw == 'sonnet' ||
+      raw == 'opus' ||
+      raw == 'haiku') {
+    return 'claude-cli';
+  }
+  return 'agy';
+}
+
+/// Lượt có phải bàn giao sang provider khác không: model cục bộ khác provider của conversation
+/// cục bộ đang mở. Conversation mới, conversation máy phụ và model máy phụ không bàn giao.
+bool needsHandoff({
+  required String model,
+  required String conversationId,
+  required String conversationSource,
+  required bool isPeerConversation,
+}) {
+  if (isPeerModel(model) || isPeerConversation) return false;
+  if (conversationId.isEmpty || conversationSource.isEmpty) return false;
+  return providerOfModel(model) != conversationSource;
 }
 
 /// Nhãn hiển thị của model máy phụ. Không gắn tên máy vào nhãn: menu gom model theo khối

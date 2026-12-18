@@ -1364,6 +1364,18 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     return (id == null || id.isEmpty) ? '__new__' : id;
   }
 
+  /// Provider của một conversation: `source` trong danh sách, hoặc provider đã biết từ lượt gửi trước.
+  /// Conversation đang mở chưa có trong danh sách thì dùng provider đang chọn; còn lại rỗng.
+  String _sourceOfConversation(String cid) {
+    for (final s in _sessions) {
+      if (s.id == cid && s.source.isNotEmpty) return s.source;
+    }
+    final known = _sourceByConversation[cid];
+    if (known != null && known.isNotEmpty) return known;
+    if (cid.isNotEmpty && cid == _selectedSessionId) return _activeSource;
+    return '';
+  }
+
   /// Provider của cuộc chat đang chọn.
   /// Ưu tiên `source` của session trên server; nếu session vừa tạo chưa có trong
   /// snapshot thì dùng `source` từ phản hồi `chat:send`; cuối cùng suy ra từ model.
@@ -1405,9 +1417,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     final historyModel = _isNewConversationMode
         ? null
         : _modelFromHistory(currentSess);
-    if (remembered != null &&
-        _availableModels.contains(remembered) &&
-        (isPeerModel(remembered) || _sourceFromModel(remembered) == provider)) {
+    // Model người dùng vừa chọn cho conversation này được giữ cho lượt kế tiếp, kể cả khi khác provider
+    // (lượt đó đi qua bàn giao, xem `needsHandoff`)
+    if (remembered != null && _availableModels.contains(remembered)) {
       _selectedModel = remembered;
     } else if (historyModel != null &&
         (isPeerModel(historyModel) ||
@@ -1732,6 +1744,25 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     required String agentName,
     required String clientMessageId,
   }) {
+    // Model khác provider với conversation đang mở: lượt đi qua bàn giao (continuation) sang conversation
+    // của provider đó. Conversation đích trả về được giao diện chuyển sang, như lượt tạo conversation mới.
+    if (needsHandoff(
+      model: model,
+      conversationId: conversationId,
+      conversationSource: _sourceOfConversation(conversationId),
+      isPeerConversation: _peerSessionIds.contains(conversationId),
+    )) {
+      return _chatRepo.sendHandoffPrompt(
+        address: _serverAddress,
+        conversationId: conversationId,
+        prompt: prompt,
+        projectPath: projectPath,
+        model: model,
+        agentName: agentName,
+        images: images,
+        clientMessageId: clientMessageId,
+      );
+    }
     if (!isPeerModel(model)) {
       return _chatRepo.sendRemoteChatPrompt(
         address: _serverAddress,

@@ -182,7 +182,7 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
                 streams.extend(crate::bridge::active_peer_streams());
                 let summaries = tokio::task::spawn_blocking(move || {
                     let sessions = scanner::scan_all_sessions(&streams, None, 500);
-                    scanner::summarize_sessions(&sessions, &streams)
+                    scanner::summarize_sessions(&sessions, &crate::chat::thread::root_streams(&streams))
                 })
                 .await;
                 // Bọc trong object: socket.io tách mảng cấp cao nhất thành nhiều đối số
@@ -322,7 +322,10 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
                     .map(|g| g.clone())
                     .unwrap_or_default();
                 streams.extend(crate::bridge::active_peer_streams());
-                let _ = s.emit("streams:update", &json!({ "activeStreams": streams }));
+                let _ = s.emit(
+                    "streams:update",
+                    &json!({ "activeStreams": crate::chat::thread::root_streams(&streams) }),
+                );
             }
         });
 
@@ -332,7 +335,7 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
             move |Data::<ChatSendRequest>(req), ack: AckSender| {
                 let st = send_state.clone();
                 async move {
-                    let res = chat::start_chat_turn(st.clone(), req).await;
+                    let res = crate::chat::handoff::send_routed(st.clone(), req).await;
                     // Ack trước, rồi mới quét session để phát: quét có thể chậm (đường dẫn trên mount),
                     // không được làm máy gọi (máy chính qua cầu nối) hết thời gian chờ ack
                     let _ = ack.send(&res);

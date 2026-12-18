@@ -17,7 +17,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -297,28 +297,15 @@ fn purge_project(state: &AppState, name: &str) -> Result<String, (StatusCode, St
         ));
     }
 
-    // Thư mục project nằm trong thư mục project đã chọn, không phải điểm mount, không phải symlink
+    // Thư mục project đã chọn (`root/<tên>`) không phải symlink thì được xóa cùng conversation.
+    // Thư mục project của conversation nằm ngoài root không bị xóa theo (chỉ xóa transcript).
     let root = crate::setup::workspace_root();
     let dir = match &root {
         Some(root) => {
-            let candidate = root.join(name);
-            let is_mount = crate::fsmount::is_mount_path(&candidate.to_string_lossy());
-            trash::project_dir_for_purge(root, name, is_mount)
-                .map_err(|e| (StatusCode::CONFLICT, e))?
+            trash::project_dir_for_purge(root, name).map_err(|e| (StatusCode::CONFLICT, e))?
         }
         None => None,
     };
-    // Conversation có thư mục nằm ngoài thư mục project: không xóa được an toàn, từ chối
-    let outside = sessions.iter().any(|s| {
-        let p = Path::new(&s.project_path);
-        !s.project_path.is_empty() && p.exists() && !root.as_ref().is_some_and(|r| p.starts_with(r))
-    });
-    if outside {
-        return Err((
-            StatusCode::CONFLICT,
-            "Project nằm ngoài thư mục project đã chọn nên không xóa vĩnh viễn được".into(),
-        ));
-    }
 
     // Xóa conversation trước; lỗi thì dừng, chưa xóa thư mục
     for s in &sessions {

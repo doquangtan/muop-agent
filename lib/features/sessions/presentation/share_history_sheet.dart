@@ -3,8 +3,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
-import 'package:muop_agent/features/bridge/domain/peer_models.dart';
-import 'package:muop_agent/features/chat/domain/model_groups.dart';
+import 'package:muop_agent/features/chat/presentation/model_select_fields.dart';
 import 'package:muop_agent/features/sessions/domain/session_share.dart';
 
 /// Conversation có thể nhận link chia sẻ
@@ -347,82 +346,13 @@ class _ShareHistorySheetState extends State<ShareHistorySheet> {
   }
 
   Widget _buildModelPicker(TextTheme textTheme, ColorScheme scheme) {
-    final levels = resolveEffortLevels(widget.effortLevels);
-    final groups = groupModels(
-      widget.availableModels,
-      widget.modelLabels,
-      effortLevels: levels,
-    );
-    final current = groups
-        .where((g) => g.options.any((o) => o.id == _model))
-        .firstOrNull;
-    final currentEffort = current?.options
-        .where((o) => o.id == _model)
-        .firstOrNull
-        ?.effort;
-    String groupLabel(ModelGroup g) =>
-        isPeerModel(g.id) ? '${g.label} (máy phụ)' : g.label;
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Expanded(
-          flex: 3,
-          child: DropdownButtonFormField<String>(
-            key: const Key('share-model'),
-            initialValue: current?.id,
-            isExpanded: true,
-            decoration: const InputDecoration(
-              labelText: 'Model',
-              border: OutlineInputBorder(),
-            ),
-            items: [
-              for (final g in groups)
-                DropdownMenuItem(
-                  value: g.id,
-                  child: Text(
-                    groupLabel(g),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-            ],
-            onChanged: (id) {
-              if (id == null) return;
-              final group = groups.firstWhere((g) => g.id == id);
-              setState(
-                () => _model = group
-                    .preferredOption(currentEffort: currentEffort)
-                    .id,
-              );
-            },
-          ),
-        ),
-        if (current != null && current.hasEffortChoices) ...[
-          const SizedBox(width: 8),
-          Expanded(
-            flex: 2,
-            child: DropdownButtonFormField<String>(
-              key: ValueKey('share-effort-${current.id}'),
-              initialValue: _model,
-              isExpanded: true,
-              decoration: const InputDecoration(
-                labelText: 'Mức suy luận',
-                border: OutlineInputBorder(),
-              ),
-              items: [
-                for (final o in current.options)
-                  DropdownMenuItem(
-                    value: o.id,
-                    child: Text(ModelGroup.effortLabel(o.effort ?? '—')),
-                  ),
-              ],
-              onChanged: (id) {
-                if (id != null) setState(() => _model = id);
-              },
-            ),
-          ),
-        ],
-      ],
+    return ModelSelectFields(
+      keyPrefix: 'share',
+      availableModels: widget.availableModels,
+      modelLabels: widget.modelLabels,
+      effortLevels: widget.effortLevels,
+      selectedModel: _model,
+      onChanged: (id) => setState(() => _model = id),
     );
   }
 }

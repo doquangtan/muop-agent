@@ -96,6 +96,62 @@ class ChatRepositoryImpl implements ChatRepository {
     }
   }
 
+  /// Bàn giao lượt sang provider khác: server tạo hoặc tiếp tục conversation đích và trả về id của nó.
+  /// Chờ lâu hơn gửi thường vì conversation mới của provider đích có thể mất vài giây để xuất hiện.
+  @override
+  Future<ChatSendResult> sendHandoffPrompt({
+    required String address,
+    required String conversationId,
+    required String prompt,
+    required String projectPath,
+    required String model,
+    String? agentName,
+    List<ChatImageAttachment> images = const [],
+    String? clientMessageId,
+  }) async {
+    final baseUrl = normalizeBaseUrl(address);
+    try {
+      final reply = await httpRequest(
+        'POST',
+        Uri.parse('$baseUrl/api/chat/handoff'),
+        json: {
+          'conversationId': conversationId,
+          'prompt': prompt,
+          'projectPath': projectPath,
+          'model': model,
+          'agentName': agentName ?? '',
+          'images': images.map((image) => image.toJson()).toList(),
+          if (clientMessageId != null && clientMessageId.isNotEmpty)
+            'clientMessageId': clientMessageId,
+        },
+        timeout: const Duration(seconds: 90),
+      );
+      final map = jsonDecode(reply.text) as Map<String, dynamic>;
+      if (reply.status == 200 && map['ok'] == true) {
+        return ChatSendResult(
+          ok: true,
+          conversationId: '${map['conversationId'] ?? ''}',
+          projectPath: '${map['projectPath'] ?? projectPath}',
+          source: '${map['source'] ?? ''}',
+          delivery: '${map['delivery'] ?? ''}',
+        );
+      }
+      return ChatSendResult(
+        ok: false,
+        conversationId: '',
+        projectPath: projectPath,
+        error: '${map['error'] ?? 'HTTP ${reply.status}'}',
+      );
+    } catch (e) {
+      return ChatSendResult(
+        ok: false,
+        conversationId: '',
+        projectPath: projectPath,
+        error: '$e',
+      );
+    }
+  }
+
   /// Trả lời yêu cầu quyền dùng tool qua `POST /api/chat/permission`
   @override
   Future<String?> answerRemotePermission({

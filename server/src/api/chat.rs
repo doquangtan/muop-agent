@@ -54,11 +54,26 @@ pub async fn handle_chat_attachment(Query(q): Query<HashMap<String, String>>) ->
     }
 }
 
+/// Gửi lượt sang provider khác với conversation đang mở (agy ↔ Claude) bằng cơ chế bàn giao:
+/// `POST /api/chat/handoff`. Trả về conversation đích để giao diện chuyển sang đó.
+pub async fn handle_chat_handoff(
+    State(state): State<AppState>,
+    Json(req): Json<crate::chat::handoff::HandoffRequest>,
+) -> impl IntoResponse {
+    let result = crate::chat::handoff::handoff(state.clone(), req).await;
+    let status = if result.ok {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (status, Json(result))
+}
+
 pub async fn handle_chat_send(
     State(state): State<AppState>,
     Json(req): Json<ChatSendRequest>,
 ) -> impl IntoResponse {
-    let result = chat::start_chat_turn(state.clone(), req).await;
+    let result = crate::chat::handoff::send_routed(state.clone(), req).await;
     // Phát cập nhật session chạy nền: quét session nặng không được làm chậm câu trả lời gửi tin
     {
         let st = state.clone();

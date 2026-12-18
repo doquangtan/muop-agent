@@ -49,6 +49,29 @@
     );
   }
 
+  // Phản hồi JSON: tô màu khóa, chuỗi, số và true/false/null. Văn bản không phải JSON giữ nguyên.
+  function jsonHl(text) {
+    return esc(text).replace(
+      /(&quot;(?:\\.|(?!&quot;)[^\\])*&quot;)(\s*:)?|\b(true|false|null)\b|(-?\b\d+(?:\.\d+)?\b)/g,
+      function (m, str, colon, lit, num) {
+        if (str) {
+          return colon
+            ? '<span class="j-key">' + str + "</span>" + colon
+            : '<span class="j-str">' + str + "</span>";
+        }
+        if (lit) return '<span class="j-lit">' + lit + "</span>";
+        return '<span class="j-num">' + num + "</span>";
+      }
+    );
+  }
+  function resBlock(text) {
+    var ok = true;
+    try { JSON.parse(text); } catch (err) { ok = false; }
+    if (!ok) return codeBlock(text, false);
+    return '<div class="codeblock"><pre><code>' + jsonHl(text) + "</code></pre>" +
+      '<button class="copy" type="button">Sao chép</button></div>';
+  }
+
   function compactJson(body) {
     try {
       return JSON.stringify(JSON.parse(body));
@@ -121,7 +144,7 @@
 
     if (e.res) {
       parts.push("<h4>Phản hồi</h4>");
-      parts.push(codeBlock(e.res, false));
+      parts.push(resBlock(e.res));
     }
     if (e.note) parts.push('<p class="note">' + md(e.note) + "</p>");
     if (e.err) parts.push('<p class="note" style="border-color:var(--warn);background:rgba(245,193,92,.08)">' + md(e.err) + "</p>");
@@ -151,8 +174,7 @@
 
     var links = g.endpoints.map(function (e) {
       return '<a href="#' + epId(e) + '" data-search="' + esc((e.m + " " + e.p + " " + e.s + " " + g.title).toLowerCase()) +
-        '"><span style="font-family:var(--mono);font-size:.72rem;color:var(--text-faint);margin-right:6px">' +
-        e.m + "</span>" + esc(e.p) + "</a>";
+        '"><span class="sm m-' + e.m + '">' + e.m + "</span>" + esc(e.p) + "</a>";
     }).join("");
     sideHtml.push('<h5><a href="#' + gid + '" style="padding:0;display:inline;color:inherit">' + esc(g.title) + "</a></h5>" +
       '<div data-group-id="' + gid + '">' + links + "</div>");
@@ -258,6 +280,14 @@
   }
   window.addEventListener("hashchange", markActive);
   markActive();
+
+  // Nút lên đầu trang: hiện khi đã cuộn xuống
+  var toTop = document.querySelector(".to-top");
+  if (toTop) {
+    var onScroll = function () { toTop.classList.toggle("show", window.scrollY > 600); };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    onScroll();
+  }
 
   // Mở đúng phần khi đến từ liên kết có neo
   if (window.location.hash) {

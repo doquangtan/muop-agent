@@ -50,7 +50,9 @@ impl AppState {
     }
 
     pub fn broadcast_stream_state(&self, state: &ChatTurnStreamState) {
-        if let Ok(val) = serde_json::to_value(state) {
+        // Lượt của thành viên chuỗi được phát dưới id của root (conversation giao diện đang mở)
+        let state = super::thread::stream_for_client(state);
+        if let Ok(val) = serde_json::to_value(&state) {
             if let Some(ns) = self.io.of("/") {
                 let _ = ns.emit("chat:stream", &val);
             }
@@ -121,7 +123,7 @@ impl AppState {
             .map(|g| g.clone())
             .unwrap_or_default();
         streams.extend(crate::bridge::active_peer_streams());
-        if let Some(session) = scanner::get_single_session_with_streams(session_id, &streams) {
+        if let Some(session) = super::thread::session_view(session_id, &streams) {
             let enriched = crate::bridge::enrich_local_session_cached(session);
             if let Ok(val) = serde_json::to_value(&enriched) {
                 if let Some(ns) = self.io.of("/") {
@@ -139,7 +141,7 @@ impl AppState {
             .map(|g| g.clone())
             .unwrap_or_default();
         streams.extend(crate::bridge::active_peer_streams());
-        if let Some(session) = scanner::get_single_session_with_streams(session_id, &streams) {
+        if let Some(session) = super::thread::session_view(session_id, &streams) {
             let enriched = crate::bridge::enrich_local_session_cached(session);
             if let Ok(val) = serde_json::to_value(&enriched) {
                 let room = format!("conv:{}", enriched.id);
@@ -158,7 +160,7 @@ impl AppState {
             .map(|g| g.clone())
             .unwrap_or_default();
         let sessions = scanner::scan_all_sessions(&streams, None, 500);
-        let summaries = scanner::summarize_sessions(&sessions, &streams);
+        let summaries = scanner::summarize_sessions(&sessions, &super::thread::root_streams(&streams));
         let projects = scanner::discover_projects(&sessions);
         if let Some(ns) = self.io.of("/") {
             let _ = ns.emit(

@@ -28,6 +28,7 @@
       <a href="#kien-truc">Kiến trúc</a>
       <a href="#tai-ve">Tải về</a>
       <a href="#cai-dat">Cài đặt</a>
+      <a href="#zalo-bot">Zalo Bot</a>
       <a href="https://github.com/doquangtan/muop-agent" target="_blank" rel="noopener noreferrer">GitHub</a>
       <a href="api.html" class="btn btn-ghost btn-small">Tài liệu API</a>
     </div>
@@ -355,7 +356,7 @@
         <span class="dl-step-tag dl-step-required">Bước 1 · Bắt buộc</span>
         <div class="dl-os">Server · Linux Ubuntu / Debian (amd64)</div>
         <h3>Cài bằng một lệnh</h3>
-        <p class="dl-meta">muop-agent-server_1.1.0-13 · 17.7 MB · muop-agent-ui_1.1.0-13 · 11.3 MB</p>
+        <p class="dl-meta">muop-agent-server_1.1.12-12 · 17.8 MB · muop-agent-ui_1.1.12-12 · 11.3 MB</p>
         <p>Chạy lệnh dưới đây trong terminal (cần quyền sudo). Script tự tải đúng gói và hỏi bạn cài <strong>máy chủ</strong>, <strong>ứng dụng</strong> hoặc cả hai. Chạy lại đúng lệnh này để nâng cấp lên bản mới.</p>
         <div class="codeblock">
           <pre>curl -fsSL https://agents.muop.vn/install.sh | sh</pre>
@@ -366,18 +367,18 @@
           <p><strong>Không muốn cài ứng dụng?</strong> Chỉ cần cài <strong>server</strong>, sau đó mở <code>http://&lt;ip-máy-chủ&gt;:8788</code> trên trình duyệt (máy tính hoặc điện thoại cùng mạng LAN) để dùng toàn bộ giao diện web. Cách này tiện hơn khi không muốn cài app.</p>
         </div>
         <div style="display: flex; gap: 10px; flex-wrap: wrap; margin: 12px 0;">
-          <a class="btn btn-primary dl-btn" href="assets/downloads/muop-agent-server_1.1.0-13_amd64.deb" download>Tải server .deb</a>
-          <a class="btn btn-ghost dl-btn" href="assets/downloads/muop-agent-ui_1.1.0-13_amd64.deb" download>Tải ứng dụng .deb</a>
+          <a class="btn btn-primary dl-btn" href="assets/downloads/muop-agent-server_1.1.12-12_amd64.deb" download>Tải server .deb</a>
+          <a class="btn btn-ghost dl-btn" href="assets/downloads/muop-agent-ui_1.1.12-12_amd64.deb" download>Tải ứng dụng .deb</a>
         </div>
         <p class="dl-count"><span data-dl-platform="linux">—</span> lượt tải</p>
-        <div class="sha">SHA-256 server <code>bfa6ad41d55b1c679a22d03497abbd761d4a6907986eb2619d8bf9e985724096</code></div>
-        <div class="sha">SHA-256 ứng dụng <code>125eeb16d843242a5ad02dbd69327bf21fccd3fbfc84597ea60f6b2a6cae1705</code></div>
+        <div class="sha">SHA-256 server <code>ca4113e214daa299bac506fca08096fc69f2140c0f6d2143b1375b0c1215fdb1</code></div>
+        <div class="sha">SHA-256 ứng dụng <code>8e67c1f9ce7c1047f46128bd5d27059a5a473c5d02e750089edd12d9fcd85fda</code></div>
       </div>
       <div class="dl-card dl-server">
         <span class="dl-step-tag dl-step-required">Bước 1 · Bắt buộc</span>
         <div class="dl-os">Server · macOS (Apple Silicon)</div>
         <h3>Gói cài đặt .pkg (có sẵn server)</h3>
-        <p class="dl-meta">muop-agent-macos-1.1.0-13.pkg · 49.0 MB · v1.1.0 (13)</p>
+        <p class="dl-meta">muop-agent-macos-1.1.12-12.pkg · 49.1 MB · v1.1.12 (12)</p>
         <div class="codeblock">
           <pre>curl -fsSL https://agents.muop.vn/install.sh | sh</pre>
           <button class="copy" type="button">Sao chép</button>
@@ -389,8 +390,8 @@
         <p>Mở file <code>.pkg</code> và làm theo trình cài đặt. Trình cài đặt cài app <strong>Mướp Agents</strong> và <strong>server</strong> đi kèm; server tự chạy nền, không cần cài riêng. Thoát app không tắt server; muốn tắt server thì dùng icon trên thanh menu. Nếu thiếu ffmpeg hoặc FUSE-T, trình cài mở Terminal để cài (cần mật khẩu admin). Bản này chỉ chạy trên Mac chip Apple Silicon.</p>
         <p class="dl-hint">Nếu macOS chặn lần mở đầu, bấm chuột phải vào file và chọn Mở.</p>
         <p class="dl-count"><span data-dl-platform="macos">—</span> lượt tải</p>
-        <a class="btn btn-primary dl-btn" href="assets/downloads/muop-agent-macos-1.1.0-13.pkg" download>Tải .pkg</a>
-        <div class="sha">SHA-256 <code>577e1ed0203316372de80f7f49914fa7dced719cc9d1e216f92f9c11c77ac42f</code></div>
+        <a class="btn btn-primary dl-btn" href="assets/downloads/muop-agent-macos-1.1.12-12.pkg" download>Tải .pkg</a>
+        <div class="sha">SHA-256 <code>40a7eced87d18d034d89a4fc630ae1ca4ac729c6c945b2c968a4d199df7855c6</code></div>
       </div>
       </div>
 
@@ -413,7 +414,7 @@
         <p class="dl-hint">Khi mở lần đầu, nhập địa chỉ server (cổng 8787).</p>
         <p class="dl-count"><span data-dl-platform="android">—</span> lượt tải</p>
         <a class="btn btn-primary dl-btn" href="assets/downloads/muop-agent-release.apk" download>Tải .apk</a>
-        <div class="sha">SHA-256 <code>1ec4b418a096eb354787c8b39f03e5195c269d4171b64ef7bc69084a651836f3</code></div>
+        <div class="sha">SHA-256 <code>dce2a82f80b34bab7b9b68a806726372ddb0d385e67e9b8813018dd5d41f3d6c</code></div>
       </div>
 
       <div class="dl-card dl-client">
@@ -424,7 +425,7 @@
         <p class="dl-hint">Khi mở lần đầu, nhập địa chỉ server (cổng 8787).</p>
         <p class="dl-count"><span data-dl-platform="ios">—</span> lượt tải</p>
         <a class="btn btn-primary dl-btn" href="assets/downloads/muop-agent-trollstore.ipa" download>Tải .ipa</a>
-        <div class="sha">SHA-256 <code>209968a4dc895cf95f1f60b11d8bc2a1b76467d69fce4dafbc5c77096a49adb9</code></div>
+        <div class="sha">SHA-256 <code>8e4eb520b4a5f4ebe8bdd8eeac052b375427538ec67b91722613e01f6f9b97f3</code></div>
       </div>
 
       </div>
@@ -548,12 +549,77 @@ make build-apk     <span class="tok-c"># ra muop-agent-release.apk</span></pre>
   </div>
 </section>
 
+<section class="section" id="zalo-bot" style="padding-top: 0;">
+  <div class="wrap">
+    <div class="section-head">
+      <span class="eyebrow">Zalo Bot</span>
+      <h2>Nhận lệnh từ nhóm Zalo</h2>
+      <p class="lead">Bot trong nhóm Zalo nhận tin nhắn qua webhook và chuyển tới agent trên máy server. Mỗi nhóm có một thư mục <code>ZaloBot_&lt;id&gt;</code> trong thư mục project. Chỉ người được chọn trong nhóm có prompt được chạy; kết quả được gửi lại nhóm dưới dạng markdown.</p>
+    </div>
+
+    <figure class="shot wide">
+      <button type="button" data-zoom="assets/img/zalo-bot-settings.png" aria-label="Phóng to ảnh cấu hình Zalo Bot">
+        <img src="assets/img/zalo-bot-settings.png" alt="Màn Cài đặt, tab Zalo Bot: cấu hình bot, webhook và danh sách nhóm" loading="lazy" width="1492" height="999">
+      </button>
+      <figcaption><b>Cài đặt → Zalo Bot.</b> Token, URL công khai và secret đã được che trong ảnh. Phần dưới là danh sách nhóm và user đã gửi tin.</figcaption>
+    </figure>
+
+    <div class="steps" style="margin-top: 32px;">
+      <div class="step">
+        <div class="num">BƯỚC 1</div>
+        <h3>Tạo bot và lấy token</h3>
+        <p>Tạo bot trên nền tảng Zalo Bot. Tài liệu webhook của Zalo: <a href="https://docs.zaloplatforms.com/docs/BOT/webhook" target="_blank" rel="noopener noreferrer">docs.zaloplatforms.com/docs/BOT/webhook</a>. Sao chép token của bot (dạng <code>BOT_TOKEN</code>).</p>
+      </div>
+
+      <div class="step">
+        <div class="num">BƯỚC 2</div>
+        <h3>Đưa webhook ra địa chỉ https</h3>
+        <p>Zalo chỉ gọi webhook qua <code>https</code> và phải tới được máy server. Đưa đường dẫn <code>/api/zalobot/webhook</code> của cổng <code>8787</code> ra một địa chỉ https công khai bằng reverse proxy hoặc tunnel bạn đang dùng. Địa chỉ này là ô <strong>URL công khai</strong> trong app.</p>
+      </div>
+
+      <div class="step">
+        <div class="num">BƯỚC 3</div>
+        <h3>Nhập cấu hình trong app</h3>
+        <ol class="vpn-steps">
+          <li>Mở <strong>Cài đặt → Zalo Bot</strong>.</li>
+          <li>Nhập <strong>BOT_TOKEN</strong> và <strong>URL công khai (https)</strong>, chọn model và mức suy luận cho nhóm, rồi bấm <strong>Lưu cấu hình</strong>.</li>
+          <li>Bấm <strong>Set webhook</strong>. Khi Zalo nhận được yêu cầu, dòng <em>Zalo kiểm tra endpoint: thành công</em> sẽ hiện ra.</li>
+        </ol>
+        <p class="vpn-note">Webhook token ở mục <strong>Webhook</strong> là secret riêng của máy server. Zalo gửi lại giá trị này trong header <code>X-Bot-Api-Secret-Token</code>; yêu cầu sai secret bị từ chối với 403. Có thể bấm nút xoay để tạo secret mới, rồi Set webhook lại.</p>
+      </div>
+
+      <div class="step">
+        <div class="num">BƯỚC 4</div>
+        <h3>Thêm bot vào nhóm và chọn user</h3>
+        <ol class="vpn-steps">
+          <li>Thêm bot vào nhóm Zalo. Nhóm mới sẽ được tạo thư mục <code>ZaloBot_&lt;chat_id&gt;</code> trong thư mục project.</li>
+          <li>Mọi thành viên gửi tin trong nhóm đều xuất hiện trong danh sách user của nhóm.</li>
+          <li>Chọn đúng một user để nhận prompt. Tin của các user khác chỉ được ghi vào danh sách, không được chạy.</li>
+        </ol>
+      </div>
+
+      <div class="step">
+        <div class="num">BƯỚC 5</div>
+        <h3>Gửi lệnh trong nhóm</h3>
+        <p>User được chọn gửi tin trong nhóm, agent sẽ chạy và trả kết quả vào chính nhóm. Nội dung dài hơn 1900 ký tự được tách thành nhiều tin. Nếu nhóm đang có lượt chạy, tin mới bị từ chối bằng thông báo trong nhóm; gửi lại sau khi lượt trước xong.</p>
+      </div>
+    </div>
+
+    <div class="callout" style="margin-top: 24px;">
+      <div class="mark">!</div>
+      <div>
+        <p><strong>Lưu ý bảo mật.</strong> Token và secret của bot được lưu dạng văn bản trong cơ sở dữ liệu của máy server (file quyền 0600). Không dán token lên ảnh chụp, chat hay issue. Chỉ nên đưa đường dẫn webhook ra internet; các route khác của server vẫn chỉ dùng trong LAN hoặc VPN.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
 </main>
 
 <footer class="site-footer">
   <div class="wrap footer-grid">
     <div>
-      <p class="foot-brand"><img src="assets/img/logo-96.png" alt="" width="28" height="28"><strong style="color:var(--text)">Mướp Agents</strong> · phiên bản ứng dụng 1.1.0 · server 1.0.0</p>
+      <p class="foot-brand"><img src="assets/img/logo-96.png" alt="" width="28" height="28"><strong style="color:var(--text)">Mướp Agents</strong> · phiên bản ứng dụng 1.1.12 · server 1.0.0</p>
       <p>Giao diện Flutter, server Rust. Dữ liệu đọc từ máy của bạn; không có dịch vụ đám mây trung gian.</p>
     </div>
     <div class="footer-links">
@@ -562,6 +628,7 @@ make build-apk     <span class="tok-c"># ra muop-agent-release.apk</span></pre>
       <a href="#tai-ve">Tải về</a>
       <a href="#cai-dat">Cài đặt</a>
       <a href="#tu-xa">Dùng qua internet</a>
+      <a href="#zalo-bot">Zalo Bot</a>
       <a href="#ung-ho">Ủng hộ</a>
       <a href="https://github.com/doquangtan/muop-agent" target="_blank" rel="noopener noreferrer">GitHub</a>
     </div>

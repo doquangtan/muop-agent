@@ -11,7 +11,7 @@
 //! Lịch được đăng ký ngay (`Slot::Computing`) trước khi đọc quota, nên gửi tay trong lúc đó vẫn hủy
 //! được lịch. Mỗi thay đổi phát `retry:update`. Gửi tin nhắn thủ công cho cùng conversation sẽ hủy lịch.
 
-use crate::chat::{self, AppState};
+use crate::chat::AppState;
 use crate::infra::store;
 use crate::models::{
     ChatSendRequest, ModelQuotaGroup, PendingRetryDto, RetryConfigDto, RetryDecisionDto,
@@ -662,7 +662,7 @@ async fn fire(state: AppState, conversation_id: String, generation: u64) {
     }
     emit_update(&state);
 
-    let res = chat::start_chat_turn_attempt(state.clone(), request, attempt).await;
+    let res = super::handoff::send_routed_attempt(state.clone(), request, attempt).await;
     clear_firing(&conversation_id, generation);
     emit_update(&state);
     state.broadcast_session_update(&res.conversation_id);
