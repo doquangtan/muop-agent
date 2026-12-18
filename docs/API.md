@@ -699,9 +699,9 @@ Khi máy chính thêm máy này vào cầu nối (`POST /api/bridge/peer`), máy
 
 ### 19.1. Route `/api/fs/*`
 
-**Phạm vi:** mọi `path` phải là đường dẫn tuyệt đối, không chứa `..`, và sau khi giải symlink phải nằm trong thư mục project đã chọn ở bước Khởi tạo (`setup::workspace_root()`). Chưa chọn thì mọi thao tác bị từ chối. Ngoài phạm vi: `403` với `code: "outside_root"`. Xóa hoặc đổi tên symlink xử lý chính symlink, không theo vào đích.
+**Phạm vi:** mọi `path` phải là đường dẫn tuyệt đối. Không còn giới hạn theo thư mục project hay điểm mount: đọc, ghi, xóa, đổi tên có thể tác động tới bất kỳ đường dẫn nào mà user server có quyền. Symlink được giải theo đích khi đọc và ghi; xóa hoặc đổi tên symlink xử lý chính symlink, không theo vào đích.
 
-**Không có xác thực** (đồng nhất với các endpoint khác trong LAN). Ai truy cập được cổng 8787 đọc và ghi được file trong phạm vi trên.
+**Không có xác thực** (đồng nhất với các endpoint khác trong LAN). Server chỉ dành cho chạy local; ai truy cập được cổng 8787 đọc, ghi và xóa được file mà user server có quyền.
 
 | Route | Tham số / body | Phản hồi |
 | :--- | :--- | :--- |
@@ -714,7 +714,7 @@ Khi máy chính thêm máy này vào cầu nối (`POST /api/bridge/peer`), máy
 | `POST /api/fs/delete` | `{path, recursive}` | `{ok, path}`. `recursive=false` với thư mục chưa rỗng: `409 not_empty` |
 | `POST /api/fs/rename` | `{from, to, overwrite}` | `{ok, from, to}`. `overwrite=true` thay thế đích nếu là tệp (ngữ nghĩa POSIX); đích là thư mục luôn bị từ chối |
 
-**Lỗi:** `{ok: false, code, error}` với mã HTTP: `400` (`invalid`, `is_dir`, `not_dir`), `403` (`outside_root`), `404` (`not_found`), `409` (`exists`, `not_empty`), `500` (`io`).
+**Lỗi:** `{ok: false, code, error}` với mã HTTP: `400` (`invalid`, `is_dir`, `not_dir`), `404` (`not_found`), `409` (`exists`, `not_empty`), `500` (`io`). Mã `outside_root` không còn được trả về.
 
 Ví dụ:
 ```bash
@@ -758,7 +758,7 @@ Route `POST /api/fsmount/ensure` chạy đúng bước 1 đến 3 với body là
 - Ghi: các đoạn đã ghi được giữ trong bộ nhớ và chỉ đẩy phần đã đổi bằng `PUT /api/fs/patch` khi `flush`/`fsync`/`close` (hoặc khi phần chờ vượt 16MB). Mở với `O_TRUNC` thì cắt về 0 ngay. Giới hạn 512MB mỗi file (`EFBIG` nếu vượt).
 - Đổi tên: `POST /api/fs/rename` với `overwrite=true`, trừ khi có `RENAME_NOREPLACE` (khi đó kiểm tra đích trước, có thì `EEXIST`). Các cờ khác như `RENAME_EXCHANGE` bị từ chối (`EINVAL`).
 - Thư mục và xóa: `mkdir`, `delete` (xóa thư mục chưa rỗng bị `ENOTEMPTY`), `unlink` trên thư mục bị `EISDIR`.
-- Mã lỗi từ máy gửi được đổi sang errno: `not_found` → `ENOENT`, `exists` → `EEXIST`, `not_empty` → `ENOTEMPTY`, `is_dir` → `EISDIR`, `not_dir` → `ENOTDIR`, `outside_root` → `EACCES`, còn lại (kể cả mất kết nối) → `EIO`.
+- Mã lỗi từ máy gửi được đổi sang errno: `not_found` → `ENOENT`, `exists` → `EEXIST`, `not_empty` → `ENOTEMPTY`, `is_dir` → `EISDIR`, `not_dir` → `ENOTDIR`, còn lại (kể cả mất kết nối) → `EIO`.
 - Quyền: mount dùng `default_permissions`, kernel kiểm tra quyền theo mode trả về từ máy gửi. `chmod`/`chown` được chấp nhận nhưng không gửi lên máy gửi.
 - Truy cập: ACL `owner`, chỉ user chạy server truy cập được mount (không cần `allow_other` hay sửa `/etc/fuse.conf`).
 - Không có `AutoUnmount`: khi server thoát đột ngột, mount sót ở trạng thái `ENOTCONN` cho tới lần `POST /api/fsmount/ensure` hoặc lượt chat kế tiếp dọn nó.
@@ -806,6 +806,63 @@ Route mới, phục vụ tool MCP `verify_*` của máy này và cũng là đíc
 - `POST /api/verify/cancel` `{id}` → `{ok, cancelled, state}`.
 
 MCP (`muop-agent-server mcp`, stdio) là lớp bọc các route này cho Claude CLI; xem AGENTS.md mục 8.6u.
+
+## 22. Zalo Bot (webhook nhóm)
+
+Cấu hình trong Cài đặt → Zalo Bot. Token và secret lưu trong `app_settings` (SQLite, file 0600). Tài liệu Zalo: `https://docs.zaloplatforms.com/docs/BOT/webhook`.
+
+- `GET /api/zalobot/state` → `{ok, error, hasToken, tokenHint, url, model, secret, webhookEndpoint, registeredUrl, verification, workspaceRoot, groups:[{chatId, folderPath, conversationId, selectedUserId, users:[{userId, displayName, messageCount, lastSeen}]}]}`. Token không trả ra, chỉ có 4 ký tự cuối.
+- `POST /api/zalobot/config` `{token, url, model}`: token rỗng = giữ token đã lưu. URL phải `https://`. Model rỗng = `claude-cli:claude-sonnet-5-5`.
+- `POST /api/zalobot/webhook/set` `{url, secret}`: gọi `setWebhook` tới `<url>/api/zalobot/webhook` với `secret_token` (8..256 ký tự). URL và secret chỉ được lưu khi Zalo nhận yêu cầu.
+- `POST /api/zalobot/select` `{chatId, userId}`: chọn user nhận prompt của nhóm; `userId` rỗng = bỏ chọn. User phải đã gửi tin trong nhóm.
+- `POST /api/zalobot/webhook`: endpoint Zalo gọi. Sai header `X-Bot-Api-Secret-Token` → 403 `{message: "Unauthorized"}`; đúng → 200 `{message: "Success"}` ngay, xử lý ở nền.
+
+Lệnh trong chat riêng (không chạy lượt chat):
+- Lệnh rút gọn: `/d` = `/dir`, `/s` chọn, `/l` liệt kê, `/m` model, `/n` = `/next`, `/p` = `/prev`, `/h` trợ giúp. Dạng đầy đủ `/select`, `/list`, `/help` vẫn nhận. `/start` đã bỏ, thay bằng `/dir`.
+- `/dir`: liệt kê các thư mục project trực tiếp trong thư mục project đã chọn trên máy chủ, đánh số từ 1 (bỏ thư mục ẩn và thư mục `ZaloBot_*`). Mỗi tin tối đa 10 mục; còn lại xem bằng `/next` và `/prev`.
+- `/s <số | tên>`: chọn project cho các lượt sau. Số theo danh sách của `/dir` gần nhất; tên khớp không phân biệt hoa thường. Đổi sang project khác thì cuộc trò chuyện bắt đầu mới trong thư mục đó. Nếu danh sách gần nhất là `/l` thì số chọn cuộc trò chuyện (xem dưới); tên luôn chọn project.
+- `/l`: liệt kê cuộc trò chuyện hiển thị của project đang chọn (hoặc `ZaloBot_<id>` khi chưa chọn), mới nhất trước, đánh số từ 1, tối đa 30, mỗi tin 10 mục. Chỉ liệt kê root của chuỗi (thành viên bị ẩn). Đánh dấu cuộc đang chọn. Lưu danh sách vào `zalo_groups.conversation_list` và đặt `last_list_kind = conversation`.
+- `/s <số>` sau `/l`: chọn cuộc trò chuyện đó cho tin tiếp theo. Từ `/l` không chọn được bằng tên.
+- `/new`: xóa cuộc trò chuyện đang chọn; tin tiếp theo mở cuộc trò chuyện mới trong thư mục hiện tại.
+- `/m` (`/model`): liệt kê nhóm model (mỗi nhóm một dòng, không kể mức suy nghĩ; nhóm đang dùng được đánh dấu). `/s <số>` sau `/m` mở danh sách mức suy nghĩ của nhóm đó (`last_list_kind = model_effort`); `/s <số>` tiếp theo lưu model `id-mức` cho các lượt sau (ghi cấu hình `zalobot.model`). Model không có mức suy nghĩ được lưu ngay ở bước đầu.
+- `/next` (`/n`), `/prev` (`/p`): chuyển trang của danh sách gần nhất (`/dir`, `/l`, `/m`, hoặc danh sách mức suy nghĩ). Số hiển thị là số thứ tự trong toàn bộ danh sách, nên `/s <số>` không đổi theo trang. Trang lưu ở `zalo_groups.list_page`; lập danh sách mới thì về trang 1. Đã ở trang đầu/cuối thì báo kèm danh sách trang đó.
+- `/h`: danh sách lệnh, cuối cùng là thư mục đang chọn và cuộc trò chuyện đang chọn (tiêu đề; chưa có thì ghi chú tin tiếp theo sẽ tạo mới).
+- Tin thường khi conversation đang chọn khác provider với model cấu hình: KHÔNG bị chặn. Lượt đi qua `handoff::send_routed` (mục 23.1): bàn giao sang thành viên của provider đó trong cùng chuỗi, câu trả lời vẫn về đúng cuộc trò chuyện Zalo. `/s` chọn model khác provider cũng không khóa cuộc trò chuyện.
+- Khi nhóm đang có lượt chạy, `/new`, `/s` đổi conversation hoặc đổi project bị từ chối bằng thông báo bận (lượt đang chạy sẽ ghi đè conversation khi kết thúc).
+
+Chưa chọn project thì lượt làm việc trong `ZaloBot_<id>`. Mỗi câu trả lời có dạng `[Tên Project]` / nội dung / `@Tên model - Mức suy nghĩ`.
+
+Quy tắc xử lý (cũ, chỉ áp dụng cho nội dung): chỉ tin nhóm (`chat_type: GROUP`) từ user không phải bot. Nhóm mới tạo thư mục `<project>/ZaloBot_<chat_id>`. Mọi user gửi tin được ghi vào danh sách; chỉ user được chọn có prompt được chạy, các user khác bỏ qua. Conversation của nhóm được ghi khi lượt đầu tiên kết thúc. Lượt chạy trong lúc nhóm đang bận: tin mới bị từ chối bằng thông báo trong nhóm. Kết quả gửi lại nhóm qua `sendMessage` với `parse_mode: html` (xem `zalobot/html.rs`; markdown của agent được đổi sang thẻ `b`/`i`/`h4`/`div`, không dùng màu và code/`a`/`br`), tách thành nhiều tin khi dài hơn 1900 ký tự.
+
+## 23. Bàn giao khi đổi provider trong cùng conversation
+
+Khi model được chọn khác provider với conversation đang mở (Claude ↔ agy), app gửi lượt qua `POST /api/chat/handoff` thay vì `chat/send`. Cùng provider thì vẫn dùng `chat/send` (đổi model theo từng lượt).
+
+- `POST /api/chat/handoff` `{conversationId, prompt, projectPath, model, agentName, images, clientMessageId}` → `{ok, conversationId, projectPath, source, error}`. `conversationId` trả về là conversation đích; app chuyển sang đó (như lượt tạo conversation mới). Lỗi trả HTTP 400 với `error` tiếng Việt.
+- Lần đầu sang provider đó: tạo conversation đích, prompt kèm ngữ cảnh của conversation nguồn (`build_handoff_prompt`, lược theo ngân sách, có link trang chi tiết).
+- Các lần sau: tiếp tục đúng conversation đích đã liên kết, chỉ kèm các bước mới của nguồn kể từ mốc `src_synced_step` (`build_delta_prompt`).
+- Liên kết lưu trong bảng `local_handoffs(src_conversation_id, target_provider, target_conversation_id, src_synced_step)`. Mỗi lần bàn giao tạo hai dòng (nguồn → đích và đích → nguồn); mỗi chiều có mốc riêng.
+- Chờ conversation đích: lượt được gắn mã `handoff:<mã app>`; `TurnCtx::register` báo conversation id khi lộ ra (`chat::handoff::on_conversation_known`), tối đa 60 giây.
+
+Đã kiểm chứng (2026-12-18, máy thật): Claude → agy tạo conversation mới, lịch sử đích chỉ có prompt gốc (ngữ cảnh đã lọc) và câu trả lời; agy → Claude đi vào conversation Claude đã liên kết; hai dòng liên kết đều được ghi đúng mốc.
+
+### 23.1. Chuỗi conversation (thread): chỉ hiện root, lượt tiếp diễn bên trong
+
+Bàn giao tạo một **chuỗi** trên bảng `conversation_threads(conversation_id, thread_id, provider, is_active, created_at)`:
+
+- **Root** (`conversation_id == thread_id`) là conversation người dùng mở khi bắt đầu. Đây là conversation duy nhất hiện trong danh sách; các thành viên khác bị ẩn khỏi `GET /api/sessions`, `sessions:list` và `session:update` của chính chúng.
+- **Thành viên đang hoạt động** (`is_active`) là conversation nhận lượt gửi tiếp theo. Liên kết bàn giao gần nhất quyết định thành viên này (`updated_at`, hòa thì `src_synced_step` lớn hơn thắng).
+- Mọi lượt gửi tới conversation thuộc chuỗi (`chat/send`, `chat:send`, lịch hẹn giờ, gửi lại khi bị giới hạn) đi qua `handoff::send_routed`:
+  - Cùng provider với thành viên đang hoạt động: gửi thẳng vào thành viên đó.
+  - Khác provider: bàn giao từ thành viên đang hoạt động sang thành viên của provider mới (tái dùng liên kết có sẵn, chỉ kèm delta), rồi đặt thành viên mới làm đang hoạt động.
+  - Response luôn trả `conversationId` là **root** và `source` là provider của root, nên giao diện không đổi conversation.
+- **Chi tiết root** (`GET /api/session`, `session:update`, `fileschange`) gộp steps của mọi thành viên theo `createdAt`. Lượt đang chạy trên thành viên được phát dưới id của root (`chat:stream`, `streams:update`, `activeStreams`), nên nút Dừng gửi id root vẫn dừng đúng lượt (`stop_chat_turn` dừng mọi thành viên của chuỗi).
+- **Dựng chuỗi cũ**: khi bảng `conversation_threads` còn trống, lúc khởi động (`chat::thread::backfill`) các cặp `local_handoffs` được gom thành chuỗi. Root là conversation tạo sớm nhất; thành viên đang hoạt động theo liên kết gần nhất.
+
+Giới hạn:
+- Phân trang lịch sử (`/api/session/steps`, `before_step`) và chia sẻ (`/api/session/share`) vẫn chỉ đọc steps của root; lịch sử của thành viên không tải thêm khi cuộn lên. Chi tiết gộp chỉ có phần đuôi của mỗi thành viên (150 bước).
+- Hàng đợi tin nhắn (`steer`/`followUp`) và tin của máy phụ chưa đi qua chuỗi.
+- Tệp thay đổi, token và lanes của root chỉ tính theo root, không cộng thành viên.
 
 ## Ghi chú
 

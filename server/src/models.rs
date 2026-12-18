@@ -24,7 +24,7 @@ pub struct ProjectWorkspace {
     pub mount_live: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatTurnStreamState {
     pub conversation_id: String,
@@ -97,7 +97,7 @@ pub struct ToolCallInfo {
     pub result_brief: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentStep {
     pub step_index: usize,

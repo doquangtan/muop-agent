@@ -6,7 +6,7 @@
 //! Nếu conversation đang có lượt chạy, lịch chờ và thử lại sau `BUSY_RECHECK` (không gửi chồng lượt).
 //! Mọi thay đổi phát `schedule:update`; kết quả lúc gửi phát `schedule:result`.
 
-use crate::chat::{self, AppState};
+use crate::chat::AppState;
 use crate::infra::store;
 use crate::models::{ChatSendRequest, ScheduleSendRequest, ScheduledSendDto};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -144,7 +144,7 @@ async fn fire(state: AppState, dto: ScheduledSendDto) {
         remote_project: None,
         client_message_id: None,
     };
-    let res = chat::start_chat_turn(state.clone(), req).await;
+    let res = super::handoff::send_routed(state.clone(), req).await;
     state.broadcast_session_update(&res.conversation_id);
     if let Some(ns) = state.io.of("/") {
         let _ = ns.emit(

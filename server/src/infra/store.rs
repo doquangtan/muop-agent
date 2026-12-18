@@ -207,7 +207,60 @@ fn open() -> Option<Connection> {
              PRIMARY KEY (local_conversation_id, peer_url, peer_source)
          );
          CREATE INDEX IF NOT EXISTS idx_bridge_cont_peer
-             ON bridge_continuations (peer_conversation_id);",
+             ON bridge_continuations (peer_conversation_id);
+         CREATE TABLE IF NOT EXISTS zalo_groups (
+             chat_id TEXT PRIMARY KEY,
+             title TEXT NOT NULL DEFAULT '',
+             folder_path TEXT NOT NULL DEFAULT '',
+             conversation_id TEXT NOT NULL DEFAULT '',
+             selected_user_id TEXT NOT NULL DEFAULT '',
+             created_at TEXT NOT NULL,
+             updated_at TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS local_handoffs (
+             src_conversation_id TEXT NOT NULL,
+             target_provider TEXT NOT NULL,
+             target_conversation_id TEXT NOT NULL,
+             src_synced_step INTEGER NOT NULL DEFAULT -1,
+             created_at TEXT NOT NULL,
+             updated_at TEXT NOT NULL,
+             PRIMARY KEY (src_conversation_id, target_provider)
+         );
+         CREATE TABLE IF NOT EXISTS conversation_threads (
+             conversation_id TEXT PRIMARY KEY,
+             thread_id TEXT NOT NULL,
+             provider TEXT NOT NULL,
+             is_active INTEGER NOT NULL DEFAULT 0,
+             created_at TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_conversation_threads_thread ON conversation_threads (thread_id);
+         CREATE TABLE IF NOT EXISTS zalo_webhook_events (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             received_at TEXT NOT NULL,
+             authorized INTEGER NOT NULL,
+             event_name TEXT NOT NULL,
+             chat_id TEXT NOT NULL,
+             from_id TEXT NOT NULL,
+             outcome TEXT NOT NULL,
+             payload_json TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS zalo_pending_replies (
+             client_id TEXT PRIMARY KEY,
+             chat_id TEXT NOT NULL,
+             project TEXT NOT NULL DEFAULT '',
+             footer TEXT NOT NULL DEFAULT '',
+             conversation_id TEXT NOT NULL DEFAULT '',
+             created_at TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_zalo_pending_conversation ON zalo_pending_replies (conversation_id);
+         CREATE TABLE IF NOT EXISTS zalo_group_users (
+             chat_id TEXT NOT NULL,
+             user_id TEXT NOT NULL,
+             display_name TEXT NOT NULL DEFAULT '',
+             message_count INTEGER NOT NULL DEFAULT 0,
+             last_seen TEXT NOT NULL,
+             PRIMARY KEY (chat_id, user_id)
+         );",
     )
     .ok()?;
     migrate_schema(&conn);
@@ -221,6 +274,19 @@ fn open() -> Option<Connection> {
 /// Nâng cấp bảng đã tồn tại từ phiên bản cũ: `CREATE TABLE IF NOT EXISTS` không thêm cột mới vào bảng có sẵn.
 /// Thiếu bước này thì mọi truy vấn dùng cột mới đều lỗi âm thầm (đã gặp với bảng `hidden_*`).
 fn migrate_schema(conn: &Connection) {
+    add_missing_columns(
+        conn,
+        "zalo_groups",
+        &[
+            ("chat_type", "TEXT NOT NULL DEFAULT 'GROUP'"),
+            ("project_dir", "TEXT NOT NULL DEFAULT ''"),
+            ("project_list", "TEXT NOT NULL DEFAULT '[]'"),
+            ("last_list_kind", "TEXT NOT NULL DEFAULT ''"),
+            ("conversation_list", "TEXT NOT NULL DEFAULT '[]'"),
+            ("model_list", "TEXT NOT NULL DEFAULT '[]'"),
+            ("list_page", "INTEGER NOT NULL DEFAULT 1"),
+        ],
+    );
     add_missing_columns(
         conn,
         "hidden_conversations",
@@ -1684,6 +1750,19 @@ pub(crate) fn claim_client_message_on(
     Ok(n == 1)
 }
 
+/// Mã tin nhắn đã được đăng ký (lượt đã nhận, kể cả khi conversation chưa có id)
+pub fn client_message_claimed(client_id: &str) -> bool {
+    with_db(|c| {
+        c.query_row(
+            "SELECT 1 FROM chat_client_messages WHERE client_id = ?1",
+            params![client_id],
+            |_| Ok(()),
+        )
+        .ok()
+    })
+    .is_some()
+}
+
 /// Gán conversation cho mã đã đăng ký (lượt mới chưa có conversation lúc đăng ký)
 pub fn set_client_message_conversation(client_id: &str, conversation_id: &str) {
     with_db(|c| {
@@ -2035,4 +2114,645 @@ mod migration_tests {
         )
         .unwrap();
     }
+}
+
+/// Nhóm Zalo đã gặp qua webhook: thư mục `ZaloBot_<chat_id>` và conversation gắn với nhóm
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZaloGroupRow {
+    pub chat_id: String,
+    /// `PRIVATE` (chat riêng) hoặc `GROUP`
+    pub chat_type: String,
+    /// Thư mục project đã chọn bằng `/select` (đường dẫn tuyệt đối); rỗng = thư mục `ZaloBot_<id>`
+    pub project_dir: String,
+    /// Danh sách project (JSON mảng tên) của lần `/start` gần nhất, dùng cho `/select <số>`
+    pub project_list: String,
+    /// Loại danh sách gần nhất: `project` (`/start`), `conversation` (`/list`) hoặc rỗng.
+    /// Quyết định `/select <số>` chọn project hay conversation.
+    pub last_list_kind: String,
+    /// Danh sách conversation (JSON mảng `{id, title}`) của lần `/list` gần nhất
+    pub conversation_list: String,
+    /// Danh sách model (JSON mảng `{id, label}`) của lần `/model` gần nhất, dùng cho `/s <số>`
+    pub model_list: String,
+    /// Trang đang hiện của danh sách gần nhất (từ 1), đổi bằng `/next` và `/prev`
+    pub list_page: i64,
+    pub title: String,
+    pub folder_path: String,
+    /// Rỗng tới khi có lượt đầu tiên (conversation được tạo khi chạy prompt)
+    pub conversation_id: String,
+    /// User được chọn để prompt đi vào agent; rỗng nếu chưa chọn
+    pub selected_user_id: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Thành viên đã gửi tin trong nhóm Zalo (để chọn user nhận xử lý)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZaloGroupUserRow {
+    pub chat_id: String,
+    pub user_id: String,
+    pub display_name: String,
+    pub message_count: i64,
+    pub last_seen: String,
+}
+
+fn zalo_group_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ZaloGroupRow> {
+    Ok(ZaloGroupRow {
+        chat_id: r.get(0)?,
+        title: r.get(1)?,
+        folder_path: r.get(2)?,
+        conversation_id: r.get(3)?,
+        selected_user_id: r.get(4)?,
+        created_at: r.get(5)?,
+        updated_at: r.get(6)?,
+        chat_type: r.get(7)?,
+        project_dir: r.get(8)?,
+        project_list: r.get(9)?,
+        last_list_kind: r.get(10)?,
+        conversation_list: r.get(11)?,
+        model_list: r.get(12)?,
+        list_page: r.get(13)?,
+    })
+}
+
+const ZALO_GROUP_COLUMNS: &str =
+    "chat_id, title, folder_path, conversation_id, selected_user_id, created_at, updated_at, chat_type, project_dir, project_list, last_list_kind, conversation_list, model_list, list_page";
+
+/// Tạo dòng nhóm nếu chưa có và cập nhật tên nhóm. `true` nếu nhóm mới.
+pub fn zalo_group_ensure(chat_id: &str, chat_type: &str, title: &str, folder_path: &str) -> bool {
+    let now = chrono::Utc::now().to_rfc3339();
+    with_db(|c| {
+        let n = c
+            .execute(
+                "INSERT OR IGNORE INTO zalo_groups
+                     (chat_id, title, folder_path, conversation_id, selected_user_id, created_at, updated_at, chat_type)
+                 VALUES (?1, ?2, ?3, '', '', ?4, ?4, ?5)",
+                params![chat_id, title, folder_path, now, chat_type],
+            )
+            .ok()?;
+        if !title.is_empty() {
+            c.execute(
+                "UPDATE zalo_groups SET title = ?2, updated_at = ?3 WHERE chat_id = ?1 AND title != ?2",
+                params![chat_id, title, now],
+            )
+            .ok()?;
+        }
+        Some(n == 1)
+    })
+    .unwrap_or(false)
+}
+
+pub fn zalo_group_get(chat_id: &str) -> Option<ZaloGroupRow> {
+    with_db(|c| {
+        c.query_row(
+            &format!("SELECT {ZALO_GROUP_COLUMNS} FROM zalo_groups WHERE chat_id = ?1"),
+            params![chat_id],
+            zalo_group_from_row,
+        )
+        .ok()
+    })
+}
+
+pub fn zalo_groups_list() -> Vec<ZaloGroupRow> {
+    with_db(|c| {
+        let mut stmt = c
+            .prepare(&format!(
+                "SELECT {ZALO_GROUP_COLUMNS} FROM zalo_groups ORDER BY updated_at DESC"
+            ))
+            .ok()?;
+        let rows = stmt
+            .query_map([], zalo_group_from_row)
+            .ok()?
+            .filter_map(Result::ok)
+            .collect();
+        Some(rows)
+    })
+    .unwrap_or_default()
+}
+
+/// Gắn conversation với nhóm (sau lượt đầu tiên)
+pub fn zalo_group_set_conversation(chat_id: &str, conversation_id: &str) -> bool {
+    with_db(|c| {
+        c.execute(
+            "UPDATE zalo_groups SET conversation_id = ?2, updated_at = ?3 WHERE chat_id = ?1",
+            params![chat_id, conversation_id, chrono::Utc::now().to_rfc3339()],
+        )
+        .ok()
+    })
+    .is_some_and(|n| n == 1)
+}
+
+/// Đặt user nhận xử lý prompt của nhóm (chuỗi rỗng = bỏ chọn)
+pub fn zalo_group_set_selected(chat_id: &str, user_id: &str) -> bool {
+    with_db(|c| {
+        c.execute(
+            "UPDATE zalo_groups SET selected_user_id = ?2, updated_at = ?3 WHERE chat_id = ?1",
+            params![chat_id, user_id, chrono::Utc::now().to_rfc3339()],
+        )
+        .ok()
+    })
+    .is_some_and(|n| n == 1)
+}
+
+/// Ghi nhận một user đã gửi tin trong nhóm (tăng số tin, cập nhật tên hiển thị)
+pub fn zalo_group_user_seen(chat_id: &str, user_id: &str, display_name: &str) -> bool {
+    let now = chrono::Utc::now().to_rfc3339();
+    with_db(|c| {
+        c.execute(
+            "INSERT INTO zalo_group_users (chat_id, user_id, display_name, message_count, last_seen)
+             VALUES (?1, ?2, ?3, 1, ?4)
+             ON CONFLICT (chat_id, user_id) DO UPDATE SET
+                 display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE display_name END,
+                 message_count = message_count + 1,
+                 last_seen = excluded.last_seen",
+            params![chat_id, user_id, display_name, now],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+/// Thành viên đã gửi tin của nhóm, người gửi gần nhất đứng đầu
+pub fn zalo_group_users(chat_id: &str) -> Vec<ZaloGroupUserRow> {
+    with_db(|c| {
+        let mut stmt = c
+            .prepare(
+                "SELECT chat_id, user_id, display_name, message_count, last_seen
+                 FROM zalo_group_users WHERE chat_id = ?1 ORDER BY last_seen DESC",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map(params![chat_id], |r| {
+                Ok(ZaloGroupUserRow {
+                    chat_id: r.get(0)?,
+                    user_id: r.get(1)?,
+                    display_name: r.get(2)?,
+                    message_count: r.get(3)?,
+                    last_seen: r.get(4)?,
+                })
+            })
+            .ok()?
+            .filter_map(Result::ok)
+            .collect();
+        Some(rows)
+    })
+    .unwrap_or_default()
+}
+
+/// Liên kết chuyển provider trong cùng máy: conversation nguồn + provider đích → conversation đích.
+/// `src_synced_step` là bước cuối của conversation nguồn đã gửi sang đích (lượt sau chỉ gửi phần mới).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalHandoffRow {
+    pub src_conversation_id: String,
+    pub target_provider: String,
+    pub target_conversation_id: String,
+    pub src_synced_step: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Thành viên của một chuỗi conversation (`conversation_threads`). Chuỗi gồm một conversation hiển thị
+/// (root, `conversation_id == thread_id`) và các conversation tiếp diễn trên provider khác. Mỗi chuỗi có
+/// đúng một thành viên `is_active`: conversation nhận lượt gửi tiếp theo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadMemberRow {
+    pub conversation_id: String,
+    pub thread_id: String,
+    /// `claude-cli` hoặc `agy`
+    pub provider: String,
+    pub is_active: bool,
+    pub created_at: String,
+}
+
+const THREAD_COLUMNS: &str = "conversation_id, thread_id, provider, is_active, created_at";
+
+fn thread_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadMemberRow> {
+    Ok(ThreadMemberRow {
+        conversation_id: r.get(0)?,
+        thread_id: r.get(1)?,
+        provider: r.get(2)?,
+        is_active: r.get::<_, i64>(3)? != 0,
+        created_at: r.get(4)?,
+    })
+}
+
+/// Dòng thành viên của `conversation_id` (kể cả khi nó là root). `None` nếu không thuộc chuỗi nào.
+pub fn thread_member(conversation_id: &str) -> Option<ThreadMemberRow> {
+    with_db(|c| {
+        c.query_row(
+            &format!("SELECT {THREAD_COLUMNS} FROM conversation_threads WHERE conversation_id = ?1"),
+            params![conversation_id],
+            thread_from_row,
+        )
+        .ok()
+    })
+}
+
+/// Mọi thành viên của chuỗi có root `thread_id` (gồm root), cũ trước
+pub fn thread_members(thread_id: &str) -> Vec<ThreadMemberRow> {
+    with_db(|c| {
+        let mut stmt = c
+            .prepare(&format!(
+                "SELECT {THREAD_COLUMNS} FROM conversation_threads WHERE thread_id = ?1 ORDER BY created_at"
+            ))
+            .ok()?;
+        let rows = stmt.query_map(params![thread_id], thread_from_row).ok()?;
+        Some(rows.filter_map(|r| r.ok()).collect())
+    })
+    .unwrap_or_default()
+}
+
+/// Bản đồ thành viên không phải root → root của chuỗi (dùng để ẩn thành viên khỏi danh sách)
+pub fn thread_member_roots() -> HashMap<String, String> {
+    with_db(|c| {
+        let mut stmt = c
+            .prepare("SELECT conversation_id, thread_id FROM conversation_threads WHERE conversation_id != thread_id")
+            .ok()?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .ok()?;
+        Some(rows.filter_map(|r| r.ok()).collect())
+    })
+    .unwrap_or_default()
+}
+
+/// Thêm hoặc cập nhật thành viên chuỗi (không đổi trạng thái đang hoạt động)
+pub fn thread_upsert_member(row: &ThreadMemberRow) -> bool {
+    with_db(|c| {
+        c.execute(
+            "INSERT INTO conversation_threads (conversation_id, thread_id, provider, is_active, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (conversation_id) DO UPDATE SET
+                 thread_id = excluded.thread_id,
+                 provider = excluded.provider",
+            params![
+                row.conversation_id,
+                row.thread_id,
+                row.provider,
+                row.is_active as i64,
+                row.created_at,
+            ],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+/// Đặt `conversation_id` là thành viên đang hoạt động của chuỗi; các thành viên khác về không hoạt động
+pub fn thread_set_active(thread_id: &str, conversation_id: &str) -> bool {
+    with_db(|c| {
+        c.execute(
+            "UPDATE conversation_threads SET is_active = (conversation_id = ?2) WHERE thread_id = ?1",
+            params![thread_id, conversation_id],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+/// Số thành viên chuỗi đã ghi (0 khi chưa có chuỗi nào, để biết cần backfill)
+pub fn thread_count() -> i64 {
+    with_db(|c| {
+        c.query_row("SELECT COUNT(*) FROM conversation_threads", [], |r| r.get(0))
+            .ok()
+    })
+    .unwrap_or(0)
+}
+
+/// Mọi liên kết bàn giao (để backfill chuỗi khi khởi động)
+pub fn all_local_handoffs() -> Vec<LocalHandoffRow> {
+    with_db(|c| {
+        let mut stmt = c
+            .prepare(
+                "SELECT src_conversation_id, target_provider, target_conversation_id, src_synced_step,
+                        created_at, updated_at FROM local_handoffs",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(LocalHandoffRow {
+                    src_conversation_id: r.get(0)?,
+                    target_provider: r.get(1)?,
+                    target_conversation_id: r.get(2)?,
+                    src_synced_step: r.get(3)?,
+                    created_at: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            })
+            .ok()?;
+        Some(rows.filter_map(|r| r.ok()).collect())
+    })
+    .unwrap_or_default()
+}
+
+/// Lượt Zalo đang chờ trả lời: lưu trong DB để lượt được nhận lại sau khi server khởi động lại vẫn gửi
+/// được câu trả lời vào đúng nhóm (`zalobot::reply::on_recovered_turn_finished`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZaloPendingReply {
+    pub client_id: String,
+    pub chat_id: String,
+    pub project: String,
+    pub footer: String,
+    pub conversation_id: String,
+}
+
+/// Ghi lượt Zalo đang chờ (khi lượt bắt đầu, trước khi biết conversation)
+pub fn zalo_pending_upsert(client_id: &str, chat_id: &str, project: &str, footer: &str) -> bool {
+    with_db(|c| {
+        c.execute(
+            "INSERT OR REPLACE INTO zalo_pending_replies
+                (client_id, chat_id, project, footer, conversation_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, '', ?5)",
+            params![client_id, chat_id, project, footer, chrono::Utc::now().to_rfc3339()],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+/// Gắn conversation cho lượt Zalo đang chờ khi lượt đã biết conversation của nó
+pub fn zalo_pending_set_conversation(client_id: &str, conversation_id: &str) -> bool {
+    with_db(|c| {
+        c.execute(
+            "UPDATE zalo_pending_replies SET conversation_id = ?2 WHERE client_id = ?1",
+            params![client_id, conversation_id],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+/// Lấy và xóa lượt Zalo đang chờ của một conversation (`None` nếu conversation không phải lượt Zalo)
+pub fn zalo_pending_take_by_conversation(conversation_id: &str) -> Option<ZaloPendingReply> {
+    with_db(|c| {
+        let row = c
+            .query_row(
+                "SELECT client_id, chat_id, project, footer, conversation_id
+                 FROM zalo_pending_replies WHERE conversation_id = ?1 LIMIT 1",
+                params![conversation_id],
+                |r| {
+                    Ok(ZaloPendingReply {
+                        client_id: r.get(0)?,
+                        chat_id: r.get(1)?,
+                        project: r.get(2)?,
+                        footer: r.get(3)?,
+                        conversation_id: r.get(4)?,
+                    })
+                },
+            )
+            .ok()?;
+        c.execute(
+            "DELETE FROM zalo_pending_replies WHERE client_id = ?1",
+            params![row.client_id],
+        )
+        .ok()?;
+        Some(row)
+    })
+}
+
+/// Xóa lượt Zalo đang chờ theo mã tin nhắn (khi lượt đã được trả lời hoặc lỗi)
+pub fn zalo_pending_delete(client_id: &str) -> bool {
+    with_db(|c| {
+        c.execute(
+            "DELETE FROM zalo_pending_replies WHERE client_id = ?1",
+            params![client_id],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+pub fn get_local_handoff(
+    src_conversation_id: &str,
+    target_provider: &str,
+) -> Option<LocalHandoffRow> {
+    with_db(|c| {
+        c.query_row(
+            "SELECT src_conversation_id, target_provider, target_conversation_id, src_synced_step,
+                    created_at, updated_at
+             FROM local_handoffs WHERE src_conversation_id = ?1 AND target_provider = ?2",
+            params![src_conversation_id, target_provider],
+            |r| {
+                Ok(LocalHandoffRow {
+                    src_conversation_id: r.get(0)?,
+                    target_provider: r.get(1)?,
+                    target_conversation_id: r.get(2)?,
+                    src_synced_step: r.get(3)?,
+                    created_at: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            },
+        )
+        .ok()
+    })
+}
+
+/// Ghi (hoặc cập nhật) một liên kết chuyển provider. Giữ nguyên `created_at` khi đã có.
+pub fn upsert_local_handoff(row: &LocalHandoffRow) -> bool {
+    with_db(|c| {
+        c.execute(
+            "INSERT INTO local_handoffs
+                 (src_conversation_id, target_provider, target_conversation_id, src_synced_step, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (src_conversation_id, target_provider) DO UPDATE SET
+                 target_conversation_id = excluded.target_conversation_id,
+                 src_synced_step = excluded.src_synced_step,
+                 updated_at = excluded.updated_at",
+            params![
+                row.src_conversation_id,
+                row.target_provider,
+                row.target_conversation_id,
+                row.src_synced_step,
+                row.created_at,
+                row.updated_at,
+            ],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+/// Số sự kiện webhook Zalo giữ lại trong DB (cũ hơn bị xóa khi có sự kiện mới)
+const ZALO_EVENT_KEEP: i64 = 5000;
+/// Giới hạn kích thước payload lưu (byte); payload lớn hơn được cắt và ghi chú
+const ZALO_EVENT_PAYLOAD_MAX: usize = 64 * 1024;
+
+/// Một sự kiện webhook Zalo đã nhận (mọi request tới endpoint, kể cả bị từ chối)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZaloEventRow {
+    pub id: i64,
+    pub received_at: String,
+    pub authorized: bool,
+    pub event_name: String,
+    pub chat_id: String,
+    pub from_id: String,
+    pub outcome: String,
+    pub payload_json: String,
+}
+
+/// Lưu một sự kiện webhook trước khi xử lý; trả về id để cập nhật kết quả sau này.
+pub fn insert_zalo_event(
+    authorized: bool,
+    event_name: &str,
+    chat_id: &str,
+    from_id: &str,
+    outcome: &str,
+    payload_json: &str,
+) -> Option<i64> {
+    let payload = if payload_json.len() > ZALO_EVENT_PAYLOAD_MAX {
+        let mut cut = ZALO_EVENT_PAYLOAD_MAX;
+        while !payload_json.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!(
+            "{}…[đã cắt, gốc {} byte]",
+            &payload_json[..cut],
+            payload_json.len()
+        )
+    } else {
+        payload_json.to_string()
+    };
+    with_db(|c| {
+        c.execute(
+            "INSERT INTO zalo_webhook_events
+                 (received_at, authorized, event_name, chat_id, from_id, outcome, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                chrono::Utc::now().to_rfc3339(),
+                authorized as i64,
+                event_name,
+                chat_id,
+                from_id,
+                outcome,
+                payload
+            ],
+        )
+        .ok()?;
+        let id = c.last_insert_rowid();
+        c.execute(
+            "DELETE FROM zalo_webhook_events WHERE id <= ?1",
+            params![id - ZALO_EVENT_KEEP],
+        )
+        .ok()?;
+        Some(id)
+    })
+}
+
+/// Cập nhật kết quả xử lý của một sự kiện (ví dụ `started`, `busy`, `error:...`)
+pub fn set_zalo_event_outcome(id: i64, outcome: &str) {
+    with_db(|c| {
+        c.execute(
+            "UPDATE zalo_webhook_events SET outcome = ?2 WHERE id = ?1",
+            params![id, outcome],
+        )
+        .ok()
+    });
+}
+
+/// Sự kiện mới nhất trước, tối đa `limit`
+pub fn list_zalo_events(limit: i64) -> Vec<ZaloEventRow> {
+    with_db(|c| {
+        let mut stmt = c
+            .prepare(
+                "SELECT id, received_at, authorized, event_name, chat_id, from_id, outcome, payload_json
+                 FROM zalo_webhook_events ORDER BY id DESC LIMIT ?1",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map(params![limit], |r| {
+                Ok(ZaloEventRow {
+                    id: r.get(0)?,
+                    received_at: r.get(1)?,
+                    authorized: r.get::<_, i64>(2)? != 0,
+                    event_name: r.get(3)?,
+                    chat_id: r.get(4)?,
+                    from_id: r.get(5)?,
+                    outcome: r.get(6)?,
+                    payload_json: r.get(7)?,
+                })
+            })
+            .ok()?
+            .filter_map(Result::ok)
+            .collect();
+        Some(rows)
+    })
+    .unwrap_or_default()
+}
+
+/// Chọn thư mục project cho chat riêng. Đổi sang thư mục khác thì cuộc trò chuyện hiện tại được reset
+/// (conversation mới sẽ bắt đầu trong thư mục mới). Chọn lại đúng thư mục đó thì giữ nguyên conversation.
+pub fn zalo_group_set_project_dir(chat_id: &str, project_dir: &str) -> bool {
+    with_db(|c| {
+        c.execute(
+            "UPDATE zalo_groups
+             SET conversation_id = CASE WHEN project_dir = ?2 THEN conversation_id ELSE '' END,
+                 project_dir = ?2,
+                 updated_at = ?3
+             WHERE chat_id = ?1",
+            params![chat_id, project_dir, chrono::Utc::now().to_rfc3339()],
+        )
+        .ok()
+    })
+    .is_some_and(|n| n == 1)
+}
+
+/// Lưu danh sách project (JSON mảng tên) của lần `/start` gần nhất; từ đó `/select <số>` chọn project
+pub fn zalo_group_set_project_list(chat_id: &str, project_list_json: &str) -> bool {
+    with_db(|c| {
+        c.execute(
+            "UPDATE zalo_groups SET project_list = ?2, last_list_kind = 'project', list_page = 1 WHERE chat_id = ?1",
+            params![chat_id, project_list_json],
+        )
+        .ok()
+    })
+    .is_some_and(|n| n == 1)
+}
+
+/// Lưu danh sách conversation (JSON mảng `{id, title}`) của lần `/list` gần nhất;
+/// từ đó `/select <số>` chọn conversation
+pub fn zalo_group_set_conversation_list(chat_id: &str, conversation_list_json: &str) -> bool {
+    with_db(|c| {
+        c.execute(
+            "UPDATE zalo_groups SET conversation_list = ?2, last_list_kind = 'conversation', list_page = 1 WHERE chat_id = ?1",
+            params![chat_id, conversation_list_json],
+        )
+        .ok()
+    })
+    .is_some_and(|n| n == 1)
+}
+
+/// Lưu danh sách model (JSON mảng `{id, label}`) và loại của nó (`model` là nhóm model,
+/// `model_effort` là mức suy nghĩ của một nhóm); từ đó `/s <số>` chọn theo loại đó
+pub fn zalo_group_set_model_list(chat_id: &str, model_list_json: &str, kind: &str) -> bool {
+    with_db(|c| {
+        c.execute(
+            "UPDATE zalo_groups SET model_list = ?2, last_list_kind = ?3, list_page = 1 WHERE chat_id = ?1",
+            params![chat_id, model_list_json, kind],
+        )
+        .ok()
+    })
+    .is_some_and(|n| n == 1)
+}
+
+/// Đặt trang đang hiện của danh sách gần nhất (từ 1)
+pub fn zalo_group_set_list_page(chat_id: &str, page: i64) -> bool {
+    with_db(|c| {
+        c.execute(
+            "UPDATE zalo_groups SET list_page = ?2 WHERE chat_id = ?1",
+            params![chat_id, page],
+        )
+        .ok()
+    })
+    .is_some_and(|n| n == 1)
+}
+
+/// Đánh dấu danh sách gần nhất là project (sau khi chọn project bằng tên, số sẽ hiểu theo `/start`)
+pub fn zalo_group_set_list_kind_project(chat_id: &str) -> bool {
+    with_db(|c| {
+        c.execute(
+            "UPDATE zalo_groups SET last_list_kind = 'project' WHERE chat_id = ?1",
+            params![chat_id],
+        )
+        .ok()
+    })
+    .is_some_and(|n| n == 1)
 }

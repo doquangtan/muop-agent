@@ -271,34 +271,24 @@ fn mime_for_path(path: &std::path::Path) -> &'static str {
     }
 }
 
-/// Ảnh được phép đọc qua `?path=`: phải có đuôi ảnh và nằm dưới một trong các thư mục gốc `roots`.
-/// Các thư mục gốc là: ảnh đính kèm đã lưu, thư mục project đang cấu hình, và thư mục điểm mount.
-/// Agent đọc ảnh bằng tool (`read_file` của agy, `Read` của Claude), nên ảnh được lấy từ tham số đường
-/// dẫn của tool call. Hàm thuần: `file` và `roots` đã được chuẩn hoá (canonicalize) trước khi gọi.
-pub(crate) fn is_allowed_image_path(file: &std::path::Path, roots: &[&std::path::Path]) -> bool {
-    let image_ext = matches!(
+/// Ảnh được phép đọc qua `?path=`: chỉ cần đuôi ảnh (png, jpg, jpeg, webp).
+/// Không còn giới hạn theo thư mục project hay điểm mount: server chỉ chạy local và người dùng tự
+/// chịu trách nhiệm với mọi đường dẫn. Agent đọc ảnh bằng tool (`read_file` của agy, `Read` của Claude),
+/// nên ảnh được lấy từ tham số đường dẫn của tool call.
+pub(crate) fn is_image_path(file: &std::path::Path) -> bool {
+    matches!(
         file.extension().and_then(|e| e.to_str()),
         Some("png" | "jpg" | "jpeg" | "webp")
-    );
-    image_ext && roots.iter().any(|root| file.starts_with(root))
+    )
 }
 
-/// Đọc ảnh theo đường dẫn tuyệt đối trong các thư mục được phép (xem [`is_allowed_image_path`]).
+/// Đọc ảnh theo đường dẫn tuyệt đối (xem [`is_image_path`]).
 pub fn read_uploaded_image(path: &str) -> Result<(Vec<u8>, &'static str), String> {
     let file = PathBuf::from(path)
         .canonicalize()
         .map_err(|_| "không tìm thấy ảnh".to_string())?;
-    let workspace = crate::setup::workspace_root().and_then(|p| p.canonicalize().ok());
-    let mounts = crate::fsmount::mounts_root()
-        .ok()
-        .and_then(|p| p.canonicalize().ok());
-    let uploads = uploads_dir().canonicalize().ok();
-    // Thư mục brain của agy: agent lưu ảnh chụp màn hình và artifact ở đây, tool call trỏ tới đó
-    let brain = crate::scanner::brain_root().canonicalize().ok();
-    let candidates = [uploads, workspace, mounts, brain];
-    let roots: Vec<&std::path::Path> = candidates.iter().flatten().map(PathBuf::as_path).collect();
-    if !is_allowed_image_path(&file, &roots) {
-        return Err("đường dẫn ảnh không hợp lệ".to_string());
+    if !is_image_path(&file) {
+        return Err("không phải file ảnh (png, jpg, jpeg, webp)".to_string());
     }
     let bytes = std::fs::read(&file).map_err(|e| format!("không đọc được ảnh: {e}"))?;
     Ok((bytes, mime_for_path(&file)))
@@ -542,47 +532,26 @@ mod tests {
 
 #[cfg(test)]
 mod image_path_tests {
-    use super::is_allowed_image_path;
+    use super::is_image_path;
     use std::path::Path;
 
-    const UPLOADS: &str = "/h/.local/share/muop-agent/uploads";
-    const WORKSPACE: &str = "/h/Documents/muop-ecosystem/proj";
-    const MOUNTS: &str = "/h/.local/share/muop-agent/mounts";
-    const BRAIN: &str = "/h/.gemini/antigravity/brain";
-
-    fn allowed(file: &str) -> bool {
-        let roots = [
-            Path::new(UPLOADS),
-            Path::new(WORKSPACE),
-            Path::new(MOUNTS),
-            Path::new(BRAIN),
-        ];
-        is_allowed_image_path(Path::new(file), &roots)
+    #[test]
+    fn image_extensions_are_allowed_from_any_directory() {
+        assert!(is_image_path(Path::new("/tmp/muop-zalo-img/check.png")));
+        assert!(is_image_path(Path::new(
+            "/h/Documents/proj/docs/screen.jpg"
+        )));
+        assert!(is_image_path(Path::new("/mnt/x/icon.webp")));
+        assert!(is_image_path(Path::new(
+            "/h/.gemini/antigravity/brain/c/s5.jpeg"
+        )));
     }
 
     #[test]
-    fn images_under_uploads_workspace_mounts_and_brain_are_allowed() {
-        assert!(allowed(&format!("{UPLOADS}/1-0.png")));
-        assert!(allowed(&format!("{WORKSPACE}/docs/screen.jpg")));
-        assert!(allowed(&format!("{MOUNTS}/abc/lib/icon.webp")));
-        assert!(allowed(&format!("{BRAIN}/cid-1/screenshot5.png")));
-    }
-
-    #[test]
-    fn non_images_and_paths_outside_the_roots_are_refused() {
-        assert!(!allowed(&format!("{WORKSPACE}/notes.txt")));
-        assert!(!allowed(&format!("{WORKSPACE}/.env")));
-        assert!(!allowed(&format!("{BRAIN}/cid-1/transcript.jsonl")));
-        assert!(!allowed("/etc/passwd.png"));
-        // Thư mục có tên bắt đầu giống gốc nhưng không nằm trong gốc
-        assert!(!allowed("/h/Documents/muop-ecosystem/proj2/a.png"));
-    }
-
-    #[test]
-    fn missing_roots_refuse_everything() {
-        assert!(!is_allowed_image_path(
-            Path::new(&format!("{UPLOADS}/1-0.png")),
-            &[]
-        ));
+    fn non_image_extensions_are_refused() {
+        assert!(!is_image_path(Path::new("/h/proj/notes.txt")));
+        assert!(!is_image_path(Path::new("/h/proj/.env")));
+        assert!(!is_image_path(Path::new("/h/brain/c/transcript.jsonl")));
+        assert!(!is_image_path(Path::new("/etc/passwd")));
     }
 }

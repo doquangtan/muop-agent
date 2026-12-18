@@ -9,6 +9,7 @@ import 'package:muop_agent/features/bridge/presentation/bridge_screen.dart';
 import 'package:muop_agent/features/lsp/presentation/lsp_settings_screen.dart';
 import 'package:muop_agent/features/settings/presentation/server_config_section.dart';
 import 'package:muop_agent/features/settings/presentation/workspace_settings_section.dart';
+import 'package:muop_agent/features/zalobot/presentation/zalobot_settings_section.dart';
 
 /// Màn Cài đặt duy nhất: cấu hình máy chủ (đầu tiên), thư mục project, LSP, cầu nối, tài khoản.
 /// Mở bằng nút bánh răng dưới sidebar.
@@ -19,7 +20,7 @@ class SettingsScreen extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final address = ref.watch(serverAddressProvider);
     return DefaultTabController(
-      length: 5,
+      length: 6,
       child: GlassScreenScaffold(
         title: 'Cài đặt',
         bottom: const TabBar(
@@ -32,6 +33,7 @@ class SettingsScreen extends ConsumerWidget {
             Tab(text: 'LSP'),
             Tab(text: 'Cầu nối'),
             Tab(text: 'Tài khoản'),
+            Tab(text: 'Zalo Bot'),
           ],
         ),
         body: TabBarView(
@@ -53,6 +55,10 @@ class SettingsScreen extends ConsumerWidget {
               key: ValueKey('accounts-$address'),
               serverAddress: address,
               embedded: true,
+            ),
+            ZaloBotSettingsSection(
+              key: ValueKey('zalobot-$address'),
+              serverAddress: address,
             ),
           ],
         ),

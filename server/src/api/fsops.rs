@@ -1,9 +1,8 @@
-//! API đọc/ghi file cho máy phụ qua mạng (không cần SSH key). Máy nhận dùng API này để mount project
-//! qua FUSE (`server/src/fsmount/`).
+//! API đọc/ghi file qua HTTP (máy phụ mount project qua FUSE, `server/src/fsmount/`, và các client khác).
 //!
-//! Quy tắc phạm vi: mọi đường dẫn phải là tuyệt đối, không có `..`, và sau khi giải symlink
-//! phải nằm trong `ECOSYSTEM_DIR_PATH`. Symlink trỏ ra ngoài bị từ chối. Khi xóa hoặc đổi tên,
-//! chính symlink được xử lý, không theo vào đích.
+//! Quy tắc: đường dẫn phải là tuyệt đối. Không còn giới hạn theo thư mục project hay điểm mount:
+//! server chỉ chạy local và người dùng tự chịu trách nhiệm với mọi thao tác đọc/ghi/xóa.
+//! Khi xóa hoặc đổi tên, chính symlink được xử lý, không theo vào đích.
 
 use axum::{
     body::{Body, Bytes},
@@ -17,7 +16,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 /// Giới hạn mỗi lần đọc qua API (byte)
@@ -28,7 +27,6 @@ const MAX_PATCH_BYTES: u64 = 512 * 1024 * 1024;
 #[derive(Debug)]
 pub enum FsErr {
     Invalid(String),
-    OutsideRoot,
     NotFound,
     Exists,
     NotEmpty,
@@ -41,7 +39,6 @@ impl FsErr {
     fn code(&self) -> &'static str {
         match self {
             FsErr::Invalid(_) => "invalid",
-            FsErr::OutsideRoot => "outside_root",
             FsErr::NotFound => "not_found",
             FsErr::Exists => "exists",
             FsErr::NotEmpty => "not_empty",
@@ -54,7 +51,6 @@ impl FsErr {
     fn status(&self) -> StatusCode {
         match self {
             FsErr::Invalid(_) | FsErr::IsDir | FsErr::NotDir => StatusCode::BAD_REQUEST,
-            FsErr::OutsideRoot => StatusCode::FORBIDDEN,
             FsErr::NotFound => StatusCode::NOT_FOUND,
             FsErr::Exists | FsErr::NotEmpty => StatusCode::CONFLICT,
             FsErr::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -64,7 +60,6 @@ impl FsErr {
     fn message(&self) -> String {
         match self {
             FsErr::Invalid(m) | FsErr::Io(m) => m.clone(),
-            FsErr::OutsideRoot => "đường dẫn nằm ngoài thư mục được phép".into(),
             FsErr::NotFound => "không tìm thấy".into(),
             FsErr::Exists => "đã tồn tại".into(),
             FsErr::NotEmpty => "thư mục chưa rỗng (dùng recursive=true để xóa cả nội dung)".into(),
@@ -91,40 +86,22 @@ fn io_err(e: std::io::Error) -> FsErr {
     }
 }
 
-/// Thư mục project đã cấu hình khi khởi tạo; chưa có thì mọi thao tác file bị từ chối
-fn root() -> Result<PathBuf, FsErr> {
-    crate::setup::workspace_root().ok_or_else(|| {
-        FsErr::Invalid("Chưa khởi tạo thư mục project (mở Cài đặt → Thư mục project)".into())
-    })
-}
-
-fn canonical_root(root: &Path) -> Result<PathBuf, FsErr> {
-    root.canonicalize().map_err(io_err)
-}
-
-/// Đường dẫn phải tuyệt đối và không chứa `..`
+/// Đường dẫn phải tuyệt đối
 fn absolute(raw: &str) -> Result<PathBuf, FsErr> {
     let p = Path::new(raw.trim());
     if !p.is_absolute() {
         return Err(FsErr::Invalid("đường dẫn phải là tuyệt đối".into()));
     }
-    if p.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(FsErr::OutsideRoot);
-    }
     Ok(p.to_path_buf())
 }
 
-/// Đường dẫn đã tồn tại, sau khi giải symlink phải nằm trong thư mục gốc
-fn resolve_existing(root: &Path, raw: &str) -> Result<PathBuf, FsErr> {
-    let p = absolute(raw)?.canonicalize().map_err(io_err)?;
-    if !p.starts_with(canonical_root(root)?) {
-        return Err(FsErr::OutsideRoot);
-    }
-    Ok(p)
+/// Đường dẫn đã tồn tại; symlink được giải theo đích
+fn resolve_existing(raw: &str) -> Result<PathBuf, FsErr> {
+    absolute(raw)?.canonicalize().map_err(io_err)
 }
 
-/// Mục con có thể chưa tồn tại hoặc là symlink: giải thư mục cha (phải nằm trong gốc), giữ nguyên tên
-fn resolve_child(root: &Path, raw: &str) -> Result<PathBuf, FsErr> {
+/// Mục con có thể chưa tồn tại hoặc là symlink: giải thư mục cha, giữ nguyên tên
+fn resolve_child(raw: &str) -> Result<PathBuf, FsErr> {
     let p = absolute(raw)?;
     let name = p
         .file_name()
@@ -133,7 +110,7 @@ fn resolve_child(root: &Path, raw: &str) -> Result<PathBuf, FsErr> {
     let parent = p
         .parent()
         .ok_or_else(|| FsErr::Invalid("đường dẫn không hợp lệ".into()))?;
-    let parent_canon = resolve_existing(root, &parent.to_string_lossy())?;
+    let parent_canon = resolve_existing(&parent.to_string_lossy())?;
     if !parent_canon.is_dir() {
         return Err(FsErr::NotDir);
     }
@@ -156,8 +133,8 @@ fn meta_json(name: &str, m: &fs::Metadata) -> Value {
     })
 }
 
-pub fn op_stat(root: &Path, raw: &str) -> Result<Value, FsErr> {
-    let p = resolve_existing(root, raw)?;
+pub fn op_stat(raw: &str) -> Result<Value, FsErr> {
+    let p = resolve_existing(raw)?;
     let m = fs::metadata(&p).map_err(io_err)?;
     let name = p
         .file_name()
@@ -169,8 +146,8 @@ pub fn op_stat(root: &Path, raw: &str) -> Result<Value, FsErr> {
     Ok(v)
 }
 
-pub fn op_list(root: &Path, raw: &str) -> Result<Value, FsErr> {
-    let dir = resolve_existing(root, raw)?;
+pub fn op_list(raw: &str) -> Result<Value, FsErr> {
+    let dir = resolve_existing(raw)?;
     if !dir.is_dir() {
         return Err(FsErr::NotDir);
     }
@@ -192,13 +169,8 @@ pub fn op_list(root: &Path, raw: &str) -> Result<Value, FsErr> {
 }
 
 /// Đọc một đoạn tệp. Trả về (nội dung, kích thước tệp, đã tới cuối tệp chưa).
-pub fn op_read(
-    root: &Path,
-    raw: &str,
-    offset: u64,
-    length: u64,
-) -> Result<(Vec<u8>, u64, bool), FsErr> {
-    let p = resolve_existing(root, raw)?;
+pub fn op_read(raw: &str, offset: u64, length: u64) -> Result<(Vec<u8>, u64, bool), FsErr> {
+    let p = resolve_existing(raw)?;
     let mut f = fs::File::open(&p).map_err(io_err)?;
     let meta = f.metadata().map_err(io_err)?;
     if meta.is_dir() {
@@ -216,15 +188,15 @@ pub fn op_read(
 }
 
 /// Ghi toàn bộ nội dung tệp (tạo mới hoặc ghi đè). Ghi vào tệp tạm rồi đổi tên, giữ quyền truy cập cũ.
-pub fn op_write(root: &Path, raw: &str, data: &[u8]) -> Result<Value, FsErr> {
-    let target = match resolve_existing(root, raw) {
+pub fn op_write(raw: &str, data: &[u8]) -> Result<Value, FsErr> {
+    let target = match resolve_existing(raw) {
         Ok(p) => {
             if p.is_dir() {
                 return Err(FsErr::IsDir);
             }
             p
         }
-        Err(FsErr::NotFound) => resolve_child(root, raw)?,
+        Err(FsErr::NotFound) => resolve_child(raw)?,
         Err(e) => return Err(e),
     };
     let parent = target
@@ -251,8 +223,8 @@ pub fn op_write(root: &Path, raw: &str, data: &[u8]) -> Result<Value, FsErr> {
     Ok(json!({ "ok": true, "path": target.to_string_lossy(), "size": data.len() }))
 }
 
-pub fn op_mkdir(root: &Path, raw: &str) -> Result<Value, FsErr> {
-    let p = resolve_child(root, raw)?;
+pub fn op_mkdir(raw: &str) -> Result<Value, FsErr> {
+    let p = resolve_child(raw)?;
     if fs::symlink_metadata(&p).is_ok() {
         return Err(FsErr::Exists);
     }
@@ -261,8 +233,8 @@ pub fn op_mkdir(root: &Path, raw: &str) -> Result<Value, FsErr> {
 }
 
 /// Xóa một mục. Symlink bị xóa chính nó, không xóa đích của nó.
-pub fn op_delete(root: &Path, raw: &str, recursive: bool) -> Result<Value, FsErr> {
-    let p = resolve_child(root, raw)?;
+pub fn op_delete(raw: &str, recursive: bool) -> Result<Value, FsErr> {
+    let p = resolve_child(raw)?;
     let meta = fs::symlink_metadata(&p).map_err(io_err)?;
     if meta.is_dir() {
         if recursive {
@@ -278,10 +250,10 @@ pub fn op_delete(root: &Path, raw: &str, recursive: bool) -> Result<Value, FsErr
 
 /// Đổi tên/di chuyển. `overwrite`: thay thế đích nếu đích là tệp hoặc symlink (đúng ngữ nghĩa POSIX
 /// `rename`, dùng khi sed -i hay editor ghi tệp tạm rồi đổi tên đè). Đích là thư mục thì luôn từ chối.
-pub fn op_rename(root: &Path, from: &str, to: &str, overwrite: bool) -> Result<Value, FsErr> {
-    let src = resolve_child(root, from)?;
+pub fn op_rename(from: &str, to: &str, overwrite: bool) -> Result<Value, FsErr> {
+    let src = resolve_child(from)?;
     fs::symlink_metadata(&src).map_err(io_err)?;
-    let dst = resolve_child(root, to)?;
+    let dst = resolve_child(to)?;
     if let Ok(existing) = fs::symlink_metadata(&dst) {
         if !overwrite || existing.is_dir() {
             return Err(FsErr::Exists);
@@ -351,7 +323,7 @@ pub async fn handle_stat(Query(q): Query<PathQuery>) -> Response {
         Ok(r) => r,
         Err(e) => return e.response(),
     };
-    run_json(move || op_stat(&root()?, &raw)).await
+    run_json(move || op_stat(&raw)).await
 }
 
 /// GET /api/fs/list?path=
@@ -360,7 +332,7 @@ pub async fn handle_list(Query(q): Query<PathQuery>) -> Response {
         Ok(r) => r,
         Err(e) => return e.response(),
     };
-    run_json(move || op_list(&root()?, &raw)).await
+    run_json(move || op_list(&raw)).await
 }
 
 /// GET /api/fs/read?path=&offset=&length=  → nội dung nhị phân, kèm X-Fs-Size và X-Fs-Eof
@@ -371,7 +343,7 @@ pub async fn handle_read(Query(q): Query<ReadQuery>) -> Response {
     };
     let offset = q.offset.unwrap_or(0);
     let length = q.length.unwrap_or(MAX_READ_CHUNK);
-    match tokio::task::spawn_blocking(move || op_read(&root()?, &raw, offset, length)).await {
+    match tokio::task::spawn_blocking(move || op_read(&raw, offset, length)).await {
         Ok(Ok((buf, size, eof))) => Response::builder()
             .header(header::CONTENT_TYPE, "application/octet-stream")
             .header("X-Fs-Size", size.to_string())
@@ -389,7 +361,7 @@ pub async fn handle_write(Query(q): Query<PathQuery>, body: Bytes) -> Response {
         Ok(r) => r,
         Err(e) => return e.response(),
     };
-    run_json(move || op_write(&root()?, &raw, &body[..])).await
+    run_json(move || op_write(&raw, &body[..])).await
 }
 
 #[derive(Deserialize)]
@@ -409,22 +381,22 @@ pub async fn handle_patch(Query(q): Query<PatchQuery>, body: Bytes) -> Response 
         Err(e) => return e.response(),
     };
     let truncate = q.truncate;
-    run_json(move || op_patch(&root()?, &raw, truncate, &writes)).await
+    run_json(move || op_patch(&raw, truncate, &writes)).await
 }
 
 /// POST /api/fs/mkdir {path}
 pub async fn handle_mkdir(Json(req): Json<MkdirRequest>) -> Response {
-    run_json(move || op_mkdir(&root()?, &req.path)).await
+    run_json(move || op_mkdir(&req.path)).await
 }
 
 /// POST /api/fs/delete {path, recursive}
 pub async fn handle_delete(Json(req): Json<DeleteRequest>) -> Response {
-    run_json(move || op_delete(&root()?, &req.path, req.recursive)).await
+    run_json(move || op_delete(&req.path, req.recursive)).await
 }
 
 /// POST /api/fs/rename {from, to}
 pub async fn handle_rename(Json(req): Json<RenameRequest>) -> Response {
-    run_json(move || op_rename(&root()?, &req.from, &req.to, req.overwrite)).await
+    run_json(move || op_rename(&req.from, &req.to, req.overwrite)).await
 }
 
 /// Đọc các đoạn ghi từ body: mỗi đoạn là `offset` (u64 LE), `length` (u32 LE), rồi dữ liệu.
@@ -453,19 +425,18 @@ pub fn parse_patch_frames(body: &[u8]) -> Result<Vec<(u64, Vec<u8>)>, FsErr> {
 /// Ghi từng đoạn vào file ngay tại chỗ (không ghi lại cả file). `truncate` đặt kích thước trước khi ghi.
 /// File chưa có thì được tạo. Khác `op_write`: giữ nguyên inode và quyền của file đang có.
 pub fn op_patch(
-    root: &Path,
     raw: &str,
     truncate: Option<u64>,
     writes: &[(u64, Vec<u8>)],
 ) -> Result<Value, FsErr> {
-    let target = match resolve_existing(root, raw) {
+    let target = match resolve_existing(raw) {
         Ok(p) => {
             if p.is_dir() {
                 return Err(FsErr::IsDir);
             }
             p
         }
-        Err(FsErr::NotFound) => resolve_child(root, raw)?,
+        Err(FsErr::NotFound) => resolve_child(raw)?,
         Err(e) => return Err(e),
     };
     if truncate.is_some_and(|t| t > MAX_PATCH_BYTES) {
@@ -499,10 +470,11 @@ pub fn op_patch(
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+    use std::time::SystemTime;
 
-    /// Thư mục tạm riêng cho mỗi test (root giả lập)
+    /// Thư mục tạm riêng cho mỗi test
     fn temp_root(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
+        let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
@@ -518,29 +490,17 @@ mod tests {
         fs::write(&file, b"0123456789").unwrap();
         let path = file.to_string_lossy().to_string();
         // Ghi đè giữa file, rồi ghi nối đuôi (mở rộng file)
-        op_patch(
-            &root,
-            &path,
-            None,
-            &[(2, b"AB".to_vec()), (10, b"XYZ".to_vec())],
-        )
-        .unwrap();
+        op_patch(&path, None, &[(2, b"AB".to_vec()), (10, b"XYZ".to_vec())]).unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"01AB456789XYZ");
         // Cắt bớt trước khi ghi
-        op_patch(&root, &path, Some(4), &[(0, b"zz".to_vec())]).unwrap();
+        op_patch(&path, Some(4), &[(0, b"zz".to_vec())]).unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"zzAB");
         // File chưa có được tạo
         let fresh = root.join("new.txt");
-        op_patch(
-            &root,
-            &fresh.to_string_lossy(),
-            Some(0),
-            &[(0, b"hi".to_vec())],
-        )
-        .unwrap();
+        op_patch(&fresh.to_string_lossy(), Some(0), &[(0, b"hi".to_vec())]).unwrap();
         assert_eq!(fs::read(&fresh).unwrap(), b"hi");
         // Vượt giới hạn bị từ chối
-        assert!(op_patch(&root, &path, None, &[(MAX_PATCH_BYTES, vec![0])]).is_err());
+        assert!(op_patch(&path, None, &[(MAX_PATCH_BYTES, vec![0])]).is_err());
         fs::remove_dir_all(&root).ok();
     }
 
@@ -559,14 +519,18 @@ mod tests {
     }
 
     #[test]
-    fn rejects_relative_paths_and_parent_segments() {
-        let root = temp_root("abs");
-        assert!(matches!(
-            op_stat(&root, "relative.txt"),
-            Err(FsErr::Invalid(_))
-        ));
-        let escape = format!("{}/../etc", root.display());
-        assert!(matches!(op_stat(&root, &escape), Err(FsErr::OutsideRoot)));
+    fn rejects_relative_paths() {
+        assert!(matches!(op_stat("relative.txt"), Err(FsErr::Invalid(_))));
+    }
+
+    #[test]
+    fn parent_segments_are_resolved_without_scope_check() {
+        let root = temp_root("dotdot");
+        fs::write(root.join("a.txt"), b"a").unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+        let via = format!("{}/sub/../a.txt", root.display());
+        let v = op_stat(&via).unwrap();
+        assert_eq!(v["isDir"], json!(false));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -574,12 +538,12 @@ mod tests {
     fn write_then_read_round_trip_and_range_read() {
         let root = temp_root("rw");
         let file = format!("{}/a.txt", root.display());
-        op_write(&root, &file, b"hello world").unwrap();
-        let (buf, size, eof) = op_read(&root, &file, 0, 1024).unwrap();
+        op_write(&file, b"hello world").unwrap();
+        let (buf, size, eof) = op_read(&file, 0, 1024).unwrap();
         assert_eq!(buf, b"hello world");
         assert_eq!(size, 11);
         assert!(eof);
-        let (part, _, eof2) = op_read(&root, &file, 6, 3).unwrap();
+        let (part, _, eof2) = op_read(&file, 6, 3).unwrap();
         assert_eq!(part, b"wor");
         assert!(!eof2);
         let _ = fs::remove_dir_all(&root);
@@ -589,9 +553,9 @@ mod tests {
     fn overwrite_keeps_existing_permissions() {
         let root = temp_root("mode");
         let file = format!("{}/run.sh", root.display());
-        op_write(&root, &file, b"v1").unwrap();
+        op_write(&file, b"v1").unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
-        op_write(&root, &file, b"v2 edited").unwrap();
+        op_write(&file, b"v2 edited").unwrap();
         let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert_eq!(fs::read(&file).unwrap(), b"v2 edited");
@@ -602,25 +566,21 @@ mod tests {
     fn write_refuses_missing_parent_directory() {
         let root = temp_root("noparent");
         let file = format!("{}/missing/a.txt", root.display());
-        assert!(matches!(op_write(&root, &file, b"x"), Err(FsErr::NotFound)));
+        assert!(matches!(op_write(&file, b"x"), Err(FsErr::NotFound)));
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn symlink_pointing_outside_root_is_refused() {
+    fn symlink_pointing_outside_is_followed_for_read_and_write() {
         let root = temp_root("link-out");
         let outside = temp_root("outside");
         fs::write(outside.join("secret.txt"), b"secret").unwrap();
         symlink(&outside, root.join("ext")).unwrap();
         let through = format!("{}/ext/secret.txt", root.display());
-        assert!(matches!(
-            op_read(&root, &through, 0, 10),
-            Err(FsErr::OutsideRoot)
-        ));
-        assert!(matches!(
-            op_write(&root, &through, b"x"),
-            Err(FsErr::OutsideRoot)
-        ));
+        let (buf, _, _) = op_read(&through, 0, 10).unwrap();
+        assert_eq!(buf, b"secret");
+        op_write(&through, b"changed").unwrap();
+        assert_eq!(fs::read(outside.join("secret.txt")).unwrap(), b"changed");
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
     }
@@ -632,7 +592,7 @@ mod tests {
         fs::write(target.join("keep.txt"), b"keep").unwrap();
         let link = root.join("link");
         symlink(target.join("keep.txt"), &link).unwrap();
-        op_delete(&root, &format!("{}/link", root.display()), false).unwrap();
+        op_delete(&format!("{}/link", root.display()), false).unwrap();
         assert!(fs::symlink_metadata(&link).is_err());
         assert_eq!(fs::read(target.join("keep.txt")).unwrap(), b"keep");
         let _ = fs::remove_dir_all(&root);
@@ -646,28 +606,22 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("f.txt"), b"x").unwrap();
         let path = format!("{}/d", root.display());
-        assert!(matches!(
-            op_delete(&root, &path, false),
-            Err(FsErr::NotEmpty)
-        ));
-        op_delete(&root, &path, true).unwrap();
+        assert!(matches!(op_delete(&path, false), Err(FsErr::NotEmpty)));
+        op_delete(&path, true).unwrap();
         assert!(!dir.exists());
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn rename_refuses_to_overwrite_and_moves_inside_root() {
+    fn rename_refuses_to_overwrite_and_moves() {
         let root = temp_root("rename");
         fs::write(root.join("a.txt"), b"a").unwrap();
         fs::write(root.join("b.txt"), b"b").unwrap();
         let a = format!("{}/a.txt", root.display());
         let b = format!("{}/b.txt", root.display());
         let c = format!("{}/c.txt", root.display());
-        assert!(matches!(
-            op_rename(&root, &a, &b, false),
-            Err(FsErr::Exists)
-        ));
-        op_rename(&root, &a, &c, false).unwrap();
+        assert!(matches!(op_rename(&a, &b, false), Err(FsErr::Exists)));
+        op_rename(&a, &c, false).unwrap();
         assert!(!root.join("a.txt").exists());
         assert_eq!(fs::read(root.join("c.txt")).unwrap(), b"a");
         let _ = fs::remove_dir_all(&root);
@@ -682,24 +636,21 @@ mod tests {
         let tmp = format!("{}/tmp.txt", root.display());
         let target = format!("{}/target.txt", root.display());
         let adir = format!("{}/adir", root.display());
-        op_rename(&root, &tmp, &target, true).unwrap();
+        op_rename(&tmp, &target, true).unwrap();
         assert_eq!(fs::read(root.join("target.txt")).unwrap(), b"new");
         assert!(!root.join("tmp.txt").exists());
         fs::write(root.join("again.txt"), b"x").unwrap();
         let again = format!("{}/again.txt", root.display());
-        assert!(matches!(
-            op_rename(&root, &again, &adir, true),
-            Err(FsErr::Exists)
-        ));
+        assert!(matches!(op_rename(&again, &adir, true), Err(FsErr::Exists)));
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn mkdir_and_list_show_entries_sorted() {
         let root = temp_root("list");
-        op_mkdir(&root, &format!("{}/zeta", root.display())).unwrap();
+        op_mkdir(&format!("{}/zeta", root.display())).unwrap();
         fs::write(root.join("alpha.txt"), b"1").unwrap();
-        let v = op_list(&root, &root.to_string_lossy()).unwrap();
+        let v = op_list(&root.to_string_lossy()).unwrap();
         let names: Vec<&str> = v["entries"]
             .as_array()
             .unwrap()

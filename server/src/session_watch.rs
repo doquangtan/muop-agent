@@ -54,6 +54,8 @@ pub async fn run(state: AppState) {
 fn poll_once(state: &AppState, ws: &mut WatchState) {
     // Lượt đã nhận lại mà tiến trình đã kết thúc: đóng stream và làm mới session
     for cid in crate::chat::recovery::reconcile_adopted_turns(state) {
+        // Lượt từ Zalo được nhận lại: gửi câu trả lời vào nhóm (không đi qua `finish_turn`)
+        crate::zalobot::reply::on_recovered_turn_finished(&cid);
         state.broadcast_session_update(&cid);
         // Lượt nhận lại đã kết thúc (không đi qua `finish_turn`): gửi tin đang xếp hàng follow-up của nó
         crate::chat::queue::drain_follow_up(state, &cid);
@@ -75,7 +77,7 @@ fn poll_once(state: &AppState, ws: &mut WatchState) {
         if ws.last_streams.as_deref() != Some(serialized.as_str()) {
             ws.last_streams = Some(serialized);
             if let Some(io) = state.io.of("/") {
-                let _ = io.emit("streams:update", &json!({ "activeStreams": streams_now }));
+                let _ = io.emit("streams:update", &json!({ "activeStreams": crate::chat::thread::root_streams(&streams_now) }));
             }
         }
     }

@@ -1,0 +1,104 @@
+/* ==========================================================================
+   Trang tài liệu API (api.html). Chỉ nạp ở trang này, không ảnh hưởng trang chủ.
+   ========================================================================== */
+
+/* ---------- Mục lục: huy hiệu phương thức ---------- */
+.side .sm {
+  display: inline-block; min-width: 42px; margin-right: 8px; padding: 3px 5px;
+  border-radius: 5px; background: rgba(255, 255, 255, 0.05);
+  font: 700 0.64rem/1 var(--mono); letter-spacing: 0.04em; text-align: center;
+  vertical-align: 1px;
+}
+.side .sm.m-GET { color: #9cc4ff; }
+.side .sm.m-POST { color: #7fe3bf; }
+.side .sm.m-PUT { color: #f8d487; }
+.side .sm.m-DELETE { color: #f59a9a; }
+.side .sm.m-WS { color: #d2b6ff; }
+.side h5 { color: var(--text-dim); }
+.side h5 a { color: inherit; }
+.side a { font-size: 0.88rem; line-height: 1.35; padding: 6px 10px; }
+.side a.active { box-shadow: inset 3px 0 0 var(--accent); }
+
+/* ---------- Đầu trang ---------- */
+.api-intro .eyebrow { display: inline-block; margin-bottom: 4px; }
+.api-intro .lead { max-width: 74ch; }
+.base-box:focus-within { border-color: rgba(234, 122, 76, 0.5); box-shadow: 0 0 0 4px rgba(234, 122, 76, 0.1); }
+.base-box input:focus { outline: 2px solid rgba(234, 122, 76, 0.45); outline-offset: 0; }
+.info { position: relative; padding-left: 20px; transition: border-color 0.2s; }
+.info:hover { border-color: var(--border-strong); }
+.info::before {
+  content: ""; position: absolute; left: 0; top: 14px; bottom: 14px; width: 3px; border-radius: 3px;
+  background: linear-gradient(180deg, var(--accent), var(--accent-2));
+}
+
+/* ---------- Nhóm và endpoint ---------- */
+.api-group { padding-top: 64px; }
+.api-group > h2 {
+  padding-bottom: 12px; margin-bottom: 10px; border-bottom: 1px solid var(--border);
+}
+.api-group > .gdesc { max-width: 78ch; }
+.endpoint {
+  transition: border-color 0.2s, box-shadow 0.2s, transform 0.2s;
+}
+.endpoint:hover { border-color: var(--border-strong); }
+.endpoint:target {
+  border-color: rgba(234, 122, 76, 0.55);
+  box-shadow: 0 0 0 3px rgba(234, 122, 76, 0.12);
+}
+.ep-head { margin-bottom: 10px; }
+.ep-path {
+  padding: 3px 9px; border-radius: 7px; background: var(--code-bg); border: 1px solid var(--border);
+  font-size: 0.92rem;
+}
+.ep-summary { font-size: 1.02rem; line-height: 1.5; }
+.endpoint h4 {
+  display: flex; align-items: center; gap: 8px; margin: 20px 0 10px;
+  font-size: 0.74rem; color: var(--text-faint);
+}
+.endpoint h4::after { content: ""; flex: 1; height: 1px; background: var(--border); }
+
+/* ---------- Khối code ---------- */
+.codeblock {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03), 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+.codeblock pre { max-height: 520px; overflow: auto; }
+.codeblock .copy { opacity: 0.75; transition: opacity 0.15s, color 0.15s, background 0.15s; }
+.codeblock:hover .copy { opacity: 1; }
+.codeblock .copy:hover { background: rgba(255, 255, 255, 0.1); }
+.codeblock .copy:active { transform: translateY(1px); }
+
+/* Tô màu JSON trong phản hồi */
+.j-key { color: #9cc4ff; }
+.j-str { color: #a8e6a3; }
+.j-num { color: #f8d487; }
+.j-lit { color: #d2b6ff; }
+
+/* ---------- Bảng ---------- */
+.table-wrap table tbody tr { transition: background 0.15s; }
+.table-wrap table tbody tr:nth-child(even) td { background: rgba(255, 255, 255, 0.015); }
+.table-wrap table tbody tr:hover td { background: rgba(255, 255, 255, 0.035); }
+.table-wrap td code { font-size: 0.84em; }
+.note { line-height: 1.6; }
+
+/* ---------- Nút lên đầu trang ---------- */
+.to-top {
+  position: fixed; right: 22px; bottom: 22px; z-index: 30;
+  display: grid; place-items: center; width: 42px; height: 42px; border-radius: 50%;
+  background: var(--surface-2); color: var(--text); border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow); text-decoration: none; font-size: 1.1rem; line-height: 1;
+  opacity: 0; transform: translateY(8px); pointer-events: none;
+  transition: opacity 0.2s, transform 0.2s, background 0.2s;
+}
+.to-top.show { opacity: 1; transform: none; pointer-events: auto; }
+.to-top:hover { background: var(--accent-soft); color: #ffd2bd; text-decoration: none; }
+
+@media (max-width: 760px) {
+  .api-group { padding-top: 44px; }
+  .info { padding-left: 18px; }
+  .to-top { right: 14px; bottom: 14px; }
+}
+
+/* Neo nhóm không bị header che; tiêu đề nhóm trong mục lục không hiện khung "active" */
+.api-group { scroll-margin-top: 84px; }
+.side h5 a,
+.side h5 a.active { box-shadow: none; background: none; color: inherit; padding: 0; }

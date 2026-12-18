@@ -96,6 +96,15 @@ impl TurnCtx {
 
     /// Đăng ký session id khi CLI báo init (cũng ghi pid để có thể dừng)
     pub(super) fn register(&self, cid: &str) {
+        // Lượt bàn giao đang chờ conversation đích: báo conversation vừa biết cho người gửi
+        super::handoff::on_conversation_known(self.request.client_message_id.as_deref(), cid);
+        // Lượt từ Zalo: gắn conversation vào bản chờ trả lời (để nhận lại được sau khi restart)
+        if let Some(client) = self.request.client_message_id.as_deref() {
+            let base = crate::zalobot::reply::base_client_id(client);
+            if base.starts_with("zalo:") {
+                crate::infra::store::zalo_pending_set_conversation(base, cid);
+            }
+        }
         // Lượt mới của server thay thế lượt đã nhận lại (nếu có) trên conversation này
         if let Ok(mut adopted) = self.state.adopted_turns.lock() {
             adopted.remove(cid);

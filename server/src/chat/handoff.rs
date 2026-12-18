@@ -1,0 +1,465 @@
+//! Đổi provider giữa hai conversation trên cùng máy (agy ↔ Claude) bằng cơ chế tiếp tục (continuation).
+//!
+//! Khi người dùng chọn model của provider khác với conversation đang mở, lượt gửi đi qua đây thay vì
+//! `chat/send`:
+//! - Lần đầu sang provider đó: tạo conversation mới của provider đích, prompt kèm toàn bộ ngữ cảnh của
+//!   conversation nguồn (`build_handoff_prompt`).
+//! - Các lần sau: tiếp tục đúng conversation đích đã liên kết, chỉ kèm phần mới của conversation nguồn
+//!   (`build_delta_prompt`), theo mốc `src_synced_step`.
+//!
+//! Liên kết lưu trong `local_handoffs` theo hai chiều: nguồn → đích và đích → nguồn, để đổi ngược lại
+//! cũng tiếp tục đúng conversation. Conversation đích được trả về để giao diện chuyển sang đó (như lượt
+//! tạo conversation mới), nên không cần đồng bộ luồng sự kiện của đích về conversation nguồn.
+
+use crate::bridge::continuation::{
+    best_share_url, build_delta_prompt, build_handoff_prompt, source_of_model,
+};
+use crate::chat::{self, AppState};
+use crate::chat::thread;
+use crate::infra::store::{self, LocalHandoffRow, ThreadMemberRow};
+use crate::models::{AgentStep, ChatImage, ChatSendRequest, ChatSendResponse};
+use crate::scanner;
+use chrono::Utc;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+use tokio::sync::oneshot;
+
+/// Tiền tố mã tin nhắn của lượt bàn giao (để nhận ra lượt khi conversation đích được biết)
+const CLIENT_PREFIX: &str = "handoff:";
+/// Thời gian chờ conversation đích xuất hiện (agy có thể mất vài giây để tạo cuộc hội thoại mới)
+const TARGET_WAIT: Duration = Duration::from_secs(60);
+/// Nhãn nguồn trong prompt bàn giao: cùng máy, nên ghi rõ là máy này
+const SAME_MACHINE: &str = "máy này";
+
+static WAITERS: OnceLock<Mutex<HashMap<String, oneshot::Sender<String>>>> = OnceLock::new();
+
+fn waiters() -> &'static Mutex<HashMap<String, oneshot::Sender<String>>> {
+    WAITERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffRequest {
+    /// Conversation đang mở (nguồn)
+    #[serde(default)]
+    pub conversation_id: String,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub project_path: String,
+    /// Model của provider đích (khác provider của conversation nguồn)
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub agent_name: String,
+    #[serde(default)]
+    pub images: Vec<ChatImage>,
+    #[serde(default)]
+    pub client_message_id: Option<String>,
+}
+
+/// Gọi khi lượt đã biết conversation của nó (`TurnCtx::register`). Nếu lượt là lượt bàn giao đang chờ
+/// thì trả conversation đích về cho người gửi.
+pub fn on_conversation_known(client_id: Option<&str>, conversation_id: &str) {
+    let Some(id) = client_id.filter(|s| s.starts_with(CLIENT_PREFIX)) else {
+        return;
+    };
+    let waiter = waiters().lock().ok().and_then(|mut map| map.remove(id));
+    if let Some(tx) = waiter {
+        let _ = tx.send(conversation_id.to_string());
+    }
+}
+
+fn error(
+    conversation_id: &str,
+    project_path: &str,
+    message: impl Into<String>,
+) -> ChatSendResponse {
+    ChatSendResponse {
+        ok: false,
+        conversation_id: conversation_id.to_string(),
+        project_path: project_path.to_string(),
+        error: message.into(),
+        source: String::new(),
+        delivery: String::new(),
+    }
+}
+
+/// Bước cuối của conversation (-1 nếu rỗng)
+fn last_step_index(steps: &[AgentStep]) -> i64 {
+    steps.last().map(|s| s.step_index as i64).unwrap_or(-1)
+}
+
+/// Gửi một lượt của người dùng qua đúng đường: conversation thuộc chuỗi (thread) thì đi qua `handoff`
+/// để tới thành viên đang hoạt động; còn lại gửi thường. Mọi nơi nhận lượt từ người dùng dùng hàm này.
+pub async fn send_routed(state: AppState, req: ChatSendRequest) -> ChatSendResponse {
+    send_routed_attempt(state, req, 0).await
+}
+
+/// `send_routed` cho lần thử lại (`attempt` > 0 khi bị giới hạn tốc độ)
+pub async fn send_routed_attempt(
+    state: AppState,
+    req: ChatSendRequest,
+    attempt: u32,
+) -> ChatSendResponse {
+    let cid = req.conversation_id.trim().to_string();
+    let model = req.model.trim().to_string();
+    // Đi qua bàn giao khi conversation thuộc chuỗi, hoặc khi nó chạy provider khác model được chọn
+    // (ví dụ conversation Claude nhận model agy: agy không mở được session Claude, báo "Session not found")
+    let needs_handoff = !cid.is_empty()
+        && tokio::task::spawn_blocking(move || {
+            if store::thread_member(&cid).is_some() {
+                return true;
+            }
+            if model.is_empty() || model.starts_with("peer:") {
+                return false;
+            }
+            scanner::get_single_session_with_streams(&cid, &HashMap::new())
+                .map(|s| provider_of(&s.source) != source_of_model(&model))
+                .unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false);
+    if !needs_handoff {
+        return chat::start_chat_turn_attempt(state, req, attempt).await;
+    }
+    handoff(
+        state,
+        HandoffRequest {
+            conversation_id: req.conversation_id,
+            prompt: req.prompt,
+            project_path: req.project_path,
+            model: req.model,
+            agent_name: req.agent_name,
+            images: req.images,
+            client_message_id: req.client_message_id,
+        },
+    )
+    .await
+}
+
+/// Gửi lượt sang model của provider khác (hoặc vào thành viên đang hoạt động của chuỗi).
+/// Trả về conversation hiển thị của chuỗi (root) để giao diện không đổi conversation.
+pub async fn handoff(state: AppState, req: HandoffRequest) -> ChatSendResponse {
+    let ui_cid = req.conversation_id.trim().to_string();
+    let model = req.model.trim().to_string();
+    if ui_cid.is_empty() {
+        return error("", "", "Chọn conversation trước khi đổi model");
+    }
+    if model.is_empty() || model.starts_with("peer:") {
+        return error(&ui_cid, "", "Model không hợp lệ để bàn giao");
+    }
+    let prompt = req.prompt.trim().to_string();
+    if prompt.is_empty() && req.images.is_empty() {
+        return error(&ui_cid, "", "Nội dung tin nhắn trống");
+    }
+    let model_provider = source_of_model(&model);
+
+    // Chuỗi của conversation người dùng đang mở: root hiển thị và danh sách thành viên
+    let lookup_ui = ui_cid.clone();
+    let (root, members) = match tokio::task::spawn_blocking(move || {
+        let root = thread::root_of(&lookup_ui);
+        let members = store::thread_members(&root);
+        (root, members)
+    })
+    .await
+    {
+        Ok(pair) => pair,
+        Err(e) => return error(&ui_cid, "", format!("Lỗi đọc chuỗi: {e}")),
+    };
+    let in_thread = !members.is_empty();
+    let root_provider = members
+        .iter()
+        .find(|m| m.conversation_id == root)
+        .map(|m| m.provider.clone())
+        .unwrap_or_default();
+    // Thành viên đang hoạt động là nguồn của lượt (với conversation thường, chính nó)
+    let src = members
+        .iter()
+        .find(|m| m.is_active)
+        .map(|m| m.conversation_id.clone())
+        .unwrap_or_else(|| ui_cid.clone());
+
+    // Đọc nguồn và liên kết hiện có ngoài luồng async
+    let lookup_src = src.clone();
+    let lookup_target = model_provider.to_string();
+    let (src_sess, link) = match tokio::task::spawn_blocking(move || {
+        (
+            scanner::get_single_session_with_streams(&lookup_src, &HashMap::new()),
+            store::get_local_handoff(&lookup_src, &lookup_target),
+        )
+    })
+    .await
+    {
+        Ok(pair) => pair,
+        Err(e) => return error(&ui_cid, "", format!("Lỗi đọc conversation: {e}")),
+    };
+    let Some(src_sess) = src_sess else {
+        return error(&ui_cid, "", "Không tìm thấy conversation nguồn");
+    };
+    let src_provider = provider_of(&src_sess.source);
+    let shown_provider = if root_provider.is_empty() {
+        src_provider.to_string()
+    } else {
+        root_provider.clone()
+    };
+
+    // Thành viên đang hoạt động đã cùng provider với model: gửi thẳng, không bàn giao
+    if in_thread && src_provider == model_provider {
+        let project_path = if req.project_path.trim().is_empty() {
+            src_sess.project_path.clone()
+        } else {
+            req.project_path.trim().to_string()
+        };
+        let res = chat::start_chat_turn(
+            state.clone(),
+            ChatSendRequest {
+                prompt,
+                project_path: project_path.clone(),
+                conversation_id: src.clone(),
+                agent_name: req.agent_name.trim().to_string(),
+                model,
+                images: req.images.clone(),
+                remote_project: None,
+                client_message_id: req.client_message_id.clone(),
+            },
+        )
+        .await;
+        if !res.ok {
+            return error(&root, &project_path, res.error);
+        }
+        state.broadcast_session_update(&root);
+        return ChatSendResponse {
+            ok: true,
+            conversation_id: root,
+            project_path,
+            error: String::new(),
+            source: shown_provider,
+            delivery: res.delivery,
+        };
+    }
+    if src_provider == model_provider {
+        return error(
+            &ui_cid,
+            &src_sess.project_path,
+            "Model cùng provider với conversation: gửi trực tiếp, không cần bàn giao",
+        );
+    }
+
+    let project_path = if req.project_path.trim().is_empty() {
+        src_sess.project_path.clone()
+    } else {
+        req.project_path.trim().to_string()
+    };
+    if project_path.is_empty() {
+        return error(&ui_cid, "", "Conversation chưa có thư mục project");
+    }
+
+    let src_last = last_step_index(&src_sess.steps);
+    let (target_known, final_prompt) = match link.as_ref() {
+        Some(row) => {
+            let delta: Vec<AgentStep> = src_sess
+                .steps
+                .iter()
+                .filter(|s| s.step_index as i64 > row.src_synced_step)
+                .cloned()
+                .collect();
+            (
+                row.target_conversation_id.clone(),
+                build_delta_prompt(&delta, SAME_MACHINE, None, &prompt),
+            )
+        }
+        None => {
+            let share = tokio::task::spawn_blocking({
+                let cid = src.clone();
+                move || scanner::get_session_share_page(&cid, 0, 0, 50)
+            })
+            .await
+            .ok()
+            .flatten();
+            let pages = share.map(|p| p.total_pages).unwrap_or(0);
+            let share_url = best_share_url(&src, "");
+            (
+                String::new(),
+                build_handoff_prompt(
+                    &src_sess,
+                    Some(&share_url),
+                    pages,
+                    SAME_MACHINE,
+                    None,
+                    &prompt,
+                ),
+            )
+        }
+    };
+
+    // Mã tin nhắn: dùng mã của app nếu có (khử trùng khi gửi lại), không thì tự tạo.
+    // Mã này cũng là khóa của chờ conversation đích.
+    let client_id = format!(
+        "{CLIENT_PREFIX}{}",
+        req.client_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!(
+                "{}-{}",
+                src,
+                Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            ))
+    );
+    let waiter = if target_known.is_empty() {
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut map) = waiters().lock() {
+            map.insert(client_id.clone(), tx);
+        }
+        Some(rx)
+    } else {
+        None
+    };
+
+    let chat_req = ChatSendRequest {
+        prompt: final_prompt,
+        project_path: project_path.clone(),
+        conversation_id: target_known.clone(),
+        agent_name: req.agent_name.trim().to_string(),
+        model: model.clone(),
+        images: req.images.clone(),
+        remote_project: None,
+        client_message_id: Some(client_id.clone()),
+    };
+    let res = chat::start_chat_turn(state.clone(), chat_req).await;
+    if !res.ok {
+        if let Ok(mut map) = waiters().lock() {
+            map.remove(&client_id);
+        }
+        return error(&ui_cid, &project_path, res.error);
+    }
+
+    let target = if !res.conversation_id.is_empty() {
+        res.conversation_id.clone()
+    } else if let Some(rx) = waiter {
+        match tokio::time::timeout(TARGET_WAIT, rx).await {
+            Ok(Ok(cid)) => cid,
+            _ => {
+                if let Ok(mut map) = waiters().lock() {
+                    map.remove(&client_id);
+                }
+                String::new()
+            }
+        }
+    } else {
+        target_known
+    };
+    if target.is_empty() {
+        return error(
+            &ui_cid,
+            &project_path,
+            "Lượt bàn giao đã chạy nhưng chưa nhận được conversation mới. Thử lại sau ít giây.",
+        );
+    }
+
+    // Liên kết bàn giao: nguồn → đích (mốc = bước cuối của nguồn đã gửi); khi tạo mới thêm chiều ngược lại.
+    let now = Utc::now().to_rfc3339();
+    let created_at = link
+        .as_ref()
+        .map(|r| r.created_at.clone())
+        .unwrap_or_else(|| now.clone());
+    store::upsert_local_handoff(&LocalHandoffRow {
+        src_conversation_id: src.clone(),
+        target_provider: model_provider.to_string(),
+        target_conversation_id: target.clone(),
+        src_synced_step: src_last,
+        created_at: created_at.clone(),
+        updated_at: now.clone(),
+    });
+    if link.is_none() {
+        store::upsert_local_handoff(&LocalHandoffRow {
+            src_conversation_id: target.clone(),
+            target_provider: src_provider.to_string(),
+            target_conversation_id: src.clone(),
+            src_synced_step: -1,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        });
+    }
+
+    // Chuỗi: conversation người dùng mở là root; đích trở thành thành viên đang hoạt động
+    let thread_root = if in_thread { root.clone() } else { ui_cid.clone() };
+    if !in_thread {
+        store::thread_upsert_member(&ThreadMemberRow {
+            conversation_id: ui_cid.clone(),
+            thread_id: ui_cid.clone(),
+            provider: src_provider.to_string(),
+            is_active: false,
+            created_at: src_sess.created_at.clone(),
+        });
+    }
+    store::thread_upsert_member(&ThreadMemberRow {
+        conversation_id: target.clone(),
+        thread_id: thread_root.clone(),
+        provider: model_provider.to_string(),
+        is_active: false,
+        created_at: now,
+    });
+    store::thread_set_active(&thread_root, &target);
+
+    state.broadcast_session_update(&thread_root);
+    state.broadcast_session_update(&target);
+    state.broadcast_session_update(&src);
+    ChatSendResponse {
+        ok: true,
+        conversation_id: thread_root,
+        project_path,
+        error: String::new(),
+        source: if in_thread {
+            shown_provider
+        } else {
+            src_provider.to_string()
+        },
+        delivery: String::new(),
+    }
+}
+
+/// Provider (`claude-cli` hoặc `agy`) của một conversation theo trường `source` của session
+fn provider_of(source: &str) -> &str {
+    if source == "claude-cli" {
+        "claude-cli"
+    } else {
+        "agy"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_of_maps_session_source() {
+        assert_eq!(provider_of("claude-cli"), "claude-cli");
+        assert_eq!(provider_of("agy"), "agy");
+        assert_eq!(provider_of(""), "agy");
+    }
+
+    #[test]
+    fn conversation_known_without_waiter_is_noop() {
+        // Không có lượt bàn giao đang chờ: không panic, không để lại trạng thái
+        on_conversation_known(Some("handoff:nobody"), "cid-1");
+        on_conversation_known(Some("zalo:g:m"), "cid-2");
+        on_conversation_known(None, "cid-3");
+        assert!(waiters().lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn waiter_receives_conversation_id() {
+        let (tx, rx) = oneshot::channel();
+        waiters()
+            .lock()
+            .unwrap()
+            .insert("handoff:test-wait".to_string(), tx);
+        on_conversation_known(Some("handoff:test-wait"), "cid-new");
+        assert_eq!(rx.await.unwrap(), "cid-new");
+    }
+}

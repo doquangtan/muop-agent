@@ -28,6 +28,8 @@ import 'package:muop_agent/features/interactions/data/interactions_repository_im
 import 'package:muop_agent/features/interactions/domain/interactions_repository.dart';
 import 'package:muop_agent/features/lsp/data/lsp_repository_impl.dart';
 import 'package:muop_agent/features/lsp/domain/lsp_repository.dart';
+import 'package:muop_agent/features/zalobot/data/zalobot_repository_impl.dart';
+import 'package:muop_agent/features/zalobot/domain/zalobot_repository.dart';
 import 'package:muop_agent/features/projects/data/projects_repository_impl.dart';
 import 'package:muop_agent/features/trash/data/trash_repository_impl.dart';
 import 'package:muop_agent/features/trash/domain/trash_repository.dart';
@@ -78,6 +80,7 @@ class AppDependencies {
   static final LocalSftp localSftp = LocalSftp(sftp);
   static final SftpTransfers sftpTransfers = SftpTransfers(sftp);
   static final LspRepository lsp = LspRepositoryImpl();
+  static final ZaloBotRepository zaloBot = ZaloBotRepositoryImpl();
   static final BridgeRepository bridge = BridgeRepositoryImpl(socket);
   static final OpenApiRepository apiDocs = OpenApiRepository();
   static final FsmountRepository fsmount = FsmountRepositoryImpl(socket);

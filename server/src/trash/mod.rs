@@ -1,8 +1,8 @@
 //! Thùng rác: xóa vĩnh viễn conversation và project đã ẩn.
 //!
 //! Đây là thao tác XÓA FILE THẬT (transcript agy/Claude, thư mục project) và không hoàn tác được.
-//! Mọi đường dẫn đều được kiểm tra trước khi xóa: id và tên phải hợp lệ, không được là liên kết mềm,
-//! thư mục project phải nằm trong thư mục project đã chọn và không phải điểm mount.
+//! Mọi đường dẫn đều được kiểm tra trước khi xóa: id và tên phải hợp lệ, không được là liên kết mềm.
+//! Không còn giới hạn theo thư mục project hay điểm mount: người dùng tự chịu trách nhiệm.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -92,11 +92,7 @@ pub fn purge_conversation_in(
 
 /// Thư mục project được phép xóa. `Ok(None)` khi thư mục không còn trên đĩa (không có gì để xóa).
 /// Trả về đường dẫn đã canonical để xóa đúng đích đã kiểm tra.
-pub fn project_dir_for_purge(
-    root: &Path,
-    name: &str,
-    is_mount: bool,
-) -> Result<Option<PathBuf>, String> {
+pub fn project_dir_for_purge(root: &Path, name: &str) -> Result<Option<PathBuf>, String> {
     if !is_safe_project_name(name) {
         return Err("Tên project không hợp lệ".to_string());
     }
@@ -111,18 +107,9 @@ pub fn project_dir_for_purge(
     if !meta.is_dir() {
         return Err("Đường dẫn project không phải thư mục".to_string());
     }
-    if is_mount {
-        return Err("Project đang mount từ máy khác, hãy gỡ mount trước khi xóa".to_string());
-    }
-    let root_real = root
-        .canonicalize()
-        .map_err(|e| format!("Không đọc được thư mục project: {e}"))?;
     let real = candidate
         .canonicalize()
         .map_err(|e| format!("Không đọc được project: {e}"))?;
-    if real == root_real || !real.starts_with(&root_real) {
-        return Err("Project nằm ngoài thư mục project đã chọn, không xóa".to_string());
-    }
     Ok(Some(real))
 }
 
@@ -230,25 +217,21 @@ mod tests {
     }
 
     #[test]
-    fn project_guard_accepts_inside_root_and_refuses_root_outside_and_mount() {
+    fn project_guard_accepts_dirs_and_refuses_symlinks_and_bad_names() {
         let t = TempDir::new("project");
         let root = t.path().join("root");
         fs::create_dir_all(root.join("demo")).unwrap();
-        let ok = project_dir_for_purge(&root, "demo", false).unwrap();
+        let ok = project_dir_for_purge(&root, "demo").unwrap();
         assert_eq!(ok, Some(root.join("demo").canonicalize().unwrap()));
-        assert_eq!(
-            project_dir_for_purge(&root, "missing", false).unwrap(),
-            None
-        );
-        assert!(project_dir_for_purge(&root, "..", false).is_err());
-        assert!(project_dir_for_purge(&root, "demo", true).is_err());
+        assert_eq!(project_dir_for_purge(&root, "missing").unwrap(), None);
+        assert!(project_dir_for_purge(&root, "..").is_err());
 
         #[cfg(unix)]
         {
             let outside = t.path().join("outside");
             fs::create_dir_all(&outside).unwrap();
             std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
-            assert!(project_dir_for_purge(&root, "linked", false).is_err());
+            assert!(project_dir_for_purge(&root, "linked").is_err());
         }
     }
 

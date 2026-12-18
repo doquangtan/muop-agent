@@ -25,6 +25,7 @@ pub mod sftp;
 pub mod ssh;
 pub mod trash;
 pub mod verify_job;
+pub mod zalobot;
 
 use crate::chat::AppState;
 use axum::{
@@ -69,6 +70,7 @@ pub fn router() -> Router<AppState> {
         .route("/openapi.json", get(openapi::handle_openapi_json))
         .route("/api/swagger.json", get(openapi::handle_openapi_json))
         .route("/api/chat/send", post(chat::handle_chat_send))
+        .route("/api/chat/handoff", post(chat::handle_chat_handoff))
         .route("/api/chat/stop", post(chat::handle_chat_stop))
         .route("/api/chat/permission", post(chat::handle_chat_permission))
         .route(
@@ -199,6 +201,19 @@ pub fn router() -> Router<AppState> {
         .route("/api/code/references", post(lsp::handle_code_references))
         .route("/api/code/hover", post(lsp::handle_code_hover))
         .route("/api/code/tokens", get(lsp::handle_code_tokens))
+        // Zalo Bot: cấu hình (token, URL, webhook, chọn user) và endpoint Zalo gọi tới
+        .route("/api/zalobot/state", get(zalobot::handle_zalobot_state))
+        .route("/api/zalobot/config", post(zalobot::handle_zalobot_config))
+        .route(
+            "/api/zalobot/webhook/set",
+            post(zalobot::handle_zalobot_set_webhook),
+        )
+        .route("/api/zalobot/select", post(zalobot::handle_zalobot_select))
+        .route("/api/zalobot/events", get(zalobot::handle_zalobot_events))
+        .route(
+            "/api/zalobot/webhook",
+            post(zalobot::handle_zalobot_webhook),
+        )
         // Task manager: danh sách tiến trình (CPU/RAM) và dừng tiến trình trên máy SSH đã lưu
         .route("/api/processes", get(processes::handle_processes_snapshot))
         .route(

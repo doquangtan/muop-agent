@@ -103,7 +103,7 @@ void main() {
       'peer:claude-cli:claude-opus-5-5-high',
       'peer:agy:gemini-4-hydrogen-medium',
     ];
-    // Conversation máy chính dùng claude-cli: giữ claude-cli cục bộ + toàn bộ model máy phụ
+    // Conversation máy chính: chọn được mọi model cục bộ (đổi provider thì bàn giao) và model máy phụ
     expect(
       modelsForConversation(
         availableModels: all,
@@ -111,11 +111,7 @@ void main() {
         isPeerSession: false,
         sessionSource: 'claude-cli',
       ),
-      [
-        'claude-cli:claude-sonnet-5-5-low',
-        'peer:claude-cli:claude-opus-5-5-high',
-        'peer:agy:gemini-4-hydrogen-medium',
-      ],
+      all,
     );
     // Conversation máy phụ dùng agy: chỉ giữ model máy phụ thuộc agy
     expect(

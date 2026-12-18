@@ -19,7 +19,7 @@ pub async fn handle_sessions_list(State(state): State<AppState>) -> impl IntoRes
     streams.extend(crate::bridge::active_peer_streams());
     let list = tokio::task::spawn_blocking(move || {
         let sessions = scanner::scan_all_sessions(&streams, None, 500);
-        scanner::summarize_sessions(&sessions, &streams)
+        scanner::summarize_sessions(&sessions, &crate::chat::thread::root_streams(&streams))
     })
     .await
     .unwrap_or_default();
@@ -52,7 +52,7 @@ pub async fn handle_session_detail(
         if crate::infra::store::hidden_conversation_ids().contains(&session_id) {
             return None;
         }
-        scanner::get_single_session_with_streams(&session_id, &streams)
+        crate::chat::thread::session_view(&session_id, &streams)
     })
     .await
     .ok()

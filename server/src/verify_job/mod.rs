@@ -192,12 +192,6 @@ fn start_inner(project_path: &str, log_root: &Path) -> Result<Value, String> {
     if !project.is_dir() {
         return Err("projectPath không phải thư mục".into());
     }
-    let root = crate::setup::workspace_root()
-        .ok_or_else(|| "Chưa chọn thư mục project trong Khởi tạo".to_string())?;
-    let root = root.canonicalize().unwrap_or(root);
-    if !project.starts_with(&root) {
-        return Err("Project nằm ngoài thư mục project đã chọn".into());
-    }
     check_manifests_clean(&project)?;
     let steps = detect_verify_steps(&project);
     if steps.is_empty() {

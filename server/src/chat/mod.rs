@@ -1,9 +1,11 @@
 pub mod attachments;
 pub mod context_window;
+pub mod handoff;
 pub mod quota_stall;
 pub mod recovery;
 pub mod retry;
 pub mod schedule;
+pub mod thread;
 
 use crate::models::{ChatSendRequest, ChatSendResponse, ChatTurnStreamState};
 use crate::scanner;
