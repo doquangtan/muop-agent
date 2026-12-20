@@ -11,17 +11,7 @@ pub fn scan_all_sessions_unfiltered(
         return Vec::new();
     }
 
-    let db_meta_map = load_conversation_summary_meta();
     let mut child_subagent_ids: HashSet<String> = HashSet::new();
-
-    // 1. Nhận diện trước toàn bộ subagents từ database meta: nếu có parent_id hoặc agent_name != "" (và != "Coordinator")
-    for (id, m) in &db_meta_map {
-        if !m.parent_id.is_empty()
-            || (!m.agent_name.is_empty() && m.agent_name != "Coordinator" && m.agent_name != "user")
-        {
-            child_subagent_ids.insert(id.clone());
-        }
-    }
 
     let mut entries: Vec<(String, DateTime<Utc>)> = Vec::new();
 
@@ -43,6 +33,20 @@ pub fn scan_all_sessions_unfiltered(
                     entries.push((id, modified));
                 }
             }
+        }
+    }
+
+    // Nạp DB tóm tắt sau khi biết mọi id trên đĩa: nếu có id mới chưa có trong cache thì sao chép lại
+    // ngay. Nếu không, subagent vừa tạo sẽ bị coi là session top-level cho tới lần sao chép kế tiếp.
+    let brain_ids: Vec<String> = entries.iter().map(|(id, _)| id.clone()).collect();
+    let db_meta_map = load_summary_meta_covering(&brain_ids);
+
+    // 1. Nhận diện trước toàn bộ subagents từ database meta: nếu có parent_id hoặc agent_name != "" (và != "Coordinator")
+    for (id, m) in &db_meta_map {
+        if !m.parent_id.is_empty()
+            || (!m.agent_name.is_empty() && m.agent_name != "Coordinator" && m.agent_name != "user")
+        {
+            child_subagent_ids.insert(id.clone());
         }
     }
 

@@ -41,8 +41,7 @@ extension _CanvasExtDock on _ChatCanvasViewState {
       return null;
     }
     final key = scope.isEmpty ? kQuotaProviderAgy : scope;
-    final report =
-        widget.quotaReports[key] ?? widget.quotaReports[kQuotaProviderAgy];
+    final report = widget.quotaReports[key];
     if (report != null && report.needsVerification) {
       return (url: report.verificationUrl, message: report.error);
     }

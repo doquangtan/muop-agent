@@ -269,6 +269,170 @@ pub fn webhook_endpoint(url: &str) -> String {
     format!("{}{WEBHOOK_PATH}", url.trim_end_matches('/'))
 }
 
+/// Kết quả đồng bộ danh sách lệnh slash của Telegram Bot
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandSyncOutcome {
+    /// Chưa nhập BOT_TOKEN nên bỏ qua
+    Skipped,
+    /// Danh sách lệnh trên Telegram đã khớp, không cần gửi lại
+    Unchanged,
+    /// Đã cập nhật danh sách lệnh bằng `setMyCommands`
+    Updated,
+    /// Danh sách mong muốn rỗng: đã xóa lệnh cũ bằng `deleteMyCommands`
+    Deleted,
+}
+
+fn command_sync_lock() -> &'static std::sync::Mutex<()> {
+    static CELL: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+/// So sánh danh sách lệnh hiện tại (`getMyCommands`) với `desired`:
+/// - Khớp hoàn toàn thì bỏ qua.
+/// - `desired` rỗng mà trên Telegram vẫn còn lệnh thì gọi `deleteMyCommands`.
+/// - Ngược lại gọi `setMyCommands` để ghi đè danh sách chuẩn.
+pub fn sync_commands_with<G, S, D>(
+    desired: &[api::BotCommand],
+    get: G,
+    set: S,
+    delete: D,
+) -> Result<CommandSyncOutcome, String>
+where
+    G: FnOnce() -> Result<Value, String>,
+    S: FnOnce(&[api::BotCommand]) -> Result<Value, String>,
+    D: FnOnce() -> Result<Value, String>,
+{
+    let resp = get()?;
+    let current = api::parse_my_commands(&resp)?;
+    if current == desired {
+        return Ok(CommandSyncOutcome::Unchanged);
+    }
+    if desired.is_empty() {
+        let del_resp = delete()?;
+        if let Some(err) = api::api_error(&del_resp) {
+            return Err(format!("Telegram từ chối deleteMyCommands: {err}"));
+        }
+        return Ok(CommandSyncOutcome::Deleted);
+    }
+    let set_resp = set(desired)?;
+    if let Some(err) = api::api_error(&set_resp) {
+        return Err(format!("Telegram từ chối setMyCommands: {err}"));
+    }
+    Ok(CommandSyncOutcome::Updated)
+}
+
+/// Đồng bộ đầy đủ danh sách lệnh slash và nút Menu trên Telegram:
+/// 1. Xóa các scope ưu tiên cao hơn `default` (`all_private_chats`, `all_group_chats`,
+///    `all_chat_administrators`) nếu còn lệnh cũ, tránh đè mất danh sách chuẩn trong chat riêng.
+/// 2. Đồng bộ scope `default` với `desired` (`setMyCommands` hoặc `deleteMyCommands`).
+/// 3. Khi `desired` không rỗng, bảo đảm nút Menu mặc định là `commands` (`setChatMenuButton`).
+#[allow(clippy::too_many_arguments)]
+pub fn sync_commands_full_with<GS, DS, G, S, D, GM, SM>(
+    desired: &[api::BotCommand],
+    shadowing_scopes: &[&str],
+    mut get_scope: GS,
+    mut delete_scope: DS,
+    get_default: G,
+    set_default: S,
+    delete_default: D,
+    get_menu_button: GM,
+    set_menu_button_commands: SM,
+) -> Result<CommandSyncOutcome, String>
+where
+    GS: FnMut(&str) -> Result<Value, String>,
+    DS: FnMut(&str) -> Result<Value, String>,
+    G: FnOnce() -> Result<Value, String>,
+    S: FnOnce(&[api::BotCommand]) -> Result<Value, String>,
+    D: FnOnce() -> Result<Value, String>,
+    GM: FnOnce() -> Result<Value, String>,
+    SM: FnOnce() -> Result<Value, String>,
+{
+    let mut changed = false;
+    for &scope in shadowing_scopes {
+        let resp = get_scope(scope)?;
+        let current = api::parse_my_commands(&resp)?;
+        if !current.is_empty() {
+            let del_resp = delete_scope(scope)?;
+            if let Some(err) = api::api_error(&del_resp) {
+                return Err(format!(
+                    "Telegram từ chối deleteMyCommands ({scope}): {err}"
+                ));
+            }
+            changed = true;
+        }
+    }
+    let outcome = sync_commands_with(desired, get_default, set_default, delete_default)?;
+    if !desired.is_empty() {
+        let btn_resp = get_menu_button()?;
+        if api::parse_menu_button_type(&btn_resp)? != "commands" {
+            let set_btn = set_menu_button_commands()?;
+            if let Some(err) = api::api_error(&set_btn) {
+                return Err(format!("Telegram từ chối setChatMenuButton: {err}"));
+            }
+            changed = true;
+        }
+    }
+    if changed && outcome == CommandSyncOutcome::Unchanged {
+        return Ok(CommandSyncOutcome::Updated);
+    }
+    Ok(outcome)
+}
+
+/// Đồng bộ lệnh slash của bot Telegram đang cấu hình (bỏ qua nếu chưa có `BOT_TOKEN`).
+pub fn sync_commands() -> Result<CommandSyncOutcome, String> {
+    let _guard = command_sync_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let cfg = load_config();
+    if cfg.token.trim().is_empty() {
+        return Ok(CommandSyncOutcome::Skipped);
+    }
+    let desired = commands::bot_commands();
+    sync_commands_full_with(
+        &desired,
+        api::SHADOWING_COMMAND_SCOPES,
+        |scope| api::get_my_commands_in_scope(&cfg.token, Some(scope)),
+        |scope| api::delete_my_commands_in_scope(&cfg.token, Some(scope)),
+        || api::get_my_commands(&cfg.token),
+        |cmds| api::set_my_commands(&cfg.token, cmds),
+        || api::delete_my_commands(&cfg.token),
+        || api::get_chat_menu_button(&cfg.token),
+        || api::set_chat_menu_button_commands(&cfg.token),
+    )
+}
+
+/// Chạy `sync_commands` và ghi log kết quả (dùng ở nền khi khởi động hoặc sau khi lưu cấu hình)
+pub fn sync_commands_and_log() {
+    match sync_commands() {
+        Ok(CommandSyncOutcome::Skipped) => {}
+        Ok(CommandSyncOutcome::Unchanged) => {
+            tracing::info!("[TELEGRAM] danh sách lệnh slash đã khớp");
+        }
+        Ok(CommandSyncOutcome::Updated) => {
+            tracing::info!(
+                "[TELEGRAM] đã đồng bộ {} lệnh slash lên Telegram",
+                commands::bot_commands().len()
+            );
+        }
+        Ok(CommandSyncOutcome::Deleted) => {
+            tracing::info!("[TELEGRAM] đã xóa danh sách lệnh slash trên Telegram");
+        }
+        Err(e) => {
+            tracing::warn!("[TELEGRAM] đồng bộ lệnh slash thất bại: {e}");
+        }
+    }
+}
+
+/// Xếp đồng bộ lệnh slash chạy nền, không chặn handler HTTP hay lúc server khởi động
+pub fn spawn_sync_commands() {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async {
+        let _ = tokio::task::spawn_blocking(sync_commands_and_log).await;
+    });
+}
+
 /// Tên thư mục của người dùng: `TelegramBot_<id>`. Ký tự lạ trong id được thay bằng `_`.
 pub fn folder_name(user_id: &str) -> String {
     let safe: String = user_id
@@ -400,5 +564,188 @@ mod tests {
         assert!(is_busy("lock-test-chat"));
         end_turn("lock-test-chat");
         assert!(!is_busy("lock-test-chat"));
+    }
+
+    #[test]
+    fn sync_commands_skips_writes_when_remote_matches_desired() {
+        let desired = vec![api::BotCommand {
+            command: "dir".into(),
+            description: "Liệt kê project".into(),
+        }];
+        let mut set_called = false;
+        let mut del_called = false;
+        let outcome = sync_commands_with(
+            &desired,
+            || {
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "result": [{ "command": "dir", "description": "Liệt kê project" }]
+                }))
+            },
+            |_| {
+                set_called = true;
+                Ok(serde_json::json!({ "ok": true, "result": true }))
+            },
+            || {
+                del_called = true;
+                Ok(serde_json::json!({ "ok": true, "result": true }))
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, CommandSyncOutcome::Unchanged);
+        assert!(!set_called);
+        assert!(!del_called);
+    }
+
+    #[test]
+    fn sync_commands_calls_set_my_commands_when_remote_differs() {
+        let desired = commands::bot_commands();
+        let mut sent = Vec::new();
+        let mut del_called = false;
+        let outcome = sync_commands_with(
+            &desired,
+            || {
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "result": [{ "command": "old", "description": "Lệnh cũ" }]
+                }))
+            },
+            |cmds| {
+                sent = cmds.to_vec();
+                Ok(serde_json::json!({ "ok": true, "result": true }))
+            },
+            || {
+                del_called = true;
+                Ok(serde_json::json!({ "ok": true, "result": true }))
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, CommandSyncOutcome::Updated);
+        assert_eq!(sent, desired);
+        assert!(!del_called);
+    }
+
+    #[test]
+    fn sync_commands_calls_delete_my_commands_when_desired_is_empty() {
+        let mut set_called = false;
+        let mut del_called = false;
+        let outcome = sync_commands_with(
+            &[],
+            || {
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "result": [{ "command": "dir", "description": "Liệt kê project" }]
+                }))
+            },
+            |_| {
+                set_called = true;
+                Ok(serde_json::json!({ "ok": true, "result": true }))
+            },
+            || {
+                del_called = true;
+                Ok(serde_json::json!({ "ok": true, "result": true }))
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, CommandSyncOutcome::Deleted);
+        assert!(!set_called);
+        assert!(del_called);
+    }
+
+    #[test]
+    fn sync_commands_propagates_api_errors() {
+        let desired = commands::bot_commands();
+        let err = sync_commands_with(
+            &desired,
+            || Ok(serde_json::json!({ "ok": true, "result": [] })),
+            |_| Ok(serde_json::json!({ "ok": false, "description": "Bad Request" })),
+            || Ok(serde_json::json!({ "ok": true, "result": true })),
+        )
+        .unwrap_err();
+        assert!(err.contains("setMyCommands"));
+        assert!(err.contains("Bad Request"));
+
+        let del_err = sync_commands_with(
+            &[],
+            || {
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "result": [{ "command": "dir", "description": "x" }]
+                }))
+            },
+            |_| Ok(serde_json::json!({ "ok": true, "result": true })),
+            || Ok(serde_json::json!({ "ok": false, "description": "Forbidden" })),
+        )
+        .unwrap_err();
+        assert!(del_err.contains("deleteMyCommands"));
+        assert!(del_err.contains("Forbidden"));
+    }
+
+    #[test]
+    fn sync_commands_full_clears_shadowing_scopes_even_when_default_matches() {
+        let desired = commands::bot_commands();
+        let mut deleted_scopes = Vec::new();
+        let mut default_set_called = false;
+        let mut menu_set_called = false;
+        let outcome = sync_commands_full_with(
+            &desired,
+            api::SHADOWING_COMMAND_SCOPES,
+            |scope| {
+                let list = if scope == "all_private_chats" {
+                    serde_json::json!([{ "command": "h", "description": "Help" }])
+                } else {
+                    serde_json::json!([])
+                };
+                Ok(serde_json::json!({ "ok": true, "result": list }))
+            },
+            |scope| {
+                deleted_scopes.push(scope.to_string());
+                Ok(serde_json::json!({ "ok": true, "result": true }))
+            },
+            || {
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "result": desired
+                }))
+            },
+            |_| {
+                default_set_called = true;
+                Ok(serde_json::json!({ "ok": true, "result": true }))
+            },
+            || Ok(serde_json::json!({ "ok": true, "result": true })),
+            || Ok(serde_json::json!({ "ok": true, "result": { "type": "commands" } })),
+            || {
+                menu_set_called = true;
+                Ok(serde_json::json!({ "ok": true, "result": true }))
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, CommandSyncOutcome::Updated);
+        assert_eq!(deleted_scopes, vec!["all_private_chats"]);
+        assert!(!default_set_called);
+        assert!(!menu_set_called);
+    }
+
+    #[test]
+    fn sync_commands_full_sets_menu_button_to_commands_when_not_commands() {
+        let desired = commands::bot_commands();
+        let mut menu_set_called = false;
+        let outcome = sync_commands_full_with(
+            &desired,
+            api::SHADOWING_COMMAND_SCOPES,
+            |_| Ok(serde_json::json!({ "ok": true, "result": [] })),
+            |_| Ok(serde_json::json!({ "ok": true, "result": true })),
+            || Ok(serde_json::json!({ "ok": true, "result": desired })),
+            |_| Ok(serde_json::json!({ "ok": true, "result": true })),
+            || Ok(serde_json::json!({ "ok": true, "result": true })),
+            || Ok(serde_json::json!({ "ok": true, "result": { "type": "default" } })),
+            || {
+                menu_set_called = true;
+                Ok(serde_json::json!({ "ok": true, "result": true }))
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, CommandSyncOutcome::Updated);
+        assert!(menu_set_called);
     }
 }

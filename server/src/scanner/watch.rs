@@ -81,7 +81,18 @@ pub fn detect_changed_sessions(tracker: &mut SessionChangeTracker) -> DetectedCh
         return DetectedChanges::default();
     }
 
-    let db_meta_map = load_conversation_summary_meta();
+    // Id thư mục brain hiện có: nếu DB tóm tắt chưa có id nào trong số này (subagent mới) thì phải
+    // sao chép lại ngay, nếu không watcher sẽ đẩy subagent như một session top-level.
+    let brain_ids: Vec<String> = fs::read_dir(&brain_dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().is_dir())
+                .filter_map(|e| e.file_name().to_str().map(|s| s.to_string()))
+                .filter(|s| s != "tempmediaStorage" && !s.starts_with('.'))
+                .collect()
+        })
+        .unwrap_or_default();
+    let db_meta_map = load_summary_meta_covering(&brain_ids);
 
     // Map to quickly find parent ID for subagents
     let mut child_to_parent: HashMap<String, String> = HashMap::new();

@@ -120,6 +120,11 @@ pub fn chat_client_running() -> Option<HubClient> {
     check_running(&CHAT)
 }
 
+/// Client của hub tài khoản nếu đang chạy. Không mở hub mới.
+pub fn account_client_running() -> Option<HubClient> {
+    check_running(&ACCOUNT)
+}
+
 /// Client của hub tài khoản, mở nếu chưa có. Quota, đăng nhập, context window và quyền dùng hub này.
 pub fn account_client() -> Result<HubClient, String> {
     ensure(&ACCOUNT)

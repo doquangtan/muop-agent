@@ -10,6 +10,31 @@ static SUMMARY_CACHE: Mutex<Option<(String, HashMap<String, DbConversationMeta>)
 /// Lúc sao chép DB gần nhất. Agy ghi WAL liên tục khi đang chạy; không sao chép 32MB mỗi lần đổi.
 static LAST_COPY: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 const COPY_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+/// Khoảng tối thiểu khi sao chép cưỡng bức vì có conversation mới chưa có trong cache.
+/// Ngắn hơn nhiều để subagent vừa tạo không bị coi là session top-level trong 30 giây.
+const FORCED_COPY_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+/// Id thư mục brain đã kiểm tra sau một lần sao chép mới mà vẫn không có trong DB tóm tắt.
+/// Không ép sao chép lại cho các id này (tránh sao chép 16MB mỗi lần đổi khi có transcript mồ côi).
+static ABSENT_AFTER_FRESH_COPY: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+/// Cần sao chép cưỡng bức khi có id trên đĩa mà cache chưa có và chưa từng được xác nhận là vắng mặt.
+pub(super) fn needs_forced_copy(
+    ids: &[String],
+    cached: &HashMap<String, DbConversationMeta>,
+    absent: &HashSet<String>,
+) -> bool {
+    ids.iter()
+        .any(|id| !cached.contains_key(id) && !absent.contains(id))
+}
+
+/// Khoảng chờ tối thiểu giữa hai lần sao chép theo cờ cưỡng bức
+pub(super) fn copy_min_interval(force: bool) -> std::time::Duration {
+    if force {
+        FORCED_COPY_MIN_INTERVAL
+    } else {
+        COPY_MIN_INTERVAL
+    }
+}
 
 /// Chữ ký rẻ của DB nguồn và WAL (kích thước + mtime), không đọc nội dung
 fn summary_signature() -> String {
@@ -28,7 +53,7 @@ fn summary_signature() -> String {
 /// và một kết nối chỉ-đọc không mở được (`unable to open database file`), làm mất project của mọi
 /// conversation agy. Nên sao chép DB cùng WAL sang thư mục cache của muop-agent rồi đọc bản sao.
 /// Sao chép tối đa mỗi `COPY_MIN_INTERVAL`; trả `None` khi bị giới hạn (dùng kết quả đã cache).
-fn summary_db_copy() -> Option<PathBuf> {
+fn summary_db_copy(force: bool) -> Option<PathBuf> {
     let src = summary_db_path();
     if !src.exists() {
         return None;
@@ -42,7 +67,7 @@ fn summary_db_copy() -> Option<PathBuf> {
     let now = std::time::Instant::now();
     let mut last = LAST_COPY.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(t) = *last {
-        if now.duration_since(t) < COPY_MIN_INTERVAL && dst.exists() {
+        if now.duration_since(t) < copy_min_interval(force) && dst.exists() {
             return None;
         }
     }
@@ -58,6 +83,13 @@ fn summary_db_copy() -> Option<PathBuf> {
 }
 
 pub(super) fn load_conversation_summary_meta() -> HashMap<String, DbConversationMeta> {
+    load_summary_meta_covering(&[])
+}
+
+/// Như `load_conversation_summary_meta`, nhưng nếu DB đã đổi và cache chưa có một id trong `ids`
+/// (subagent hoặc conversation mới của agy vừa được ghi) thì sao chép ngay, bỏ qua giới hạn 30 giây.
+/// Không có id nào thiếu thì hành vi giống hệt bản thường.
+pub(super) fn load_summary_meta_covering(ids: &[String]) -> HashMap<String, DbConversationMeta> {
     let last_good = || {
         LAST_GOOD_SUMMARY_META
             .lock()
@@ -66,6 +98,7 @@ pub(super) fn load_conversation_summary_meta() -> HashMap<String, DbConversation
             .unwrap_or_default()
     };
     let sig = summary_signature();
+    let mut force = false;
     if let Some((cached_sig, map)) = SUMMARY_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -74,8 +107,14 @@ pub(super) fn load_conversation_summary_meta() -> HashMap<String, DbConversation
         if *cached_sig == sig {
             return map.clone();
         }
+        let absent = ABSENT_AFTER_FRESH_COPY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_default();
+        force = needs_forced_copy(ids, map, &absent);
     }
-    let Some(db) = summary_db_copy() else {
+    let Some(db) = summary_db_copy(force) else {
         // Bị giới hạn sao chép hoặc không có nguồn: dùng kết quả đọc gần nhất
         return SUMMARY_CACHE
             .lock()
@@ -131,6 +170,20 @@ pub(super) fn load_conversation_summary_meta() -> HashMap<String, DbConversation
     if map.is_empty() {
         return last_good();
     }
+    {
+        let mut absent_guard = ABSENT_AFTER_FRESH_COPY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let absent = absent_guard.get_or_insert_with(HashSet::new);
+        absent.retain(|id| !map.contains_key(id));
+        if force {
+            for id in ids {
+                if !map.contains_key(id) {
+                    absent.insert(id.clone());
+                }
+            }
+        }
+    }
     if let Ok(mut g) = LAST_GOOD_SUMMARY_META.lock() {
         *g = Some(map.clone());
     }
@@ -164,4 +217,54 @@ pub(super) fn normalize_project_path(raw_path: &str) -> (String, String) {
         }
     }
     (name, raw_path.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta(parent: &str) -> DbConversationMeta {
+        DbConversationMeta {
+            title: String::new(),
+            project_name: String::new(),
+            project_path: String::new(),
+            status: String::new(),
+            parent_id: parent.to_string(),
+            agent_name: "erp-app-agent".to_string(),
+        }
+    }
+
+    #[test]
+    fn forced_copy_when_new_subagent_missing_from_cache() {
+        let mut cached = HashMap::new();
+        cached.insert("parent-a".to_string(), meta(""));
+        let ids = vec!["parent-a".to_string(), "child-new".to_string()];
+        assert!(needs_forced_copy(&ids, &cached, &HashSet::new()));
+    }
+
+    #[test]
+    fn no_forced_copy_when_all_ids_cached() {
+        let mut cached = HashMap::new();
+        cached.insert("parent-a".to_string(), meta(""));
+        cached.insert("child-new".to_string(), meta("parent-a"));
+        let ids = vec!["parent-a".to_string(), "child-new".to_string()];
+        assert!(!needs_forced_copy(&ids, &cached, &HashSet::new()));
+    }
+
+    #[test]
+    fn no_forced_copy_for_orphan_already_confirmed_absent() {
+        // Transcript mồ côi (không có dòng trong DB): đã kiểm tra sau một lần sao chép mới thì không ép lại
+        let cached: HashMap<String, DbConversationMeta> = HashMap::new();
+        let ids = vec!["orphan".to_string()];
+        let mut absent = HashSet::new();
+        absent.insert("orphan".to_string());
+        assert!(!needs_forced_copy(&ids, &cached, &absent));
+        assert!(needs_forced_copy(&ids, &cached, &HashSet::new()));
+    }
+
+    #[test]
+    fn forced_copy_interval_is_shorter_than_normal() {
+        assert!(copy_min_interval(true) < copy_min_interval(false));
+        assert_eq!(copy_min_interval(false), COPY_MIN_INTERVAL);
+    }
 }

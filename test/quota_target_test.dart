@@ -1,5 +1,8 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:muop_agent/features/chat/domain/chat_entities.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:muop_agent/core/theme/app_theme.dart';
+import 'package:muop_agent/features/chat/presentation/chat_canvas_view.dart';
+import 'package:muop_agent/features/projects/domain/project_entities.dart';
 import 'package:muop_agent/features/quota/domain/quota_entities.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 
@@ -52,129 +55,144 @@ ConversationSession _session({
   );
 }
 
+ModelQuotaBucket _bucket(String window, double fraction) => ModelQuotaBucket(
+      bucketId: window,
+      displayName: window == '5h' ? '5 giờ' : 'Tuần',
+      description: '',
+      window: window,
+      remainingFraction: fraction,
+      remainingPercent: fraction * 100,
+      resetTime: '',
+    );
+
 void main() {
   group('resolveQuotaTarget', () {
-    test('màn chung không chọn conversation trả scope rỗng', () {
-      final target = resolveQuotaTarget(
-        session: null,
-        activeStream: null,
-        isNewConversationMode: false,
+    test('luôn lấy quota theo model đang chọn ở chatbox (máy chính & máy bridge)', () {
+      final agy = resolveQuotaTarget(
+        selectedModel: 'agy:gemini-4-hydrogen-high',
+      );
+      expect(agy.scope, kQuotaProviderAgy);
+      expect(agy.model, 'agy:gemini-4-hydrogen-high');
+
+      final claude = resolveQuotaTarget(
         selectedModel: 'claude-cli:claude-sonnet-5-5',
       );
-      expect(target.scope, '');
-    });
+      expect(claude.scope, kQuotaProviderClaude);
+      expect(claude.model, 'claude-cli:claude-sonnet-5-5');
 
-    test('lượt cuối của conversation ghép là agy thì hiện quota agy dù root là claude-cli', () {
-      final sess = _session(
-        source: 'claude-cli',
-        steps: [
-          _step(index: 1, type: 'USER_INPUT'),
-          _step(
-            index: 2,
-            type: 'PLANNER_RESPONSE',
-            model: 'claude-haiku-5-5',
-            provider: 'claude-cli',
-          ),
-          _step(index: 3, type: 'USER_INPUT'),
-          _step(
-            index: 4,
-            type: 'PLANNER_RESPONSE',
-            model: 'Gemini Hydrogen (High)',
-            provider: 'agy',
-          ),
-        ],
+      final peerAgy = resolveQuotaTarget(
+        selectedModel: 'peer:agy:gemini-4-neon-high',
       );
+      expect(peerAgy.scope, 'peer:agy');
+      expect(peerAgy.model, 'peer:agy:gemini-4-neon-high');
 
-      final target = resolveQuotaTarget(
-        session: sess,
-        activeStream: null,
-        isNewConversationMode: false,
-        selectedModel: 'claude-cli:claude-sonnet-5-5',
-      );
-      expect(target.scope, kQuotaProviderAgy);
-      expect(target.model, 'Gemini Hydrogen (High)');
-    });
-
-    test('lượt cuối agy chạy model Claude vẫn dùng quota agy nhờ step.provider', () {
-      final sess = _session(
-        source: 'claude-cli',
-        steps: [
-          _step(
-            index: 1,
-            type: 'PLANNER_RESPONSE',
-            model: 'claude-opus-5-5-high',
-            provider: 'agy',
-          ),
-        ],
-      );
-
-      final target = resolveQuotaTarget(
-        session: sess,
-        activeStream: null,
-        isNewConversationMode: false,
-        selectedModel: 'claude-cli:claude-sonnet-5-5',
-      );
-      expect(target.scope, kQuotaProviderAgy);
-      expect(target.model, 'claude-opus-5-5-high');
-    });
-
-    test('stream đang chạy ưu tiên hơn lượt cũ trong lịch sử', () {
-      final sess = _session(
-        source: 'claude-cli',
-        steps: [
-          _step(
-            index: 1,
-            type: 'PLANNER_RESPONSE',
-            model: 'claude-haiku-5-5',
-            provider: 'claude-cli',
-          ),
-        ],
-      );
-      final stream = ChatTurnStreamState(
-        conversationId: 'conv-1',
-        projectPath: '/tmp',
-        userPrompt: 'Tiếp tục',
-        streamingText: '',
-        isRunning: true,
-        activeStepType: 'thinking',
-        startedAt: DateTime(2026, 12, 20, 15),
-        provider: 'agy',
-        model: 'agy:gemini-4-hydrogen-high',
-      );
-
-      final target = resolveQuotaTarget(
-        session: sess,
-        activeStream: stream,
-        isNewConversationMode: false,
-        selectedModel: 'claude-cli:claude-sonnet-5-5',
-      );
-      expect(target.scope, kQuotaProviderAgy);
-      expect(target.model, 'agy:gemini-4-hydrogen-high');
-    });
-
-    test('không có lượt phản hồi nào thì dùng model đang chọn ở chatbox', () {
-      final emptySess = _session(
-        source: 'claude-cli',
-        steps: [_step(index: 1, type: 'USER_INPUT')],
-      );
-
-      final agyTarget = resolveQuotaTarget(
-        session: emptySess,
-        activeStream: null,
-        isNewConversationMode: false,
-        selectedModel: 'agy:gemini-4-neon-high',
-      );
-      expect(agyTarget.scope, kQuotaProviderAgy);
-      expect(agyTarget.model, 'agy:gemini-4-neon-high');
-
-      final peerClaudeTarget = resolveQuotaTarget(
-        session: null,
-        activeStream: null,
-        isNewConversationMode: true,
+      final peerClaude = resolveQuotaTarget(
         selectedModel: 'peer:claude-cli:claude-sonnet-5-5',
       );
-      expect(peerClaudeTarget.scope, 'peer:claude');
-      expect(peerClaudeTarget.model, 'peer:claude-cli:claude-sonnet-5-5');
+      expect(peerClaude.scope, 'peer:claude');
+      expect(peerClaude.model, 'peer:claude-cli:claude-sonnet-5-5');
+    });
+
+    test('providerLabel phân biệt máy chính và máy phụ', () {
+      expect(QuotaReport.missing('claude').providerLabel, 'Claude Code CLI');
+      expect(QuotaReport.missing('agy').providerLabel, 'Antigravity (agy)');
+      expect(
+        QuotaReport.missing('peer:claude').providerLabel,
+        'Claude Code CLI (máy phụ)',
+      );
+      expect(
+        QuotaReport.missing('peer:agy').providerLabel,
+        'Antigravity (agy) (máy phụ)',
+      );
     });
   });
+
+  testWidgets(
+    'chatbox luôn hiện quota theo model đang chọn ở chatbox, kể cả trong conversation cũ khác provider/bridge',
+    (tester) async {
+      final sess = _session(
+        source: 'claude-cli',
+        steps: [
+          _step(index: 0, type: 'USER_INPUT'),
+          _step(
+            index: 1,
+            type: 'PLANNER_RESPONSE',
+            model: 'claude-haiku-5-5',
+            provider: 'claude-cli',
+          ),
+        ],
+      );
+
+      final selected = 'peer:agy:gemini-4-hydrogen-high';
+      final target = resolveQuotaTarget(selectedModel: selected);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildAppTheme(
+            seedColor: const Color(0xFF00897B),
+            brightness: Brightness.light,
+          ),
+          home: Scaffold(
+            body: ChatCanvasView(
+              session: sess,
+              projects: const <ProjectWorkspace>[],
+              selectedProject: null,
+              availableAgents: const ['Coordinator'],
+              availableModels: const [
+                'claude-cli:claude-haiku-5-5',
+                'peer:agy:gemini-4-hydrogen-high',
+              ],
+              quotaScope: target.scope,
+              quotaModel: target.model,
+              quotaReports: {
+                'claude': QuotaReport(
+                  provider: 'claude',
+                  groups: [
+                    ModelQuotaGroup(
+                      displayName: 'Claude',
+                      description: '',
+                      buckets: [_bucket('weekly', 0.11), _bucket('5h', 0.22)],
+                    ),
+                  ],
+                ),
+                'peer:agy': QuotaReport(
+                  provider: 'agy',
+                  groups: [
+                    ModelQuotaGroup(
+                      displayName: 'Gemini',
+                      description: '',
+                      buckets: [_bucket('weekly', 0.88), _bucket('5h', 0.99)],
+                    ),
+                  ],
+                ),
+              },
+              selectedAgent: 'Coordinator',
+              selectedModel: selected,
+              isNewConversationMode: false,
+              isSending: false,
+              activeStream: null,
+              onSelectProject: (_) {},
+              onSelectAgent: (_) {},
+              onSelectModel: (_) {},
+              onStartNewConversation: () {},
+              onSendMessage: (_, _) {},
+              onStopTurn: () {},
+              onOpenFileBrowser: () {},
+              onOpenChangesTab: () {},
+              onInspectFileChange: (_, _) {},
+              onDownloadFile: (_) {},
+              onOpenDownloadedFile: (_) {},
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 300));
+
+      // Phải hiện quota của máy bridge (88% / 99%), không hiện quota của conversation Claude cũ (11% / 22%)
+      expect(find.textContaining('88%'), findsOneWidget);
+      expect(find.textContaining('99%'), findsOneWidget);
+      expect(find.textContaining('11%'), findsNothing);
+      expect(find.textContaining('22%'), findsNothing);
+    },
+  );
 }

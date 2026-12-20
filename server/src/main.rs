@@ -282,6 +282,8 @@ async fn serve() {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("Không thể bind cổng 8787");
+    // Đồng bộ danh sách lệnh slash của Telegram Bot ở nền sau khi máy chủ sẵn sàng
+    telegram::spawn_sync_commands();
     let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
