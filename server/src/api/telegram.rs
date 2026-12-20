@@ -101,7 +101,10 @@ pub async fn handle_telegram_config(Json(req): Json<TelegramConfigRequest>) -> i
     })
     .await;
     match outcome {
-        Some(Ok(())) => reply(StatusCode::OK, state_blocking(true, "").await),
+        Some(Ok(())) => {
+            telegram::spawn_sync_commands();
+            reply(StatusCode::OK, state_blocking(true, "").await)
+        }
         Some(Err(e)) => reply(StatusCode::BAD_REQUEST, state_blocking(false, e).await),
         None => reply(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -178,7 +181,10 @@ pub async fn handle_telegram_set_webhook(
     })
     .await;
     match outcome {
-        Some(Ok(st)) => reply(StatusCode::OK, st),
+        Some(Ok(st)) => {
+            telegram::spawn_sync_commands();
+            reply(StatusCode::OK, st)
+        }
         Some(Err((status, e))) => reply(status, state_blocking(false, e).await),
         None => reply(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -216,7 +222,10 @@ pub async fn handle_telegram_bot_refresh() -> impl IntoResponse {
     })
     .await;
     match outcome {
-        Some(Ok(())) => reply(StatusCode::OK, state_blocking(true, "").await),
+        Some(Ok(())) => {
+            telegram::spawn_sync_commands();
+            reply(StatusCode::OK, state_blocking(true, "").await)
+        }
         Some(Err((status, e))) => reply(status, state_blocking(false, e).await),
         None => reply(
             StatusCode::INTERNAL_SERVER_ERROR,

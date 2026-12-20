@@ -67,7 +67,7 @@ pub(super) fn get_single_session_inner(
     // hoặc sau khi server khởi động lại, hỏi nhanh hub đang chạy để không gắn nhầm `interrupted`.
     let hub_running =
         if !is_stream_running && !live_agy_cids.contains(target_id) && parsed.status == "running" {
-            crate::agy_account::chat_hub_running()
+            crate::agy_account::any_hub_running()
                 .and_then(|c| crate::chat::agy_cascade_busy(&c, target_id, Duration::from_secs(2)))
                 .unwrap_or(false)
         } else {

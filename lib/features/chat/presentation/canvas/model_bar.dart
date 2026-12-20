@@ -61,13 +61,6 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
   bool _isClaudeCliModel(String modelId) =>
       remoteModelId(modelId).startsWith('claude-cli:');
 
-  /// Thứ tự khối trong menu: Claude máy chính, Antigravity máy chính, Claude máy phụ, Antigravity máy phụ
-  int _sectionRank(ModelGroup group) {
-    final peer = isPeerModel(group.id);
-    final claude = _isClaudeCliModel(group.id);
-    return (peer ? 2 : 0) + (claude ? 0 : 1);
-  }
-
   String _formatModelLabel(String modelId) {
     // Nhãn do server gửi (model Claude suy ra từ id, model agy lấy từ `agy models`)
     final fromServer = widget.modelLabels[modelId];
@@ -104,7 +97,48 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     return null;
   }
 
-  /// Bộ chọn model: menu nhóm theo tên (ví dụ "Gemini 4 Argon") và menu mức (Low/Medium/High/XHigh) bên cạnh.
+  /// Nhóm theo 4 CLI theo thứ tự: `Claude`, `Agy`, `Claude - <máy phụ>`, `Agy - <máy phụ>`.
+  /// Chỉ giữ các CLI có ít nhất một model.
+  List<_CliModelBucket> _buildCliBuckets(List<ModelGroup> groups) {
+    final host = widget.peerHost.trim();
+    final peerHost = host.isEmpty ? 'máy phụ' : host;
+    final defs = [
+      (id: 'local:claude', label: 'Claude', isPeer: false, isClaude: true),
+      (id: 'local:agy', label: 'Agy', isPeer: false, isClaude: false),
+      (
+        id: 'peer:claude',
+        label: 'Claude - $peerHost',
+        isPeer: true,
+        isClaude: true,
+      ),
+      (id: 'peer:agy', label: 'Agy - $peerHost', isPeer: true, isClaude: false),
+    ];
+    final buckets = <_CliModelBucket>[];
+    for (final d in defs) {
+      final matched = [
+        for (final g in groups)
+          if (isPeerModel(g.id) == d.isPeer &&
+              _isClaudeCliModel(g.id) == d.isClaude)
+            g,
+      ];
+      if (matched.isNotEmpty) {
+        buckets.add(
+          _CliModelBucket(
+            id: d.id,
+            label: d.label,
+            isPeer: d.isPeer,
+            isClaude: d.isClaude,
+            groups: matched,
+          ),
+        );
+      }
+    }
+    return buckets;
+  }
+
+  /// Bộ chọn model 2 bậc:
+  /// - Bậc 1: chọn CLI (`Claude`, `Agy`, `Claude - <máy>`, `Agy - <máy>`).
+  /// - Bậc 2: chọn model thuộc CLI vừa chọn (kèm nút quay lại bậc 1).
   /// Chuyển nhóm giữ nguyên mức đang chọn nếu nhóm mới có, không thì dùng Medium.
   Widget _buildModelSelector(
     ColorScheme colorScheme,
@@ -118,7 +152,15 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     );
     // Gom theo khối và ưu tiên các model Gemini lên đầu trong khối Antigravity (agy)
     final groups = sortModelGroupsForSelection(rawGroups);
+    final buckets = _buildCliBuckets(groups);
     final current = _groupOfSelected(groups);
+    final currentCliId = () {
+      final id = current?.id ?? widget.selectedModel;
+      final peer = isPeerModel(id);
+      final claude = _isClaudeCliModel(id);
+      return '${peer ? 'peer' : 'local'}:${claude ? 'claude' : 'agy'}';
+    }();
+    final currentCli = buckets.where((b) => b.id == currentCliId).firstOrNull;
     final effort = groups
         .expand((g) => g.options)
         .where((o) => o.id == widget.selectedModel)
@@ -131,8 +173,10 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
       mainAxisSize: MainAxisSize.min,
       children: [
         PopupMenuButton<String>(
-          tooltip:
-              'Chọn model: Claude Code CLI (claude) hoặc Antigravity (agy)',
+          tooltip: currentCli == null
+              ? 'Chọn model: Claude Code CLI hoặc Antigravity (agy)'
+              : 'Chọn model (${currentCli.label} · $groupLabel)',
+          constraints: const BoxConstraints(minWidth: 220, maxWidth: 320),
           onSelected: (groupId) {
             final group = groups.firstWhere((g) => g.id == groupId);
             widget.onSelectModel(
@@ -140,44 +184,11 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
             );
           },
           itemBuilder: (ctx) => [
-            for (var i = 0; i < groups.length; i++) ...[
-              if (i == 0 ||
-                  _sectionRank(groups[i]) != _sectionRank(groups[i - 1]))
-                ..._providerHeaderEntries(
-                  groups[i].id,
-                  colorScheme,
-                  showDivider: i > 0,
-                ),
-              PopupMenuItem<String>(
-                value: groups[i].id,
-                child: Row(
-                  children: [
-                    Icon(
-                      Icons.auto_awesome_rounded,
-                      size: 15,
-                      color: isPeerModel(groups[i].id)
-                          ? colorScheme.tertiary
-                          : identical(groups[i], current)
-                          ? colorScheme.primary
-                          : colorScheme.onSurfaceVariant,
-                    ),
-                    const SizedBox(width: 8),
-                    Flexible(
-                      child: Text(
-                        groups[i].label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontWeight: identical(groups[i], current)
-                              ? FontWeight.w800
-                              : FontWeight.w500,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
+            _TwoStepModelMenuEntry(
+              buckets: buckets,
+              selectedGroupId: current?.id,
+              currentCliId: currentCli?.id,
+            ),
           ],
           child: Row(
             mainAxisSize: MainAxisSize.min,
@@ -270,54 +281,6 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     );
   }
 
-  /// Header của mỗi khối trong popup chọn model. Khối máy phụ ghi tên máy: `Claude Cli · <máy>`
-  List<PopupMenuEntry<String>> _providerHeaderEntries(
-    String modelId,
-    ColorScheme colorScheme, {
-    required bool showDivider,
-  }) {
-    final isClaude = _isClaudeCliModel(modelId);
-    final isPeer = isPeerModel(modelId);
-    final host = widget.peerHost.trim();
-    final accent = isPeer ? colorScheme.tertiary : colorScheme.primary;
-    final title = isPeer
-        ? (isClaude
-              ? 'Claude Cli · ${host.isEmpty ? 'máy phụ' : host}'
-              : 'Agy · ${host.isEmpty ? 'máy phụ' : host}')
-        : (isClaude
-              ? 'Claude Code CLI · limit tài khoản Claude'
-              : 'Antigravity (agy) · quota Gemini/Claude');
-    return [
-      if (showDivider) const PopupMenuDivider(),
-      PopupMenuItem<String>(
-        enabled: false,
-        height: 34,
-        child: Row(
-          children: [
-            Icon(
-              isPeer
-                  ? Icons.lan_rounded
-                  : (isClaude ? Icons.terminal_rounded : Icons.hub_rounded),
-              size: 14,
-              color: accent,
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                title,
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w700,
-                  color: colorScheme.onSurfaceVariant,
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    ];
-  }
-
   /// Lọc model theo conversation: conversation trên máy chính giữ model cùng provider và cho
   /// phép chọn thêm model máy phụ (`peer:`) để tiếp tục thực thi qua cầu nối; conversation
   /// chạy trực tiếp trên máy phụ giữ model máy phụ cùng provider.
@@ -334,17 +297,14 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     );
   }
 
-  /// Provider của thanh quota. Thanh ở màn chat dùng provider của cuộc chat (`quotaScope`);
-  /// màn chung thì theo model đang chọn.
+  /// Provider của thanh quota, luôn lấy theo model đang chọn ở chatbox
+  /// (`peer:<provider>` nếu model thuộc máy bridge). Fallback về `quotaScope` nếu chưa chọn model.
   String get _quotaProvider {
+    if (widget.selectedModel.isNotEmpty && widget.selectedModel != 'default') {
+      return quotaScopeFromModel(widget.selectedModel);
+    }
     if (widget.quotaScope.isNotEmpty) return widget.quotaScope;
-    final base = _isClaudeCliModel(widget.selectedModel)
-        ? kQuotaProviderClaude
-        : kQuotaProviderAgy;
-    // Model máy phụ: quota của máy phụ (`peer:<provider>`)
-    return isPeerModel(widget.selectedModel)
-        ? '$kPeerQuotaScopePrefix$base'
-        : base;
+    return kQuotaProviderAgy;
   }
 
   /// Nhóm quota của provider đang hiển thị, chọn theo model đang chọn (agy có nhiều nhóm).
@@ -380,9 +340,9 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
       }
     }
 
-    final m = (widget.quotaModel.isNotEmpty
-            ? widget.quotaModel
-            : widget.selectedModel)
+    final m = (widget.selectedModel.isNotEmpty && widget.selectedModel != 'default'
+            ? widget.selectedModel
+            : widget.quotaModel)
         .toLowerCase();
     if (m.contains('claude') || m.contains('gpt')) {
       return (
@@ -859,15 +819,283 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     );
   }
 
-  /// Bảng chi tiết quota. Chat Claude chỉ có Claude, chat agy chỉ có agy;
-  /// màn chung có cả hai. Provider chưa có dữ liệu vẫn hiện mục với lý do.
+  /// Bảng chi tiết quota theo model đang chọn ở chatbox (máy chính hoặc máy bridge).
+  /// Provider chưa có dữ liệu vẫn hiện mục với lý do.
   void _showQuotaSheet(BuildContext context) {
-    final providers = widget.quotaScope.isEmpty
+    final providers = _quotaProvider.isEmpty
         ? const [kQuotaProviderAgy, kQuotaProviderClaude]
-        : [widget.quotaScope];
+        : [_quotaProvider];
     showQuotaDetailSheet(context, [
       for (final p in providers)
         widget.quotaReports[p] ?? QuotaReport.missing(p),
     ], onRecheckAgyVerification: widget.onRecheckAgyVerification);
+  }
+}
+
+class _CliModelBucket {
+  const _CliModelBucket({
+    required this.id,
+    required this.label,
+    required this.isPeer,
+    required this.isClaude,
+    required this.groups,
+  });
+
+  final String id;
+  final String label;
+  final bool isPeer;
+  final bool isClaude;
+  final List<ModelGroup> groups;
+}
+
+/// Nội dung popup chọn model 2 bậc bên trong `PopupMenuButton`:
+/// - Bậc 1: danh sách CLI (`Claude`, `Agy`, `Claude - <máy>`, `Agy - <máy>`).
+/// - Bậc 2: danh sách model của CLI đã chọn (kèm nút quay lại bậc 1).
+class _TwoStepModelMenuEntry extends PopupMenuEntry<String> {
+  const _TwoStepModelMenuEntry({
+    required this.buckets,
+    required this.selectedGroupId,
+    required this.currentCliId,
+  });
+
+  final List<_CliModelBucket> buckets;
+  final String? selectedGroupId;
+  final String? currentCliId;
+
+  @override
+  double get height => kMinInteractiveDimension;
+
+  @override
+  bool represents(String? value) =>
+      value != null &&
+      buckets.any((b) => b.groups.any((g) => g.id == value));
+
+  @override
+  State<_TwoStepModelMenuEntry> createState() => _TwoStepModelMenuEntryState();
+}
+
+class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
+  String? _activeCliId;
+
+  @override
+  void initState() {
+    super.initState();
+    // Chỉ có 1 CLI khả dụng (ví dụ conversation máy phụ): mở thẳng danh sách model
+    if (widget.buckets.length == 1) {
+      _activeCliId = widget.buckets.first.id;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+    final menuWidth = math.min(268.0, MediaQuery.sizeOf(context).width - 48);
+    final duration = reduceMotionOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 180);
+
+    if (widget.buckets.isEmpty) {
+      return SizedBox(
+        width: menuWidth,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          child: Text(
+            'Chưa có model nào',
+            style: textTheme.bodyMedium?.copyWith(
+              color: colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ),
+      );
+    }
+
+    final activeBucket = _activeCliId == null
+        ? null
+        : widget.buckets.where((b) => b.id == _activeCliId).firstOrNull;
+
+    return SizedBox(
+      width: menuWidth,
+      child: AnimatedSize(
+        duration: duration,
+        curve: Curves.easeOutCubic,
+        alignment: Alignment.topCenter,
+        child: activeBucket == null
+            ? _buildCliStep(colorScheme, textTheme)
+            : _buildModelsStep(colorScheme, textTheme, activeBucket),
+      ),
+    );
+  }
+
+  Widget _buildCliStep(ColorScheme colorScheme, TextTheme textTheme) {
+    return Column(
+      key: const ValueKey('cli-step'),
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 6, 14, 6),
+          child: Text(
+            'Chọn CLI',
+            style: textTheme.labelSmall?.copyWith(
+              fontWeight: FontWeight.w700,
+              color: colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ),
+        for (final bucket in widget.buckets)
+          _buildCliRow(colorScheme, textTheme, bucket),
+      ],
+    );
+  }
+
+  Widget _buildCliRow(
+    ColorScheme colorScheme,
+    TextTheme textTheme,
+    _CliModelBucket bucket,
+  ) {
+    final isCurrent = bucket.id == widget.currentCliId;
+    final accent = bucket.isPeer ? colorScheme.tertiary : colorScheme.primary;
+    final icon = bucket.isPeer
+        ? Icons.lan_rounded
+        : (bucket.isClaude ? Icons.terminal_rounded : Icons.hub_rounded);
+    return InkWell(
+      key: Key('cli-option-${bucket.id}'),
+      onTap: () => setState(() => _activeCliId = bucket.id),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+        child: Row(
+          children: [
+            Icon(icon, size: 16, color: accent),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                bucket.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: textTheme.bodyMedium?.copyWith(
+                  fontWeight: isCurrent ? FontWeight.w800 : FontWeight.w600,
+                  color: bucket.isPeer
+                      ? colorScheme.tertiary
+                      : colorScheme.onSurface,
+                ),
+              ),
+            ),
+            if (isCurrent) ...[
+              Icon(Icons.check_rounded, size: 15, color: accent),
+              const SizedBox(width: 4),
+            ],
+            Icon(
+              Icons.chevron_right_rounded,
+              size: 18,
+              color: colorScheme.onSurfaceVariant,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildModelsStep(
+    ColorScheme colorScheme,
+    TextTheme textTheme,
+    _CliModelBucket bucket,
+  ) {
+    final accent = bucket.isPeer ? colorScheme.tertiary : colorScheme.primary;
+    final canGoBack = widget.buckets.length > 1;
+    final headerContent = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+      child: Row(
+        children: [
+          if (canGoBack) ...[
+            Icon(Icons.arrow_back_rounded, size: 16, color: accent),
+            const SizedBox(width: 8),
+          ] else ...[
+            Icon(
+              bucket.isPeer
+                  ? Icons.lan_rounded
+                  : (bucket.isClaude
+                        ? Icons.terminal_rounded
+                        : Icons.hub_rounded),
+              size: 15,
+              color: accent,
+            ),
+            const SizedBox(width: 8),
+          ],
+          Expanded(
+            child: Text(
+              bucket.label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: textTheme.labelMedium?.copyWith(
+                fontWeight: FontWeight.w800,
+                color: accent,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+
+    return Column(
+      key: ValueKey('model-step-${bucket.id}'),
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (canGoBack)
+          InkWell(
+            key: const Key('model-menu-back'),
+            onTap: () => setState(() => _activeCliId = null),
+            child: headerContent,
+          )
+        else
+          headerContent,
+        const Divider(height: 1),
+        for (final group in bucket.groups)
+          _buildModelRow(colorScheme, textTheme, bucket, group),
+      ],
+    );
+  }
+
+  Widget _buildModelRow(
+    ColorScheme colorScheme,
+    TextTheme textTheme,
+    _CliModelBucket bucket,
+    ModelGroup group,
+  ) {
+    final isCurrent = group.id == widget.selectedGroupId;
+    final accent = bucket.isPeer ? colorScheme.tertiary : colorScheme.primary;
+    return InkWell(
+      key: Key('model-option-${group.id}'),
+      onTap: () => Navigator.of(context).pop(group.id),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        child: Row(
+          children: [
+            Icon(
+              Icons.auto_awesome_rounded,
+              size: 15,
+              color: bucket.isPeer
+                  ? colorScheme.tertiary
+                  : isCurrent
+                  ? colorScheme.primary
+                  : colorScheme.onSurfaceVariant,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                group.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: textTheme.bodyMedium?.copyWith(
+                  fontWeight: isCurrent ? FontWeight.w800 : FontWeight.w500,
+                ),
+              ),
+            ),
+            if (isCurrent) Icon(Icons.check_rounded, size: 15, color: accent),
+          ],
+        ),
+      ),
+    );
   }
 }

@@ -26,6 +26,8 @@ import 'package:muop_agent/features/chat/domain/chat_entities.dart';
 import 'package:muop_agent/features/chat/domain/chat_repository.dart';
 import 'package:muop_agent/features/chat/domain/model_groups.dart';
 import 'package:muop_agent/features/chat/domain/outgoing_message.dart';
+import 'package:muop_agent/features/chat/domain/pending_new_conversation.dart';
+import 'package:muop_agent/features/sessions/domain/selection_detail.dart';
 import 'package:muop_agent/features/chat/presentation/chat_canvas_view.dart';
 import 'package:muop_agent/features/connection/domain/connection_repository.dart';
 import 'package:muop_agent/features/docker/presentation/docker_screen.dart';
@@ -184,6 +186,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   final Map<String, String> _modelBySession = {};
   bool _isNewConversationMode = false;
   bool _isSendingPrompt = false;
+
+  /// Lượt gửi đang chờ máy chủ gắn conversation id (chỉ khi gửi vào conversation chưa có id).
+  /// Stream đầu tiên khớp lượt này mới được chuyển khung chat sang conversation đó.
+  PendingNewConversation? _pendingNewConversation;
 
   /// Tin nhắn vừa gửi từ app, theo khóa đích (id conversation, hoặc `pending_optimistic` khi chưa có).
   /// Hiện ngay trên khung chat; máy chủ xác nhận thì giữ nguyên, lỗi thì có thử lại/huỷ.
@@ -614,12 +620,20 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
           ..._activeStreams,
           streamState.conversationId: streamState,
         };
-        // Chuyển sang conversation thật khi stream của prompt vừa gửi (pending_optimistic)
-        // đã có id, kể cả khi lúc gửi chưa có id nên chưa chọn được session nào
-        if ((_isNewConversationMode || _selectedSessionId == null) &&
+        // Chuyển sang conversation thật khi stream CỦA LƯỢT VỪA GỬI (pending_optimistic) đã có id.
+        // Chỉ nhận stream khớp prompt và không thuộc conversation đã có lúc gửi: stream của conversation
+        // khác đang chạy không được kéo khung chat đi. Người dùng đã tự chọn conversation khác thì không đổi.
+        final pendingNew = _pendingNewConversation;
+        if (pendingNew != null &&
+            (_isNewConversationMode || _selectedSessionId == null) &&
             _activeStreams.containsKey('pending_optimistic') &&
-            streamState.conversationId.isNotEmpty &&
-            streamState.isRunning) {
+            matchesPendingNewConversation(
+              pending: pendingNew,
+              conversationId: streamState.conversationId,
+              streamPrompt: streamState.userPrompt,
+              isRunning: streamState.isRunning,
+            )) {
+          _pendingNewConversation = null;
           _isNewConversationMode = false;
           _selectedSessionId = streamState.conversationId;
           _activeStreams = Map<String, ChatTurnStreamState>.from(_activeStreams)
@@ -777,6 +791,16 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       _isLoading = false;
       _syncDefaultSelections();
     });
+    // Conversation được app tự chọn (lần đầu mở app) chưa có steps: tải chi tiết như khi người dùng bấm chọn
+    if (needsDetailForSelection(
+      selectedId: _selectedSessionId,
+      isNewConversationMode: _isNewConversationMode,
+      sessions: _sessions,
+      loadingIds: _detailLoadingIds,
+      failedIds: _detailFailedIds,
+    )) {
+      _loadFullSessionDetail(_selectedSessionId!);
+    }
     _syncExploreTarget();
     _refreshActiveInteractions();
     // Setup file changes listener và join conversation room
@@ -1610,6 +1634,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     if (status.connected && !wasConnected) {
       unawaited(_loadPeerData());
       unawaited(_refreshPeerMounts());
+    } else if (!status.connected && wasConnected && isPeerQuotaScope(_quotaScope)) {
+      unawaited(_refreshQuota());
     }
   }
 
@@ -2021,6 +2047,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
         _activeStreams = {..._activeStreams, optKey: optState};
       }
       _addOutgoing(outgoing);
+      if (targetConvId.isEmpty) {
+        // Conversation mới: ghi lại các conversation đã có để không nhận nhầm stream của chúng
+        _pendingNewConversation = PendingNewConversation(
+          prompt: promptText,
+          baselineIds: {..._sessions.map((s) => s.id), ..._activeStreams.keys},
+        );
+      }
     });
 
     final isContinuingLocalOnPeer = _isContinuingOnPeer(
@@ -2043,14 +2076,19 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
 
     if (result.ok) {
       setState(() {
-        _isNewConversationMode = false;
+        _pendingNewConversation = null;
+        // Máy chủ trả id xong chỉ chuyển khung chat khi người dùng vẫn đang ở khung conversation mới
+        // (hoặc chưa chọn gì). Nếu họ đã mở conversation khác trong lúc chờ thì không kéo họ đi.
+        final stillOnNewView =
+            _isNewConversationMode || _selectedSessionId == null;
+        if (stillOnNewView) _isNewConversationMode = false;
         if (result.conversationId.isNotEmpty &&
             result.source.isNotEmpty &&
             !isContinuingLocalOnPeer) {
           _sourceByConversation[result.conversationId] = result.source;
         }
         if (result.conversationId.isNotEmpty) {
-          _selectedSessionId = result.conversationId;
+          if (stillOnNewView) _selectedSessionId = result.conversationId;
           // Ghi nhớ model đã dùng cho conversation này để lần sau mở lại vẫn giữ nguyên
           _modelBySession[result.conversationId] = effectiveModel;
           if (optKey != result.conversationId &&
@@ -2076,6 +2114,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       }
     } else {
       setState(() {
+        _pendingNewConversation = null;
         final currentOpt = _activeStreams[optKey] ?? optState;
         _activeStreams = {
           ..._activeStreams,
@@ -3215,21 +3254,17 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     );
   }
 
-  /// Phạm vi quota và model tương ứng:
-  /// - Lấy theo agent đang phản hồi / phản hồi ở lượt cuối cùng của conversation.
-  /// - Nếu chưa có lượt nào (cuộc chat mới hoặc chưa có phản hồi), lấy theo model đang chọn ở chatbox.
-  /// - Màn chung (chưa chọn cuộc chat): trả về scope rỗng.
+  /// Phạm vi quota và model tương ứng: chỉ lấy theo model đang chọn ở chatbox,
+  /// không phụ thuộc vào conversation hay lượt đang chạy.
   ({String scope, String model}) get _quotaTarget => resolveQuotaTarget(
-    session: _activeSession,
-    activeStream: _currentSessionStream,
-    isNewConversationMode: _isNewConversationMode,
     selectedModel: _effectiveModel,
   );
 
   String get _quotaScope => _quotaTarget.scope;
 
-  /// Lấy quota đúng cho màn đang mở: chat Claude → `/api/quota/claude`, chat agy → `/api/quota/agy`,
-  /// màn chung → `/api/quota` (cả hai). Không kết nối được thì báo "không có dữ liệu", không giữ số cũ.
+  /// Lấy quota đúng theo model đang chọn ở chatbox: Claude → `/api/quota/claude`,
+  /// agy → `/api/quota/agy`, máy bridge (`peer:*`) → `/api/bridge/quota?provider=*`.
+  /// Không kết nối được thì báo "không có dữ liệu", không giữ số cũ.
   Future<void> _refreshQuota() async {
     final scope = _quotaScope;
     final seq = ++_quotaRequestSeq;
@@ -4189,10 +4224,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
           _selectedModel = m;
           _modelBySession[_modelMemoryKey] = m;
         });
-        if (isPeerQuotaScope(_quotaScope) &&
-            !_quotaReports.containsKey(_quotaScope)) {
-          unawaited(_refreshQuota());
-        }
       },
       onStartNewConversation: () =>
           _startNewConversationInProject(_activeChatProject),

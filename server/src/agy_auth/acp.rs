@@ -269,14 +269,43 @@ pub fn list_models_via_hub() -> Result<Vec<(String, String)>, String> {
     Ok(models)
 }
 
-/// Danh sách đầy đủ model của `GetAvailableModels` (không lọc), sắp theo phiên bản mới nhất trước.
-/// Model không có số phiên bản (ví dụ `tab_*`) xếp cuối. Hàm thuần, có test.
+/// Danh sách model chat/agent của `GetAvailableModels`, sắp theo phiên bản mới nhất trước.
+/// - Khi hub trả `response.agentModelSorts` (cùng allowlist với `agy models` và
+///   `GetUserStatus.cascadeModelConfigData.clientModelConfigs`), chỉ giữ các model nằm trong
+///   allowlist đó và không nằm trong `deprecatedModelIds`.
+/// - Dự phòng khi thiếu `agentModelSorts`: loại `deprecatedModelIds`, các nhóm non-chat
+///   (`commandModelIds`, `imageGenerationModelIds`, `mqueryModelIds`, `webSearchModelIds`,
+///   `commitMessageModelIds`, `audioTranscriptionModelIds`, `tieredModelIds`) và id nội bộ
+///   (`tab_*`, `*-sonar`, `*-worker*`, `*-tiered*`).
+/// Hàm thuần, có test.
 pub(crate) fn hub_chat_models(v: &Value) -> Vec<(String, String)> {
     let Some(models) = v.pointer("/response/models").and_then(Value::as_object) else {
         return Vec::new();
     };
+    let deprecated: std::collections::HashSet<&str> = v
+        .pointer("/response/deprecatedModelIds")
+        .and_then(Value::as_object)
+        .map(|obj| obj.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    let allowed = collect_agent_sort_ids(v);
+    let excluded = if allowed.is_empty() {
+        collect_non_chat_model_ids(v)
+    } else {
+        std::collections::HashSet::new()
+    };
+
     let mut out: Vec<(String, String)> = models
         .iter()
+        .filter(|(id, _)| {
+            let key = id.as_str();
+            if deprecated.contains(key) {
+                return false;
+            }
+            if !allowed.is_empty() {
+                return allowed.contains(key);
+            }
+            !excluded.contains(key) && !is_internal_hub_model_id(key)
+        })
         .map(|(id, info)| {
             let name = info
                 .get("displayName")
@@ -290,6 +319,69 @@ pub(crate) fn hub_chat_models(v: &Value) -> Vec<(String, String)> {
         .collect();
     sort_agy_models(&mut out);
     out
+}
+
+fn collect_agent_sort_ids(v: &Value) -> std::collections::HashSet<&str> {
+    let mut out = std::collections::HashSet::new();
+    let Some(sorts) = v
+        .pointer("/response/agentModelSorts")
+        .and_then(Value::as_array)
+    else {
+        return out;
+    };
+    for sort in sorts {
+        let Some(groups) = sort.get("groups").and_then(Value::as_array) else {
+            continue;
+        };
+        for group in groups {
+            let Some(ids) = group.get("modelIds").and_then(Value::as_array) else {
+                continue;
+            };
+            for id in ids.iter().filter_map(Value::as_str) {
+                if !id.is_empty() {
+                    out.insert(id);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_non_chat_model_ids(v: &Value) -> std::collections::HashSet<&str> {
+    let mut out = std::collections::HashSet::new();
+    for path in [
+        "/response/commandModelIds",
+        "/response/imageGenerationModelIds",
+        "/response/mqueryModelIds",
+        "/response/webSearchModelIds",
+        "/response/commitMessageModelIds",
+        "/response/audioTranscriptionModelIds",
+    ] {
+        if let Some(arr) = v.pointer(path).and_then(Value::as_array) {
+            for id in arr.iter().filter_map(Value::as_str) {
+                out.insert(id);
+            }
+        }
+    }
+    if let Some(tiered) = v
+        .pointer("/response/tieredModelIds")
+        .and_then(Value::as_object)
+    {
+        for arr in tiered.values().filter_map(Value::as_array) {
+            for id in arr.iter().filter_map(Value::as_str) {
+                out.insert(id);
+            }
+        }
+    }
+    out
+}
+
+fn is_internal_hub_model_id(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    lower.starts_with("tab_")
+        || lower.contains("-sonar")
+        || lower.contains("-worker")
+        || lower.contains("-tiered")
 }
 
 /// Ưu tiên model Gemini lên đầu trong danh sách model agy, sau đó đến các model khác (Claude, GPT, Orchestrator, Tab...).
@@ -450,17 +542,37 @@ mod tests {
     }
 
     #[test]
-    fn hub_chat_models_lists_all_models_newest_first() {
-        let v = json!({"response": {"models": {
-            "gemini-4-neon-high": {"displayName": "Gemini 4 Neon (High)"},
-            "gemini-2.5-flash": {"displayName": "Gemini 2.5 Flash"},
-            "gemini-3.1-flash-lite": {"displayName": "Gemini 3.1 Flash Lite"},
-            "gemini-3.8-flash-tiered": {"displayName": "Gemini 3.8 Flash"},
-            "claude-opus-5-5-high": {"displayName": "Claude Opus 5.5 (High)"},
-            "tab_flash_lite_preview": {"displayName": "Tab"},
-            "gemini-pro-orchestrator": {"displayName": "Orchestrator"},
-            "gemini-4-hydrogen-low": {}
-        }}});
+    fn hub_chat_models_uses_agent_model_sorts_allowlist_and_skips_deprecated() {
+        let v = json!({"response": {
+            "models": {
+                "gemini-4-neon-high": {"displayName": "Gemini 4 Neon (High)", "recommended": true},
+                "gemini-2.5-flash": {"displayName": "Gemini 3.5 Flash Lite", "recommended": true},
+                "gemini-3.1-flash-lite": {"displayName": "Gemini 3.1 Flash Lite", "recommended": true},
+                "gemini-3.8-flash-tiered": {"recommended": true},
+                "gemini-4-hydrogen-tiered-high": {"displayName": "Gemini Hydrogen (High)", "recommended": true},
+                "gemini-4-hydrogen-sonar": {"recommended": true},
+                "gemini-3.1-flash-image": {"displayName": "Gemini 3.1 Flash Image"},
+                "gemini-flash-worker-agy": {"displayName": "Gemini Helium (Orchestrator)"},
+                "claude-opus-5-5-high": {"displayName": "Claude Opus 5.5 (High)", "recommended": true},
+                "tab_flash_lite_preview": {"displayName": "Tab"},
+                "gemini-pro-orchestrator": {"displayName": "Orchestrator", "recommended": true},
+                "gemini-4-hydrogen-low": {}
+            },
+            "agentModelSorts": [{
+                "displayName": "Recommended",
+                "groups": [{
+                    "modelIds": [
+                        "gemini-4-neon-high",
+                        "gemini-4-hydrogen-low",
+                        "claude-opus-5-5-high",
+                        "gemini-pro-orchestrator"
+                    ]
+                }]
+            }],
+            "deprecatedModelIds": {
+                "gemini-pro-orchestrator": {"newModelId": "gemini-pro-orchestrator-neon"}
+            }
+        }});
         let out = hub_chat_models(&v);
         let ids: Vec<&str> = out.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(
@@ -468,12 +580,7 @@ mod tests {
             [
                 "gemini-4-hydrogen-low",
                 "gemini-4-neon-high",
-                "gemini-3.8-flash-tiered",
-                "gemini-3.1-flash-lite",
-                "gemini-2.5-flash",
                 "claude-opus-5-5-high",
-                "gemini-pro-orchestrator",
-                "tab_flash_lite_preview",
             ]
         );
         // Thiếu displayName thì dùng id làm tên
@@ -482,6 +589,30 @@ mod tests {
             .find(|(id, _)| id == "gemini-4-hydrogen-low")
             .unwrap();
         assert_eq!(hydro.1, "gemini-4-hydrogen-low");
+    }
+
+    #[test]
+    fn hub_chat_models_fallback_filters_non_chat_and_internal_ids() {
+        let v = json!({"response": {
+            "models": {
+                "gemini-4-neon-high": {"displayName": "Gemini 4 Neon (High)"},
+                "gemini-3-flash": {"displayName": "Gemini 3 Flash"},
+                "gemini-3.5-flash-lite": {"displayName": "Gemini 3.5 Flash Lite"},
+                "gemini-3.1-flash-image": {"displayName": "Gemini 3.1 Flash Image"},
+                "gemini-4-hydrogen-tiered-high": {"displayName": "Gemini Hydrogen (High)"},
+                "gemini-4-hydrogen-sonar": {},
+                "gemini-flash-worker-agy": {"displayName": "Gemini Helium (Orchestrator)"},
+                "tab_flash_lite_preview": {},
+                "claude-opus-5-5-high": {"displayName": "Claude Opus 5.5 (High)"}
+            },
+            "commandModelIds": ["gemini-3-flash"],
+            "imageGenerationModelIds": ["gemini-3.1-flash-image"],
+            "mqueryModelIds": ["gemini-3.5-flash-lite"],
+            "tieredModelIds": {"flash": ["gemini-4-hydrogen-tiered-high"]}
+        }});
+        let out = hub_chat_models(&v);
+        let ids: Vec<&str> = out.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["gemini-4-neon-high", "claude-opus-5-5-high"]);
     }
 
     #[test]

@@ -236,6 +236,12 @@ pub(crate) fn chat_hub_running() -> Option<HubClient> {
     hub::chat_client_running()
 }
 
+/// Hub nào đang chạy (ưu tiên hub lượt chat, rồi hub tài khoản). Dùng để hỏi trạng thái cascade:
+/// mọi hub đọc được cascade đã lưu. Không mở hub mới.
+pub(crate) fn any_hub_running() -> Option<HubClient> {
+    hub::chat_client_running().or_else(hub::account_client_running)
+}
+
 /// Hub lượt chat (mở nếu chưa có). Chỉ dùng để bắt đầu lượt agy qua RPC Cascade. `None` khi chưa đăng nhập.
 pub(crate) fn chat_hub_client() -> Option<HubClient> {
     if !logged_in_for_hub() {

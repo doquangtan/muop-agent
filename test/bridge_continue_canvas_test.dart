@@ -127,10 +127,16 @@ void main() {
       // Thẻ phản hồi từ máy phụ hiển thị kèm tên máy phụ
       expect(find.textContaining('Claude Sonnet 4.6 · MacBook-Pro'), findsOneWidget);
 
-      // Mở menu chọn model: thấy khối máy phụ dù đang ở conversation máy chính
+      // Mở menu chọn model bậc 1: chọn CLI (Agy, Claude - MacBook-Pro)
       await tester.tap(find.text('Gemini 4 Argon'));
       await tester.pumpAndSettle();
-      expect(find.text('Claude Cli · MacBook-Pro'), findsOneWidget);
+      expect(find.text('Agy'), findsOneWidget);
+      expect(find.text('Claude - MacBook-Pro'), findsOneWidget);
+      expect(find.text('Claude Sonnet 4.6'), findsNothing);
+
+      // Chọn CLI máy phụ → bậc 2 hiện danh sách model của CLI đó
+      await tester.tap(find.text('Claude - MacBook-Pro'));
+      await tester.pumpAndSettle();
       expect(find.text('Claude Sonnet 4.6'), findsOneWidget);
 
       // Chọn model máy phụ → gợi ý ô nhập đổi sang tiếp tục qua bridge

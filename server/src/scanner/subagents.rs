@@ -61,7 +61,6 @@ pub(super) fn classify_step_agent(
 /// Quá khoảng này không có hoạt động nào trong transcript thì coi như không còn đang chạy
 /// (tiến trình có thể đã chết). Lệnh chạy lâu có thể im lặng nhiều phút, nên ngưỡng khá rộng.
 const CHILD_STALE_AFTER: chrono::Duration = chrono::Duration::minutes(30);
-
 /// Subagent còn đang thực thi hay không, suy ra từ cấu trúc bước trong transcript.
 /// Transcript của agy chỉ được ghi khi bước xong, nên:
 /// - bước cuối là gọi tool (chưa có kết quả), hoặc là kết quả/system (model chưa trả lời): đang chạy;
@@ -137,16 +136,67 @@ fn child_status(child: &ParsedTranscript, stopped_at: Option<DateTime<Utc>>) -> 
 /// Thời gian chờ khi hỏi hub về một subagent. Đường đọc danh sách không được treo vì hub.
 const HUB_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Hub có báo subagent còn làm việc không. `None` khi hub không chạy hoặc không trả lời (không mở hub mới).
-fn hub_says_busy(cid: &str) -> Option<bool> {
-    let client = crate::agy_account::chat_hub_running()?;
-    crate::chat::agy_cascade_busy(&client, cid, HUB_QUERY_TIMEOUT)
+/// Trạng thái của cascade subagent theo hub: hub là nguồn sự thật (cascade `RUNNING` hay `IDLE`),
+/// không suy đoán từ thời gian ghi file.
+#[derive(Debug, Clone, Copy)]
+enum HubView {
+    /// Có hub đang chạy và báo cascade còn làm việc
+    Busy,
+    /// Có hub đang chạy và báo cascade đã nghỉ
+    Idle,
+    /// Không hub nào đang chạy. Subagent chạy bên trong tiến trình hub nên không thể đang chạy.
+    NoHub,
+    /// Có hub đang chạy nhưng không trả lời (quá thời gian chờ hoặc lỗi)
+    Unknown,
 }
 
-/// Subagent của lượt đã xong còn chạy hay không: transcript còn việc, và hub (nếu hỏi được) cũng báo còn việc.
-/// Hub không trả lời thì tin transcript.
-fn busy_after_turn(transcript_active: bool, hub: Option<bool>) -> bool {
-    transcript_active && hub.unwrap_or(true)
+#[cfg(test)]
+thread_local! {
+    /// Trạng thái hub giả cho test (test không có hub thật). `None` = đọc hub thật.
+    static FAKE_HUB: std::cell::Cell<Option<HubView>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn forced_hub_view() -> Option<HubView> {
+    FAKE_HUB.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn forced_hub_view() -> Option<HubView> {
+    None
+}
+
+/// Hỏi bất kỳ hub nào đang chạy về cascade của subagent. Không mở hub mới.
+/// Mọi hub đọc được cascade đã lưu trên đĩa nên không cần đúng hub đã tạo ra nó.
+fn hub_view(cid: &str) -> HubView {
+    if let Some(view) = forced_hub_view() {
+        return view;
+    }
+    let Some(client) = crate::agy_account::any_hub_running() else {
+        return HubView::NoHub;
+    };
+    match crate::chat::agy_cascade_busy(&client, cid, HUB_QUERY_TIMEOUT) {
+        Some(true) => HubView::Busy,
+        Some(false) => HubView::Idle,
+        None => HubView::Unknown,
+    }
+}
+
+/// Subagent còn đang chạy hay không. Hàm thuần, có test.
+/// - Lượt cha đang chạy: theo transcript của con (hub không được hỏi).
+/// - Lượt cha đã xong: transcript con đã trả lời xong thì không còn chạy; còn dở thì quyết định theo hub.
+///   Hub không trả lời được (`Unknown`) mới tin transcript dở.
+fn child_busy(parent_running: bool, transcript_active: bool, hub: HubView) -> bool {
+    if parent_running {
+        return transcript_active;
+    }
+    if !transcript_active {
+        return false;
+    }
+    match hub {
+        HubView::Busy | HubView::Unknown => true,
+        HubView::Idle | HubView::NoHub => false,
+    }
 }
 
 /// Số tầng subagent lồng nhau tối đa khi dựng lane (agent con gọi agent cháu...)
@@ -182,11 +232,11 @@ fn push_spawned_lanes(
         let child_active = child_transcript.is_some_and(|ct| child_is_active(ct, stopped_at));
         // Lượt cha đã xong thì subagent (cascade riêng trên hub) vẫn có thể chạy; hỏi hub để xác nhận
         let hub = if child_active && !is_session_actually_running {
-            hub_says_busy(&spawned.id)
+            hub_view(&spawned.id)
         } else {
-            None
+            HubView::Unknown
         };
-        let busy = child_active && (is_session_actually_running || busy_after_turn(true, hub));
+        let busy = child_busy(is_session_actually_running, child_active, hub);
         if !in_turn && !busy {
             continue;
         }
@@ -648,26 +698,29 @@ pub(super) fn load_subagent_transcripts(
 }
 
 #[cfg(test)]
-mod after_turn_tests {
-    use super::busy_after_turn;
+mod child_busy_tests {
+    use super::{child_busy, HubView};
 
     #[test]
-    fn transcript_idle_means_not_busy_whatever_hub_says() {
-        assert!(!busy_after_turn(false, Some(true)));
-        assert!(!busy_after_turn(false, None));
+    fn parent_running_follows_child_transcript() {
+        assert!(child_busy(true, true, HubView::Unknown));
+        assert!(!child_busy(true, false, HubView::Busy));
     }
 
     #[test]
-    fn hub_idle_overrides_active_transcript() {
-        // Transcript còn bước dở nhưng hub đã báo không làm việc: không coi là đang chạy
-        assert!(!busy_after_turn(true, Some(false)));
+    fn answered_child_is_not_busy_after_parent_done() {
+        assert!(!child_busy(false, false, HubView::Busy));
     }
 
     #[test]
-    fn hub_busy_or_unknown_keeps_active_transcript_busy() {
-        assert!(busy_after_turn(true, Some(true)));
-        // Không hỏi được hub (không chạy hoặc quá thời gian chờ): tin transcript
-        assert!(busy_after_turn(true, None));
+    fn hub_decides_for_unfinished_child_after_parent_done() {
+        // Transcript dở (chưa có câu trả lời): hub là nguồn sự thật
+        assert!(child_busy(false, true, HubView::Busy));
+        assert!(!child_busy(false, true, HubView::Idle));
+        // Không hub nào đang chạy thì cascade không thể đang thực thi
+        assert!(!child_busy(false, true, HubView::NoHub));
+        // Hub không trả lời: tin transcript dở
+        assert!(child_busy(false, true, HubView::Unknown));
     }
 }
 
@@ -810,7 +863,8 @@ mod lane_scope_tests {
 
     #[test]
     fn running_subagent_from_earlier_turn_stays_a_running_lane() {
-        // Lượt cha đã xong, subagent gọi ở lượt trước vẫn đang làm việc: phải còn trong lane và là "running"
+        // Lượt cha đã xong, hub báo subagent gọi ở lượt trước vẫn đang làm việc: phải còn trong lane và là "running"
+        super::FAKE_HUB.with(|c| c.set(Some(super::HubView::Busy)));
         let parent = parent_with(
             "parent",
             vec![spawn("old-busy", "translator"), spawn("new", "worker")],
@@ -820,8 +874,31 @@ mod lane_scope_tests {
         raw.insert("old-busy".to_string(), child("old-busy", true));
         raw.insert("new".to_string(), child("new", false));
         let lanes = lanes_named(&build_subagent_lanes(&parent, &raw, false));
+        super::FAKE_HUB.with(|c| c.set(None));
         assert!(
             lanes.contains(&("translator".into(), "running".into())),
+            "{lanes:?}"
+        );
+    }
+
+    #[test]
+    fn subagent_dead_on_hub_is_not_a_running_lane() {
+        // Transcript dừng ở kết quả công cụ (không có câu trả lời) nhưng hub báo IDLE: không còn chạy
+        super::FAKE_HUB.with(|c| c.set(Some(super::HubView::Idle)));
+        let parent = parent_with(
+            "parent",
+            vec![spawn("old-dead", "translator"), spawn("new", "worker")],
+            1,
+        );
+        let mut raw = HashMap::new();
+        raw.insert("old-dead".to_string(), child("old-dead", true));
+        raw.insert("new".to_string(), child("new", false));
+        let lanes = lanes_named(&build_subagent_lanes(&parent, &raw, false));
+        super::FAKE_HUB.with(|c| c.set(None));
+        assert!(
+            lanes
+                .iter()
+                .all(|(name, status)| !(name == "translator" && status == "running")),
             "{lanes:?}"
         );
     }

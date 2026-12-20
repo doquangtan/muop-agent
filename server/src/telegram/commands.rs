@@ -121,6 +121,27 @@ pub fn format_help(folder: &str, conversation: &str) -> String {
     lines.join("\n")
 }
 
+/// Danh sách lệnh slash đăng ký lên Telegram (`setMyCommands`).
+/// Giữ các lệnh chính tương ứng `format_help` (không đưa alias trùng lặp vào menu).
+pub fn bot_commands() -> Vec<super::api::BotCommand> {
+    [
+        ("help", "Xem hướng dẫn và trạng thái hiện tại"),
+        ("dir", "Liệt kê danh sách project"),
+        ("list", "Liệt kê cuộc trò chuyện của project"),
+        ("model", "Liệt kê nhóm model"),
+        ("new", "Bắt đầu cuộc trò chuyện mới"),
+        ("select", "Chọn project, cuộc trò chuyện hoặc model"),
+        ("next", "Trang sau của danh sách"),
+        ("prev", "Trang trước của danh sách"),
+    ]
+    .into_iter()
+    .map(|(command, description)| super::api::BotCommand {
+        command: command.to_string(),
+        description: description.to_string(),
+    })
+    .collect()
+}
+
 // ---- Nút bấm (InlineKeyboardMarkup) ----
 //
 // `callback_data` (tối đa 64 byte):
@@ -450,5 +471,23 @@ mod tests {
         let text = format_model_efforts(&efforts);
         assert!(text.contains("Danh sách mức suy nghĩ"));
         assert!(!text.contains('\n'));
+    }
+
+    #[test]
+    fn bot_commands_follow_telegram_limits_and_are_parseable() {
+        let cmds = bot_commands();
+        assert!(!cmds.is_empty());
+        assert!(cmds.len() <= 100);
+        assert_eq!(cmds[0].command, "help");
+        for c in &cmds {
+            assert!((1..=32).contains(&c.command.len()));
+            assert!(c
+                .command
+                .chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_'));
+            let desc_len = c.description.chars().count();
+            assert!((1..=256).contains(&desc_len));
+            assert!(parse(&format!("/{}", c.command)).is_some());
+        }
     }
 }

@@ -167,10 +167,10 @@ class ChatCanvasView extends StatefulWidget {
   /// Giới hạn context theo model id, dùng để hiển thị mức đã dùng trên chip context
   final Map<String, int> modelContextLimits;
 
-  /// Provider của màn chat (`claude` / `agy`); rỗng ở màn chung (hiện cả hai)
+  /// Phạm vi quota theo model đang chọn ở chatbox (`agy`, `claude`, `peer:agy`, `peer:claude`)
   final String quotaScope;
 
-  /// Model dùng để chọn nhóm quota bên trong agy (lấy từ lượt cuối hoặc model đang chọn ở chatbox)
+  /// Model đang chọn ở chatbox (dùng để chọn nhóm quota bên trong agy)
   final String quotaModel;
 
   /// Quota theo provider (`agy`, `claude`), lấy từ `/api/quota/<provider>` hoặc `/api/quota`
