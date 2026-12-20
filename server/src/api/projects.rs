@@ -126,3 +126,53 @@ pub async fn handle_project_create(
         ),
     }
 }
+
+/// Trạng thái ghim của một project: `GET /api/project/pin?name=`
+pub async fn handle_project_pin_get(
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let name = params
+        .get("name")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Missing project name"})),
+        );
+    }
+    let pinned = crate::infra::store::pinned_project_names().contains(&name);
+    (
+        StatusCode::OK,
+        Json(json!({"name": name, "pinned": pinned})),
+    )
+}
+
+/// Ghim hoặc bỏ ghim project: `POST /api/project/pin` `{name, pinned}`.
+/// Trạng thái lưu trong SQLite của máy chủ; phát lại `projects:update` để mọi client đồng bộ.
+pub async fn handle_project_pin_set(
+    State(state): State<AppState>,
+    Json(req): Json<crate::models::ProjectPinRequest>,
+) -> impl IntoResponse {
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "Thiếu tên project"})),
+        );
+    }
+    let pinned = req.pinned;
+    let saved = crate::infra::store::set_project_pinned(&name, pinned);
+    if !saved {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": "Không ghi được vào cơ sở dữ liệu"})),
+        );
+    }
+    let st = state.clone();
+    let _ = tokio::task::spawn_blocking(move || st.broadcast_lists_after_change()).await;
+    (
+        StatusCode::OK,
+        Json(json!({"ok": true, "name": name, "pinned": pinned})),
+    )
+}

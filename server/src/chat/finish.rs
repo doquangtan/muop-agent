@@ -141,6 +141,12 @@ pub(super) fn finish_turn(
         } else {
             Vec::new()
         },
+        provider: provider_source(provider).to_string(),
+        model: if ctx.request.model.trim().is_empty() {
+            ctx.model.clone()
+        } else {
+            ctx.request.model.trim().to_string()
+        },
     };
     if let Ok(mut streams) = state.active_streams.lock() {
         streams.insert(st.tracked_id.clone(), final_state.clone());
@@ -150,8 +156,10 @@ pub(super) fn finish_turn(
     // Lượt từ webhook Zalo: gửi kết quả vào nhóm khi không còn lượt tự gửi lại và không còn tác vụ nền.
     // Lượt đang chờ tác vụ nền thì chưa gửi: kết quả cuối đến từ lượt tự sinh hoặc khi tác vụ nền kết thúc.
     if !retry_scheduled {
+        let client_id = ctx.request.client_message_id.as_deref().unwrap_or_default();
+        // Mỗi kênh tự nhận mã tin nhắn của mình (zalo:…, telegram:…); mã khác bị bỏ qua
         crate::zalobot::reply::on_turn_finished(
-            ctx.request.client_message_id.as_deref().unwrap_or_default(),
+            client_id,
             &st.tracked_id,
             is_ok,
             &final_state.streaming_text,
@@ -159,6 +167,28 @@ pub(super) fn finish_turn(
             stopped,
             waiting,
         );
+        // agy hỏi (ASK_QUESTION): lượt đã kết thúc, mở tin câu hỏi thay vì gửi kết quả
+        let asked = (provider == Provider::Agy && st.asked_question)
+            .then(|| crate::chat::agy_cascade::pending_question_specs(&st.tracked_id))
+            .flatten();
+        match asked {
+            Some(specs) => {
+                let cid = st.tracked_id.clone();
+                let app = state.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::telegram::question::open(&app, &cid, specs, true);
+                });
+            }
+            None => crate::telegram::reply::on_turn_finished(
+                client_id,
+                &st.tracked_id,
+                is_ok,
+                &final_state.streaming_text,
+                &final_state.error,
+                stopped,
+                waiting,
+            ),
+        }
     }
     // Lượt chat vừa kết thúc -> quota đã thay đổi, làm mới cache và phát nếu có khác biệt
     state.spawn_quotas_update(true, false);
@@ -617,6 +647,7 @@ mod stop_tests {
             verification_url: String::new(),
             permission_request: None,
             background_tasks: Vec::new(),
+            ..Default::default()
         };
         state
             .active_streams

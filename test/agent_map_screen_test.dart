@@ -241,4 +241,116 @@ void main() {
       expect(find.text('Tệp đã thay đổi (0)'), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'conversation ghép vẽ 2 nút gốc song song kèm cây sub-agent của từng gốc',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final mergedSession = ConversationSession(
+        id: 'root-claude',
+        title: 'Lên plan xây dựng tính năng bếp',
+        createdAt: DateTime(2026, 12, 20),
+        updatedAt: DateTime(2026, 12, 20),
+        status: AgentStatus.running,
+        currentPhase: AgentWorkflowPhase.parallelExecution,
+        steps: const [],
+        subagentLanes: [
+          _lane(
+            'c-sub',
+            'Claude Subagent',
+            parent: 'root-claude',
+            status: AgentStatus.completed,
+          ),
+          _lane(
+            'a-sub',
+            'erp-app-agent',
+            parent: 'member-agy',
+            status: AgentStatus.running,
+          ),
+          _lane(
+            'a-child',
+            'test-verifier',
+            parent: 'a-sub',
+            status: AgentStatus.running,
+          ),
+        ],
+        lanesLoaded: true,
+        filesTouched: const [],
+        commandsRun: const [],
+        totalInputTokens: 0,
+        totalOutputTokens: 0,
+        totalCacheTokens: 0,
+        source: 'claude-cli',
+        mergedMembers: const [
+          MergedMemberSummary(
+            id: 'root-claude',
+            label: 'Claude Code',
+            source: 'claude-cli',
+            status: AgentStatus.completed,
+            contextModel: 'claude-cli:claude-haiku-5-5',
+            contextTokens: 225200,
+          ),
+          MergedMemberSummary(
+            id: 'member-agy',
+            label: 'Antigravity',
+            source: 'agy',
+            status: AgentStatus.running,
+            contextModel: 'agy:gemini-4-hydrogen-high',
+            contextTokens: 64000,
+          ),
+        ],
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AgentMapScreen(sessionReader: () => mergedSession),
+        ),
+      );
+      await settleFrames(tester);
+
+      expect(find.text('Coordinator · Claude Code'), findsOneWidget);
+      expect(find.text('Coordinator · Antigravity'), findsOneWidget);
+      expect(find.text('Claude Subagent'), findsOneWidget);
+      expect(find.text('erp-app-agent'), findsOneWidget);
+      expect(find.text('test-verifier'), findsOneWidget);
+      expect(find.textContaining('2 gốc song song'), findsOneWidget);
+
+      // Hai gốc song song nằm cùng cột trái (x bằng nhau), một gốc ở trên gốc kia
+      final claudeRect = tester.getRect(find.text('Coordinator · Claude Code'));
+      final agyRect = tester.getRect(find.text('Coordinator · Antigravity'));
+      expect((claudeRect.left - agyRect.left).abs(), lessThan(2.0));
+      expect(agyRect.top, greaterThan(claudeRect.bottom));
+
+      // Sub-agent của agy nằm ngang hàng (cùng khoảng dọc) với gốc Antigravity, thấp hơn gốc Claude
+      final erpRect = tester.getRect(find.text('erp-app-agent'));
+      expect(erpRect.left, greaterThan(agyRect.right));
+      expect(erpRect.top, greaterThan(claudeRect.bottom));
+
+      // Toàn bộ cây nằm trong khung nhìn
+      final view = tester.getRect(find.byType(InteractiveViewer));
+      for (final label in [
+        'Coordinator · Claude Code',
+        'Coordinator · Antigravity',
+        'Claude Subagent',
+        'erp-app-agent',
+        'test-verifier',
+      ]) {
+        final rect = tester.getRect(find.text(label));
+        expect(
+          view.contains(rect.topLeft) && view.contains(rect.bottomRight),
+          isTrue,
+          reason: '"$label" phải nằm trong khung nhìn',
+        );
+      }
+
+      // Bấm vào nút gốc song song mở được chi tiết
+      await tester.tap(find.text('Coordinator · Antigravity'));
+      await settleFrames(tester);
+      expect(find.text('Nhiệm vụ'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

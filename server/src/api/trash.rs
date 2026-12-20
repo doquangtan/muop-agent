@@ -55,8 +55,13 @@ fn fail(status: StatusCode, msg: &str) -> Response {
 /// `GET /api/trash`: conversation và project đã ẩn, kèm metadata lúc ẩn
 pub async fn handle_trash_list() -> Response {
     let (conversations, projects) = tokio::task::spawn_blocking(|| {
+        let hidden = store::hidden_conversation_ids();
         let conversations: Vec<TrashConversationDto> = store::list_hidden_conversations()
             .into_iter()
+            .filter(|r| {
+                let root = crate::chat::thread::root_of(&r.conversation_id);
+                trash_entry_visible(&r.conversation_id, &root, |id| hidden.contains(id))
+            })
             .map(|r| TrashConversationDto {
                 id: r.conversation_id,
                 title: r.info.title,
@@ -90,7 +95,13 @@ pub async fn handle_trash_restore(
 ) -> Response {
     let id = req.id.trim().to_string();
     let restored = match req.kind.as_str() {
-        "conversation" if trash::is_safe_conversation_id(&id) => store::unhide_conversation(&id),
+        "conversation" if trash::is_safe_conversation_id(&id) => {
+            // Khôi phục cả chuỗi: mọi thành viên bị ẩn cùng lúc khi xóa
+            let members = crate::chat::thread::chain_conversation_ids(&id);
+            members
+                .iter()
+                .fold(true, |ok, m| store::unhide_conversation(m) && ok)
+        }
         "project" if trash::is_safe_project_name(&id) => store::unhide_project(&id),
         _ => return fail(StatusCode::BAD_REQUEST, "Loại hoặc mã không hợp lệ"),
     };
@@ -168,6 +179,10 @@ fn purge_all(state: &AppState) -> PurgeAllReport {
     }
     // Lấy sau khi xóa project: conversation đã xóa cùng project không còn ở thùng rác nữa
     for c in store::list_hidden_conversations() {
+        // Thành viên của chuỗi đã xóa cùng root ở lượt trước: không còn bị ẩn thì bỏ qua
+        if !store::hidden_conversation_ids().contains(&c.conversation_id) {
+            continue;
+        }
         match purge_conversation(state, &c.conversation_id) {
             Ok(_) => report.purged += 1,
             Err((_, msg)) => report
@@ -253,23 +268,47 @@ fn purge_conversation(state: &AppState, cid: &str) -> Result<String, (StatusCode
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
-    if is_turn_running(&streams, cid) {
+    // Xóa cả chuỗi (root và mọi thành viên bàn giao), vì chúng bị ẩn cùng nhau khi xóa
+    let root = crate::chat::thread::root_of(cid);
+    let members = crate::chat::thread::chain_conversation_ids(cid);
+    if members.iter().any(|m| is_turn_running(&streams, m)) {
         return Err((
             StatusCode::CONFLICT,
             "Conversation đang có lượt chạy. Hãy dừng lượt trước khi xóa.".into(),
         ));
     }
-    drop_pending_work(state, cid);
-    trash::purge_conversation_in(
-        cid,
-        &scanner::brain_root(),
-        &agy_conversations_dir(),
-        &crate::claude::code::projects_dir(),
-    )
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    store::unhide_conversation(cid);
+    for m in &members {
+        if !trash::is_safe_conversation_id(m) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Conversation id không hợp lệ".into(),
+            ));
+        }
+        drop_pending_work(state, m);
+        trash::purge_conversation_in(
+            m,
+            &scanner::brain_root(),
+            &agy_conversations_dir(),
+            &crate::claude::code::projects_dir(),
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        store::unhide_conversation(m);
+    }
+    if members.len() > 1 {
+        store::thread_delete(&root);
+    }
     state.broadcast_lists_after_change();
     Ok("Đã xóa vĩnh viễn conversation".into())
+}
+
+/// Mục thùng rác của một conversation có hiện ra không. Thành viên của chuỗi chỉ hiện khi root không
+/// nằm trong thùng rác (khi root ở đó, cả chuỗi hiện dưới một mục là root).
+pub(crate) fn trash_entry_visible(
+    conversation_id: &str,
+    root: &str,
+    is_hidden: impl Fn(&str) -> bool,
+) -> bool {
+    conversation_id == root || !is_hidden(root)
 }
 
 fn purge_project(state: &AppState, name: &str) -> Result<String, (StatusCode, String)> {
@@ -328,4 +367,30 @@ fn purge_project(state: &AppState, name: &str) -> Result<String, (StatusCode, St
     store::unhide_project(name);
     state.broadcast_lists_after_change();
     Ok("Đã xóa vĩnh viễn project".into())
+}
+
+#[cfg(test)]
+mod chain_trash_tests {
+    use super::trash_entry_visible;
+
+    #[test]
+    fn root_is_listed_and_members_hide_with_it() {
+        // Root và thành viên cùng bị ẩn: chỉ root hiện trong thùng rác
+        let hidden = ["root", "member"];
+        let is_hidden = |id: &str| hidden.contains(&id);
+        assert!(trash_entry_visible("root", "root", is_hidden));
+        assert!(!trash_entry_visible("member", "root", is_hidden));
+    }
+
+    #[test]
+    fn member_is_listed_when_its_root_is_not_in_trash() {
+        // Không có root trong thùng rác (ví dụ root đã khôi phục): thành viên vẫn có mục riêng để không mất
+        let hidden = ["member"];
+        assert!(trash_entry_visible("member", "root", |id| hidden.contains(&id)));
+    }
+
+    #[test]
+    fn standalone_conversation_is_always_listed() {
+        assert!(trash_entry_visible("solo", "solo", |_| true));
+    }
 }

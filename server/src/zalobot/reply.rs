@@ -61,7 +61,7 @@ pub fn on_turn_finished(
     if stopped {
         return;
     }
-    let meta = meta.map(|m| (m.project, m.footer));
+    let meta = meta.map(|m| (m.project, m.footer, m.model));
     let (answer, error) = (answer.to_string(), error.to_string());
     tokio::task::spawn_blocking(move || {
         send_turn_reply(&chat_id, ok, answer, error, meta);
@@ -100,7 +100,7 @@ pub fn on_recovered_turn_finished(conversation_id: &str) {
         ok,
         answer,
         error,
-        Some((pending.project, pending.footer)),
+        Some((pending.project, pending.footer, pending.model)),
     );
 }
 
@@ -117,7 +117,7 @@ pub fn on_background_settled(conversation_id: &str, stopped: bool, answer: &str,
     }
     let ok = error.trim().is_empty();
     let (answer, error) = (answer.to_string(), error.to_string());
-    let meta = Some((pending.project, pending.footer));
+    let meta = Some((pending.project, pending.footer, pending.model));
     let chat_id = pending.chat_id;
     tokio::task::spawn_blocking(move || {
         send_turn_reply(&chat_id, ok, answer, error, meta);
@@ -125,7 +125,7 @@ pub fn on_background_settled(conversation_id: &str, stopped: bool, answer: &str,
 }
 
 /// Câu trả lời cuối của lượt: các bước của trợ lý sau tin người dùng gần nhất, có nội dung, nối lại
-fn last_answer(steps: &[crate::models::AgentStep]) -> String {
+pub(crate) fn last_answer(steps: &[crate::models::AgentStep]) -> String {
     let start = steps
         .iter()
         .rposition(|s| s.source.starts_with("USER") || s.step_type.starts_with("USER"))
@@ -145,7 +145,7 @@ fn send_turn_reply(
     ok: bool,
     answer: String,
     error: String,
-    meta: Option<(String, String)>,
+    meta: Option<(String, String, String)>,
 ) {
     let body = if ok {
         let lines = html::render_markdown(answer.trim());
@@ -163,7 +163,16 @@ fn send_turn_reply(
     };
     // Định dạng: [Tên Project] / nội dung / @Tên model - Mức suy nghĩ
     let text = match meta {
-        Some((project, footer)) => commands::format_reply(&project, &body, &footer),
+        Some((project, footer, model)) => {
+            // Dòng quota nằm dưới @model (cùng khối nhãn)
+            // Mỗi cửa sổ quota một dòng (mỗi dòng là một <div>, Zalo không có <br>)
+            let footer = crate::bot_quota::quota_lines(&model)
+                .iter()
+                .fold(footer, |acc, line| {
+                    format!("{acc}{}", html::line(&html::i(line)))
+                });
+            commands::format_reply(&project, &body, &footer)
+        }
         None => body,
     };
     if let Err(e) = send_html(chat_id, &text) {

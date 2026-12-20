@@ -23,6 +23,7 @@ pub mod sessions;
 pub mod setup;
 pub mod sftp;
 pub mod ssh;
+pub mod telegram;
 pub mod trash;
 pub mod verify_job;
 pub mod zalobot;
@@ -205,14 +206,47 @@ pub fn router() -> Router<AppState> {
         .route("/api/zalobot/state", get(zalobot::handle_zalobot_state))
         .route("/api/zalobot/config", post(zalobot::handle_zalobot_config))
         .route(
+            "/api/zalobot/bot/refresh",
+            post(zalobot::handle_zalobot_bot_refresh),
+        )
+        .route(
             "/api/zalobot/webhook/set",
             post(zalobot::handle_zalobot_set_webhook),
         )
-        .route("/api/zalobot/select", post(zalobot::handle_zalobot_select))
+        .route(
+            "/api/zalobot/users/allow",
+            post(zalobot::handle_zalobot_allow),
+        )
         .route("/api/zalobot/events", get(zalobot::handle_zalobot_events))
         .route(
             "/api/zalobot/webhook",
             post(zalobot::handle_zalobot_webhook),
+        )
+        // Telegram Bot: cấu hình (token, URL, webhook, người dùng được phép) và endpoint Telegram gọi tới
+        .route("/api/telegram/state", get(telegram::handle_telegram_state))
+        .route(
+            "/api/telegram/config",
+            post(telegram::handle_telegram_config),
+        )
+        .route(
+            "/api/telegram/bot/refresh",
+            post(telegram::handle_telegram_bot_refresh),
+        )
+        .route(
+            "/api/telegram/webhook/set",
+            post(telegram::handle_telegram_set_webhook),
+        )
+        .route(
+            "/api/telegram/users/allow",
+            post(telegram::handle_telegram_allow),
+        )
+        .route(
+            "/api/telegram/events",
+            get(telegram::handle_telegram_events),
+        )
+        .route(
+            "/api/telegram/webhook",
+            post(telegram::handle_telegram_webhook),
         )
         // Task manager: danh sách tiến trình (CPU/RAM) và dừng tiến trình trên máy SSH đã lưu
         .route("/api/processes", get(processes::handle_processes_snapshot))
@@ -268,6 +302,10 @@ pub fn router() -> Router<AppState> {
             post(models::handle_model_context_limit_set),
         )
         .route("/api/project/create", post(projects::handle_project_create))
+        .route(
+            "/api/project/pin",
+            get(projects::handle_project_pin_get).post(projects::handle_project_pin_set),
+        )
         .route("/api/project/delete", post(deletion::handle_project_delete))
         .route(
             "/api/conversation/delete",

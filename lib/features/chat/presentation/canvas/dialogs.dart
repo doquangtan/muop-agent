@@ -53,7 +53,7 @@ extension _CanvasExtDialogs on _ChatCanvasViewState {
     );
   }
 
-  void _showToolActionsDialog(BuildContext context, _ChatTurnGroup turn) {
+  void _showActionsDialog(BuildContext context, _ChatTurnGroup turn) {
     showDialog<void>(
       context: context,
       builder: (dialogContext) {
@@ -78,7 +78,7 @@ extension _CanvasExtDialogs on _ChatCanvasViewState {
                       const SizedBox(width: 8),
                       Expanded(
                         child: Text(
-                          'Tool actions của phản hồi',
+                          'Actions của phản hồi',
                           style: textTheme.titleSmall?.copyWith(
                             fontWeight: FontWeight.w700,
                           ),
@@ -95,10 +95,8 @@ extension _CanvasExtDialogs on _ChatCanvasViewState {
                 Flexible(
                   child: SingleChildScrollView(
                     padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-                    child: _AntigravityTrajectorySection(
-                      steps: turn.trajectorySteps,
-                      thoughtCount: turn.totalThoughtCount,
-                      toolCount: turn.totalToolCount,
+                    child: _TurnActionsSection(
+                      actions: turn.actions,
                       initiallyExpanded: true,
                       onTapStep: (step) => _showStepDetailModal(context, step),
                       onDownloadFile: widget.onDownloadFile,

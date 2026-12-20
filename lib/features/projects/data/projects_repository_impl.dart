@@ -87,6 +87,22 @@ class ProjectsRepositoryImpl implements ProjectsRepository {
     );
   }
 
+  /// Ghim hoặc bỏ ghim project trên máy chủ (`/api/project/pin`)
+  @override
+  Future<ServerActionResult> setProjectPinned({
+    required String address,
+    required String name,
+    required bool pinned,
+  }) {
+    return postServerAction(
+      Uri.parse('${normalizeBaseUrl(address)}/api/project/pin'),
+      {'name': name, 'pinned': pinned},
+      failureMessage: pinned
+          ? 'Không ghim được project'
+          : 'Không bỏ ghim được project',
+    );
+  }
+
   /// Lấy thông tin agents và skills của dự án (`/api/project/agents`)
   @override
   Future<ProjectAgentsResponse?> fetchProjectAgents({

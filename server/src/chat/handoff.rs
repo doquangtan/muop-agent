@@ -14,8 +14,8 @@
 use crate::bridge::continuation::{
     best_share_url, build_delta_prompt, build_handoff_prompt, source_of_model,
 };
-use crate::chat::{self, AppState};
 use crate::chat::thread;
+use crate::chat::{self, AppState};
 use crate::infra::store::{self, LocalHandoffRow, ThreadMemberRow};
 use crate::models::{AgentStep, ChatImage, ChatSendRequest, ChatSendResponse};
 use crate::scanner;
@@ -387,7 +387,11 @@ pub async fn handoff(state: AppState, req: HandoffRequest) -> ChatSendResponse {
     }
 
     // Chuỗi: conversation người dùng mở là root; đích trở thành thành viên đang hoạt động
-    let thread_root = if in_thread { root.clone() } else { ui_cid.clone() };
+    let thread_root = if in_thread {
+        root.clone()
+    } else {
+        ui_cid.clone()
+    };
     if !in_thread {
         store::thread_upsert_member(&ThreadMemberRow {
             conversation_id: ui_cid.clone(),

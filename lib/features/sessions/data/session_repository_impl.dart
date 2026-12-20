@@ -247,6 +247,7 @@ class SessionRepositoryImpl implements SessionRepository {
     required String address,
     required String sessionId,
     int? beforeStepIndex,
+    DateTime? beforeAt,
     int limit = 30,
   }) async {
     final baseUrl = normalizeBaseUrl(address);
@@ -256,6 +257,8 @@ class SessionRepositoryImpl implements SessionRepository {
           'id': sessionId.trim(),
           if (beforeStepIndex != null && beforeStepIndex > 0)
             'beforeStep': beforeStepIndex.toString(),
+          if (beforeAt != null)
+            'beforeAt': beforeAt.toUtc().toIso8601String(),
           'limit': limit.toString(),
         },
       );

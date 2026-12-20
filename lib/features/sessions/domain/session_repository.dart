@@ -50,10 +50,13 @@ abstract class SessionRepository {
     required String sessionId,
   });
 
+  /// Trang bước cũ hơn. `beforeAt` (mốc thời gian của bước cũ nhất đang có) là con trỏ đúng cho conversation
+  /// thuộc chuỗi nhiều thành viên; `beforeStepIndex` chỉ dùng cho conversation thường.
   Future<SessionStepsPageResult?> fetchSessionStepsPage({
     required String address,
     required String sessionId,
     int? beforeStepIndex,
+    DateTime? beforeAt,
     int limit = 30,
   });
 

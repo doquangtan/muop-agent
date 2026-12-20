@@ -29,6 +29,7 @@
       <a href="#tai-ve">Tải về</a>
       <a href="#cai-dat">Cài đặt</a>
       <a href="#zalo-bot">Zalo Bot</a>
+      <a href="#telegram-bot">Telegram Bot</a>
       <a href="https://github.com/doquangtan/muop-agent" target="_blank" rel="noopener noreferrer">GitHub</a>
       <a href="api.html" class="btn btn-ghost btn-small">Tài liệu API</a>
     </div>
@@ -356,7 +357,7 @@
         <span class="dl-step-tag dl-step-required">Bước 1 · Bắt buộc</span>
         <div class="dl-os">Server · Linux Ubuntu / Debian (amd64)</div>
         <h3>Cài bằng một lệnh</h3>
-        <p class="dl-meta">muop-agent-server_1.1.13-14 · 18.0 MB · muop-agent-ui_1.1.13-14 · 11.3 MB</p>
+        <p class="dl-meta">muop-agent-server_1.1.15-15 · 18.1 MB · muop-agent-ui_1.1.15-15 · 11.3 MB</p>
         <p>Chạy lệnh dưới đây trong terminal (cần quyền sudo). Script tự tải đúng gói và hỏi bạn cài <strong>máy chủ</strong>, <strong>ứng dụng</strong> hoặc cả hai. Chạy lại đúng lệnh này để nâng cấp lên bản mới.</p>
         <div class="codeblock">
           <pre>curl -fsSL https://agents.muop.vn/install.sh | sh</pre>
@@ -367,18 +368,18 @@
           <p><strong>Không muốn cài ứng dụng?</strong> Chỉ cần cài <strong>server</strong>, sau đó mở <code>http://&lt;ip-máy-chủ&gt;:8788</code> trên trình duyệt (máy tính hoặc điện thoại cùng mạng LAN) để dùng toàn bộ giao diện web. Cách này tiện hơn khi không muốn cài app.</p>
         </div>
         <div style="display: flex; gap: 10px; flex-wrap: wrap; margin: 12px 0;">
-          <a class="btn btn-primary dl-btn" href="assets/downloads/muop-agent-server_1.1.13-14_amd64.deb" download>Tải server .deb</a>
-          <a class="btn btn-ghost dl-btn" href="assets/downloads/muop-agent-ui_1.1.13-14_amd64.deb" download>Tải ứng dụng .deb</a>
+          <a class="btn btn-primary dl-btn" href="assets/downloads/muop-agent-server_1.1.15-15_amd64.deb" download>Tải server .deb</a>
+          <a class="btn btn-ghost dl-btn" href="assets/downloads/muop-agent-ui_1.1.15-15_amd64.deb" download>Tải ứng dụng .deb</a>
         </div>
         <p class="dl-count"><span data-dl-platform="linux">—</span> lượt tải</p>
-        <div class="sha">SHA-256 server <code>cc679b5c16e67016964397d2ebb74ca8cb1b326973714f378cafbe19b64cec19</code></div>
-        <div class="sha">SHA-256 ứng dụng <code>48bb023df19bacdfc595b1c91e9666282d66f327b726e7989a3d686f75c9c4e1</code></div>
+        <div class="sha">SHA-256 server <code>6f71207d0c70d9f760db9de4b4d0ad691d7a89a591af4c978090dde9ebe10a52</code></div>
+        <div class="sha">SHA-256 ứng dụng <code>8e2988b78ba19886b4b70eb5155dab3369df962b753e228c6885267e5014712e</code></div>
       </div>
       <div class="dl-card dl-server">
         <span class="dl-step-tag dl-step-required">Bước 1 · Bắt buộc</span>
         <div class="dl-os">Server · macOS (Apple Silicon)</div>
         <h3>Gói cài đặt .pkg (có sẵn server)</h3>
-        <p class="dl-meta">muop-agent-macos-1.1.13-14.pkg · 49.3 MB · v1.1.13 (14)</p>
+        <p class="dl-meta">muop-agent-macos-1.1.15-15.pkg · 49.6 MB · v1.1.15 (15)</p>
         <div class="codeblock">
           <pre>curl -fsSL https://agents.muop.vn/install.sh | sh</pre>
           <button class="copy" type="button">Sao chép</button>
@@ -390,8 +391,8 @@
         <p>Mở file <code>.pkg</code> và làm theo trình cài đặt. Trình cài đặt cài app <strong>Mướp Agents</strong> và <strong>server</strong> đi kèm; server tự chạy nền, không cần cài riêng. Thoát app không tắt server; muốn tắt server thì dùng icon trên thanh menu. Nếu thiếu ffmpeg hoặc FUSE-T, trình cài mở Terminal để cài (cần mật khẩu admin). Bản này chỉ chạy trên Mac chip Apple Silicon.</p>
         <p class="dl-hint">Nếu macOS chặn lần mở đầu, bấm chuột phải vào file và chọn Mở.</p>
         <p class="dl-count"><span data-dl-platform="macos">—</span> lượt tải</p>
-        <a class="btn btn-primary dl-btn" href="assets/downloads/muop-agent-macos-1.1.13-14.pkg" download>Tải .pkg</a>
-        <div class="sha">SHA-256 <code>208096b6cf164e27f7b747939f96a8e797f8fd1628d10b2e43a40a24c6d4fd19</code></div>
+        <a class="btn btn-primary dl-btn" href="assets/downloads/muop-agent-macos-1.1.15-15.pkg" download>Tải .pkg</a>
+        <div class="sha">SHA-256 <code>c03fa42d970e7f273274555eb5ebbd3f6db94bb97b0ce0ad1809de2d43caa2b5</code></div>
       </div>
       </div>
 
@@ -409,23 +410,23 @@
       <div class="dl-card dl-client">
         <div class="dl-os">Android</div>
         <h3>File .apk</h3>
-        <p class="dl-meta">muop-agent-release.apk · 65.2 MB</p>
+        <p class="dl-meta">muop-agent-release.apk · 65.5 MB</p>
         <p>Mở file APK trên điện thoại. Lần đầu, Android sẽ yêu cầu cho phép cài từ nguồn ngoài Google Play cho trình quản lý file bạn dùng.</p>
         <p class="dl-hint">Khi mở lần đầu, nhập địa chỉ server (cổng 8787).</p>
         <p class="dl-count"><span data-dl-platform="android">—</span> lượt tải</p>
         <a class="btn btn-primary dl-btn" href="assets/downloads/muop-agent-release.apk" download>Tải .apk</a>
-        <div class="sha">SHA-256 <code>26adda53d4f4eceb4045fb9761fe9fe3bcef1fa37f83e757fad8e60699f10328</code></div>
+        <div class="sha">SHA-256 <code>c6dd20ca1eb5f466d627c62e831635cda087cde10541b646b1c11558d74ae91b</code></div>
       </div>
 
       <div class="dl-card dl-client">
         <div class="dl-os">iOS · TrollStore</div>
         <h3>File .ipa</h3>
-        <p class="dl-meta">muop-agent-trollstore.ipa · 11.6 MB</p>
+        <p class="dl-meta">muop-agent-trollstore.ipa · 11.7 MB</p>
         <p>Cài bằng <strong>TrollStore</strong> trên thiết bị đã hỗ trợ. Không dùng để cài trực tiếp qua App Store hay TestFlight.</p>
         <p class="dl-hint">Khi mở lần đầu, nhập địa chỉ server (cổng 8787).</p>
         <p class="dl-count"><span data-dl-platform="ios">—</span> lượt tải</p>
         <a class="btn btn-primary dl-btn" href="assets/downloads/muop-agent-trollstore.ipa" download>Tải .ipa</a>
-        <div class="sha">SHA-256 <code>f3a6dfedc0433b5cbf7012474b131d016b1f619d73b3252bd5967f88319d3342</code></div>
+        <div class="sha">SHA-256 <code>cc323d9f15ff083f327e239a4bdcf756a95259bfeafe5e6a6070c6e1f36e9b8d</code></div>
       </div>
 
       </div>
@@ -614,12 +615,87 @@ make build-apk     <span class="tok-c"># ra muop-agent-release.apk</span></pre>
   </div>
 </section>
 
+<section class="section" id="telegram-bot" style="padding-top: 0;">
+  <div class="wrap">
+    <div class="section-head">
+      <span class="eyebrow">Telegram Bot</span>
+      <h2>Nhận lệnh qua chat riêng với Telegram Bot</h2>
+      <p class="lead">Bot nhận tin nhắn riêng qua webhook rồi chuyển cho agent trên máy server. Nhóm bị bỏ qua. Chỉ người được cho phép mới có phản hồi, và kết quả gửi lại dạng HTML; nội dung dài hơn một tin được tách thành nhiều tin.</p>
+    </div>
+
+    <figure class="shot wide">
+      <button type="button" data-zoom="assets/img/telegram-bot-settings.png" aria-label="Phóng to ảnh cấu hình Telegram Bot">
+        <img src="assets/img/telegram-bot-settings.png" alt="Màn Cài đặt, tab Telegram Bot: thông tin bot, cấu hình, webhook và người dùng nhắn tin riêng" loading="lazy" width="1492" height="999">
+      </button>
+      <figcaption><b>Cài đặt → Telegram Bot.</b> Token, URL công khai, secret và thông tin người dùng đã được che trong ảnh.</figcaption>
+    </figure>
+
+    <div class="steps" style="margin-top: 32px;">
+      <div class="step">
+        <div class="num">BƯỚC 1</div>
+        <h3>Tạo bot bằng @BotFather</h3>
+        <p>Trong Telegram, mở <code>@BotFather</code> và gửi <code>/newbot</code>. Đặt tên hiển thị và username (phải kết thúc bằng <code>bot</code>). BotFather trả về <strong>BOT_TOKEN</strong>. Tài liệu: <a href="https://core.telegram.org/bots/api" target="_blank" rel="noopener noreferrer">core.telegram.org/bots/api</a>.</p>
+      </div>
+
+      <div class="step">
+        <div class="num">BƯỚC 2</div>
+        <h3>Đưa webhook ra địa chỉ https</h3>
+        <p>Telegram chỉ gọi webhook qua <code>https</code> và chỉ tới các cổng 443, 80, 88 hoặc 8443. Đưa đường dẫn <code>/api/telegram/webhook</code> của cổng <code>8787</code> ra một địa chỉ https công khai bằng reverse proxy hoặc tunnel bạn đang dùng. Địa chỉ này là ô <strong>URL công khai</strong> trong app.</p>
+      </div>
+
+      <div class="step">
+        <div class="num">BƯỚC 3</div>
+        <h3>Nhập cấu hình trong app</h3>
+        <ol class="vpn-steps">
+          <li>Mở <strong>Cài đặt → Telegram Bot</strong>.</li>
+          <li>Nhập <strong>BOT_TOKEN</strong> và <strong>URL công khai (https)</strong>, chọn model và mức suy luận, rồi bấm <strong>Lưu cấu hình</strong>. Khối thông tin bot sẽ hiện tên và username lấy từ Telegram.</li>
+        </ol>
+      </div>
+
+      <div class="step">
+        <div class="num">BƯỚC 4</div>
+        <h3>Đặt webhook</h3>
+        <ol class="vpn-steps">
+          <li>Bấm <strong>Set webhook</strong>. Server gọi <code>setWebhook</code> kèm secret rồi kiểm tra lại. Khi Telegram nhận được, dòng <em>Telegram kiểm tra endpoint: thành công</em> sẽ hiện ra.</li>
+          <li>Telegram gửi lại secret trong header <code>X-Telegram-Bot-Api-Secret-Token</code>. Yêu cầu sai secret bị từ chối với 403. Muốn đổi secret thì bấm nút xoay rồi đặt webhook lại.</li>
+          <li>Nếu webhook được đặt trước bản có nút bấm, hãy bấm <strong>Set webhook</strong> lại để Telegram gửi cả <code>callback_query</code>.</li>
+        </ol>
+      </div>
+
+      <div class="step">
+        <div class="num">BƯỚC 5</div>
+        <h3>Cho phép người dùng</h3>
+        <p>Mỗi người nhắn riêng cho bot sẽ xuất hiện trong mục <strong>Người dùng nhắn tin riêng</strong>. Bật công tắc <strong>Cho phép</strong> cho từng người. Người chưa được phép không nhận được phản hồi.</p>
+      </div>
+
+      <div class="step">
+        <div class="num">BƯỚC 6</div>
+        <h3>Chọn project, cuộc trò chuyện và model</h3>
+        <ol class="vpn-steps">
+          <li><code>/dir</code> (rút gọn <code>/d</code>): liệt kê và chọn project.</li>
+          <li><code>/list</code> (rút gọn <code>/l</code>): liệt kê cuộc trò chuyện của project.</li>
+          <li><code>/model</code> (rút gọn <code>/m</code>): chọn nhóm model, rồi chọn mức suy nghĩ.</li>
+          <li><code>/new</code>: bắt đầu cuộc trò chuyện mới. <code>/next</code> và <code>/prev</code> (<code>/n</code>, <code>/p</code>) đổi trang danh sách.</li>
+          <li><code>/help</code> (<code>/h</code>): xem hướng dẫn và menu nút bấm. Tin thường được gửi thẳng cho agent.</li>
+        </ol>
+      </div>
+    </div>
+
+    <div class="callout" style="margin-top: 24px;">
+      <div class="mark">!</div>
+      <div>
+        <p><strong>Lưu ý bảo mật.</strong> Token và secret của bot được lưu dạng văn bản trong cơ sở dữ liệu của máy server (file quyền 0600). Không dán token vào chat, ảnh chụp hay issue. Nếu token bị lộ, gửi <code>/revoke</code> cho @BotFather rồi nhập token mới trong app.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
 </main>
 
 <footer class="site-footer">
   <div class="wrap footer-grid">
     <div>
-      <p class="foot-brand"><img src="assets/img/logo-96.png" alt="" width="28" height="28"><strong style="color:var(--text)">Mướp Agents</strong> · phiên bản ứng dụng 1.1.13 · server 1.0.0</p>
+      <p class="foot-brand"><img src="assets/img/logo-96.png" alt="" width="28" height="28"><strong style="color:var(--text)">Mướp Agents</strong> · phiên bản ứng dụng 1.1.15 · server 1.0.0</p>
       <p>Giao diện Flutter, server Rust. Dữ liệu đọc từ máy của bạn; không có dịch vụ đám mây trung gian.</p>
     </div>
     <div class="footer-links">
@@ -629,6 +705,7 @@ make build-apk     <span class="tok-c"># ra muop-agent-release.apk</span></pre>
       <a href="#cai-dat">Cài đặt</a>
       <a href="#tu-xa">Dùng qua internet</a>
       <a href="#zalo-bot">Zalo Bot</a>
+      <a href="#telegram-bot">Telegram Bot</a>
       <a href="#ung-ho">Ủng hộ</a>
       <a href="https://github.com/doquangtan/muop-agent" target="_blank" rel="noopener noreferrer">GitHub</a>
     </div>

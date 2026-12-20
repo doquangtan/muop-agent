@@ -9,11 +9,13 @@ import 'session_entities.dart';
 String stepKey(AgentStep step) =>
     '${step.stepIndex}|${step.type}|${step.createdAt.toUtc().toIso8601String()}|${step.source}';
 
-/// Gộp snapshot mới (`incoming`, theo đúng thứ tự trong transcript) vào danh sách đã có (`existing`).
+/// Gộp snapshot mới (`incoming`) vào danh sách đã có (`existing`).
 ///
 /// - Bước đã có (cùng khóa) giữ nguyên vị trí; nếu đang là bước cuối thì được cập nhật nội dung/trạng thái.
-/// - Bước mới nối vào cuối theo thứ tự xuất hiện.
-/// - Không sắp lại theo `stepIndex`, vì chỉ số có thể trùng hoặc lùi.
+/// - Bước mới được chèn theo THỜI GIAN: đặt sau mọi bước có `createdAt` không muộn hơn nó. Thường đó là cuối
+///   danh sách (bước mới nhất). Khác khi chuỗi conversation (xem `chat/thread.rs`) đưa về bước cũ của một
+///   thành viên mà client chưa có: nối vào cuối sẽ làm bước cũ hiện như vừa xảy ra.
+/// - Không sắp lại theo `stepIndex`, vì chỉ số có thể trùng hoặc lùi; giữ thứ tự của danh sách đã có.
 List<AgentStep> mergeNewerSteps(
   List<AgentStep> existing,
   List<AgentStep> incoming,
@@ -21,20 +23,26 @@ List<AgentStep> mergeNewerSteps(
   if (incoming.isEmpty) return existing;
   if (existing.isEmpty) return incoming;
   final result = List<AgentStep>.from(existing);
-  final positions = <String, int>{
-    for (var i = 0; i < result.length; i++) stepKey(result[i]): i,
-  };
+  final keys = <String>{for (final s in result) stepKey(s)};
   for (final step in incoming) {
     final key = stepKey(step);
-    final pos = positions[key];
-    if (pos == null) {
-      positions[key] = result.length;
-      result.add(step);
-    } else if (pos == result.length - 1) {
-      result[pos] = step;
+    if (keys.contains(key)) {
+      if (stepKey(result.last) == key) result[result.length - 1] = step;
+      continue;
     }
+    keys.add(key);
+    result.insert(_chronologicalIndex(result, step), step);
   }
   return result;
+}
+
+/// Vị trí chèn `step` vào `list` (đã theo thời gian): sau mọi bước không muộn hơn nó.
+int _chronologicalIndex(List<AgentStep> list, AgentStep step) {
+  var i = list.length;
+  while (i > 0 && list[i - 1].createdAt.isAfter(step.createdAt)) {
+    i--;
+  }
+  return i;
 }
 
 /// Chèn một trang bước cũ (phân trang, theo thứ tự transcript) lên đầu danh sách, bỏ các bước đã có.

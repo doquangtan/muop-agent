@@ -40,6 +40,7 @@ pub fn discover_projects(sessions: &[ConversationSession]) -> Vec<ProjectWorkspa
         }
     }
 
+    let pinned_projects = crate::infra::store::pinned_project_names();
     let mut list: Vec<ProjectWorkspace> = project_map
         .into_iter()
         .map(|(name, (path, count, running, last_active))| {
@@ -48,6 +49,7 @@ pub fn discover_projects(sessions: &[ConversationSession]) -> Vec<ProjectWorkspa
                 scan_project_agents_and_skills(Path::new(&path));
             let is_mount = crate::fsmount::is_mount_path(&path);
             let mount_live = is_mount && crate::fsmount::is_alive(Path::new(&path));
+            let pinned = pinned_projects.contains(&name);
             ProjectWorkspace {
                 id: name.clone(),
                 name,
@@ -60,13 +62,15 @@ pub fn discover_projects(sessions: &[ConversationSession]) -> Vec<ProjectWorkspa
                 available_agents,
                 is_mount,
                 mount_live,
+                pinned,
             }
         })
         .collect();
 
     list.sort_by(|a, b| {
-        b.running_count
-            .cmp(&a.running_count)
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| b.running_count.cmp(&a.running_count))
             .then_with(|| b.session_count.cmp(&a.session_count))
             .then_with(|| a.name.cmp(&b.name))
     });
@@ -176,6 +180,7 @@ pub fn create_new_project(
         available_agents,
         is_mount: false,
         mount_live: false,
+        pinned: false,
     })
 }
 

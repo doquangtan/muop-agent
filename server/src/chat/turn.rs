@@ -78,6 +78,12 @@ impl TurnCtx {
                     verification_url: String::new(),
                     permission_request: None,
                     background_tasks: Vec::new(),
+                    provider: provider_source(self.provider).to_string(),
+                    model: if self.request.model.trim().is_empty() {
+                        self.model.clone()
+                    } else {
+                        self.request.model.trim().to_string()
+                    },
                 },
             );
         }
@@ -103,6 +109,11 @@ impl TurnCtx {
             let base = crate::zalobot::reply::base_client_id(client);
             if base.starts_with("zalo:") {
                 crate::infra::store::zalo_pending_set_conversation(base, cid);
+            }
+            // Lượt Telegram: cùng cơ chế với Zalo
+            let base = crate::telegram::reply::base_client_id(client);
+            if base.starts_with("telegram:") {
+                crate::infra::store::telegram_pending_set_conversation(base, cid);
             }
         }
         // Lượt mới của server thay thế lượt đã nhận lại (nếu có) trên conversation này

@@ -55,6 +55,8 @@ struct Question {
     trajectory_id: String,
     step_index: u64,
     questions: Vec<String>,
+    /// Đáp án có sẵn của từng câu (cùng thứ tự với `questions`)
+    options: Vec<Vec<String>>,
 }
 
 /// Lượt đang theo dõi trên hub
@@ -364,7 +366,7 @@ fn subagent_ids(step: &Value) -> Vec<String> {
 }
 
 /// Số bước phía trước để tìm subagent đang hoạt động khi lượt bắt đầu
-const SUBAGENT_LOOKBACK: u64 = 200;
+const SUBAGENT_LOOKBACK: u64 = 500;
 
 /// Subagent đang hoạt động khi lượt bắt đầu: lấy từ các bước trước lượt (danh sách hoặc lần tạo gần nhất).
 /// Lượt "tiếp tục" thường chỉ nhận kết quả của subagent đã tạo ở lượt trước.
@@ -441,13 +443,19 @@ fn any_subagent_running(client: &HubClient, ids: &[String]) -> bool {
         .any(|id| cascade_busy(client, id, RPC_TIMEOUT).unwrap_or(false))
 }
 
-/// Một cascade (subagent) còn đang làm việc trên hub: run `RUNNING`, hoặc còn bước cuối đang thực hiện.
+/// Một cascade (subagent) còn đang làm việc trên hub: run `RUNNING`/`WAITING`, còn bước chưa kết thúc
+/// (không phải daemon) trong `STEP_TAIL` bước cuối, hoặc còn subagent con (cháu) đang làm việc.
 /// `None` khi hub không trả lời (lỗi hoặc quá `timeout`), để người gọi tự chọn cách tin khác.
 pub(crate) fn cascade_busy(client: &HubClient, id: &str, timeout: Duration) -> Option<bool> {
+    cascade_busy_depth(client, id, timeout, 2)
+}
+
+fn cascade_busy_depth(client: &HubClient, id: &str, timeout: Duration, depth: u8) -> Option<bool> {
     let root = client
         .call("GetCascadeTrajectory", &json!({ "cascadeId": id }), timeout)
         .ok()?;
-    if root.get("status").and_then(Value::as_str) == Some(RUN_RUNNING) {
+    let status = root.get("status").and_then(Value::as_str).unwrap_or("");
+    if status == RUN_RUNNING || status.contains("WAITING") {
         return Some(true);
     }
     let total = root
@@ -461,21 +469,55 @@ pub(crate) fn cascade_busy(client: &HubClient, id: &str, timeout: Duration) -> O
             timeout,
         )
         .ok()?;
-    Some(
-        tail.get("steps")
-            .and_then(Value::as_array)
-            .is_some_and(|steps| {
-                steps.iter().any(|s| {
-                    s.get("status")
-                        .and_then(Value::as_str)
-                        .is_some_and(step_in_progress)
-                })
-            }),
-    )
+    let steps = tail
+        .get("steps")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if cascade_steps_busy(steps) {
+        return Some(true);
+    }
+    if depth > 0 {
+        let mut children = Vec::new();
+        for s in steps {
+            for child in subagent_ids(s) {
+                if child != id {
+                    push_unique(&child, &mut children);
+                }
+            }
+        }
+        if children
+            .iter()
+            .any(|child| cascade_busy_depth(client, child, timeout, depth - 1).unwrap_or(false))
+        {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
-/// Số bước cuối của subagent cần xem khi kiểm tra có đang làm việc không
-const STEP_TAIL: u64 = 4;
+/// Số bước cuối của subagent cần xem khi kiểm tra có đang làm việc không.
+/// Subagent có thể đẩy lệnh dài (build/test) ra nền rồi làm thêm nhiều bước trước khi sang trạng thái chờ,
+/// nên cần cửa sổ đủ rộng như agent chính (`MAIN_TAIL`).
+const STEP_TAIL: u64 = 100;
+
+/// Có bước nào chưa kết thúc (không phải daemon) trong đoạn bước cuối của cascade không. Hàm thuần, có test.
+pub(crate) fn cascade_steps_busy(steps: &[Value]) -> bool {
+    steps.iter().any(|s| {
+        let in_progress = s
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(step_in_progress);
+        if !in_progress {
+            return false;
+        }
+        let is_daemon = s
+            .pointer("/taskDetails/isDaemon")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        !is_daemon
+    })
+}
 
 /// Trạng thái bước còn đang thực hiện (chưa xong)
 fn step_in_progress(status: &str) -> bool {
@@ -664,6 +706,60 @@ pub(crate) fn question_texts(step: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Đáp án có sẵn của từng câu trong ASK_QUESTION (cùng thứ tự với `question_texts`). Đáp án là chuỗi
+/// hoặc object có `label`; câu không có đáp án thì danh sách rỗng.
+pub(crate) fn question_options(step: &Value) -> Vec<Vec<String>> {
+    let args = step
+        .pointer("/metadata/toolCall/argumentsJson")
+        .and_then(Value::as_str)
+        .unwrap_or("{}");
+    let parsed: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+    parsed
+        .get("questions")
+        .and_then(Value::as_array)
+        .map(|qs| {
+            qs.iter()
+                .map(|q| {
+                    q.get("options")
+                        .and_then(Value::as_array)
+                        .map(|opts| {
+                            opts.iter()
+                                .filter_map(|o| match o {
+                                    Value::String(s) => Some(s.trim().to_string()),
+                                    Value::Object(_) => o
+                                        .get("label")
+                                        .and_then(Value::as_str)
+                                        .map(|s| s.trim().to_string()),
+                                    _ => None,
+                                })
+                                .filter(|s| !s.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Câu hỏi đang chờ đáp án của conversation, dạng dùng cho tin câu hỏi Telegram (`None` nếu không có)
+pub(crate) fn pending_question_specs(
+    conversation_id: &str,
+) -> Option<Vec<crate::telegram::question::QSpec>> {
+    let reg = registry().lock().ok()?;
+    let q = reg.questions.get(conversation_id)?;
+    Some(
+        q.questions
+            .iter()
+            .enumerate()
+            .map(|(i, text)| crate::telegram::question::QSpec {
+                question: text.clone(),
+                options: q.options.get(i).cloned().unwrap_or_default(),
+            })
+            .collect(),
+    )
 }
 
 /// Thông báo lỗi của bước ERROR_MESSAGE: ưu tiên thông báo của model (có mã lỗi như RESOURCE_EXHAUSTED)
@@ -908,6 +1004,7 @@ fn run(ctx: TurnCtx, mut st: TurnState, client: HubClient, cid: String, mut curs
                         question = Some(Question {
                             trajectory_id,
                             step_index: index,
+                            options: question_options(step),
                             questions,
                         });
                     }
@@ -977,6 +1074,21 @@ fn run(ctx: TurnCtx, mut st: TurnState, client: HubClient, cid: String, mut curs
                 if running {
                     idle_since = None;
                     waiting = true;
+                    // Bảo đảm luồng stream vẫn giữ trạng thái đang chạy trong lúc chờ subagent
+                    let stream_live = ctx
+                        .state
+                        .active_streams
+                        .lock()
+                        .ok()
+                        .is_some_and(|m| m.get(&cid).is_some_and(|s| s.is_running));
+                    if !stream_live {
+                        ctx.emit(
+                            &cid,
+                            super::turn::with_thoughts(&st.committed, &st.thoughts),
+                            "tool_use",
+                            String::new(),
+                        );
+                    }
                 } else {
                     let since = *idle_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= SUBAGENT_GRACE {
@@ -1391,6 +1503,25 @@ mod tests {
             tasks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
             ["cid/task-2", "cid/task-5"]
         );
+    }
+
+    #[test]
+    fn cascade_steps_busy_detects_earlier_running_background_step_and_ignores_daemon() {
+        // Subagent đẩy lệnh nền ở bước đầu, sau đó chạy thêm 12 bước DONE rồi sang IDLE: vẫn phải báo bận
+        let mut steps = vec![run_command_step("CORTEX_STEP_STATUS_RUNNING", true)];
+        for _ in 0..12 {
+            steps.push(json!({
+                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                "status": "CORTEX_STEP_STATUS_DONE"
+            }));
+        }
+        assert!(cascade_steps_busy(&steps));
+        assert!(STEP_TAIL >= 100);
+
+        // Chỉ có daemon đang chạy thì không coi là bận để tránh treo lượt mãi
+        let mut daemon = run_command_step("CORTEX_STEP_STATUS_RUNNING", true);
+        daemon["taskDetails"]["isDaemon"] = json!(true);
+        assert!(!cascade_steps_busy(&[daemon]));
     }
 }
 

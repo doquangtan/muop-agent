@@ -34,10 +34,8 @@ class ModelSelectFields extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final levels = resolveEffortLevels(effortLevels);
-    final groups = groupModels(
-      availableModels,
-      modelLabels,
-      effortLevels: levels,
+    final groups = sortModelGroupsForSelection(
+      groupModels(availableModels, modelLabels, effortLevels: levels),
     );
     final current = groups
         .where((g) => g.options.any((o) => o.id == selectedModel))

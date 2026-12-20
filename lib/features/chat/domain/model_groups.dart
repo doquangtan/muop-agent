@@ -180,3 +180,47 @@ int _effortRank(String? effort, List<String> levels) {
   if (effort == null) return -1;
   return levels.indexOf(effort);
 }
+
+/// Kiểm tra một nhóm model agy có phải họ Gemini (không phải Orchestrator) để xếp ưu tiên lên trên.
+bool isPriorityGeminiGroup(ModelGroup group) {
+  var rawId = group.id.toLowerCase();
+  if (rawId.startsWith('peer:')) rawId = rawId.substring('peer:'.length);
+  if (rawId.startsWith('agy:')) rawId = rawId.substring('agy:'.length);
+  final lowerLabel = group.label.trim().toLowerCase();
+  final isOrchestrator =
+      rawId.contains('orchestrator') || lowerLabel.contains('orchestrator');
+  if (isOrchestrator) return false;
+  return rawId.startsWith('gemini-') ||
+      rawId.startsWith('gemini_') ||
+      lowerLabel.startsWith('gemini');
+}
+
+int _selectionSectionRank(ModelGroup group) {
+  final peer = group.id.startsWith('peer:');
+  final raw = peer ? group.id.substring('peer:'.length) : group.id;
+  final claude = raw.startsWith('claude-cli:');
+  return (peer ? 2 : 0) + (claude ? 0 : 1);
+}
+
+/// Sắp xếp các nhóm model cho menu chọn model:
+/// - Giữ thứ tự 4 khối: Claude máy chính → Antigravity máy chính → Claude máy phụ → Antigravity máy phụ.
+/// - Trong mỗi khối Antigravity (agy), đưa các model Gemini lên trên trước các model khác,
+///   giữ nguyên thứ tự tương đối trong từng nhóm con.
+List<ModelGroup> sortModelGroupsForSelection(List<ModelGroup> groups) {
+  final indexed = <(int idx, ModelGroup group)>[
+    for (var i = 0; i < groups.length; i++) (i, groups[i]),
+  ];
+  indexed.sort((a, b) {
+    final secA = _selectionSectionRank(a.$2);
+    final secB = _selectionSectionRank(b.$2);
+    if (secA != secB) return secA.compareTo(secB);
+    // Trong khối Antigravity (rank 1 = máy chính, rank 3 = máy phụ): ưu tiên Gemini lên trên
+    if (secA == 1 || secA == 3) {
+      final priA = isPriorityGeminiGroup(a.$2) ? 0 : 1;
+      final priB = isPriorityGeminiGroup(b.$2) ? 0 : 1;
+      if (priA != priB) return priA.compareTo(priB);
+    }
+    return a.$1.compareTo(b.$1);
+  });
+  return [for (final item in indexed) item.$2];
+}

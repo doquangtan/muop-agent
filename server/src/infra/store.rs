@@ -66,6 +66,10 @@ fn open() -> Option<Connection> {
              conversation_id TEXT PRIMARY KEY,
              pinned_at TEXT NOT NULL
          );
+         CREATE TABLE IF NOT EXISTS project_pins (
+             project_name TEXT PRIMARY KEY,
+             pinned_at TEXT NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS transcript_meta (
              kind TEXT NOT NULL,
              conversation_id TEXT NOT NULL,
@@ -253,6 +257,13 @@ fn open() -> Option<Connection> {
              created_at TEXT NOT NULL
          );
          CREATE INDEX IF NOT EXISTS idx_zalo_pending_conversation ON zalo_pending_replies (conversation_id);
+         CREATE TABLE IF NOT EXISTS zalo_user_permissions (
+             user_id TEXT PRIMARY KEY,
+             allowed INTEGER NOT NULL DEFAULT 0,
+             updated_at TEXT NOT NULL DEFAULT ''
+         );
+         INSERT OR IGNORE INTO zalo_user_permissions (user_id, allowed, updated_at)
+             SELECT DISTINCT selected_user_id, 1, '' FROM zalo_groups WHERE selected_user_id != '';
          CREATE TABLE IF NOT EXISTS zalo_group_users (
              chat_id TEXT NOT NULL,
              user_id TEXT NOT NULL,
@@ -260,6 +271,56 @@ fn open() -> Option<Connection> {
              message_count INTEGER NOT NULL DEFAULT 0,
              last_seen TEXT NOT NULL,
              PRIMARY KEY (chat_id, user_id)
+         );
+         CREATE TABLE IF NOT EXISTS telegram_users (
+             user_id TEXT PRIMARY KEY,
+             username TEXT NOT NULL DEFAULT '',
+             display_name TEXT NOT NULL DEFAULT '',
+             allowed INTEGER NOT NULL DEFAULT 0,
+             message_count INTEGER NOT NULL DEFAULT 0,
+             last_seen TEXT NOT NULL DEFAULT '',
+             conversation_id TEXT NOT NULL DEFAULT '',
+             project_dir TEXT NOT NULL DEFAULT '',
+             project_list TEXT NOT NULL DEFAULT '[]',
+             conversation_list TEXT NOT NULL DEFAULT '[]',
+             model_list TEXT NOT NULL DEFAULT '[]',
+             last_list_kind TEXT NOT NULL DEFAULT '',
+             list_page INTEGER NOT NULL DEFAULT 1,
+             updated_at TEXT NOT NULL DEFAULT ''
+         );
+         CREATE TABLE IF NOT EXISTS telegram_pending_replies (
+             client_id TEXT PRIMARY KEY,
+             chat_id TEXT NOT NULL,
+             project TEXT NOT NULL DEFAULT '',
+             footer TEXT NOT NULL DEFAULT '',
+             conversation_id TEXT NOT NULL DEFAULT '',
+             created_at TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_telegram_pending_conversation ON telegram_pending_replies (conversation_id);
+         CREATE TABLE IF NOT EXISTS telegram_questions (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             chat_id TEXT NOT NULL,
+             client_id TEXT NOT NULL,
+             conversation_id TEXT NOT NULL DEFAULT '',
+             source TEXT NOT NULL,
+             specs_json TEXT NOT NULL,
+             answers_json TEXT NOT NULL DEFAULT '[]',
+             message_id INTEGER NOT NULL DEFAULT 0,
+             status TEXT NOT NULL DEFAULT 'open',
+             created_at TEXT NOT NULL,
+             model TEXT NOT NULL DEFAULT '',
+             project_path TEXT NOT NULL DEFAULT ''
+         );
+         CREATE INDEX IF NOT EXISTS idx_telegram_questions_chat ON telegram_questions (chat_id, status);
+         CREATE TABLE IF NOT EXISTS telegram_webhook_events (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             received_at TEXT NOT NULL,
+             authorized INTEGER NOT NULL,
+             event_name TEXT NOT NULL,
+             chat_id TEXT NOT NULL,
+             from_id TEXT NOT NULL,
+             outcome TEXT NOT NULL,
+             payload_json TEXT NOT NULL
          );",
     )
     .ok()?;
@@ -274,6 +335,25 @@ fn open() -> Option<Connection> {
 /// Nâng cấp bảng đã tồn tại từ phiên bản cũ: `CREATE TABLE IF NOT EXISTS` không thêm cột mới vào bảng có sẵn.
 /// Thiếu bước này thì mọi truy vấn dùng cột mới đều lỗi âm thầm (đã gặp với bảng `hidden_*`).
 fn migrate_schema(conn: &Connection) {
+    add_missing_columns(
+        conn,
+        "telegram_users",
+        &[("last_bot_message_id", "INTEGER NOT NULL DEFAULT 0")],
+    );
+    add_missing_columns(
+        conn,
+        "telegram_pending_replies",
+        &[
+            ("placeholder_message_id", "INTEGER NOT NULL DEFAULT 0"),
+            ("model", "TEXT NOT NULL DEFAULT ''"),
+            ("project_path", "TEXT NOT NULL DEFAULT ''"),
+        ],
+    );
+    add_missing_columns(
+        conn,
+        "zalo_pending_replies",
+        &[("model", "TEXT NOT NULL DEFAULT ''")],
+    );
     add_missing_columns(
         conn,
         "zalo_groups",
@@ -1007,6 +1087,38 @@ pub fn pinned_conversation_ids() -> std::collections::HashSet<String> {
         let mut stmt = c
             .prepare("SELECT conversation_id FROM conversation_pins")
             .ok()?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).ok()?;
+        Some(rows.flatten().collect())
+    })
+    .unwrap_or_default()
+}
+
+/// Ghim hoặc bỏ ghim project. Lưu ở máy chủ để mọi client thấy cùng trạng thái.
+/// Ghim lại project đã ghim thì giữ nguyên thời điểm ghim cũ.
+pub fn set_project_pinned(project_name: &str, pinned: bool) -> bool {
+    with_db(|c| {
+        if pinned {
+            c.execute(
+                "INSERT INTO project_pins (project_name, pinned_at) VALUES (?1, ?2)
+                 ON CONFLICT(project_name) DO NOTHING",
+                params![project_name, chrono::Utc::now().to_rfc3339()],
+            )
+            .ok()
+        } else {
+            c.execute(
+                "DELETE FROM project_pins WHERE project_name = ?1",
+                params![project_name],
+            )
+            .ok()
+        }
+    })
+    .is_some()
+}
+
+/// Các project đang được ghim (theo tên project)
+pub fn pinned_project_names() -> std::collections::HashSet<String> {
+    with_db(|c| {
+        let mut stmt = c.prepare("SELECT project_name FROM project_pins").ok()?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0)).ok()?;
         Some(rows.flatten().collect())
     })
@@ -2139,20 +2251,8 @@ pub struct ZaloGroupRow {
     pub folder_path: String,
     /// Rỗng tới khi có lượt đầu tiên (conversation được tạo khi chạy prompt)
     pub conversation_id: String,
-    /// User được chọn để prompt đi vào agent; rỗng nếu chưa chọn
-    pub selected_user_id: String,
     pub created_at: String,
     pub updated_at: String,
-}
-
-/// Thành viên đã gửi tin trong nhóm Zalo (để chọn user nhận xử lý)
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ZaloGroupUserRow {
-    pub chat_id: String,
-    pub user_id: String,
-    pub display_name: String,
-    pub message_count: i64,
-    pub last_seen: String,
 }
 
 fn zalo_group_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ZaloGroupRow> {
@@ -2161,21 +2261,20 @@ fn zalo_group_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ZaloGroupRow> 
         title: r.get(1)?,
         folder_path: r.get(2)?,
         conversation_id: r.get(3)?,
-        selected_user_id: r.get(4)?,
-        created_at: r.get(5)?,
-        updated_at: r.get(6)?,
-        chat_type: r.get(7)?,
-        project_dir: r.get(8)?,
-        project_list: r.get(9)?,
-        last_list_kind: r.get(10)?,
-        conversation_list: r.get(11)?,
-        model_list: r.get(12)?,
-        list_page: r.get(13)?,
+        created_at: r.get(4)?,
+        updated_at: r.get(5)?,
+        chat_type: r.get(6)?,
+        project_dir: r.get(7)?,
+        project_list: r.get(8)?,
+        last_list_kind: r.get(9)?,
+        conversation_list: r.get(10)?,
+        model_list: r.get(11)?,
+        list_page: r.get(12)?,
     })
 }
 
 const ZALO_GROUP_COLUMNS: &str =
-    "chat_id, title, folder_path, conversation_id, selected_user_id, created_at, updated_at, chat_type, project_dir, project_list, last_list_kind, conversation_list, model_list, list_page";
+    "chat_id, title, folder_path, conversation_id, created_at, updated_at, chat_type, project_dir, project_list, last_list_kind, conversation_list, model_list, list_page";
 
 /// Tạo dòng nhóm nếu chưa có và cập nhật tên nhóm. `true` nếu nhóm mới.
 pub fn zalo_group_ensure(chat_id: &str, chat_type: &str, title: &str, folder_path: &str) -> bool {
@@ -2184,8 +2283,8 @@ pub fn zalo_group_ensure(chat_id: &str, chat_type: &str, title: &str, folder_pat
         let n = c
             .execute(
                 "INSERT OR IGNORE INTO zalo_groups
-                     (chat_id, title, folder_path, conversation_id, selected_user_id, created_at, updated_at, chat_type)
-                 VALUES (?1, ?2, ?3, '', '', ?4, ?4, ?5)",
+                     (chat_id, title, folder_path, conversation_id, created_at, updated_at, chat_type)
+                 VALUES (?1, ?2, ?3, '', ?4, ?4, ?5)",
                 params![chat_id, title, folder_path, now, chat_type],
             )
             .ok()?;
@@ -2241,16 +2340,81 @@ pub fn zalo_group_set_conversation(chat_id: &str, conversation_id: &str) -> bool
     .is_some_and(|n| n == 1)
 }
 
-/// Đặt user nhận xử lý prompt của nhóm (chuỗi rỗng = bỏ chọn)
-pub fn zalo_group_set_selected(chat_id: &str, user_id: &str) -> bool {
+/// Quyền tương tác của một người dùng Zalo với bot. Áp dụng cho mọi chat riêng của người đó.
+pub fn zalo_user_is_allowed(user_id: &str) -> bool {
     with_db(|c| {
-        c.execute(
-            "UPDATE zalo_groups SET selected_user_id = ?2, updated_at = ?3 WHERE chat_id = ?1",
-            params![chat_id, user_id, chrono::Utc::now().to_rfc3339()],
+        c.query_row(
+            "SELECT allowed FROM zalo_user_permissions WHERE user_id = ?1",
+            params![user_id],
+            |r| r.get::<_, i64>(0),
         )
         .ok()
     })
-    .is_some_and(|n| n == 1)
+    .is_some_and(|v| v != 0)
+}
+
+/// Bật hoặc tắt quyền tương tác của một người dùng Zalo
+pub fn zalo_user_set_allowed(user_id: &str, allowed: bool) -> bool {
+    with_db(|c| {
+        c.execute(
+            "INSERT INTO zalo_user_permissions (user_id, allowed, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(user_id) DO UPDATE SET allowed = excluded.allowed, updated_at = excluded.updated_at",
+            params![user_id, allowed as i64, chrono::Utc::now().to_rfc3339()],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+/// Người dùng đã từng gửi tin trong một nhóm/chat riêng (để chỉ cho phép người đã nhắn tin)
+pub fn zalo_user_known(user_id: &str) -> bool {
+    with_db(|c| {
+        c.query_row(
+            "SELECT 1 FROM zalo_group_users WHERE user_id = ?1 LIMIT 1",
+            params![user_id],
+            |_| Ok(()),
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+/// Một người dùng Zalo gộp qua mọi chat (chat riêng có cùng id người dùng với tin nhắn của họ)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZaloUserSummary {
+    pub user_id: String,
+    pub display_name: String,
+    pub message_count: i64,
+    pub last_seen: String,
+}
+
+/// Mọi người dùng Zalo đã nhắn tin, khử trùng theo id, gần nhất trước
+pub fn zalo_users_all() -> Vec<ZaloUserSummary> {
+    with_db(|c| {
+        let mut stmt = c
+            .prepare(
+                "SELECT user_id,
+                        (SELECT g2.display_name FROM zalo_group_users g2
+                          WHERE g2.user_id = g.user_id ORDER BY g2.last_seen DESC LIMIT 1),
+                        SUM(message_count), MAX(last_seen)
+                 FROM zalo_group_users g GROUP BY user_id ORDER BY MAX(last_seen) DESC",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ZaloUserSummary {
+                    user_id: r.get(0)?,
+                    display_name: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    message_count: r.get(2)?,
+                    last_seen: r.get(3)?,
+                })
+            })
+            .ok()?
+            .filter_map(Result::ok)
+            .collect();
+        Some(rows)
+    })
+    .unwrap_or_default()
 }
 
 /// Ghi nhận một user đã gửi tin trong nhóm (tăng số tin, cập nhật tên hiển thị)
@@ -2269,33 +2433,6 @@ pub fn zalo_group_user_seen(chat_id: &str, user_id: &str, display_name: &str) ->
         .ok()
     })
     .is_some()
-}
-
-/// Thành viên đã gửi tin của nhóm, người gửi gần nhất đứng đầu
-pub fn zalo_group_users(chat_id: &str) -> Vec<ZaloGroupUserRow> {
-    with_db(|c| {
-        let mut stmt = c
-            .prepare(
-                "SELECT chat_id, user_id, display_name, message_count, last_seen
-                 FROM zalo_group_users WHERE chat_id = ?1 ORDER BY last_seen DESC",
-            )
-            .ok()?;
-        let rows = stmt
-            .query_map(params![chat_id], |r| {
-                Ok(ZaloGroupUserRow {
-                    chat_id: r.get(0)?,
-                    user_id: r.get(1)?,
-                    display_name: r.get(2)?,
-                    message_count: r.get(3)?,
-                    last_seen: r.get(4)?,
-                })
-            })
-            .ok()?
-            .filter_map(Result::ok)
-            .collect();
-        Some(rows)
-    })
-    .unwrap_or_default()
 }
 
 /// Liên kết chuyển provider trong cùng máy: conversation nguồn + provider đích → conversation đích.
@@ -2339,7 +2476,9 @@ fn thread_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadMemberRow> {
 pub fn thread_member(conversation_id: &str) -> Option<ThreadMemberRow> {
     with_db(|c| {
         c.query_row(
-            &format!("SELECT {THREAD_COLUMNS} FROM conversation_threads WHERE conversation_id = ?1"),
+            &format!(
+                "SELECT {THREAD_COLUMNS} FROM conversation_threads WHERE conversation_id = ?1"
+            ),
             params![conversation_id],
             thread_from_row,
         )
@@ -2409,11 +2548,25 @@ pub fn thread_set_active(thread_id: &str, conversation_id: &str) -> bool {
     .is_some()
 }
 
+/// Xóa mọi thành viên của chuỗi có root `thread_id` (khi cả chuỗi bị xóa vĩnh viễn)
+pub fn thread_delete(thread_id: &str) -> bool {
+    with_db(|c| {
+        c.execute(
+            "DELETE FROM conversation_threads WHERE thread_id = ?1",
+            params![thread_id],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
 /// Số thành viên chuỗi đã ghi (0 khi chưa có chuỗi nào, để biết cần backfill)
 pub fn thread_count() -> i64 {
     with_db(|c| {
-        c.query_row("SELECT COUNT(*) FROM conversation_threads", [], |r| r.get(0))
-            .ok()
+        c.query_row("SELECT COUNT(*) FROM conversation_threads", [], |r| {
+            r.get(0)
+        })
+        .ok()
     })
     .unwrap_or(0)
 }
@@ -2453,16 +2606,31 @@ pub struct ZaloPendingReply {
     pub project: String,
     pub footer: String,
     pub conversation_id: String,
+    /// Model của lượt (để tính quota dưới tin trả lời)
+    pub model: String,
 }
 
 /// Ghi lượt Zalo đang chờ (khi lượt bắt đầu, trước khi biết conversation)
-pub fn zalo_pending_upsert(client_id: &str, chat_id: &str, project: &str, footer: &str) -> bool {
+pub fn zalo_pending_upsert(
+    client_id: &str,
+    chat_id: &str,
+    project: &str,
+    footer: &str,
+    model: &str,
+) -> bool {
     with_db(|c| {
         c.execute(
             "INSERT OR REPLACE INTO zalo_pending_replies
-                (client_id, chat_id, project, footer, conversation_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, '', ?5)",
-            params![client_id, chat_id, project, footer, chrono::Utc::now().to_rfc3339()],
+                (client_id, chat_id, project, footer, conversation_id, created_at, model)
+             VALUES (?1, ?2, ?3, ?4, '', ?5, ?6)",
+            params![
+                client_id,
+                chat_id,
+                project,
+                footer,
+                chrono::Utc::now().to_rfc3339(),
+                model
+            ],
         )
         .ok()
     })
@@ -2486,7 +2654,7 @@ pub fn zalo_pending_take_by_conversation(conversation_id: &str) -> Option<ZaloPe
     with_db(|c| {
         let row = c
             .query_row(
-                "SELECT client_id, chat_id, project, footer, conversation_id
+                "SELECT client_id, chat_id, project, footer, conversation_id, model
                  FROM zalo_pending_replies WHERE conversation_id = ?1 LIMIT 1",
                 params![conversation_id],
                 |r| {
@@ -2496,6 +2664,7 @@ pub fn zalo_pending_take_by_conversation(conversation_id: &str) -> Option<ZaloPe
                         project: r.get(2)?,
                         footer: r.get(3)?,
                         conversation_id: r.get(4)?,
+                        model: r.get(5)?,
                     })
                 },
             )
@@ -2519,6 +2688,594 @@ pub fn zalo_pending_delete(client_id: &str) -> bool {
         .ok()
     })
     .is_some()
+}
+
+/// Một người dùng đã nhắn tin riêng với bot Telegram. Chat riêng có `chat_id` trùng `user_id`, nên trạng thái
+/// project/conversation/danh sách được lưu theo người dùng.
+#[derive(Debug, Clone)]
+pub struct TelegramUserRow {
+    pub user_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub allowed: bool,
+    pub message_count: i64,
+    pub last_seen: String,
+    pub conversation_id: String,
+    pub project_dir: String,
+    pub project_list: String,
+    pub conversation_list: String,
+    pub model_list: String,
+    pub last_list_kind: String,
+    pub list_page: i64,
+    /// Id tin cuối cùng bot gửi tới chat này (0 nếu chưa có). Nút menu chỉ sửa tại chỗ khi bấm đúng tin này.
+    pub last_bot_message_id: i64,
+}
+
+fn telegram_user_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TelegramUserRow> {
+    Ok(TelegramUserRow {
+        user_id: r.get(0)?,
+        username: r.get(1)?,
+        display_name: r.get(2)?,
+        allowed: r.get::<_, i64>(3)? != 0,
+        message_count: r.get(4)?,
+        last_seen: r.get(5)?,
+        conversation_id: r.get(6)?,
+        project_dir: r.get(7)?,
+        project_list: r.get(8)?,
+        conversation_list: r.get(9)?,
+        model_list: r.get(10)?,
+        last_list_kind: r.get(11)?,
+        list_page: r.get(12)?,
+        last_bot_message_id: r.get(13)?,
+    })
+}
+
+const TELEGRAM_USER_COLUMNS: &str = "user_id, username, display_name, allowed, message_count, last_seen, conversation_id, project_dir, project_list, conversation_list, model_list, last_list_kind, list_page, last_bot_message_id";
+
+/// Ghi id tin cuối cùng bot gửi tới chat (chat riêng: chat_id = user_id)
+pub fn telegram_user_set_latest_bot_message(user_id: &str, message_id: i64) -> bool {
+    with_db(|c| {
+        c.execute(
+            "UPDATE telegram_users SET last_bot_message_id = ?2 WHERE user_id = ?1",
+            params![user_id, message_id],
+        )
+        .ok()
+    })
+    .is_some_and(|n| n == 1)
+}
+
+pub fn telegram_user_get(user_id: &str) -> Option<TelegramUserRow> {
+    with_db(|c| {
+        c.query_row(
+            &format!("SELECT {TELEGRAM_USER_COLUMNS} FROM telegram_users WHERE user_id = ?1"),
+            params![user_id],
+            telegram_user_from_row,
+        )
+        .ok()
+    })
+}
+
+/// Mọi người dùng đã nhắn tin, gần nhất trước
+pub fn telegram_users_list() -> Vec<TelegramUserRow> {
+    with_db(|c| {
+        let mut stmt = c
+            .prepare(&format!(
+                "SELECT {TELEGRAM_USER_COLUMNS} FROM telegram_users ORDER BY last_seen DESC"
+            ))
+            .ok()?;
+        let rows = stmt
+            .query_map([], telegram_user_from_row)
+            .ok()?
+            .filter_map(Result::ok)
+            .collect();
+        Some(rows)
+    })
+    .unwrap_or_default()
+}
+
+/// Ghi nhận một tin nhắn riêng từ người dùng: tạo dòng nếu chưa có (chưa được cho phép), tăng số tin,
+/// cập nhật tên. Quyền `allowed` không đổi ở đây.
+pub fn telegram_user_seen(user_id: &str, username: &str, display_name: &str) -> bool {
+    let now = chrono::Utc::now().to_rfc3339();
+    with_db(|c| {
+        c.execute(
+            "INSERT OR IGNORE INTO telegram_users (user_id, updated_at) VALUES (?1, ?2)",
+            params![user_id, now],
+        )
+        .ok()?;
+        c.execute(
+            "UPDATE telegram_users
+             SET message_count = message_count + 1, last_seen = ?2, updated_at = ?2,
+                 username = CASE WHEN ?3 != '' THEN ?3 ELSE username END,
+                 display_name = CASE WHEN ?4 != '' THEN ?4 ELSE display_name END
+             WHERE user_id = ?1",
+            params![user_id, now, username, display_name],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+/// Cho phép hoặc tắt quyền tương tác của một người dùng với bot
+pub fn telegram_user_set_allowed(user_id: &str, allowed: bool) -> bool {
+    with_db(|c| {
+        c.execute(
+            "UPDATE telegram_users SET allowed = ?2, updated_at = ?3 WHERE user_id = ?1",
+            params![user_id, allowed as i64, chrono::Utc::now().to_rfc3339()],
+        )
+        .ok()
+    })
+    .is_some_and(|n| n == 1)
+}
+
+pub fn telegram_user_set_conversation(user_id: &str, conversation_id: &str) -> bool {
+    telegram_user_update(user_id, "conversation_id", conversation_id)
+}
+
+pub fn telegram_user_set_project_dir(user_id: &str, project_dir: &str) -> bool {
+    telegram_user_update(user_id, "project_dir", project_dir)
+}
+
+/// Danh sách project của `/dir` (JSON mảng tên); đặt lại trang về 1 và loại danh sách là project
+pub fn telegram_user_set_project_list(user_id: &str, json: &str) -> bool {
+    telegram_user_set_list(user_id, "project_list", json, "project")
+}
+
+/// Danh sách conversation của `/l` (JSON mảng `{id,title}`)
+pub fn telegram_user_set_conversation_list(user_id: &str, json: &str) -> bool {
+    telegram_user_set_list(user_id, "conversation_list", json, "conversation")
+}
+
+/// Danh sách nhóm model (`/m`) hoặc mức suy nghĩ (`kind` = `model` | `model_effort`)
+pub fn telegram_user_set_model_list(user_id: &str, json: &str, kind: &str) -> bool {
+    telegram_user_set_list(user_id, "model_list", json, kind)
+}
+
+fn telegram_user_set_list(user_id: &str, column: &str, json: &str, kind: &str) -> bool {
+    with_db(|c| {
+        c.execute(
+            &format!(
+                "UPDATE telegram_users SET {column} = ?2, last_list_kind = ?3, list_page = 1, updated_at = ?4
+                 WHERE user_id = ?1"
+            ),
+            params![user_id, json, kind, chrono::Utc::now().to_rfc3339()],
+        )
+        .ok()
+    })
+    .is_some_and(|n| n == 1)
+}
+
+pub fn telegram_user_set_list_page(user_id: &str, page: i64) -> bool {
+    with_db(|c| {
+        c.execute(
+            "UPDATE telegram_users SET list_page = ?2 WHERE user_id = ?1",
+            params![user_id, page],
+        )
+        .ok()
+    })
+    .is_some_and(|n| n == 1)
+}
+
+/// Sau `/s` chọn project, số trong `/s` hiểu theo danh sách project
+pub fn telegram_user_set_list_kind_project(user_id: &str) -> bool {
+    with_db(|c| {
+        c.execute(
+            "UPDATE telegram_users SET last_list_kind = 'project' WHERE user_id = ?1",
+            params![user_id],
+        )
+        .ok()
+    })
+    .is_some_and(|n| n == 1)
+}
+
+fn telegram_user_update(user_id: &str, column: &str, value: &str) -> bool {
+    with_db(|c| {
+        c.execute(
+            &format!("UPDATE telegram_users SET {column} = ?2, updated_at = ?3 WHERE user_id = ?1"),
+            params![user_id, value, chrono::Utc::now().to_rfc3339()],
+        )
+        .ok()
+    })
+    .is_some_and(|n| n == 1)
+}
+
+/// Lượt Telegram đang chờ (ghi lúc lượt bắt đầu, trước khi biết conversation)
+#[derive(Debug, Clone)]
+pub struct TelegramPendingReply {
+    pub client_id: String,
+    pub chat_id: String,
+    pub project: String,
+    pub footer: String,
+    /// Conversation của lượt (rỗng tới khi lượt được tạo)
+    pub conversation_id: String,
+    /// Tin "Đang xử lý…" đã gửi trong chat (0 = chưa có)
+    pub placeholder_message_id: i64,
+    /// Model và thư mục làm việc của lượt (để lượt trả lời câu hỏi chạy đúng như lượt gốc)
+    pub model: String,
+    pub project_path: String,
+}
+
+const TELEGRAM_PENDING_COLUMNS: &str =
+    "client_id, chat_id, project, footer, conversation_id, placeholder_message_id, model, project_path";
+
+fn telegram_pending_row(r: &rusqlite::Row) -> rusqlite::Result<TelegramPendingReply> {
+    Ok(TelegramPendingReply {
+        client_id: r.get(0)?,
+        chat_id: r.get(1)?,
+        project: r.get(2)?,
+        footer: r.get(3)?,
+        conversation_id: r.get(4)?,
+        placeholder_message_id: r.get(5)?,
+        model: r.get(6)?,
+        project_path: r.get(7)?,
+    })
+}
+
+/// Bản chờ của lượt theo conversation, KHÔNG xóa (`None` nếu không phải lượt Telegram)
+pub fn telegram_pending_by_conversation(conversation_id: &str) -> Option<TelegramPendingReply> {
+    with_db(|c| {
+        c.query_row(
+            &format!(
+                "SELECT {TELEGRAM_PENDING_COLUMNS} FROM telegram_pending_replies
+                 WHERE conversation_id = ?1 LIMIT 1"
+            ),
+            params![conversation_id],
+            telegram_pending_row,
+        )
+        .ok()
+    })
+}
+
+/// Câu hỏi của AI gửi qua Telegram, chờ người dùng trả lời (hoặc đã trả lời/đóng)
+#[derive(Debug, Clone)]
+pub struct TelegramQuestion {
+    pub id: i64,
+    pub chat_id: String,
+    pub client_id: String,
+    pub conversation_id: String,
+    /// `claude` (lượt còn chạy, đáp án vào tiến trình) hoặc `agy` (lượt đã kết thúc, đáp án là lượt mới)
+    pub source: String,
+    pub specs_json: String,
+    pub answers_json: String,
+    pub message_id: i64,
+    pub status: String,
+    pub model: String,
+    pub project_path: String,
+}
+
+const TELEGRAM_QUESTION_COLUMNS: &str =
+    "id, chat_id, client_id, conversation_id, source, specs_json, answers_json, message_id, status, model, project_path";
+
+fn telegram_question_row(r: &rusqlite::Row) -> rusqlite::Result<TelegramQuestion> {
+    Ok(TelegramQuestion {
+        id: r.get(0)?,
+        chat_id: r.get(1)?,
+        client_id: r.get(2)?,
+        conversation_id: r.get(3)?,
+        source: r.get(4)?,
+        specs_json: r.get(5)?,
+        answers_json: r.get(6)?,
+        message_id: r.get(7)?,
+        status: r.get(8)?,
+        model: r.get(9)?,
+        project_path: r.get(10)?,
+    })
+}
+
+/// Thêm câu hỏi mới của chat; câu hỏi đang mở của chat đó được đóng (chỉ một câu hỏi mở mỗi chat)
+pub fn telegram_question_insert(
+    chat_id: &str,
+    client_id: &str,
+    conversation_id: &str,
+    source: &str,
+    specs_json: &str,
+    model: &str,
+    project_path: &str,
+) -> Option<i64> {
+    with_db(|c| {
+        c.execute(
+            "UPDATE telegram_questions SET status = 'closed' WHERE chat_id = ?1 AND status = 'open'",
+            params![chat_id],
+        )
+        .ok()?;
+        c.execute(
+            "INSERT INTO telegram_questions
+                (chat_id, client_id, conversation_id, source, specs_json, answers_json, status, created_at, model, project_path)
+             VALUES (?1, ?2, ?3, ?4, ?5, '[]', 'open', ?6, ?7, ?8)",
+            params![
+                chat_id,
+                client_id,
+                conversation_id,
+                source,
+                specs_json,
+                chrono::Utc::now().to_rfc3339(),
+                model,
+                project_path
+            ],
+        )
+        .ok()?;
+        Some(c.last_insert_rowid())
+    })
+}
+
+/// Câu hỏi đang mở của chat (nếu có)
+pub fn telegram_question_open_for_chat(chat_id: &str) -> Option<TelegramQuestion> {
+    with_db(|c| {
+        c.query_row(
+            &format!(
+                "SELECT {TELEGRAM_QUESTION_COLUMNS} FROM telegram_questions
+                 WHERE chat_id = ?1 AND status = 'open' ORDER BY id DESC LIMIT 1"
+            ),
+            params![chat_id],
+            telegram_question_row,
+        )
+        .ok()
+    })
+}
+
+pub fn telegram_question_by_id(id: i64) -> Option<TelegramQuestion> {
+    with_db(|c| {
+        c.query_row(
+            &format!("SELECT {TELEGRAM_QUESTION_COLUMNS} FROM telegram_questions WHERE id = ?1"),
+            params![id],
+            telegram_question_row,
+        )
+        .ok()
+    })
+}
+
+/// Ghi đáp án hiện có (JSON mảng, phần tử `null` là câu chưa trả lời)
+pub fn telegram_question_set_answers(id: i64, answers_json: &str) -> bool {
+    with_db(|c| {
+        c.execute(
+            "UPDATE telegram_questions SET answers_json = ?2 WHERE id = ?1",
+            params![id, answers_json],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+pub fn telegram_question_set_message(id: i64, message_id: i64) -> bool {
+    with_db(|c| {
+        c.execute(
+            "UPDATE telegram_questions SET message_id = ?2 WHERE id = ?1",
+            params![id, message_id],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+pub fn telegram_question_set_status(id: i64, status: &str) -> bool {
+    with_db(|c| {
+        c.execute(
+            "UPDATE telegram_questions SET status = ?2 WHERE id = ?1",
+            params![id, status],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+/// Lượt Telegram đang chờ theo mã tin nhắn (`None` nếu không có)
+pub fn telegram_pending_get(client_id: &str) -> Option<TelegramPendingReply> {
+    with_db(|c| {
+        c.query_row(
+            &format!(
+                "SELECT {TELEGRAM_PENDING_COLUMNS} FROM telegram_pending_replies WHERE client_id = ?1"
+            ),
+            params![client_id],
+            telegram_pending_row,
+        )
+        .ok()
+    })
+}
+
+/// Ghi id của tin "Đang xử lý…" đã gửi cho lượt
+pub fn telegram_pending_set_placeholder(client_id: &str, message_id: i64) -> bool {
+    with_db(|c| {
+        c.execute(
+            "UPDATE telegram_pending_replies SET placeholder_message_id = ?2 WHERE client_id = ?1",
+            params![client_id, message_id],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+pub fn telegram_pending_upsert(
+    client_id: &str,
+    chat_id: &str,
+    project: &str,
+    footer: &str,
+    model: &str,
+    project_path: &str,
+) -> bool {
+    with_db(|c| {
+        c.execute(
+            "INSERT OR REPLACE INTO telegram_pending_replies
+                (client_id, chat_id, project, footer, conversation_id, created_at, model, project_path)
+             VALUES (?1, ?2, ?3, ?4, '', ?5, ?6, ?7)",
+            params![
+                client_id,
+                chat_id,
+                project,
+                footer,
+                chrono::Utc::now().to_rfc3339(),
+                model,
+                project_path
+            ],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+pub fn telegram_pending_set_conversation(client_id: &str, conversation_id: &str) -> bool {
+    with_db(|c| {
+        c.execute(
+            "UPDATE telegram_pending_replies SET conversation_id = ?2 WHERE client_id = ?1",
+            params![client_id, conversation_id],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+/// Lấy và xóa lượt Telegram đang chờ của một conversation (`None` nếu không phải lượt Telegram)
+pub fn telegram_pending_take_by_conversation(
+    conversation_id: &str,
+) -> Option<TelegramPendingReply> {
+    with_db(|c| {
+        let row = c
+            .query_row(
+                &format!(
+                    "SELECT {TELEGRAM_PENDING_COLUMNS} FROM telegram_pending_replies
+                     WHERE conversation_id = ?1 LIMIT 1"
+                ),
+                params![conversation_id],
+                telegram_pending_row,
+            )
+            .ok()?;
+        c.execute(
+            "DELETE FROM telegram_pending_replies WHERE client_id = ?1",
+            params![row.client_id],
+        )
+        .ok()?;
+        Some(row)
+    })
+}
+
+pub fn telegram_pending_delete(client_id: &str) -> bool {
+    with_db(|c| {
+        c.execute(
+            "DELETE FROM telegram_pending_replies WHERE client_id = ?1",
+            params![client_id],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+/// Sự kiện webhook Telegram đã lưu (để xem trên màn Cài đặt khi gỡ lỗi)
+#[derive(Debug, Clone)]
+pub struct TelegramEventRow {
+    pub id: i64,
+    pub received_at: String,
+    pub authorized: bool,
+    pub event_name: String,
+    pub chat_id: String,
+    pub from_id: String,
+    pub outcome: String,
+    pub payload_json: String,
+}
+
+const TELEGRAM_EVENT_KEEP: i64 = 5000;
+const TELEGRAM_EVENT_PAYLOAD_MAX: usize = 64 * 1024;
+
+/// Lưu một sự kiện webhook Telegram trước khi xử lý; trả về id để cập nhật kết quả sau này.
+/// Thời điểm (unix giây) của lần webhook Telegram gần nhất đã qua xác thực secret; `None` nếu chưa có
+pub fn telegram_last_accepted_at() -> Option<i64> {
+    let raw = with_db(|c| {
+        c.query_row(
+            "SELECT received_at FROM telegram_webhook_events WHERE authorized = 1
+             ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+    })?;
+    chrono::DateTime::parse_from_rfc3339(&raw)
+        .ok()
+        .map(|t| t.timestamp())
+}
+
+pub fn insert_telegram_event(
+    authorized: bool,
+    event_name: &str,
+    chat_id: &str,
+    from_id: &str,
+    outcome: &str,
+    payload_json: &str,
+) -> Option<i64> {
+    let payload = if payload_json.len() > TELEGRAM_EVENT_PAYLOAD_MAX {
+        let mut cut = TELEGRAM_EVENT_PAYLOAD_MAX;
+        while !payload_json.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!(
+            "{}…[đã cắt, gốc {} byte]",
+            &payload_json[..cut],
+            payload_json.len()
+        )
+    } else {
+        payload_json.to_string()
+    };
+    with_db(|c| {
+        c.execute(
+            "INSERT INTO telegram_webhook_events
+                 (received_at, authorized, event_name, chat_id, from_id, outcome, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                chrono::Utc::now().to_rfc3339(),
+                authorized as i64,
+                event_name,
+                chat_id,
+                from_id,
+                outcome,
+                payload
+            ],
+        )
+        .ok()?;
+        let id = c.last_insert_rowid();
+        c.execute(
+            "DELETE FROM telegram_webhook_events WHERE id <= ?1",
+            params![id - TELEGRAM_EVENT_KEEP],
+        )
+        .ok()?;
+        Some(id)
+    })
+}
+
+pub fn set_telegram_event_outcome(id: i64, outcome: &str) {
+    with_db(|c| {
+        c.execute(
+            "UPDATE telegram_webhook_events SET outcome = ?2 WHERE id = ?1",
+            params![id, outcome],
+        )
+        .ok()
+    });
+}
+
+/// Sự kiện mới nhất trước, tối đa `limit`
+pub fn list_telegram_events(limit: i64) -> Vec<TelegramEventRow> {
+    with_db(|c| {
+        let mut stmt = c
+            .prepare(
+                "SELECT id, received_at, authorized, event_name, chat_id, from_id, outcome, payload_json
+                 FROM telegram_webhook_events ORDER BY id DESC LIMIT ?1",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map(params![limit], |r| {
+                Ok(TelegramEventRow {
+                    id: r.get(0)?,
+                    received_at: r.get(1)?,
+                    authorized: r.get::<_, i64>(2)? != 0,
+                    event_name: r.get(3)?,
+                    chat_id: r.get(4)?,
+                    from_id: r.get(5)?,
+                    outcome: r.get(6)?,
+                    payload_json: r.get(7)?,
+                })
+            })
+            .ok()?
+            .filter_map(Result::ok)
+            .collect();
+        Some(rows)
+    })
+    .unwrap_or_default()
 }
 
 pub fn get_local_handoff(

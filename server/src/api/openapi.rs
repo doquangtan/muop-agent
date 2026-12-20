@@ -241,7 +241,13 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
                     "before_step",
                     "integer",
                     false,
-                    "Chỉ số bước mốc để lấy các bước trước đó",
+                    "Chỉ số bước mốc (conversation thường)",
+                ),
+                q_param(
+                    "before_at",
+                    "string",
+                    false,
+                    "Mốc thời gian ISO 8601 (conversation thuộc chuỗi nhiều thành viên)",
                 ),
                 q_param("limit", "integer", false, "Số bước mỗi trang (mặc định 50)"),
             ],
@@ -688,6 +694,50 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
             Some(json_body(
                 schema_ref("CreateProjectRequest"),
                 json!({ "name": "my-new-app", "template": "standard", "description": "Mô tả project" }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/project/pin",
+        "get",
+        op(
+            "Projects & Trash",
+            "getProjectPin",
+            "Trạng thái ghim của project",
+            "Kiểm tra một project có đang được ghim lên đầu danh sách hay không.",
+            vec![q_param("name", "string", true, "Tên project")],
+            None,
+            json_ok_schema(json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "pinned": { "type": "boolean" }
+                }
+            })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/project/pin",
+        "post",
+        op(
+            "Projects & Trash",
+            "setProjectPin",
+            "Ghim hoặc bỏ ghim project",
+            "Lưu trạng thái ghim project vào SQLite và đồng bộ danh sách xuống mọi client.",
+            vec![],
+            Some(json_body(
+                json!({
+                    "type": "object",
+                    "required": ["name", "pinned"],
+                    "properties": {
+                        "name": { "type": "string" },
+                        "pinned": { "type": "boolean" }
+                    }
+                }),
+                json!({ "name": "muop-agent", "pinned": true }),
             )),
             json_ok_schema(schema_ref("OkResponse")),
         ),

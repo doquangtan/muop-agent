@@ -104,6 +104,7 @@ mod unfinished_turn_tests {
                 verification_url: String::new(),
                 permission_request: None,
                 background_tasks: Vec::new(),
+                ..Default::default()
             },
         );
         m

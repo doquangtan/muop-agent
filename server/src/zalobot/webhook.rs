@@ -2,7 +2,7 @@
 //!
 //! - Chỉ xử lý tin nhắn trong nhóm (`chat.chat_type == "GROUP"`), bỏ qua tin của bot và tin chat riêng.
 //! - Mỗi nhóm có thư mục `ZaloBot_<chat_id>` trong thư mục project và một conversation (tạo khi lượt đầu chạy).
-//! - Mọi user gửi tin đều được ghi vào danh sách; chỉ user đã chọn có prompt được chạy.
+//! - Mọi user gửi tin đều được ghi vào danh sách; chỉ user được bật "Cho phép" trong Cài đặt có prompt được chạy.
 
 use super::commands::{self, Command};
 use super::html::notice;
@@ -160,25 +160,25 @@ pub async fn handle_event(state: AppState, payload: Value, event_id: Option<i64>
         );
         return;
     };
-    // Chat riêng: người gửi chính là người nhận, nên tự chọn người gửi làm user xử lý
-    let group = if group.selected_user_id != inc.from_id {
-        store::zalo_group_set_selected(&inc.chat_id, &inc.from_id);
-        store::zalo_group_get(&inc.chat_id).unwrap_or(group)
-    } else {
-        group
-    };
     mark(event_id, "đã ghi nhận chat riêng");
-    if group.selected_user_id.is_empty() || group.selected_user_id != inc.from_id {
+    // Quyền theo người dùng (công tắc "Cho phép" trong Cài đặt): người chưa được cho phép không được xử lý
+    let allowed = {
+        let id = inc.from_id.clone();
+        tokio::task::spawn_blocking(move || store::zalo_user_is_allowed(&id))
+            .await
+            .unwrap_or(false)
+    };
+    if !allowed {
         mark(
             event_id,
-            "đã ghi nhận user (chưa được chọn nên không xử lý)",
+            "đã ghi nhận user (chưa được cho phép nên không xử lý)",
         );
         return;
     }
     let Some(text) = inc.text.clone() else {
         mark(
             event_id,
-            "đã ghi nhận (user được chọn nhưng không phải tin văn bản)",
+            "đã ghi nhận (user được cho phép nhưng không phải tin văn bản)",
         );
         return;
     };
@@ -225,12 +225,13 @@ pub async fn handle_event(state: AppState, payload: Value, event_id: Option<i64>
         .unwrap_or_default();
     let footer = super::commands::model_footer(&model, &labels);
     // Ghi bản chờ trả lời trong DB: nếu server khởi động lại giữa lượt, lượt được nhận lại vẫn gửi được
-    store::zalo_pending_upsert(&client_id, &inc.chat_id, &project_name, &footer);
+    store::zalo_pending_upsert(&client_id, &inc.chat_id, &project_name, &footer, &model);
     super::set_turn_meta(
         &client_id,
         super::TurnMeta {
             project: project_name,
             footer,
+            model: model.clone(),
         },
     );
     let req = ChatSendRequest {

@@ -640,7 +640,7 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
   }
 
   /// Thẻ phản hồi AI của một lượt:
-  /// - Nút tool action ở giữa trên cùng (bấm để xem danh sách trong dialog)
+  /// - Nút actions ở giữa trên cùng (bấm để xem danh sách trong dialog)
   /// - Nội dung phản hồi căn trái (đang stream thì lấy nội dung live)
   /// - Thinking đang chạy nằm bên trong thẻ
   /// - Chip file thay đổi ở dưới cùng (bấm để xem trong dialog)
@@ -657,7 +657,7 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
     final responseText = liveText.trim().isNotEmpty
         ? liveText
         : turn.finalAgentResponse;
-    final hasTools = turn.totalToolCount > 0 || turn.totalThoughtCount > 0;
+    final hasActions = turn.actions.isNotEmpty;
     final checklistSteps = turn.latestChecklistSteps;
     final isSessionRunning = widget.session?.status == AgentStatus.running;
     final isTurnActive = isLastTurn && (liveStream != null || isSessionRunning);
@@ -674,6 +674,26 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
     final responseModel = turn.agentSteps.reversed
         .map((s) => s.model)
         .firstWhere((m) => m.isNotEmpty, orElse: () => '');
+    // Thời gian phản hồi chỉ hiện khi lượt đã xong: lượt đang chạy chưa có bước cuối để đo
+    final turnRunning = turn.agentSteps.any((s) => s.status == 'RUNNING');
+    final responseEnd = turnRunning
+        ? null
+        : turnResponseEnd(
+            turn.agentSteps
+                .where((s) => s.type != 'USER_INPUT')
+                .map((s) => s.createdAt),
+          );
+    final responseDuration = responseEnd == null
+        ? null
+        : turnResponseDuration(
+            start: turn.userStep?.createdAt,
+            stepTimes: [responseEnd],
+          );
+    // Nhãn phụ: thời lượng và thời điểm tạo phản hồi, ví dụ "6 phút 54 giây - 26/12/19 14:31:05"
+    final responseMeta = [
+      if (responseDuration != null) formatTurnDuration(responseDuration),
+      if (responseEnd != null) formatResponseTimestamp(responseEnd),
+    ].join(' - ');
 
     final card = _buildAiCardShell(
       colorScheme: colorScheme,
@@ -799,15 +819,15 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
             isTurnActive: isTurnActive,
           ),
         ],
-        if (hasTools || turn.groupedFiles.isNotEmpty) ...[
+        if (hasActions || turn.groupedFiles.isNotEmpty) ...[
           const SizedBox(height: 10),
-          // Wrap: trên màn hình hẹp nút tool action và chip file tự xuống dòng thay vì tràn
+          // Wrap: trên màn hình hẹp nút actions và chip file tự xuống dòng thay vì tràn
           Wrap(
             spacing: 8,
             runSpacing: 6,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              if (hasTools) _buildToolActionsButton(context, turn),
+              if (hasActions) _buildActionsButton(context, turn),
               if (turn.groupedFiles.isNotEmpty) _buildFilesChip(context, turn),
             ],
           ),
@@ -850,6 +870,17 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
                           fontWeight: FontWeight.w600,
                         ),
                       ),
+                      if (responseMeta.isNotEmpty) ...[
+                        Text(
+                          ' - $responseMeta',
+                          key: ValueKey('response_meta_${turn.turnIndex}'),
+                          style: textTheme.labelSmall?.copyWith(
+                            color: colorScheme.onSurfaceVariant.withValues(
+                              alpha: 0.7,
+                            ),
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -880,21 +911,13 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
     );
   }
 
-  /// Chip gọn ở dưới thẻ AI: bấm để mở dialog tool action
-  Widget _buildToolActionsButton(BuildContext context, _ChatTurnGroup turn) {
+  /// Chip gọn ở dưới thẻ AI: "N actions", bấm để mở dialog danh sách actions
+  Widget _buildActionsButton(BuildContext context, _ChatTurnGroup turn) {
     final colorScheme = Theme.of(context).colorScheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final parts = <String>[];
-    if (turn.totalToolCount > 0) {
-      final n = turn.totalToolCount;
-      parts.add('$n tool ${n == 1 ? "action" : "actions"}');
-    }
-    if (turn.totalThoughtCount > 0) {
-      parts.add('${turn.totalThoughtCount} thought');
-    }
     return InkWell(
       borderRadius: BorderRadius.circular(12),
-      onTap: () => _showToolActionsDialog(context, turn),
+      onTap: () => _showActionsDialog(context, turn),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
         decoration: BoxDecoration(
@@ -917,7 +940,7 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
             ),
             const SizedBox(width: 6),
             Text(
-              parts.join(' • '),
+              turnActionsLabel(turn.actions.length),
               style: Theme.of(context).textTheme.labelSmall?.copyWith(
                 fontWeight: FontWeight.w600,
                 color: colorScheme.onSurface,

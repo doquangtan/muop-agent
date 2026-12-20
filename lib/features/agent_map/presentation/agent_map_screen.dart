@@ -28,6 +28,7 @@ class AgentMapScreen extends StatefulWidget {
 const double _cardWidth = 300;
 const double _cardHeight = 118;
 const double _siblingGap = 12;
+const double _parallelRootGap = 28;
 const double _connectorWidth = 44;
 const double _connectorBend = 14;
 const double _minScale = 0.2;
@@ -86,9 +87,18 @@ class _AgentMapScreenState extends State<AgentMapScreen> {
   Widget build(BuildContext context) {
     final session = widget.sessionReader();
     final lanes = session?.subagentLanes ?? const <SubagentLane>[];
-    final runningCount = lanes
+    final spawnedLanes = lanes
+        .where((lane) => lane.spawned && lane.id != 'Coordinator')
+        .toList();
+    final runningCount = spawnedLanes
         .where((lane) => lane.status == AgentStatus.running)
         .length;
+    final parallelRootCount = (session?.mergedMembers.length ?? 0) >= 2
+        ? session!.mergedMembers.length
+        : 1;
+    final headerSubtitle = parallelRootCount >= 2
+        ? '$parallelRootCount gốc song song · ${spawnedLanes.length} sub-agents · bấm một agent để xem chi tiết'
+        : '${spawnedLanes.length} agents · bấm một agent để xem chi tiết';
     final colorScheme = Theme.of(context).colorScheme;
 
     return GlassScreenScaffold(
@@ -102,7 +112,7 @@ class _AgentMapScreenState extends State<AgentMapScreen> {
             style: TextStyle(fontWeight: FontWeight.w700, fontSize: 17),
           ),
           Text(
-            '${lanes.length} agents · bấm một agent để xem chi tiết',
+            headerSubtitle,
             style: TextStyle(
               fontSize: 11.5,
               color: colorScheme.onSurfaceVariant,
@@ -134,9 +144,9 @@ class _AgentMapScreenState extends State<AgentMapScreen> {
             )
           : LayoutBuilder(
               builder: (context, constraints) {
-                final root = _buildTree(session, lanes);
+                final roots = _buildTrees(session, lanes);
                 _viewportSize = constraints.biggest;
-                final content = _treeSize(root);
+                final content = _treesSize(roots);
                 final contentChanged = content != _contentSize;
                 _contentSize = content;
                 if (_fitPending || (contentChanged && !_userInteracted)) {
@@ -155,7 +165,19 @@ class _AgentMapScreenState extends State<AgentMapScreen> {
                   boundaryMargin: const EdgeInsets.all(double.infinity),
                   child: Padding(
                     padding: const EdgeInsets.fromLTRB(28, 28, 60, 60),
-                    child: _buildRow(context, root),
+                    child: roots.length == 1
+                        ? _buildRow(context, roots.first)
+                        : Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              for (var i = 0; i < roots.length; i++) ...[
+                                if (i > 0)
+                                  const SizedBox(height: _parallelRootGap),
+                                _buildRow(context, roots[i]),
+                              ],
+                            ],
+                          ),
                   ),
                 );
               },
@@ -178,9 +200,17 @@ class _AgentMapScreenState extends State<AgentMapScreen> {
     );
   }
 
-  /// Kích thước cả cây kể cả padding bao quanh (dùng để vừa khung nhìn)
-  Size _treeSize(_MapNode root) =>
-      Size(_widthOf(root) + 28 + 60, _heightOf(root) + 28 + 60);
+  /// Kích thước toàn bộ sơ đồ (một hoặc nhiều cây gốc song song) kể cả padding bao quanh
+  Size _treesSize(List<_MapNode> roots) {
+    var maxW = 0.0;
+    var totalH = 0.0;
+    for (var i = 0; i < roots.length; i++) {
+      maxW = math.max(maxW, _widthOf(roots[i]));
+      totalH += _heightOf(roots[i]);
+      if (i > 0) totalH += _parallelRootGap;
+    }
+    return Size(maxW + 28 + 60, totalH + 28 + 60);
+  }
 
   double _widthOf(_MapNode node) {
     if (node.children.isEmpty) return _cardWidth;
@@ -191,10 +221,71 @@ class _AgentMapScreenState extends State<AgentMapScreen> {
     return _cardWidth + _connectorWidth + widest;
   }
 
-  /// Dựng cây: gốc là Coordinator (điều phối viên của conversation), con là các subagent
-  /// được gọi thật (`spawned`). Lane có `parentId` trỏ tới agent khác thì nằm dưới agent đó.
-  /// Lane không có cha hợp lệ, hoặc cha là Coordinator, được gắn vào gốc.
-  _MapNode _buildTree(ConversationSession session, List<SubagentLane> lanes) {
+  /// Dựng rừng cây:
+  /// - Conversation đơn: 1 gốc Coordinator duy nhất.
+  /// - Conversation ghép (`mergedMembers.length >= 2`): mỗi thành viên là một gốc song song,
+  ///   mỗi sub-agent gắn vào gốc thành viên đã spawn ra nó qua `parentId` (hoặc vào sub-agent cha).
+  List<_MapNode> _buildTrees(
+    ConversationSession session,
+    List<SubagentLane> lanes,
+  ) {
+    final spawned = lanes
+        .where((lane) => lane.spawned && lane.id != 'Coordinator')
+        .toList();
+    final nodes = <String, _MapNode>{};
+    for (final lane in spawned) {
+      nodes[lane.id] = _MapNode(
+        lane: lane,
+        title: lane.name.isEmpty ? lane.id : lane.name,
+        detail: _firstLine(
+          lane.promptBrief.isNotEmpty ? lane.promptBrief : lane.role,
+        ),
+        subtitle: _laneSubtitle(lane),
+        status: lane.status,
+        steps: lane.steps,
+        files: lane.filesModified,
+        prompt: lane.promptBrief,
+      );
+    }
+
+    if (session.mergedMembers.length >= 2) {
+      final roots = <_MapNode>[];
+      final rootsById = <String, _MapNode>{};
+      for (final member in session.mergedMembers) {
+        final label = member.label.trim().isNotEmpty
+            ? 'Coordinator · ${member.label.trim()}'
+            : 'Coordinator';
+        final node = _MapNode(
+          isRoot: true,
+          title: label,
+          detail: session.title.isEmpty ? 'Conversation' : session.title,
+          subtitle: _memberSubtitle(member),
+          status: member.status,
+          steps: member.steps,
+          files: member.filesTouched,
+          prompt: _userRequestFromSteps(member.steps, fallback: session.title),
+        );
+        roots.add(node);
+        if (member.id.isNotEmpty) {
+          rootsById[member.id] = node;
+        }
+      }
+      for (final lane in spawned) {
+        final node = nodes[lane.id]!;
+        final parentId = lane.parentId;
+        final parentLane = (parentId.isEmpty || parentId == 'Coordinator')
+            ? null
+            : nodes[parentId];
+        if (parentLane != null && !identical(parentLane, node)) {
+          parentLane.children.add(node);
+        } else {
+          final parentRoot = rootsById[parentId] ?? roots.first;
+          parentRoot.children.add(node);
+        }
+      }
+      return roots;
+    }
+
     SubagentLane? coordinator;
     for (final lane in lanes) {
       if (lane.id == 'Coordinator') {
@@ -216,26 +307,8 @@ class _AgentMapScreenState extends State<AgentMapScreen> {
           ? coordinator.steps
           : session.steps,
       files: session.filesTouched.map((f) => f.path).toSet().toList(),
-      prompt: _userRequest(session),
+      prompt: _userRequestFromSteps(session.steps, fallback: session.title),
     );
-    final spawned = lanes
-        .where((lane) => lane.spawned && lane.id != 'Coordinator')
-        .toList();
-    final nodes = <String, _MapNode>{};
-    for (final lane in spawned) {
-      nodes[lane.id] = _MapNode(
-        lane: lane,
-        title: lane.name.isEmpty ? lane.id : lane.name,
-        detail: _firstLine(
-          lane.promptBrief.isNotEmpty ? lane.promptBrief : lane.role,
-        ),
-        subtitle: _laneSubtitle(lane),
-        status: lane.status,
-        steps: lane.steps,
-        files: lane.filesModified,
-        prompt: lane.promptBrief,
-      );
-    }
     for (final lane in spawned) {
       final node = nodes[lane.id]!;
       final parentId = lane.parentId;
@@ -249,7 +322,7 @@ class _AgentMapScreenState extends State<AgentMapScreen> {
         parent.children.add(node);
       }
     }
-    return root;
+    return [root];
   }
 
   static String _firstLine(String text) {
@@ -257,14 +330,17 @@ class _AgentMapScreenState extends State<AgentMapScreen> {
     return line.length > 90 ? '${line.substring(0, 90)}…' : line;
   }
 
-  /// Nhiệm vụ đầu tiên của người dùng trong conversation (hiện làm nhiệm vụ của Coordinator)
-  String _userRequest(ConversationSession session) {
-    for (final step in session.steps.reversed) {
+  /// Nhiệm vụ gần nhất của người dùng trong danh sách bước (hiện làm nhiệm vụ của nút gốc)
+  String _userRequestFromSteps(
+    List<AgentStep> steps, {
+    required String fallback,
+  }) {
+    for (final step in steps.reversed) {
       if (step.type == 'USER_INPUT' && step.content.trim().isNotEmpty) {
         return step.content.trim();
       }
     }
-    return session.title;
+    return fallback;
   }
 
   /// Chiều cao cần thiết để vẽ cả nhánh (nút cha và toàn bộ con cháu)
@@ -345,11 +421,27 @@ class _AgentMapScreenState extends State<AgentMapScreen> {
 
   String _rootSubtitle(ConversationSession session) {
     // Model máy phụ có tiền tố `peer:` trong app: bỏ để nhãn gọn như máy chính
-    final model = remoteModelId(session.contextModel.isNotEmpty
-        ? session.contextModel
-        : session.selectedModel);
+    final model = remoteModelId(
+      session.contextModel.isNotEmpty
+          ? session.contextModel
+          : session.selectedModel,
+    );
     final modelLabel = model.isEmpty ? 'Chưa rõ model' : _modelLabel(model);
     return '$modelLabel · ${_formatTokens(session.contextTokens)} tokens trong ngữ cảnh';
+  }
+
+  String _memberSubtitle(MergedMemberSummary member) {
+    final fallbackStepModel = member.steps.reversed
+        .map((s) => s.model)
+        .firstWhere((m) => m.isNotEmpty, orElse: () => '');
+    final raw = member.contextModel.isNotEmpty
+        ? member.contextModel
+        : (member.selectedModel.isNotEmpty
+              ? member.selectedModel
+              : fallbackStepModel);
+    final model = remoteModelId(raw);
+    final modelLabel = model.isEmpty ? 'Chưa rõ model' : _modelLabel(model);
+    return '$modelLabel · ${_formatTokens(member.contextTokens)} tokens trong ngữ cảnh';
   }
 
   String _laneSubtitle(SubagentLane lane) {

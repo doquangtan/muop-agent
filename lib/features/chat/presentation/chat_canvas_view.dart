@@ -22,6 +22,8 @@ import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/chat/domain/chat_entities.dart';
 import 'package:muop_agent/features/chat/domain/model_groups.dart';
 import 'package:muop_agent/features/chat/domain/outgoing_message.dart';
+import 'package:muop_agent/features/chat/domain/turn_actions.dart';
+import 'package:muop_agent/features/chat/domain/turn_duration.dart';
 import 'package:muop_agent/features/chat/presentation/composer_clipboard_image.dart';
 import 'package:muop_agent/features/chat/presentation/composer_image_picker.dart';
 import 'package:muop_agent/features/chat/presentation/outgoing_message_bubble.dart';
@@ -83,6 +85,7 @@ class ChatCanvasView extends StatefulWidget {
     this.effortLevels = const [],
     this.modelContextLimits = const {},
     required this.quotaScope,
+    this.quotaModel = '',
     required this.quotaReports,
     required this.selectedAgent,
     required this.selectedModel,
@@ -166,6 +169,9 @@ class ChatCanvasView extends StatefulWidget {
 
   /// Provider của màn chat (`claude` / `agy`); rỗng ở màn chung (hiện cả hai)
   final String quotaScope;
+
+  /// Model dùng để chọn nhóm quota bên trong agy (lấy từ lượt cuối hoặc model đang chọn ở chatbox)
+  final String quotaModel;
 
   /// Quota theo provider (`agy`, `claude`), lấy từ `/api/quota/<provider>` hoặc `/api/quota`
   final Map<String, QuotaReport> quotaReports;

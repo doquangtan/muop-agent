@@ -95,6 +95,24 @@ void main() {
       expect(_contents(merged), ['không hoạt động', 'sys mới']);
     });
 
+    test('bước cũ của thành viên chuỗi đến sau snapshot được chèn đúng thời gian, không nối cuối', () {
+      // Client đang có lịch sử Claude gốc: 18/12 07:44 → 19/12 06:52 (mới nhất)
+      final claudeOld = _step(45, 'PLANNER_RESPONSE',
+          DateTime.utc(2026, 12, 18, 7, 44, 2), content: 'claude sáng');
+      final claudeLatest = _step(2141, 'PLANNER_RESPONSE',
+          DateTime.utc(2026, 12, 19, 6, 52, 3), content: 'claude mới nhất');
+      // Snapshot mang thêm bước agy ghi lúc 18/12 19:14 (cũ hơn bước mới nhất nhiều giờ)
+      final agyOld = _step(3, 'PLANNER_RESPONSE',
+          DateTime.utc(2026, 12, 18, 19, 14, 46), content: 'agy 19:14');
+      final merged = mergeNewerSteps([claudeOld, claudeLatest], [agyOld]);
+      expect(_contents(merged), ['claude sáng', 'agy 19:14', 'claude mới nhất']);
+    });
+
+    test('bước mới hơn mọi bước hiện có vẫn nối cuối (hành vi cũ không đổi)', () {
+      final merged = mergeNewerSteps(acpTurn, [hubPlanner]);
+      expect(merged.last.content, 'đáp hub');
+    });
+
     test('incoming rỗng hoặc existing rỗng', () {
       expect(mergeNewerSteps(acpTurn, const []), same(acpTurn));
       expect(mergeNewerSteps(const [], acpTurn), acpTurn);

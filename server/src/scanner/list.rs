@@ -278,6 +278,7 @@ pub fn scan_all_sessions_unfiltered(
                         vietnamese_title: "Tiến trình Agent bị gián đoạn".to_string(),
                         vietnamese_detail: "Tiến trình xử lý của Agent đã bị ngắt do server restart hoặc dừng đột ngột. Bạn có thể tiếp tục bằng cách gửi tin nhắn tiếp theo.".to_string(),
                         model: String::new(),
+                        provider: String::new(),
                         image_count: 0,
                         image_urls: Vec::new(),
                     });
@@ -340,6 +341,7 @@ pub fn scan_all_sessions_unfiltered(
             context_model: agy_ctx.model.clone(),
             selected_model: String::new(),
             pinned: false,
+            merged_members: Vec::new(),
         });
     }
 
@@ -357,16 +359,25 @@ pub fn scan_all_sessions(
     max_sessions: usize,
 ) -> Vec<ConversationSession> {
     let mut sessions = scan_all_sessions_unfiltered(active_streams, active_id, max_sessions);
-    // Chuỗi (bàn giao): thành viên không phải root bị ẩn; root hiện với thời gian cập nhật mới nhất của chuỗi
+    // Chuỗi (bàn giao): thành viên không phải root bị ẩn; root hiện với thời gian cập nhật mới nhất
+    // và giữ trạng thái `running` nếu bất kỳ thành viên hay sub-agent nào của chuỗi còn đang chạy.
     let members = crate::infra::store::thread_member_roots();
     if !members.is_empty() {
         let mut latest: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
+        let mut running_roots: std::collections::HashSet<String> = std::collections::HashSet::new();
         for s in &sessions {
             let root = members.get(&s.id).cloned().unwrap_or_else(|| s.id.clone());
-            let entry = latest.entry(root).or_default();
+            let entry = latest.entry(root.clone()).or_default();
             if s.updated_at > *entry {
                 *entry = s.updated_at.clone();
+            }
+            let has_running_subagent = s
+                .subagent_lanes
+                .iter()
+                .any(|l| l.spawned && l.id != "Coordinator" && l.status == "running");
+            if s.status == "running" || has_running_subagent {
+                running_roots.insert(root);
             }
         }
         for s in sessions.iter_mut() {
@@ -374,6 +385,11 @@ pub fn scan_all_sessions(
                 if *at > s.updated_at {
                     s.updated_at = at.clone();
                 }
+            }
+            if running_roots.contains(&s.id) {
+                s.status = "running".to_string();
+                s.is_interrupted = false;
+                s.interrupted_reason = None;
             }
         }
         sessions.retain(|s| !members.contains_key(&s.id));

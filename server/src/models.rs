@@ -22,6 +22,9 @@ pub struct ProjectWorkspace {
     /// Chỉ có ý nghĩa khi `is_mount`: điểm mount đang là FUSE còn hoạt động. false = đã gỡ, khung chat khóa
     #[serde(default)]
     pub mount_live: bool,
+    /// Project được ghim lên đầu danh sách sidebar (lưu ở máy chủ, xem `store::set_project_pinned`)
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -56,6 +59,12 @@ pub struct ChatTurnStreamState {
     /// Khi lượt đã `result` mà còn tác vụ thì `active_step_type = "background_wait"` và `is_running = true`.
     #[serde(default)]
     pub background_tasks: Vec<BackgroundTask>,
+    /// Provider đang xử lý lượt (`claude-cli`, `agy`, hoặc `peer:claude-cli`, `peer:agy`)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider: String,
+    /// Model đang xử lý lượt (vd. `agy:gemini-4-hydrogen-high`, `claude-cli:claude-haiku-5-5`)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
 }
 
 /// Một tác vụ nền đang chạy
@@ -119,6 +128,9 @@ pub struct AgentStep {
     /// Model thực tế đã trả lời (vd. `claude-haiku-5-5`), rỗng nếu không xác định
     #[serde(default)]
     pub model: String,
+    /// Provider đã tạo ra bước trả lời (`claude-cli`, `agy`, hoặc `peer:claude-cli`, `peer:agy`); rỗng nếu không rõ
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider: String,
     /// Số ảnh đính kèm của bước người dùng (chỉ có ý nghĩa với `USER_INPUT`)
     #[serde(default)]
     pub image_count: usize,
@@ -195,6 +207,39 @@ pub struct CustomAgentSpec {
     pub body_content: String,
 }
 
+/// Tóm tắt một conversation thành viên trong cuộc hội thoại ghép (thread bàn giao hoặc tiếp nối máy phụ),
+/// dùng để vẽ nút gốc song song trên sơ đồ Agent map cùng cây sub-agent của riêng thành viên đó.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergedMemberSummary {
+    /// Id conversation thành viên (cũng là `parentId` cho các sub-agent con trực tiếp của thành viên này)
+    pub id: String,
+    /// Nhãn hiển thị ngắn gọn (vd. `"Claude Code"`, `"Antigravity"`, `"Antigravity · máy phụ"`)
+    #[serde(default)]
+    pub label: String,
+    /// Provider của thành viên (`claude-cli`, `agy`, `peer:claude-cli`, `peer:agy`)
+    #[serde(default)]
+    pub source: String,
+    /// Trạng thái hiện tại của thành viên (`running`, `completed`, `interrupted`, ...)
+    #[serde(default)]
+    pub status: String,
+    /// Model ngữ cảnh gần nhất của thành viên
+    #[serde(default)]
+    pub context_model: String,
+    /// Số token ngữ cảnh của thành viên
+    #[serde(default)]
+    pub context_tokens: u64,
+    /// Model đang chọn của thành viên
+    #[serde(default)]
+    pub selected_model: String,
+    /// Các bước gần nhất của riêng thành viên (để hiển thị bước hiện tại, số công cụ và chi tiết)
+    #[serde(default)]
+    pub steps: Vec<AgentStep>,
+    /// Danh sách đường dẫn tệp thành viên này đã thay đổi
+    #[serde(default)]
+    pub files_touched: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationSession {
@@ -248,6 +293,10 @@ pub struct ConversationSession {
     /// Conversation được ghim trong project (lưu ở máy chủ, xem `store::set_conversation_pinned`)
     #[serde(default)]
     pub pinned: bool,
+    /// Danh sách conversation thành viên khi đây là conversation ghép (thread / bridge continuation).
+    /// Rỗng với conversation đơn; có từ 2 phần tử trở lên thì Agent map vẽ song song mỗi thành viên một gốc.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merged_members: Vec<MergedMemberSummary>,
 }
 
 fn default_source() -> String {
@@ -417,6 +466,16 @@ pub struct ConversationModelRequest {
 pub struct ConversationPinRequest {
     #[serde(default)]
     pub conversation_id: String,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+/// Ghim/bỏ ghim project: `POST /api/project/pin`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectPinRequest {
+    #[serde(default)]
+    pub name: String,
     #[serde(default)]
     pub pinned: bool,
 }

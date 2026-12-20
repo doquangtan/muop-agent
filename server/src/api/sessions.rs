@@ -96,7 +96,20 @@ pub async fn handle_session_steps(
         .unwrap_or(50)
         .clamp(1, 200);
 
-    if let Some(page) = scanner::get_session_steps_page(session_id, before_step, limit) {
+    // Mốc thời gian (`before_at`): dùng cho conversation thuộc chuỗi nhiều thành viên (xem thread::steps_page)
+    let before_at = params
+        .get("before_at")
+        .or_else(|| params.get("beforeAt"))
+        .cloned();
+
+    let sid = session_id.to_string();
+    let page = tokio::task::spawn_blocking(move || {
+        crate::chat::thread::steps_page(&sid, before_at.as_deref(), before_step, limit)
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(page) = page {
         (
             StatusCode::OK,
             Json(serde_json::to_value(&page).unwrap_or_default()),

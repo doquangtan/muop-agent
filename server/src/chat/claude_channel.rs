@@ -52,6 +52,14 @@ pub(crate) struct ClaudeChannel {
 /// Các kênh đang mở, theo conversation id
 pub(crate) type ClaudeChannels = Arc<std::sync::Mutex<HashMap<String, ClaudeChannel>>>;
 
+/// Kênh của conversation có đang được đăng ký không
+pub(crate) fn exists(state: &AppState, cid: &str) -> bool {
+    state
+        .claude_channels
+        .lock()
+        .is_ok_and(|map| map.contains_key(cid))
+}
+
 /// Đăng ký (hoặc giữ) kênh của conversation. Gọi khi biết conversation id của lượt.
 pub(crate) fn register(state: &AppState, cid: &str, stdin: &SharedStdin) {
     if let Ok(mut map) = state.claude_channels.lock() {
@@ -66,17 +74,29 @@ pub(crate) fn register(state: &AppState, cid: &str, stdin: &SharedStdin) {
 }
 
 /// Gỡ kênh khi lượt kết thúc. Chỉ gỡ nếu kênh vẫn là của tiến trình này (lượt mới có thể đã thay thế).
+#[track_caller]
 pub(crate) fn unregister(state: &AppState, cid: &str, stdin: &SharedStdin) {
     if let Ok(mut map) = state.claude_channels.lock() {
         if map.get(cid).is_some_and(|c| Arc::ptr_eq(&c.stdin, stdin)) {
+            eprintln!(
+                "[CLAUDE_CHANNEL] xóa kênh conv='{cid}' (unregister) tại {}",
+                std::panic::Location::caller()
+            );
             map.remove(cid);
         }
     }
 }
 
 /// Xóa kênh của conversation (khi dừng lượt hoặc luồng stream không còn chạy)
+#[track_caller]
 pub(crate) fn clear_channel(state: &AppState, cid: &str) {
     if let Ok(mut map) = state.claude_channels.lock() {
+        if map.contains_key(cid) {
+            eprintln!(
+                "[CLAUDE_CHANNEL] xóa kênh conv='{cid}' (clear) tại {}",
+                std::panic::Location::caller()
+            );
+        }
         map.remove(cid);
     }
 }
@@ -107,6 +127,8 @@ pub(crate) fn set_pending(state: &AppState, cid: &str, request_id: &str, input: 
     };
     if registered {
         set_awaiting_answer(state, cid, true);
+        // Chat Telegram của conversation (nếu có) hiện câu hỏi bằng nút bấm
+        crate::telegram::question::on_claude_asked(state.clone(), cid.to_string(), input.clone());
     }
 }
 
@@ -397,6 +419,21 @@ pub(crate) async fn try_answer(state: &AppState, cid: &str, text: &str) -> bool 
     }
 }
 
+/// Từ chối câu hỏi đang chờ của conversation để tool không treo. Trả về `true` nếu có câu hỏi đang chờ.
+pub(crate) async fn cancel_pending(state: &AppState, cid: &str, reason: &str) -> bool {
+    let Some((stdin, pending)) = take_pending(state, cid) else {
+        return false;
+    };
+    set_awaiting_answer(state, cid, false);
+    let line = deny_line(&pending.request_id, reason);
+    if let Err(e) = write_line(&stdin, &line).await {
+        eprintln!("[CLAUDE_CHANNEL] conv='{cid}' không từ chối được câu hỏi: {e}");
+    }
+    // Ngắt lượt để model không hỏi lại; tiến trình vẫn giữ để lượt sau dùng lại
+    super::claude_session::interrupt(cid);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,6 +525,7 @@ mod tests {
                     verification_url: String::new(),
                     permission_request: None,
                     background_tasks: Vec::new(),
+                    ..Default::default()
                 },
             );
         }

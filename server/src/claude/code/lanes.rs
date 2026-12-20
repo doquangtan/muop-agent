@@ -44,9 +44,17 @@ pub(super) fn record_agent_results(v: &Value, spawns: &mut [SpawnedAgent]) {
     }
 }
 
+/// Thông báo hoàn tất nằm trong `queue-operation` (tin gom vào lượt đang chạy, `absorbed_mid_turn`).
+/// CLI không ghi dòng `user` cho loại này nên phải đọc ở đây; không hiện thành bong bóng chat.
+pub(super) fn record_queued_task_notification(v: &Value, spawns: &mut [SpawnedAgent]) {
+    if let Some(text) = v.get("content").and_then(|c| c.as_str()) {
+        record_task_notification(text.trim_start(), spawns);
+    }
+}
+
 /// Đọc thông báo hoàn tất của subagent chạy nền: `<tool-use-id>` và `<status>` (kết thúc khi
 /// `completed`, `failed`, `killed`...). Đánh dấu lane tương ứng là đã xong.
-fn record_task_notification(text: &str, spawns: &mut [SpawnedAgent]) {
+pub(super) fn record_task_notification(text: &str, spawns: &mut [SpawnedAgent]) {
     if !text.contains("<task-notification>") {
         return;
     }

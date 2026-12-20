@@ -68,7 +68,7 @@ pub(super) fn session_id_of(path: &Path) -> Option<String> {
 }
 
 /// Phiên bản cách dựng chỉ mục transcript Claude. Tăng khi đổi cách đọc dòng (làm chỉ mục cũ không còn đúng).
-pub(super) const INDEX_VERSION: u32 = 4;
+pub(super) const INDEX_VERSION: u32 = 6;
 
 /// Khóa fingerprint lưu trong metadata. Có phiên bản nên đổi `INDEX_VERSION` làm mọi chỉ mục cũ bị dựng lại.
 pub(super) fn fp_key(fp: (u64, u64)) -> String {
@@ -277,7 +277,71 @@ fn queued_user_text(v: &Value) -> Option<String> {
         return None;
     }
     let text = v.get("content")?.as_str()?.trim();
-    (!text.is_empty()).then(|| text.to_string())
+    // Thông báo tác vụ nền không phải tin của người dùng: vào trạng thái lượt (lane), không vào chat
+    if text.is_empty() || text.starts_with("<task-notification>") {
+        return None;
+    }
+    Some(text.to_string())
+}
+
+/// Thông báo tác vụ nền (`<task-notification>`) lúc được xếp hàng. Mỗi tác vụ luôn có đúng một dòng
+/// `enqueue`; dòng `user` và `remove` là bản sao có thể trùng nên không dùng để hiển thị.
+fn queued_notification_text(v: &Value) -> Option<String> {
+    if v.get("type")?.as_str()? != "queue-operation" || v.get("operation")?.as_str()? != "enqueue" {
+        return None;
+    }
+    let text = v.get("content")?.as_str()?.trim();
+    text.starts_with("<task-notification>")
+        .then(|| text.to_string())
+}
+
+/// Nội dung hiển thị của thông báo tác vụ nền: nhãn trạng thái và phần `<summary>`.
+fn notification_content(text: &str) -> String {
+    let label = match xml_tag(text, "status") {
+        Some("completed") => "Tác vụ nền hoàn tất",
+        Some("failed") => "Tác vụ nền lỗi",
+        Some("killed") | Some("stopped") => "Tác vụ nền đã dừng",
+        _ => "Tác vụ nền",
+    };
+    match xml_tag(text, "summary") {
+        Some(summary) if !summary.is_empty() => format!("{label}: {summary}"),
+        _ => label.to_string(),
+    }
+}
+
+/// Lấy nội dung của thẻ XML đơn giản `<name>…</name>` trong chuỗi
+fn xml_tag<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!("<{name}>");
+    let close = format!("</{name}>");
+    let start = text.find(&open)? + open.len();
+    let end = text[start..].find(&close)? + start;
+    Some(text[start..end].trim())
+}
+
+/// Bước SYSTEM_MESSAGE cho thông báo tác vụ nền. Không phải tin người dùng nên không mở lượt mới;
+/// nằm trong danh sách hành động của lượt AI đang chạy.
+fn build_notification_step(idx: usize, ts_str: String, text: &str) -> AgentStep {
+    make_step(
+        idx,
+        "SYSTEM_MESSAGE",
+        "system",
+        "system",
+        ts_str,
+        notification_content(text),
+        String::new(),
+        Vec::new(),
+        0,
+        0,
+        0,
+    )
+}
+
+/// Bước cho dòng `queue-operation`: thông báo tác vụ nền, hoặc tin nhắn gom vào lượt đang chạy
+fn build_queue_step(v: &Value, idx: usize, ts_str: String) -> Option<AgentStep> {
+    if let Some(text) = queued_notification_text(v) {
+        return Some(build_notification_step(idx, ts_str, &text));
+    }
+    build_queued_user_step(v, idx, ts_str)
 }
 
 /// Bước USER_INPUT cho tin nhắn gửi khi lượt đang chạy (xem [`queued_user_text`]). Không mở lượt mới.
@@ -384,6 +448,7 @@ fn build_assistant_step(
         cache,
     );
     step.model = model_name;
+    step.provider = "claude-cli".to_string();
     Some(step)
 }
 
@@ -553,8 +618,10 @@ fn advance(
                 }
             }
             "queue-operation" => {
+                // Thông báo tác vụ nền: cập nhật trạng thái lane và thành bước SYSTEM_MESSAGE của lượt
+                lanes::record_queued_task_notification(&v, &mut state.spawns);
                 let idx = state.steps_count;
-                if let Some(step) = build_queued_user_step(&v, idx, ts_str) {
+                if let Some(step) = build_queue_step(&v, idx, ts_str) {
                     push_step(
                         state,
                         rows,
@@ -724,7 +791,7 @@ fn read_steps(path: &Path, session_id: &str, rows: &[IndexRow]) -> Vec<AgentStep
         let idx = step_index as usize;
         let step = match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
             "user" => build_user_step(&v, idx, ts_str, session_id),
-            "queue-operation" => build_queued_user_step(&v, idx, ts_str),
+            "queue-operation" => build_queue_step(&v, idx, ts_str),
             "assistant" => {
                 build_assistant_step(&v, idx, ts_str, inp as u64, o as u64, cache as u64)
             }
@@ -823,6 +890,7 @@ fn build_session(
         context_model: state.context_model.clone(),
         selected_model: String::new(),
         pinned: false,
+        merged_members: Vec::new(),
     };
     (session, spawns)
 }
@@ -1080,12 +1148,51 @@ mod tool_result_tests {
             phase: String::new(),
             vietnamese_title: String::new(),
             vietnamese_detail: String::new(),
+            provider: String::new(),
             model: String::new(),
             image_count: 0,
             image_urls: Vec::new(),
         }];
         attach_tool_results(&mut steps, &results);
         assert!(steps[0].tool_calls[0].result_brief.contains("jobId=job-7"));
+    }
+
+    #[test]
+    fn queued_task_notification_becomes_system_step_once_and_completes_lane() {
+        let note = "<task-notification>\n<tool-use-id>toolA</tool-use-id>\n<status>completed</status>\n<summary>Build A xong</summary>\n</task-notification>";
+        let enqueue = json!({
+            "type": "queue-operation",
+            "operation": "enqueue",
+            "timestamp": "2026-12-20T05:16:15.326Z",
+            "content": note,
+        });
+        // Dòng remove (đã gom vào lượt) là bản sao: không tạo bước thứ hai
+        let absorbed = json!({
+            "type": "queue-operation",
+            "operation": "remove",
+            "timestamp": "2026-12-20T05:16:17.289Z",
+            "content": note,
+            "reason": "absorbed_mid_turn",
+        });
+        assert!(queued_user_text(&absorbed).is_none());
+        assert!(build_queued_user_step(&absorbed, 5, String::new()).is_none());
+
+        let step = build_queue_step(&enqueue, 7, "2026-12-20T05:16:15.326Z".to_string())
+            .expect("bước thông báo");
+        assert_eq!(step.step_type, "SYSTEM_MESSAGE");
+        assert_eq!(step.content, "Tác vụ nền hoàn tất: Build A xong");
+        assert!(build_queue_step(&absorbed, 8, String::new()).is_none());
+
+        let mut spawns = vec![super::SpawnedAgent {
+            tool_use_id: "toolA".into(),
+            name: "general-purpose".into(),
+            role: "A".into(),
+            prompt: "Build A".into(),
+            agent_id: None,
+            completed: false,
+        }];
+        lanes::record_queued_task_notification(&enqueue, &mut spawns);
+        assert!(spawns[0].completed);
     }
 
     #[test]

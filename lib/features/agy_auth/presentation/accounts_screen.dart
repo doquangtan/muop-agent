@@ -15,6 +15,8 @@ import 'package:muop_agent/features/agy_auth/presentation/agy_login_panel.dart';
 import 'package:muop_agent/features/agy_auth/presentation/agy_verification_banner.dart';
 import 'package:muop_agent/features/claude_auth/domain/claude_auth_repository.dart';
 import 'package:muop_agent/features/claude_auth/presentation/claude_auth_section.dart';
+import 'package:muop_agent/features/quota/domain/quota_entities.dart';
+import 'package:muop_agent/features/quota/domain/quota_repository.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:muop_agent/core/state/server_address_provider.dart';
 
@@ -23,10 +25,16 @@ import 'package:muop_agent/core/state/server_address_provider.dart';
 /// (khung đăng nhập dùng chung với wizard: [AgyLoginPanel]).
 /// Màn gắn với server đang kết nối: đổi địa chỉ (provider toàn cục) thì dựng lại và tải lại dữ liệu
 class AccountsScreen extends ConsumerWidget {
-  const AccountsScreen({super.key, this.repository, this.claudeRepository});
+  const AccountsScreen({
+    super.key,
+    this.repository,
+    this.claudeRepository,
+    this.quotaRepository,
+  });
 
   final AgyAuthRepository? repository;
   final ClaudeAuthRepository? claudeRepository;
+  final QuotaRepository? quotaRepository;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -36,6 +44,7 @@ class AccountsScreen extends ConsumerWidget {
       serverAddress: serverAddress,
       repository: repository,
       claudeRepository: claudeRepository,
+      quotaRepository: quotaRepository,
     );
   }
 }
@@ -50,6 +59,7 @@ class AccountsScreenView extends StatefulWidget {
     required this.serverAddress,
     this.repository,
     this.claudeRepository,
+    this.quotaRepository,
   });
 
   final String serverAddress;
@@ -60,17 +70,24 @@ class AccountsScreenView extends StatefulWidget {
   /// Repository đăng nhập Claude (mặc định của app; test có thể truyền bản giả)
   final ClaudeAuthRepository? claudeRepository;
 
+  /// Repository đọc quota (mặc định của app; test có thể truyền bản giả)
+  final QuotaRepository? quotaRepository;
+
   @override
   State<AccountsScreenView> createState() => _AccountsScreenState();
 }
 
 class _AccountsScreenState extends State<AccountsScreenView> {
   AgyAuthRepository get _repo => widget.repository ?? AppDependencies.agyAuth;
+  QuotaRepository get _quotaRepo =>
+      widget.quotaRepository ?? AppDependencies.quota;
 
   AgyAuthState? _state;
   bool _loading = true;
   bool _busy = false;
   AccountsStatus _accounts = AccountsStatus.empty;
+  QuotaReport? _agyQuota;
+  int _quotaReqSeq = 0;
   final _claudeKey = GlobalKey<ClaudeAuthSectionState>();
 
   /// Lỗi của thao tác vừa làm (đăng nhập, đăng xuất)
@@ -79,17 +96,62 @@ class _AccountsScreenState extends State<AccountsScreenView> {
   /// Nhận trạng thái do server đẩy qua socket (khi đăng nhập xong, bị hủy, hết hạn...)
   StreamSubscription<AgyAuthState>? _updatesSub;
 
+  /// Nhận tín hiệu `quotas:update` từ server để làm mới quota trong thẻ khi đang mở cài đặt
+  StreamSubscription<void>? _quotasSub;
+
   @override
   void initState() {
     super.initState();
     _updatesSub = _repo.updates.listen((s) => _onUpdate(s));
+    if (widget.quotaRepository == null) {
+      _quotasSub = AppDependencies.sessions.quotasChangedStream.listen((_) {
+        if (!mounted) return;
+        if (_state?.loggedIn == true) unawaited(_refreshAgyQuota());
+        _claudeKey.currentState?.refreshQuotaIfLoggedIn();
+      });
+    }
     _reload();
   }
 
   @override
   void dispose() {
     _updatesSub?.cancel();
+    _quotasSub?.cancel();
     super.dispose();
+  }
+
+  Future<void> _refreshAgyQuota() async {
+    if (_state?.loggedIn != true) return;
+    final seq = ++_quotaReqSeq;
+    final prev = _agyQuota;
+    setState(() {
+      _agyQuota = prev != null && prev.hasData
+          ? QuotaReport(
+              provider: kQuotaProviderAgy,
+              groups: prev.groups,
+              loading: true,
+            )
+          : QuotaReport.loading(kQuotaProviderAgy);
+    });
+    QuotaReport? report;
+    try {
+      report = await _quotaRepo.fetchProvider(
+        widget.serverAddress,
+        kQuotaProviderAgy,
+      );
+    } catch (_) {
+      report = null;
+    }
+    if (!mounted || seq != _quotaReqSeq) return;
+    if (_state?.loggedIn != true) {
+      setState(() => _agyQuota = null);
+      return;
+    }
+    setState(() {
+      _agyQuota =
+          report ??
+          QuotaReport.missing(kQuotaProviderAgy, 'Không kết nối được server');
+    });
   }
 
   Future<void> _reload() async {
@@ -104,7 +166,11 @@ class _AccountsScreenState extends State<AccountsScreenView> {
     setState(() {
       _loading = false;
       _state = res;
+      if (!res.loggedIn) _agyQuota = null;
     });
+    if (res.ok && res.loggedIn) {
+      unawaited(_refreshAgyQuota());
+    }
     await _refreshAccounts();
     // Kiểm tra login bằng agy:auth:check (mở SSH chạy agy, ~10 giây) chạy nền, cập nhật khi xong
     if (res.ok) {
@@ -142,15 +208,21 @@ class _AccountsScreenState extends State<AccountsScreenView> {
     });
     final nowLoggedIn = _state?.loggedIn ?? false;
     if (wasLoggedIn && !nowLoggedIn) {
-      // Đã đăng xuất: bỏ email và gói cũ ngay, không chờ tải lại
-      setState(() => _accounts = AccountsStatus.empty);
+      // Đã đăng xuất: bỏ email, gói và quota cũ ngay, không chờ tải lại
+      _quotaReqSeq++;
+      setState(() {
+        _accounts = AccountsStatus.empty;
+        _agyQuota = null;
+      });
       _refreshAccounts();
     } else if (!wasLoggedIn && nowLoggedIn) {
       // Vừa đăng nhập: tải ngay. Khi server lưu xong email và gói, nó phát lại agy:auth:update và màn hình tải lại
       _refreshAccounts();
+      unawaited(_refreshAgyQuota());
     } else if (res.ok && res.loggedIn) {
       // Định kỳ hoặc sau khi server lấy lại thông tin: tải lại để hiện thông tin mới
       _refreshAccounts();
+      if (_agyQuota == null) unawaited(_refreshAgyQuota());
     }
     if (!wasLoggedIn && (_state?.loggedIn ?? false)) {
       ScaffoldMessenger.of(context)
@@ -227,9 +299,15 @@ class _AccountsScreenState extends State<AccountsScreenView> {
     if (mounted) {
       final actual = await _repo.fetchStatus();
       if (mounted && actual.ok) {
-        setState(() => _state = actual);
+        setState(() {
+          _state = actual;
+          if (!actual.loggedIn) _agyQuota = null;
+        });
       }
       await _refreshAccounts();
+      if (mounted && _state?.loggedIn == true) {
+        unawaited(_refreshAgyQuota());
+      }
     }
     return res;
   }
@@ -240,7 +318,10 @@ class _AccountsScreenState extends State<AccountsScreenView> {
     if (!mounted || !actual.ok) return;
     setState(() {
       _state = actual;
-      if (!actual.loggedIn) _accounts = AccountsStatus.empty;
+      if (!actual.loggedIn) {
+        _accounts = AccountsStatus.empty;
+        _agyQuota = null;
+      }
     });
   }
 
@@ -272,6 +353,8 @@ class _AccountsScreenState extends State<AccountsScreenView> {
                     : _state!.loggedIn
                     ? 'Tài khoản agy trên server đang phục vụ các phiên chat.'
                     : 'Agy chưa có tài khoản. Chat với agy sẽ thất bại cho tới khi đăng nhập.',
+                quota: _state!.loggedIn ? _agyQuota : null,
+                onRefreshQuota: _state!.loggedIn ? _refreshAgyQuota : null,
               ),
               const SizedBox(height: 12),
               if (_state!.needsVerification) ...[
@@ -306,6 +389,8 @@ class _AccountsScreenState extends State<AccountsScreenView> {
                 key: _claudeKey,
                 serverAddress: widget.serverAddress,
                 repository: widget.claudeRepository,
+                quotaRepository: widget.quotaRepository,
+                showQuota: true,
               ),
             ],
           );

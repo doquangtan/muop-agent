@@ -464,8 +464,12 @@ impl ClaudeSession {
                 let stopped = s.active_step_type == "stopped";
                 let (text, error) = (s.streaming_text.clone(), s.error.clone());
                 let cid_zalo = cid.clone();
+                let (text_tg, error_tg) = (text.clone(), error.clone());
                 tokio::task::spawn_blocking(move || {
                     crate::zalobot::reply::on_background_settled(&cid_zalo, stopped, &text, &error);
+                    crate::telegram::reply::on_background_settled(
+                        &cid_zalo, stopped, &text_tg, &error_tg,
+                    );
                 });
             }
         }

@@ -11,6 +11,8 @@ import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/features/accounts_common/presentation/account_widgets.dart';
 import 'package:muop_agent/features/claude_auth/domain/claude_auth_entities.dart';
 import 'package:muop_agent/features/claude_auth/domain/claude_auth_repository.dart';
+import 'package:muop_agent/features/quota/domain/quota_entities.dart';
+import 'package:muop_agent/features/quota/domain/quota_repository.dart';
 
 /// Đăng nhập / đăng xuất tài khoản Claude Code CLI trên máy server. Là một section nhúng trong
 /// màn hình Tài khoản (không có Scaffold riêng).
@@ -19,10 +21,16 @@ class ClaudeAuthSection extends StatefulWidget {
     super.key,
     required this.serverAddress,
     this.repository,
+    this.quotaRepository,
+    this.showQuota = false,
   });
 
   final String serverAddress;
   final ClaudeAuthRepository? repository;
+  final QuotaRepository? quotaRepository;
+
+  /// Hiện khối quota trong thẻ tài khoản khi đã đăng nhập (bật ở màn Cài đặt → Tài khoản)
+  final bool showQuota;
 
   @override
   State<ClaudeAuthSection> createState() => ClaudeAuthSectionState();
@@ -31,9 +39,13 @@ class ClaudeAuthSection extends StatefulWidget {
 class ClaudeAuthSectionState extends State<ClaudeAuthSection> {
   ClaudeAuthRepository get _repo =>
       widget.repository ?? AppDependencies.claudeAuth;
+  QuotaRepository get _quotaRepo =>
+      widget.quotaRepository ?? AppDependencies.quota;
 
   final _codeController = TextEditingController();
   ClaudeAuthState? _state;
+  QuotaReport? _quota;
+  int _quotaReqSeq = 0;
   bool _loading = true;
   bool _busy = false;
   String? _actionError;
@@ -56,6 +68,50 @@ class ClaudeAuthSectionState extends State<ClaudeAuthSection> {
   /// Tải lại trạng thái (nút làm mới của màn Tài khoản)
   Future<void> reload() => _reload();
 
+  /// Làm mới quota nếu tài khoản Claude đang đăng nhập (gọi khi server phát `quotas:update`)
+  void refreshQuotaIfLoggedIn() {
+    if (widget.showQuota && _state?.loggedIn == true) {
+      unawaited(_refreshQuota());
+    }
+  }
+
+  Future<void> _refreshQuota() async {
+    if (!widget.showQuota || _state?.loggedIn != true) return;
+    final seq = ++_quotaReqSeq;
+    final prev = _quota;
+    setState(() {
+      _quota = prev != null && prev.hasData
+          ? QuotaReport(
+              provider: kQuotaProviderClaude,
+              groups: prev.groups,
+              loading: true,
+            )
+          : QuotaReport.loading(kQuotaProviderClaude);
+    });
+    QuotaReport? report;
+    try {
+      report = await _quotaRepo.fetchProvider(
+        widget.serverAddress,
+        kQuotaProviderClaude,
+      );
+    } catch (_) {
+      report = null;
+    }
+    if (!mounted || seq != _quotaReqSeq) return;
+    if (_state?.loggedIn != true) {
+      setState(() => _quota = null);
+      return;
+    }
+    setState(() {
+      _quota =
+          report ??
+          QuotaReport.missing(
+            kQuotaProviderClaude,
+            'Không kết nối được server',
+          );
+    });
+  }
+
   Future<void> _reload() async {
     setState(() {
       _loading = true;
@@ -66,7 +122,11 @@ class ClaudeAuthSectionState extends State<ClaudeAuthSection> {
     setState(() {
       _loading = false;
       _state = res;
+      if (!res.loggedIn) _quota = null;
     });
+    if (widget.showQuota && res.ok && res.loggedIn) {
+      unawaited(_refreshQuota());
+    }
   }
 
   void _onUpdate(
@@ -108,7 +168,14 @@ class ClaudeAuthSectionState extends State<ClaudeAuthSection> {
         _actionError = res.error.isEmpty ? fallbackError : res.error;
       }
     });
-    if (!wasLoggedIn && (_state?.loggedIn ?? false)) {
+    final nowLoggedIn = _state?.loggedIn ?? false;
+    if (wasLoggedIn && !nowLoggedIn) {
+      _quotaReqSeq++;
+      setState(() => _quota = null);
+    } else if (widget.showQuota && nowLoggedIn && (!wasLoggedIn || _quota == null)) {
+      unawaited(_refreshQuota());
+    }
+    if (!wasLoggedIn && nowLoggedIn) {
       _codeController.clear();
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Đã đăng nhập Claude Code CLI')),
@@ -224,6 +291,10 @@ class ClaudeAuthSectionState extends State<ClaudeAuthSection> {
           description: _state!.loggedIn
               ? 'Claude Code CLI trên server đang sẵn sàng phục vụ các phiên chat.'
               : 'Claude Code CLI chưa có tài khoản. Hãy đăng nhập để kích hoạt các model claude-cli.',
+          quota: widget.showQuota && _state!.loggedIn ? _quota : null,
+          onRefreshQuota: widget.showQuota && _state!.loggedIn
+              ? _refreshQuota
+              : null,
         ),
         const SizedBox(height: 12),
         if (_state!.loggedIn)

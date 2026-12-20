@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
+import 'package:muop_agent/features/bot_settings/presentation/bot_settings_widgets.dart';
 import 'package:muop_agent/features/chat/presentation/model_select_fields.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 import 'package:muop_agent/features/zalobot/domain/zalobot_entities.dart';
@@ -96,13 +97,17 @@ class _ZaloBotSettingsSectionState extends State<ZaloBotSettingsSection> {
   bool _savingConfig = false;
   bool _settingWebhook = false;
 
-  /// Khóa "chatId|userId" của dòng đang lưu lựa chọn (có spinner trên dòng đó)
-  String? _selectingKey;
+  /// Đang gọi `getMe` để lấy tên bot
+  bool _refreshingBot = false;
+
+  /// Người dùng đang đổi quyền (có spinner trên dòng đó)
+  String? _allowingUserId;
 
   String? _message;
   bool _messageIsError = false;
 
-  bool get _busy => _savingConfig || _settingWebhook || _selectingKey != null;
+  bool get _busy =>
+      _savingConfig || _settingWebhook || _refreshingBot || _allowingUserId != null;
 
   bool get _canSetWebhook =>
       !_busy &&
@@ -122,7 +127,12 @@ class _ZaloBotSettingsSectionState extends State<ZaloBotSettingsSection> {
     _updateSub = updates.listen((_) {
       if (mounted) _reload(silent: true);
     });
-    _reload();
+    _reload().then((_) {
+      // Đã có token nhưng chưa có thông tin bot (lưu trước khi có mục này): lấy một lần khi mở màn hình
+      if (mounted && _state.hasToken && _state.bot == null && _loadError == null) {
+        _refreshBot();
+      }
+    });
   }
 
   @override
@@ -179,8 +189,22 @@ class _ZaloBotSettingsSectionState extends State<ZaloBotSettingsSection> {
     });
   }
 
+  /// Lấy tên bot bằng `getMe` trên máy chủ. Trạng thái bot chỉ đổi khi máy chủ trả lời, rồi đối soát bằng state.
+  Future<void> _refreshBot() async {
+    if (_busy) return;
+    setState(() => _refreshingBot = true);
+    final res = await _repo.refreshBot(widget.serverAddress);
+    if (!mounted) return;
+    setState(() => _refreshingBot = false);
+    if (res.error.isNotEmpty && !res.ok) {
+      _showMessage(res.error, error: true);
+    }
+    await _reload(silent: true);
+  }
+
   Future<void> _saveConfig() async {
     if (_busy) return;
+    final tokenTyped = _tokenCtrl.text.trim().isNotEmpty;
     setState(() {
       _savingConfig = true;
       _message = null;
@@ -200,16 +224,19 @@ class _ZaloBotSettingsSectionState extends State<ZaloBotSettingsSection> {
       _showMessage('Đã lưu cấu hình.');
     }
     await _reload(silent: true);
+    // Token mới làm thông tin bot cũ không còn đúng: lấy lại tên bot
+    if (tokenTyped && res.ok && mounted) await _refreshBot();
   }
 
   Future<void> _setWebhook() async {
     if (!_canSetWebhook) return;
+    final tokenTyped = _tokenCtrl.text.trim().isNotEmpty;
     setState(() {
       _settingWebhook = true;
       _message = null;
     });
     // Server dùng BOT_TOKEN đã lưu: lưu token vừa nhập trước khi gọi setWebhook
-    if (_tokenCtrl.text.trim().isNotEmpty) {
+    if (tokenTyped) {
       final saved = await _repo.saveConfig(
         widget.serverAddress,
         token: _tokenCtrl.text.trim(),
@@ -249,27 +276,22 @@ class _ZaloBotSettingsSectionState extends State<ZaloBotSettingsSection> {
       }
     }
     await _reload(silent: true);
+    if (tokenTyped && mounted) await _refreshBot();
   }
 
-  Future<void> _selectUser(String chatId, String userId) async {
+  Future<void> _toggleAllowed(ZaloUser user) async {
     if (_busy) return;
-    var current = '';
-    for (final g in _state.groups) {
-      if (g.chatId == chatId) current = g.selectedUserId;
-    }
-    // Bấm lại user đang chọn = bỏ chọn
-    final target = current == userId ? '' : userId;
     setState(() {
-      _selectingKey = '$chatId|$userId';
+      _allowingUserId = user.userId;
       _message = null;
     });
-    final res = await _repo.selectUser(
+    final res = await _repo.setUserAllowed(
       widget.serverAddress,
-      chatId: chatId,
-      userId: target,
+      userId: user.userId,
+      allowed: !user.allowed,
     );
     if (!mounted) return;
-    setState(() => _selectingKey = null);
+    setState(() => _allowingUserId = null);
     if (res.error.isNotEmpty && !res.ok) {
       _showMessage(res.error, error: true);
     }
@@ -287,7 +309,7 @@ class _ZaloBotSettingsSectionState extends State<ZaloBotSettingsSection> {
       return const Center(child: ThrottledSpinner(size: 36, strokeWidth: 4));
     }
     if (_loadError != null) {
-      return _ErrorView(message: _loadError!, onRetry: () => _reload());
+      return BotErrorView(message: _loadError!, onRetry: () => _reload());
     }
     final scheme = context.scheme;
     final textTheme = Theme.of(context).textTheme;
@@ -308,9 +330,19 @@ class _ZaloBotSettingsSectionState extends State<ZaloBotSettingsSection> {
           style: muted,
         ),
         const SizedBox(height: 16),
-        _Panel(
+        BotPanel(
           title: 'Cấu hình bot',
           children: [
+            BotIdentityBlock(
+              keyPrefix: 'zalobot',
+              hasToken: _state.hasToken,
+              refreshing: _refreshingBot,
+              name: _state.bot?.label,
+              detail: _state.bot?.detail,
+              busy: _busy,
+              onRefresh: _refreshBot,
+            ),
+            const SizedBox(height: 12),
             TextField(
               controller: _tokenCtrl,
               obscureText: true,
@@ -355,7 +387,7 @@ class _ZaloBotSettingsSectionState extends State<ZaloBotSettingsSection> {
             const SizedBox(height: 12),
             Align(
               alignment: Alignment.centerRight,
-              child: _BusyButton(
+              child: BotBusyButton(
                 key: const ValueKey('zalobot-save-config'),
                 busy: _savingConfig,
                 busyLabel: 'Đang lưu…',
@@ -366,7 +398,7 @@ class _ZaloBotSettingsSectionState extends State<ZaloBotSettingsSection> {
           ],
         ),
         const SizedBox(height: 12),
-        _Panel(
+        BotPanel(
           title: 'Webhook',
           children: [
             TextField(
@@ -386,7 +418,7 @@ class _ZaloBotSettingsSectionState extends State<ZaloBotSettingsSection> {
             const SizedBox(height: 12),
             Align(
               alignment: Alignment.centerRight,
-              child: _BusyButton(
+              child: BotBusyButton(
                 key: const ValueKey('zalobot-set-webhook'),
                 busy: _settingWebhook,
                 busyLabel: 'Đang đặt webhook…',
@@ -421,8 +453,8 @@ class _ZaloBotSettingsSectionState extends State<ZaloBotSettingsSection> {
           ],
         ),
         const SizedBox(height: 12),
-        _Panel(
-          title: 'Chat riêng với bot',
+        BotPanel(
+          title: 'Người dùng nhắn tin riêng',
           trailing: IconButton(
             tooltip: 'Tải lại',
             icon: const Icon(Icons.refresh_rounded),
@@ -431,23 +463,23 @@ class _ZaloBotSettingsSectionState extends State<ZaloBotSettingsSection> {
           children: [
             if (_state.workspaceRoot.isEmpty)
               Text(
-                'Chưa chọn thư mục project: nhóm chưa thể tạo thư mục ZaloBot_<id>.',
+                'Chưa chọn thư mục project: người dùng được phép chưa thể chạy lượt.',
                 style: muted,
               ),
-            if (_state.groups.isEmpty)
+            if (_state.users.isEmpty)
               Text(
-                'Chưa có nhóm nào. Sau khi đặt webhook, thêm bot vào nhóm Zalo và gửi một tin nhắn; '
-                'nhóm sẽ xuất hiện ở đây.',
+                'Chưa có người dùng nào. Nhắn tin riêng cho bot trên Zalo; '
+                'người đó sẽ xuất hiện ở đây để bạn cho phép.',
                 style: muted,
               ),
-            for (final group in _state.groups) ...[
-              _GroupTile(
-                group: group,
-                selectingKey: _selectingKey,
+            for (final user in _state.users) ...[
+              _UserRow(
+                user: user,
+                saving: _allowingUserId == user.userId,
                 enabled: !_busy,
-                onSelect: (userId) => _selectUser(group.chatId, userId),
+                onToggle: () => _toggleAllowed(user),
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 4),
             ],
           ],
         ),
@@ -466,211 +498,47 @@ class _ZaloBotSettingsSectionState extends State<ZaloBotSettingsSection> {
   }
 }
 
-class _Panel extends StatelessWidget {
-  const _Panel({required this.title, required this.children, this.trailing});
-
-  final String title;
-  final List<Widget> children;
-  final Widget? trailing;
-
-  @override
-  Widget build(BuildContext context) {
-    final textTheme = Theme.of(context).textTheme;
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
-              children: [
-                Expanded(child: Text(title, style: textTheme.titleSmall)),
-                ?trailing,
-              ],
-            ),
-            const SizedBox(height: 8),
-            ...children,
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-/// Nút có trạng thái bận: spinner và nhãn "Đang …" ngay khi bấm, nút bị khóa
-class _BusyButton extends StatelessWidget {
-  const _BusyButton({
-    super.key,
-    required this.busy,
-    required this.busyLabel,
-    required this.label,
-    required this.onPressed,
-    this.tonal = false,
-  });
-
-  final bool busy;
-  final String busyLabel;
-  final String label;
-  final VoidCallback? onPressed;
-  final bool tonal;
-
-  @override
-  Widget build(BuildContext context) {
-    final content = AnimatedSwitcher(
-      duration: const Duration(milliseconds: 180),
-      child: busy
-          ? Row(
-              key: const ValueKey('busy'),
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const ThrottledSpinner(size: 14, strokeWidth: 2),
-                const SizedBox(width: 8),
-                Text(busyLabel),
-              ],
-            )
-          : Text(label, key: const ValueKey('idle')),
-    );
-    return tonal
-        ? FilledButton.tonal(onPressed: busy ? null : onPressed, child: content)
-        : FilledButton(onPressed: busy ? null : onPressed, child: content);
-  }
-}
-
-class _GroupTile extends StatelessWidget {
-  const _GroupTile({
-    required this.group,
-    required this.selectingKey,
-    required this.enabled,
-    required this.onSelect,
-  });
-
-  final ZaloGroup group;
-  final String? selectingKey;
-  final bool enabled;
-  final ValueChanged<String> onSelect;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = context.scheme;
-    final textTheme = Theme.of(context).textTheme;
-    final muted = textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant);
-    final convLine = group.conversationId.isEmpty
-        ? 'Chưa có conversation: tạo khi nhận prompt đầu tiên.'
-        : 'Conversation: ${group.conversationId}';
-    // Material (không DecoratedBox) để ListTile bên trong vẽ được hiệu ứng nhấn
-    return Material(
-      color: scheme.surfaceContainerHigh,
-      borderRadius: BorderRadius.circular(12),
-      clipBehavior: Clip.antiAlias,
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              group.chatType == 'PRIVATE'
-                  ? 'Chat riêng ${group.chatId}'
-                  : 'Nhóm ${group.chatId}',
-              style: textTheme.titleSmall,
-            ),
-            const SizedBox(height: 2),
-            Text(
-              group.folderPath.isEmpty
-                  ? 'Chưa có thư mục'
-                  : 'Thư mục: ${group.folderPath}',
-              style: muted,
-            ),
-            Text(convLine, style: muted),
-            const SizedBox(height: 8),
-            if (group.users.isEmpty)
-              Text('Chưa có thành viên nào gửi tin.', style: muted)
-            else ...[
-              Text(
-                'Chọn user nhận prompt (các user khác chỉ được ghi vào danh sách):',
-                style: muted,
-              ),
-              for (final user in group.users)
-                _UserRow(
-                  user: user,
-                  selected: user.userId == group.selectedUserId,
-                  saving: selectingKey == '${group.chatId}|${user.userId}',
-                  enabled: enabled,
-                  onTap: () => onSelect(user.userId),
-                ),
-            ],
-          ],
-        ),
-      ),
-    );
-  }
-}
-
+/// Một người dùng và công tắc "Cho phép". Khi đang đổi quyền hiện spinner tại chỗ, công tắc bị khóa.
 class _UserRow extends StatelessWidget {
   const _UserRow({
     required this.user,
-    required this.selected,
     required this.saving,
     required this.enabled,
-    required this.onTap,
+    required this.onToggle,
   });
 
   final ZaloUser user;
-  final bool selected;
   final bool saving;
   final bool enabled;
-  final VoidCallback onTap;
+  final VoidCallback onToggle;
 
   @override
   Widget build(BuildContext context) {
     final scheme = context.scheme;
     final textTheme = Theme.of(context).textTheme;
+    final detail = '${user.userId} · ${user.messageCount} tin';
     return ListTile(
       key: ValueKey('zalo-user-${user.userId}'),
       dense: true,
       contentPadding: EdgeInsets.zero,
-      enabled: enabled && !saving,
-      onTap: enabled && !saving ? onTap : null,
-      leading: saving
-          ? const ThrottledSpinner(size: 18, strokeWidth: 2)
-          : Icon(
-              selected
-                  ? Icons.radio_button_checked_rounded
-                  : Icons.radio_button_unchecked_rounded,
-              color: selected
-                  ? context.status.success
-                  : scheme.onSurfaceVariant,
-            ),
       title: Text(user.label, style: textTheme.bodyMedium),
       subtitle: Text(
-        '${user.userId} · ${user.messageCount} tin',
+        user.allowed ? '$detail · đang được phép' : '$detail · chưa được phép',
         style: textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
       ),
-    );
-  }
-}
-
-class _ErrorView extends StatelessWidget {
-  const _ErrorView({required this.message, required this.onRetry});
-
-  final String message;
-  final Future<void> Function() onRetry;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = context.scheme;
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.cloud_off_rounded, size: 40, color: scheme.error),
-            const SizedBox(height: 12),
-            Text(message, textAlign: TextAlign.center),
-            const SizedBox(height: 12),
-            OutlinedButton(onPressed: onRetry, child: const Text('Thử lại')),
-          ],
-        ),
+      trailing: AnimatedSwitcher(
+        duration: const Duration(milliseconds: 180),
+        child: saving
+            ? const ThrottledSpinner(
+                key: ValueKey('spinner'),
+                size: 18,
+                strokeWidth: 2,
+              )
+            : Switch(
+                key: ValueKey('zalo-allow-${user.userId}'),
+                value: user.allowed,
+                onChanged: enabled ? (_) => onToggle() : null,
+              ),
       ),
     );
   }

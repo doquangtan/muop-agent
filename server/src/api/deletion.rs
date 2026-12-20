@@ -71,27 +71,34 @@ pub async fn handle_conversation_delete(
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
-        if is_turn_running(&streams, &cid) {
+        // Cả chuỗi (root và mọi thành viên bàn giao) bị xóa cùng nhau: thành viên không được ẩn
+        // riêng lẻ, nếu không chúng biến mất khỏi danh sách mà vẫn nằm ngoài thùng rác.
+        let members = crate::chat::thread::chain_conversation_ids(&cid);
+        if members.iter().any(|m| is_turn_running(&streams, m)) {
             return Err((
                 StatusCode::CONFLICT,
                 "Conversation đang có lượt chạy. Hãy dừng lượt trước khi xóa.",
             ));
         }
-        drop_pending_work(&st, &cid);
-        // Lưu metadata lúc ẩn để thùng rác hiển thị được sau này
-        let info = scanner::get_single_session_with_streams(&cid, &streams)
-            .map(|s| HiddenConversationInfo {
-                title: s.title,
-                project_name: s.project_name,
-                project_path: s.project_path,
-                source: s.source,
-            })
-            .unwrap_or_default();
-        if !store::hide_conversation(&cid, &info) {
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Không ghi được vào cơ sở dữ liệu",
-            ));
+        for m in &members {
+            drop_pending_work(&st, m);
+        }
+        for m in &members {
+            // Lưu metadata lúc ẩn để thùng rác hiển thị được sau này
+            let info = scanner::get_single_session_with_streams(m, &streams)
+                .map(|s| HiddenConversationInfo {
+                    title: s.title,
+                    project_name: s.project_name,
+                    project_path: s.project_path,
+                    source: s.source,
+                })
+                .unwrap_or_default();
+            if !store::hide_conversation(m, &info) {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Không ghi được vào cơ sở dữ liệu",
+                ));
+            }
         }
         st.broadcast_lists_after_change();
         Ok(())

@@ -13,7 +13,16 @@ class _FakeZaloRepository implements ZaloBotRepository {
 
   ZaloBotState state;
   Completer<ZaloBotState>? webhookGate;
-  Completer<void>? selectGate;
+  Completer<void>? allowGate;
+  Completer<void>? botGate;
+
+  /// Thông tin bot mà `getMe` trả về; `botError` làm lần làm mới thất bại
+  ZaloBotInfo? botInfo = const ZaloBotInfo(
+    id: '2251',
+    displayName: 'Bot MuopAgents',
+    accountName: 'bot.tniOEcCL',
+  );
+  String? botError;
   final calls = <String>[];
 
   static const _emptyState = ZaloBotState(
@@ -28,11 +37,11 @@ class _FakeZaloRepository implements ZaloBotRepository {
     registeredUrl: '',
     verification: null,
     workspaceRoot: '/projects',
+    users: [],
     groups: [],
   );
 
   static ZaloBotState withGroup({
-    String selected = '',
     String registeredUrl = '',
     ZaloVerification? verification,
     bool hasToken = false,
@@ -48,26 +57,27 @@ class _FakeZaloRepository implements ZaloBotRepository {
     registeredUrl: registeredUrl,
     verification: verification,
     workspaceRoot: '/projects',
+    users: const [
+      ZaloUser(
+        userId: 'u-1',
+        displayName: 'Ted',
+        messageCount: 3,
+        lastSeen: '2026-12-18T10:00:00Z',
+        allowed: true,
+      ),
+      ZaloUser(
+        userId: 'u-2',
+        displayName: 'Ann',
+        messageCount: 1,
+        lastSeen: '2026-12-18T09:00:00Z',
+        allowed: false,
+      ),
+    ],
     groups: [
       ZaloGroup(
         chatId: 'g-9',
         folderPath: '/projects/ZaloBot_g-9',
         conversationId: '',
-        selectedUserId: selected,
-        users: const [
-          ZaloUser(
-            userId: 'u-1',
-            displayName: 'Ted',
-            messageCount: 3,
-            lastSeen: '2026-12-18T10:00:00Z',
-          ),
-          ZaloUser(
-            userId: 'u-2',
-            displayName: 'Ann',
-            messageCount: 1,
-            lastSeen: '2026-12-18T09:00:00Z',
-          ),
-        ],
       ),
     ],
   );
@@ -98,8 +108,24 @@ class _FakeZaloRepository implements ZaloBotRepository {
       registeredUrl: state.registeredUrl,
       verification: state.verification,
       workspaceRoot: state.workspaceRoot,
+      users: state.users,
       groups: state.groups,
+      bot: state.bot,
     );
+    return state;
+  }
+
+  @override
+  Future<ZaloBotState> refreshBot(String address) async {
+    calls.add('bot');
+    final gate = botGate;
+    if (gate != null) await gate.future;
+    final err = botError;
+    if (err != null) {
+      // Lỗi không đổi trạng thái đã biết: chỉ trả về để màn hình hiện thông báo
+      return _withBot(state, state.bot, error: err, ok: false);
+    }
+    state = _withBot(state, botInfo);
     return state;
   }
 
@@ -118,25 +144,27 @@ class _FakeZaloRepository implements ZaloBotRepository {
   }
 
   @override
-  Future<ZaloBotState> selectUser(
+  Future<ZaloBotState> setUserAllowed(
     String address, {
-    required String chatId,
     required String userId,
+    required bool allowed,
   }) async {
-    calls.add('select:$chatId|$userId');
-    final gate = selectGate;
+    calls.add('allow:$userId|$allowed');
+    final gate = allowGate;
     if (gate != null) {
       await gate.future;
     }
-    final groups = state.groups
+    final users = state.users
         .map(
-          (g) => ZaloGroup(
-            chatId: g.chatId,
-            folderPath: g.folderPath,
-            conversationId: g.conversationId,
-            selectedUserId: g.chatId == chatId ? userId : g.selectedUserId,
-            users: g.users,
-          ),
+          (u) => u.userId == userId
+              ? ZaloUser(
+                  userId: u.userId,
+                  displayName: u.displayName,
+                  messageCount: u.messageCount,
+                  lastSeen: u.lastSeen,
+                  allowed: allowed,
+                )
+              : u,
         )
         .toList();
     state = ZaloBotState(
@@ -151,11 +179,36 @@ class _FakeZaloRepository implements ZaloBotRepository {
       registeredUrl: state.registeredUrl,
       verification: state.verification,
       workspaceRoot: state.workspaceRoot,
-      groups: groups,
+      users: users,
+      groups: state.groups,
+      bot: state.bot,
     );
     return state;
   }
 }
+
+/// Bản sao trạng thái với thông tin bot (và lỗi nếu có) khác
+ZaloBotState _withBot(
+  ZaloBotState s,
+  ZaloBotInfo? bot, {
+  String error = '',
+  bool ok = true,
+}) => ZaloBotState(
+  ok: ok,
+  error: error,
+  hasToken: s.hasToken,
+  tokenHint: s.tokenHint,
+  url: s.url,
+  model: s.model,
+  secret: s.secret,
+  webhookEndpoint: s.webhookEndpoint,
+  registeredUrl: s.registeredUrl,
+  verification: s.verification,
+  workspaceRoot: s.workspaceRoot,
+  users: s.users,
+  groups: s.groups,
+  bot: bot,
+);
 
 /// Danh sách model giả của server (như `GET /api/meta`)
 ServerMeta _fakeMeta() => const ServerMeta(
@@ -206,6 +259,97 @@ FilledButton _button(WidgetTester tester, String key) =>
     );
 
 void main() {
+  testWidgets('hiện tên bot từ getMe đã lưu, không gọi lại khi đã có', (
+    tester,
+  ) async {
+    final repo = _FakeZaloRepository(
+      state: _withBot(
+        _FakeZaloRepository.withGroup(hasToken: true),
+        const ZaloBotInfo(
+          id: '2251',
+          displayName: 'Bot MuopAgents',
+          accountName: 'bot.tniOEcCL',
+        ),
+      ),
+    );
+    await _pump(tester, repo);
+
+    expect(find.text('Bot MuopAgents'), findsOneWidget);
+    expect(find.text('Tài khoản bot.tniOEcCL · ID 2251'), findsOneWidget);
+    expect(repo.calls, isNot(contains('bot')));
+  });
+
+  testWidgets('có token nhưng chưa có thông tin bot thì tự lấy khi mở màn hình', (
+    tester,
+  ) async {
+    final repo = _FakeZaloRepository(
+      state: _FakeZaloRepository.withGroup(hasToken: true),
+    );
+    await _pump(tester, repo);
+
+    expect(repo.calls, contains('bot'));
+    expect(find.text('Bot MuopAgents'), findsOneWidget);
+    expect(find.byKey(const ValueKey('zalobot-bot-missing')), findsNothing);
+  });
+
+  testWidgets('làm mới bot lỗi thì hiện thông báo và giữ thông tin cũ', (
+    tester,
+  ) async {
+    final repo = _FakeZaloRepository(
+      state: _withBot(
+        _FakeZaloRepository.withGroup(hasToken: true),
+        const ZaloBotInfo(
+          id: '2251',
+          displayName: 'Bot MuopAgents',
+          accountName: 'bot.tniOEcCL',
+        ),
+      ),
+    );
+    await _pump(tester, repo);
+    repo.botError = 'Zalo từ chối BOT_TOKEN: invalid token';
+
+    await tester.tap(find.byKey(const ValueKey('zalobot-refresh-bot')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Zalo từ chối BOT_TOKEN: invalid token'), findsOneWidget);
+    expect(find.text('Bot MuopAgents'), findsOneWidget);
+  });
+
+  testWidgets('đang lấy thông tin bot thì khóa nút làm mới và hiện trạng thái bận', (
+    tester,
+  ) async {
+    final repo = _FakeZaloRepository(
+      state: _withBot(
+        _FakeZaloRepository.withGroup(hasToken: true),
+        const ZaloBotInfo(
+          id: '2251',
+          displayName: 'Bot MuopAgents',
+          accountName: 'bot.tniOEcCL',
+        ),
+      ),
+    );
+    await _pump(tester, repo);
+    repo.botGate = Completer<void>();
+
+    await tester.tap(find.byKey(const ValueKey('zalobot-refresh-bot')));
+    await tester.pump();
+    // Nút cũ còn nằm trong AnimatedSwitcher lúc chuyển: bấm lần nữa không được gọi thêm lượt
+    await tester.tap(
+      find.byKey(const ValueKey('zalobot-refresh-bot')),
+      warnIfMissed: false,
+    );
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(repo.calls.where((c) => c == 'bot').length, 1);
+    expect(find.text('Đang lấy thông tin bot…'), findsOneWidget);
+    expect(find.byKey(const ValueKey('zalobot-refresh-bot')), findsNothing);
+
+    repo.botGate!.complete();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('Đang lấy thông tin bot…'), findsNothing);
+    expect(find.text('Bot MuopAgents'), findsOneWidget);
+  });
+
   test('generated secret has the expected length and charset', () {
     final s = generateZaloSecret();
     expect(s.length, 40);
@@ -331,6 +475,7 @@ void main() {
         registeredUrl: '',
         verification: null,
         workspaceRoot: '',
+        users: [],
         groups: [],
       ),
     );
@@ -340,7 +485,7 @@ void main() {
     expect(find.text('Đang đặt webhook…'), findsNothing);
   });
 
-  testWidgets('choosing a user selects it and tapping again clears it', (
+  testWidgets('công tắc Cho phép bật/tắt quyền của người dùng và đối soát với server', (
     tester,
   ) async {
     final repo = _FakeZaloRepository(
@@ -348,55 +493,46 @@ void main() {
     );
     await _pump(tester, repo);
 
-    expect(find.text('Nhóm g-9'), findsOneWidget);
     expect(find.text('Ted'), findsOneWidget);
     expect(find.text('Ann'), findsOneWidget);
+    expect(tester.widget<Switch>(find.byKey(const ValueKey('zalo-allow-u-1'))).value, isTrue);
+    expect(tester.widget<Switch>(find.byKey(const ValueKey('zalo-allow-u-2'))).value, isFalse);
 
-    await tester.tap(find.byKey(const ValueKey('zalo-user-u-2')));
+    await tester.tap(find.byKey(const ValueKey('zalo-allow-u-2')));
     await tester.pumpAndSettle();
-    expect(repo.calls, contains('select:g-9|u-2'));
-    expect(
-      tester
-          .widget<ListTile>(find.byKey(const ValueKey('zalo-user-u-2')))
-          .enabled,
-      isTrue,
-    );
-    expect(
-      find.byIcon(Icons.radio_button_checked_rounded),
-      findsOneWidget,
-      reason: 'chỉ user được chọn có icon checked',
-    );
+    expect(repo.calls, contains('allow:u-2|true'));
+    expect(tester.widget<Switch>(find.byKey(const ValueKey('zalo-allow-u-2'))).value, isTrue);
 
-    await tester.tap(find.byKey(const ValueKey('zalo-user-u-2')));
+    await tester.tap(find.byKey(const ValueKey('zalo-allow-u-2')));
     await tester.pumpAndSettle();
-    expect(repo.calls, contains('select:g-9|'));
-    expect(find.byIcon(Icons.radio_button_checked_rounded), findsNothing);
+    expect(repo.calls, contains('allow:u-2|false'));
+    expect(tester.widget<Switch>(find.byKey(const ValueKey('zalo-allow-u-2'))).value, isFalse);
   });
 
   testWidgets(
-    'a pending user selection locks the other users until the server answers',
+    'đang đổi quyền: dòng đó hiện spinner, các công tắc khác bị khóa cho tới khi server trả lời',
     (tester) async {
       final repo = _FakeZaloRepository(
         state: _FakeZaloRepository.withGroup(hasToken: true),
-      )..selectGate = Completer<void>();
+      )..allowGate = Completer<void>();
       await _pump(tester, repo);
 
-      await tester.tap(find.byKey(const ValueKey('zalo-user-u-1')));
+      await tester.tap(find.byKey(const ValueKey('zalo-allow-u-2')));
       await tester.pump();
+      expect(find.byKey(const ValueKey('spinner')), findsOneWidget);
       expect(
-        tester
-            .widget<ListTile>(find.byKey(const ValueKey('zalo-user-u-2')))
-            .enabled,
-        isFalse,
+        tester.widget<Switch>(find.byKey(const ValueKey('zalo-allow-u-1'))).onChanged,
+        isNull,
       );
+      // Dữ liệu chưa đổi cho tới khi server trả lời
+      expect(tester.widget<Switch>(find.byKey(const ValueKey('zalo-allow-u-2'))).value, isFalse);
 
-      repo.selectGate!.complete();
+      repo.allowGate!.complete();
       await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('spinner')), findsNothing);
       expect(
-        tester
-            .widget<ListTile>(find.byKey(const ValueKey('zalo-user-u-2')))
-            .enabled,
-        isTrue,
+        tester.widget<Switch>(find.byKey(const ValueKey('zalo-allow-u-1'))).onChanged,
+        isNotNull,
       );
     },
   );
@@ -437,14 +573,13 @@ void main() {
       final updates = StreamController<dynamic>.broadcast();
       addTearDown(updates.close);
       await _pump(tester, repo, updates: updates.stream);
-      expect(find.text('Nhóm g-9'), findsNothing);
+      expect(find.text('Ted'), findsNothing);
 
       // Server đã ghi nhóm (webhook nhận tin nhóm), rồi phát sự kiện
       repo.state = _FakeZaloRepository.withGroup(hasToken: true);
       updates.add(<String, dynamic>{});
       await tester.pumpAndSettle();
 
-      expect(find.text('Nhóm g-9'), findsOneWidget);
       expect(find.text('Ted'), findsOneWidget);
     },
   );

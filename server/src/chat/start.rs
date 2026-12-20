@@ -123,6 +123,13 @@ pub(super) async fn handle_claude_control(
         .unwrap_or("");
     let input = request.get("input").cloned().unwrap_or(Value::Null);
     if tool == ASK_USER_TOOL && !cid.is_empty() {
+        // Đăng ký lại kênh trước khi đặt câu hỏi: lượt dùng lại tiến trình (hoặc sau khi dừng)
+        // có thể đã xóa kênh, khi đó set_pending bỏ qua và câu hỏi không hiện trên app lẫn Telegram.
+        let had_channel = crate::chat::claude_channel::exists(state, cid);
+        eprintln!(
+            "[CLAUDE_CHANNEL] AskUserQuestion conv='{cid}' request={request_id} kênh_có_sẵn={had_channel}"
+        );
+        crate::chat::claude_channel::register(state, cid, stdin);
         set_pending(state, cid, &request_id, &input);
         return true;
     }

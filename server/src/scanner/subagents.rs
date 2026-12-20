@@ -68,8 +68,12 @@ const CHILD_STALE_AFTER: chrono::Duration = chrono::Duration::minutes(30);
 /// - bước cuối là câu trả lời không gọi tool: đã xong, trừ khi còn một công cụ chạy nền
 ///   (bước `RUNNING` không có `SYSTEM_MESSAGE` báo hoàn tất theo sau; bước `RUNNING` không tự đổi thành `DONE` trong file).
 /// Không dùng ngưỡng vài giây như trạng thái session, vì nó làm subagent "tắt" khi chạy lệnh lâu.
-fn child_is_active(child: &ParsedTranscript) -> bool {
+/// `stopped_at`: thời điểm cha báo subagent dừng vì lỗi (xem [`error_stop_time`]).
+fn child_is_active(child: &ParsedTranscript, stopped_at: Option<DateTime<Utc>>) -> bool {
     if Utc::now() - child.updated_at > CHILD_STALE_AFTER {
+        return false;
+    }
+    if stopped_for_good(child, stopped_at) {
         return false;
     }
     let steps = &child.steps;
@@ -87,10 +91,44 @@ fn child_is_active(child: &ParsedTranscript) -> bool {
     }
 }
 
+/// Dung sai giữa thông báo lỗi của cha và lần ghi cuối của transcript con (cùng một lần dừng)
+const STOP_GRACE: chrono::Duration = chrono::Duration::seconds(5);
+
+/// Thời điểm cha báo subagent `child_id` dừng vì lỗi (ví dụ hết quota `RESOURCE_EXHAUSTED`). Thông báo
+/// nằm trong transcript của CHA, không phải của subagent:
+/// `The subagent … with id "<id>" encountered an error and has either stopped or failed to start execution`.
+fn error_stop_time(parent: &ParsedTranscript, child_id: &str) -> Option<DateTime<Utc>> {
+    let needle = format!(
+        r#"with id "{child_id}" encountered an error and has either stopped or failed to start execution"#
+    );
+    parent
+        .steps
+        .iter()
+        .rev()
+        .filter(|s| s.step_type == "SYSTEM_MESSAGE" && s.content.contains(&needle))
+        .find_map(|s| notice_timestamp(&s.content))
+}
+
+/// Giá trị `timestamp=` trong thông báo hệ thống (RFC 3339)
+fn notice_timestamp(content: &str) -> Option<DateTime<Utc>> {
+    let rest = content.split("timestamp=").nth(1)?;
+    let raw = rest.split_whitespace().next()?;
+    DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
+}
+
+/// Subagent đã dừng vì lỗi và không được ghi thêm gì sau đó (nếu tiếp tục chạy thì transcript sẽ mới hơn).
+fn stopped_for_good(child: &ParsedTranscript, stopped_at: Option<DateTime<Utc>>) -> bool {
+    stopped_at.is_some_and(|t| child.updated_at <= t + STOP_GRACE)
+}
+
 /// Trạng thái hiển thị của một subagent từ transcript con
-fn child_status(child: &ParsedTranscript) -> String {
-    if child_is_active(child) {
+fn child_status(child: &ParsedTranscript, stopped_at: Option<DateTime<Utc>>) -> String {
+    if child_is_active(child, stopped_at) {
         "running".to_string()
+    } else if stopped_for_good(child, stopped_at) {
+        "interrupted".to_string()
     } else {
         child.status.clone()
     }
@@ -140,7 +178,8 @@ fn push_spawned_lanes(
         // Lần gọi của lượt trước chỉ giữ khi subagent vẫn còn chạy: tin người dùng gửi giữa chừng
         // không được làm mất subagent đang làm việc.
         let in_turn = idx >= scope_start;
-        let child_active = child_transcript.is_some_and(|ct| child_is_active(ct));
+        let stopped_at = error_stop_time(parent, &spawned.id);
+        let child_active = child_transcript.is_some_and(|ct| child_is_active(ct, stopped_at));
         // Lượt cha đã xong thì subagent (cascade riêng trên hub) vẫn có thể chạy; hỏi hub để xác nhận
         let hub = if child_active && !is_session_actually_running {
             hub_says_busy(&spawned.id)
@@ -170,7 +209,7 @@ fn push_spawned_lanes(
             "running".to_string()
         } else {
             let st = child_transcript
-                .map(child_status)
+                .map(|ct| child_status(ct, stopped_at))
                 .unwrap_or_else(|| spawned.status.clone());
             // Lượt cha đã xong mà subagent vẫn ghi dở thì không còn chạy được: hiện là gián đoạn
             if !is_session_actually_running && st == "running" {
@@ -655,6 +694,7 @@ mod lane_scope_tests {
             vietnamese_title: String::new(),
             vietnamese_detail: String::new(),
             model: String::new(),
+            provider: String::new(),
             image_count: 0,
             image_urls: Vec::new(),
         }
@@ -715,6 +755,57 @@ mod lane_scope_tests {
             .filter(|l| l.name != "Coordinator")
             .map(|l| (l.name.clone(), l.status.clone()))
             .collect()
+    }
+
+    /// Thông báo của CHA về subagent `child_id` dừng vì lỗi, ghi lúc `ts`
+    fn error_notice(idx: usize, child_id: &str, ts: &str) -> AgentStep {
+        let mut s = step(idx, "SYSTEM_MESSAGE");
+        s.content = format!(
+            "[Message] timestamp={ts} sender=system priority=MESSAGE_PRIORITY_HIGH content=The subagent \
+             HTTP QA Tester (erp-tester-agent) with id \"{child_id}\" encountered an error and has \
+             either stopped or failed to start execution: RESOURCE_EXHAUSTED (code 429)."
+        );
+        s
+    }
+
+    fn at(ts: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(ts)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn subagent_stopped_by_quota_error_is_interrupted_not_running() {
+        // Cha báo lỗi lúc 09:31:12Z; transcript con không được ghi sau đó: đã dừng hẳn
+        let mut parent = parent_with("parent", vec![spawn("tester", "tester")], 0);
+        parent.steps = vec![error_notice(1, "tester", "2026-12-20T09:31:12Z")];
+        let mut t = parent_with("tester", Vec::new(), 0);
+        t.steps = vec![step(1, "USER_INPUT"), step(2, "GENERIC")];
+        t.updated_at = at("2026-12-20T09:31:11Z");
+        let mut raw = HashMap::new();
+        raw.insert("tester".to_string(), t);
+        let lanes = lanes_named(&build_subagent_lanes(&parent, &raw, false));
+        assert!(
+            lanes.contains(&("tester".into(), "interrupted".into())),
+            "{lanes:?}"
+        );
+    }
+
+    #[test]
+    fn subagent_that_kept_working_after_error_is_not_interrupted() {
+        // Có ghi sau thông báo lỗi (đã chạy tiếp): không được coi là đã dừng
+        let mut parent = parent_with("parent", vec![spawn("tester", "tester")], 0);
+        parent.steps = vec![error_notice(1, "tester", "2026-12-20T09:31:12Z")];
+        let mut t = parent_with("tester", Vec::new(), 0);
+        t.steps = vec![step(1, "USER_INPUT"), step(2, "PLANNER_RESPONSE")];
+        t.updated_at = at("2026-12-20T09:40:00Z");
+        let mut raw = HashMap::new();
+        raw.insert("tester".to_string(), t);
+        let lanes = lanes_named(&build_subagent_lanes(&parent, &raw, false));
+        assert!(
+            !lanes.contains(&("tester".into(), "interrupted".into())),
+            "{lanes:?}"
+        );
     }
 
     #[test]

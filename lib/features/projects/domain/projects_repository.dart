@@ -20,6 +20,13 @@ abstract class ProjectsRepository {
     required String name,
   });
 
+  /// Ghim hoặc bỏ ghim project lên đầu danh sách sidebar (lưu trên máy chủ, đồng bộ mọi client).
+  Future<ServerActionResult> setProjectPinned({
+    required String address,
+    required String name,
+    required bool pinned,
+  });
+
   Future<ProjectAgentsResponse?> fetchProjectAgents({
     required String address,
     String? projectPath,

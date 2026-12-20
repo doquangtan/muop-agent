@@ -8,6 +8,9 @@ import 'package:muop_agent/features/agy_auth/domain/agy_auth_repository.dart';
 import 'package:muop_agent/features/agy_auth/presentation/accounts_screen.dart';
 import 'package:muop_agent/features/claude_auth/domain/claude_auth_entities.dart';
 import 'package:muop_agent/features/claude_auth/domain/claude_auth_repository.dart';
+import 'package:muop_agent/features/quota/domain/quota_entities.dart';
+import 'package:muop_agent/features/quota/domain/quota_repository.dart';
+import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 import 'package:muop_agent/features/ssh/presentation/ssh_terminal_panel.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -149,10 +152,50 @@ class _FakeClaudeRepo implements ClaudeAuthRepository {
   Future<ClaudeAuthState> cancelLogin() async => fetchStatus();
 }
 
+class _FakeQuotaRepo implements QuotaRepository {
+  _FakeQuotaRepo({this.reports = const {}});
+
+  final Map<String, QuotaReport?> reports;
+  final calls = <String>[];
+
+  @override
+  Future<QuotaSnapshot?> fetchAll(String address) async => null;
+
+  @override
+  Future<QuotaReport?> fetchProvider(String address, String provider) async {
+    calls.add(provider);
+    return reports[provider];
+  }
+}
+
+QuotaReport _sampleQuota(String provider, String groupName, double pct) {
+  return QuotaReport(
+    provider: provider,
+    groups: [
+      ModelQuotaGroup(
+        displayName: groupName,
+        description: '',
+        buckets: [
+          ModelQuotaBucket(
+            bucketId: '$provider-weekly',
+            displayName: 'Weekly',
+            description: '',
+            window: 'weekly',
+            remainingFraction: pct / 100.0,
+            remainingPercent: pct,
+            resetTime: '2026-12-25T13:00:00Z',
+          ),
+        ],
+      ),
+    ],
+  );
+}
+
 Future<void> _pump(
   WidgetTester tester,
   _FakeAgyAuthRepository repo, {
   bool claudeLoggedIn = false,
+  QuotaRepository? quotaRepository,
   // Spinner đang quay không bao giờ "settle": màn có spinner dùng settle: false
   bool settle = true,
 }) async {
@@ -165,6 +208,7 @@ Future<void> _pump(
       home: AccountsScreen(
         repository: repo,
         claudeRepository: _FakeClaudeRepo(loggedIn: claudeLoggedIn),
+        quotaRepository: quotaRepository ?? _FakeQuotaRepo(),
       ),
     ),));
   if (settle) {
@@ -440,4 +484,126 @@ void main() {
     expect(find.text('a@example.com'), findsOneWidget);
     expect(find.text('PRO'), findsNWidgets(2));
   });
+
+  testWidgets('chưa đăng nhập thì không hiện quota và không gọi API quota', (
+    tester,
+  ) async {
+    final repo = _FakeAgyAuthRepository(status: _out());
+    final quotaRepo = _FakeQuotaRepo(
+      reports: {
+        kQuotaProviderAgy: _sampleQuota(kQuotaProviderAgy, 'Gemini Models', 54),
+        kQuotaProviderClaude: _sampleQuota(
+          kQuotaProviderClaude,
+          'Claude Code CLI',
+          65,
+        ),
+      },
+    );
+    await _pump(
+      tester,
+      repo,
+      claudeLoggedIn: false,
+      quotaRepository: quotaRepo,
+    );
+
+    expect(find.text('Quota tài khoản'), findsNothing);
+    expect(find.text('Gemini Models'), findsNothing);
+    expect(find.text('Claude Code CLI (pro)'), findsNothing);
+    expect(quotaRepo.calls, isEmpty);
+  });
+
+  testWidgets(
+    'đã đăng nhập hiện quota bên trong card của từng tài khoản; đăng xuất thì ẩn ngay',
+    (tester) async {
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = const Size(900, 1200);
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final repo = _FakeAgyAuthRepository(status: _in());
+      final quotaRepo = _FakeQuotaRepo(
+        reports: {
+          kQuotaProviderAgy: _sampleQuota(
+            kQuotaProviderAgy,
+            'Gemini Models (Pro)',
+            54,
+          ),
+          kQuotaProviderClaude: _sampleQuota(
+            kQuotaProviderClaude,
+            'Claude Code CLI (pro)',
+            65,
+          ),
+        },
+      );
+      await _pump(
+        tester,
+        repo,
+        claudeLoggedIn: true,
+        quotaRepository: quotaRepo,
+      );
+
+      expect(find.text('Quota tài khoản'), findsNWidgets(2));
+      expect(find.text('Gemini Models (Pro)'), findsOneWidget);
+      expect(find.text('54%'), findsOneWidget);
+      expect(find.text('Claude Code CLI (pro)'), findsOneWidget);
+      expect(find.text('65%'), findsOneWidget);
+      expect(quotaRepo.calls, containsAll([kQuotaProviderAgy, kQuotaProviderClaude]));
+
+      // Đăng xuất agy: quota trong thẻ agy phải ẩn đi ngay, chỉ còn thẻ Claude
+      await tester.tap(find.text('Đăng xuất').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Đăng xuất'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Gemini Models (Pro)'), findsNothing);
+      expect(find.text('54%'), findsNothing);
+      expect(find.text('Quota tài khoản'), findsOneWidget);
+      expect(find.text('Claude Code CLI (pro)'), findsOneWidget);
+    },
+  );
+
+  testWidgets('bấm làm mới quota hiện Đang tải ngay và cập nhật khi server trả về', (
+    tester,
+  ) async {
+    final repo = _FakeAgyAuthRepository(status: _in());
+    final pending = Completer<QuotaReport?>();
+    var count = 0;
+    final quotaRepo = _CallbackQuotaRepo((provider) {
+      if (provider != kQuotaProviderAgy) return Future.value(null);
+      count++;
+      if (count == 1) {
+        return Future.value(_sampleQuota(kQuotaProviderAgy, 'Gemini Models', 50));
+      }
+      return pending.future;
+    });
+    await _pump(
+      tester,
+      repo,
+      claudeLoggedIn: false,
+      quotaRepository: quotaRepo,
+    );
+
+    expect(find.text('50%'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('refresh-quota-agy')));
+    await tester.pump();
+    // Phản hồi ngay trước khi server trả lời
+    expect(find.text('Đang tải…'), findsOneWidget);
+
+    pending.complete(_sampleQuota(kQuotaProviderAgy, 'Gemini Models', 42));
+    await tester.pumpAndSettle();
+    expect(find.text('Đang tải…'), findsNothing);
+    expect(find.text('42%'), findsOneWidget);
+  });
+}
+
+class _CallbackQuotaRepo implements QuotaRepository {
+  _CallbackQuotaRepo(this._onFetch);
+
+  final Future<QuotaReport?> Function(String provider) _onFetch;
+
+  @override
+  Future<QuotaSnapshot?> fetchAll(String address) async => null;
+
+  @override
+  Future<QuotaReport?> fetchProvider(String address, String provider) =>
+      _onFetch(provider);
 }

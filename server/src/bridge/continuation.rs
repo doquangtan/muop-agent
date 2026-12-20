@@ -30,7 +30,26 @@ fn peer_streams() -> &'static Mutex<HashMap<String, ChatTurnStreamState>> {
 }
 
 /// Ghi nhận lượt đang chạy trên máy phụ gắn với `local_cid` ngay khi gửi lệnh
-pub fn set_peer_stream_starting(local_cid: &str, project_path: &str, prompt: &str) {
+pub fn set_peer_stream_starting(
+    local_cid: &str,
+    project_path: &str,
+    prompt: &str,
+    remote_model: &str,
+) {
+    let raw_provider = if remote_model.starts_with("claude-cli:")
+        || matches!(remote_model, "sonnet" | "opus" | "haiku")
+    {
+        "claude-cli"
+    } else {
+        "agy"
+    };
+    let peer_model = if remote_model.is_empty() {
+        String::new()
+    } else if remote_model.starts_with("peer:") {
+        remote_model.to_string()
+    } else {
+        format!("peer:{remote_model}")
+    };
     let state = ChatTurnStreamState {
         conversation_id: local_cid.to_string(),
         project_path: project_path.to_string(),
@@ -46,6 +65,8 @@ pub fn set_peer_stream_starting(local_cid: &str, project_path: &str, prompt: &st
         verification_url: String::new(),
         permission_request: None,
         background_tasks: Vec::new(),
+        provider: format!("peer:{raw_provider}"),
+        model: peer_model,
     };
     if let Ok(mut map) = peer_streams().lock() {
         map.insert(local_cid.to_string(), state);
@@ -231,7 +252,7 @@ pub async fn continue_chat(req: BridgeContinueRequest) -> Result<Value, String> 
     } else {
         user_prompt.clone()
     };
-    set_peer_stream_starting(&local_cid, &project_path, &display_prompt);
+    set_peer_stream_starting(&local_cid, &project_path, &display_prompt, &remote_model);
 
     let ack = match super::send_chat(body).await {
         Ok(v) => v,
@@ -859,6 +880,8 @@ fn normalize_peer_step(
     if step.step_type == "USER_INPUT" {
         step.content = clean_user_display_text(&step.content);
     } else if step.step_type == "PLANNER_RESPONSE" {
+        let base_provider = peer_source.strip_prefix("peer:").unwrap_or(peer_source);
+        step.provider = format!("peer:{base_provider}");
         if step.model.is_empty() {
             step.model = format!("peer:{peer_source}");
         } else if !step.model.starts_with("peer:") {
@@ -894,7 +917,24 @@ pub fn merge_session_with_continuations(
 ) -> ConversationSession {
     let local_project_path = local.project_path.clone();
     let local_steps = std::mem::take(&mut local.steps);
+    let local_own_steps = local_steps.clone();
     let mut all_turns = group_into_turns(local_steps, false);
+
+    // Conversation ghép với máy phụ: đưa nút gốc máy chính và từng máy phụ vào `merged_members`,
+    // gắn sub-agent của từng thành viên vào đúng nút gốc của nó thay vì ghi đè `subagent_lanes`.
+    if !peers.is_empty() && local.merged_members.is_empty() {
+        local
+            .merged_members
+            .push(crate::chat::thread::member_summary(
+                &local,
+                None,
+                None,
+                Some(local_own_steps),
+                None,
+            ));
+        local.subagent_lanes =
+            crate::chat::thread::reparent_member_lanes(&local.id, &local.subagent_lanes);
+    }
 
     let mut latest_peer_meta: Option<(DateTime<Utc>, &ConversationSession)> = None;
     for peer in &peers {
@@ -904,6 +944,43 @@ pub fn merge_session_with_continuations(
             .cloned()
             .map(|s| normalize_peer_step(s, &peer.source, &local_project_path))
             .collect();
+        let peer_files_paths: Vec<String> = {
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for f in &peer.files_touched {
+                let p = rewrite_mount_path(&f.path, &local_project_path);
+                if !p.is_empty() && seen.insert(p.clone()) {
+                    out.push(p);
+                }
+            }
+            out
+        };
+        let peer_source = format!(
+            "peer:{}",
+            peer.source.strip_prefix("peer:").unwrap_or(&peer.source)
+        );
+        let mut peer_summary = crate::chat::thread::member_summary(
+            peer,
+            None,
+            Some(peer_source),
+            Some(cleaned_steps.clone()),
+            Some(peer_files_paths),
+        );
+        if !peer_summary.context_model.is_empty()
+            && !peer_summary.context_model.starts_with("peer:")
+        {
+            peer_summary.context_model = format!("peer:{}", peer_summary.context_model);
+        }
+        local.merged_members.push(peer_summary);
+        local
+            .subagent_lanes
+            .extend(crate::chat::thread::reparent_member_lanes(
+                &peer.id,
+                &peer.subagent_lanes,
+            ));
+        local.lanes_loaded |= peer.lanes_loaded;
+        local.has_parallel_flow = !local.subagent_lanes.is_empty();
+
         all_turns.extend(group_into_turns(cleaned_steps, true));
 
         local.total_input_tokens += peer.total_input_tokens;
@@ -990,10 +1067,6 @@ pub fn merge_session_with_continuations(
                     };
                 }
             }
-            if latest_peer.lanes_loaded && !latest_peer.subagent_lanes.is_empty() {
-                local.subagent_lanes = latest_peer.subagent_lanes.clone();
-                local.lanes_loaded = true;
-            }
         }
     }
 
@@ -1025,6 +1098,16 @@ pub fn remap_peer_stream_event(data: &Value) -> Option<Value> {
     out["conversationId"] = json!(row.local_conversation_id);
     if let Some(prompt) = out.get("userPrompt").and_then(Value::as_str) {
         out["userPrompt"] = json!(clean_user_display_text(prompt));
+    }
+    if let Some(provider) = out.get("provider").and_then(Value::as_str) {
+        if !provider.is_empty() && !provider.starts_with("peer:") {
+            out["provider"] = json!(format!("peer:{provider}"));
+        }
+    }
+    if let Some(model) = out.get("model").and_then(Value::as_str) {
+        if !model.is_empty() && !model.starts_with("peer:") {
+            out["model"] = json!(format!("peer:{model}"));
+        }
     }
     // Máy phụ chạy trong thư mục mount: trả về project của máy chính như conversation đã gộp
     if let Some(local_project) = local_stream_project(&row.local_conversation_id) {
@@ -1079,6 +1162,7 @@ mod tests {
             vietnamese_title: String::new(),
             vietnamese_detail: String::new(),
             model: model.into(),
+            provider: String::new(),
             image_count: 0,
             image_urls: Vec::new(),
         }
@@ -1120,6 +1204,7 @@ mod tests {
             context_model: String::new(),
             selected_model: String::new(),
             pinned: false,
+            merged_members: Vec::new(),
         }
     }
 
@@ -1309,6 +1394,7 @@ mod delta_budget_tests {
             vietnamese_title: String::new(),
             vietnamese_detail: String::new(),
             model: String::new(),
+            provider: String::new(),
             image_count: 0,
             image_urls: Vec::new(),
         }

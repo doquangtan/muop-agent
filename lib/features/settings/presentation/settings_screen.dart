@@ -9,6 +9,7 @@ import 'package:muop_agent/features/bridge/presentation/bridge_screen.dart';
 import 'package:muop_agent/features/lsp/presentation/lsp_settings_screen.dart';
 import 'package:muop_agent/features/settings/presentation/server_config_section.dart';
 import 'package:muop_agent/features/settings/presentation/workspace_settings_section.dart';
+import 'package:muop_agent/features/telegram/presentation/telegram_settings_section.dart';
 import 'package:muop_agent/features/zalobot/presentation/zalobot_settings_section.dart';
 
 /// Màn Cài đặt duy nhất: cấu hình máy chủ (đầu tiên), thư mục project, LSP, cầu nối, tài khoản.
@@ -20,7 +21,7 @@ class SettingsScreen extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final address = ref.watch(serverAddressProvider);
     return DefaultTabController(
-      length: 6,
+      length: 7,
       child: GlassScreenScaffold(
         title: 'Cài đặt',
         bottom: const TabBar(
@@ -34,6 +35,7 @@ class SettingsScreen extends ConsumerWidget {
             Tab(text: 'Cầu nối'),
             Tab(text: 'Tài khoản'),
             Tab(text: 'Zalo Bot'),
+            Tab(text: 'Telegram Bot'),
           ],
         ),
         body: TabBarView(
@@ -58,6 +60,10 @@ class SettingsScreen extends ConsumerWidget {
             ),
             ZaloBotSettingsSection(
               key: ValueKey('zalobot-$address'),
+              serverAddress: address,
+            ),
+            TelegramBotSettingsSection(
+              key: ValueKey('telegram-$address'),
               serverAddress: address,
             ),
           ],

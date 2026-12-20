@@ -116,11 +116,8 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
       _labelMapFor(_getFilteredModelsForSession()),
       effortLevels: resolveEffortLevels(widget.effortLevels),
     );
-    // Gom theo khối: mỗi khối (provider × máy) là một đoạn liên tiếp trong menu
-    final groups = [
-      for (var rank = 0; rank < 4; rank++)
-        ...rawGroups.where((g) => _sectionRank(g) == rank),
-    ];
+    // Gom theo khối và ưu tiên các model Gemini lên đầu trong khối Antigravity (agy)
+    final groups = sortModelGroupsForSelection(rawGroups);
     final current = _groupOfSelected(groups);
     final effort = groups
         .expand((g) => g.options)
@@ -383,7 +380,10 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
       }
     }
 
-    final m = widget.selectedModel.toLowerCase();
+    final m = (widget.quotaModel.isNotEmpty
+            ? widget.quotaModel
+            : widget.selectedModel)
+        .toLowerCase();
     if (m.contains('claude') || m.contains('gpt')) {
       return (
         primaryGroup: claudeGpt ?? gemini,

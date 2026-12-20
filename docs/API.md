@@ -92,9 +92,14 @@ Trả `ConversationSession`: `id`, `title`, `createdAt`, `updatedAt`, `status`, 
 
 Lượt đang chạy được lấy từ stream hiện tại, nên trạng thái `running` đúng khi mở conversation.
 
-### `GET /api/session/steps?id=<sessionId>&before_step=<index>&limit=<n>`
+### `GET /api/session/steps?id=<sessionId>&before_step=<index>&before_at=<createdAt>&limit=<n>`
 
-Phân trang lịch sử. Lấy `limit` bước (mặc định 50) nằm ngay trước `before_step`. Alias tham số: `beforeStep`, `before_step_index`. Trả `SessionStepsPageResponse`:
+Phân trang lịch sử. Lấy `limit` bước (mặc định 50) nằm ngay trước `before_step`. Alias tham số: `beforeStep`, `before_step_index`.
+
+- Conversation **thường**: dùng `before_step` (chỉ số bước), `before_at` bị bỏ qua.
+- Conversation thuộc **chuỗi nhiều thành viên** (`conversation_threads`, id root hoặc thành viên đều được): dùng `before_at` (ISO 8601, mốc thời gian của bước cũ nhất đang có; RFC 3339 hoặc `YYYY-MM-DDTHH:MM:SS[.f]` coi là UTC). Không có `before_at` thì trả trang mới nhất. `before_step` bị bỏ qua vì chỉ số bước của các thành viên nằm trong các transcript khác nhau. Trả các bước của **mọi thành viên** gộp theo thời gian; bước cùng mốc thời gian nằm ngọn trang không bị cắt đôi. `totalSteps` là tổng của mọi thành viên.
+
+Trả `SessionStepsPageResponse`:
 
 ```json
 {
@@ -811,10 +816,11 @@ MCP (`muop-agent-server mcp`, stdio) là lớp bọc các route này cho Claude 
 
 Cấu hình trong Cài đặt → Zalo Bot. Token và secret lưu trong `app_settings` (SQLite, file 0600). Tài liệu Zalo: `https://docs.zaloplatforms.com/docs/BOT/webhook`.
 
-- `GET /api/zalobot/state` → `{ok, error, hasToken, tokenHint, url, model, secret, webhookEndpoint, registeredUrl, verification, workspaceRoot, groups:[{chatId, folderPath, conversationId, selectedUserId, users:[{userId, displayName, messageCount, lastSeen}]}]}`. Token không trả ra, chỉ có 4 ký tự cuối.
+- `GET /api/zalobot/state` → `{ok, error, hasToken, tokenHint, url, model, secret, webhookEndpoint, registeredUrl, verification, workspaceRoot, users:[{userId, displayName, messageCount, lastSeen, allowed}], groups:[{chatId, folderPath, conversationId}]}. `users` là danh sách phẳng khử trùng theo id (chat riêng có cùng id với tin nhắn của người đó), không lồng theo chat. `bot` là `{id, displayName, accountName}` lấy từ `getMe` lần làm mới gần nhất, hoặc `null` khi chưa có. `GET` không gọi Zalo. Token không trả ra, chỉ có 4 ký tự cuối.
 - `POST /api/zalobot/config` `{token, url, model}`: token rỗng = giữ token đã lưu. URL phải `https://`. Model rỗng = `claude-cli:claude-sonnet-5-5`.
+- `POST /api/zalobot/bot/refresh` (không có body): gọi `getMe` (`https://bot-api.zaloplatforms.com/bot<TOKEN>/getMe`) bằng token đã lưu, lưu `bot`. Thành công trả state với `ok: true`. Token sai hoặc Zalo lỗi trả 400/502 kèm `ok: false`, `error`. Lưu token mới sẽ xóa `bot` cũ.
 - `POST /api/zalobot/webhook/set` `{url, secret}`: gọi `setWebhook` tới `<url>/api/zalobot/webhook` với `secret_token` (8..256 ký tự). URL và secret chỉ được lưu khi Zalo nhận yêu cầu.
-- `POST /api/zalobot/select` `{chatId, userId}`: chọn user nhận prompt của nhóm; `userId` rỗng = bỏ chọn. User phải đã gửi tin trong nhóm.
+- `POST /api/zalobot/users/allow` `{userId, allowed}`: bật/tắt quyền tương tác của người dùng Zalo (áp dụng cho mọi chat riêng của họ, lưu ở `zalo_user_permissions`). Chỉ người đã nhắn tin mới có dòng để bật (`404` nếu chưa). Thay cho `/api/zalobot/select` cũ (đã bỏ).
 - `POST /api/zalobot/webhook`: endpoint Zalo gọi. Sai header `X-Bot-Api-Secret-Token` → 403 `{message: "Unauthorized"}`; đúng → 200 `{message: "Success"}` ngay, xử lý ở nền.
 
 Lệnh trong chat riêng (không chạy lượt chat):
@@ -860,7 +866,8 @@ Bàn giao tạo một **chuỗi** trên bảng `conversation_threads(conversatio
 - **Dựng chuỗi cũ**: khi bảng `conversation_threads` còn trống, lúc khởi động (`chat::thread::backfill`) các cặp `local_handoffs` được gom thành chuỗi. Root là conversation tạo sớm nhất; thành viên đang hoạt động theo liên kết gần nhất.
 
 Giới hạn:
-- Phân trang lịch sử (`/api/session/steps`, `before_step`) và chia sẻ (`/api/session/share`) vẫn chỉ đọc steps của root; lịch sử của thành viên không tải thêm khi cuộn lên. Chi tiết gộp chỉ có phần đuôi của mỗi thành viên (150 bước).
+- Phân trang lịch sử của chuỗi dùng `before_at` (xem mục `/api/session/steps`) và đọc đủ lịch sử của mọi thành viên. Chi tiết (`GET /api/session`) vẫn chỉ gộp phần đuôi của mỗi thành viên (khoảng 100–150 bước); phần cũ hơn được tải khi cuộn lên.
+- Chia sẻ (`/api/session/share`) vẫn chỉ đọc steps của root, chưa gộp thành viên.
 - Hàng đợi tin nhắn (`steer`/`followUp`) và tin của máy phụ chưa đi qua chuỗi.
 - Tệp thay đổi, token và lanes của root chỉ tính theo root, không cộng thành viên.
 
@@ -869,3 +876,37 @@ Giới hạn:
 - Server là nguồn dữ liệu duy nhất cho client. Client không đọc file hệ thống trực tiếp.
 - Các endpoint đọc transcript Claude và agy dùng `spawn_blocking` để không chặn event loop.
 - Danh sách route được khai báo trong `server/src/api/mod.rs`. Kiểm tra lại file này khi thêm route.
+
+
+## 24. Telegram Bot (webhook chat riêng)
+
+Cấu hình trong Cài đặt → Telegram Bot. Token và secret lưu trong `app_settings` (SQLite, file 0600). Tài liệu Telegram: `https://core.telegram.org/bots/api` (setWebhook, Update/Message, sendMessage với `parse_mode: HTML`).
+
+- `GET /api/telegram/state` → `{ok, error, hasToken, tokenHint, bot:{id, firstName, username}|null, url, model, secret, webhookEndpoint, registeredUrl, verification, workspaceRoot, users:[{userId, username, displayName, allowed, messageCount, lastSeen, conversationId, projectDir}]}`. Token không trả ra, chỉ có 4 ký tự cuối.
+- `POST /api/telegram/config` `{token, url, model}`: token rỗng = giữ token đã lưu. URL phải `https://`. Model rỗng = `claude-cli:claude-sonnet-5-5`.
+- `POST /api/telegram/bot/refresh` (không có body): gọi `getMe` bằng BOT_TOKEN đã lưu và lưu `bot` (`id`, `first_name`, `username`). `GET /api/telegram/state` trả `bot` từ cache, không gọi Telegram. Lưu token mới xóa `bot` cũ. Token sai hoặc Telegram lỗi trả 400/502 kèm `ok: false`, `error`.
+- `POST /api/telegram/webhook/set` `{url, secret}`: gọi `getMe` (lưu `bot`), `setWebhook` tới `<url>/api/telegram/webhook` với `secret_token` (1..256 ký tự, chỉ `A-Z a-z 0-9 _ -`, `allowed_updates: ["message", "callback_query"]`), rồi `getWebhookInfo` để kiểm tra. URL và secret chỉ được lưu khi Telegram nhận yêu cầu; `verification.ok` là `false` nếu Telegram báo lỗi gọi webhook (`hint` chứa lỗi gần nhất).
+- `POST /api/telegram/users/allow` `{userId, allowed}`: bật hoặc tắt quyền tương tác của người dùng. Chỉ người đã nhắn tin với bot mới có dòng để bật (`404` nếu chưa). Đây là điều khiển duy nhất quyết định ai có prompt được chạy.
+- `GET /api/telegram/events?limit=` → sự kiện webhook gần đây kèm kết quả xử lý (để gỡ lỗi).
+- `POST /api/telegram/webhook`: endpoint Telegram gọi. Sai header `X-Telegram-Bot-Api-Secret-Token` → 403; đúng → 200 `{ok: true}` ngay, xử lý ở nền.
+
+Quy tắc xử lý:
+- Chỉ chat riêng (`chat.type == "private"`). Tin nhóm, supergroup, channel bị bỏ qua hoàn toàn (không ghi người dùng, không chạy lượt). Tin từ bot và cập nhật không phải `message` cũng bị bỏ qua.
+- Mọi người nhắn tin đều được ghi vào `telegram_users` (đếm tin, tên). Người chưa được cho phép không nhận phản hồi nào (giống Zalo Bot); admin bật quyền trong UI.
+- Mỗi người được phép có trạng thái riêng: `conversation_id`, `project_dir`, danh sách `/dir`, `/l`, `/m`, trang hiện tại. Chưa chọn project thì làm việc trong `TelegramBot_<id>` của thư mục project đã chọn trên máy chủ.
+- Lệnh (cùng cú pháp với Zalo Bot, xem mục 22): `/dir` (`/d`), `/s` (`/select`), `/l` (`/list`), `/m` (`/model`), `/new`, `/next` (`/n`), `/prev` (`/p`), `/help` (`/h`). `/start` (lệnh đầu tiên Telegram gửi) hiện trợ giúp như `/help`. Hàm chọn theo số/tên và danh sách model dùng chung với Zalo Bot.
+- Lượt chat dùng `handoff::send_routed` như Zalo, nên đổi provider trong lệnh `/s` vẫn đi qua chuỗi conversation. Lượt chờ tác vụ nền không gửi câu trả lời trung gian; kết quả cuối được gửi khi tác vụ xong (xem mục 8.18 trong `AGENTS.md`).
+- Khi chat đang bận, tin mới bị từ chối bằng thông báo "đang xử lý tin trước", và lệnh đổi conversation/project cũng bị chặn.
+- Kết quả gửi bằng `sendMessage` với `parse_mode: HTML`. Tập thẻ dùng: `b`, `i`, `s`, `code`, `pre`, `blockquote`; chỉ escape `& < >`. Markdown của agent được đổi sang các thẻ này. Khối code không bị cắt đôi giữa hai tin; tin dài được tách theo đơn vị (dòng hoặc khối) để không vượt 4096 ký tự.
+- Mỗi câu trả lời có dạng `[Tên Project]` / nội dung / `@Tên model - Mức suy nghĩ` (dòng cuối nghiêng).
+- **Nút bấm (inline keyboard)**: `/dir`, `/l`, `/m` và danh sách mức suy nghĩ hiện mỗi mục là một nút, có hàng `◀️ Trước | n/N | Sau ▶️` khi nhiều hơn 10 mục, và hàng menu (`📂 Project (<project>)`, `💬 Trò chuyện (<cuộc trò chuyện>)`, `🤖 Model (<model>)`, `🆕 Mới`, `🏠 Home` về `/h`; mục trong ngoặc rút gọn tối đa 10 ký tự). Menu nằm dưới `/h` và các tin danh sách (câu trả lời của agent không kèm nút). Tin danh sách chỉ ghi tiêu đề (`📂 Danh sách project`), các mục nằm trong nút bấm. Bấm nút gửi `callback_query` (`callback_data` ≤ 64 byte): `go:<dir|list|model|new|help>` là menu của tin danh sách hoặc `/h`; `nw:<...>` là menu của câu trả lời cũ (trước khi bỏ menu khỏi câu trả lời), vẫn được xử lý; `s:<kind>:<số>` và `pg:<kind>:<n|p>` chọn mục hoặc đổi trang. **Quy tắc sửa tại chỗ (2026-12-19)**: nút `go:`, `s:`, `pg:` chỉ SỬA tin chứa nút bằng `editMessageText` khi tin đó là tin bot gửi gần nhất của chat (`telegram_users.last_bot_message_id`, ghi ở mọi `sendMessage` của bot). Nếu sau tin menu đã có tin bot khác (ví dụ câu trả lời của agent), bấm nút sẽ GỬI tin mới ở cuối chat (tin menu cũ vẫn còn nguyên); tin mới này trở thành tin gần nhất, nên bấm tiếp trên nó sẽ sửa tại chỗ. Tin người dùng gửi không tính là tin bot. Server luôn gọi `answerCallbackQuery` để tắt vòng quay. Nút của danh sách cũ (`kind` khác `last_list_kind`) bị từ chối kèm thông báo "Danh sách đã cũ". Người chưa được cho phép bấm nút không có phản hồi. Lệnh gõ tay vẫn dùng được. **Webhook đã đăng ký trước đây chỉ nhận `message`: bấm "Đặt webhook" lại trong Cài đặt → Telegram Bot để Telegram gửi `callback_query`.**
+- Lượt bị gián đoạn khi server khởi động lại được nhận lại qua `telegram_pending_replies` và gửi kết quả vào đúng chat, giống Zalo.
+- Gửi "đang nhập" (`sendChatAction` với `typing`) một lần khi nhận prompt.
+
+**Tin "Đang xử lý…" (2026-12-19, `telegram/progress.rs`)**: khi lượt được nhận, server gửi NGAY tin "⏳ Đang xử lý… (cập nhật HH:MM)" (nếu gửi lỗi do mạng thì thử lại mỗi 5 giây cho đến khi được) và ghi `message_id` vào `telegram_pending_replies.placeholder_message_id`. Cứ mỗi 60 giây, nếu lượt còn chạy, tin đó được `editMessageText` thành 3000 ký tự cuối của văn bản đang stream (`active_streams` theo chuỗi), dòng "⏳ Đang xử lý… (cập nhật HH:MM)" nằm CUỐI tin. Khi lượt kết thúc, tin được sửa thành câu trả lời (phần đầu), các phần còn lại gửi tin mới; **không kèm nút bấm**. Lượt bị dừng sửa thành "⏹ Đã dừng lượt xử lý."; lỗi sửa thành thông báo lỗi. Cập nhật và kết quả cuối dùng cùng một khóa nên không ghi đè nhau. Sửa tin tạm lỗi thì gửi kết quả như tin mới.
+
+**Ảnh đính kèm (2026-12-19)**: tin riêng có `photo` (lấy phần tử cuối, kích thước lớn nhất) hoặc `document` có MIME `image/*` được tải qua `getFile` và `GET https://api.telegram.org/file/bot<TOKEN>/<file_path>` (tối đa 20 MB, kiểm `file_size` trước khi tải), rồi gửi vào lượt chat như ảnh đính kèm. Chữ của tin là `caption`; không có chữ thì server dùng câu mặc định "Hãy mô tả các ảnh đính kèm.". Sticker, video và tệp không phải ảnh không được xử lý (chỉ ghi nhận người dùng). Tải ảnh lỗi thì báo lỗi vào chat và không chạy lượt.
+
+**Câu hỏi của AI (2026-12-19, `telegram/question.rs`)**: khi Claude gọi AskUserQuestion (`claude_channel::set_pending` → `question::on_claude_asked`) hoặc agy kết thúc lượt bằng ASK_QUESTION (`chat/finish.rs` → `question::open`), server đóng tin stream hiện tại (giữ phần đã stream, thêm dòng "⏸ Đang chờ bạn trả lời câu hỏi bên dưới.") rồi gửi tin câu hỏi MỚI có nút đáp án (`callback_data` `aq:<id>:<câu>:<đáp án>`, tối đa 8 đáp án mỗi câu, nhãn tối đa 40 ký tự). Người dùng bấm nút hoặc gõ đáp án: với nhiều câu thì mỗi dòng `- <câu hỏi>: <đáp án>`, với một câu thì cả tin là đáp án. Khi đủ đáp án, tin câu hỏi thành "✅ Đã trả lời" và không còn nút. Claude nhận đáp án theo định dạng `Trả lời câu hỏi:` ngay trong lượt đang chạy, rồi mở tin stream MỚI cho phần tiếp theo. agy: đáp án là lượt mới trong cùng conversation, tin stream của lượt đó là tin tiếp theo. Chỉ có một câu hỏi mở cho mỗi chat (bảng `telegram_questions`). Tin văn bản khi đang có câu hỏi mà không khớp đáp án thì bot nhắc trả lời. Hạn chế: chỉ chọn một đáp án cho mỗi câu; ảnh gửi khi đang có câu hỏi không được coi là đáp án; phần văn bản đóng đoạn lấy từ bản stream gần nhất (có thể cũ tới 60 giây vì tin stream cập nhật mỗi phút); chưa kiểm chứng việc trả lời sau khi server khởi động lại.
+
+Chưa làm: lệnh `setMyCommands` (menu lệnh của Telegram); xử lý ảnh, sticker và tệp (chỉ ghi người dùng); chat nhóm.

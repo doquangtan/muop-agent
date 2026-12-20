@@ -66,6 +66,8 @@ pub(super) fn make_step(
 ) -> AgentStep {
     let (vi_title, vi_detail) = if step_type == "USER_INPUT" {
         ("Yêu cầu của người dùng", "")
+    } else if step_type == "SYSTEM_MESSAGE" {
+        ("Thông báo hệ thống", "")
     } else {
         ("Phản hồi của Claude Code", "")
     };
@@ -86,6 +88,7 @@ pub(super) fn make_step(
         vietnamese_title: vi_title.to_string(),
         vietnamese_detail: vi_detail.to_string(),
         model: String::new(),
+        provider: String::new(),
         image_count: 0,
         image_urls: Vec::new(),
     }

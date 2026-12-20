@@ -63,7 +63,17 @@ pub(super) fn get_single_session_inner(
         .get(target_id)
         .map(|st| st.is_running)
         .unwrap_or(false);
-    let is_actually_running = is_stream_running || live_agy_cids.contains(target_id);
+    // Khi conversation tự thức dậy trên hub (ví dụ nhận báo cáo từ subagent sau khi lượt trước đóng)
+    // hoặc sau khi server khởi động lại, hỏi nhanh hub đang chạy để không gắn nhầm `interrupted`.
+    let hub_running =
+        if !is_stream_running && !live_agy_cids.contains(target_id) && parsed.status == "running" {
+            crate::agy_account::chat_hub_running()
+                .and_then(|c| crate::chat::agy_cascade_busy(&c, target_id, Duration::from_secs(2)))
+                .unwrap_or(false)
+        } else {
+            false
+        };
+    let is_actually_running = is_stream_running || live_agy_cids.contains(target_id) || hub_running;
     let (status, is_interrupted, interrupted_reason) = if is_actually_running {
         ("running".to_string(), false, None)
     } else if parsed.status == "running"
@@ -141,6 +151,7 @@ pub(super) fn get_single_session_inner(
                     vietnamese_title: "Tiến trình Agent bị gián đoạn".to_string(),
                     vietnamese_detail: "Tiến trình xử lý của Agent đã bị ngắt do server restart hoặc dừng đột ngột. Bạn có thể tiếp tục bằng cách gửi tin nhắn tiếp theo.".to_string(),
                     model: String::new(),
+                    provider: String::new(),
                     image_count: 0,
                     image_urls: Vec::new(),
                 });
@@ -192,6 +203,7 @@ pub(super) fn get_single_session_inner(
         context_model: agy_ctx.model,
         selected_model: String::new(),
         pinned: false,
+        merged_members: Vec::new(),
     })
 }
 

@@ -123,6 +123,8 @@ class ChatTurnStreamState {
     this.verificationUrl = '',
     this.permissionRequest,
     this.backgroundTasks = const [],
+    this.provider = '',
+    this.model = '',
   });
 
   /// Yêu cầu quyền dùng tool đang chờ người dùng (`null` khi không có)
@@ -152,6 +154,12 @@ class ChatTurnStreamState {
   /// URL xác minh tài khoản Google khi agy báo `VALIDATION_REQUIRED` (Verification Required)
   final String verificationUrl;
 
+  /// Provider đang xử lý lượt (`claude-cli`, `agy`, `peer:claude-cli`, `peer:agy`)
+  final String provider;
+
+  /// Model đang xử lý lượt
+  final String model;
+
   bool get needsVerification =>
       verificationUrl.isNotEmpty || activeStepType == 'verification_required';
 
@@ -171,6 +179,8 @@ class ChatTurnStreamState {
     PermissionRequest? permissionRequest,
     bool clearPermissionRequest = false,
     List<BackgroundTask>? backgroundTasks,
+    String? provider,
+    String? model,
   }) {
     return ChatTurnStreamState(
       conversationId: conversationId ?? this.conversationId,
@@ -189,6 +199,8 @@ class ChatTurnStreamState {
           ? null
           : (permissionRequest ?? this.permissionRequest),
       backgroundTasks: backgroundTasks ?? this.backgroundTasks,
+      provider: provider ?? this.provider,
+      model: model ?? this.model,
     );
   }
 
@@ -207,6 +219,8 @@ class ChatTurnStreamState {
         'verificationUrl': verificationUrl,
     'permissionRequest': permissionRequest?.toJson(),
     'backgroundTasks': backgroundTasks.map((t) => t.toJson()).toList(),
+    if (provider.isNotEmpty) 'provider': provider,
+    if (model.isNotEmpty) 'model': model,
       };
 
   factory ChatTurnStreamState.fromJson(Map<String, dynamic> json) {
@@ -237,6 +251,8 @@ class ChatTurnStreamState {
                 )
                 .toList()
           : const [],
+      provider: '${json['provider'] ?? ''}',
+      model: '${json['model'] ?? ''}',
     );
   }
 }

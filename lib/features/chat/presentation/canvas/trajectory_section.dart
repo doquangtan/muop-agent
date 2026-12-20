@@ -1,30 +1,25 @@
 part of '../chat_canvas_view.dart';
 
-/// Khối hiển thị tiến trình suy luận & gọi công cụ thu gọn kiểu Antigravity
-class _AntigravityTrajectorySection extends StatefulWidget {
-  const _AntigravityTrajectorySection({
-    required this.steps,
-    required this.thoughtCount,
-    required this.toolCount,
+/// Danh sách actions của một lượt AI: mọi tương tác của model (suy nghĩ, nội dung, tool call,
+/// thông báo hệ thống), thu gọn được
+class _TurnActionsSection extends StatefulWidget {
+  const _TurnActionsSection({
+    required this.actions,
     required this.initiallyExpanded,
     required this.onTapStep,
     required this.onDownloadFile,
   });
 
-  final List<AgentStep> steps;
-  final int thoughtCount;
-  final int toolCount;
+  final List<TurnAction> actions;
   final bool initiallyExpanded;
   final ValueChanged<AgentStep> onTapStep;
   final ValueChanged<String> onDownloadFile;
 
   @override
-  State<_AntigravityTrajectorySection> createState() =>
-      _AntigravityTrajectorySectionState();
+  State<_TurnActionsSection> createState() => _TurnActionsSectionState();
 }
 
-class _AntigravityTrajectorySectionState
-    extends State<_AntigravityTrajectorySection> {
+class _TurnActionsSectionState extends State<_TurnActionsSection> {
   late bool _expanded;
 
   @override
@@ -37,16 +32,6 @@ class _AntigravityTrajectorySectionState
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
-
-    final summaryParts = <String>[];
-    if (widget.thoughtCount > 0) {
-      summaryParts.add('Thought (${widget.thoughtCount})');
-    }
-    if (widget.toolCount > 0) {
-      summaryParts.add(
-        '${widget.toolCount} tool ${widget.toolCount == 1 ? "action" : "actions"}',
-      );
-    }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -75,7 +60,7 @@ class _AntigravityTrajectorySectionState
                 const SizedBox(width: 6),
                 Flexible(
                   child: Text(
-                    summaryParts.join(' • '),
+                    turnActionsLabel(widget.actions.length),
                     style: textTheme.labelMedium?.copyWith(
                       color: colorScheme.onSurfaceVariant,
                       fontWeight: FontWeight.w600,
@@ -98,45 +83,95 @@ class _AntigravityTrajectorySectionState
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                for (final step in widget.steps) ...[
-                  if (step.thinking.trim().isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 6),
-                      child: InkWell(
-                        borderRadius: BorderRadius.circular(6),
-                        onTap: () => widget.onTapStep(step),
-                        child: Text(
-                          step.thinking.trim(),
-                          maxLines: 3,
-                          overflow: TextOverflow.ellipsis,
-                          style: textTheme.bodySmall?.copyWith(
-                            color: colorScheme.onSurfaceVariant,
-                            fontStyle: FontStyle.italic,
-                            height: 1.4,
-                          ),
-                        ),
-                      ),
+                for (final action in widget.actions)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: InkWell(
+                      key: ValueKey('turn-action-${action.step.stepIndex}-'
+                          '${action.kind.name}-${action.toolCall?.name ?? ''}'),
+                      borderRadius: BorderRadius.circular(6),
+                      onTap: () => widget.onTapStep(action.step),
+                      child: _buildAction(context, action, colorScheme, textTheme),
                     ),
-                  for (final tc in step.toolCalls)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 5),
-                      child: InkWell(
-                        borderRadius: BorderRadius.circular(6),
-                        onTap: () => widget.onTapStep(step),
-                        child: _buildToolActionRow(
-                          context,
-                          tc,
-                          colorScheme,
-                          textTheme,
-                        ),
-                      ),
-                    ),
-                ],
+                  ),
               ],
             ),
           ),
       ],
     );
+  }
+
+  Widget _buildAction(
+    BuildContext context,
+    TurnAction action,
+    ColorScheme colorScheme,
+    TextTheme textTheme,
+  ) {
+    switch (action.kind) {
+      case TurnActionKind.tool:
+        return _buildToolActionRow(
+          context,
+          action.toolCall!,
+          colorScheme,
+          textTheme,
+        );
+      case TurnActionKind.thinking:
+        return Text(
+          action.step.thinking.trim(),
+          maxLines: 3,
+          overflow: TextOverflow.ellipsis,
+          style: textTheme.bodySmall?.copyWith(
+            color: colorScheme.onSurfaceVariant,
+            fontStyle: FontStyle.italic,
+            height: 1.4,
+          ),
+        );
+      case TurnActionKind.text:
+        return Text(
+          action.step.content.trim(),
+          maxLines: 3,
+          overflow: TextOverflow.ellipsis,
+          style: textTheme.bodySmall?.copyWith(
+            color: colorScheme.onSurface,
+            height: 1.4,
+          ),
+        );
+      case TurnActionKind.system:
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(Icons.hub_rounded, size: 14, color: colorScheme.tertiary),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                action.step.content.trim(),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: textTheme.bodySmall?.copyWith(
+                  color: colorScheme.onSurfaceVariant,
+                  height: 1.4,
+                ),
+              ),
+            ),
+          ],
+        );
+      case TurnActionKind.other:
+        return Row(
+          children: [
+            Icon(action.step.icon, size: 14, color: colorScheme.onSurfaceVariant),
+            const SizedBox(width: 6),
+            Flexible(
+              child: Text(
+                action.step.vietnameseTitle,
+                overflow: TextOverflow.ellipsis,
+                style: textTheme.bodySmall?.copyWith(
+                  color: colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+          ],
+        );
+    }
   }
 
   Widget _buildToolActionRow(

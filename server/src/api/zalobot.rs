@@ -2,8 +2,9 @@
 //!
 //! - `GET  /api/zalobot/state`        → trạng thái (token chỉ trả 4 ký tự cuối, nhóm, danh sách user)
 //! - `POST /api/zalobot/config`       → lưu BOT_TOKEN (để trống = giữ nguyên), URL, model
+//! - `POST /api/zalobot/bot/refresh`  → `getMe` bằng BOT_TOKEN đã lưu, lưu tên bot để hiện trong màn hình
 //! - `POST /api/zalobot/webhook/set`  → `setWebhook` tới `<URL>/api/zalobot/webhook` với secret
-//! - `POST /api/zalobot/select`       → chọn user nhận xử lý prompt trong nhóm (rỗng = bỏ chọn)
+//! - `POST /api/zalobot/users/allow`  → bật/tắt quyền tương tác của một người dùng (mọi chat của họ)
 //! - `POST /api/zalobot/webhook`      → Zalo gọi tới đây (xác thực bằng `X-Bot-Api-Secret-Token`)
 //!
 //! Lỗi nghiệp vụ trả HTTP 400/502 kèm `ok: false` và `error` tiếng Việt, cùng trạng thái hiện tại.
@@ -42,11 +43,11 @@ pub struct ZaloSetWebhookRequest {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ZaloSelectRequest {
-    #[serde(default)]
-    pub chat_id: String,
+pub struct ZaloAllowRequest {
     #[serde(default)]
     pub user_id: String,
+    #[serde(default)]
+    pub allowed: bool,
 }
 
 /// Chạy việc đồng bộ (DB, curl) trên luồng blocking; lỗi join trả `None`
@@ -96,6 +97,44 @@ pub async fn handle_zalobot_config(Json(req): Json<ZaloConfigRequest>) -> impl I
             StatusCode::BAD_REQUEST,
             zalobot_state_blocking(false, e).await,
         ),
+        None => reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            zalobot_state_blocking(false, "Lỗi nội bộ").await,
+        ),
+    }
+}
+
+/// `POST /api/zalobot/bot/refresh`: gọi `getMe` bằng BOT_TOKEN đã lưu rồi lưu thông tin bot.
+/// Lỗi (token sai, mạng) trả 400/502 kèm `ok: false`; thông tin cũ vẫn giữ nếu token chưa đổi.
+pub async fn handle_zalobot_bot_refresh() -> impl IntoResponse {
+    let outcome = run(move || -> Result<(), (StatusCode, String)> {
+        let cfg = zalobot::load_config();
+        if cfg.token.is_empty() {
+            return Err((StatusCode::BAD_REQUEST, "Chưa nhập BOT_TOKEN".to_string()));
+        }
+        let resp = bot_api::get_me(&cfg.token).map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+        if let Some(err) = bot_api::api_error(&resp) {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("Zalo từ chối BOT_TOKEN: {err}"),
+            ));
+        }
+        let info = zalobot::parse_bot_info(&resp).ok_or((
+            StatusCode::BAD_GATEWAY,
+            "Zalo không trả thông tin bot".to_string(),
+        ))?;
+        if !zalobot::save_bot_info(Some(&info)) {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Không lưu được thông tin bot".to_string(),
+            ));
+        }
+        Ok(())
+    })
+    .await;
+    match outcome {
+        Some(Ok(())) => reply(StatusCode::OK, zalobot_state_blocking(true, "").await),
+        Some(Err((status, e))) => reply(status, zalobot_state_blocking(false, e).await),
         None => reply(
             StatusCode::INTERNAL_SERVER_ERROR,
             zalobot_state_blocking(false, "Lỗi nội bộ").await,
@@ -167,31 +206,24 @@ pub async fn handle_zalobot_set_webhook(
     }
 }
 
-/// `POST /api/zalobot/select`: chọn user của nhóm để nhận xử lý prompt
-pub async fn handle_zalobot_select(
+/// `POST /api/zalobot/users/allow`: bật hoặc tắt quyền tương tác của một người dùng Zalo
+pub async fn handle_zalobot_allow(
     State(state): State<AppState>,
-    Json(req): Json<ZaloSelectRequest>,
+    Json(req): Json<ZaloAllowRequest>,
 ) -> impl IntoResponse {
-    let chat_id = req.chat_id.trim().to_string();
     let user_id = req.user_id.trim().to_string();
+    let allowed = req.allowed;
     let outcome = run(move || -> Result<(), (StatusCode, String)> {
-        if store::zalo_group_get(&chat_id).is_none() {
-            return Err((StatusCode::NOT_FOUND, "Không tìm thấy nhóm".to_string()));
-        }
-        if !user_id.is_empty()
-            && !store::zalo_group_users(&chat_id)
-                .iter()
-                .any(|u| u.user_id == user_id)
-        {
+        if !store::zalo_user_known(&user_id) {
             return Err((
-                StatusCode::BAD_REQUEST,
-                "User này chưa gửi tin trong nhóm".to_string(),
+                StatusCode::NOT_FOUND,
+                "Người dùng này chưa nhắn tin với bot".to_string(),
             ));
         }
-        if !store::zalo_group_set_selected(&chat_id, &user_id) {
+        if !store::zalo_user_set_allowed(&user_id, allowed) {
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "Không lưu được lựa chọn".to_string(),
+                "Không lưu được quyền của người dùng".to_string(),
             ));
         }
         Ok(())

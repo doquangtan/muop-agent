@@ -122,6 +122,7 @@ class AgentStep {
     required this.vietnameseTitle,
     required this.vietnameseDetail,
     this.model = '',
+    this.provider = '',
     this.imageCount = 0,
     this.imageUrls = const [],
   });
@@ -144,6 +145,9 @@ class AgentStep {
 
   /// Model thực tế đã trả lời (vd. `claude-haiku-5-5`), rỗng nếu không xác định
   final String model;
+
+  /// Provider đã trả lời (`claude-cli`, `agy`, `peer:claude-cli`, `peer:agy`), rỗng nếu không rõ
+  final String provider;
 
   /// Số ảnh đính kèm trong tin nhắn của người dùng (chỉ có với `USER_INPUT`)
   final int imageCount;
@@ -168,6 +172,7 @@ class AgentStep {
         'vietnameseTitle': vietnameseTitle,
         'vietnameseDetail': vietnameseDetail,
         'model': model,
+        if (provider.isNotEmpty) 'provider': provider,
         'imageCount': imageCount,
         'imageUrls': imageUrls,
       };
@@ -202,6 +207,7 @@ class AgentStep {
       vietnameseTitle: '${json['vietnameseTitle'] ?? ''}',
       vietnameseDetail: '${json['vietnameseDetail'] ?? ''}',
       model: '${json['model'] ?? ''}',
+      provider: '${json['provider'] ?? ''}',
       imageCount: (json['imageCount'] as num?)?.toInt() ?? 0,
       imageUrls:
           (json['imageUrls'] as List?)?.map((e) => '$e').toList() ?? const [],
@@ -451,6 +457,92 @@ class CommandExecutionRecord {
   }
 }
 
+/// Tóm tắt một conversation thành viên trong cuộc hội thoại ghép (bàn giao giữa các provider hoặc
+/// tiếp nối máy phụ), dùng để vẽ các nút gốc song song trên sơ đồ Agent map cùng cây sub-agent của nó.
+class MergedMemberSummary {
+  const MergedMemberSummary({
+    required this.id,
+    this.label = '',
+    this.source = 'agy',
+    this.status = AgentStatus.completed,
+    this.contextModel = '',
+    this.contextTokens = 0,
+    this.selectedModel = '',
+    this.steps = const [],
+    this.filesTouched = const [],
+  });
+
+  final String id;
+  final String label;
+  final String source;
+  final AgentStatus status;
+  final String contextModel;
+  final int contextTokens;
+  final String selectedModel;
+  final List<AgentStep> steps;
+  final List<String> filesTouched;
+
+  MergedMemberSummary copyWith({
+    String? id,
+    String? label,
+    String? source,
+    AgentStatus? status,
+    String? contextModel,
+    int? contextTokens,
+    String? selectedModel,
+    List<AgentStep>? steps,
+    List<String>? filesTouched,
+  }) {
+    return MergedMemberSummary(
+      id: id ?? this.id,
+      label: label ?? this.label,
+      source: source ?? this.source,
+      status: status ?? this.status,
+      contextModel: contextModel ?? this.contextModel,
+      contextTokens: contextTokens ?? this.contextTokens,
+      selectedModel: selectedModel ?? this.selectedModel,
+      steps: steps ?? this.steps,
+      filesTouched: filesTouched ?? this.filesTouched,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'label': label,
+    'source': source,
+    'status': status.name,
+    'contextModel': contextModel,
+    'contextTokens': contextTokens,
+    'selectedModel': selectedModel,
+    'steps': steps.map((e) => e.toJson()).toList(),
+    'filesTouched': filesTouched,
+  };
+
+  factory MergedMemberSummary.fromJson(Map<String, dynamic> json) {
+    final steps = <AgentStep>[];
+    if (json['steps'] is List) {
+      for (final item in json['steps'] as List) {
+        if (item is Map) {
+          steps.add(AgentStep.fromJson(Map<String, dynamic>.from(item)));
+        }
+      }
+    }
+    return MergedMemberSummary(
+      id: '${json['id'] ?? ''}',
+      label: '${json['label'] ?? ''}',
+      source: '${json['source'] ?? 'agy'}',
+      status: AgentStatus.fromName(json['status'] as String?),
+      contextModel: '${json['contextModel'] ?? ''}',
+      contextTokens: (json['contextTokens'] as num?)?.toInt() ?? 0,
+      selectedModel: '${json['selectedModel'] ?? ''}',
+      steps: steps,
+      filesTouched:
+          (json['filesTouched'] as List?)?.map((e) => '$e').toList() ??
+          const [],
+    );
+  }
+}
+
 class ConversationSession {
   const ConversationSession({
     required this.id,
@@ -482,6 +574,7 @@ class ConversationSession {
     this.selectedModel = '',
     this.lanesLoaded = false,
     this.pinned = false,
+    this.mergedMembers = const [],
   });
 
   final String id;
@@ -525,6 +618,10 @@ class ConversationSession {
   /// Conversation được ghim trong project. Trạng thái nằm trên máy chủ, mọi client thấy cùng một giá trị.
   final bool pinned;
 
+  /// Các conversation thành viên khi đây là conversation ghép (thread bàn giao / bridge continuation).
+  /// Có từ 2 phần tử trở lên thì Agent map vẽ song song mỗi thành viên một nút gốc.
+  final List<MergedMemberSummary> mergedMembers;
+
   int get subagentCount => subagentLanes.length;
 
   ConversationSession copyWith({
@@ -557,6 +654,7 @@ class ConversationSession {
     String? contextModel,
     String? selectedModel,
     bool? pinned,
+    List<MergedMemberSummary>? mergedMembers,
   }) {
     return ConversationSession(
       id: id ?? this.id,
@@ -588,6 +686,7 @@ class ConversationSession {
       contextModel: contextModel ?? this.contextModel,
       selectedModel: selectedModel ?? this.selectedModel,
       pinned: pinned ?? this.pinned,
+      mergedMembers: mergedMembers ?? this.mergedMembers,
     );
   }
 
@@ -621,6 +720,8 @@ class ConversationSession {
         'contextModel': contextModel,
         'selectedModel': selectedModel,
         'pinned': pinned,
+        if (mergedMembers.isNotEmpty)
+          'mergedMembers': mergedMembers.map((e) => e.toJson()).toList(),
       };
 
   factory ConversationSession.fromJson(Map<String, dynamic> json) {
@@ -725,6 +826,16 @@ class ConversationSession {
       contextModel: '${json['contextModel'] ?? ''}',
       selectedModel: '${json['selectedModel'] ?? ''}',
       pinned: json['pinned'] == true,
+      mergedMembers: (json['mergedMembers'] is List)
+          ? (json['mergedMembers'] as List)
+                .whereType<Map>()
+                .map(
+                  (e) => MergedMemberSummary.fromJson(
+                    Map<String, dynamic>.from(e),
+                  ),
+                )
+                .toList()
+          : const [],
     );
   }
 }

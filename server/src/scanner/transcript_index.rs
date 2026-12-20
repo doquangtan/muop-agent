@@ -576,6 +576,7 @@ pub(super) fn tail_steps(id: &str, n: usize, file_modified: DateTime<Utc>) -> Ve
                 .filter(|m| !m.is_empty())
                 .map(String::from)
                 .unwrap_or_else(|| agy_turn_model_at(&agy_turns, step_time));
+            step.provider = "agy".to_string();
         }
         out.push(step);
     }
@@ -645,6 +646,7 @@ mod agy_tool_result_tests {
             vietnamese_title: String::new(),
             vietnamese_detail: String::new(),
             model: String::new(),
+            provider: String::new(),
             image_count: 0,
             image_urls: Vec::new(),
         }

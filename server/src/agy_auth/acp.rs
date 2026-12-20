@@ -288,12 +288,34 @@ pub(crate) fn hub_chat_models(v: &Value) -> Vec<(String, String)> {
             (id.clone(), name)
         })
         .collect();
-    out.sort_by(|a, b| {
-        model_version_key(&b.0)
-            .cmp(&model_version_key(&a.0))
+    sort_agy_models(&mut out);
+    out
+}
+
+/// Ưu tiên model Gemini lên đầu trong danh sách model agy, sau đó đến các model khác (Claude, GPT, Orchestrator, Tab...).
+/// Trong cùng nhóm ưu tiên, sắp theo số phiên bản mới nhất trước rồi theo id tăng dần.
+pub(crate) fn sort_agy_models(models: &mut [(String, String)]) {
+    models.sort_by(|a, b| {
+        agy_model_priority(&a.0, &a.1)
+            .cmp(&agy_model_priority(&b.0, &b.1))
+            .then_with(|| model_version_key(&b.0).cmp(&model_version_key(&a.0)))
             .then_with(|| a.0.cmp(&b.0))
     });
-    out
+}
+
+fn agy_model_priority(id: &str, display_name: &str) -> u8 {
+    let lower_id = id.to_ascii_lowercase();
+    let lower_name = display_name.trim().to_ascii_lowercase();
+    let is_orchestrator = lower_id.contains("orchestrator") || lower_name.contains("orchestrator");
+    let is_gemini = !is_orchestrator
+        && (lower_id.starts_with("gemini-")
+            || lower_id.starts_with("gemini_")
+            || lower_name.starts_with("gemini"));
+    if is_gemini {
+        0
+    } else {
+        1
+    }
 }
 
 /// Số phiên bản của model id để sắp xếp: `claude-opus-5-5-high` → [5,5], `gemini-3.1-flash` → [3,1],
@@ -328,7 +350,7 @@ fn list_models_via_acp() -> Result<Vec<(String, String)>, String> {
     if let Some(session_id) = result.get("sessionId").and_then(Value::as_str) {
         let _ = acp.request("session/close", json!({"sessionId": session_id}));
     }
-    let models: Vec<(String, String)> = result
+    let mut models: Vec<(String, String)> = result
         .pointer("/models/availableModels")
         .and_then(Value::as_array)
         .map(|items| {
@@ -345,6 +367,7 @@ fn list_models_via_acp() -> Result<Vec<(String, String)>, String> {
     if models.is_empty() {
         return Err("agy acp không trả danh sách model".into());
     }
+    sort_agy_models(&mut models);
     Ok(models)
 }
 
@@ -443,12 +466,12 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "claude-opus-5-5-high",
                 "gemini-4-hydrogen-low",
                 "gemini-4-neon-high",
                 "gemini-3.8-flash-tiered",
                 "gemini-3.1-flash-lite",
                 "gemini-2.5-flash",
+                "claude-opus-5-5-high",
                 "gemini-pro-orchestrator",
                 "tab_flash_lite_preview",
             ]

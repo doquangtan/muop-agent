@@ -84,6 +84,7 @@ class ProjectWorkspace {
     this.availableAgents = const ['Coordinator'],
     this.isMount = false,
     this.mountLive = false,
+    this.pinned = false,
   });
 
   final String id;
@@ -102,6 +103,39 @@ class ProjectWorkspace {
   /// Điểm mount còn là FUSE đang hoạt động (chỉ có nghĩa khi [isMount]). false = đã gỡ: khóa khung chat
   final bool mountLive;
 
+  /// Project được ghim lên đầu danh sách sidebar (lưu ở máy chủ, xem `/api/project/pin`)
+  final bool pinned;
+
+  ProjectWorkspace copyWith({
+    String? id,
+    String? name,
+    String? path,
+    int? sessionCount,
+    int? runningCount,
+    DateTime? lastActiveAt,
+    GitSyncStatus? gitSyncStatus,
+    List<CustomAgentSpec>? customAgents,
+    List<String>? availableAgents,
+    bool? isMount,
+    bool? mountLive,
+    bool? pinned,
+  }) {
+    return ProjectWorkspace(
+      id: id ?? this.id,
+      name: name ?? this.name,
+      path: path ?? this.path,
+      sessionCount: sessionCount ?? this.sessionCount,
+      runningCount: runningCount ?? this.runningCount,
+      lastActiveAt: lastActiveAt ?? this.lastActiveAt,
+      gitSyncStatus: gitSyncStatus ?? this.gitSyncStatus,
+      customAgents: customAgents ?? this.customAgents,
+      availableAgents: availableAgents ?? this.availableAgents,
+      isMount: isMount ?? this.isMount,
+      mountLive: mountLive ?? this.mountLive,
+      pinned: pinned ?? this.pinned,
+    );
+  }
+
   Map<String, dynamic> toJson() => {
         'id': id,
         'name': name,
@@ -112,6 +146,9 @@ class ProjectWorkspace {
         'gitSyncStatus': gitSyncStatus?.toJson(),
         'customAgents': customAgents.map((e) => e.toJson()).toList(),
         'availableAgents': availableAgents,
+        'isMount': isMount,
+        'mountLive': mountLive,
+        'pinned': pinned,
       };
 
   factory ProjectWorkspace.fromJson(Map<String, dynamic> json) {
@@ -137,6 +174,7 @@ class ProjectWorkspace {
       path: '${json['path'] ?? ''}',
       isMount: json['isMount'] == true,
       mountLive: json['mountLive'] == true,
+      pinned: json['pinned'] == true,
       sessionCount: (json['sessionCount'] as num?)?.toInt() ?? 0,
       runningCount: (json['runningCount'] as num?)?.toInt() ?? 0,
       lastActiveAt: json['lastActiveAt'] != null
@@ -466,3 +504,12 @@ String? mountBlockReason(ProjectWorkspace? project) {
   if (project == null || !project.isMount || project.mountLive) return null;
   return 'Project đang mount từ máy khác đã ngắt. Khung chat bị khóa cho đến khi máy chính gửi lệnh để mount lại.';
 }
+
+/// Đưa tên các project đã ghim lên đầu danh sách sidebar, giữ nguyên thứ tự tương đối trong từng nhóm.
+List<String> pinnedProjectNamesFirst(
+  List<String> names,
+  Set<String> pinnedNames,
+) => [
+  ...names.where(pinnedNames.contains),
+  ...names.where((name) => !pinnedNames.contains(name)),
+];

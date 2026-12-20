@@ -316,7 +316,7 @@ fn reset_clock_delay_secs(text: &str, now: DateTime<Utc>) -> Option<i64> {
 }
 
 /// Quota agy có nhóm theo họ model (Gemini; Claude và GPT). Trả về từ khóa để chọn nhóm khớp model.
-fn agy_family_keywords(model: &str) -> Vec<&'static str> {
+pub(crate) fn agy_family_keywords(model: &str) -> Vec<&'static str> {
     let mut out = Vec::new();
     if model.contains("gemini") {
         out.push("gemini");

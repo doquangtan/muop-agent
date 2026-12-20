@@ -160,7 +160,8 @@ impl AppState {
             .map(|g| g.clone())
             .unwrap_or_default();
         let sessions = scanner::scan_all_sessions(&streams, None, 500);
-        let summaries = scanner::summarize_sessions(&sessions, &super::thread::root_streams(&streams));
+        let summaries =
+            scanner::summarize_sessions(&sessions, &super::thread::root_streams(&streams));
         let projects = scanner::discover_projects(&sessions);
         if let Some(ns) = self.io.of("/") {
             let _ = ns.emit(

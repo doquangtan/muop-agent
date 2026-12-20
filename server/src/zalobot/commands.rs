@@ -418,7 +418,7 @@ pub fn resolve_model_choice(arg: &str, stored: &[ModelEntry]) -> Result<ModelEnt
 }
 
 /// Tách mức suy nghĩ khỏi id model: `claude-cli:claude-sonnet-5-5-low` → (`claude-cli:claude-sonnet-5-5`, `low`)
-fn split_effort(model: &str) -> (&str, Option<&'static str>) {
+pub fn split_effort(model: &str) -> (&str, Option<&'static str>) {
     for level in EFFORT_LEVELS {
         if let Some(base) = model.strip_suffix(&format!("-{level}")) {
             return (base, Some(level));
@@ -460,7 +460,7 @@ pub fn model_footer(model: &str, labels: &HashMap<String, String>) -> String {
 }
 
 /// Tên model và mức suy nghĩ để hiển thị: `(Gemini 4 Hydrogen, High)`
-fn model_parts(model: &str, labels: &HashMap<String, String>) -> (String, String) {
+pub fn model_parts(model: &str, labels: &HashMap<String, String>) -> (String, String) {
     let (base, effort) = split_effort(model);
     let name = match labels.get(model).filter(|l| !l.trim().is_empty()) {
         Some(label) => strip_effort_label(label).to_string(),
@@ -699,8 +699,12 @@ mod tests {
     #[test]
     fn help_ends_with_selected_folder_and_conversation() {
         let text = format_help("muop-agent", "Sửa lỗi");
-        assert!(text.contains("<div>• <b>/list</b> <i>(/l)</i> – liệt kê cuộc trò chuyện của project</div>"));
-        assert!(text.contains("<div>• <b>/select</b> <i>(/s)</i> – chọn project, cuộc trò chuyện hoặc model</div>"));
+        assert!(text.contains(
+            "<div>• <b>/list</b> <i>(/l)</i> – liệt kê cuộc trò chuyện của project</div>"
+        ));
+        assert!(text.contains(
+            "<div>• <b>/select</b> <i>(/s)</i> – chọn project, cuộc trò chuyện hoặc model</div>"
+        ));
         assert!(text.contains("<div>• <b>/help</b> <i>(/h)</i> – xem hướng dẫn này</div>"));
         assert!(text.contains("<div>• <b>/new</b> – bắt đầu cuộc trò chuyện mới</div>"));
         assert!(text.ends_with(

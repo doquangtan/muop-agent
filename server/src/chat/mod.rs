@@ -32,6 +32,11 @@ pub(crate) use agy_cascade::active_turns as agy_active_turns;
 pub(crate) use agy_cascade::cascade_busy as agy_cascade_busy;
 mod args;
 mod claude_channel;
+
+/// Từ chối câu hỏi đang chờ của Claude (nếu có) để lượt không treo; `true` nếu có câu hỏi.
+pub(crate) async fn cancel_claude_question(state: &AppState, cid: &str, reason: &str) -> bool {
+    claude_channel::cancel_pending(state, cid, reason).await
+}
 mod claude_session;
 mod events;
 mod finish;

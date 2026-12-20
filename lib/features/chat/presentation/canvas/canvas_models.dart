@@ -83,32 +83,14 @@ class _ChatTurnGroup {
     return const [];
   }
 
-  List<AgentStep> get trajectorySteps {
-    return agentSteps
-        .where((s) => s.thinking.trim().isNotEmpty || s.toolCalls.isNotEmpty)
-        .toList();
-  }
+  /// Mọi tương tác của model trong lượt (không lọc theo loại), hiện trong dialog actions
+  List<TurnAction> get actions => buildTurnActions(agentSteps);
 
   /// Danh sách bước mới nhất từ tool `update_steps` trong lượt AI này.
   List<ChecklistStepItem> get latestChecklistSteps {
     return extractLatestChecklistSteps(agentSteps);
   }
 
-  int get totalToolCount {
-    var count = 0;
-    for (final s in agentSteps) {
-      count += s.toolCalls.length;
-    }
-    return count;
-  }
-
-  int get totalThoughtCount {
-    var count = 0;
-    for (final s in agentSteps) {
-      if (s.thinking.trim().isNotEmpty) count++;
-    }
-    return count;
-  }
 }
 
 enum _ChatBlockKind {

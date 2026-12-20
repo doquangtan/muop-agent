@@ -208,6 +208,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
 
   /// Đang gửi lệnh ghim/bỏ ghim: hiện "Đang ghim…" và khóa menu (chống bấm đúp)
   final Set<String> _pinningSessionIds = {};
+  final Set<String> _pinningProjectNames = {};
 
   StreamSubscription<List<ConversationSession>>? _sessionsListSub;
   StreamSubscription<ServerMeta>? _metaSub;
@@ -640,6 +641,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
           updated.filesTouched,
         );
         final mergedLanes = _carryLanes(existing.subagentLanes, updated);
+        final mergedMembers = _carryMergedMembers(
+          existing.mergedMembers,
+          updated,
+        );
 
         final finalSteps = preserveOlderSteps(existing.steps, updated.steps);
 
@@ -647,6 +652,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
           steps: finalSteps,
           filesTouched: mergedFiles,
           subagentLanes: mergedLanes,
+          mergedMembers: mergedMembers,
         );
 
         _sessions[existingIndex] = merged;
@@ -668,16 +674,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
               (s) => s.projectName == p.name && s.status == AgentStatus.running,
             )
             .length;
-        _projects[pIndex] = ProjectWorkspace(
-          id: p.id,
-          name: p.name,
-          path: p.path,
+        _projects[pIndex] = p.copyWith(
           sessionCount: count,
           runningCount: running,
           lastActiveAt: updated.updatedAt,
-          gitSyncStatus: p.gitSyncStatus,
-          customAgents: p.customAgents,
-          availableAgents: p.availableAgents,
         );
       }
 
@@ -706,6 +706,23 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     return [for (final lane in existing) lane.settledFor(incoming.status)];
   }
 
+  /// Danh sách thành viên ghép của session: giữ lại bản đã nạp khi snapshot gọn chưa mang chi tiết
+  List<MergedMemberSummary> _carryMergedMembers(
+    List<MergedMemberSummary> existing,
+    ConversationSession incoming,
+  ) {
+    if (incoming.lanesLoaded || incoming.mergedMembers.isNotEmpty) {
+      return incoming.mergedMembers;
+    }
+    if (incoming.status == AgentStatus.running) return existing;
+    return [
+      for (final m in existing)
+        m.status == AgentStatus.running
+            ? m.copyWith(status: incoming.status)
+            : m,
+    ];
+  }
+
   /// Gộp danh sách session mới với dữ liệu đã nạp (steps, files, lanes) của session cũ
   List<ConversationSession> _mergeSessionList(
     List<ConversationSession> incoming,
@@ -722,12 +739,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
         s.filesTouched,
       );
       final mergedLanes = _carryLanes(existing.subagentLanes, s);
+      final mergedMembers = _carryMergedMembers(existing.mergedMembers, s);
       final steps = preserveOlderSteps(existing.steps, s.steps);
       merged.add(
         s.copyWith(
           steps: steps,
           filesTouched: mergedFiles,
           subagentLanes: mergedLanes,
+          mergedMembers: mergedMembers,
         ),
       );
     }
@@ -886,6 +905,28 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     _applySessionsList(sessions);
   }
 
+  /// Ghim hoặc bỏ ghim project. Hiện "Đang ghim…" ngay, chỉ đổi trạng thái khi máy chủ xác nhận,
+  /// rồi đối soát bằng GET `/api/meta` (không dựa riêng vào socket).
+  Future<void> _togglePinProject(ProjectWorkspace project) async {
+    if (_pinningProjectNames.contains(project.name)) return;
+    final pinned = !project.pinned;
+    setState(() => _pinningProjectNames.add(project.name));
+    final result = await _projectsRepo.setProjectPinned(
+      address: _serverAddress,
+      name: project.name,
+      pinned: pinned,
+    );
+    if (!mounted) return;
+    setState(() => _pinningProjectNames.remove(project.name));
+    if (!result.ok) {
+      _showDeleteMessage(result.error);
+      return;
+    }
+    final meta = await _sessionsRepo.fetchRemoteMeta(_serverAddress);
+    if (!mounted || meta == null) return;
+    _applyServerMeta(meta);
+  }
+
   /// Xóa (ẩn) conversation. Chỉ đổi danh sách khi máy chủ xác nhận, rồi đối soát bằng GET.
   Future<void> _deleteConversation(ConversationSession session) async {
     if (_deletingSessionIds.contains(session.id)) return;
@@ -996,27 +1037,20 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
     final deleting = _deletingProjectNames.contains(project.name);
+    final pinning = _pinningProjectNames.contains(project.name);
     final mount = _mountMenuInfo(project);
     final mountBusy =
         mount != null &&
         _mountBusyKeys.contains(
           '${mount.peer ? 'peer' : 'local'}:${project.path}',
         );
-    if (deleting || mountBusy) {
-      return Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const ThrottledSpinner(size: 10, strokeWidth: 1.6),
-          const SizedBox(width: 6),
-          Text(
-            deleting ? 'Đang xóa…' : 'Đang xử lý…',
-            style: textTheme.labelSmall?.copyWith(
-              color: colorScheme.onSurfaceVariant,
-            ),
-          ),
-        ],
-      );
-    }
+    final busyLabel = deleting
+        ? 'Đang xóa…'
+        : pinning
+        ? (project.pinned ? 'Đang bỏ ghim…' : 'Đang ghim…')
+        : mountBusy
+        ? 'Đang xử lý…'
+        : null;
 
     Widget row(IconData icon, String label, {Color? color}) => Row(
       mainAxisSize: MainAxisSize.min,
@@ -1027,73 +1061,112 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       ],
     );
 
-    return PopupMenuButton<String>(
-      key: Key('sidebar-project-menu-${project.name}'),
-      tooltip: 'Tùy chọn project',
-      padding: EdgeInsets.zero,
-      iconSize: 15,
-      constraints: const BoxConstraints(minWidth: 36, minHeight: 28),
-      icon: Icon(
-        Icons.more_horiz_rounded,
-        size: 15,
-        color: colorScheme.onSurfaceVariant,
-      ),
-      onSelected: (value) {
-        switch (value) {
-          case 'new':
-            _startNewConversationInProject(project);
-          case 'git':
-            _openGitHistorySheet(project);
-          case 'mount':
-            if (mount != null) {
-              unawaited(_toggleProjectMount(project, peer: mount.peer));
-            }
-          case 'delete':
-            unawaited(_deleteProject(project));
-        }
-        if ((value == 'new' || value == 'git') &&
-            closeDrawerOnTap &&
-            Navigator.of(context).canPop()) {
-          Navigator.of(context).pop();
-        }
-      },
-      itemBuilder: (context) => [
-        PopupMenuItem<String>(
-          key: const Key('sidebar-project-new'),
-          value: 'new',
-          child: row(Icons.add_rounded, 'Conversation mới trong project'),
-        ),
-        PopupMenuItem<String>(
-          key: const Key('sidebar-project-git'),
-          value: 'git',
-          child: row(Icons.account_tree_outlined, 'Git tree & lịch sử commit'),
-        ),
-        if (mount != null)
-          PopupMenuItem<String>(
-            key: const Key('sidebar-project-mount'),
-            value: 'mount',
-            enabled: mount.enabled,
-            child: Tooltip(
-              message: mount.enabled ? '' : mount.reason,
-              child: row(
-                mount.label.startsWith('Gỡ')
-                    ? Icons.cloud_off_outlined
-                    : Icons.cloud_upload_outlined,
-                mount.label,
+    return AnimatedSwitcher(
+      duration: reduceMotionOf(context)
+          ? Duration.zero
+          : const Duration(milliseconds: 180),
+      child: busyLabel != null
+          ? Row(
+              key: ValueKey('project-busy-${project.name}'),
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const ThrottledSpinner(size: 10, strokeWidth: 1.6),
+                const SizedBox(width: 6),
+                Text(
+                  busyLabel,
+                  style: textTheme.labelSmall?.copyWith(
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            )
+          : PopupMenuButton<String>(
+              key: Key('sidebar-project-menu-${project.name}'),
+              tooltip: 'Tùy chọn project',
+              padding: EdgeInsets.zero,
+              iconSize: 15,
+              constraints: const BoxConstraints(minWidth: 36, minHeight: 28),
+              icon: Icon(
+                Icons.more_horiz_rounded,
+                size: 15,
+                color: colorScheme.onSurfaceVariant,
               ),
+              onSelected: (value) {
+                switch (value) {
+                  case 'pin':
+                    unawaited(_togglePinProject(project));
+                  case 'new':
+                    _startNewConversationInProject(project);
+                  case 'git':
+                    _openGitHistorySheet(project);
+                  case 'mount':
+                    if (mount != null) {
+                      unawaited(_toggleProjectMount(project, peer: mount.peer));
+                    }
+                  case 'delete':
+                    unawaited(_deleteProject(project));
+                }
+                if ((value == 'new' || value == 'git') &&
+                    closeDrawerOnTap &&
+                    Navigator.of(context).canPop()) {
+                  Navigator.of(context).pop();
+                }
+              },
+              itemBuilder: (context) => [
+                PopupMenuItem<String>(
+                  key: const Key('sidebar-pin-project'),
+                  value: 'pin',
+                  child: row(
+                    project.pinned
+                        ? Icons.push_pin_rounded
+                        : Icons.push_pin_outlined,
+                    project.pinned ? 'Bỏ ghim' : 'Ghim lên đầu danh sách',
+                    color: colorScheme.onSurface,
+                  ),
+                ),
+                PopupMenuItem<String>(
+                  key: const Key('sidebar-project-new'),
+                  value: 'new',
+                  child: row(
+                    Icons.add_rounded,
+                    'Conversation mới trong project',
+                  ),
+                ),
+                PopupMenuItem<String>(
+                  key: const Key('sidebar-project-git'),
+                  value: 'git',
+                  child: row(
+                    Icons.account_tree_outlined,
+                    'Git tree & lịch sử commit',
+                  ),
+                ),
+                if (mount != null)
+                  PopupMenuItem<String>(
+                    key: const Key('sidebar-project-mount'),
+                    value: 'mount',
+                    enabled: mount.enabled,
+                    child: Tooltip(
+                      message: mount.enabled ? '' : mount.reason,
+                      child: row(
+                        mount.label.startsWith('Gỡ')
+                            ? Icons.cloud_off_outlined
+                            : Icons.cloud_upload_outlined,
+                        mount.label,
+                      ),
+                    ),
+                  ),
+                const PopupMenuDivider(),
+                PopupMenuItem<String>(
+                  key: const Key('sidebar-delete-project'),
+                  value: 'delete',
+                  child: row(
+                    Icons.delete_outline_rounded,
+                    'Xóa project',
+                    color: colorScheme.error,
+                  ),
+                ),
+              ],
             ),
-          ),
-        const PopupMenuDivider(),
-        PopupMenuItem<String>(
-          key: const Key('sidebar-delete-project'),
-          value: 'delete',
-          child: row(
-            Icons.delete_outline_rounded,
-            'Xóa project',
-            color: colorScheme.error,
-          ),
-        ),
-      ],
     );
   }
 
@@ -1903,6 +1976,15 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     final optKey = targetConvId.isNotEmpty
         ? targetConvId
         : 'pending_optimistic';
+    // Conversation đang có lượt chạy (ví dụ Claude đang chờ đáp án): không thay stream thật bằng bản lạc quan
+    final runningNow = _activeStreams[optKey]?.isRunning == true;
+    final effectiveModel = (model != null && model.isNotEmpty)
+        ? model
+        : _sendModel;
+    final optProviderBase = _sourceFromModel(effectiveModel);
+    final optProvider = isPeerModel(effectiveModel)
+        ? '$kPeerModelPrefix$optProviderBase'
+        : optProviderBase;
     final optState = ChatTurnStreamState(
       conversationId: optKey,
       projectPath: targetProjectPath,
@@ -1914,13 +1996,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       activeStepType: 'starting',
       startedAt: DateTime.now(),
       error: '',
+      provider: optProvider,
+      model: effectiveModel,
     );
-
-    // Conversation đang có lượt chạy (ví dụ Claude đang chờ đáp án): không thay stream thật bằng bản lạc quan
-    final runningNow = _activeStreams[optKey]?.isRunning == true;
-    final effectiveModel = (model != null && model.isNotEmpty)
-        ? model
-        : _sendModel;
     // Tin nhắn hiện ngay trên khung chat (đang gửi) trước khi máy chủ trả lời. Máy chính và máy phụ
     // dùng cùng cách này: chỉ đổi trạng thái khi máy chủ xác nhận (xem _settleOutgoing).
     final outgoing = OutgoingMessage(
@@ -2578,19 +2656,22 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     // Đợi nạp xong chi tiết ban đầu thay vì gửi beforeStep=null và khóa nhầm phân trang
     if (active == null || active.steps.isEmpty) return true;
 
-    // Tìm stepIndex nhỏ nhất hiện có trong phiên để nạp trang 50 bước phía trước
-    int earliestStep = active.steps.first.stepIndex;
+    // Bước cũ nhất theo THỜI GIAN. Không dùng stepIndex nhỏ nhất: bước của các thành viên trong chuỗi
+    // nằm trong các transcript khác nhau nên chỉ số không so sánh được (agy thường có bước 0 ở thành viên
+    // mới, khiến việc tải thêm dừng ngay). Server dùng mốc này cho chuỗi, còn conversation thường vẫn dùng
+    // stepIndex nhỏ nhất.
+    var earliest = active.steps.first;
+    var earliestStep = earliest.stepIndex;
     for (final s in active.steps) {
-      if (s.stepIndex < earliestStep) {
-        earliestStep = s.stepIndex;
-      }
+      if (s.createdAt.isBefore(earliest.createdAt)) earliest = s;
+      if (s.stepIndex < earliestStep) earliestStep = s.stepIndex;
     }
-    if (earliestStep <= 0) return false;
 
     final page = await _sessionsRepo.fetchSessionStepsPage(
       address: _serverAddress,
       sessionId: active.id,
       beforeStepIndex: earliestStep,
+      beforeAt: earliest.createdAt,
       limit: 50,
     );
 
@@ -3134,21 +3215,18 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     );
   }
 
-  /// Phạm vi quota của màn đang mở: `claude` / `agy` khi đang ở một cuộc chat (hoặc cuộc chat mới),
-  /// rỗng ở màn chung (chưa chọn cuộc chat).
-  String get _quotaScope {
-    if (!_isNewConversationMode && _activeSession == null) return '';
-    // Model máy phụ: quota lấy từ máy phụ theo provider của chính model máy phụ đó
-    if (isPeerModel(_effectiveModel)) {
-      final peerProvider = _sourceFromModel(_effectiveModel) == 'claude-cli'
-          ? kQuotaProviderClaude
-          : kQuotaProviderAgy;
-      return '$kPeerQuotaScopePrefix$peerProvider';
-    }
-    return _activeSource == 'claude-cli'
-        ? kQuotaProviderClaude
-        : kQuotaProviderAgy;
-  }
+  /// Phạm vi quota và model tương ứng:
+  /// - Lấy theo agent đang phản hồi / phản hồi ở lượt cuối cùng của conversation.
+  /// - Nếu chưa có lượt nào (cuộc chat mới hoặc chưa có phản hồi), lấy theo model đang chọn ở chatbox.
+  /// - Màn chung (chưa chọn cuộc chat): trả về scope rỗng.
+  ({String scope, String model}) get _quotaTarget => resolveQuotaTarget(
+    session: _activeSession,
+    activeStream: _currentSessionStream,
+    isNewConversationMode: _isNewConversationMode,
+    selectedModel: _effectiveModel,
+  );
+
+  String get _quotaScope => _quotaTarget.scope;
 
   /// Lấy quota đúng cho màn đang mở: chat Claude → `/api/quota/claude`, chat agy → `/api/quota/agy`,
   /// màn chung → `/api/quota` (cả hai). Không kết nối được thì báo "không có dữ liệu", không giữ số cũ.
@@ -3500,9 +3578,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
           title: s.title,
           projectName: s.projectName,
           icon: Icons.chat_bubble_outline_rounded,
-          color: s.source == 'claude-cli'
-              ? context.status.warning
-              : context.scheme.primary,
+          color: context.scheme.onSurfaceVariant,
         ),
     ];
 
@@ -4085,6 +4161,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       effortLevels: _effortLevels,
       modelContextLimits: {..._modelContextLimits, ..._peerContextLimits},
       quotaScope: _quotaScope,
+      quotaModel: _quotaTarget.model,
       quotaReports: Map.of(_quotaReports),
       selectedAgent: _selectedAgent,
       selectedModel: _selectedModel,
@@ -4484,7 +4561,15 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       groupedByProject[key] = pinnedFirst(groupedByProject[key]!);
     }
 
-    final projectNames = groupedByProject.keys.toList();
+    // Project đã ghim lên đầu danh sách WORKSPACES
+    final pinnedProjects = {
+      for (final p in _projects)
+        if (p.pinned) p.name,
+    };
+    final projectNames = pinnedProjectNamesFirst(
+      groupedByProject.keys.toList(),
+      pinnedProjects,
+    );
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -4999,6 +5084,19 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
             Expanded(
               child: Row(
                 children: [
+                  if (project.pinned) ...[
+                    Tooltip(
+                      message: 'Đã ghim',
+                      child: Icon(
+                        Icons.push_pin_rounded,
+                        size: 11,
+                        color: hasSelected
+                            ? colorScheme.primary
+                            : colorScheme.primary.withAlpha(180),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                  ],
                   Flexible(
                     child: Tooltip(
                       message: project.name,
@@ -5281,30 +5379,22 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                 ),
                 const SizedBox(width: 8),
               ] else if (_peerSessionIds.contains(session.id)) ...[
-                // Conversation máy phụ: icon đám mây, màu theo provider như máy chính (Claude vàng, agy chủ đạo)
+                // Conversation máy phụ: icon đám mây, không phân biệt màu theo Claude hay agy
                 Icon(
                   Icons.cloud_rounded,
                   size: 13,
-                  color: session.source == 'claude-cli'
-                      ? (isSelected
-                            ? context.status.warning
-                            : context.status.warning.withAlpha(170))
-                      : (isSelected
-                            ? context.scheme.primary
-                            : context.scheme.primary.withAlpha(170)),
+                  color: isSelected
+                      ? colorScheme.tertiary
+                      : colorScheme.tertiary.withAlpha(180),
                 ),
                 const SizedBox(width: 8),
               ] else ...[
                 Icon(
                   Icons.chat_bubble_outline_rounded,
                   size: 13,
-                  color: session.source == 'claude-cli'
-                      ? (isSelected
-                            ? context.status.warning
-                            : context.status.warning.withAlpha(170))
-                      : (isSelected
-                            ? context.scheme.primary
-                            : context.scheme.primary.withAlpha(170)),
+                  color: isSelected
+                      ? colorScheme.primary
+                      : colorScheme.onSurfaceVariant,
                 ),
                 const SizedBox(width: 8),
               ],

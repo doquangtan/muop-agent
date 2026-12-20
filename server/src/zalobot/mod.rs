@@ -5,7 +5,7 @@
 //!    Server gọi `setWebhook` tới `<URL>/api/zalobot/webhook` với secret do UI tạo.
 //! 2. Zalo gửi mọi sự kiện tới `POST /api/zalobot/webhook` (xác thực bằng header `X-Bot-Api-Secret-Token`).
 //!    Tin nhắn nhóm đầu tiên từ một nhóm tạo thư mục `<project>/ZaloBot_<chat_id>` và bản ghi nhóm.
-//! 3. Mỗi user gửi tin trong nhóm được ghi vào danh sách. Chỉ user đã chọn trong UI mới có prompt được
+//! 3. Mỗi user gửi tin được ghi vào danh sách. Chỉ user được bật "Cho phép" trong UI mới có prompt được
 //!    xử lý; các user khác bị bỏ qua (chỉ ghi id).
 //! 4. Kết quả lượt chat được gửi lại vào nhóm bằng `sendMessage` với `parse_mode: markdown`.
 //!
@@ -36,6 +36,7 @@ const KEY_SECRET: &str = "zalobot.secret";
 const KEY_MODEL: &str = "zalobot.model";
 const KEY_REGISTERED_URL: &str = "zalobot.registered_url";
 const KEY_VERIFICATION: &str = "zalobot.verification";
+const KEY_BOT_INFO: &str = "zalobot.bot_info";
 
 /// Kết quả kiểm tra endpoint do Zalo trả về sau `setWebhook`
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -67,6 +68,8 @@ pub struct ZaloUserDto {
     pub display_name: String,
     pub message_count: i64,
     pub last_seen: String,
+    /// `true` khi người dùng được phép tương tác với bot (áp dụng cho mọi chat của người đó)
+    pub allowed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -80,9 +83,6 @@ pub struct ZaloGroupDto {
     pub folder_path: String,
     /// Rỗng tới khi lượt đầu tiên của nhóm được chạy
     pub conversation_id: String,
-    /// User được chọn nhận xử lý prompt; rỗng nếu chưa chọn
-    pub selected_user_id: String,
-    pub users: Vec<ZaloUserDto>,
     pub updated_at: String,
 }
 
@@ -103,7 +103,11 @@ pub struct ZaloBotState {
     /// Địa chỉ đã đăng ký thành công với Zalo (rỗng nếu chưa set)
     pub registered_url: String,
     pub verification: Option<Verification>,
+    /// Bot là ai (từ `getMe`, lưu khi bấm "Làm mới"); `null` khi chưa lấy được
+    pub bot: Option<BotInfo>,
     pub workspace_root: String,
+    /// Mọi người dùng đã nhắn tin (khử trùng theo id, gộp qua các chat): công tắc "Cho phép" của từng người
+    pub users: Vec<ZaloUserDto>,
     pub groups: Vec<ZaloGroupDto>,
 }
 
@@ -151,8 +155,59 @@ pub fn end_turn(chat_id: &str) {
     }
 }
 
+/// Đổi token thì thông tin bot đã lưu không còn đúng: xóa, để màn hình lấy lại bằng `getMe`
 pub fn save_token(token: &str) -> bool {
-    store::set_app_setting(KEY_TOKEN, token.trim())
+    store::set_app_setting(KEY_TOKEN, token.trim()) && save_bot_info(None)
+}
+
+/// Thông tin bot lấy từ `getMe` (`result`: `id`, `display_name`, `account_name`)
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BotInfo {
+    pub id: String,
+    pub display_name: String,
+    pub account_name: String,
+}
+
+/// Đọc `result` của `getMe`; `None` nếu phản hồi không có id bot
+pub fn parse_bot_info(resp: &serde_json::Value) -> Option<BotInfo> {
+    let result = resp.get("result")?;
+    let id = match result.get("id")? {
+        serde_json::Value::String(s) => s.trim().to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        _ => return None,
+    };
+    if id.is_empty() {
+        return None;
+    }
+    let text = |key: &str| {
+        result
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    Some(BotInfo {
+        id,
+        display_name: text("display_name"),
+        account_name: text("account_name"),
+    })
+}
+
+/// Thông tin bot đã lưu (`None` khi chưa lấy được hoặc đã xóa)
+pub fn bot_info() -> Option<BotInfo> {
+    store::get_app_setting(KEY_BOT_INFO)
+        .filter(|raw| !raw.trim().is_empty())
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+}
+
+/// Lưu thông tin bot; `None` xóa thông tin cũ
+pub fn save_bot_info(info: Option<&BotInfo>) -> bool {
+    let raw = info
+        .and_then(|i| serde_json::to_string(i).ok())
+        .unwrap_or_default();
+    store::set_app_setting(KEY_BOT_INFO, &raw)
 }
 
 pub fn save_url(url: &str) -> bool {
@@ -221,11 +276,14 @@ pub fn resolve_model(raw: &str) -> Result<String, String> {
 pub struct TurnMeta {
     pub project: String,
     pub footer: String,
+    /// Model của lượt (để tính quota dưới tin trả lời)
+    pub model: String,
 }
 
 fn turn_meta() -> &'static std::sync::Mutex<std::collections::HashMap<String, TurnMeta>> {
-    static CELL: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, TurnMeta>>> =
-        std::sync::OnceLock::new();
+    static CELL: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, TurnMeta>>,
+    > = std::sync::OnceLock::new();
     CELL.get_or_init(Default::default)
 }
 
@@ -287,24 +345,24 @@ pub fn token_hint(token: &str) -> String {
 /// Trạng thái đầy đủ cho UI (đọc DB, nên gọi trong `spawn_blocking` khi ở luồng async)
 pub fn state(ok: bool, error: impl Into<String>) -> ZaloBotState {
     let cfg = load_config();
+    let users = store::zalo_users_all()
+        .into_iter()
+        .map(|u| ZaloUserDto {
+            allowed: store::zalo_user_is_allowed(&u.user_id),
+            user_id: u.user_id,
+            display_name: u.display_name,
+            message_count: u.message_count,
+            last_seen: u.last_seen,
+        })
+        .collect();
     let groups = store::zalo_groups_list()
         .into_iter()
         .map(|g| ZaloGroupDto {
-            users: store::zalo_group_users(&g.chat_id)
-                .into_iter()
-                .map(|u| ZaloUserDto {
-                    user_id: u.user_id,
-                    display_name: u.display_name,
-                    message_count: u.message_count,
-                    last_seen: u.last_seen,
-                })
-                .collect(),
             chat_id: g.chat_id,
             chat_type: g.chat_type,
             project_dir: g.project_dir,
             folder_path: g.folder_path,
             conversation_id: g.conversation_id,
-            selected_user_id: g.selected_user_id,
             updated_at: g.updated_at,
         })
         .collect();
@@ -327,6 +385,8 @@ pub fn state(ok: bool, error: impl Into<String>) -> ZaloBotState {
         secret: cfg.secret,
         registered_url: cfg.registered_url,
         verification: cfg.verification,
+        bot: bot_info(),
+        users,
         workspace_root: crate::setup::workspace_root()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default(),
@@ -345,6 +405,7 @@ mod tests {
             TurnMeta {
                 project: "muop-agent".into(),
                 footer: "<div>@M - Low</div>".into(),
+                model: "claude-cli:claude-haiku-5-5-low".into(),
             },
         );
         let meta = take_turn_meta("handoff:zalo:chat1:msg1").expect("nhãn của lượt bàn giao");
@@ -352,6 +413,28 @@ mod tests {
         assert!(take_turn_meta("zalo:chat1:msg1").is_none());
     }
 
+    #[test]
+    fn bot_info_is_read_from_get_me_result() {
+        let resp = serde_json::json!({"ok": true, "result": {
+            "id": "2251234567890123456",
+            "account_name": "bot.tniOEcCL",
+            "account_type": "BASIC",
+            "display_name": "Bot MuopAgents"
+        }});
+        assert_eq!(
+            parse_bot_info(&resp),
+            Some(BotInfo {
+                id: "2251234567890123456".into(),
+                display_name: "Bot MuopAgents".into(),
+                account_name: "bot.tniOEcCL".into(),
+            })
+        );
+        // id dạng số vẫn đọc được; thiếu id thì không coi là thông tin bot
+        let numeric = serde_json::json!({"result": {"id": 42, "display_name": "B"}});
+        assert_eq!(parse_bot_info(&numeric).map(|b| b.id), Some("42".into()));
+        assert!(parse_bot_info(&serde_json::json!({"result": {}})).is_none());
+        assert!(parse_bot_info(&serde_json::json!({"ok": false})).is_none());
+    }
 
     #[test]
     fn url_must_be_https_and_is_trimmed() {

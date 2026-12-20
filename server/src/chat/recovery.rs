@@ -209,6 +209,7 @@ fn adopt_found(state: &AppState, found: Vec<LiveTurn>) -> usize {
                     verification_url: String::new(),
                     permission_request: None,
                     background_tasks: Vec::new(),
+                    ..Default::default()
                 },
             );
         }
