@@ -21,6 +21,7 @@ import 'package:muop_agent/features/bridge/domain/bridge_repository.dart';
 import 'package:muop_agent/features/bridge/domain/peer_models.dart';
 import 'package:muop_agent/features/fsmount/domain/fsmount_entities.dart';
 import 'package:muop_agent/features/fsmount/domain/fsmount_repository.dart';
+import 'package:muop_agent/features/proxy_auth/presentation/proxy_global_banner.dart';
 import 'package:muop_agent/features/settings/presentation/settings_screen.dart';
 import 'package:muop_agent/features/chat/domain/chat_entities.dart';
 import 'package:muop_agent/features/chat/domain/chat_repository.dart';
@@ -37,6 +38,7 @@ import 'package:muop_agent/features/interactions/domain/interaction_entities.dar
 import 'package:muop_agent/features/interactions/domain/interactions_repository.dart';
 import 'package:muop_agent/features/interactions/presentation/ai_question_dialog.dart';
 import 'package:muop_agent/core/config/server_paths.dart';
+import 'package:muop_agent/features/agent_map/domain/turn_lanes.dart';
 import 'package:muop_agent/features/agent_map/presentation/agent_map_screen.dart';
 import 'package:muop_agent/features/projects/domain/project_entities.dart';
 import 'package:muop_agent/features/projects/domain/projects_repository.dart';
@@ -78,8 +80,9 @@ class DashboardScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final serverAddress = ref.watch(serverAddressProvider);
+    final switchRev = ref.watch(serverSwitchRevisionProvider);
     return DashboardScreenView(
-      key: ValueKey(serverAddress),
+      key: ValueKey('$serverAddress#$switchRev'),
       serverAddress: serverAddress,
       isDarkMode: isDarkMode,
       onToggleTheme: onToggleTheme,
@@ -2743,6 +2746,24 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     );
   }
 
+  /// Sơ đồ của một lượt trả lời: chỉ các sub-agent được gọi trong khoảng [span] của lượt.
+  /// Đọc lại session mỗi lần vẽ nên lượt hiện tại vẫn cập nhật khi sub-agent chạy.
+  void _openTurnAgentMap(TurnSpan span) {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => AgentMapScreen(
+          sessionReader: () {
+            final session = _activeSession;
+            if (session == null) return null;
+            return session.copyWith(
+              subagentLanes: lanesForTurn(session.subagentLanes, span),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
   List<FileTouchRecord> _mergeFilesTouched(
     List<FileTouchRecord> oldFiles,
     List<FileTouchRecord> newFiles,
@@ -3427,7 +3448,16 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
               ),
             )
           : null,
-      body: scaffoldBody,
+      body: Column(
+        children: [
+          ProxyGlobalBanner(
+            serverAddress: _serverAddress,
+            onOpenProxySettings: () =>
+                _openFromSidebar(context, const SettingsScreen(initialTab: 0)),
+          ),
+          Expanded(child: scaffoldBody),
+        ],
+      ),
     );
   }
 
@@ -4276,7 +4306,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       onLoadOlderHistory: _handleLoadOlderHistory,
       onFetchClaudeExtensions: _handleFetchClaudeExtensions,
       onFetchMcpTools: _handleFetchMcpTools,
-      onOpenAgentMap: _openAgentMapScreen,
+      onOpenTurnAgentMap: _openTurnAgentMap,
       onOpenCreateProject: () => _showCreateProjectDialog(context),
       onGitPush: _handleGitPush,
       onOpenGitHistory: _openActiveGitHistory,

@@ -932,8 +932,11 @@ pub fn merge_session_with_continuations(
                 Some(local_own_steps),
                 None,
             ));
-        local.subagent_lanes =
-            crate::chat::thread::reparent_member_lanes(&local.id, &local.subagent_lanes);
+        local.subagent_lanes = crate::chat::thread::reparent_member_lanes(
+            &local.id,
+            &local.source,
+            &local.subagent_lanes,
+        );
     }
 
     let mut latest_peer_meta: Option<(DateTime<Utc>, &ConversationSession)> = None;
@@ -976,6 +979,7 @@ pub fn merge_session_with_continuations(
             .subagent_lanes
             .extend(crate::chat::thread::reparent_member_lanes(
                 &peer.id,
+                &peer.source,
                 &peer.subagent_lanes,
             ));
         local.lanes_loaded |= peer.lanes_loaded;

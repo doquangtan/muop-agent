@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
 import 'package:muop_agent/core/config/server_config.dart';
+import 'package:muop_agent/core/network/proxy_auth_session.dart';
 import 'package:muop_agent/features/api_docs/data/openapi_fallback_spec.dart';
 import 'package:muop_agent/features/api_docs/domain/openapi_models.dart';
 
@@ -56,7 +58,25 @@ class OpenApiRepository {
 
     final uri = Uri.parse('$baseUrl/api/openapi.json');
     try {
-      final resp = await _client.get(uri).timeout(const Duration(seconds: 8));
+      var headers =
+          await ProxyAuthSession.instance.signedHeadersFor('GET', uri);
+      var resp = await _client
+          .get(uri, headers: headers)
+          .timeout(const Duration(seconds: 8));
+      if (resp.statusCode == 401 &&
+          await ProxyAuthSession.instance.refreshAccessToken(uri)) {
+        headers = await ProxyAuthSession.instance.signedHeadersFor('GET', uri);
+        resp = await _client
+            .get(uri, headers: headers)
+            .timeout(const Duration(seconds: 8));
+      }
+      if (resp.statusCode == 403) {
+        ProxyAuthSession.instance.inspectPairingError(
+          uri,
+          403,
+          utf8.decode(resp.bodyBytes, allowMalformed: true),
+        );
+      }
       if (resp.statusCode == 404) {
         return OpenApiLoadResult(
           document: OpenApiFallbackSpec.build(baseUrl),
@@ -130,17 +150,43 @@ class OpenApiRepository {
     final sw = Stopwatch()..start();
 
     try {
-      final request = http.Request(op.method, uri);
+      Uint8List? bodyBytes;
       if (op.method != 'GET' && body.trim().isNotEmpty) {
-        request.headers['Content-Type'] = op.requestBodyMime.isNotEmpty
-            ? op.requestBodyMime
-            : 'application/json';
-        request.body = body;
+        bodyBytes = Uint8List.fromList(utf8.encode(body));
       }
-      final streamed = await _client
-          .send(request)
-          .timeout(const Duration(seconds: 15));
-      final resp = await http.Response.fromStream(streamed);
+      Future<http.Response> sendOnce() async {
+        final request = http.Request(op.method, uri);
+        if (bodyBytes != null) {
+          request.headers['Content-Type'] = op.requestBodyMime.isNotEmpty
+              ? op.requestBodyMime
+              : 'application/json';
+          request.bodyBytes = bodyBytes;
+        }
+        request.headers.addAll(
+          await ProxyAuthSession.instance.signedHeadersFor(
+            op.method,
+            uri,
+            bodyBytes: bodyBytes,
+          ),
+        );
+        final streamed = await _client
+            .send(request)
+            .timeout(const Duration(seconds: 15));
+        return http.Response.fromStream(streamed);
+      }
+
+      var resp = await sendOnce();
+      if (resp.statusCode == 401 &&
+          await ProxyAuthSession.instance.refreshAccessToken(uri)) {
+        resp = await sendOnce();
+      }
+      if (resp.statusCode == 403) {
+        ProxyAuthSession.instance.inspectPairingError(
+          uri,
+          403,
+          utf8.decode(resp.bodyBytes, allowMalformed: true),
+        );
+      }
       sw.stop();
 
       final ct = resp.headers['content-type'] ?? '';

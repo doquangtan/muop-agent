@@ -9,6 +9,13 @@ pub(super) struct SpawnedAgent {
     pub(super) prompt: String,
     pub(super) agent_id: Option<String>,
     pub(super) completed: bool,
+    /// Bước (assistant) chứa tool gọi subagent trong transcript cha. `default`: state đã lưu trước trường này
+    /// vẫn đọc được (chỉ số bằng 0 cho đến khi chỉ mục được dựng lại, xem `INDEX_VERSION`)
+    #[serde(default)]
+    pub(super) step_index: usize,
+    /// Thời điểm dòng transcript chứa lần gọi (RFC 3339), dùng để gắn lane vào đúng lượt
+    #[serde(default)]
+    pub(super) created_at: String,
 }
 
 /// Parse một file session thành `ConversationSession` (tối đa `TAIL_STEPS` bước cuối, có lanes) trong bộ nhớ,

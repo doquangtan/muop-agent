@@ -14,10 +14,12 @@ mod files;
 mod fsmount;
 mod git;
 mod infra;
+mod local_auth;
 mod lsp;
 mod mcp;
 mod models;
 mod processes;
+mod proxy_tunnel;
 mod scanner;
 mod screen;
 mod session_watch;
@@ -52,6 +54,17 @@ fn main() {
     // và không ghi gì ra stdout ngoài khung JSON-RPC.
     if std::env::args().nth(1).as_deref() == Some("mcp") {
         mcp::run_stdio();
+        return;
+    }
+    if matches!(
+        std::env::args().nth(1).as_deref(),
+        Some("proxy" | "local-otp" | "local-devices" | "local-key")
+    ) {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("không tạo được runtime tokio")
+            .block_on(run_cli_subcommand());
         return;
     }
     tokio::runtime::Builder::new_multi_thread()
@@ -212,34 +225,78 @@ async fn serve() {
         }
     });
 
-    let app = api::router()
-        // Nén gzip cho JSON (`/api/meta`, `/api/sessions`...) khi client báo hỗ trợ. Không nén ảnh
-        // (khung màn hình), luồng MJPEG (`multipart/x-mixed-replace`), SSE và dữ liệu nhị phân của `/api/fs/read`.
-        .layer(
-            CompressionLayer::new().compress_when(
-                DefaultPredicate::new()
-                    .and(NotForContentType::const_new("application/octet-stream"))
-                    .and(NotForContentType::const_new("multipart/x-mixed-replace")),
-            ),
+    let compression_layer = CompressionLayer::new().compress_when(
+        DefaultPredicate::new()
+            .and(NotForContentType::const_new("application/octet-stream"))
+            .and(NotForContentType::const_new("multipart/x-mixed-replace")),
+    );
+
+    // 1. Router nội bộ CHỈ nhận lưu lượng đi vào từ Reverse Tunnel (`WSS + Yamux`):
+    //    - KHÔNG gắn `local_admin_router` (/api/proxy/*, /api/local-auth/devices*) -> Proxy không thể gọi dù bị hack!
+    //    - BẮT BUỘC qua `tunnel_ed25519_guard` (Lớp 4: Ed25519 + SHA256(body) + Nonce 120s)
+    let tunnel_guard_state = app_state.clone();
+    let tunnel_app = api::router()
+        .layer(compression_layer.clone())
+        .layer(io_layer.clone())
+        .layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let st = tunnel_guard_state.clone();
+                async move { local_auth::verify::tunnel_ed25519_guard(st, req, next).await }
+            },
+        ))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+        .with_state(app_state.clone());
+
+    let tunnel_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("Không mở được cổng nội bộ cho Reverse Tunnel");
+    let tunnel_internal_addr = tunnel_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            tunnel_listener,
+            tunnel_app.into_make_service_with_connect_info::<SocketAddr>(),
         )
+        .await;
+    });
+    proxy_tunnel::connector::spawn_tunnel_loop(
+        app_state.proxy_tunnel.clone(),
+        app_state.local_auth.clone(),
+        tunnel_internal_addr,
+    );
+
+    // 2. Router cục bộ / LAN (đọc MUOP_BIND_ADDR; khi bind 127.0.0.1 hoặc MUOP_STRICT_LOCAL=1 sẽ chặn DNS Rebinding & Origin lạ)
+    let mut local_app = api::router()
+        .merge(api::local_admin_router())
+        .layer(compression_layer)
         .layer(io_layer)
-        .layer(
+        .layer(axum::middleware::from_fn(
+            local_auth::verify::local_host_origin_guard,
+        ));
+    if !local_auth::verify::strict_local_enabled() {
+        local_app = local_app.layer(
             // Trình duyệt chỉ đọc được header tuỳ chỉnh khi được liệt kê: `X-Frame-Seq` của luồng màn hình
             CorsLayer::permissive()
                 .expose_headers([header::HeaderName::from_static("x-frame-seq")]),
-        )
+        );
+    }
+    let local_otp = app_state.local_auth.otp.clone();
+    let app = local_app
         // Ảnh đính kèm gửi dạng base64 trong JSON: mặc định của axum chỉ 2MB
         .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(app_state);
 
     let port = scanner::listen_port();
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let bind_ip: std::net::IpAddr = std::env::var("MUOP_BIND_ADDR")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+    let addr = SocketAddr::new(bind_ip, port);
 
     let ips = scanner::detect_lan_ips();
     println!("==============================================================");
     println!("🦀 MƯỚP AGENT RUST SERVER (AXUM + SOCKET.IO v4)");
     println!("--------------------------------------------------------------");
-    println!("📡 Đang lắng nghe trên cổng: 0.0.0.0:{}", port);
+    println!("📡 Đang lắng nghe trên cổng: {}:{}", bind_ip, port);
     for ip in &ips {
         println!("👉 Địa chỉ kết nối (LAN/VPN): {}:{}", ip, port);
     }
@@ -250,7 +307,7 @@ async fn serve() {
     println!("==============================================================");
 
     // Khởi chạy biểu tượng System Tray nền (StatusNotifierItem)
-    crate::infra::tray::spawn_system_tray(screen_manager);
+    crate::infra::tray::spawn_system_tray(screen_manager, local_otp);
     // Biểu tượng menu bar trên macOS: do máy chủ khởi chạy (helper cạnh binary)
     crate::infra::mac_tray::spawn_menu_bar();
 
@@ -314,5 +371,174 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = terminate => {}
+    }
+}
+
+/// CLI quản trị Proxy & thiết bị tin cậy ngay trên máy local (hỗ trợ cả máy Linux headless/SSH):
+/// - `muop-agent-server proxy login --url https://proxy.example.com [--name pc-nha]`
+/// - `muop-agent-server proxy status`
+/// - `muop-agent-server proxy logout`
+/// - `muop-agent-server local-otp`
+/// - `muop-agent-server local-devices list|revoke <device-id>`
+/// - `muop-agent-server local-key rotate`
+async fn run_cli_subcommand() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let data_dir = crate::infra::paths::app_data_dir();
+    match args.first().map(String::as_str) {
+        Some("proxy") => match args.get(1).map(String::as_str) {
+            Some("status") => match proxy_tunnel::config::load(&data_dir) {
+                Some(c) => {
+                    println!("Proxy URL  : {}", c.proxy_url);
+                    println!("Node ID    : {}", c.node_id);
+                    println!("Tên máy    : {}", c.node_name);
+                    println!("Tài khoản  : {}", c.owner_email);
+                    println!("Kích hoạt  : {}", c.enabled);
+                }
+                None => println!("Chưa đăng ký máy local với server Proxy nào."),
+            },
+            Some("logout") => {
+                if let Some(cfg) = proxy_tunnel::config::load(&data_dir) {
+                    let _ = proxy_tunnel::client::clear_all_device_keys(&cfg).await;
+                }
+                let store = local_auth::store::TrustedDeviceStore::new(
+                    data_dir.join("trusted_devices.json"),
+                );
+                if let Err(e) = store.clear_all() {
+                    eprintln!("Cảnh báo: không xóa được danh sách thiết bị đã ghép cặp: {e}");
+                }
+                match proxy_tunnel::config::remove(&data_dir) {
+                    Ok(()) => println!("✅ Đã đăng xuất khỏi Proxy và xóa toàn bộ thiết bị đã ghép cặp. Hãy khởi động lại muop-agent-server nếu đang chạy."),
+                    Err(e) => {
+                        eprintln!("Lỗi: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            Some("login") => {
+                let mut url = String::new();
+                let mut name = scanner::detect_hostname();
+                let mut i = 2;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--url" if i + 1 < args.len() => {
+                            url = args[i + 1].clone();
+                            i += 2;
+                        }
+                        "--name" if i + 1 < args.len() => {
+                            name = args[i + 1].clone();
+                            i += 2;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if url.trim().is_empty() {
+                    eprintln!("Cách dùng: muop-agent-server proxy login --url https://proxy.example.com [--name pc-nha]");
+                    std::process::exit(1);
+                }
+                let hostname = scanner::detect_hostname();
+                let pending = match proxy_tunnel::client::start_google_device_flow(&url, &name, &hostname).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("Lỗi khởi tạo gắn máy: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                println!("🔐 Mở đường dẫn sau trên trình duyệt, đăng nhập Google và nhập mã TOTP 6 số để xác nhận:");
+                println!("   {}", pending.authorize_url);
+                println!("   Mã xác nhận máy: {}", pending.user_code);
+                println!("⏳ Đang chờ xác nhận (tối đa {} giây)...", pending.expires_in_secs);
+
+                let deadline = std::time::Instant::now() + Duration::from_secs(pending.expires_in_secs);
+                while std::time::Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    match proxy_tunnel::client::poll_google_device_flow(&pending).await {
+                        proxy_tunnel::client::PollNodeLoginResult::Pending => continue,
+                        proxy_tunnel::client::PollNodeLoginResult::Approved(cfg) => {
+                            if let Err(e) = proxy_tunnel::config::save(&data_dir, &cfg) {
+                                eprintln!("Không lưu được cấu hình: {e}");
+                                std::process::exit(1);
+                            }
+                            println!("✅ Đã gắn máy '{}' (node_id={}) vào tài khoản {}!", cfg.node_name, cfg.node_id, cfg.owner_email);
+                            println!("   Khởi động (hoặc restart) muop-agent-server để kích hoạt Reverse Tunnel.");
+                            return;
+                        }
+                        proxy_tunnel::client::PollNodeLoginResult::Failed(e) => {
+                            eprintln!("❌ Gắn máy thất bại: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                eprintln!("⏰ Hết thời gian chờ xác nhận gắn máy.");
+                std::process::exit(1);
+            }
+            _ => {
+                eprintln!("Cách dùng: muop-agent-server proxy <login|status|logout>");
+                std::process::exit(1);
+            }
+        },
+        Some("local-otp") => {
+            let port = scanner::listen_port();
+            let url = format!("http://127.0.0.1:{port}/api/local-auth/pending");
+            match reqwest::get(&url).await {
+                Ok(resp) => match resp.json::<serde_json::Value>().await {
+                    Ok(v) => {
+                        if let Some(p) = v.get("pending").filter(|x| !x.is_null()) {
+                            println!("🔐 MÃ GHÉP CẶP 6 SỐ : {}", p["otpCode"].as_str().unwrap_or(""));
+                            println!("   Thiết bị         : {} ({})", p["deviceName"].as_str().unwrap_or(""), p["platform"].as_str().unwrap_or(""));
+                            println!("   Tài khoản        : {}", p["email"].as_str().unwrap_or(""));
+                            println!("   IP nguồn         : {}", p["actorIp"].as_str().unwrap_or(""));
+                            println!("   Còn lại          : {} giây", p["remainingSecs"].as_i64().unwrap_or(0));
+                        } else {
+                            println!("Hiện không có yêu cầu ghép cặp nào đang chờ.");
+                        }
+                    }
+                    Err(e) => eprintln!("Lỗi đọc phản hồi local server: {e}"),
+                },
+                Err(e) => eprintln!("Không kết nối được tới muop-agent-server cục bộ ({url}): {e}"),
+            }
+        }
+        Some("local-devices") => {
+            let store = local_auth::store::TrustedDeviceStore::new(data_dir.join("trusted_devices.json"));
+            match args.get(1).map(String::as_str) {
+                Some("list") | None => {
+                    let list = store.list();
+                    if list.is_empty() {
+                        println!("Chưa có thiết bị nào được ghép cặp.");
+                    } else {
+                        for d in list {
+                            println!("{} | {} ({}) | {} | paired_at={}", d.device_id, d.name, d.platform, d.email, d.paired_at);
+                        }
+                    }
+                }
+                Some("revoke") => {
+                    let Some(did) = args.get(2) else {
+                        eprintln!("Cách dùng: muop-agent-server local-devices revoke <device-id>");
+                        std::process::exit(1);
+                    };
+                    if let Err(e) = store.remove(did) {
+                        eprintln!("Lỗi xóa thiết bị: {e}");
+                        std::process::exit(1);
+                    }
+                    if let Some(cfg) = proxy_tunnel::config::load(&data_dir) {
+                        let _ = proxy_tunnel::client::delete_device_key(&cfg, did).await;
+                    }
+                    println!("🛑 Đã thu hồi thiết bị {did} tại máy local và trên Proxy.");
+                }
+                _ => eprintln!("Cách dùng: muop-agent-server local-devices <list|revoke <device-id>>"),
+            }
+        }
+        Some("local-key") if args.get(1).map(String::as_str) == Some("rotate") => {
+            if let Err(e) = local_auth::server_key::rotate(&data_dir) {
+                eprintln!("Lỗi xoay khóa: {e}");
+                std::process::exit(1);
+            }
+            let store = local_auth::store::TrustedDeviceStore::new(data_dir.join("trusted_devices.json"));
+            let _ = store.clear_all();
+            if let Some(cfg) = proxy_tunnel::config::load(&data_dir) {
+                let _ = proxy_tunnel::client::clear_all_device_keys(&cfg).await;
+            }
+            println!("🔄 Đã xoay khóa máy chủ local (server_key) và vô hiệu hóa toàn bộ thiết bị cũ!");
+        }
+        _ => {}
     }
 }

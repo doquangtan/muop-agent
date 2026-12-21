@@ -18,6 +18,9 @@ pub(super) struct SpawnedSubagentMeta {
     pub role: String,
     pub prompt: String,
     pub step_index: usize,
+    /// Thời điểm bước gọi (RFC 3339). `serde(default)`: state cũ chưa có, `sync` sẽ dựng lại
+    #[serde(default)]
+    pub created_at: String,
     pub status: String,
     pub last_action: String,
     pub tool_name: String,
@@ -54,7 +57,7 @@ pub(super) struct TranscriptMeta {
     pub referenced_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct ParsedTranscript {
     pub id: String,
     pub title: String,

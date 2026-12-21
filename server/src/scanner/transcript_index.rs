@@ -211,6 +211,7 @@ fn feed(
                 role: role.clone(),
                 prompt,
                 step_index,
+                created_at: step.created_at.clone(),
                 status: "running".to_string(),
                 last_action: format!("Đang khởi chạy Subagent: {}", role),
                 tool_name: "invoke_subagent".to_string(),
@@ -308,13 +309,25 @@ pub(super) fn sync(id: &str, file_modified: DateTime<Utc>) -> Option<TranscriptM
         if let Some((stored_fp, json)) = crate::infra::store::transcript_meta_get(KIND, id) {
             if stored_fp == fingerprint {
                 if let Ok(meta) = serde_json::from_str::<TranscriptMeta>(&json) {
-                    return Some(meta);
+                    // Metadata cũ không có thời điểm lần gọi thì không dùng: đi tiếp để dựng lại
+                    if meta
+                        .spawned_subagents
+                        .iter()
+                        .all(|sp| !sp.created_at.is_empty())
+                    {
+                        return Some(meta);
+                    }
                 }
             }
         }
     }
 
-    let stored = load_state(id);
+    // State lưu trước khi có thời điểm lần gọi (`created_at`) được dựng lại một lần để có thời điểm đúng
+    let stored = load_state(id).filter(|s| {
+        s.spawned_subagents
+            .iter()
+            .all(|sp| !sp.created_at.is_empty())
+    });
     if let Some(state) = &stored {
         if state.indexed_bytes == len {
             // Không có byte mới: metadata đã lưu vẫn đúng, chỉ làm mới nếu dấu vết file đổi

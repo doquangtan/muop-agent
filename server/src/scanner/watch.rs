@@ -73,6 +73,7 @@ pub fn invalidate_quota_cache() {
 /// Phát hiện danh sách các conversation có thay đổi thực tế (chỉ scan và gửi event mỗi conversation đó)
 pub fn detect_changed_sessions(tracker: &mut SessionChangeTracker) -> DetectedChanges {
     let mut changed_top_ids = HashSet::new();
+    let mut changed_child_ids: Vec<String> = Vec::new();
     let mut projects_changed = false;
     let mut seen_ids: HashSet<String> = HashSet::new();
 
@@ -145,6 +146,9 @@ pub fn detect_changed_sessions(tracker: &mut SessionChangeTracker) -> DetectedCh
                         .transcript_fingerprints
                         .insert(id.clone(), (mtime, size));
                     // Nếu id là subagent, trigger cập nhật session cha
+                    if subagent_ids.contains(&id) {
+                        changed_child_ids.push(id.clone());
+                    }
                     if let Some(parent) = child_to_parent.get(&id) {
                         changed_top_ids.insert(parent.clone());
                     } else if !subagent_ids.contains(&id) {
@@ -201,6 +205,9 @@ pub fn detect_changed_sessions(tracker: &mut SessionChangeTracker) -> DetectedCh
             projects_changed = true;
         }
     }
+
+    // Transcript con vừa đổi: parse sẵn để lần mở chi tiết không phải parse (giới hạn mỗi lần quét)
+    super::subagents::prewarm_child_transcripts(&changed_child_ids, &db_meta_map);
 
     DetectedChanges {
         changed_sessions: changed_top_ids.into_iter().collect(),

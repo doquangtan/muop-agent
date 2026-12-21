@@ -163,6 +163,19 @@ pub struct SubagentLane {
     /// `false` với lane suy đoán từ tên agent trong .agents (không chứng minh được là đã được gọi).
     #[serde(default)]
     pub spawned: bool,
+    /// Bước của lần gọi subagent trong transcript cha (`stepIndex` của bước chứa tool gọi agent).
+    /// Client dùng để biết lane thuộc lượt nào: các bước của lượt đó chứa `spawnStepIndex` của lane.
+    /// Lane không phải lần gọi (Coordinator, suy đoán) = 0.
+    #[serde(default)]
+    pub spawn_step_index: usize,
+    /// Thời điểm bước gọi subagent (RFC 3339), chung cho mọi thành viên của một chuỗi. Client dùng để gắn lane
+    /// vào lượt theo thời gian. Rỗng = không rõ (dữ liệu cũ): client dùng `spawn_step_index`.
+    #[serde(default)]
+    pub spawned_at: String,
+    /// Nguồn (`claude-cli` | `agy`) của thành viên chuỗi đã sinh ra lane. Rỗng khi không thuộc chuỗi.
+    /// Lượt trả lời của một provider chỉ lấy các lane cùng nguồn.
+    #[serde(default)]
+    pub member_source: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

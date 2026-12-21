@@ -32,14 +32,23 @@ pub struct AppState {
     pub claude_channels: ClaudeChannels,
     /// Quay màn hình và phát luồng về app (bật bằng checkbox trên tray)
     pub screen: Arc<crate::screen::ScreenManager>,
+    /// Bảo vệ Lớp 3 & Lớp 4: 6 số OTP cục bộ, `Key_X`, `trusted_devices.json`, xác minh chữ ký Ed25519
+    pub local_auth: crate::local_auth::LocalAuthManager,
+    /// Reverse Tunnel WSS + Yamux từ máy local lên `muop-agent-proxy`
+    pub proxy_tunnel: crate::proxy_tunnel::ProxyTunnelManager,
 }
 
 impl AppState {
     pub fn new(io: SocketIo) -> Self {
         let screen = crate::screen::ScreenManager::new(io.clone());
+        let data_dir = crate::infra::paths::app_data_dir();
+        let local_auth = crate::local_auth::LocalAuthManager::new(io.clone(), data_dir.clone());
+        let proxy_tunnel = crate::proxy_tunnel::ProxyTunnelManager::new_with_io(io.clone(), data_dir);
         Self {
             io,
             screen,
+            local_auth,
+            proxy_tunnel,
             active_streams: Arc::new(Mutex::new(HashMap::new())),
             running_pids: Arc::new(Mutex::new(HashMap::new())),
             adopted_turns: Arc::new(Mutex::new(HashMap::new())),

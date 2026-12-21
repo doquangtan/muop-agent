@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:http/http.dart' as http;
 
 import 'package:muop_agent/core/config/server_config.dart';
+import 'package:muop_agent/core/network/proxy_auth_session.dart';
 import 'package:muop_agent/core/network/rest_client.dart';
 import 'package:muop_agent/core/network/socket_gateway.dart';
 import 'package:muop_agent/features/screen/data/local_ips_stub.dart'
@@ -398,11 +399,27 @@ class ScreenRepositoryImpl implements ScreenRepository {
       final client = http.Client();
       onClient(client);
       try {
-        final req = http.Request(
-          'GET',
-          Uri.parse('${normalizeBaseUrl(base)}/api/screen/tiles'),
+        final uri = Uri.parse('${normalizeBaseUrl(base)}/api/screen/tiles');
+        var req = http.Request('GET', uri);
+        req.headers.addAll(
+          await ProxyAuthSession.instance.signedHeadersFor('GET', uri),
         );
-        final response = await client.send(req).timeout(_streamConnectTimeout);
+        var response = await client.send(req).timeout(_streamConnectTimeout);
+        if (response.statusCode == 401) {
+          await response.stream.drain<void>();
+          if (await ProxyAuthSession.instance.refreshAccessToken(uri)) {
+            req = http.Request('GET', uri);
+            req.headers.addAll(
+              await ProxyAuthSession.instance.signedHeadersFor('GET', uri),
+            );
+            response = await client.send(req).timeout(_streamConnectTimeout);
+          }
+        }
+        if (response.statusCode == 403) {
+          final errText = await response.stream.bytesToString();
+          ProxyAuthSession.instance.inspectPairingError(uri, 403, errText);
+          throw StateError('HTTP 403');
+        }
         final contentType =
             (response.headers['content-type'] ?? '').toLowerCase();
         if (response.statusCode == 404 ||
@@ -481,11 +498,27 @@ class ScreenRepositoryImpl implements ScreenRepository {
       final client = http.Client();
       onClient(client);
       try {
-        final req = http.Request(
-          'GET',
-          Uri.parse('${normalizeBaseUrl(base)}/api/screen/stream'),
+        final uri = Uri.parse('${normalizeBaseUrl(base)}/api/screen/stream');
+        var req = http.Request('GET', uri);
+        req.headers.addAll(
+          await ProxyAuthSession.instance.signedHeadersFor('GET', uri),
         );
-        final response = await client.send(req).timeout(_streamConnectTimeout);
+        var response = await client.send(req).timeout(_streamConnectTimeout);
+        if (response.statusCode == 401) {
+          await response.stream.drain<void>();
+          if (await ProxyAuthSession.instance.refreshAccessToken(uri)) {
+            req = http.Request('GET', uri);
+            req.headers.addAll(
+              await ProxyAuthSession.instance.signedHeadersFor('GET', uri),
+            );
+            response = await client.send(req).timeout(_streamConnectTimeout);
+          }
+        }
+        if (response.statusCode == 403) {
+          final errText = await response.stream.bytesToString();
+          ProxyAuthSession.instance.inspectPairingError(uri, 403, errText);
+          throw StateError('HTTP 403');
+        }
         final contentType =
             (response.headers['content-type'] ?? '').toLowerCase();
         if (response.statusCode == 404 ||

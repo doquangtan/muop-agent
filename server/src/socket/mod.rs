@@ -10,12 +10,27 @@ use socketioxide::{
 use std::net::SocketAddr;
 
 /// Kiểm tra socket đến từ thiết bị khác (không phải loopback hay IP của chính máy chủ).
+/// Kết nối đi qua Reverse Tunnel Proxy (`ProxyActorContext.via_proxy == true`) luôn được tính là từ xa.
 fn socket_is_remote(s: &SocketRef) -> bool {
+    if s.req_parts()
+        .extensions
+        .get::<crate::local_auth::verify::ProxyActorContext>()
+        .is_some_and(|ctx| ctx.via_proxy)
+    {
+        return true;
+    }
     let Some(info) = s.req_parts().extensions.get::<ConnectInfo<SocketAddr>>() else {
         return false;
     };
     let locals = scanner::detect_lan_ips();
     crate::screen::input::is_remote_peer(info.0.ip(), &locals)
+}
+
+fn socket_is_read_only(s: &SocketRef) -> bool {
+    s.req_parts()
+        .extensions
+        .get::<crate::local_auth::verify::ProxyActorContext>()
+        .is_some_and(|ctx| ctx.role == "viewer")
 }
 
 /// Đối số của các event `request-*` theo phiên hội thoại
@@ -37,6 +52,17 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
     crate::processes::watch::init(io.clone());
     io.ns("/", move |socket: SocketRef| {
         tracing::info!("⚡ Socket.IO Client connected: {}", socket.id);
+        // Chỉ socket cục bộ (không đi qua Proxy/LAN xa) mới vào room `local-only` để nhận `proxy:status` & mã 6 số OTP local
+        if !socket_is_remote(&socket) {
+            let _ = socket.join("local-only");
+            let _ = socket.emit(
+                "proxy:status",
+                &connect_state.proxy_tunnel.status_payload("snapshot", None),
+            );
+            if let Some(otp) = connect_state.local_auth.otp.current_display() {
+                let _ = socket.emit("local-auth:pairing-request", &otp);
+            }
+        }
         // Đăng nhập agy / claude: đẩy trạng thái hiện tại và nhận lệnh `*:auth:*`
         crate::agy_auth::socket::register(&socket);
         crate::claude_auth::socket::register(&socket);
@@ -233,10 +259,11 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
             "screen:input",
             move |s: SocketRef, Data::<crate::screen::input::RemoteInputEvent>(event)| {
                 let st = screen_input_state.clone();
+                let read_only = socket_is_read_only(&s);
                 async move {
-                    if !is_remote_client {
+                    if read_only || !is_remote_client {
                         tracing::debug!(
-                            "Bỏ qua screen:input từ máy cục bộ (socket {})",
+                            "Bỏ qua screen:input từ máy cục bộ hoặc viewer (socket {})",
                             s.id
                         );
                         return;
@@ -251,9 +278,18 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
 
         // Yêu cầu bật quyền điều khiển từ xa trên máy chủ (mở lại portal RemoteDesktop hoặc cài đặt macOS)
         let screen_ctrl_state = connect_state.clone();
-        socket.on("screen:enable-control", move |_s: SocketRef, ack: AckSender| {
+        socket.on("screen:enable-control", move |s: SocketRef, ack: AckSender| {
             let st = screen_ctrl_state.clone();
+            let read_only = socket_is_read_only(&s);
             async move {
+                if read_only {
+                    let _ = ack.send(&json!({
+                        "ok": false,
+                        "status": st.screen.status(),
+                        "error": "Vai trò viewer không được phép điều khiển máy.",
+                    }));
+                    return;
+                }
                 if !is_remote_client {
                     let _ = ack.send(&json!({
                         "ok": false,
@@ -285,9 +321,18 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
         let screen_sel_state = connect_state.clone();
         socket.on(
             "screen:select",
-            move |_s: SocketRef, Data::<serde_json::Value>(data), ack: AckSender| {
+            move |s: SocketRef, Data::<serde_json::Value>(data), ack: AckSender| {
                 let st = screen_sel_state.clone();
+                let read_only = socket_is_read_only(&s);
                 async move {
+                    if read_only {
+                        let _ = ack.send(&json!({
+                            "ok": false,
+                            "error": "Vai trò viewer chỉ được phép xem dữ liệu.",
+                            "status": st.screen.status(),
+                        }));
+                        return;
+                    }
                     let Some(index) = data.get("index").and_then(serde_json::Value::as_u64) else {
                         let _ = ack.send(&json!({
                             "ok": false,
@@ -332,9 +377,18 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
         let send_state = connect_state.clone();
         socket.on(
             "chat:send",
-            move |Data::<ChatSendRequest>(req), ack: AckSender| {
+            move |s: SocketRef, Data::<ChatSendRequest>(req), ack: AckSender| {
                 let st = send_state.clone();
+                let read_only = socket_is_read_only(&s);
                 async move {
+                    if read_only {
+                        let _ = ack.send(&json!({
+                            "ok": false,
+                            "conversationId": req.conversation_id,
+                            "error": "Vai trò viewer không được phép gửi tin nhắn.",
+                        }));
+                        return;
+                    }
                     let res = crate::chat::handoff::send_routed(st.clone(), req).await;
                     // Ack trước, rồi mới quét session để phát: quét có thể chậm (đường dẫn trên mount),
                     // không được làm máy gọi (máy chính qua cầu nối) hết thời gian chờ ack
@@ -354,7 +408,16 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
             "ssh:open",
             move |s: SocketRef, Data::<SshTerminalOpenRequest>(req), ack: AckSender| {
                 let st = term_open_state.clone();
+                let read_only = socket_is_read_only(&s);
                 async move {
+                    if read_only {
+                        let _ = ack.send(&SshTerminalOpenResponse {
+                            ok: false,
+                            session_id: String::new(),
+                            error: "Vai trò viewer không được phép mở phiên SSH.".to_string(),
+                        });
+                        return;
+                    }
                     let t0 = std::time::Instant::now();
                 tracing::info!("[SSH] nhận ssh:open");
                     let sid = crate::ssh::terminal::new_session_id();
@@ -441,7 +504,10 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
         );
         socket.on(
             "ssh:input",
-            move |Data::<SshTerminalInputRequest>(req)| async move {
+            move |s: SocketRef, Data::<SshTerminalInputRequest>(req)| async move {
+                if socket_is_read_only(&s) {
+                    return;
+                }
                 if let Err(e) = crate::ssh::terminal::write_input(&req.session_id, &req.data) {
                     tracing::warn!("ssh:input lỗi: {e}");
                 }
@@ -449,20 +515,33 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
         );
         socket.on(
             "ssh:resize",
-            move |Data::<SshTerminalResizeRequest>(req)| async move {
+            move |s: SocketRef, Data::<SshTerminalResizeRequest>(req)| async move {
+                if socket_is_read_only(&s) {
+                    return;
+                }
                 let _ = crate::ssh::terminal::resize(&req.session_id, req.cols, req.rows);
             },
         );
         socket.on(
             "ssh:close",
-            move |Data::<SshTerminalSessionRequest>(req)| async move {
+            move |s: SocketRef, Data::<SshTerminalSessionRequest>(req)| async move {
+                if socket_is_read_only(&s) {
+                    return;
+                }
                 let _ = crate::ssh::terminal::close(&req.session_id);
             },
         );
         // Mật khẩu người dùng nhập khi ssh đang hỏi trên PTY (không đi qua log, không lưu ngoài DB khi save)
         socket.on(
             "ssh:password",
-            move |Data::<SshPasswordSubmitRequest>(req), ack: AckSender| async move {
+            move |s: SocketRef, Data::<SshPasswordSubmitRequest>(req), ack: AckSender| async move {
+                if socket_is_read_only(&s) {
+                    let _ = ack.send(&SshPasswordSubmitResponse {
+                        ok: false,
+                        error: "Vai trò viewer không được phép tương tác SSH.".to_string(),
+                    });
+                    return;
+                }
                 let res = match crate::ssh::terminal::submit_password(
                     &req.session_id,
                     &req.password,
@@ -531,9 +610,18 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
         let stop_state = connect_state.clone();
         socket.on(
             "chat:stop",
-            move |Data::<ChatStopRequest>(req), ack: AckSender| {
+            move |s: SocketRef, Data::<ChatStopRequest>(req), ack: AckSender| {
                 let st = stop_state.clone();
+                let read_only = socket_is_read_only(&s);
                 async move {
+                    if read_only {
+                        let _ = ack.send(&json!({
+                            "ok": false,
+                            "stopped": false,
+                            "error": "Vai trò viewer không được phép dừng lượt AI.",
+                        }));
+                        return;
+                    }
                     let stopped = chat::stop_chat_turn(&st, &req.conversation_id);
                     let peer_stopped =
                         crate::bridge::stop_linked_continuations(&req.conversation_id).await;

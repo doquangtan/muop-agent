@@ -1,13 +1,15 @@
+use crate::local_auth::otp::LocalOtpManager;
 use crate::screen::ScreenManager;
 use ksni::menu::*;
 use ksni::{Icon, MenuItem, ToolTip, Tray, TrayMethods};
 use std::sync::{Arc, LazyLock, OnceLock};
 
-/// Handle của tray đang chạy, để làm mới menu sau khi trạng thái quay màn hình đổi
+/// Handle của tray đang chạy, để làm mới menu sau khi trạng thái quay màn hình hoặc mã OTP đổi
 static TRAY_HANDLE: OnceLock<ksni::Handle<MuopAgentTray>> = OnceLock::new();
 
 pub struct MuopAgentTray {
     pub screen: Arc<ScreenManager>,
+    pub otp: Arc<LocalOtpManager>,
 }
 
 impl Tray for MuopAgentTray {
@@ -29,12 +31,20 @@ impl Tray for MuopAgentTray {
     }
 
     fn tool_tip(&self) -> ToolTip {
-        ToolTip {
-            title: "Mướp Agent Server Engine".to_string(),
-            description: format!(
+        let description = if let Some(otp) = self.otp.current_display() {
+            format!(
+                "🔐 Mã OTP ghép cặp: {} • {} ({})",
+                otp.otp_code, otp.device_name, otp.email
+            )
+        } else {
+            format!(
                 "📡 Cổng: 0.0.0.0:{} • Socket.IO Realtime Active",
                 crate::scanner::listen_port()
-            ),
+            )
+        };
+        ToolTip {
+            title: "Mướp Agent Server Engine".to_string(),
+            description,
             icon_name: "muop-agent-server".to_string(),
             icon_pixmap: Vec::new(),
         }
@@ -90,6 +100,48 @@ impl Tray for MuopAgentTray {
             .into(),
             MenuItem::Separator,
         ];
+        // Nếu đang có yêu cầu ghép cặp từ thiết bị từ xa: hiện mã 6 số OTP ngay trong menu System Tray
+        if let Some(otp) = self.otp.current_display() {
+            let otp_code = otp.otp_code.clone();
+            items.push(
+                StandardItem {
+                    label: format!(
+                        "🔐 Mã OTP ghép cặp: {} (còn {}s — bấm sao chép)",
+                        otp.otp_code,
+                        otp.remaining_secs.max(0)
+                    ),
+                    icon_name: "dialog-password".to_string(),
+                    activate: Box::new(move |_| {
+                        copy_to_clipboard(&otp_code);
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            items.push(
+                StandardItem {
+                    label: format!(
+                        "   📱 {} ({}) · {}",
+                        otp.device_name, otp.platform, otp.email
+                    ),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+            items.push(
+                StandardItem {
+                    label: "❌ Từ chối yêu cầu ghép cặp OTP".to_string(),
+                    icon_name: "process-stop".to_string(),
+                    activate: Box::new(|this: &mut Self| {
+                        this.otp.reject_active();
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            items.push(MenuItem::Separator);
+        }
         // Mục mở UI chỉ có khi đã cài gói muop-agent-ui (không có UI thì không hiện nút)
         if ui_installed() {
             items.push(
@@ -177,13 +229,15 @@ fn screen_label(status: &crate::screen::ScreenStatus) -> String {
     }
 }
 
-/// Làm mới menu tray (checkbox) sau khi trạng thái đổi. Gọi từ trong runtime Tokio.
+/// Làm mới menu tray (checkbox, OTP) sau khi trạng thái đổi. An toàn khi gọi ngoài runtime Tokio.
 pub fn refresh() {
     if let Some(handle) = TRAY_HANDLE.get() {
         let handle = handle.clone();
-        tokio::spawn(async move {
-            handle.update(|_| {}).await;
-        });
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                handle.update(|_| {}).await;
+            });
+        }
     }
 }
 
@@ -262,7 +316,37 @@ async fn gui_shell_present(conn: &zbus::Connection) -> bool {
     false
 }
 
-pub fn spawn_system_tray(screen: Arc<ScreenManager>) {
+/// Sao chép chuỗi ngắn (mã OTP 6 số) vào clipboard Linux (hỗ trợ cả Wayland `wl-copy` và X11 `xclip`/`xsel`)
+fn copy_to_clipboard(text: &str) {
+    let payload = text.to_string();
+    std::thread::spawn(move || {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let candidates: [(&str, &[&str]); 3] = [
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ];
+        for (bin, args) in candidates {
+            if let Ok(mut child) = Command::new(bin)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(payload.as_bytes());
+                }
+                if child.wait().is_ok_and(|s| s.success()) {
+                    return;
+                }
+            }
+        }
+    });
+}
+
+pub fn spawn_system_tray(screen: Arc<ScreenManager>, otp: Arc<LocalOtpManager>) {
     // System tray dùng StatusNotifierItem qua D-Bus (chỉ Linux). Nơi khác bỏ qua, server vẫn chạy bình thường.
     if !crate::infra::platform::IS_LINUX {
         tracing::info!(
@@ -281,6 +365,7 @@ pub fn spawn_system_tray(screen: Arc<ScreenManager>) {
             // khi org.kde.StatusNotifierWatcher xuất hiện (khi đăng nhập), thay vì trả lỗi.
             let tray = MuopAgentTray {
                 screen: screen.clone(),
+                otp: otp.clone(),
             };
             match tray.assume_sni_available(true).spawn().await {
                 Ok(handle) => {

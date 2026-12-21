@@ -1,10 +1,23 @@
 use crate::chat::AppState;
+use crate::local_auth::verify::ProxyActorContext;
 use crate::scanner;
-use axum::{extract::State, response::IntoResponse, Json};
+use axum::{extract::State, response::IntoResponse, Extension, Json};
 use chrono::Utc;
 use serde_json::json;
 
-pub async fn handle_ping() -> impl IntoResponse {
+pub async fn handle_ping(actor: Option<Extension<ProxyActorContext>>) -> impl IntoResponse {
+    let hide_net = actor.is_some_and(|e| e.0.via_proxy)
+        || std::env::var("MUOP_HIDE_NET_INFO")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if hide_net {
+        return Json(json!({
+            "status": "ok",
+            "app": "muop-agent-rust-server",
+            "engine": "rust-axum-socketio",
+            "timestamp": Utc::now().to_rfc3339(),
+        }));
+    }
     let ips = scanner::detect_lan_ips();
     let hostname = scanner::detect_hostname();
     Json(json!({

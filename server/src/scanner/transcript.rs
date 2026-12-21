@@ -739,6 +739,7 @@ mod meta_tests {
                 role: "Worker".into(),
                 prompt: "p".into(),
                 step_index: 3,
+                created_at: String::new(),
                 status: "completed".into(),
                 last_action: "ok".into(),
                 tool_name: "invoke_subagent".into(),

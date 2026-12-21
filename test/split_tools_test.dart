@@ -346,7 +346,7 @@ void main() {
                   onInspectFileChange: (_, _) {},
                   onDownloadFile: (_) {},
                   onOpenDownloadedFile: (_) {},
-                  onOpenAgentMap: () {},
+                  onOpenTurnAgentMap: (_) {},
                 ),
               ),
             ),
@@ -355,7 +355,8 @@ void main() {
         await tester.pump(const Duration(milliseconds: 300));
 
         expect(find.byKey(const Key('composer-text-field')), findsOneWidget);
-        expect(find.text('Agent map'), findsOneWidget);
+        // Agent map không còn ở chatbox: chỉ hiện ở chip của lượt có sub-agent
+        expect(find.text('Agent map'), findsNothing);
         expect(tester.takeException(), isNull);
       },
     );

@@ -51,7 +51,16 @@ pub async fn serve(port: u16, root: PathBuf) {
             root.display()
         );
     }
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let bind_ip: std::net::IpAddr = std::env::var("MUOP_WEB_BIND_ADDR")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .or_else(|| {
+            std::env::var("MUOP_BIND_ADDR")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+        })
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+    let addr = SocketAddr::new(bind_ip, port);
     match tokio::net::TcpListener::bind(addr).await {
         Ok(listener) => {
             tracing::info!("Bản web đang phục vụ tại cổng {port} ({})", root.display());

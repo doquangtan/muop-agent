@@ -8,6 +8,7 @@ import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/theme/chat_theme_painter.dart';
+import 'package:muop_agent/core/widgets/authenticated_network_image.dart';
 import 'package:muop_agent/core/widgets/complete_markdown_doc_view.dart';
 import 'package:muop_agent/core/widgets/desktop_panel.dart';
 import 'package:muop_agent/core/widgets/glass_scaffold.dart';
@@ -3204,33 +3205,10 @@ class _FileDiffAndContentPaneState extends State<FileDiffAndContentPane> {
                     }
                   },
                   child: Center(
-                    child: Image.network(
-                      imageUrl,
+                    child: AuthenticatedNetworkImage(
+                      url: imageUrl,
                       fit: BoxFit.contain,
-                      loadingBuilder: (context, child, loadingProgress) {
-                        if (loadingProgress == null) return child;
-                        final total = loadingProgress.expectedTotalBytes;
-                        final loaded = loadingProgress.cumulativeBytesLoaded;
-                        final progress =
-                            total != null && total > 0 ? loaded / total : null;
-
-                        return Center(
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              CircularProgressIndicator(value: progress),
-                              const SizedBox(height: 10),
-                              Text(
-                                progress != null
-                                    ? 'Đang tải ảnh: ${(progress * 100).toInt()}%'
-                                    : 'Đang tải ảnh...',
-                                style: textTheme.bodySmall,
-                              ),
-                            ],
-                          ),
-                        );
-                      },
-                      errorBuilder: (context, error, stackTrace) {
+                      errorBuilder: (context, error) {
                         return Center(
                           child: Padding(
                             padding: const EdgeInsets.all(20),
