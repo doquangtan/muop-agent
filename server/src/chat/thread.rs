@@ -182,7 +182,11 @@ pub fn member_summary(
 
 /// Lấy các sub-agent được spawn thật của một thành viên (bỏ lane `Coordinator`),
 /// gán `parent_id = member_id` cho các con trực tiếp để Agent map gắn đúng vào nút gốc của thành viên đó.
-pub fn reparent_member_lanes(member_id: &str, lanes: &[SubagentLane]) -> Vec<SubagentLane> {
+pub fn reparent_member_lanes(
+    member_id: &str,
+    member_source: &str,
+    lanes: &[SubagentLane],
+) -> Vec<SubagentLane> {
     lanes
         .iter()
         .filter(|lane| lane.spawned && lane.id != "Coordinator")
@@ -191,6 +195,7 @@ pub fn reparent_member_lanes(member_id: &str, lanes: &[SubagentLane]) -> Vec<Sub
             if copy.parent_id.is_empty() || copy.parent_id == "Coordinator" {
                 copy.parent_id = member_id.to_string();
             }
+            copy.member_source = member_source.to_string();
             copy
         })
         .collect()
@@ -249,7 +254,7 @@ pub fn merge_thread_sessions(
             active_status = sess.status.clone();
         }
         merged_members.push(member_summary(&sess, None, None, None, None));
-        let member_lanes = reparent_member_lanes(&sess.id, &sess.subagent_lanes);
+        let member_lanes = reparent_member_lanes(&sess.id, &sess.source, &sess.subagent_lanes);
         if member_lanes.iter().any(|l| l.status == "running") {
             any_running = true;
         }
@@ -796,6 +801,9 @@ mod tests {
 
     fn mk_lane(id: &str, name: &str, parent_id: &str, status: &str, spawned: bool) -> SubagentLane {
         SubagentLane {
+            spawn_step_index: 0,
+            spawned_at: String::new(),
+            member_source: String::new(),
             id: id.to_string(),
             name: name.to_string(),
             role: String::new(),

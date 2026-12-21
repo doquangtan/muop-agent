@@ -7,6 +7,20 @@ final serverAddressProvider = NotifierProvider<ServerAddressNotifier, String>(
   ServerAddressNotifier.new,
 );
 
+/// Bộ đếm phiên chuyển đổi máy chủ (tăng lên khi đổi giữa nhiều tài khoản Google / node local
+/// cùng đi qua một địa chỉ Proxy để buộc Dashboard dựng lại và tải dữ liệu của máy local mới).
+final serverSwitchRevisionProvider =
+    NotifierProvider<ServerSwitchRevisionNotifier, int>(
+  ServerSwitchRevisionNotifier.new,
+);
+
+class ServerSwitchRevisionNotifier extends Notifier<int> {
+  @override
+  int build() => 0;
+
+  void bump() => state = state + 1;
+}
+
 class ServerAddressNotifier extends Notifier<String> {
   @override
   String build() => defaultHostAddress;

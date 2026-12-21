@@ -103,10 +103,13 @@ const MAX_LANES: usize = 200;
 /// `<session>/subagents/agent-<id>.jsonl`, kể cả agent cháu; quan hệ cha-con lấy từ
 /// transcript đã gọi tool `Agent` (`parent_id` của lane). Sub-agent đang chạy chưa có
 /// `agentId` nên được ghép theo prompt giao việc.
+/// `turn_start`: chỉ số lần gọi đầu tiên của lượt hiện tại; các lần gọi trước đó là lịch sử
+/// (lane không hiện "đang chạy" trừ khi là lần gọi của lượt này).
 pub(super) fn build_subagent_lanes(
     session_path: &Path,
     spawns: &[SpawnedAgent],
     project_name: &str,
+    turn_start: usize,
 ) -> Vec<SubagentLane> {
     if spawns.is_empty() {
         return Vec::new();
@@ -120,14 +123,19 @@ pub(super) fn build_subagent_lanes(
                 .collect()
         })
         .unwrap_or_default();
+    let current_ids = spawns[turn_start.min(spawns.len())..]
+        .iter()
+        .map(|s| s.tool_use_id.clone())
+        .collect();
     let mut builder = LaneBuilder {
         dir,
         files,
         used: HashSet::new(),
         project_name,
         out: Vec::new(),
+        current_ids,
     };
-    builder.add_level(spawns, "", 1);
+    builder.add_level(spawns, "", 1, None);
     builder.out
 }
 
@@ -137,26 +145,52 @@ struct LaneBuilder<'a> {
     used: HashSet<PathBuf>,
     project_name: &'a str,
     out: Vec<SubagentLane>,
+    /// Id các lần gọi của lượt hiện tại. Chỉ lane của lượt này được phép hiện "đang chạy".
+    current_ids: HashSet<String>,
 }
 
 impl LaneBuilder<'_> {
     /// Dựng lane cho các sub-agent của một tầng (con của `parent_id`), rồi đệ quy xuống agent cháu
-    fn add_level(&mut self, spawns: &[SpawnedAgent], parent_id: &str, depth: usize) {
+    /// `inherited`: với agent cháu, bước gọi và quyền "đang chạy" của lane cha (agent cháu nằm trong
+    /// transcript của cha nên không có bước riêng trong transcript của session).
+    fn add_level(
+        &mut self,
+        spawns: &[SpawnedAgent],
+        parent_id: &str,
+        depth: usize,
+        inherited: Option<(usize, bool)>,
+    ) {
         let transcripts = self.resolve_transcripts(spawns);
         for (spawn, transcript) in spawns.iter().zip(transcripts) {
             if self.out.len() >= MAX_LANES {
                 return;
             }
+            let (spawn_step, running_allowed) = inherited.unwrap_or((
+                spawn.step_index,
+                self.current_ids.contains(&spawn.tool_use_id),
+            ));
             let child = transcript.and_then(|p| parse_session_parts(&p, true));
             let (child_session, child_spawns) = match child {
                 Some((session, spawns)) => (Some(session), spawns),
                 None => (None, Vec::new()),
             };
-            let lane = build_lane(spawn, child_session.as_ref(), self.project_name, parent_id);
+            let lane = build_lane(
+                spawn,
+                child_session.as_ref(),
+                self.project_name,
+                parent_id,
+                spawn_step,
+                running_allowed,
+            );
             let lane_id = lane.id.clone();
             self.out.push(lane);
             if depth < MAX_LANE_DEPTH && !child_spawns.is_empty() {
-                self.add_level(&child_spawns, &lane_id, depth + 1);
+                self.add_level(
+                    &child_spawns,
+                    &lane_id,
+                    depth + 1,
+                    Some((spawn_step, running_allowed)),
+                );
             }
         }
     }
@@ -202,6 +236,8 @@ fn build_lane(
     child: Option<&ConversationSession>,
     project_name: &str,
     parent_id: &str,
+    spawn_step: usize,
+    running_allowed: bool,
 ) -> SubagentLane {
     let mut steps = child.map(|c| c.steps.clone()).unwrap_or_default();
     if steps.len() > SNAPSHOT_STEP_LIMIT {
@@ -210,6 +246,14 @@ fn build_lane(
     let last = steps.last();
     let last_tool = last.and_then(|s| s.tool_calls.last());
     let completed = spawn.completed;
+    // Lane của lượt đã xong mà không có thông báo hoàn tất thì không còn chạy: hiện là gián đoạn
+    let state = if completed {
+        "completed"
+    } else if running_allowed {
+        "running"
+    } else {
+        "interrupted"
+    };
     let files_modified = child
         .map(|c| {
             let mut out: Vec<String> = Vec::new();
@@ -234,8 +278,8 @@ fn build_lane(
         name: spawn.name.clone(),
         role: spawn.role.clone(),
         target_repo: project_name.to_string(),
-        status: if completed { "completed" } else { "running" }.to_string(),
-        current_phase: if completed { "completed" } else { "running" }.to_string(),
+        status: state.to_string(),
+        current_phase: state.to_string(),
         current_step_index: last.map(|s| s.step_index).unwrap_or(0),
         current_action_text: last_tool
             .map(|t| t.summary_label.clone())
@@ -248,6 +292,9 @@ fn build_lane(
         files_modified,
         last_updated: child.map(|c| c.updated_at.clone()),
         parent_id: parent_id.to_string(),
+        spawn_step_index: spawn_step,
+        spawned_at: spawn.created_at.clone(),
+        member_source: String::new(),
         spawned: true,
     }
 }
@@ -301,6 +348,8 @@ mod lane_tree_tests {
         fs::write(sub_dir.join("agent-B1.jsonl"), user_line("Build B")).unwrap();
 
         let spawns = vec![SpawnedAgent {
+            step_index: 0,
+            created_at: String::new(),
             tool_use_id: "toolA".into(),
             name: "general-purpose".into(),
             role: "A".into(),
@@ -308,7 +357,7 @@ mod lane_tree_tests {
             agent_id: Some("A1".into()),
             completed: false,
         }];
-        let lanes = build_subagent_lanes(&session, &spawns, "proj");
+        let lanes = build_subagent_lanes(&session, &spawns, "proj", 0);
         let _ = fs::remove_dir_all(&root);
 
         assert_eq!(lanes.len(), 2);
@@ -318,5 +367,41 @@ mod lane_tree_tests {
         assert_eq!(b.parent_id, "toolA");
         assert_eq!(a.status, "running");
         assert_eq!(b.status, "completed");
+    }
+
+    fn spawn_at(step: usize, completed: bool) -> SpawnedAgent {
+        SpawnedAgent {
+            step_index: step,
+            created_at: String::new(),
+            tool_use_id: format!("t{step}"),
+            name: "general-purpose".into(),
+            role: "r".into(),
+            prompt: "p".into(),
+            agent_id: None,
+            completed,
+        }
+    }
+
+    #[test]
+    fn unfinished_lane_from_earlier_turn_is_interrupted_not_running() {
+        // Lượt trước, chưa có thông báo hoàn tất: không được hiện "đang chạy"
+        let old = build_lane(&spawn_at(3, false), None, "proj", "", 3, false);
+        assert_eq!(old.status, "interrupted");
+        assert_eq!(old.spawn_step_index, 3);
+        // Lượt hiện tại chưa xong: đang chạy
+        let current = build_lane(&spawn_at(9, false), None, "proj", "", 9, true);
+        assert_eq!(current.status, "running");
+        // Đã có thông báo hoàn tất: luôn completed
+        let done = build_lane(&spawn_at(1, true), None, "proj", "", 1, false);
+        assert_eq!(done.status, "completed");
+    }
+
+    #[test]
+    fn spawn_state_saved_before_step_index_still_loads() {
+        // State đã lưu trước khi có `step_index` phải đọc được (nếu không, chi tiết conversation trả 404)
+        let old = r#"{"tool_use_id":"t1","name":"general-purpose","role":"r","prompt":"p","agent_id":null,"completed":true}"#;
+        let spawn: SpawnedAgent = serde_json::from_str(old).expect("state cũ phải đọc được");
+        assert_eq!(spawn.step_index, 0);
+        assert!(spawn.completed);
     }
 }

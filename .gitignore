@@ -50,3 +50,12 @@ android/build/
 
 # Gói cài đặt macOS
 *.pkg
+
+# Cấu hình bí mật của muop-agent-proxy (không bao giờ commit lên git)
+proxy/.env
+proxy/proxy.toml
+proxy/certs/
+proxy/client_secret_*.json
+proxy/*.key
+proxy/*.pem
+proxy/*.jsonl

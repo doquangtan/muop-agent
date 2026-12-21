@@ -68,7 +68,7 @@ pub(super) fn session_id_of(path: &Path) -> Option<String> {
 }
 
 /// Phiên bản cách dựng chỉ mục transcript Claude. Tăng khi đổi cách đọc dòng (làm chỉ mục cũ không còn đúng).
-pub(super) const INDEX_VERSION: u32 = 6;
+pub(super) const INDEX_VERSION: u32 = 8;
 
 /// Khóa fingerprint lưu trong metadata. Có phiên bản nên đổi `INDEX_VERSION` làm mọi chỉ mục cũ bị dựng lại.
 pub(super) fn fp_key(fp: (u64, u64)) -> String {
@@ -700,6 +700,12 @@ fn advance(
                             .unwrap_or_default();
                         if name == "Agent" || name == "Task" {
                             state.spawns.push(SpawnedAgent {
+                                step_index: idx,
+                                created_at: v
+                                    .get("timestamp")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
                                 tool_use_id: b
                                     .get("id")
                                     .and_then(|x| x.as_str())
@@ -854,7 +860,7 @@ fn build_session(
     // Chỉ session chính dựng cây sub-agent; lane chỉ gồm các lần gọi của lượt hiện tại
     let subagent_lanes = if !state.is_subagent && with_lanes {
         let start = state.turn_spawn_start.min(spawns.len());
-        build_subagent_lanes(path, &spawns[start..], &project_name)
+        build_subagent_lanes(path, &spawns, &project_name, start)
     } else {
         Vec::new()
     };
@@ -1184,6 +1190,8 @@ mod tool_result_tests {
         assert!(build_queue_step(&absorbed, 8, String::new()).is_none());
 
         let mut spawns = vec![super::SpawnedAgent {
+            step_index: 0,
+            created_at: String::new(),
             tool_use_id: "toolA".into(),
             name: "general-purpose".into(),
             role: "A".into(),

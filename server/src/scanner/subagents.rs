@@ -138,7 +138,7 @@ const HUB_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3)
 
 /// Trạng thái của cascade subagent theo hub: hub là nguồn sự thật (cascade `RUNNING` hay `IDLE`),
 /// không suy đoán từ thời gian ghi file.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HubView {
     /// Có hub đang chạy và báo cascade còn làm việc
     Busy,
@@ -211,23 +211,22 @@ fn push_spawned_lanes(
     all_parsed: &HashMap<String, ParsedTranscript>,
     is_session_actually_running: bool,
     depth: usize,
+    inherited_spawn_step: usize,
 ) {
-    // Chỉ các lần gọi của lượt hiện tại mới thành lane; lần gọi của lượt trước đã xong nằm trong lịch sử.
-    // Agent cháu (depth > 1) thuộc về sub đang chạy nên giữ đủ.
-    let scope_start = if depth == 1 {
-        parent.turn_spawn_start.min(parent.spawned_subagents.len())
-    } else {
-        0
-    };
-    for (idx, spawned) in parent.spawned_subagents.iter().enumerate() {
+    // Mọi lần gọi subagent thành lane, kể cả của các lượt trước: lịch sử theo lượt dựa vào `spawn_step_index`
+    // (bước gọi của lần gọi đó trong transcript cha). Agent cháu nhận bước gọi của sub đã gọi nó.
+    for spawned in parent.spawned_subagents.iter() {
+        // Bước gọi của lần gọi này: agent con gọi trực tiếp thì là bước của lần gọi, cháu thì kế thừa
+        let spawn_step = if depth == 1 {
+            spawned.step_index
+        } else {
+            inherited_spawn_step
+        };
         let child_transcript = if !spawned.id.is_empty() {
             all_parsed.get(&spawned.id)
         } else {
             None
         };
-        // Lần gọi của lượt trước chỉ giữ khi subagent vẫn còn chạy: tin người dùng gửi giữa chừng
-        // không được làm mất subagent đang làm việc.
-        let in_turn = idx >= scope_start;
         let stopped_at = error_stop_time(parent, &spawned.id);
         let child_active = child_transcript.is_some_and(|ct| child_is_active(ct, stopped_at));
         // Lượt cha đã xong thì subagent (cascade riêng trên hub) vẫn có thể chạy; hỏi hub để xác nhận
@@ -237,9 +236,6 @@ fn push_spawned_lanes(
             HubView::Unknown
         };
         let busy = child_busy(is_session_actually_running, child_active, hub);
-        if !in_turn && !busy {
-            continue;
-        }
         let mut child_steps = child_transcript
             .map(|c| c.steps.clone())
             .unwrap_or_else(|| {
@@ -327,6 +323,9 @@ fn push_spawned_lanes(
             ),
             parent_id: parent_lane_id.to_string(),
             spawned: true,
+            spawn_step_index: spawn_step,
+            spawned_at: spawned.created_at.clone(),
+            member_source: String::new(),
         });
         if depth < MAX_SPAWN_DEPTH {
             if let Some(ct) = child_transcript {
@@ -337,6 +336,7 @@ fn push_spawned_lanes(
                     all_parsed,
                     is_session_actually_running,
                     depth + 1,
+                    spawn_step,
                 );
             }
         }
@@ -369,6 +369,9 @@ pub(super) fn build_subagent_lanes(
             .unwrap_or(true);
 
     lanes.push(SubagentLane {
+        spawn_step_index: 0,
+        spawned_at: String::new(),
+        member_source: String::new(),
         id: "Coordinator".to_string(),
         name: "Coordinator".to_string(),
         role: "Architecture Lead & Parallel Dispatcher (Antigravity Engine)".to_string(),
@@ -418,6 +421,7 @@ pub(super) fn build_subagent_lanes(
         all_parsed,
         is_session_running,
         1,
+        0,
     );
     for lane in &lanes {
         added_names.insert(lane.name.clone());
@@ -560,6 +564,9 @@ pub(super) fn build_subagent_lanes(
                 };
 
                 lanes.push(SubagentLane {
+                    spawn_step_index: 0,
+                    spawned_at: String::new(),
+                    member_source: String::new(),
                     id: name.to_string(),
                     name: name.to_string(),
                     role: role.to_string(),
@@ -611,6 +618,9 @@ pub(super) fn build_subagent_lanes(
                                     agent_steps = agent_steps[agent_steps.len() - 25..].to_vec();
                                 }
                                 lanes.push(SubagentLane {
+                                    spawn_step_index: 0,
+                                    spawned_at: String::new(),
+                                    member_source: String::new(),
                                     id: name.clone(),
                                     name: name.clone(),
                                     role: desc.clone(),
@@ -666,6 +676,50 @@ pub(super) fn infer_target_repo(name: &str, role: &str, prompt: &str) -> String 
 
 /// Nạp transcript của mọi sub-agent (kể cả agent cháu) bắt đầu từ `roots` (id conversation con).
 /// Trả về map id -> transcript đã parse; bỏ qua id đã nạp để không lặp vô hạn khi dữ liệu có vòng.
+/// Transcript con đã parse. Lấy từ SQLite nếu dấu vết `mtime+độ dài` còn khớp; không thì parse và lưu lại,
+/// để lần sau không phải parse lại. Chi phí parse nằm ở đây: mỗi transcript con vài chục ms.
+fn parsed_child_cached(
+    sub_id: &str,
+    sub_path: &std::path::Path,
+    db_meta: Option<&DbConversationMeta>,
+) -> Option<ParsedTranscript> {
+    let fp = transcript_fingerprint(sub_path)?;
+    if let Some((stored_fp, json)) = crate::infra::store::child_parsed_get(sub_id) {
+        if stored_fp == fp {
+            if let Ok(parsed) = serde_json::from_str::<ParsedTranscript>(&json) {
+                return Some(parsed);
+            }
+        }
+    }
+    let modified: DateTime<Utc> = fs::metadata(sub_path)
+        .ok()?
+        .modified()
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+        .into();
+    let parsed = parse_transcript_file(sub_id, modified, db_meta)?;
+    if let Ok(json) = serde_json::to_string(&parsed) {
+        crate::infra::store::child_parsed_set(sub_id, &fp, &json);
+    }
+    Some(parsed)
+}
+
+/// Số transcript con tối đa được parse sẵn trong một lần quét của watcher (tránh nghẽn khi khởi động lần đầu)
+pub(super) const PREWARM_PER_SCAN: usize = 20;
+
+/// Parse sẵn các transcript con vừa đổi trong lúc stream, để lần mở chi tiết sau chỉ việc đọc SQLite.
+pub(super) fn prewarm_child_transcripts(
+    changed_ids: &[String],
+    db_meta_map: &HashMap<String, DbConversationMeta>,
+) {
+    let brain = brain_root();
+    for sub_id in changed_ids.iter().take(PREWARM_PER_SCAN) {
+        let sub_path = brain
+            .join(sub_id)
+            .join(".system_generated/logs/transcript.jsonl");
+        let _ = parsed_child_cached(sub_id, &sub_path, db_meta_map.get(sub_id));
+    }
+}
+
 pub(super) fn load_subagent_transcripts(
     brain_dir: &std::path::Path,
     roots: Vec<String>,
@@ -681,11 +735,7 @@ pub(super) fn load_subagent_transcripts(
         let sub_path = brain_dir
             .join(&sub_id)
             .join(".system_generated/logs/transcript.jsonl");
-        let Ok(meta) = fs::metadata(&sub_path) else {
-            continue;
-        };
-        let modified: DateTime<Utc> = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH).into();
-        if let Some(parsed) = parse_transcript_file(&sub_id, modified, db_meta_map.get(&sub_id)) {
+        if let Some(parsed) = parsed_child_cached(&sub_id, &sub_path, db_meta_map.get(&sub_id)) {
             for s in &parsed.spawned_subagents {
                 if !s.id.is_empty() {
                     pending.push(s.id.clone());
@@ -760,6 +810,7 @@ mod lane_scope_tests {
             role: name.into(),
             prompt: String::new(),
             step_index: 0,
+            created_at: String::new(),
             status: "completed".into(),
             last_action: String::new(),
             tool_name: "invoke_subagent".into(),
@@ -904,7 +955,8 @@ mod lane_scope_tests {
     }
 
     #[test]
-    fn finished_subagent_from_earlier_turn_is_left_in_history() {
+    fn finished_subagent_from_earlier_turn_is_kept_as_history() {
+        // Lần gọi của lượt trước vẫn là lane (lịch sử theo lượt), đã xong thì không hiện "đang chạy"
         let parent = parent_with(
             "parent",
             vec![spawn("old-done", "old"), spawn("new", "worker")],
@@ -913,8 +965,33 @@ mod lane_scope_tests {
         let mut raw = HashMap::new();
         raw.insert("old-done".to_string(), child("old-done", false));
         raw.insert("new".to_string(), child("new", false));
-        let lanes = lanes_named(&build_subagent_lanes(&parent, &raw, false));
-        assert!(lanes.iter().all(|(name, _)| name != "old"), "{lanes:?}");
-        assert!(lanes.iter().any(|(name, _)| name == "worker"), "{lanes:?}");
+        let lanes = build_subagent_lanes(&parent, &raw, false);
+        let old = lanes
+            .iter()
+            .find(|l| l.name == "old")
+            .expect("lane lượt trước");
+        assert_ne!(old.status, "running", "{lanes:?}");
+        assert!(lanes.iter().any(|l| l.name == "worker"), "{lanes:?}");
+    }
+
+    #[test]
+    fn lane_records_the_step_that_spawned_it() {
+        let mut first = spawn("a", "first");
+        first.step_index = 12;
+        let mut second = spawn("b", "second");
+        second.step_index = 40;
+        let parent = parent_with("parent", vec![first, second], 0);
+        let mut raw = HashMap::new();
+        raw.insert("a".to_string(), child("a", false));
+        raw.insert("b".to_string(), child("b", false));
+        let lanes = build_subagent_lanes(&parent, &raw, false);
+        let step_of = |name: &str| {
+            lanes
+                .iter()
+                .find(|l| l.name == name)
+                .map(|l| l.spawn_step_index)
+        };
+        assert_eq!(step_of("first"), Some(12));
+        assert_eq!(step_of("second"), Some(40));
     }
 }

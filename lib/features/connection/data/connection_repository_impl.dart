@@ -228,8 +228,8 @@ class ConnectionRepositoryImpl implements ConnectionRepository {
   }
 
   @override
-  void connectSocket(String address) {
-    _gateway.connect(normalizeBaseUrl(address));
+  void connectSocket(String address, {bool forceNew = false}) {
+    _gateway.connect(normalizeBaseUrl(address), forceNew: forceNew);
   }
 
   @override

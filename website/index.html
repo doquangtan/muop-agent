@@ -554,15 +554,15 @@ make build-apk     <span class="tok-c"># ra muop-agent-release.apk</span></pre>
   <div class="wrap">
     <div class="section-head">
       <span class="eyebrow">Zalo Bot</span>
-      <h2>Nhận lệnh từ nhóm Zalo</h2>
-      <p class="lead">Bot trong nhóm Zalo nhận tin nhắn qua webhook và chuyển tới agent trên máy server. Mỗi nhóm có một thư mục <code>ZaloBot_&lt;id&gt;</code> trong thư mục project. Chỉ người được chọn trong nhóm có prompt được chạy; kết quả được gửi lại nhóm dưới dạng markdown.</p>
+      <h2>Nhận lệnh qua chat riêng với Zalo Bot</h2>
+      <p class="lead">Bot nhận tin nhắn riêng qua webhook rồi chuyển cho agent trên máy server. Tin trong nhóm bị bỏ qua. Chỉ người được cho phép mới có phản hồi; kết quả gửi lại cho người đó, nội dung dài được tách thành nhiều tin.</p>
     </div>
 
     <figure class="shot wide">
       <button type="button" data-zoom="assets/img/zalo-bot-settings.png" aria-label="Phóng to ảnh cấu hình Zalo Bot">
         <img src="assets/img/zalo-bot-settings.png" alt="Màn Cài đặt, tab Zalo Bot: cấu hình bot, webhook và danh sách nhóm" loading="lazy" width="1492" height="999">
       </button>
-      <figcaption><b>Cài đặt → Zalo Bot.</b> Token, URL công khai và secret đã được che trong ảnh. Phần dưới là danh sách nhóm và user đã gửi tin.</figcaption>
+      <figcaption><b>Cài đặt → Zalo Bot.</b> Token, URL công khai, secret và thông tin người dùng đã được che trong ảnh. Có khối thông tin bot ở đầu và danh sách người dùng với công tắc <strong>Cho phép</strong>.</figcaption>
     </figure>
 
     <div class="steps" style="margin-top: 32px;">
@@ -583,7 +583,7 @@ make build-apk     <span class="tok-c"># ra muop-agent-release.apk</span></pre>
         <h3>Nhập cấu hình trong app</h3>
         <ol class="vpn-steps">
           <li>Mở <strong>Cài đặt → Zalo Bot</strong>.</li>
-          <li>Nhập <strong>BOT_TOKEN</strong> và <strong>URL công khai (https)</strong>, chọn model và mức suy luận cho nhóm, rồi bấm <strong>Lưu cấu hình</strong>.</li>
+          <li>Nhập <strong>BOT_TOKEN</strong> và <strong>URL công khai (https)</strong>, chọn model và mức suy luận, rồi bấm <strong>Lưu cấu hình</strong>. Khối thông tin bot ở đầu panel sẽ hiện tên và tài khoản bot lấy từ Zalo.</li>
           <li>Bấm <strong>Set webhook</strong>. Khi Zalo nhận được yêu cầu, dòng <em>Zalo kiểm tra endpoint: thành công</em> sẽ hiện ra.</li>
         </ol>
         <p class="vpn-note">Webhook token ở mục <strong>Webhook</strong> là secret riêng của máy server. Zalo gửi lại giá trị này trong header <code>X-Bot-Api-Secret-Token</code>; yêu cầu sai secret bị từ chối với 403. Có thể bấm nút xoay để tạo secret mới, rồi Set webhook lại.</p>
@@ -591,25 +591,37 @@ make build-apk     <span class="tok-c"># ra muop-agent-release.apk</span></pre>
 
       <div class="step">
         <div class="num">BƯỚC 4</div>
-        <h3>Thêm bot vào nhóm và chọn user</h3>
+        <h3>Cho phép người dùng</h3>
         <ol class="vpn-steps">
-          <li>Thêm bot vào nhóm Zalo. Nhóm mới sẽ được tạo thư mục <code>ZaloBot_&lt;chat_id&gt;</code> trong thư mục project.</li>
-          <li>Mọi thành viên gửi tin trong nhóm đều xuất hiện trong danh sách user của nhóm.</li>
-          <li>Chọn đúng một user để nhận prompt. Tin của các user khác chỉ được ghi vào danh sách, không được chạy.</li>
+          <li>Mỗi người nhắn riêng cho bot sẽ xuất hiện trong danh sách người dùng của app.</li>
+          <li>Bật công tắc <strong>Cho phép</strong> cho từng người. Quyền áp dụng cho mọi chat riêng của người đó.</li>
+          <li>Người chưa được phép không nhận được phản hồi, và tin của họ không chạy agent.</li>
         </ol>
       </div>
 
       <div class="step">
         <div class="num">BƯỚC 5</div>
-        <h3>Gửi lệnh trong nhóm</h3>
-        <p>User được chọn gửi tin trong nhóm, agent sẽ chạy và trả kết quả vào chính nhóm. Nội dung dài hơn 1900 ký tự được tách thành nhiều tin. Nếu nhóm đang có lượt chạy, tin mới bị từ chối bằng thông báo trong nhóm; gửi lại sau khi lượt trước xong.</p>
+        <h3>Chọn project, cuộc trò chuyện và model</h3>
+        <ol class="vpn-steps">
+          <li><code>/dir</code> (<code>/d</code>): liệt kê project, rồi <code>/s &lt;số&gt;</code> để chọn.</li>
+          <li><code>/l</code>: liệt kê cuộc trò chuyện của project; <code>/s &lt;số&gt;</code> chọn cuộc trò chuyện.</li>
+          <li><code>/m</code> (<code>/model</code>): chọn nhóm model, rồi chọn mức suy nghĩ.</li>
+          <li><code>/new</code>: bắt đầu cuộc trò chuyện mới. <code>/next</code> và <code>/prev</code> (<code>/n</code>, <code>/p</code>) đổi trang danh sách (tối đa 10 mục mỗi tin).</li>
+          <li><code>/h</code>: xem danh sách lệnh, thư mục và cuộc trò chuyện đang chọn.</li>
+        </ol>
+      </div>
+
+      <div class="step">
+        <div class="num">BƯỚC 6</div>
+        <h3>Gửi lệnh cho agent</h3>
+        <p>Gửi tin thường, agent sẽ chạy và trả kết quả vào chính chat đó, kèm tên project và dòng <code>@model - mức</code>. Nếu đang có lượt chạy, tin mới bị từ chối; gửi lại sau khi lượt trước xong. Lệnh đổi project hay cuộc trò chuyện cũng bị chặn trong lúc bận. Hiện bot chỉ xử lý tin văn bản.</p>
       </div>
     </div>
 
     <div class="callout" style="margin-top: 24px;">
       <div class="mark">!</div>
       <div>
-        <p><strong>Lưu ý bảo mật.</strong> Token và secret của bot được lưu dạng văn bản trong cơ sở dữ liệu của máy server (file quyền 0600). Không dán token lên ảnh chụp, chat hay issue. Chỉ nên đưa đường dẫn webhook ra internet; các route khác của server vẫn chỉ dùng trong LAN hoặc VPN.</p>
+        <p><strong>Lưu ý bảo mật.</strong> Token và secret của bot được lưu dạng văn bản trong cơ sở dữ liệu của máy server (file quyền 0600). Không dán token lên ảnh chụp, chat hay issue; nếu token bị lộ, tạo token mới rồi nhập lại trong app. Chỉ nên đưa đường dẫn webhook ra internet; các route khác của server vẫn chỉ dùng trong LAN hoặc VPN.</p>
       </div>
     </div>
   </div>

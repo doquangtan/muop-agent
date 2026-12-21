@@ -9,6 +9,7 @@ pub mod files;
 pub mod fsmount;
 pub mod fsops;
 pub mod git;
+pub mod local_auth;
 pub mod lsp;
 pub mod mcp;
 pub mod meta;
@@ -17,6 +18,7 @@ pub mod openapi;
 pub mod plans;
 pub mod processes;
 pub mod projects;
+pub mod proxy;
 pub mod quota;
 pub mod screen;
 pub mod sessions;
@@ -378,4 +380,47 @@ pub fn router() -> Router<AppState> {
         .route("/api/bridge/quota", get(bridge::handle_peer_quota))
         .route("/api/bridge/sessions", get(bridge::handle_peer_sessions))
         .route("/api/bridge/session", get(bridge::handle_peer_session))
+        // 3 tuyến ghép cặp Lớp 3 (6 số OTP local + dẫn xuất Key_X -> Edge_Token)
+        .route(
+            "/api/local-auth/status",
+            get(local_auth::handle_local_auth_status),
+        )
+        .route(
+            "/api/local-auth/challenge",
+            post(local_auth::handle_local_auth_challenge),
+        )
+        .route(
+            "/api/local-auth/verify",
+            post(local_auth::handle_local_auth_verify),
+        )
+}
+
+/// Các route quản trị nhạy cảm CHỈ gắn trên cổng local/LAN, TUYỆT ĐỐI KHÔNG gắn trên internal tunnel router!
+pub fn local_admin_router() -> Router<AppState> {
+    Router::new()
+        .route("/api/proxy/status", get(proxy::handle_proxy_status))
+        .route("/api/proxy/login/start", post(proxy::handle_proxy_login_start))
+        .route("/api/proxy/login/poll", post(proxy::handle_proxy_login_poll))
+        .route("/api/proxy/toggle", post(proxy::handle_proxy_toggle))
+        .route("/api/proxy/logout", post(proxy::handle_proxy_logout))
+        .route(
+            "/api/local-auth/pending",
+            get(local_auth::handle_local_pending_otp),
+        )
+        .route(
+            "/api/local-auth/challenge/reject",
+            post(local_auth::handle_local_reject_otp),
+        )
+        .route(
+            "/api/local-auth/devices",
+            get(local_auth::handle_local_list_devices),
+        )
+        .route(
+            "/api/local-auth/devices/revoke",
+            post(local_auth::handle_local_revoke_device),
+        )
+        .route(
+            "/api/local-auth/rotate-key",
+            post(local_auth::handle_local_rotate_key),
+        )
 }

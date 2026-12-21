@@ -28,7 +28,7 @@ abstract class ConnectionRepository {
   /// [onProgress] báo số IP đã thăm / tổng số IP.
   Future<List<LanServer>> scanLanServers({void Function(int done, int total)? onProgress});
 
-  void connectSocket(String address);
+  void connectSocket(String address, {bool forceNew = false});
 
   void disconnectSocket();
 

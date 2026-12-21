@@ -658,6 +658,16 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
         ? liveText
         : turn.finalAgentResponse;
     final hasActions = turn.actions.isNotEmpty;
+    // Sub-agent được gọi trong lượt này (kể cả các lượt trước được xem lại): chip Agent map ở cùng hàng actions
+    final turnSpanOfTurn = turnSpan(
+      agentSteps: turn.agentSteps,
+      userStep: turn.userStep,
+    );
+    final turnLaneCount = lanesForTurn(
+      widget.session?.subagentLanes ?? const [],
+      turnSpanOfTurn,
+    ).length;
+    final hasAgentMap = turnLaneCount > 0 && widget.onOpenTurnAgentMap != null;
     final checklistSteps = turn.latestChecklistSteps;
     final isSessionRunning = widget.session?.status == AgentStatus.running;
     final isTurnActive = isLastTurn && (liveStream != null || isSessionRunning);
@@ -819,15 +829,16 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
             isTurnActive: isTurnActive,
           ),
         ],
-        if (hasActions || turn.groupedFiles.isNotEmpty) ...[
+        if (hasActions || hasAgentMap || turn.groupedFiles.isNotEmpty) ...[
           const SizedBox(height: 10),
-          // Wrap: trên màn hình hẹp nút actions và chip file tự xuống dòng thay vì tràn
+          // Wrap: trên màn hình hẹp các chip tự xuống dòng thay vì tràn
           Wrap(
             spacing: 8,
             runSpacing: 6,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               if (hasActions) _buildActionsButton(context, turn),
+              if (hasAgentMap) _buildAgentMapChip(context, turn, turnLaneCount),
               if (turn.groupedFiles.isNotEmpty) _buildFilesChip(context, turn),
             ],
           ),
@@ -952,6 +963,47 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
     );
   }
 
+  /// Chip "Agent map · N" ở hàng actions của thẻ AI: mở sơ đồ các sub-agent được gọi trong lượt này
+  Widget _buildAgentMapChip(BuildContext context, _ChatTurnGroup turn, int count) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return InkWell(
+      key: Key('chat-turn-agent-map-${turn.turnIndex}'),
+      borderRadius: BorderRadius.circular(12),
+      onTap: () =>
+          widget.onOpenTurnAgentMap?.call(
+            turnSpan(agentSteps: turn.agentSteps, userStep: turn.userStep),
+          ),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+        decoration: BoxDecoration(
+          color: isDark
+              ? Colors.white.withValues(alpha: 0.06)
+              : Colors.black.withValues(alpha: 0.04),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: colorScheme.outlineVariant.withAlpha(140),
+            width: 0.8,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.hub_outlined, size: 14.5, color: colorScheme.primary),
+            const SizedBox(width: 6),
+            Text(
+              'Agent map · $count',
+              style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                fontWeight: FontWeight.w600,
+                color: colorScheme.onSurface,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   /// Chip gọn ở dưới cùng của thẻ AI: tóm tắt số file thay đổi, bấm để mở danh sách
   Widget _buildFilesChip(BuildContext context, _ChatTurnGroup turn) {
     final colorScheme = Theme.of(context).colorScheme;
@@ -1025,23 +1077,13 @@ class _ChatImageThumbs extends StatelessWidget {
             onTap: () => _showFullImage(context, url),
             child: ClipRRect(
               borderRadius: BorderRadius.circular(10),
-              child: Image.network(
-                '$baseUrl$url',
+              child: AuthenticatedNetworkImage(
+                url: '$baseUrl$url',
                 width: _size,
                 height: _size,
                 fit: BoxFit.cover,
                 cacheWidth: 240,
-                loadingBuilder: (context, child, progress) {
-                  if (progress == null) return child;
-                  return SizedBox(
-                    width: _size,
-                    height: _size,
-                    child: const Center(
-                      child: ThrottledSpinner(strokeWidth: 2),
-                    ),
-                  );
-                },
-                errorBuilder: (context, error, stack) => Container(
+                errorBuilder: (context, error) => Container(
                   width: _size,
                   height: _size,
                   alignment: Alignment.center,
@@ -1063,7 +1105,10 @@ class _ChatImageThumbs extends StatelessWidget {
       context: context,
       builder: (dialogContext) => Dialog(
         child: InteractiveViewer(
-          child: Image.network('$baseUrl$url', fit: BoxFit.contain),
+          child: AuthenticatedNetworkImage(
+            url: '$baseUrl$url',
+            fit: BoxFit.contain,
+          ),
         ),
       ),
     );

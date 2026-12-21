@@ -11,9 +11,11 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/features/agy_auth/data/agy_verification_api.dart';
 import 'package:muop_agent/features/agy_auth/presentation/agy_verification_banner.dart';
+import 'package:muop_agent/features/agent_map/domain/turn_lanes.dart';
 import 'package:muop_agent/features/chat/domain/ask_questions.dart';
 import 'package:muop_agent/features/chat/domain/checklist_steps.dart';
 import 'package:muop_agent/core/theme/chat_theme_painter.dart';
+import 'package:muop_agent/core/widgets/authenticated_network_image.dart';
 import 'package:muop_agent/core/widgets/liquid_glass.dart';
 import 'package:muop_agent/core/widgets/mermaid/mermaid_diagram_view.dart';
 import 'package:muop_agent/core/widgets/spinning_icon.dart';
@@ -134,7 +136,7 @@ class ChatCanvasView extends StatefulWidget {
     this.onLoadOlderHistory,
     this.onFetchClaudeExtensions,
     this.onFetchMcpTools,
-    this.onOpenAgentMap,
+    this.onOpenTurnAgentMap,
     this.onOpenCreateProject,
     this.onGitPush,
     this.onOpenGitHistory,
@@ -291,8 +293,9 @@ class ChatCanvasView extends StatefulWidget {
   /// Tool MCP của máy chủ cho menu "/" (mục "Công cụ MCP")
   final Future<List<CustomAgentSpec>?> Function()? onFetchMcpTools;
 
-  /// Mở sơ đồ Agent map (cây subagent) của conversation đang chọn
-  final VoidCallback? onOpenAgentMap;
+  /// Mở sơ đồ Agent map của MỘT lượt (chip ở hàng actions của thẻ AI). Nhận khoảng của lượt;
+  /// sơ đồ chỉ gồm các sub-agent được gọi trong khoảng đó.
+  final ValueChanged<TurnSpan>? onOpenTurnAgentMap;
   final VoidCallback? onOpenCreateProject;
   final Future<GitPushResponse> Function(String projectPath, String branch)?
   onGitPush;

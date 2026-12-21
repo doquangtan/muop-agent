@@ -233,6 +233,9 @@ class SubagentLane {
     this.lastUpdated,
     this.parentId = '',
     this.spawned = false,
+    this.spawnStepIndex = 0,
+    this.spawnedAt,
+    this.memberSource = '',
   });
 
   final String id;
@@ -255,6 +258,17 @@ class SubagentLane {
 
   /// `true` nếu là subagent thật được gọi (hoặc coordinator); `false` nếu chỉ suy đoán từ tên agent
   final bool spawned;
+
+  /// Bước của lần gọi subagent trong transcript cha. Lane thuộc lượt nào: bước của lượt đó
+  /// chứa `spawnStepIndex` (xem `lanesForTurn`). Lane không phải lần gọi = 0.
+  final int spawnStepIndex;
+
+  /// Thời điểm bước gọi subagent. Chung cho mọi thành viên của một chuỗi nên dùng để gắn lane vào lượt
+  /// (`null` với dữ liệu cũ: dùng [spawnStepIndex]).
+  final DateTime? spawnedAt;
+
+  /// Nguồn (`claude-cli` | `agy`) của thành viên chuỗi sinh ra lane; rỗng khi không thuộc chuỗi
+  final String memberSource;
 
   /// Lane cũ của một session đã dừng: lane còn đang chạy/chờ thì chuyển sang trạng thái kết thúc,
   /// để không hiển thị subagent "đang chạy" khi conversation đã hoàn tất hoặc bị gián đoạn.
@@ -282,6 +296,9 @@ class SubagentLane {
       lastUpdated: lastUpdated,
       parentId: parentId,
       spawned: spawned,
+      spawnStepIndex: spawnStepIndex,
+      spawnedAt: spawnedAt,
+      memberSource: memberSource,
     );
   }
 
@@ -291,6 +308,9 @@ class SubagentLane {
         'role': role,
         'parentId': parentId,
         'spawned': spawned,
+        'spawnStepIndex': spawnStepIndex,
+        'spawnedAt': spawnedAt?.toIso8601String() ?? '',
+        'memberSource': memberSource,
         'targetRepo': targetRepo,
         'status': status.name,
         'currentPhase': currentPhase.name,
@@ -342,6 +362,9 @@ class SubagentLane {
           : null,
       parentId: '${json['parentId'] ?? ''}',
       spawned: json['spawned'] == true,
+      spawnStepIndex: (json['spawnStepIndex'] as num?)?.toInt() ?? 0,
+      spawnedAt: DateTime.tryParse('${json['spawnedAt'] ?? ''}'),
+      memberSource: '${json['memberSource'] ?? ''}',
     );
   }
 }

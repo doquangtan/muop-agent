@@ -78,6 +78,12 @@ fn open() -> Option<Connection> {
              updated_at TEXT NOT NULL,
              PRIMARY KEY (kind, conversation_id)
          );
+         CREATE TABLE IF NOT EXISTS child_parsed_cache (
+             conversation_id TEXT PRIMARY KEY,
+             fingerprint TEXT NOT NULL,
+             parsed_json TEXT NOT NULL,
+             updated_at TEXT NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS transcript_state (
              kind TEXT NOT NULL,
              conversation_id TEXT NOT NULL,
@@ -718,6 +724,40 @@ pub fn transcript_state_exists(kind: &str, conversation_id: &str) -> bool {
 }
 
 /// Trạng thái parser đã lưu của một conversation (JSON), None nếu chưa có
+/// Transcript con đã parse (JSON của `ParsedTranscript`) cùng dấu vết (`mtime+độ dài`) lúc parse.
+/// Lane của lượt cha đọc từ đây thay vì parse lại mỗi lần mở chi tiết.
+pub fn child_parsed_get(conversation_id: &str) -> Option<(String, String)> {
+    with_db(|c| {
+        c.query_row(
+            "SELECT fingerprint, parsed_json FROM child_parsed_cache WHERE conversation_id = ?1",
+            params![conversation_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .ok()
+    })
+}
+
+pub fn child_parsed_set(conversation_id: &str, fingerprint: &str, parsed_json: &str) -> bool {
+    with_db(|c| {
+        c.execute(
+            "INSERT INTO child_parsed_cache (conversation_id, fingerprint, parsed_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(conversation_id) DO UPDATE SET
+                 fingerprint = excluded.fingerprint,
+                 parsed_json = excluded.parsed_json,
+                 updated_at = excluded.updated_at",
+            params![
+                conversation_id,
+                fingerprint,
+                parsed_json,
+                chrono::Utc::now().to_rfc3339()
+            ],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
 pub fn transcript_state_get(kind: &str, conversation_id: &str) -> Option<String> {
     with_db(|c| {
         c.query_row(

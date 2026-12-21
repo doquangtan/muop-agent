@@ -609,34 +609,6 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
             ),
     );
 
-    final agentMapButton = (widget.onOpenAgentMap != null && !isMobile)
-        ? InkWell(
-            borderRadius: BorderRadius.circular(10),
-            onTap: widget.onOpenAgentMap,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    Icons.hub_outlined,
-                    size: 13,
-                    color: colorScheme.primary,
-                  ),
-                  const SizedBox(width: 4),
-                  Text(
-                    'Agent map',
-                    style: textTheme.labelSmall?.copyWith(
-                      fontWeight: FontWeight.w600,
-                      color: colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          )
-        : null;
-
     return LayoutBuilder(
       builder: (context, constraints) {
         final compactBar = isMobile || constraints.maxWidth < 540;
@@ -652,7 +624,6 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
                 _buildModelSelector(colorScheme, textTheme, isMobile),
                 _buildContextChip(colorScheme, textTheme, compact: true),
                 _buildRetryConfigButton(context),
-                ?agentMapButton,
                 quota,
               ],
             ),
@@ -669,10 +640,6 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
               const SizedBox(width: 2),
               _buildRetryConfigButton(context),
               const Spacer(),
-              if (agentMapButton != null) ...[
-                agentMapButton,
-                const SizedBox(width: 6),
-              ],
               quota,
             ],
           ),
