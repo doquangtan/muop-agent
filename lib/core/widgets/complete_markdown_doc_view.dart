@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/theme/app_theme.dart';
+import 'package:muop_agent/core/widgets/markdown_table_view.dart';
 import 'package:muop_agent/core/widgets/mermaid/mermaid_diagram_view.dart';
 
 /// Trình hiển thị tài liệu Markdown hoàn chỉnh (Complete Markdown Document View)
@@ -320,94 +321,30 @@ class CompleteMarkdownDocView extends StatelessWidget {
     _TableBlock block,
     ColorScheme colorScheme,
   ) {
-    if (block.headers.isEmpty) return const SizedBox.shrink();
-
-    return Container(
-      margin: const EdgeInsets.symmetric(vertical: 8),
-      decoration: BoxDecoration(
-        color: colorScheme.surfaceContainerLowest,
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(
-          color: colorScheme.outlineVariant.withAlpha(120),
-          width: 1,
-        ),
-      ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(8),
-        child: SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Table(
-            defaultVerticalAlignment: TableCellVerticalAlignment.middle,
-            defaultColumnWidth: const IntrinsicColumnWidth(),
-            border: TableBorder(
-              horizontalInside: BorderSide(
-                color: colorScheme.outlineVariant.withAlpha(70),
-                width: 0.8,
-              ),
-              verticalInside: BorderSide(
-                color: colorScheme.outlineVariant.withAlpha(50),
-                width: 0.6,
+    return MarkdownTableView(
+      table: block.table,
+      isMobile: isMobile,
+      cellBuilder: (cellCtx, cellText, align, isHeader, maxCellWidth) {
+        if (isHeader) {
+          return Text.rich(
+            TextSpan(
+              children: _buildInlineSpans(
+                cellCtx,
+                cellText,
+                baseStyle: TextStyle(
+                  fontSize: isMobile ? 12.5 : 13.0,
+                  fontWeight: FontWeight.w800,
+                  height: 1.4,
+                  color: colorScheme.onSurface,
+                ),
+                colorScheme: colorScheme,
               ),
             ),
-            children: [
-              // Header Row
-              TableRow(
-                decoration: BoxDecoration(
-                  color: colorScheme.surfaceContainerHighest.withAlpha(180),
-                ),
-                children: [
-                  for (int c = 0; c < block.headers.length; c++)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 9,
-                      ),
-                      child: Text(
-                        block.headers[c],
-                        textAlign: c < block.alignments.length
-                            ? block.alignments[c]
-                            : TextAlign.left,
-                        style: TextStyle(
-                          fontSize: isMobile ? 12.5 : 13.0,
-                          fontWeight: FontWeight.w800,
-                          color: colorScheme.onSurface,
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-              // Data Rows
-              for (int r = 0; r < block.rows.length; r++)
-                TableRow(
-                  decoration: BoxDecoration(
-                    color: r % 2 == 0
-                        ? colorScheme.surfaceContainerLow.withAlpha(90)
-                        : colorScheme.surfaceContainerLowest,
-                  ),
-                  children: [
-                    for (int c = 0; c < block.headers.length; c++)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 7.5,
-                        ),
-                        child: c < block.rows[r].length
-                            ? _buildTableCellContent(
-                                context,
-                                block.rows[r][c],
-                                c < block.alignments.length
-                                    ? block.alignments[c]
-                                    : TextAlign.left,
-                                colorScheme,
-                              )
-                            : const SizedBox.shrink(),
-                      ),
-                  ],
-                ),
-            ],
-          ),
-        ),
-      ),
+            textAlign: align,
+          );
+        }
+        return _buildTableCellContent(cellCtx, cellText, align, colorScheme);
+      },
     );
   }
 
@@ -967,55 +904,12 @@ class CompleteMarkdownDocView extends StatelessWidget {
         continue;
       }
 
-      // 6. Markdown Table (| Col 1 | Col 2 |)
-      if (trimmed.startsWith('|') && trimmed.endsWith('|') && trimmed.length > 2) {
-        final tableLines = <String>[];
-        while (i < lines.length && lines[i].trim().startsWith('|') && lines[i].trim().endsWith('|')) {
-          tableLines.add(lines[i].trim());
-          i++;
-        }
-        if (tableLines.length >= 2) {
-          final headerCols = tableLines[0]
-              .substring(1, tableLines[0].length - 1)
-              .split('|')
-              .map((c) => c.trim())
-              .toList();
-
-          final alignments = <TextAlign>[];
-          if (tableLines.length >= 2) {
-            final sepCols = tableLines[1]
-                .substring(1, tableLines[1].length - 1)
-                .split('|')
-                .map((c) => c.trim())
-                .toList();
-            for (final sep in sepCols) {
-              if (sep.startsWith(':') && sep.endsWith(':')) {
-                alignments.add(TextAlign.center);
-              } else if (sep.endsWith(':')) {
-                alignments.add(TextAlign.right);
-              } else {
-                alignments.add(TextAlign.left);
-              }
-            }
-          }
-
-          final dataRows = <List<String>>[];
-          for (int r = 2; r < tableLines.length; r++) {
-            final rowCols = tableLines[r]
-                .substring(1, tableLines[r].length - 1)
-                .split('|')
-                .map((c) => c.trim())
-                .toList();
-            dataRows.add(rowCols);
-          }
-
-          blocks.add(_TableBlock(
-            headers: headerCols,
-            rows: dataRows,
-            alignments: alignments,
-          ));
-          continue;
-        }
+      // 6. Markdown Table (GFM: header + separator |---|---|)
+      final tableData = parseMarkdownTableAt(lines, i);
+      if (tableData != null) {
+        blocks.add(_TableBlock(table: tableData));
+        i = tableData.nextIndex;
+        continue;
       }
 
       // 7. Headings (#, ##, ###, ####)
@@ -1121,14 +1015,8 @@ class _CodeBlock extends _DocBlock {
 }
 
 class _TableBlock extends _DocBlock {
-  const _TableBlock({
-    required this.headers,
-    required this.rows,
-    required this.alignments,
-  }) : super(_DocBlockKind.table);
-  final List<String> headers;
-  final List<List<String>> rows;
-  final List<TextAlign> alignments;
+  const _TableBlock({required this.table}) : super(_DocBlockKind.table);
+  final MarkdownTableData table;
 }
 
 class _AlertBlock extends _DocBlock {

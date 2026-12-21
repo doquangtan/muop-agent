@@ -45,7 +45,49 @@ class _AntigravityMarkdownSegment extends StatelessWidget {
         continue;
       }
 
-      // 1. Horizontal Rule (--- hoặc ***)
+      // 1. Markdown Table (GFM: header + separator |---|---|)
+      final tableData = parseMarkdownTableAt(lines, i);
+      if (tableData != null) {
+        children.add(
+          MarkdownTableView(
+            table: tableData,
+            isMobile: isMobile,
+            cellBuilder: (cellCtx, cellText, align, isHeader, maxCellWidth) {
+              final cellBaseStyle = TextStyle(
+                fontSize: isHeader
+                    ? (isMobile ? 12.0 : 12.5)
+                    : (isMobile ? 12.0 : 12.8),
+                fontWeight: isHeader ? FontWeight.w700 : FontWeight.w400,
+                height: 1.42,
+                color: colorScheme.onSurface,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              );
+              return Text.rich(
+                TextSpan(
+                  children: _buildInlineSpans(
+                    cellCtx,
+                    cellText,
+                    baseStyle: cellBaseStyle,
+                    colorScheme: colorScheme,
+                    onLinkTap: onLinkTap,
+                    isMobile: isMobile,
+                    maxCodeWidth: (maxCellWidth - 20).clamp(
+                      80.0,
+                      maxCellWidth,
+                    ),
+                    inTableCell: true,
+                  ),
+                ),
+                textAlign: align,
+              );
+            },
+          ),
+        );
+        i = tableData.nextIndex - 1;
+        continue;
+      }
+
+      // 2. Horizontal Rule (--- hoặc ***)
       if (trimmed == '---' || trimmed == '***' || trimmed == '___') {
         children.add(
           Padding(
@@ -324,6 +366,7 @@ class _AntigravityMarkdownSegment extends StatelessWidget {
     required void Function(String url, String label) onLinkTap,
     required bool isMobile,
     required double maxCodeWidth,
+    bool inTableCell = false,
   }) {
     final spans = <InlineSpan>[];
     int lastIndex = 0;
@@ -434,8 +477,9 @@ class _AntigravityMarkdownSegment extends StatelessWidget {
               ),
               child: ConstrainedBox(
                 constraints: BoxConstraints(maxWidth: maxCodeWidth),
-                // Chỉ bọc SingleChildScrollView khi đoạn code dài, tránh cấp phát Scrollable thừa cho chip ngắn
-                child: codeText.length > 48
+                // Chỉ bọc SingleChildScrollView khi đoạn code dài ở ngoài bảng,
+                // vì Table dùng IntrinsicColumnWidth không hỗ trợ đo kích thước Scrollable.
+                child: (!inTableCell && codeText.length > 48)
                     ? SingleChildScrollView(
                         scrollDirection: Axis.horizontal,
                         child: codeWidget,
@@ -453,7 +497,7 @@ class _AntigravityMarkdownSegment extends StatelessWidget {
             text: boldText,
             style: baseStyle.copyWith(
               fontWeight: FontWeight.w700,
-              color: context.scheme.onPrimary,
+              color: inTableCell ? colorScheme.onSurface : context.scheme.onPrimary,
             ),
           ),
         );

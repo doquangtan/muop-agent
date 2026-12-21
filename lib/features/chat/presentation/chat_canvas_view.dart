@@ -17,6 +17,7 @@ import 'package:muop_agent/features/chat/domain/checklist_steps.dart';
 import 'package:muop_agent/core/theme/chat_theme_painter.dart';
 import 'package:muop_agent/core/widgets/authenticated_network_image.dart';
 import 'package:muop_agent/core/widgets/liquid_glass.dart';
+import 'package:muop_agent/core/widgets/markdown_table_view.dart';
 import 'package:muop_agent/core/widgets/mermaid/mermaid_diagram_view.dart';
 import 'package:muop_agent/core/widgets/spinning_icon.dart';
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
