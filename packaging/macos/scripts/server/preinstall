@@ -19,9 +19,8 @@ pkill -x muop-agent-tray >/dev/null 2>&1
 pkill -x muop-agent-server >/dev/null 2>&1
 sleep 1
 
-# Xóa MỌI quyền TCC của máy chủ (Ghi màn hình, Trợ năng, Nhập liệu, Truy cập tệp...): người dùng tự cấp lại
-# khi mở app. Quyền gắn với chữ ký của bản cũ nên không còn khớp với bản mới.
-tccutil reset All vn.muop.agent-server >/dev/null 2>&1
+# KHÔNG reset quyền TCC (Ghi màn hình, Trợ năng...) ở đây: quyền gắn với designated requirement của chữ ký.
+# Bản cài giữ cùng chứng chỉ ký nên quyền đã cấp vẫn còn sau khi nâng cấp. Reset sẽ bắt người dùng cấp lại.
 
 # Bản cài trước đặt máy chủ ở /usr/local/bin (ngoài bundle): gỡ để không chạy nhầm bản cũ
 rm -f /usr/local/bin/muop-agent-server /usr/local/bin/muop-agent-tray 2>/dev/null

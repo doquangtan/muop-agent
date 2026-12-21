@@ -1,3 +1,4 @@
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 //! Quyền macOS của máy chủ, cấp lần lượt khi khởi động:
 //! 1. Ghi màn hình: hiện hộp thoại; khi được cấp, khởi động lại máy chủ (quyền có hiệu lực ở tiến trình mới).
 //! 2. Trợ năng (điều khiển chuột, bàn phím): hiện hộp thoại; khi được cấp, khởi động lại máy chủ.
@@ -65,7 +66,7 @@ async fn probe_child(flag: &str) -> bool {
 }
 
 /// Đọc đủ bốn quyền. Mỗi quyền một tiến trình con mới.
-async fn read_granted() -> Granted {
+pub async fn read_granted() -> Granted {
     Granted {
         screen: crate::screen::mac::probe_access_in_child().await,
         access: probe_child("--probe-accessibility").await,

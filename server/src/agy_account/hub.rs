@@ -168,7 +168,10 @@ fn ensure(slot: &'static Slot) -> Result<HubClient, String> {
             );
             hub
         }
-        None => start_new(slot.role)?,
+        None => {
+            reap_recorded(slot.role);
+            start_new(slot.role)?
+        }
     };
     let client = hub.client.clone();
     *slot.hub() = Some(hub);
@@ -411,6 +414,21 @@ fn record_state(role: Role, pid: u32, port: u16) {
 
 fn clear_state(role: Role) {
     let _ = std::fs::remove_file(state_path(role));
+}
+
+/// Hub còn ghi trong file của vai trò nhưng không nhận lại được (không heartbeat, đổi pid...): dừng nó trước khi mở
+/// hub mới. Nếu không, `record_state` ghi đè pid và hub cũ mất dấu nhưng vẫn chạy (đây là nguồn rò rỉ tiến trình).
+fn reap_recorded(role: Role) {
+    if let Some((pid, port)) = read_state(role) {
+        if pid_alive(pid) && is_hub_command(pid, port) {
+            eprintln!(
+                "agy_account: dừng hub {} còn sót (pid {pid}) trước khi mở hub mới",
+                role.label()
+            );
+            kill_group(pid, None);
+        }
+    }
+    clear_state(role);
 }
 
 /// Nhận lại hub mà server đã mở ở lần chạy trước (nếu còn sống và đúng là hub của server).

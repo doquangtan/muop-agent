@@ -204,8 +204,12 @@ class ProxyAuthSession {
   final Map<String, Future<bool>> _inFlightRefresh = {};
   final StreamController<ProxyAuthEvent> _eventController =
       StreamController<ProxyAuthEvent>.broadcast();
+  // Phát khi danh sách phiên/Edge_Token đổi (ví dụ bị thu hồi), để màn Cài đặt tải lại trạng thái
+  final StreamController<void> _sessionChangesController =
+      StreamController<void>.broadcast();
 
   Stream<ProxyAuthEvent> get events => _eventController.stream;
+  Stream<void> get sessionChanges => _sessionChangesController.stream;
 
   Future<void> ensureLoaded() async {
     if (_loaded) return;
@@ -624,7 +628,48 @@ class ProxyAuthSession {
     if (!_eventController.isClosed) _eventController.add(event);
   }
 
+  /// Bỏ Edge_Token của [nodeId] trong phiên [accountKey], vì máy chủ local đã thu hồi thiết bị trên node đó.
+  /// Sau khi bỏ token, màn Cài đặt hiện lại nút "Nhập OTP" để ghép cặp lại. Trả về `true` nếu có token bị bỏ.
+  Future<bool> forgetEdgeToken(String accountKey, String nodeId) async {
+    await ensureLoaded();
+    final cur = _sessions[accountKey];
+    if (cur == null || nodeId.isEmpty) return false;
+    if (!cur.edgeTokensByNode.containsKey(nodeId)) return false;
+    final nextMap = Map<String, String>.from(cur.edgeTokensByNode)..remove(nodeId);
+    _sessions[accountKey] = cur.copyWith(edgeTokensByNode: nextMap);
+    await _persist();
+    if (!_sessionChangesController.isClosed) _sessionChangesController.add(null);
+    return true;
+  }
+
+  /// Xử lý sự kiện `local-auth:devices-updated` (`{revokedDeviceId, nodeId}`) từ máy chủ local.
+  /// Nếu thiết bị này là thiết bị vừa bị thu hồi thì bỏ Edge_Token của node đó và báo banner yêu cầu OTP.
+  Future<void> handleDeviceRevoked(Map<String, dynamic> data) async {
+    final revokedDeviceId = '${data['revokedDeviceId'] ?? ''}'.trim();
+    final nodeId = '${data['nodeId'] ?? ''}'.trim();
+    if (revokedDeviceId.isEmpty || nodeId.isEmpty) return;
+    await ensureLoaded();
+    final targets = _sessions.values
+        .where((s) => s.deviceId == revokedDeviceId && s.edgeTokensByNode.containsKey(nodeId))
+        .toList();
+    for (final s in targets) {
+      await forgetEdgeToken(s.accountKey, nodeId);
+      emitAuthEvent(
+        ProxyAuthEvent(
+          originKey: s.originKey,
+          code: 'LOCAL_PAIRING_REQUIRED',
+          message:
+              'Thiết bị đã bị thu hồi trên máy chủ local. Nhập lại mã 6 số OTP để ghép cặp lại.',
+          nodeId: nodeId,
+        ),
+      );
+    }
+  }
+
   /// Kiểm tra phản hồi HTTP 403 từ Proxy/Local để phát `ProxyAuthEvent` cho banner toàn app.
+  /// `EDGE_TOKEN_MISMATCH` (Proxy đã hủy khóa của thiết bị) và `LOCAL_PAIRING_REQUIRED` (máy local
+  /// không còn thiết bị này trong danh sách tin cậy) nghĩa là Edge_Token của node đang chọn đã vô hiệu:
+  /// bỏ token đó để thiết bị phải ghép cặp lại bằng OTP.
   void inspectPairingError(
     Uri uri,
     int statusCode,
@@ -645,6 +690,10 @@ class ProxyAuthSession {
         if (code == 'LOCAL_PAIRING_REQUIRED' ||
             code == 'EDGE_TOKEN_MISMATCH' ||
             code == 'INVALID_LOCAL_SIGNATURE') {
+          if (session != null &&
+              (code == 'LOCAL_PAIRING_REQUIRED' || code == 'EDGE_TOKEN_MISMATCH')) {
+            unawaited(forgetEdgeToken(session.accountKey, session.selectedNodeId));
+          }
           emitAuthEvent(
             ProxyAuthEvent(
               originKey: originKeyOf(uri),

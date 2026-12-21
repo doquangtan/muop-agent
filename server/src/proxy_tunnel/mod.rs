@@ -359,4 +359,26 @@ impl ProxyTunnelManager {
             Err((false, m)) => Err(m),
         }
     }
+
+    /// Xóa luôn node của máy local này trên Proxy (`DELETE /proxy/v1/nodes/self`).
+    /// Nếu Proxy phiên bản cũ chưa hỗ trợ route này thì fallback gọi `clear_all_keys_on_proxy`.
+    pub async fn unregister_node_on_proxy(&self) -> Result<(), String> {
+        let Some(cfg) = self.current_config() else {
+            return Ok(());
+        };
+        let res = match client::unregister_self_node(&cfg).await {
+            Ok(()) => Ok(()),
+            Err((true, _)) => {
+                let fresh = self.refresh_tokens().await?;
+                client::unregister_self_node(&fresh)
+                    .await
+                    .map_err(|(_, m)| m)
+            }
+            Err((false, m)) => Err(m),
+        };
+        if res.is_err() {
+            let _ = self.clear_all_keys_on_proxy().await;
+        }
+        res
+    }
 }

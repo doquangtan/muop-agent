@@ -239,8 +239,14 @@ pub async fn handle_local_revoke_device(
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "STORE_ERROR", &e);
     }
     let _ = state.proxy_tunnel.delete_device_key_on_proxy(&did).await;
+    // Kèm nodeId để thiết bị từ xa biết cần bỏ Edge_Token của node nào (mỗi node có token riêng)
+    let node_id = state.proxy_tunnel.current_node_id().unwrap_or_default();
     if let Some(ns) = state.io.of("/") {
-        let _ = ns.emit("local-auth:devices-updated", &json!({ "revokedDeviceId": did }));
+        // Socket của thiết bị từ xa đi qua tunnel cũng nằm trong namespace "/", nên sẽ nhận sự kiện này
+        let _ = ns.emit(
+            "local-auth:devices-updated",
+            &json!({ "revokedDeviceId": did, "nodeId": node_id }),
+        );
     }
     Json(json!({ "ok": true })).into_response()
 }

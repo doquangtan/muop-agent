@@ -48,13 +48,29 @@ func makeTrayIcon() -> NSImage? {
     return image
 }
 
+/// Icon cho mục menu: SF Symbols của macOS, tương ứng với icon theme (freedesktop) bên tray Linux.
+/// Template để macOS tự tô màu theo chế độ sáng/tối.
+func symbolImage(_ name: String) -> NSImage? {
+    guard let image = NSImage(systemSymbolName: name, accessibilityDescription: nil) else { return nil }
+    image.isTemplate = true
+    return image
+}
+
 final class TrayController: NSObject {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    private let toggleItem = NSMenuItem(title: "Quay màn hình", action: #selector(toggleScreen), keyEquivalent: "")
-    private let copyItem = NSMenuItem(title: "Sao chép địa chỉ xem màn hình", action: #selector(copyViewerURL), keyEquivalent: "")
-    private let openItem = NSMenuItem(title: "Mở Mướp Agents", action: #selector(openApp), keyEquivalent: "")
-    private let restartItem = NSMenuItem(title: "Khởi động lại máy chủ", action: #selector(restartServer), keyEquivalent: "")
-    private let stopItem = NSMenuItem(title: "Dừng máy chủ", action: #selector(stopServer), keyEquivalent: "")
+    // Nhãn và icon theo tray Linux (server/src/infra/tray.rs)
+    private let headerItem = NSMenuItem(title: "🦀 Mướp Agent Server (0.0.0.0:\(serverPort))", action: nil, keyEquivalent: "")
+    private let toggleItem = NSMenuItem(title: "📺 Stream màn hình (720p, xem trên web)", action: #selector(toggleScreen), keyEquivalent: "")
+    private let copyItem = NSMenuItem(title: "🔗 Sao chép địa chỉ xem màn hình", action: #selector(copyViewerURL), keyEquivalent: "")
+    private let openItem = NSMenuItem(title: "🚀 Mở Ứng dụng Desktop", action: #selector(openApp), keyEquivalent: "")
+    private let restartItem = NSMenuItem(title: "🔄 Khởi động lại Server", action: #selector(restartServer), keyEquivalent: "")
+    private let stopItem = NSMenuItem(title: "🛑 Dừng Server", action: #selector(stopServer), keyEquivalent: "")
+    // Mã OTP ghép cặp (cùng nội dung với tray Linux): ẩn khi không có yêu cầu
+    private let otpCodeItem = NSMenuItem(title: "", action: #selector(copyOTP), keyEquivalent: "")
+    private let otpInfoItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let otpRejectItem = NSMenuItem(title: "❌ Từ chối yêu cầu ghép cặp OTP", action: #selector(rejectOTP), keyEquivalent: "")
+    private let otpSeparator = NSMenuItem.separator()
+    private var otpCode = ""
     private var viewerURL = ""
     private var offlineCount = 0
     private var timer: Timer?
@@ -71,18 +87,35 @@ final class TrayController: NSObject {
             button.toolTip = "Mướp Agents"
         }
         let menu = NSMenu()
+        // Dòng tiêu đề (không bấm được), rồi mục OTP ẩn cho đến khi có yêu cầu ghép cặp
+        headerItem.isEnabled = false
+        menu.addItem(headerItem)
+        menu.addItem(.separator())
+        otpCodeItem.target = self
+        otpCodeItem.image = symbolImage("key.fill")
+        otpInfoItem.isEnabled = false
+        otpRejectItem.target = self
+        otpRejectItem.image = symbolImage("xmark.circle")
+        for item in [otpCodeItem, otpInfoItem, otpRejectItem, otpSeparator] {
+            item.isHidden = true
+            menu.addItem(item)
+        }
         for item in [toggleItem, copyItem] {
             item.target = self
             menu.addItem(item)
         }
+        copyItem.image = symbolImage("link")
         copyItem.isEnabled = false
         menu.addItem(.separator())
         openItem.target = self
+        openItem.image = symbolImage("macwindow")
         openItem.isHidden = !uiInstalled()
         menu.addItem(openItem)
         restartItem.target = self
+        restartItem.image = symbolImage("arrow.clockwise")
         menu.addItem(restartItem)
         stopItem.target = self
+        stopItem.image = symbolImage("power")
         menu.addItem(stopItem)
         statusItem.menu = menu
 
@@ -101,6 +134,58 @@ final class TrayController: NSObject {
         // Mục "Mở Mướp Agents" chỉ hiện khi đã cài app (gói muop-agent-ui); kiểm tra lại mỗi nhịp để cài sau vẫn hiện
         openItem.isHidden = !uiInstalled()
         refresh()
+        refreshOTP()
+    }
+
+    /// Hỏi máy chủ có yêu cầu ghép cặp đang chờ không (GET /api/local-auth/pending, chỉ trên 127.0.0.1)
+    private func refreshOTP() {
+        fetch("/api/local-auth/pending", method: "GET") { [weak self] json in
+            DispatchQueue.main.async { self?.applyOTP(json) }
+        }
+    }
+
+    private func applyOTP(_ json: [String: Any]?) {
+        // `pending` là null khi không có yêu cầu; máy chủ không trả lời thì cũng ẩn mục OTP
+        guard let json = json, let pending = json["pending"] as? [String: Any] else {
+            otpCode = ""
+            setOTPVisible(false)
+            return
+        }
+        let code = pending["otpCode"] as? String ?? ""
+        let remaining = max(pending["remainingSecs"] as? Int ?? 0, 0)
+        let device = pending["deviceName"] as? String ?? ""
+        let platform = pending["platform"] as? String ?? ""
+        let email = pending["email"] as? String ?? ""
+        if code.isEmpty {
+            otpCode = ""
+            setOTPVisible(false)
+            return
+        }
+        otpCode = code
+        otpCodeItem.title = "🔐 Mã OTP ghép cặp: \(code) (còn \(remaining)s — bấm sao chép)"
+        // Cùng định dạng với tray Linux: "   📱 thiết bị (nền tảng) · email"
+        otpInfoItem.title = "   📱 \(device) (\(platform)) · \(email)"
+        setOTPVisible(true)
+    }
+
+    private func setOTPVisible(_ visible: Bool) {
+        for item in [otpCodeItem, otpInfoItem, otpRejectItem, otpSeparator] {
+            item.isHidden = !visible
+        }
+    }
+
+    /// Sao chép mã 6 số để dán vào app đang chờ ghép cặp
+    @objc private func copyOTP() {
+        guard !otpCode.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(otpCode, forType: .string)
+    }
+
+    /// Từ chối yêu cầu ghép cặp đang chờ (cùng việc với nút trên tray Linux)
+    @objc private func rejectOTP() {
+        fetch("/api/local-auth/challenge/reject", method: "POST") { _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.refreshOTP() }
+        }
     }
 
     /// Đã cài app Mướp Agents (đường dẫn cố định của gói .pkg)
@@ -134,12 +219,15 @@ final class TrayController: NSObject {
         let error = status["error"] as? String ?? ""
         viewerURL = status["viewerUrl"] as? String ?? ""
 
+        // Cùng logic với `screen_label` bên tray Linux: đang chờ > đang phát (kèm địa chỉ) > lỗi > mặc định
         if starting {
-            toggleItem.title = "Đang bật quay màn hình…"
-        } else if streaming {
-            toggleItem.title = "Tắt quay màn hình"
+            toggleItem.title = "📺 Quay màn hình — đang chờ xác nhận…"
+        } else if streaming && !viewerURL.isEmpty {
+            toggleItem.title = "📺 Đang phát: \(viewerURL)"
+        } else if !error.isEmpty {
+            toggleItem.title = "📺 Stream màn hình (lỗi: \(error))"
         } else {
-            toggleItem.title = "Quay màn hình"
+            toggleItem.title = "📺 Stream màn hình (720p, xem trên web)"
         }
         toggleItem.isEnabled = true
         toggleItem.state = streaming ? .on : .off

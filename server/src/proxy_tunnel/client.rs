@@ -267,3 +267,21 @@ pub async fn clear_all_device_keys(cfg: &ProxyNodeConfig) -> Result<(), (bool, S
     }
     Ok(())
 }
+
+/// Máy local tự xóa bản ghi node (kèm toàn bộ Edge Token & phiên tunnel) khỏi Proxy khi gỡ kết nối.
+pub async fn unregister_self_node(cfg: &ProxyNodeConfig) -> Result<(), (bool, String)> {
+    let http = build_http().map_err(|e| (false, e))?;
+    let resp = http
+        .delete(proxy_v1_url(&cfg.proxy_url, "/nodes/self"))
+        .bearer_auth(&cfg.node_access_token)
+        .send()
+        .await
+        .map_err(|e| (false, format!("Không gỡ được node trên Proxy: {e}")))?;
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err((true, "Node token hết hạn".into()));
+    }
+    if !resp.status().is_success() {
+        return Err((false, format!("Proxy trả lỗi HTTP {} khi xóa node", resp.status())));
+    }
+    Ok(())
+}

@@ -21,8 +21,7 @@ done
 pkill -x muop_agent >/dev/null 2>&1
 sleep 1
 
-# Xóa MỌI quyền TCC của app (Ghi màn hình, Trợ năng...): người dùng tự cấp lại khi mở app
-tccutil reset All vn.muop.agents >/dev/null 2>&1
+# KHÔNG reset quyền TCC ở đây (xem preinstall của máy chủ): quyền đã cấp phải được giữ qua lần cài.
 
 # Bản cài trước đặt app ở /Applications/muop_agent.app: gỡ (cùng bundle id, tránh hai app trùng).
 # Chỉ gỡ khi đúng là app Mướp Agents (bundle id vn.muop.agents), không đụng app khác.

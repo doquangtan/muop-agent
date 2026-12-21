@@ -398,7 +398,17 @@ async fn run_cli_subcommand() {
             },
             Some("logout") => {
                 if let Some(cfg) = proxy_tunnel::config::load(&data_dir) {
-                    let _ = proxy_tunnel::client::clear_all_device_keys(&cfg).await;
+                    let res = match proxy_tunnel::client::unregister_self_node(&cfg).await {
+                        Ok(()) => Ok(()),
+                        Err((true, _)) => match proxy_tunnel::client::refresh_node_tokens(&cfg).await {
+                            Ok(fresh) => proxy_tunnel::client::unregister_self_node(&fresh).await,
+                            Err(e) => Err((false, e)),
+                        },
+                        Err(e) => Err(e),
+                    };
+                    if res.is_err() {
+                        let _ = proxy_tunnel::client::clear_all_device_keys(&cfg).await;
+                    }
                 }
                 let store = local_auth::store::TrustedDeviceStore::new(
                     data_dir.join("trusted_devices.json"),
@@ -407,7 +417,7 @@ async fn run_cli_subcommand() {
                     eprintln!("Cảnh báo: không xóa được danh sách thiết bị đã ghép cặp: {e}");
                 }
                 match proxy_tunnel::config::remove(&data_dir) {
-                    Ok(()) => println!("✅ Đã đăng xuất khỏi Proxy và xóa toàn bộ thiết bị đã ghép cặp. Hãy khởi động lại muop-agent-server nếu đang chạy."),
+                    Ok(()) => println!("✅ Đã đăng xuất khỏi Proxy, xóa node trên Proxy và xóa toàn bộ thiết bị đã ghép cặp. Hãy khởi động lại muop-agent-server nếu đang chạy."),
                     Err(e) => {
                         eprintln!("Lỗi: {e}");
                         std::process::exit(1);
