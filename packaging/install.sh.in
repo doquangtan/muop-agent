@@ -200,15 +200,7 @@ case "$OS" in
 </plist>
 PLIST
     echo "Cần quyền quản trị (sudo) để cài trên macOS:"
-    # Xóa MỌI quyền TCC (Ghi màn hình, Trợ năng, Nhập liệu...) của thành phần sắp cài. Quyền cũ gắn với chữ ký
-    # bản cũ nên không khớp với bản mới: không xóa thì app báo chưa cấp quyền dù trong Cài đặt đã bật.
-    # Người dùng tự cấp lại quyền sau khi cài.
-    if [ "$server_on" = 1 ]; then
-      sudo tccutil reset All vn.muop.agent-server >/dev/null 2>&1 || true
-    fi
-    if [ "$ui_on" = 1 ]; then
-      sudo tccutil reset All vn.muop.agents >/dev/null 2>&1 || true
-    fi
+    # Không reset quyền TCC (Ghi màn hình, Trợ năng...): bản cài giữ cùng chứng chỉ ký nên quyền đã cấp còn hiệu lực.
     sudo installer -pkg "$TMP/$PKG" -target / -applyChoiceChangesXML "$TMP/choices.plist"
 
     # Installer không gỡ thành phần đã cài nhưng bỏ chọn: làm ở đây.

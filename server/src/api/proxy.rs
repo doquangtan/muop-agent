@@ -124,7 +124,9 @@ pub async fn handle_proxy_toggle(
 }
 
 pub async fn handle_proxy_logout(State(state): State<AppState>) -> Response {
-    let _ = state.proxy_tunnel.clear_all_keys_on_proxy().await;
+    if let Err(e) = state.proxy_tunnel.unregister_node_on_proxy().await {
+        tracing::warn!("⚠️ Không thể xóa node trên Proxy (tiếp tục dọn cục bộ): {e}");
+    }
     state.local_auth.otp.clear_active();
     if let Err(e) = state.local_auth.store.clear_all() {
         return err_resp(

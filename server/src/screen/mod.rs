@@ -18,7 +18,6 @@ pub mod input;
 pub mod jpeg;
 pub mod mac;
 pub mod mac_input;
-#[cfg(target_os = "macos")]
 pub mod mac_permissions;
 pub mod portal;
 pub mod tiles;

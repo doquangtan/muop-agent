@@ -297,6 +297,7 @@ lsof -i :8787
    - **Nếu có sửa `lib/`** (Flutter UI): build Linux và restart app (`make build-linux`). Không build APK/IPA trừ khi người dùng nói "build app".
    - Nếu một tác vụ sửa cả hai phía thì thực hiện đủ cả hai nhánh trên (server restart daemon, Flutter build Linux).
    - Không kết thúc tác vụ khi chưa build/restart theo quy tắc này; nếu bước nào không thực hiện được thì phải nêu rõ trong báo cáo cuối.
+   - **Chờ tiến trình nền (build, ssh, scp) đúng cách:** không đợi bằng `until ! pgrep -f '<chuỗi>'` với chính chuỗi đó. Chuỗi nằm trong dòng lệnh của vòng chờ nên `pgrep` luôn thấy chính nó và vòng lặp không bao giờ thoát (đã gặp khi chờ `make build-macos-app`). Cách đúng: (a) lưu PID lúc khởi chạy rồi `while kill -0 $PID`; hoặc (b) đọc log theo dòng đánh dấu (`PKG_BUILT_OK`, `make: ***`) và thoát khi thấy một trong hai; hoặc (c) dùng dạng `pgrep -f '[m]ake build-macos-app'`. Sau khi chạy vòng chờ phải kiểm tra kết quả thật (log, file đầu ra) chứ không tin là đã xong.
 
 ## 8. GHI CHÚ BÀN GIAO (TRẠNG THÁI HIỆN TẠI — cập nhật theo từng đợt chỉnh sửa)
 

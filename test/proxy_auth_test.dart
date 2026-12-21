@@ -615,6 +615,12 @@ void main() {
     // Nút "Thêm tài khoản Google (2 đã đăng nhập)" nằm ngay bên dưới nút "Quét mạng LAN tìm máy chủ"
     final lanBtnFinder = find.text('Quét mạng LAN tìm máy chủ');
     final googleBtnFinder = find.text('Thêm tài khoản Google (2 đã đăng nhập)');
+    // Card "Quyền macOS" nằm trên đầu danh sách nên nút LAN có thể chưa được dựng (ListView lazy): cuộn tới đó
+    await tester.scrollUntilVisible(
+      lanBtnFinder,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
     expect(lanBtnFinder, findsOneWidget);
     expect(googleBtnFinder, findsOneWidget);
     expect(
@@ -902,5 +908,243 @@ void main() {
     await tester.tap(find.text('Mở cài đặt Máy chủ'));
     await tester.pumpAndSettle();
     expect(openedSettings, isTrue);
+  });
+
+  group('Thu hồi thiết bị trên máy chủ local -> ghép cặp lại bằng OTP', () {
+    const origin = 'https://agents.muop.vn';
+    const proxyBase = 'https://agents.muop.vn/proxy';
+
+    ProxySessionRecord phoneSession({
+      Map<String, String> edges = const {'node-1': 'mpet_1', 'node-2': 'mpet_2'},
+    }) =>
+        ProxySessionRecord(
+          originKey: origin,
+          proxyBaseUrl: proxyBase,
+          deviceId: 'dev-phone',
+          accessToken: 'mpat_phone',
+          refreshToken: 'mprt_phone',
+          userId: 'u-phone',
+          email: 'phone@gmail.com',
+          displayName: 'Phone',
+          role: 'owner',
+          canAttachNode: true,
+          maxNodes: 3,
+          selectedNodeId: 'node-1',
+          edgeTokensByNode: edges,
+          nodeNamesByNode: const {'node-1': 'ASRock-X99-Server'},
+        );
+
+    // Các lời gọi lưu trạng thái đều là microtask (bộ nhớ), chờ vài vòng là đủ
+    Future<void> settle() async {
+      for (var i = 0; i < 5; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+    }
+
+    test('403 EDGE_TOKEN_MISMATCH bỏ Edge_Token của node đang chọn, giữ token của node khác', () async {
+      final session = ProxyAuthSession.instance;
+      await session.saveSession(phoneSession());
+      final events = <ProxyAuthEvent>[];
+      final sub = session.events.listen(events.add);
+
+      session.inspectPairingError(
+        Uri.parse('$proxyBase/api/sessions'),
+        403,
+        jsonEncode({'code': 'EDGE_TOKEN_MISMATCH', 'error': 'Edge token không khớp'}),
+      );
+      await settle();
+
+      final after = await session.sessionByAccountKey(phoneSession().accountKey);
+      expect(after!.edgeTokensByNode, {'node-2': 'mpet_2'});
+      expect(events.single.code, 'EDGE_TOKEN_MISMATCH');
+      expect(events.single.nodeId, 'node-1');
+      await sub.cancel();
+    });
+
+    test('403 LOCAL_PAIRING_REQUIRED cũng bỏ Edge_Token của node đang chọn', () async {
+      final session = ProxyAuthSession.instance;
+      await session.saveSession(phoneSession());
+
+      session.inspectPairingError(
+        Uri.parse('$proxyBase/api/sessions'),
+        403,
+        jsonEncode({'code': 'LOCAL_PAIRING_REQUIRED', 'error': 'Thiết bị chưa được xác nhận'}),
+      );
+      await settle();
+
+      final after = await session.sessionByAccountKey(phoneSession().accountKey);
+      expect(after!.edgeTokensByNode.containsKey('node-1'), isFalse);
+      expect(after.edgeTokensByNode['node-2'], 'mpet_2');
+    });
+
+    test('INVALID_LOCAL_SIGNATURE chỉ phát cảnh báo, không bỏ token', () async {
+      final session = ProxyAuthSession.instance;
+      await session.saveSession(phoneSession());
+
+      session.inspectPairingError(
+        Uri.parse('$proxyBase/api/sessions'),
+        403,
+        jsonEncode({'code': 'INVALID_LOCAL_SIGNATURE', 'error': 'Chữ ký không hợp lệ'}),
+      );
+      await settle();
+
+      final after = await session.sessionByAccountKey(phoneSession().accountKey);
+      expect(after!.edgeTokensByNode, {'node-1': 'mpet_1', 'node-2': 'mpet_2'});
+    });
+
+    test('sự kiện thu hồi khớp deviceId + nodeId: bỏ đúng token, báo banner và phát sessionChanges', () async {
+      final session = ProxyAuthSession.instance;
+      await session.saveSession(phoneSession());
+      await session.saveSession(
+        const ProxySessionRecord(
+          originKey: origin,
+          proxyBaseUrl: proxyBase,
+          deviceId: 'dev-tablet',
+          accessToken: 'mpat_tab',
+          refreshToken: 'mprt_tab',
+          userId: 'u-tablet',
+          email: 'tablet@gmail.com',
+          displayName: 'Tablet',
+          role: 'owner',
+          canAttachNode: true,
+          maxNodes: 3,
+          selectedNodeId: 'node-1',
+          edgeTokensByNode: {'node-1': 'mpet_tablet'},
+        ),
+        setActive: false,
+      );
+      final events = <ProxyAuthEvent>[];
+      final sub = session.events.listen(events.add);
+      var changes = 0;
+      final changesSub = session.sessionChanges.listen((_) => changes++);
+
+      await session.handleDeviceRevoked({
+        'revokedDeviceId': 'dev-phone',
+        'nodeId': 'node-1',
+      });
+      await settle();
+
+      final phone = await session.sessionByAccountKey(phoneSession().accountKey);
+      expect(phone!.edgeTokensByNode, {'node-2': 'mpet_2'});
+      final tablet = await session.sessionByAccountKey('$origin|u-tablet');
+      // Thiết bị khác của cùng máy chủ không bị ảnh hưởng
+      expect(tablet!.edgeTokensByNode, {'node-1': 'mpet_tablet'});
+      expect(events.single.code, 'LOCAL_PAIRING_REQUIRED');
+      expect(events.single.nodeId, 'node-1');
+      expect(changes, greaterThanOrEqualTo(1));
+
+      await sub.cancel();
+      await changesSub.cancel();
+    });
+
+    test('sự kiện thu hồi bị bỏ qua khi thiếu nodeId hoặc deviceId không khớp', () async {
+      final session = ProxyAuthSession.instance;
+      await session.saveSession(phoneSession());
+
+      await session.handleDeviceRevoked({'revokedDeviceId': 'dev-phone'});
+      await session.handleDeviceRevoked({
+        'revokedDeviceId': 'dev-khac',
+        'nodeId': 'node-1',
+      });
+      await settle();
+
+      final after = await session.sessionByAccountKey(phoneSession().accountKey);
+      expect(after!.edgeTokensByNode, {'node-1': 'mpet_1', 'node-2': 'mpet_2'});
+    });
+
+    testWidgets('ServerConfigSection hiện lại nút "Nhập OTP" ngay khi thiết bị bị thu hồi', (tester) async {
+      final phone = phoneSession(edges: const {'node-1': 'mpet_1'});
+      await ProxyAuthSession.instance.saveSession(phone);
+      final fakeApi = _FakeProxyAuthApi(
+        nodesByAccount: {
+          phone.accountKey: const [
+            ProxyNodeItem(
+              nodeId: 'node-1',
+              name: 'ASRock-X99-Server',
+              hostname: 'asrock-x99',
+              role: 'owner',
+              online: true,
+              allowDangerControl: true,
+            ),
+          ],
+        },
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          child: MaterialApp(
+            theme: ThemeData.dark().copyWith(
+              extensions: const [AppStatusColors.dark],
+            ),
+            home: Scaffold(
+              body: ServerConfigSection(
+                proxyApi: fakeApi,
+                connectionRepo: _FakeConnectionRepository(),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.text('phone@gmail.com'),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+
+      // Đang ghép cặp: không có nút "Nhập OTP"
+      expect(find.text('Nhập OTP'), findsNothing);
+
+      // Máy chủ local thu hồi thiết bị (sự kiện socket local-auth:devices-updated)
+      await ProxyAuthSession.instance.handleDeviceRevoked({
+        'revokedDeviceId': 'dev-phone',
+        'nodeId': 'node-1',
+      });
+      await tester.pumpAndSettle();
+
+      expect(find.text('Nhập OTP'), findsOneWidget);
+      expect(find.textContaining('Nhập OTP local'), findsOneWidget);
+    });
+
+    testWidgets('ProxyGlobalBanner báo cần ghép cặp lại khi nhận sự kiện thu hồi qua socket', (tester) async {
+      final devicesCtrl = StreamController<dynamic>.broadcast();
+      final pairReqCtrl = StreamController<dynamic>.broadcast();
+      final pairClrCtrl = StreamController<dynamic>.broadcast();
+      addTearDown(() async {
+        await devicesCtrl.close();
+        await pairReqCtrl.close();
+        await pairClrCtrl.close();
+      });
+      await ProxyAuthSession.instance.saveSession(phoneSession());
+
+      var openedSettings = false;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark().copyWith(
+            extensions: const [AppStatusColors.dark],
+          ),
+          home: Scaffold(
+            body: ProxyGlobalBanner(
+              serverAddress: 'localhost:8787',
+              api: _FakeProxyAuthApi(),
+              pairingRequestStream: pairReqCtrl.stream,
+              pairingClearedStream: pairClrCtrl.stream,
+              devicesUpdatedStream: devicesCtrl.stream,
+              onOpenProxySettings: () => openedSettings = true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Thiết bị đã bị thu hồi'), findsNothing);
+
+      devicesCtrl.add({'revokedDeviceId': 'dev-phone', 'nodeId': 'node-1'});
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('Thiết bị đã bị thu hồi'), findsOneWidget);
+      await tester.tap(find.text('Mở cài đặt Máy chủ'));
+      await tester.pumpAndSettle();
+      expect(openedSettings, isTrue);
+    });
   });
 }

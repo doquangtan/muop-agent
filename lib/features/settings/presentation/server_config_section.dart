@@ -17,6 +17,7 @@ import 'package:muop_agent/features/connection/domain/lan_scan.dart';
 import 'package:muop_agent/features/proxy_auth/data/proxy_auth_api.dart';
 import 'package:muop_agent/features/proxy_auth/presentation/proxy_google_login_dialog.dart';
 import 'package:muop_agent/features/setup/presentation/setup_flow.dart';
+import 'package:muop_agent/features/permissions/presentation/mac_permissions_section.dart';
 
 /// Cấu hình IP máy chủ trong màn Cài đặt: địa chỉ đang dùng, kiểm tra kết nối, quét LAN,
 /// đăng nhập bằng Google (popup dialog) và danh sách máy đã kết nối trước đây.
@@ -58,6 +59,7 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
 
   bool _socketLive = false;
   StreamSubscription<bool>? _liveSub;
+  StreamSubscription<void>? _sessionChangesSub;
 
   @override
   void initState() {
@@ -68,6 +70,10 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
     _liveSub = _connectionRepo.socketConnectionStream.listen((connected) {
       if (mounted) setState(() => _socketLive = connected);
     });
+    // Thiết bị bị thu hồi (Edge_Token bị bỏ) -> hiện lại nút "Nhập OTP" ngay, không chờ mở lại màn
+    _sessionChangesSub = ProxyAuthSession.instance.sessionChanges.listen((_) {
+      if (mounted) unawaited(_loadProxySessions());
+    });
     _loadSaved();
     unawaited(_loadProxySessions());
   }
@@ -75,6 +81,7 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
   @override
   void dispose() {
     _liveSub?.cancel();
+    _sessionChangesSub?.cancel();
     ipController.dispose();
     super.dispose();
   }
@@ -418,6 +425,7 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
                   color: colorScheme.onSurfaceVariant,
                 ),
               ),
+              MacPermissionsSection(serverAddress: serverAddress),
               const SizedBox(height: 12),
               Container(
                 padding: const EdgeInsets.all(12),

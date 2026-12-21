@@ -15,6 +15,7 @@ pub mod mcp;
 pub mod meta;
 pub mod models;
 pub mod openapi;
+pub mod permissions;
 pub mod plans;
 pub mod processes;
 pub mod projects;
@@ -41,6 +42,9 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/sessions", get(sessions::handle_sessions_list))
         .route("/api/meta", get(meta::handle_meta))
+        .route("/api/permissions/status", get(permissions::handle_status))
+        .route("/api/permissions/request", post(permissions::handle_request))
+        .route("/api/permissions/open", post(permissions::handle_open))
         .route("/api/screen/status", get(screen::handle_screen_status))
         .route("/api/screen/screens", get(screen::handle_screen_list))
         .route("/api/screen/start", post(screen::handle_screen_start))

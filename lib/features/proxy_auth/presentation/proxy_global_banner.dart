@@ -21,6 +21,7 @@ class ProxyGlobalBanner extends StatefulWidget {
     this.pairingRequestStream,
     this.pairingClearedStream,
     this.authEventsStream,
+    this.devicesUpdatedStream,
   });
 
   final String serverAddress;
@@ -29,6 +30,8 @@ class ProxyGlobalBanner extends StatefulWidget {
   final Stream<dynamic>? pairingRequestStream;
   final Stream<dynamic>? pairingClearedStream;
   final Stream<ProxyAuthEvent>? authEventsStream;
+  /// Sự kiện `local-auth:devices-updated` của máy chủ local (thu hồi thiết bị -> cần ghép cặp lại)
+  final Stream<dynamic>? devicesUpdatedStream;
 
   @override
   State<ProxyGlobalBanner> createState() => _ProxyGlobalBannerState();
@@ -44,6 +47,7 @@ class _ProxyGlobalBannerState extends State<ProxyGlobalBanner> {
   StreamSubscription<dynamic>? _pairReqSub;
   StreamSubscription<dynamic>? _pairClearSub;
   StreamSubscription<ProxyAuthEvent>? _authSub;
+  StreamSubscription<dynamic>? _devicesSub;
 
   @override
   void initState() {
@@ -121,6 +125,16 @@ class _ProxyGlobalBannerState extends State<ProxyGlobalBanner> {
       if (!mounted) return;
       setState(() => _authEvent = ev);
     });
+    final devicesStream = widget.devicesUpdatedStream ??
+        AppDependencies.socket.on('local-auth:devices-updated');
+    _devicesSub = devicesStream.listen((data) {
+      if (data is! Map) return;
+      unawaited(
+        ProxyAuthSession.instance.handleDeviceRevoked(
+          Map<String, dynamic>.from(data),
+        ),
+      );
+    });
   }
 
   Future<void> _loadInitialPendingOtp() async {
@@ -150,6 +164,7 @@ class _ProxyGlobalBannerState extends State<ProxyGlobalBanner> {
     _pairReqSub?.cancel();
     _pairClearSub?.cancel();
     _authSub?.cancel();
+    _devicesSub?.cancel();
     super.dispose();
   }
 

@@ -64,6 +64,7 @@ cat > "$BUNDLE/Contents/Info.plist" <<PLIST
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>LSUIElement</key><true/>
+  <key>NSAppleEventsUsageDescription</key><string>Mướp Agents Server cần điều khiển System Events để agent thao tác giao diện máy này.</string>
 </dict>
 </plist>
 PLIST
