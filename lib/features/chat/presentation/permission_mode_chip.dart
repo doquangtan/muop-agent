@@ -4,15 +4,16 @@ import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/features/settings/domain/permission_mode_repository.dart';
 
-/// Provider có quyền dùng tool để chỉnh trong khung chat: `claude` hoặc `agy`. Model máy phụ (`peer:`) trả `null`
-/// vì quyền do máy đó quản lý.
+/// Provider có quyền dùng tool để chỉnh trong khung chat: `claude`, `agy` hoặc `codex`.
+/// Model máy phụ (`peer:`) trả `null` vì quyền do máy đó quản lý.
 String? permissionProviderOf(String model) {
   if (model.startsWith('claude-cli:')) return 'claude';
   if (model.startsWith('agy:')) return 'agy';
+  if (model.startsWith('codex:')) return 'codex';
   return null;
 }
 
-/// Công tắc quyền dùng tool, đặt trong khung chat cho cả Claude và agy (một widget, mọi nền tảng).
+/// Công tắc quyền dùng tool, đặt trong khung chat cho Claude, agy và Codex (một widget, mọi nền tảng).
 ///
 /// Hỏi: mỗi tool cần quyền hiện thẻ Cho phép / Từ chối. Toàn quyền: không hỏi từng lệnh.
 /// Với agy, quyền là preset toàn cục của hub nên chỉ đọc (đổi ở chỗ khác). Trạng thái chỉ đổi
@@ -27,7 +28,7 @@ class PermissionModeChip extends StatefulWidget {
 
   final String serverAddress;
 
-  /// `claude` hoặc `agy`
+  /// `claude`, `agy` hoặc `codex`
   final String provider;
   final PermissionModeRepository repository;
 
@@ -131,6 +132,8 @@ class _PermissionModeChipState extends State<PermissionModeChip> {
         ? 'Quyền ${widget.provider} chỉ đọc ($label)'
         : widget.provider == 'agy'
         ? 'Quyền agy (cài đặt toàn cục, dùng chung với Antigravity IDE): $label'
+        : widget.provider == 'codex'
+        ? 'Quyền Codex (ChatGPT): $label'
         : 'Quyền dùng tool: $label';
 
     final face = Row(

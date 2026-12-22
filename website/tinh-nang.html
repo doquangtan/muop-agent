@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tính năng — Mướp Agents</title>
+  <meta name="description" content="Các tính năng của Mướp Agents: chat với agent, theo dõi tool call, SSH, Docker, git và nhiều hơn nữa.">
+  <meta property="og:title" content="Tính năng — Mướp Agents">
+  <meta property="og:description" content="Các tính năng của Mướp Agents: chat với agent, theo dõi tool call, SSH, Docker, git và nhiều hơn nữa.">
+  <meta property="og:image" content="assets/img/dashboard.png">
+  <link rel="icon" type="image/png" href="assets/img/favicon.png">
+  <link rel="stylesheet" href="assets/css/style.css?v=6">
+</head>
+<body>
+
+<header class="site-header">
+  <nav class="wrap nav">
+    <a class="brand" href="index.html">
+      <img class="brand-logo" src="assets/img/logo-96.png" alt="" width="36" height="36">
+      <span>Mướp Agents</span>
+    </a>
+    <button class="nav-toggle" id="navToggle" aria-label="Mở menu">☰</button>
+    <div class="nav-links" id="navLinks">
+      <a href="tinh-nang.html">Tính năng</a>
+      <a href="index.html#pm-mode">PM Mode</a>
+      <a href="dich-vu-proxy.html">Dịch vụ proxy</a>
+      <a href="tai-ve.html">Tải về</a>
+      <a href="cai-dat.html">Cài đặt</a>
+      <a href="https://github.com/doquangtan/muop-agent" target="_blank" rel="noopener noreferrer">GitHub</a>
+      <a href="api.html" class="btn btn-ghost btn-small">Tài liệu API</a>
+    </div>
+  </nav>
+</header>
+
+<main>
+
+<section class="section" id="tinh-nang">
+  <div class="wrap">
+    <div class="section-head">
+      <span class="eyebrow">Tính năng</span>
+      <h2>Một nơi cho mọi agent trên máy của bạn</h2>
+      <p class="lead">Server chạy trên máy có agent. Ứng dụng là giao diện thuần túy, kết nối qua Socket.IO và REST.</p>
+    </div>
+
+    <div class="grid-3">
+      <div class="card">
+        <div class="ico">chat</div>
+        <h3>Chat realtime với agent</h3>
+        <p>Gửi prompt, xem từng token và từng tool call khi agent đang làm việc. Chọn model và mức suy luận cho từng conversation. Gửi kèm ảnh.</p>
+      </div>
+      <div class="card">
+        <div class="ico">map</div>
+        <h3>Agent map</h3>
+        <p>Sơ đồ cây Coordinator và các subagent của lượt hiện tại: trạng thái đang chạy hoặc đã xong, thời lượng và số token của từng nhánh.</p>
+      </div>
+      <div class="card">
+        <div class="ico">plan</div>
+        <h3>Duyệt kế hoạch &amp; câu hỏi</h3>
+        <p>Phê duyệt, từ chối hoặc góp ý kế hoạch (ExitPlanMode). Trả lời câu hỏi AskUserQuestion của Claude Code ngay trong app.</p>
+      </div>
+      <div class="card">
+        <div class="ico">diff</div>
+        <h3>File &amp; git</h3>
+        <p>Danh sách file agent đã sửa, diff, trình duyệt file trên server, lịch sử commit, chi tiết commit và push nhánh.</p>
+      </div>
+      <div class="card">
+        <div class="ico">quota</div>
+        <h3>Quota &amp; context</h3>
+        <p>Theo dõi hạn mức 5 giờ và tuần của Claude Code và agy, thời điểm reset, cùng số token context đang dùng so với giới hạn của model.</p>
+      </div>
+      <div class="card">
+        <div class="ico">retry</div>
+        <h3>Tự gửi lại khi hết hạn mức</h3>
+        <p>Gặp lỗi rate limit, server tự xếp lịch gửi lại đúng prompt sau thời điểm reset. Có thể hủy bất cứ lúc nào.</p>
+      </div>
+      <div class="card">
+        <div class="ico">ssh</div>
+        <h3>Terminal SSH</h3>
+        <p>Lưu nhiều máy (mật khẩu hoặc key), mở terminal tương tác. Phiên tồn tại độc lập với app: thoát màn hình không ngắt lệnh đang chạy.</p>
+      </div>
+      <div class="card">
+        <div class="ico">dock</div>
+        <h3>Docker qua SSH</h3>
+        <p>Liệt kê container đang chạy theo project compose, stop/restart, xem log realtime. Tự kết nối lại khi kết nối SSH rớt.</p>
+      </div>
+      <div class="card">
+        <div class="ico">lsp</div>
+        <h3>Đọc code như IDE</h3>
+        <p>Với Go, Dart và Rust: gấp mã, danh sách hàm, tô màu cú pháp theo ngữ nghĩa, hover, nhảy tới định nghĩa và tham chiếu qua language server.</p>
+      </div>
+      <div class="card">
+        <div class="ico">scr</div>
+        <h3>Màn hình máy chủ</h3>
+        <p>Xem màn hình máy đang chạy server trực tiếp trong app hoặc trên bản web, không cần player riêng.</p>
+      </div>
+      <div class="card">
+        <div class="ico">mnt</div>
+        <h3>Cầu nối giữa hai máy</h3>
+        <p>Máy B điều khiển agent trên máy A. Project của máy A được mount về máy B qua FUSE, agent ghi thẳng vào project gốc.</p>
+      </div>
+      <div class="card">
+        <div class="ico">setup</div>
+        <h3>Khởi tạo có hướng dẫn</h3>
+        <p>Wizard kiểm tra công cụ (git, ssh, curl, fuse3), cài agy và Claude Code trên máy server, chọn thư mục project và đăng nhập ngay trong app.</p>
+      </div>
+      <div class="card">
+        <div class="ico">tray</div>
+        <h3>Chạy nền</h3>
+        <p>Server chạy như dịch vụ systemd user, có icon trên khay hệ thống (GNOME, KDE). Khởi động lại server vẫn nhận lại lượt chat đang chạy.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="wrap footer-grid">
+    <div>
+      <p class="foot-brand"><img src="assets/img/logo-96.png" alt="" width="28" height="28"><strong style="color:var(--text)">Mướp Agents</strong> · phiên bản ứng dụng 1.1.18 · server 1.0.0</p>
+      <p>Giao diện Flutter, server Rust. Dữ liệu đọc từ máy của bạn; không có dịch vụ đám mây trung gian.</p>
+    </div>
+    <div class="footer-links">
+      <a href="index.html">Trang chủ</a>
+      <a href="tinh-nang.html">Tính năng</a>
+      <a href="dich-vu-proxy.html">Dịch vụ proxy</a>
+      <a href="tai-ve.html">Tải về</a>
+      <a href="cai-dat.html">Cài đặt</a>
+      <a href="tu-xa.html">Dùng qua internet</a>
+      <a href="zalo-bot.html">Zalo Bot</a>
+      <a href="telegram-bot.html">Telegram Bot</a>
+      <a href="ung-ho.html">Ủng hộ</a>
+      <a href="api.html">Tài liệu API</a>
+      <a href="chinh-sach-bao-mat.html">Chính sách bảo mật</a>
+      <a href="https://github.com/doquangtan/muop-agent" target="_blank" rel="noopener noreferrer">GitHub</a>
+    </div>
+  </div>
+</footer>
+
+<div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Ảnh phóng to">
+  <button type="button" id="lightboxClose" aria-label="Đóng">✕</button>
+  <img id="lightboxImg" alt="">
+</div>
+
+<script src="assets/js/main.js?v=3"></script>
+</body>
+</html>

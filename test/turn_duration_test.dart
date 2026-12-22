@@ -34,13 +34,16 @@ AgentStep _step({
   );
 }
 
-ConversationSession _session(List<AgentStep> steps) {
+ConversationSession _session(
+  List<AgentStep> steps, {
+  AgentStatus status = AgentStatus.completed,
+}) {
   return ConversationSession(
     id: 'cid-turn-duration',
     title: 'Test thời gian phản hồi',
     createdAt: DateTime.utc(2026, 12, 18, 19),
     updatedAt: steps.last.createdAt,
-    status: AgentStatus.completed,
+    status: status,
     currentPhase: AgentWorkflowPhase.parallelExecution,
     steps: steps,
     subagentLanes: const [],
@@ -53,7 +56,10 @@ ConversationSession _session(List<AgentStep> steps) {
   );
 }
 
-Future<void> _pumpCanvas(WidgetTester tester, ConversationSession session) async {
+Future<void> _pumpCanvas(
+  WidgetTester tester,
+  ConversationSession session,
+) async {
   tester.view.physicalSize = const Size(1400, 1000);
   tester.view.devicePixelRatio = 1.0;
   addTearDown(tester.view.reset);
@@ -128,30 +134,52 @@ void main() {
 
   group('formatResponseTimestamp', () {
     test('dạng YY/MM/dd HH:mm:ss theo giờ địa phương, có số 0 đứng đầu', () {
-      expect(formatResponseTimestamp(DateTime(2026, 12, 19, 14, 31, 5)), '26/12/19 14:31:05');
-      expect(formatResponseTimestamp(DateTime(2026, 1, 2, 0, 3, 9)), '26/01/02 00:03:09');
+      expect(
+        formatResponseTimestamp(DateTime(2026, 12, 19, 14, 31, 5)),
+        '26/12/19 14:31:05',
+      );
+      expect(
+        formatResponseTimestamp(DateTime(2026, 1, 2, 0, 3, 9)),
+        '26/01/02 00:03:09',
+      );
     });
   });
 
   group('formatTurnDuration', () {
     test('các mốc thời gian đọc được bằng tiếng Việt', () {
-      expect(formatTurnDuration(const Duration(milliseconds: 400)), 'dưới 1 giây');
+      expect(
+        formatTurnDuration(const Duration(milliseconds: 400)),
+        'dưới 1 giây',
+      );
       expect(formatTurnDuration(const Duration(seconds: 1)), '1 giây');
       expect(formatTurnDuration(const Duration(seconds: 59)), '59 giây');
       expect(formatTurnDuration(const Duration(minutes: 2)), '2 phút');
-      expect(formatTurnDuration(const Duration(minutes: 2, seconds: 5)), '2 phút 5 giây');
+      expect(
+        formatTurnDuration(const Duration(minutes: 2, seconds: 5)),
+        '2 phút 5 giây',
+      );
       expect(formatTurnDuration(const Duration(hours: 1)), '1 giờ');
-      expect(formatTurnDuration(const Duration(hours: 1, minutes: 3)), '1 giờ 3 phút');
+      expect(
+        formatTurnDuration(const Duration(hours: 1, minutes: 3)),
+        '1 giờ 3 phút',
+      );
     });
   });
 
-  testWidgets('thẻ AI hiện thời gian phản hồi cạnh tên model khi lượt đã xong', (tester) async {
+  testWidgets('thẻ AI hiện thời gian phản hồi cạnh tên model khi lượt đã xong', (
+    tester,
+  ) async {
     // Giờ địa phương để chuỗi thời điểm không phụ thuộc múi giờ của máy chạy test
     final t0 = DateTime(2026, 12, 18, 19, 14, 46);
     await _pumpCanvas(
       tester,
       _session([
-        _step(index: 2, type: 'USER_INPUT', at: t0, content: 'Chỉ trả lời đúng một từ: OK'),
+        _step(
+          index: 2,
+          type: 'USER_INPUT',
+          at: t0,
+          content: 'Chỉ trả lời đúng một từ: OK',
+        ),
         _step(
           index: 3,
           type: 'PLANNER_RESPONSE',
@@ -164,13 +192,16 @@ void main() {
 
     // Nhãn model vẫn hiện (tooltip) để chắc thẻ AI đã dựng, không chỉ thiếu thời gian
     expect(find.byTooltip('agy:gemini-test'), findsOneWidget);
-    final expected = ' - 12 giây - ${formatResponseTimestamp(t0.add(const Duration(seconds: 12)))}';
+    final expected =
+        ' - 12 giây - ${formatResponseTimestamp(t0.add(const Duration(seconds: 12)))}';
     expect(find.byKey(const ValueKey('response_meta_2')), findsOneWidget);
     expect(find.text(expected), findsOneWidget);
     expect(expected.endsWith('26/12/18 19:14:58'), isTrue);
   });
 
-  testWidgets('lượt đang chạy (có bước RUNNING) chưa hiện thời gian', (tester) async {
+  testWidgets('lượt đang chạy (session running) chưa hiện thời gian', (
+    tester,
+  ) async {
     final t0 = DateTime(2026, 12, 18, 19, 14, 46);
     await _pumpCanvas(
       tester,
@@ -184,10 +215,39 @@ void main() {
           status: 'RUNNING',
           model: 'agy:gemini-test',
         ),
-      ]),
+      ], status: AgentStatus.running),
     );
 
     expect(find.byTooltip('agy:gemini-test'), findsOneWidget);
     expect(find.byKey(const ValueKey('response_meta_2')), findsNothing);
+  });
+
+  testWidgets('lượt đã xong vẫn hiện thời gian dù còn bước RUNNING cũ (agy)', (
+    tester,
+  ) async {
+    final t0 = DateTime(2026, 12, 18, 19, 14, 46);
+    await _pumpCanvas(
+      tester,
+      _session([
+        _step(index: 2, type: 'USER_INPUT', at: t0, content: 'Chạy lệnh nền'),
+        _step(
+          index: 3,
+          type: 'GENERIC',
+          at: t0.add(const Duration(seconds: 5)),
+          content: 'đang chạy nền',
+          status: 'RUNNING',
+          model: 'agy:gemini-test',
+        ),
+        _step(
+          index: 4,
+          type: 'PLANNER_RESPONSE',
+          at: t0.add(const Duration(seconds: 12)),
+          content: 'xong',
+          model: 'agy:gemini-test',
+        ),
+      ]),
+    );
+
+    expect(find.byKey(const ValueKey('response_meta_2')), findsOneWidget);
   });
 }

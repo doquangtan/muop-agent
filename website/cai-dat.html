@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cài đặt — Mướp Agents</title>
+  <meta name="description" content="Cài và chạy máy chủ Mướp Agents, kết nối ứng dụng từ điện thoại hoặc máy tính trong mạng LAN.">
+  <meta property="og:title" content="Cài đặt — Mướp Agents">
+  <meta property="og:description" content="Cài và chạy máy chủ Mướp Agents, kết nối ứng dụng từ điện thoại hoặc máy tính trong mạng LAN.">
+  <meta property="og:image" content="assets/img/dashboard.png">
+  <link rel="icon" type="image/png" href="assets/img/favicon.png">
+  <link rel="stylesheet" href="assets/css/style.css?v=6">
+</head>
+<body>
+
+<header class="site-header">
+  <nav class="wrap nav">
+    <a class="brand" href="index.html">
+      <img class="brand-logo" src="assets/img/logo-96.png" alt="" width="36" height="36">
+      <span>Mướp Agents</span>
+    </a>
+    <button class="nav-toggle" id="navToggle" aria-label="Mở menu">☰</button>
+    <div class="nav-links" id="navLinks">
+      <a href="tinh-nang.html">Tính năng</a>
+      <a href="index.html#pm-mode">PM Mode</a>
+      <a href="dich-vu-proxy.html">Dịch vụ proxy</a>
+      <a href="tai-ve.html">Tải về</a>
+      <a href="cai-dat.html">Cài đặt</a>
+      <a href="https://github.com/doquangtan/muop-agent" target="_blank" rel="noopener noreferrer">GitHub</a>
+      <a href="api.html" class="btn btn-ghost btn-small">Tài liệu API</a>
+    </div>
+  </nav>
+</header>
+
+<main>
+
+<!-- ============ CÀI ĐẶT ============ -->
+<section class="section" id="cai-dat">
+  <div class="wrap">
+    <div class="section-head">
+      <span class="eyebrow">Cài đặt</span>
+      <h2>Bắt đầu trong vài phút</h2>
+      <p class="lead">Chạy server trên máy có agent, rồi mở app trên máy tính hoặc điện thoại cùng mạng LAN và nhập địa chỉ của server.</p>
+    </div>
+
+    <div class="steps">
+      <div class="step">
+        <div class="num">BƯỚC 1</div>
+        <h3>Chạy server (Linux)</h3>
+        <p>Cách đơn giản nhất là đóng gói file <code>.deb</code> và cài đặt. Server tự khởi động cùng phiên đăng nhập.</p>
+        <div class="codeblock">
+          <pre><span class="tok-c"># Từ thư mục gốc của repo</span>
+make deb
+sudo apt install ./build/deb/muop-agent_&lt;phiên-bản&gt;_amd64.deb</pre>
+          <button class="copy" type="button">Sao chép</button>
+        </div>
+        <p style="margin-top:12px">Hoặc chạy trực tiếp khi phát triển:</p>
+        <div class="codeblock">
+          <pre>make server          <span class="tok-c"># cargo run --release, cổng 8787</span></pre>
+          <button class="copy" type="button">Sao chép</button>
+        </div>
+      </div>
+
+      <div class="step">
+        <div class="num">BƯỚC 2</div>
+        <h3>Mở ứng dụng</h3>
+        <p>Trên Linux, chạy bản build hoặc gói cài đặt. Trên Android, cài file APK. Nhập IP của máy chạy server; wizard sẽ kiểm tra công cụ và hướng dẫn đăng nhập agent.</p>
+        <div class="codeblock">
+          <pre><span class="tok-c"># Desktop Linux (chạy từ mã nguồn)</span>
+make run
+
+<span class="tok-c"># Android: tạo file APK release</span>
+make build-apk     <span class="tok-c"># ra muop-agent-release.apk</span></pre>
+          <button class="copy" type="button">Sao chép</button>
+        </div>
+      </div>
+
+      <div class="step">
+        <div class="num">BƯỚC 3</div>
+        <h3>Kiểm tra server</h3>
+        <p>Server trả về trạng thái khi gọi endpoint kiểm tra. Đây là cách nhanh nhất để biết máy chủ đã sẵn sàng hay chưa.</p>
+        <div class="codeblock">
+          <pre>curl http://&lt;ip-server&gt;:8787/api/ping</pre>
+          <button class="copy" type="button">Sao chép</button>
+        </div>
+      </div>
+
+      <div class="step">
+        <div class="num">BƯỚC 4</div>
+        <h3>Tích hợp bằng API</h3>
+        <p>Mọi chức năng của app đều gọi qua REST và Socket.IO, nên bạn có thể viết script hoặc client riêng. Xem đầy đủ endpoint, tham số và ví dụ trong trang tài liệu.</p>
+        <div class="codeblock">
+          <pre>curl -X POST http://&lt;ip-server&gt;:8787/api/chat/send \
+  -H "Content-Type: application/json" \
+  -d '{"prompt":"Liệt kê file TODO","projectPath":"/duong/dan/project","model":"claude-cli:claude-haiku-5-5-medium"}'</pre>
+          <button class="copy" type="button">Sao chép</button>
+        </div>
+        <p style="margin-top:12px"><a href="api.html">Mở tài liệu API →</a></p>
+      </div>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="wrap footer-grid">
+    <div>
+      <p class="foot-brand"><img src="assets/img/logo-96.png" alt="" width="28" height="28"><strong style="color:var(--text)">Mướp Agents</strong> · phiên bản ứng dụng 1.1.18 · server 1.0.0</p>
+      <p>Giao diện Flutter, server Rust. Dữ liệu đọc từ máy của bạn; không có dịch vụ đám mây trung gian.</p>
+    </div>
+    <div class="footer-links">
+      <a href="index.html">Trang chủ</a>
+      <a href="tinh-nang.html">Tính năng</a>
+      <a href="dich-vu-proxy.html">Dịch vụ proxy</a>
+      <a href="tai-ve.html">Tải về</a>
+      <a href="cai-dat.html">Cài đặt</a>
+      <a href="tu-xa.html">Dùng qua internet</a>
+      <a href="zalo-bot.html">Zalo Bot</a>
+      <a href="telegram-bot.html">Telegram Bot</a>
+      <a href="ung-ho.html">Ủng hộ</a>
+      <a href="api.html">Tài liệu API</a>
+      <a href="chinh-sach-bao-mat.html">Chính sách bảo mật</a>
+      <a href="https://github.com/doquangtan/muop-agent" target="_blank" rel="noopener noreferrer">GitHub</a>
+    </div>
+  </div>
+</footer>
+
+<div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Ảnh phóng to">
+  <button type="button" id="lightboxClose" aria-label="Đóng">✕</button>
+  <img id="lightboxImg" alt="">
+</div>
+
+<script src="assets/js/main.js?v=3"></script>
+</body>
+</html>

@@ -31,6 +31,10 @@ linux/flutter/ephemeral/
 target/
 **/target/
 
+# Bộ test PM mode cô lập: binary debug riêng và bytecode Python (thư mục tạm của harness nằm ở /tmp)
+server/target-pmtest/
+server/scripts/pm_isolated/__pycache__/
+
 # Symbol & Map
 app.*.symbols
 app.*.map.json

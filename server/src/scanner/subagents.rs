@@ -266,14 +266,42 @@ fn push_spawned_lanes(
         };
 
         let mut modified_files = Vec::new();
+        let mut files_added_lines = 0usize;
+        let mut files_removed_lines = 0usize;
         if let Some(ct) = child_transcript {
             for f in &ct.files_touched {
-                if (f.action == "WRITE" || f.action == "EDIT") && !modified_files.contains(&f.path)
-                {
-                    modified_files.push(f.path.clone());
+                if f.action == "WRITE" || f.action == "EDIT" {
+                    files_added_lines += f.added_lines;
+                    files_removed_lines += f.removed_lines;
+                    if !modified_files.contains(&f.path) {
+                        modified_files.push(f.path.clone());
+                    }
                 }
             }
         }
+        let total_input_tokens = child_transcript.map(|c| c.total_input_tokens).unwrap_or(0);
+        let total_output_tokens = child_transcript.map(|c| c.total_output_tokens).unwrap_or(0);
+        let total_cache_tokens = child_transcript.map(|c| c.total_cache_tokens).unwrap_or(0);
+        let total_steps = child_transcript
+            .map(|c| c.total_steps.max(c.steps.len()))
+            .unwrap_or(child_steps.len());
+        let child_model = if !spawned.model.trim().is_empty() {
+            spawned.model.clone()
+        } else {
+            child_transcript
+                .and_then(|c| {
+                    c.steps
+                        .iter()
+                        .rev()
+                        .find(|s| !s.model.is_empty())
+                        .map(|s| s.model.clone())
+                })
+                .unwrap_or_default()
+        };
+        let reasoning_effort = crate::delegation::lanes::extract_reasoning_effort(&child_model);
+        let started_at = child_transcript
+            .map(|c| c.created_at.to_rfc3339())
+            .unwrap_or_else(|| spawned.created_at.clone());
 
         let progress = if status == "completed" {
             1.0
@@ -328,13 +356,22 @@ fn push_spawned_lanes(
             member_source: String::new(),
             is_delegated: false,
             task_id: String::new(),
-            child_conversation_id: String::new(),
-            assigned_model: String::new(),
-            depth: 0,
+            child_conversation_id: spawned.id.clone(),
+            assigned_model: child_model,
+            depth: depth as u8,
             fallback_attempts: 0,
             summary: String::new(),
             error: String::new(),
             fallback_history: Vec::new(),
+            total_input_tokens,
+            total_output_tokens,
+            total_cache_tokens,
+            context_tokens: 0,
+            total_steps,
+            reasoning_effort,
+            started_at,
+            files_added_lines,
+            files_removed_lines,
         });
         if depth < MAX_SPAWN_DEPTH {
             if let Some(ct) = child_transcript {
@@ -426,9 +463,10 @@ pub(super) fn build_subagent_lanes(
         progress: if is_session_running { 0.6 } else { 1.0 },
         files_modified: Vec::new(),
         last_updated: Some(parent.updated_at.to_rfc3339()),
-    parent_id: String::new(),
+        parent_id: String::new(),
         spawned: true,
-});
+        ..Default::default()
+    });
     added_names.insert("Coordinator".to_string());
 
     // 1. Spawned Subagents (via invoke_subagent / define_subagent), đệ quy xuống agent cháu
@@ -614,6 +652,7 @@ pub(super) fn build_subagent_lanes(
                     last_updated: Some(parent.updated_at.to_rfc3339()),
                     parent_id: "Coordinator".to_string(),
                     spawned: false,
+                    ..Default::default()
                 });
                 added_names.insert(name.to_string());
             }
@@ -676,6 +715,7 @@ pub(super) fn build_subagent_lanes(
                                     last_updated: Some(parent.updated_at.to_rfc3339()),
                                     parent_id: "Coordinator".to_string(),
                                     spawned: false,
+                                    ..Default::default()
                                 });
                                 added_names.insert(name);
                             }
@@ -783,6 +823,188 @@ pub(super) fn load_subagent_transcripts(
     loaded
 }
 
+fn find_agy_spawn_recursive<'a>(
+    parent: &'a ParsedTranscript,
+    all_parsed: &'a HashMap<String, ParsedTranscript>,
+    lane_id: &str,
+    depth: u8,
+) -> Option<(&'a SpawnedSubagentMeta, &'a ParsedTranscript, u8)> {
+    for spawned in &parent.spawned_subagents {
+        let key = if !spawned.id.is_empty() {
+            spawned.id.as_str()
+        } else {
+            spawned.name.as_str()
+        };
+        if key == lane_id || spawned.id == lane_id || spawned.name == lane_id {
+            return Some((spawned, parent, depth));
+        }
+        if depth < MAX_SPAWN_DEPTH as u8 && !spawned.id.is_empty() {
+            if let Some(child) = all_parsed.get(&spawned.id) {
+                if let Some(found) = find_agy_spawn_recursive(child, all_parsed, lane_id, depth + 1)
+                {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Chi tiết đầy đủ cho một sub-agent Agy native (dùng bởi `GET /api/subagent/detail`).
+pub fn agy_subagent_detail(
+    parent_id: &str,
+    lane_id: &str,
+    active_streams: &HashMap<String, ChatTurnStreamState>,
+) -> Option<crate::models::SubagentDetailDto> {
+    let brain_dir = brain_root();
+    let db_meta_map = load_conversation_summary_meta();
+    let parent_path = brain_dir
+        .join(parent_id)
+        .join(".system_generated/logs/transcript.jsonl");
+    let meta = fs::metadata(&parent_path).ok()?;
+    let modified: DateTime<Utc> = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH).into();
+    let parsed = parse_transcript_file(parent_id, modified, db_meta_map.get(parent_id))?;
+    let all_parsed = load_subagent_transcripts(
+        &brain_dir,
+        parsed
+            .spawned_subagents
+            .iter()
+            .map(|s| s.id.clone())
+            .collect(),
+        &db_meta_map,
+    );
+    let (spawned, owner, depth) = find_agy_spawn_recursive(&parsed, &all_parsed, lane_id, 1)?;
+    let child = if !spawned.id.is_empty() {
+        all_parsed.get(&spawned.id)
+    } else {
+        None
+    };
+    let is_parent_running = active_streams.get(parent_id).is_some_and(|s| s.is_running)
+        || scan_running_agy_conversations().contains(parent_id);
+    let stopped_at = error_stop_time(owner, &spawned.id);
+    let child_active = child.is_some_and(|ct| child_is_active(ct, stopped_at));
+    let hub = if child_active && !is_parent_running {
+        hub_view(&spawned.id)
+    } else {
+        HubView::Unknown
+    };
+    let busy = child_busy(is_parent_running, child_active, hub);
+    let status = if busy {
+        "running".to_string()
+    } else {
+        let st = child
+            .map(|ct| child_status(ct, stopped_at))
+            .unwrap_or_else(|| spawned.status.clone());
+        if !is_parent_running && st == "running" {
+            "interrupted".to_string()
+        } else {
+            st
+        }
+    };
+    let steps: Vec<AgentStep> = child
+        .map(|c| {
+            let total = c.steps.len();
+            let start = total.saturating_sub(200);
+            c.steps[start..].to_vec()
+        })
+        .unwrap_or_default();
+    let executed_model = steps
+        .iter()
+        .rev()
+        .find(|s| !s.model.is_empty())
+        .map(|s| s.model.clone())
+        .unwrap_or_default();
+    let assigned_model = if !spawned.model.trim().is_empty() {
+        spawned.model.clone()
+    } else {
+        executed_model.clone()
+    };
+    let reasoning_effort = crate::delegation::lanes::extract_reasoning_effort(&assigned_model);
+    let last_step = steps.last();
+    let files_touched = child
+        .map(|c| {
+            c.files_touched
+                .iter()
+                .filter(|f| f.action == "WRITE" || f.action == "EDIT")
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(crate::models::SubagentDetailDto {
+        id: if !spawned.id.is_empty() {
+            spawned.id.clone()
+        } else {
+            spawned.name.clone()
+        },
+        task_id: String::new(),
+        child_conversation_id: spawned.id.clone(),
+        parent_id: owner.id.clone(),
+        root_conversation_id: parent_id.to_string(),
+        name: spawned.name.clone(),
+        role: spawned.role.clone(),
+        target_repo: infer_target_repo(&spawned.name, &spawned.role, &spawned.prompt),
+        status,
+        is_delegated: false,
+        depth,
+        provider: "agy".to_string(),
+        assigned_model,
+        requested_model: spawned.model.clone(),
+        executed_model,
+        reasoning_effort,
+        prompt: spawned.prompt.clone(),
+        current_action_text: last_step
+            .map(|s| s.vietnamese_title.clone())
+            .unwrap_or_else(|| spawned.last_action.clone()),
+        current_tool_name: last_step
+            .and_then(|s| s.tool_calls.last().map(|t| t.name.clone()))
+            .unwrap_or_else(|| spawned.tool_name.clone()),
+        started_at: child
+            .map(|c| c.created_at.to_rfc3339())
+            .unwrap_or_else(|| spawned.created_at.clone()),
+        updated_at: child
+            .map(|c| c.updated_at.to_rfc3339())
+            .unwrap_or_else(|| parsed.updated_at.to_rfc3339()),
+        finished_at: None,
+        total_input_tokens: child.map(|c| c.total_input_tokens).unwrap_or(0),
+        total_output_tokens: child.map(|c| c.total_output_tokens).unwrap_or(0),
+        total_cache_tokens: child.map(|c| c.total_cache_tokens).unwrap_or(0),
+        context_tokens: 0,
+        total_steps: child.map(|c| c.total_steps.max(c.steps.len())).unwrap_or(0),
+        steps,
+        files_touched,
+        fallback_attempts: 0,
+        fallback_history: Vec::new(),
+        summary: String::new(),
+        error: String::new(),
+        live: None,
+        pm_context: None,
+    })
+}
+
+/// Tra sub-agent Agy native chỉ từ `child_id` bằng cách tìm `parent_id` trong DB meta.
+pub fn agy_subagent_detail_by_child(
+    child_id: &str,
+    active_streams: &HashMap<String, ChatTurnStreamState>,
+) -> Option<crate::models::SubagentDetailDto> {
+    let db_meta_map = load_conversation_summary_meta();
+    let mut cur = child_id;
+    let mut visited = HashSet::new();
+    visited.insert(cur);
+    for _ in 0..4 {
+        let Some(meta) = db_meta_map.get(cur) else {
+            break;
+        };
+        if meta.parent_id.is_empty() || !visited.insert(meta.parent_id.as_str()) {
+            break;
+        }
+        cur = meta.parent_id.as_str();
+    }
+    if cur == child_id {
+        return None;
+    }
+    agy_subagent_detail(cur, child_id, active_streams)
+}
+
 #[cfg(test)]
 mod child_busy_tests {
     use super::{child_busy, HubView};
@@ -851,6 +1073,7 @@ mod lane_scope_tests {
             status: "completed".into(),
             last_action: String::new(),
             tool_name: "invoke_subagent".into(),
+            model: String::new(),
         }
     }
 

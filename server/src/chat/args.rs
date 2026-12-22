@@ -9,11 +9,15 @@ pub const AGY_APP_DATA_ARG: &str = "--app_data_dir=antigravity";
 pub const CLAUDE_SOURCE: &str = "claude-cli";
 /// Nhãn source của session Antigravity (agy)
 pub const AGY_SOURCE: &str = "agy";
+/// Nhãn source của session Codex (`codex app-server`). Phải khớp `source` mà scanner gắn cho session Codex,
+/// nếu không bàn giao (`chat::handoff`) coi conversation là provider khác và chuyển sang conversation mới.
+pub const CODEX_SOURCE: &str = crate::scanner::codex_rollout::SOURCE;
 
 pub(super) fn provider_source(provider: Provider) -> &'static str {
     match provider {
         Provider::ClaudeCli => CLAUDE_SOURCE,
         Provider::Agy => AGY_SOURCE,
+        Provider::Codex => CODEX_SOURCE,
     }
 }
 

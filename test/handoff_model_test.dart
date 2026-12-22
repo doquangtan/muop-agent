@@ -16,9 +16,38 @@ void main() {
       );
       expect(providerOfModel('peer:agy:gemini-4-hydrogen-medium'), 'agy');
     });
+
+    test('model Codex có provider riêng, không bị coi là agy', () {
+      expect(providerOfModel('codex:gpt-6.3-astra-high'), 'codex');
+      expect(providerOfModel('peer:codex:gpt-6.3-astra-high'), 'codex');
+    });
   });
 
   group('needsHandoff', () {
+    test('model Codex trong conversation Codex: gửi trực tiếp, không bàn giao', () {
+      expect(
+        needsHandoff(
+          model: 'codex:gpt-6.3-astra-high',
+          conversationId: 'cid-codex',
+          conversationSource: 'codex',
+          isPeerConversation: false,
+        ),
+        isFalse,
+      );
+    });
+
+    test('model Claude/agy trong conversation Codex: bàn giao', () {
+      expect(
+        needsHandoff(
+          model: 'claude-cli:claude-sonnet-5-5-low',
+          conversationId: 'cid-codex',
+          conversationSource: 'codex',
+          isPeerConversation: false,
+        ),
+        isTrue,
+      );
+    });
+
     test('đổi sang provider khác trong conversation đang có: bàn giao', () {
       expect(
         needsHandoff(

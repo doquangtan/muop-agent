@@ -147,8 +147,8 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
         op(
             "Meta & Health",
             "getQuotaAll",
-            "Lấy quota của agy và claude",
-            "Đọc song song quota Antigravity và Claude Code.",
+            "Lấy quota của agy, claude và codex",
+            "Đọc song song quota Antigravity, Claude Code và Codex. Mỗi provider là một QuotaReport; nguồn lỗi thì groups rỗng và error ghi lý do.",
             vec![],
             None,
             json_ok_schema(schema_ref("QuotaSnapshot")),
@@ -177,6 +177,21 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
             "getQuotaClaude",
             "Lấy quota Claude Code",
             "Đọc quota Claude Code CLI.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("QuotaReport")),
+        ),
+    );
+
+    add_path(
+        &mut paths,
+        "/api/quota/codex",
+        "get",
+        op(
+            "Meta & Health",
+            "getQuotaCodex",
+            "Lấy quota Codex (ChatGPT)",
+            "Hạn mức 5 giờ và tuần đọc từ `account/rateLimits/read` của codex app-server. Không có dữ liệu thì groups rỗng và error ghi lý do.",
             vec![],
             None,
             json_ok_schema(schema_ref("QuotaReport")),
@@ -951,6 +966,31 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
     );
     add_path(
         &mut paths,
+        "/api/git/commit",
+        "post",
+        op(
+            "Git",
+            "createGitCommit",
+            "Stage toàn bộ thay đổi và tạo Git commit mới",
+            "Chạy git add -A (khi stageAll=true) và git commit -m <message>.",
+            vec![],
+            Some(json_body(
+                json!({
+                    "type": "object",
+                    "required": ["projectPath", "message"],
+                    "properties": {
+                        "projectPath": { "type": "string" },
+                        "message": { "type": "string" },
+                        "stageAll": { "type": "boolean" }
+                    }
+                }),
+                json!({ "projectPath": "/path/to/project", "message": "feat: update UI", "stageAll": true }),
+            )),
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
         "/api/git/push",
         "post",
         op(
@@ -972,6 +1012,7 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
     );
 
     // --- 6. Plans & Interactions ---
+    add_pm_delegation_paths(&mut paths);
     add_path(
         &mut paths,
         "/api/plan/pending",
@@ -2138,6 +2179,62 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
     );
     add_path(
         &mut paths,
+        "/api/codex/auth/status",
+        "get",
+        op(
+            "Auth & Setup",
+            "getCodexAuthStatus",
+            "Trạng thái đăng nhập Codex",
+            "Đọc `account/read` của codex app-server (email, gói). Trả CodexAuthEvent; lỗi nằm trong phase/error.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("CodexAuthEvent")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/codex/auth/login/start",
+        "post",
+        op(
+            "Auth & Setup",
+            "startCodexLogin",
+            "Bắt đầu đăng nhập ChatGPT cho Codex",
+            "Gọi `account/login/start` (type chatgpt). Trả loginUrl để mở trong trình duyệt; hoàn tất qua notification `account/login/completed`. Alias: /api/codex/auth/start.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("CodexAuthEvent")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/codex/auth/login/cancel",
+        "post",
+        op(
+            "Auth & Setup",
+            "cancelCodexLogin",
+            "Hủy lần đăng nhập Codex đang chờ",
+            "Gọi `account/login/cancel` với loginId đang chờ. Alias: /api/codex/auth/cancel.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("CodexAuthEvent")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/codex/auth/logout",
+        "post",
+        op(
+            "Auth & Setup",
+            "logoutCodex",
+            "Đăng xuất Codex",
+            "Gọi `account/logout`, xóa danh sách model codex đã lưu và quota Codex, rồi đẩy quotas:update.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("CodexAuthEvent")),
+        ),
+    );
+    add_path(
+        &mut paths,
         "/api/setup/status",
         "get",
         op(
@@ -2572,13 +2669,147 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
                 { "event": "session:update", "payload": "ConversationSession" },
                 { "event": "session:removed", "payload": "{ id }" },
                 { "event": "quotas:update", "payload": "QuotaSnapshot" },
+                { "event": "codex:auth:update", "payload": "CodexAuthEvent" },
                 { "event": "schedule:update", "payload": "[ScheduledSendDto]" },
                 { "event": "retry:update", "payload": "[PendingRetryDto]" },
                 { "event": "retry:decision:update", "payload": "[RetryDecisionDto]" },
+                { "event": "pm:event", "payload": "{ parentConversationId, event: PmEvent }" },
                 { "event": "screen:status", "payload": "ScreenStatus" }
             ]
         }
     })
+}
+
+fn add_pm_delegation_paths(paths: &mut Map<String, Value>) {
+    let mut after_seq = q_param(
+        "afterSeq",
+        "integer",
+        false,
+        "Xác nhận mọi sự kiện đến số thứ tự này.",
+    );
+    after_seq["schema"] =
+        json!({ "type": "integer", "format": "int64", "minimum": 0, "default": 0 });
+    let mut timeout = q_param(
+        "timeoutSecs",
+        "integer",
+        false,
+        "Số giây chờ khi nhật ký chưa có sự kiện mới.",
+    );
+    timeout["schema"] = json!({ "type": "integer", "minimum": 0, "maximum": 25, "default": 0 });
+    add_path(
+        paths, "/api/subagent/detail", "get",
+        op(
+            "Plans & Interactions", "getSubagentDetail", "Chi tiết đầy đủ một sub-agent",
+            "Trả về đầy đủ prompt, token thực thi, model, mức suy nghĩ, live text, actions/steps, file changes có diff và ngữ cảnh PM (nếu có).",
+            vec![
+                q_param("taskId", "string", false, "ID task điều phối"),
+                q_param("childId", "string", false, "ID conversation con của sub-agent"),
+                q_param("parentId", "string", false, "ID conversation cha"),
+                q_param("laneId", "string", false, "ID lane sub-agent"),
+                q_param("planId", "string", false, "ID kế hoạch PM"),
+                q_param("planTaskId", "string", false, "ID task trong kế hoạch PM (vd. T1)"),
+            ],
+            None,
+            json_ok_schema(json!({
+                "type": "object",
+                "required": ["ok", "detail"],
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "detail": { "type": "object", "description": "SubagentDetailDto đầy đủ." }
+                }
+            })),
+        ),
+    );
+    add_path(
+        paths, "/api/delegation/events", "get",
+        op(
+            "Plans & Interactions", "getPmEvents", "Nhận và xác nhận sự kiện PM",
+            "Trả ngay nếu có sự kiện. Nếu hết thời gian chờ, idle=true. Từ lần chờ rỗng liên tiếp thứ 12, suggestion=yield.",
+            vec![q_param("parentId", "string", true, "ID conversation hoặc root"), after_seq, timeout],
+            None,
+            json_ok_schema(schema_ref("PmEventsResponse")),
+        ),
+    );
+    let plan_response = json!({
+        "type": "object",
+        "required": ["ok", "plan"],
+        "properties": {
+            "ok": { "type": "boolean" },
+            "plan": { "type": "object", "description": "Kế hoạch PM cập nhật, gồm tasks và trạng thái thực thi." }
+        }
+    });
+    let routes = [
+        (
+            "/api/delegation/plan/add-task",
+            "addPmTask",
+            "Thêm hoặc thay thế task",
+            "replaces là ID task lỗi hoặc bị chặn trong kế hoạch.",
+            json!({
+                "type": "object", "required": ["planId", "task"],
+                "properties": { "planId": { "type": "string" }, "task": schema_ref("PmPlanTaskInput"), "replaces": { "type": "string" } }
+            }),
+            json!({ "planId": "plan-123", "task": { "id": "T2", "title": "Sửa lỗi phân trang", "prompt": "Sửa truy vấn phân trang" }, "replaces": "T1" }),
+            plan_response.clone(),
+        ),
+        (
+            "/api/delegation/task/skip",
+            "skipPmTask",
+            "Bỏ qua task",
+            "unblockDependents=true cho phép các task phụ thuộc tiếp tục khi đủ điều kiện.",
+            json!({
+                "type": "object", "required": ["planId", "planTaskId", "reason", "unblockDependents"],
+                "properties": { "planId": { "type": "string" }, "planTaskId": { "type": "string" }, "reason": { "type": "string" }, "unblockDependents": { "type": "boolean" } }
+            }),
+            json!({ "planId": "plan-123", "planTaskId": "T2", "reason": "Task tùy chọn", "unblockDependents": true }),
+            plan_response.clone(),
+        ),
+        (
+            "/api/delegation/plan/verify-report",
+            "reportPmVerification",
+            "Nộp kết quả kiểm chứng",
+            "failedTasks chứa ID task trong kế hoạch. Khi verdict=pass, danh sách phải rỗng.",
+            json!({
+                "type": "object", "required": ["planId", "verdict", "notes", "failedTasks"],
+                "properties": {
+                    "planId": { "type": "string" }, "verdict": { "type": "string", "enum": ["pass", "fail"] },
+                    "notes": { "type": "string" }, "failedTasks": { "type": "array", "items": { "type": "string" } }
+                }
+            }),
+            json!({ "planId": "plan-123", "verdict": "pass", "notes": "Các kiểm tra đã đạt", "failedTasks": [] }),
+            plan_response,
+        ),
+        (
+            "/api/delegation/reply",
+            "replyDelegatedTask",
+            "Tiếp tục cùng sub-agent",
+            "model là tùy chọn và phải thuộc cùng provider để tiếp tục conversation của worker.",
+            json!({
+                "type": "object", "required": ["taskId", "prompt"],
+                "properties": { "taskId": { "type": "string" }, "prompt": { "type": "string" }, "model": { "type": "string", "nullable": true } }
+            }),
+            json!({ "taskId": "dt-123", "prompt": "Sửa kiểm tra còn lỗi", "model": "claude-cli:sonnet" }),
+            json!({
+                "type": "object", "required": ["ok", "task", "status"],
+                "properties": { "ok": { "type": "boolean" }, "task": { "type": "object" }, "status": { "type": "string" } }
+            }),
+        ),
+    ];
+    for (path, operation_id, summary, description, request, example, response) in routes {
+        add_path(
+            paths,
+            path,
+            "post",
+            op(
+                "Plans & Interactions",
+                operation_id,
+                summary,
+                description,
+                vec![],
+                Some(json_body(request, example)),
+                json_ok_schema(response),
+            ),
+        );
+    }
 }
 
 fn add_path(paths: &mut Map<String, Value>, path: &str, method: &str, operation: Value) {
@@ -2689,6 +2920,61 @@ fn build_schemas() -> Value {
     };
 
     put(
+        "PmPlanTaskInput",
+        super::delegation::pm_plan_task_input_schema(),
+    );
+    put(
+        "PmEvent",
+        json!({
+            "type": "object",
+            "required": ["seq", "parentConversationId", "planId", "kind", "taskId", "createdAt", "payload"],
+            "properties": {
+                "seq": { "type": "integer", "format": "int64" },
+                "parentConversationId": { "type": "string" },
+                "planId": { "type": "string" },
+                "kind": { "type": "string", "enum": [
+                    "plan_approved", "plan_rejected", "task_started", "task_completed", "task_failed", "task_blocked",
+                    "task_fallback", "task_cancelled", "task_superseded", "task_skipped", "decision_required",
+                    "verify_requested", "plan_closed"
+                ] },
+                "taskId": { "type": "string" },
+                "createdAt": { "type": "string", "format": "date-time" },
+                "payload": { "type": "object" }
+            }
+        }),
+    );
+    put(
+        "PmEventsResponse",
+        json!({
+            "type": "object",
+            "required": ["ok", "events", "nextSeq", "idle", "idlePolls", "suggestion", "running", "pendingDecisions", "tasks"],
+            "properties": {
+                "ok": { "type": "boolean" },
+                "events": { "type": "array", "items": schema_ref("PmEvent") },
+                "nextSeq": { "type": "integer", "format": "int64" },
+                "idle": { "type": "boolean" },
+                "idlePolls": { "type": "integer", "minimum": 0 },
+                "suggestion": { "type": "string", "enum": ["", "yield"] },
+                "running": { "type": "integer", "minimum": 0 },
+                "pendingDecisions": { "type": "array", "items": {
+                    "type": "object",
+                    "properties": {
+                        "planTaskId": { "type": "string" }, "taskId": { "type": "string" },
+                        "failureKind": { "type": "string" }, "error": { "type": "string" }
+                    }
+                } },
+                "tasks": { "type": "array", "items": {
+                    "type": "object",
+                    "properties": {
+                        "planTaskId": { "type": "string" }, "taskId": { "type": "string" }, "title": { "type": "string" },
+                        "status": { "type": "string" }, "model": { "type": "string" }
+                    }
+                } }
+            }
+        }),
+    );
+
+    put(
         "OkResponse",
         json!({
             "type": "object",
@@ -2790,7 +3076,27 @@ fn build_schemas() -> Value {
             "type": "object",
             "properties": {
                 "agy": schema_ref("QuotaReport"),
-                "claude": schema_ref("QuotaReport")
+                "claude": schema_ref("QuotaReport"),
+                "codex": {
+                    "description": "Báo cáo Codex gần nhất đã biết. Có sau GET /api/quota* hoặc notification rate limit; watcher chat chưa gộp Codex nên có thể vắng.",
+                    "allOf": [schema_ref("QuotaReport")]
+                }
+            }
+        }),
+    );
+    put(
+        "CodexAuthEvent",
+        json!({
+            "type": "object",
+            "description": "Trạng thái đăng nhập Codex. phase: idle | logged_out | waiting_login | logged_in | cancelled | failed.",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "phase": { "type": "string" },
+                "loggedIn": { "type": "boolean" },
+                "email": { "type": "string" },
+                "planType": { "type": "string" },
+                "loginUrl": { "type": "string" },
+                "error": { "type": "string" }
             }
         }),
     );

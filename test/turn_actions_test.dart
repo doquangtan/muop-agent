@@ -80,4 +80,37 @@ void main() {
     expect(turnActionsLabel(1), '1 action');
     expect(turnActionsLabel(3), '3 actions');
   });
+
+  group('xem trước kết quả agy', () {
+    test('bỏ dòng Created At / Completed At / Duration, giữ nội dung', () {
+      expect(
+        actionPreviewText(
+          'Created At: 2026-12-22T21:34:19+07:00\nCompleted At: 2026-12-22T21:34:20+07:00\nCreated file.',
+        ),
+        'Created file.',
+      );
+      expect(
+        actionPreviewText('Created At: x\nDuration: 1m44s\nA1: Vàng'),
+        'A1: Vàng',
+      );
+    });
+
+    test('bước chỉ có metadata không tạo mục text trống', () {
+      final actions = buildTurnActions([
+        _step(
+          index: 3,
+          type: 'GENERIC',
+          content: 'Created At: 2026-12-22T21:44:00+07:00\nCompleted At: 2026-12-22T21:45:03+07:00',
+        ),
+      ]);
+      expect(actions, hasLength(1));
+      expect(actions.single.kind, TurnActionKind.other);
+    });
+
+    test('shortParentDir rút gọn thư mục cha', () {
+      expect(shortParentDir('/a/b/lib/x/y.dart'), '…/b/lib/x');
+      expect(shortParentDir('/a/b/y.dart'), '/a/b');
+      expect(shortParentDir('y.dart'), '/');
+    });
+  });
 }

@@ -10,10 +10,12 @@ class _FakeDelegationRepo extends DelegationRepository {
   _FakeDelegationRepo({
     DelegationSettings? settings,
     PmModeStatus? pmStatus,
-  })  : available = const [
-          'claude-cli:claude-sonnet-5-5',
-          'agy:gemini-2.5-pro',
-        ],
+    List<String>? available,
+  })  : available = available ??
+            const [
+              'claude-cli:claude-sonnet-5-5',
+              'agy:gemini-2.5-pro',
+            ],
         _settings = settings ?? const DelegationSettings(),
         _pmStatus = pmStatus ??
             const PmModeStatus(
@@ -51,6 +53,14 @@ class _FakeDelegationRepo extends DelegationRepository {
 
   @override
   Future<List<String>> fetchAvailableModels(String address) async => available;
+
+  @override
+  Future<DelegationModelMeta> fetchModelMeta(String address) async =>
+      DelegationModelMeta(
+        models: available,
+        labels: const {'claude-cli:claude-sonnet-5-5': 'Claude Sonnet 5.5 (High)'},
+        effortLevels: const ['low', 'medium', 'high', 'xhigh', 'max'],
+      );
 
   @override
   Future<PmModeStatus?> fetchPmMode(
@@ -124,8 +134,10 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('claude-sonnet-5-5'), findsOneWidget);
-    expect(find.text('gemini-2.5-pro'), findsOneWidget);
+    // Bảng hiện tên model và mức, không hiện id kỹ thuật
+    expect(find.text('Claude Sonnet 5.5'), findsOneWidget);
+    expect(find.text('claude-sonnet-5-5'), findsNothing);
+    expect(find.text('Gemini 2.5 Pro'), findsOneWidget);
     expect(find.text('#1'), findsOneWidget);
     expect(find.text('#2'), findsOneWidget);
 
@@ -164,6 +176,113 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('PM 1/6'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('sửa mức suy nghĩ sau khi thêm và chọn ưu tiên model theo độ khó Wave', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1200, 1400);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final repo = _FakeDelegationRepo(
+      available: const [
+        'claude-cli:claude-sonnet-5-5-medium',
+        'claude-cli:claude-sonnet-5-5-high',
+        'claude-cli:claude-sonnet-5-5-max',
+        'claude-cli:claude-haiku-5-5-high',
+      ],
+      settings: const DelegationSettings(
+        enabled: true,
+        models: [
+          DelegationModelRule(
+            model: 'claude-cli:claude-sonnet-5-5-high',
+            roleHint: 'backend',
+            complexities: ['medium'],
+          ),
+          DelegationModelRule(
+            model: 'claude-cli:claude-haiku-5-5-high',
+            roleHint: 'frontend',
+          ),
+        ],
+      ),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildAppTheme(
+          seedColor: const Color(0xFF4C8DFF),
+          brightness: Brightness.dark,
+        ),
+        home: Scaffold(
+          body: DelegationSettingsSection(
+            serverAddress: 'localhost:8787',
+            repository: repo,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Không còn card Wave tách rời; chip Wave nằm ngay trong từng dòng bảng model
+    expect(find.byKey(const Key('delegation-complexity-card')), findsNothing);
+    expect(
+      find.byKey(
+        const ValueKey(
+          'delegation-wave-claude-cli:claude-haiku-5-5-high-large',
+        ),
+      ),
+      findsOneWidget,
+    );
+
+    // Đổi mức suy nghĩ trực tiếp trên dòng #1: High -> Max
+    final effortBtn = find.byKey(
+      const ValueKey('delegation-effort-claude-cli:claude-sonnet-5-5-high'),
+    );
+    await tester.ensureVisible(effortBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(effortBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Max').last);
+    await tester.pumpAndSettle();
+
+    expect(
+      find.byKey(
+        const ValueKey('delegation-effort-claude-cli:claude-sonnet-5-5-max'),
+      ),
+      findsOneWidget,
+    );
+
+    // Gán Haiku High cho Wave Khó (large) ngay trong dòng #2 của bảng model
+    final haikuLargeChip = find.byKey(
+      const ValueKey(
+        'delegation-wave-claude-cli:claude-haiku-5-5-high-large',
+      ),
+    );
+    await tester.ensureVisible(haikuLargeChip);
+    await tester.pumpAndSettle();
+    await tester.tap(haikuLargeChip);
+    await tester.pumpAndSettle();
+
+    // Lưu cấu hình -> server nhận đúng model đã đổi mức và complexities ngay trong từng rule
+    final saveBtn = find.byKey(const Key('delegation-save-button'));
+    await tester.ensureVisible(saveBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(saveBtn);
+    await tester.pumpAndSettle();
+
+    expect(repo.savedSettings, isNotNull);
+    expect(
+      repo.savedSettings!.models.first.model,
+      'claude-cli:claude-sonnet-5-5-max',
+    );
+    expect(repo.savedSettings!.models.first.complexities, ['medium']);
+    expect(
+      repo.savedSettings!.models[1].model,
+      'claude-cli:claude-haiku-5-5-high',
+    );
+    expect(repo.savedSettings!.models[1].complexities, ['large']);
     expect(tester.takeException(), isNull);
   });
 }

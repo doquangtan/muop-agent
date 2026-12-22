@@ -69,7 +69,10 @@ class AccountStatusCard extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Row(
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
                           Text(
                             loggedIn ? 'Đã đăng nhập' : 'Chưa đăng nhập',
@@ -78,8 +81,7 @@ class AccountStatusCard extends StatelessWidget {
                               color: color,
                             ),
                           ),
-                          if (loggedIn && badge.isNotEmpty) ...[
-                            const SizedBox(width: 8),
+                          if (loggedIn && badge.isNotEmpty)
                             Container(
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 6,
@@ -97,7 +99,6 @@ class AccountStatusCard extends StatelessWidget {
                                 ),
                               ),
                             ),
-                          ],
                         ],
                       ),
                       if (loggedIn && email.isNotEmpty) ...[
@@ -187,14 +188,18 @@ class _AccountQuotaBlock extends StatelessWidget {
               color: scheme.onSurfaceVariant,
             ),
             const SizedBox(width: 6),
-            Text(
-              'Quota tài khoản',
-              style: textTheme.labelMedium?.copyWith(
-                fontWeight: FontWeight.w700,
-                color: scheme.onSurfaceVariant,
+            Expanded(
+              child: Text(
+                'Quota tài khoản',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: textTheme.labelMedium?.copyWith(
+                  fontWeight: FontWeight.w700,
+                  color: scheme.onSurfaceVariant,
+                ),
               ),
             ),
-            const Spacer(),
+            const SizedBox(width: 6),
             if (report.loading) ...[
               const ThrottledSpinner(size: 12, strokeWidth: 1.6),
               const SizedBox(width: 6),

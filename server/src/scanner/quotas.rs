@@ -84,6 +84,237 @@ pub(super) fn claude_report_from(group: Option<ModelQuotaGroup>) -> QuotaReport 
     }
 }
 
+/// Khóa `app_settings` lưu dữ liệu Codex gần nhất (JSON dạng `{rateLimits: ...}` như `account/rateLimits/read`).
+/// Lưu dữ liệu thô, không lưu báo cáo đã dựng: việc cửa sổ đã reset được tính lúc đọc, không lúc ghi.
+const CODEX_QUOTA_KEY: &str = "codex_quota_state";
+
+/// Bản RAM của dữ liệu thô Codex. `None` = chưa có (hoặc đã xóa khi đăng xuất); khi trống thì đọc lại DB.
+static CODEX_QUOTA: Mutex<Option<Value>> = Mutex::new(None);
+
+fn codex_quota_slot() -> std::sync::MutexGuard<'static, Option<Value>> {
+    CODEX_QUOTA.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Dữ liệu Codex hiện có: RAM trước, rồi DB (sau khi khởi động lại server RAM trống).
+fn codex_raw() -> Option<Value> {
+    let mut slot = codex_quota_slot();
+    if slot.is_none() {
+        *slot = crate::infra::store::get_app_setting(CODEX_QUOTA_KEY)
+            .filter(|raw| !raw.is_empty())
+            .and_then(|raw| serde_json::from_str(&raw).ok());
+    }
+    slot.clone()
+}
+
+/// Ghi dữ liệu Codex vào RAM và DB. `None` xóa cả hai (đăng xuất).
+fn store_codex_raw(raw: Option<Value>) {
+    let text = raw
+        .as_ref()
+        .and_then(|v| serde_json::to_string(v).ok())
+        .unwrap_or_default();
+    *codex_quota_slot() = raw;
+    crate::infra::store::set_app_setting(CODEX_QUOTA_KEY, &text);
+}
+
+/// Báo cáo Codex khi không lấy được dữ liệu: nhóm rỗng và lý do trong `error`
+fn codex_error_report(error: impl Into<String>) -> QuotaReport {
+    QuotaReport {
+        provider: "codex".to_string(),
+        groups: Vec::new(),
+        error: error.into(),
+        verification_url: String::new(),
+    }
+}
+
+/// Dựng báo cáo Codex từ đối tượng có trường `rateLimits` (`RateLimitSnapshot`): kết quả
+/// `account/rateLimits/read` hoặc params của `account/rateLimits/updated`.
+/// Cửa sổ `windowDurationMins` ≤ 6 giờ là phiên 5 giờ, ≥ 7 ngày là tuần; không có thì theo vị trí primary/secondary.
+pub fn codex_report_from_rate_limits(v: &serde_json::Value) -> QuotaReport {
+    let snap = &v["rateLimits"];
+    let now = chrono::Utc::now().timestamp();
+    let buckets: Vec<ModelQuotaBucket> = [
+        ("primary", &snap["primary"]),
+        ("secondary", &snap["secondary"]),
+    ]
+    .into_iter()
+    .filter_map(|(slot, window)| codex_bucket(slot, window, now))
+    .collect();
+    if buckets.is_empty() {
+        return codex_error_report("Chưa có dữ liệu hạn mức Codex");
+    }
+    let plan = snap["planType"].as_str().unwrap_or_default();
+    let display_name = if plan.is_empty() {
+        "Codex".to_string()
+    } else {
+        format!("Codex ({plan})")
+    };
+    QuotaReport {
+        provider: "codex".to_string(),
+        groups: vec![ModelQuotaGroup {
+            display_name,
+            description: "Hạn mức tài khoản Codex (ChatGPT)".to_string(),
+            buckets,
+        }],
+        error: String::new(),
+        verification_url: String::new(),
+    }
+}
+
+/// Một cửa sổ `RateLimitWindow` thành bucket. `id` theo quy ước của bot/Claude: `five_hour`, `seven_day`.
+fn codex_bucket(slot: &str, window: &serde_json::Value, now: i64) -> Option<ModelQuotaBucket> {
+    let used_raw = window["usedPercent"].as_f64()?;
+    let (bucket_id, display_name, window_key): (String, String, &str) =
+        match window["windowDurationMins"].as_i64() {
+            Some(m) if m <= 360 => ("five_hour".into(), "Phiên 5 giờ".into(), "5h"),
+            Some(m) if m >= 10_000 => ("seven_day".into(), "Tuần".into(), "weekly"),
+            Some(m) => (format!("window_{m}"), format!("Hạn mức {m} phút"), "other"),
+            None if slot == "secondary" => ("seven_day".into(), "Tuần".into(), "weekly"),
+            None => ("five_hour".into(), "Phiên 5 giờ".into(), "5h"),
+        };
+    // Cửa sổ đã reset (thời điểm reset đã qua) coi như chưa dùng, giống Claude
+    let reset_secs = window["resetsAt"].as_i64();
+    let expired = reset_secs.is_some_and(|t| t <= now);
+    let used = if expired {
+        0.0
+    } else {
+        used_raw.clamp(0.0, 100.0)
+    };
+    let remaining = 100.0 - used;
+    let reset_time = match (expired, reset_secs) {
+        (false, Some(t)) => chrono::DateTime::from_timestamp(t, 0)
+            .map(|d| d.to_rfc3339())
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
+    Some(ModelQuotaBucket {
+        bucket_id,
+        display_name,
+        description: format!("Đã dùng {used:.0}%"),
+        window: window_key.to_string(),
+        remaining_fraction: remaining / 100.0,
+        remaining_percent: remaining,
+        reset_time,
+    })
+}
+
+/// Báo cáo Codex từ dữ liệu đã lưu (`GET /api/quota/codex`, socket, bot, retry). Chỉ đọc, không gọi app-server.
+pub fn codex_quota_cached() -> QuotaReport {
+    match codex_raw() {
+        Some(raw) => codex_report_from_rate_limits(&raw),
+        None => codex_error_report("Chưa có dữ liệu hạn mức Codex"),
+    }
+}
+
+/// Lấy hạn mức từ app-server rồi ghi DB. Chỉ `scanner::quota_refresh` gọi (lượt chat, watcher).
+/// Lỗi thì giữ dữ liệu đã lưu và trả lỗi; không xóa số cũ.
+pub async fn refresh_codex_quota() -> Result<(), String> {
+    let raw = crate::codex::shared()
+        .rate_limits_read()
+        .await
+        .map_err(|e| format!("Không lấy được hạn mức Codex: {e}"))?;
+    store_codex_raw(Some(raw));
+    Ok(())
+}
+
+/// Ghi dữ liệu Codex từ notification `account/rateLimits/updated` (params có `rateLimits`) và lưu DB
+pub fn set_codex_quota_from_notification(params: &serde_json::Value) {
+    store_codex_raw(Some(params.clone()));
+}
+
+/// Xóa dữ liệu Codex (khi đăng xuất), cả RAM lẫn DB
+pub fn clear_codex_quota() {
+    store_codex_raw(None);
+}
+
+/// Đặt dữ liệu Codex chỉ trong RAM (test, không đụng DB thật)
+#[cfg(test)]
+pub(crate) fn apply_codex_raw_in_memory(raw: Value) {
+    *codex_quota_slot() = Some(raw);
+}
+
+/// Xóa dữ liệu Codex chỉ trong RAM (test, không đụng DB thật)
+#[cfg(test)]
+pub(crate) fn forget_codex_raw_in_memory() {
+    *codex_quota_slot() = None;
+}
+
+/// Quota mọi provider dạng JSON cho `quotas:update`: `agy` và `claude` như `QuotaSnapshot`, thêm `codex` từ cache
+pub fn quota_payload() -> serde_json::Value {
+    let mut payload =
+        serde_json::to_value(quota_snapshot(false)).unwrap_or_else(|_| serde_json::json!({}));
+    payload["codex"] = serde_json::to_value(codex_quota_cached()).unwrap_or_default();
+    payload
+}
+
+#[cfg(test)]
+mod codex_quota_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// 4102444800 = 2100-01-01T00:00:00Z (reset còn xa, luôn chưa qua)
+    const FUTURE_RESET: i64 = 4_102_444_800;
+
+    #[test]
+    fn maps_primary_and_secondary_to_five_hour_and_week() {
+        let v = json!({"rateLimits": {
+            "planType": "plus",
+            "primary": {"usedPercent": 25, "windowDurationMins": 300, "resetsAt": FUTURE_RESET},
+            "secondary": {"usedPercent": 60, "windowDurationMins": 10080, "resetsAt": FUTURE_RESET}
+        }});
+        let r = codex_report_from_rate_limits(&v);
+        assert!(r.error.is_empty());
+        assert_eq!(r.provider, "codex");
+        let g = &r.groups[0];
+        assert_eq!(g.display_name, "Codex (plus)");
+        assert_eq!(g.buckets[0].bucket_id, "five_hour");
+        assert_eq!(g.buckets[0].window, "5h");
+        assert!((g.buckets[0].remaining_percent - 75.0).abs() < 1e-9);
+        assert_eq!(g.buckets[1].bucket_id, "seven_day");
+        assert_eq!(g.buckets[1].window, "weekly");
+        assert!((g.buckets[1].remaining_fraction - 0.4).abs() < 1e-9);
+        assert!(g.buckets[0].reset_time.starts_with("2100-"));
+    }
+
+    #[test]
+    fn expired_window_counts_as_unused_without_reset() {
+        let v = json!({"rateLimits": {
+            "primary": {"usedPercent": 90, "windowDurationMins": 300, "resetsAt": 1000}
+        }});
+        let b = &codex_report_from_rate_limits(&v).groups[0].buckets[0];
+        assert_eq!(b.remaining_percent, 100.0);
+        assert!(b.reset_time.is_empty());
+    }
+
+    #[test]
+    fn quota_payload_carries_codex_next_to_agy_and_claude() {
+        apply_codex_raw_in_memory(json!({"rateLimits": {
+            "primary": {"usedPercent": 5, "windowDurationMins": 300}
+        }}));
+        let v = quota_payload();
+        assert_eq!(v["codex"]["provider"], "codex");
+        assert_eq!(
+            v["codex"]["groups"][0]["buckets"][0]["bucketId"],
+            "five_hour"
+        );
+        assert!(v.get("agy").is_some() && v.get("claude").is_some());
+        forget_codex_raw_in_memory();
+    }
+
+    #[test]
+    fn null_snapshot_is_an_error_without_groups() {
+        let r = codex_report_from_rate_limits(&json!({"rateLimits": null}));
+        assert!(r.groups.is_empty());
+        assert!(!r.error.is_empty());
+    }
+
+    #[test]
+    fn missing_duration_falls_back_to_slot_position() {
+        let v = json!({"rateLimits": {"secondary": {"usedPercent": 10}}});
+        let r = codex_report_from_rate_limits(&v);
+        assert_eq!(r.groups[0].buckets[0].bucket_id, "seven_day");
+    }
+}
+
 /// Xóa cache quota Antigravity (khi đăng xuất, hoặc khi đăng nhập xong để lấy số liệu tài khoản mới)
 pub fn clear_antigravity_quota_cache() {
     if let Some(cache) = QUOTA_CACHE.get() {

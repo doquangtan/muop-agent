@@ -148,7 +148,7 @@ fn retries() -> &'static Mutex<HashMap<String, Slot>> {
 /// Các chuỗi lấy từ thông điệp thật của Claude CLI và agy (`Usage limit reached`, `MODEL_CAPACITY_EXHAUSTED`...).
 pub fn is_rate_limit_error(text: &str) -> bool {
     let lower = text.to_lowercase();
-    const PATTERNS: [&str; 14] = [
+    const PATTERNS: [&str; 15] = [
         "rate limit",
         "rate_limit",
         "ratelimit",
@@ -158,6 +158,8 @@ pub fn is_rate_limit_error(text: &str) -> bool {
         "too many requests",
         "usage limit",
         "usage_limit",
+        // Codex: `codexErrorInfo` = usageLimitExceeded (chuỗi viết liền, không có dấu cách hay gạch dưới)
+        "usagelimit",
         "hit your limit",
         "out of extra usage",
         "overloaded",
@@ -442,6 +444,11 @@ pub(crate) fn plan_wait(
 
 /// Quota của provider để chọn thời điểm reset. Đọc trong luồng chặn vì có thể gọi HTTP.
 fn quota_groups_for(provider: &str) -> Vec<ModelQuotaGroup> {
+    // Codex chưa có snapshot hạn mức trong server: không dùng hạn mức của provider khác (Claude).
+    // Thời điểm gửi lại lấy từ thông điệp lỗi hoặc khoảng chờ cấu hình.
+    if provider == super::CODEX_SOURCE {
+        return Vec::new();
+    }
     let report = if provider == "agy" {
         // Không mở TUI: chỉ dùng snapshot đã lưu của server
         crate::scanner::agy_quota_report(false)
@@ -968,6 +975,8 @@ mod tests {
 
     #[test]
     fn detects_rate_limit_messages() {
+        // Mã lỗi của Codex (`codexErrorInfo`) viết liền, không có dấu cách
+        assert!(is_rate_limit_error("usageLimitExceeded"));
         assert!(is_rate_limit_error("Usage limit reached · resets 3pm"));
         assert!(is_rate_limit_error(
             "You've hit your 5-hour limit · resets 2:30am (Asia/Ho_Chi_Minh)"

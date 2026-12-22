@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Zalo Bot — Mướp Agents</title>
+  <meta name="description" content="Nhận lệnh agent qua chat riêng với Zalo Bot: tạo bot, đặt webhook, cho phép người dùng và chọn project.">
+  <meta property="og:title" content="Zalo Bot — Mướp Agents">
+  <meta property="og:description" content="Nhận lệnh agent qua chat riêng với Zalo Bot: tạo bot, đặt webhook, cho phép người dùng và chọn project.">
+  <meta property="og:image" content="assets/img/dashboard.png">
+  <link rel="icon" type="image/png" href="assets/img/favicon.png">
+  <link rel="stylesheet" href="assets/css/style.css?v=6">
+</head>
+<body>
+
+<header class="site-header">
+  <nav class="wrap nav">
+    <a class="brand" href="index.html">
+      <img class="brand-logo" src="assets/img/logo-96.png" alt="" width="36" height="36">
+      <span>Mướp Agents</span>
+    </a>
+    <button class="nav-toggle" id="navToggle" aria-label="Mở menu">☰</button>
+    <div class="nav-links" id="navLinks">
+      <a href="tinh-nang.html">Tính năng</a>
+      <a href="index.html#pm-mode">PM Mode</a>
+      <a href="dich-vu-proxy.html">Dịch vụ proxy</a>
+      <a href="tai-ve.html">Tải về</a>
+      <a href="cai-dat.html">Cài đặt</a>
+      <a href="https://github.com/doquangtan/muop-agent" target="_blank" rel="noopener noreferrer">GitHub</a>
+      <a href="api.html" class="btn btn-ghost btn-small">Tài liệu API</a>
+    </div>
+  </nav>
+</header>
+
+<main>
+
+<section class="section" id="zalo-bot">
+  <div class="wrap">
+    <div class="section-head">
+      <span class="eyebrow">Zalo Bot</span>
+      <h2>Nhận lệnh qua chat riêng với Zalo Bot</h2>
+      <p class="lead">Bot nhận tin nhắn riêng qua webhook rồi chuyển cho agent trên máy server. Tin trong nhóm bị bỏ qua. Chỉ người được cho phép mới có phản hồi; kết quả gửi lại cho người đó, nội dung dài được tách thành nhiều tin.</p>
+    </div>
+
+    <figure class="shot wide">
+      <button type="button" data-zoom="assets/img/zalo-bot-settings.png" aria-label="Phóng to ảnh cấu hình Zalo Bot">
+        <img src="assets/img/zalo-bot-settings.png" alt="Màn Cài đặt, tab Zalo Bot: cấu hình bot, webhook và danh sách nhóm" loading="lazy" width="1492" height="999">
+      </button>
+      <figcaption><b>Cài đặt → Zalo Bot.</b> Token, URL công khai, secret và thông tin người dùng đã được che trong ảnh. Có khối thông tin bot ở đầu và danh sách người dùng với công tắc <strong>Cho phép</strong>.</figcaption>
+    </figure>
+
+    <div class="steps" style="margin-top: 32px;">
+      <div class="step">
+        <div class="num">BƯỚC 1</div>
+        <h3>Tạo bot và lấy token</h3>
+        <p>Tạo bot trên nền tảng Zalo Bot. Tài liệu webhook của Zalo: <a href="https://docs.zaloplatforms.com/docs/BOT/webhook" target="_blank" rel="noopener noreferrer">docs.zaloplatforms.com/docs/BOT/webhook</a>. Sao chép token của bot (dạng <code>BOT_TOKEN</code>).</p>
+      </div>
+
+      <div class="step">
+        <div class="num">BƯỚC 2</div>
+        <h3>Đưa webhook ra địa chỉ https</h3>
+        <p>Zalo chỉ gọi webhook qua <code>https</code> và phải tới được máy server. Đưa đường dẫn <code>/api/zalobot/webhook</code> của cổng <code>8787</code> ra một địa chỉ https công khai bằng reverse proxy hoặc tunnel bạn đang dùng. Địa chỉ này là ô <strong>URL công khai</strong> trong app.</p>
+      </div>
+
+      <div class="step">
+        <div class="num">BƯỚC 3</div>
+        <h3>Nhập cấu hình trong app</h3>
+        <ol class="vpn-steps">
+          <li>Mở <strong>Cài đặt → Zalo Bot</strong>.</li>
+          <li>Nhập <strong>BOT_TOKEN</strong> và <strong>URL công khai (https)</strong>, chọn model và mức suy luận, rồi bấm <strong>Lưu cấu hình</strong>. Khối thông tin bot ở đầu panel sẽ hiện tên và tài khoản bot lấy từ Zalo.</li>
+          <li>Bấm <strong>Set webhook</strong>. Khi Zalo nhận được yêu cầu, dòng <em>Zalo kiểm tra endpoint: thành công</em> sẽ hiện ra.</li>
+        </ol>
+        <p class="vpn-note">Webhook token ở mục <strong>Webhook</strong> là secret riêng của máy server. Zalo gửi lại giá trị này trong header <code>X-Bot-Api-Secret-Token</code>; yêu cầu sai secret bị từ chối với 403. Có thể bấm nút xoay để tạo secret mới, rồi Set webhook lại.</p>
+      </div>
+
+      <div class="step">
+        <div class="num">BƯỚC 4</div>
+        <h3>Cho phép người dùng</h3>
+        <ol class="vpn-steps">
+          <li>Mỗi người nhắn riêng cho bot sẽ xuất hiện trong danh sách người dùng của app.</li>
+          <li>Bật công tắc <strong>Cho phép</strong> cho từng người. Quyền áp dụng cho mọi chat riêng của người đó.</li>
+          <li>Người chưa được phép không nhận được phản hồi, và tin của họ không chạy agent.</li>
+        </ol>
+      </div>
+
+      <div class="step">
+        <div class="num">BƯỚC 5</div>
+        <h3>Chọn project, cuộc trò chuyện và model</h3>
+        <ol class="vpn-steps">
+          <li><code>/dir</code> (<code>/d</code>): liệt kê project, rồi <code>/s &lt;số&gt;</code> để chọn.</li>
+          <li><code>/l</code>: liệt kê cuộc trò chuyện của project; <code>/s &lt;số&gt;</code> chọn cuộc trò chuyện.</li>
+          <li><code>/m</code> (<code>/model</code>): chọn nhóm model, rồi chọn mức suy nghĩ.</li>
+          <li><code>/new</code>: bắt đầu cuộc trò chuyện mới. <code>/next</code> và <code>/prev</code> (<code>/n</code>, <code>/p</code>) đổi trang danh sách (tối đa 10 mục mỗi tin).</li>
+          <li><code>/h</code>: xem danh sách lệnh, thư mục và cuộc trò chuyện đang chọn.</li>
+        </ol>
+      </div>
+
+      <div class="step">
+        <div class="num">BƯỚC 6</div>
+        <h3>Gửi lệnh cho agent</h3>
+        <p>Gửi tin thường, agent sẽ chạy và trả kết quả vào chính chat đó, kèm tên project và dòng <code>@model - mức</code>. Nếu đang có lượt chạy, tin mới bị từ chối; gửi lại sau khi lượt trước xong. Lệnh đổi project hay cuộc trò chuyện cũng bị chặn trong lúc bận. Hiện bot chỉ xử lý tin văn bản.</p>
+      </div>
+    </div>
+
+    <div class="callout" style="margin-top: 24px;">
+      <div class="mark">!</div>
+      <div>
+        <p><strong>Lưu ý bảo mật.</strong> Token và secret của bot được lưu dạng văn bản trong cơ sở dữ liệu của máy server (file quyền 0600). Không dán token lên ảnh chụp, chat hay issue; nếu token bị lộ, tạo token mới rồi nhập lại trong app. Chỉ nên đưa đường dẫn webhook ra internet; các route khác của server vẫn chỉ dùng trong LAN hoặc VPN.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="wrap footer-grid">
+    <div>
+      <p class="foot-brand"><img src="assets/img/logo-96.png" alt="" width="28" height="28"><strong style="color:var(--text)">Mướp Agents</strong> · phiên bản ứng dụng 1.1.18 · server 1.0.0</p>
+      <p>Giao diện Flutter, server Rust. Dữ liệu đọc từ máy của bạn; không có dịch vụ đám mây trung gian.</p>
+    </div>
+    <div class="footer-links">
+      <a href="index.html">Trang chủ</a>
+      <a href="tinh-nang.html">Tính năng</a>
+      <a href="dich-vu-proxy.html">Dịch vụ proxy</a>
+      <a href="tai-ve.html">Tải về</a>
+      <a href="cai-dat.html">Cài đặt</a>
+      <a href="tu-xa.html">Dùng qua internet</a>
+      <a href="zalo-bot.html">Zalo Bot</a>
+      <a href="telegram-bot.html">Telegram Bot</a>
+      <a href="ung-ho.html">Ủng hộ</a>
+      <a href="api.html">Tài liệu API</a>
+      <a href="chinh-sach-bao-mat.html">Chính sách bảo mật</a>
+      <a href="https://github.com/doquangtan/muop-agent" target="_blank" rel="noopener noreferrer">GitHub</a>
+    </div>
+  </div>
+</footer>
+
+<div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Ảnh phóng to">
+  <button type="button" id="lightboxClose" aria-label="Đóng">✕</button>
+  <img id="lightboxImg" alt="">
+</div>
+
+<script src="assets/js/main.js?v=3"></script>
+</body>
+</html>

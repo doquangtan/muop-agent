@@ -294,6 +294,12 @@ fn purge_conversation(state: &AppState, cid: &str) -> Result<String, (StatusCode
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
         store::unhide_conversation(m);
     }
+    // Chỉ dọn PM khi đã xóa thành công cả chuỗi. Thành viên có thể còn
+    // trạng thái riêng từ trước khi bàn giao, không có trong task/plan của root.
+    crate::delegation::on_parent_deleted(state, &root, true);
+    for member in members.iter().filter(|id| *id != &root) {
+        crate::delegation::on_parent_deleted(state, member, true);
+    }
     if members.len() > 1 {
         store::thread_delete(&root);
     }
@@ -359,6 +365,7 @@ fn purge_project(state: &AppState, name: &str) -> Result<String, (StatusCode, St
             &crate::claude::code::projects_dir(),
         )
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        crate::delegation::on_parent_deleted(state, &s.id, true);
         store::unhide_conversation(&s.id);
     }
     if let Some(dir) = dir {

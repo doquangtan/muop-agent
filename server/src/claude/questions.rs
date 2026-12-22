@@ -232,6 +232,14 @@ fn scan_pending(path: &Path, conversation_id: &str) -> Option<PendingClaudeInter
             if let Some(mode) = row.get("permissionMode").and_then(|v| v.as_str()) {
                 plan_mode = mode == "plan";
             }
+            // Bản tóm tắt khi nén ngữ cảnh không phải tin người dùng: không hủy câu hỏi đang chờ
+            if row
+                .get("isCompactSummary")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                continue;
+            }
             if is_human_text(message) {
                 candidate = None;
                 pending = None;

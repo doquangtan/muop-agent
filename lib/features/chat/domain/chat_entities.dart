@@ -35,7 +35,7 @@ class ChatSendResult {
   final String projectPath;
   final String error;
 
-  /// Provider đã xử lý lượt chat: `claude-cli` hoặc `agy`
+  /// Provider đã xử lý lượt chat: `claude-cli`, `agy`, `codex` (hoặc `codex-cli`)
   final String source;
 
   /// Cách tin được nhận khi lượt đang chạy: `steer` (chèn vào lượt hiện tại), `followUp` (xếp hàng
@@ -65,13 +65,15 @@ class PermissionRequest {
 
   /// Tóm tắt ngắn để người dùng biết tool làm gì: lệnh, đường dẫn tệp hoặc một trường đầu tiên có chữ
   String get summary {
-    // Khóa của Claude (snake_case) và của agy (PascalCase: CommandLine, Path)
+    // Khóa của Claude (snake_case), của agy (PascalCase: CommandLine, Path), và của Codex (reason, grantRoot)
     for (final key in const [
       'command',
       'CommandLine',
       'file_path',
       'path',
       'Path',
+      'grantRoot',
+      'reason',
       'url',
       'pattern',
       'description',
@@ -160,7 +162,7 @@ class ChatTurnStreamState {
   /// URL xác minh tài khoản Google khi agy báo `VALIDATION_REQUIRED` (Verification Required)
   final String verificationUrl;
 
-  /// Provider đang xử lý lượt (`claude-cli`, `agy`, `peer:claude-cli`, `peer:agy`)
+  /// Provider đang xử lý lượt (`claude-cli`, `agy`, `codex`, `codex-cli`, `peer:...`)
   final String provider;
 
   /// Model đang xử lý lượt

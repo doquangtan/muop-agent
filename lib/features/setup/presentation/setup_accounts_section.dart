@@ -11,9 +11,11 @@ import 'package:muop_agent/features/agy_auth/domain/agy_auth_repository.dart';
 import 'package:muop_agent/features/agy_auth/presentation/agy_login_panel.dart';
 import 'package:muop_agent/features/claude_auth/domain/claude_auth_repository.dart';
 import 'package:muop_agent/features/claude_auth/presentation/claude_auth_section.dart';
+import 'package:muop_agent/features/codex_auth/domain/codex_auth_entities.dart';
+import 'package:muop_agent/features/codex_auth/presentation/codex_auth_section.dart';
 
 /// Nội dung màn Tài khoản (bản sao) dùng cho bước Đăng nhập của wizard Khởi tạo: đăng nhập / đăng xuất agy
-/// trên máy server, và trạng thái Claude Code CLI. Không có Scaffold: nhúng vào trang khác.
+/// trên máy server, Claude Code CLI, và OpenAI Codex. Không có Scaffold: nhúng vào trang khác.
 /// Đăng nhập: server mở terminal SSH chạy agy, người dùng tự đăng nhập trong terminal đó
 /// (khung đăng nhập dùng chung với wizard: [AgyLoginPanel]).
 class SetupAccountsSection extends StatefulWidget {
@@ -22,8 +24,10 @@ class SetupAccountsSection extends StatefulWidget {
     required this.serverAddress,
     this.repository,
     this.claudeRepository,
+    this.codexRepository,
     this.showAgy = true,
     this.showClaude = true,
+    this.showCodex = false,
   });
 
   final String serverAddress;
@@ -34,11 +38,17 @@ class SetupAccountsSection extends StatefulWidget {
   /// Hiện khối đăng nhập Claude (chỉ khi Claude Code CLI đã cài trên máy server)
   final bool showClaude;
 
+  /// Hiện khối đăng nhập OpenAI Codex (chỉ khi Codex đã cài trên máy server)
+  final bool showCodex;
+
   /// Mặc định dùng repository của app; test có thể truyền bản giả
   final AgyAuthRepository? repository;
 
   /// Repository đăng nhập Claude (mặc định của app; test có thể truyền bản giả)
   final ClaudeAuthRepository? claudeRepository;
+
+  /// Repository đăng nhập Codex (mặc định của app; test có thể truyền bản giả)
+  final CodexAuthRepository? codexRepository;
 
   @override
   State<SetupAccountsSection> createState() => _SetupAccountsSectionState();
@@ -52,6 +62,7 @@ class _SetupAccountsSectionState extends State<SetupAccountsSection> {
   bool _busy = false;
   AccountsStatus _accounts = AccountsStatus.empty;
   final _claudeKey = GlobalKey<ClaudeAuthSectionState>();
+  final _codexKey = GlobalKey<CodexAuthSectionState>();
 
   /// Lỗi của thao tác vừa làm (đăng nhập, đăng xuất)
   String? _actionError;
@@ -229,6 +240,7 @@ class _SetupAccountsSectionState extends State<SetupAccountsSection> {
               ? null
               : () {
                   _claudeKey.currentState?.reload();
+                  _codexKey.currentState?.reload();
                   _reload();
                 },
           icon: const Icon(Icons.refresh_rounded),
@@ -248,8 +260,20 @@ class _SetupAccountsSectionState extends State<SetupAccountsSection> {
         serverAddress: widget.serverAddress,
         repository: widget.claudeRepository,
       ));
+      if (widget.showCodex) {
+        children.add(const SizedBox(height: 28));
+      }
     }
-    if (!widget.showAgy && !widget.showClaude) {
+    if (widget.showCodex) {
+      children.add(_SectionTitle(text: 'OpenAI Codex', textTheme: textTheme));
+      children.add(const SizedBox(height: 8));
+      children.add(CodexAuthSection(
+        key: _codexKey,
+        serverAddress: widget.serverAddress,
+        repository: widget.codexRepository,
+      ));
+    }
+    if (!widget.showAgy && !widget.showClaude && !widget.showCodex) {
       children.add(Text(
         'Chưa có CLI nào được cài trên máy server.',
         style: textTheme.bodyMedium,

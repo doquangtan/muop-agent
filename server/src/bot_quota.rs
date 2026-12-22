@@ -1,7 +1,8 @@
 //! Dòng quota hiển thị dưới `@model` trong tin trả lời của bot chat (Telegram, Zalo).
 //!
 //! Quota được đọc lúc tin trả lời được gửi (không phải lúc bắt đầu lượt) theo provider của model:
-//! Claude từ các cửa sổ limit (`five_hour` = 5h, `seven_day` = tuần), agy từ nhóm quota của họ model.
+//! Claude từ các cửa sổ limit (`five_hour` = 5h, `seven_day` = tuần), agy từ nhóm quota của họ model,
+//! Codex từ hạn mức `account/rateLimits/read` (cùng tên cửa sổ `five_hour` / `seven_day`).
 
 use crate::chat::retry::agy_family_keywords;
 use crate::models::{ModelQuotaBucket, ModelQuotaGroup};
@@ -20,6 +21,9 @@ const BAR_CELLS: usize = 10;
 pub fn quota_lines(model: &str) -> Vec<String> {
     let (agy, groups) = if model.starts_with("claude-cli:") {
         (false, crate::scanner::claude_quota_report().groups)
+    } else if model.starts_with("codex:") {
+        // Codex dùng cùng quy ước cửa sổ `five_hour` / `seven_day` như Claude
+        (false, crate::scanner::codex_quota_cached().groups)
     } else if model.starts_with("agy:") {
         (true, crate::scanner::agy_quota_report(false).groups)
     } else {
@@ -126,6 +130,22 @@ mod tests {
             description: String::new(),
             buckets,
         }
+    }
+
+    #[test]
+    fn codex_rate_limits_show_weekly_and_five_hour_lines() {
+        // Dữ liệu dạng `account/rateLimits/read` (không có reset): cùng định dạng dòng với Claude
+        let report = crate::scanner::codex_report_from_rate_limits(&serde_json::json!({
+            "rateLimits": {
+                "planType": "plus",
+                "primary": {"usedPercent": 31, "windowDurationMins": 300, "resetsAt": null},
+                "secondary": {"usedPercent": 11, "windowDurationMins": 10080, "resetsAt": null}
+            }
+        }));
+        let lines = format_lines(&report.groups, "codex:gpt-6-sol-high", false);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], "Tuần: ■■■■■■■■■□ 89%");
+        assert_eq!(lines[1], "5 Giờ: ■■■■■■■□□□ 69%");
     }
 
     #[test]

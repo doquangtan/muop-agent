@@ -3,7 +3,7 @@
 FLUTTER ?= $(shell if [ -x $(HOME)/flutter/bin/flutter ]; then echo $(HOME)/flutter/bin/flutter; elif command -v flutter >/dev/null 2>&1; then command -v flutter; else echo flutter; fi)
 CARGO ?= $(HOME)/.cargo/bin/cargo
 
-.PHONY: mac-import-signing install-desktop-entry run server build-server build-server-mac build build-linux build-apk build-all analyze restart-linux clean start-daemon stop-daemon restart-daemon status-daemon deb deb-server appimage build-web
+.PHONY: mac-import-signing install-desktop-entry run server build-server build-server-mac build build-linux build-apk build-all analyze restart-linux clean start-daemon stop-daemon restart-daemon status-daemon deb deb-server appimage build-web test-pm build-pm-test-server test-pm-isolated
 
 ## Chạy ứng dụng giao diện Flutter trên Linux Desktop
 run:
@@ -40,6 +40,18 @@ status-daemon:
 ## Build binary release cho Rust Backend Server
 build-server:
 	cd server && $(CARGO) build --release
+
+## Test Rust của PM mode (trong tiến trình, DB thử riêng của từng test)
+test-pm:
+	cd server && $(CARGO) test delegation::
+
+## Build server thử (debug) vào server/target-pmtest. KHÔNG động tới server/target/release, KHÔNG restart daemon
+build-pm-test-server:
+	cd server && CARGO_TARGET_DIR=$(CURDIR)/server/target-pmtest $(CARGO) build
+
+## Chạy bộ kịch bản live PM mode trên server cô lập (cổng riêng, HOME/TMPDIR tạm, CLI claude giả)
+test-pm-isolated: build-pm-test-server
+	MUOP_TEST_SERVER_BIN=$(CURDIR)/server/target-pmtest/debug/muop-agent-server python3 -I server/scripts/pm_isolated/run_all.py
 
 ## Build server cho macOS NGAY TRÊN máy Mac (rsync source qua SSH, cần Rust trên Mac).
 ## Không ảnh hưởng luồng Linux. Đặt MAC_HOST=user@ip (và MAC_SSH_KEY nếu dùng key riêng).

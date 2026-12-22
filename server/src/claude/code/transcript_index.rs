@@ -68,7 +68,9 @@ pub(super) fn session_id_of(path: &Path) -> Option<String> {
 }
 
 /// Phiên bản cách dựng chỉ mục transcript Claude. Tăng khi đổi cách đọc dòng (làm chỉ mục cũ không còn đúng).
-pub(super) const INDEX_VERSION: u32 = 8;
+/// v9: duyệt kế hoạch (`ExitPlanMode`) dựng thành bước người dùng `approved`.
+/// v10: bản tóm tắt nén ngữ cảnh (`isCompactSummary`) thành bước SYSTEM_MESSAGE, không còn là USER_INPUT.
+pub(super) const INDEX_VERSION: u32 = 10;
 
 /// Khóa fingerprint lưu trong metadata. Có phiên bản nên đổi `INDEX_VERSION` làm mọi chỉ mục cũ bị dựng lại.
 pub(super) fn fp_key(fp: (u64, u64)) -> String {
@@ -211,6 +213,40 @@ fn ask_answer_text(v: &Value) -> String {
     format!("Trả lời câu hỏi:\n{}", lines.join("\n"))
 }
 
+/// Duyệt kế hoạch (`ExitPlanMode`): sau khi người dùng duyệt, CLI ghi kết quả tool "User has approved your plan…"
+/// trong dòng `user`, không ghi thành tin nhắn. Dựng thành tin `approved` như agy (agy duyệt bằng tin nhắn
+/// `approved`), để bong bóng duyệt hiện đúng vị trí sau kế hoạch và còn sau khi tải lại. Không phải dòng duyệt thì rỗng.
+fn plan_approval_text(v: &Value) -> String {
+    const APPROVED: &str = "User has approved your plan";
+    let Some(blocks) = v
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_array())
+    else {
+        return String::new();
+    };
+    let approved = blocks.iter().any(|b| {
+        if b.get("type").and_then(|x| x.as_str()) != Some("tool_result") {
+            return false;
+        }
+        let text = match b.get("content") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(parts)) => parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(|x| x.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        text.trim_start().starts_with(APPROVED)
+    });
+    if approved {
+        "approved".to_string()
+    } else {
+        String::new()
+    }
+}
+
 /// Nội dung text của tin nhắn người dùng (bỏ block tool_result)
 fn user_text(msg: &Value) -> String {
     let texts: Vec<String> = match msg.get("content") {
@@ -225,12 +261,44 @@ fn user_text(msg: &Value) -> String {
     texts.join("\n").trim().to_string()
 }
 
+/// Dòng `user` do Claude ghi khi nén ngữ cảnh (`/compact` hoặc tự nén): nội dung là bản tóm tắt
+/// của các lượt trước, không phải tin của người dùng nên không được hiện như bong bóng người dùng.
+fn is_compact_summary(v: &Value) -> bool {
+    v.get("isCompactSummary")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false)
+}
+
+/// Bước SYSTEM_MESSAGE báo đã nén ngữ cảnh. Nằm trong lượt AI đang chạy (danh sách hành động),
+/// không mở lượt mới. Không đưa cả bản tóm tắt vào bước để danh sách hành động khỏi quá dài.
+fn build_compact_step(idx: usize, ts_str: String) -> AgentStep {
+    make_step(
+        idx,
+        "SYSTEM_MESSAGE",
+        "system",
+        "system",
+        ts_str,
+        "Đã nén ngữ cảnh: phiên tiếp tục từ bản tóm tắt của các lượt trước.".to_string(),
+        String::new(),
+        Vec::new(),
+        0,
+        0,
+        0,
+    )
+}
+
 /// Dựng bước USER_INPUT từ dòng người dùng (đã qua các kiểm tra: không phải isMeta/task-notification, text không rỗng)
 fn build_user_step(v: &Value, idx: usize, ts_str: String, session_id: &str) -> Option<AgentStep> {
+    if is_compact_summary(v) {
+        return Some(build_compact_step(idx, ts_str));
+    }
     let msg = v.get("message")?;
     let mut text = crate::chat::attachments::strip_bridge_context(&user_text(msg));
     if text.is_empty() {
         text = ask_answer_text(v);
+    }
+    if text.is_empty() {
+        text = plan_approval_text(v);
     }
     if text.is_empty() {
         return None;
@@ -570,6 +638,21 @@ fn advance(
                 }
             }
             "user" => {
+                if is_compact_summary(&v) {
+                    // Nén ngữ cảnh: không đổi trạng thái lượt (lượt AI vẫn tiếp tục sau bản tóm tắt)
+                    let idx = state.steps_count;
+                    let step = build_compact_step(idx, ts_str);
+                    push_step(
+                        state,
+                        rows,
+                        &step,
+                        line_offset,
+                        n,
+                        (0, 0, 0),
+                        repo.as_deref(),
+                    );
+                    continue;
+                }
                 record_agent_results(&v, &mut state.spawns);
                 record_tool_results(&v, &mut state.tool_results);
                 if v.get("isMeta").and_then(|x| x.as_bool()).unwrap_or(false) {
@@ -588,7 +671,8 @@ fn advance(
                 }
                 // Đáp án câu hỏi (AskUserQuestion) là bước người dùng nhưng không mở lượt mới:
                 // subagent đã gọi trước đó vẫn thuộc lượt hiện tại, và không đổi tên lượt đầu tiên
-                let is_answer = text.is_empty() && !ask_answer_text(&v).is_empty();
+                let is_answer = text.is_empty()
+                    && (!ask_answer_text(&v).is_empty() || !plan_approval_text(&v).is_empty());
                 if text.is_empty() && !is_answer {
                     continue;
                 }
@@ -724,6 +808,11 @@ fn advance(
                                     .to_string(),
                                 prompt: args
                                     .get("prompt")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                model: args
+                                    .get("model")
                                     .and_then(|x| x.as_str())
                                     .unwrap_or("")
                                     .to_string(),
@@ -1074,6 +1163,59 @@ mod ask_answer_tests {
         );
     }
 
+    fn plan_approval_line(content: Value) -> Value {
+        json!({
+            "type": "user",
+            "timestamp": "2026-12-22T06:34:00.000Z",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "content": content, "tool_use_id": "toolu_plan"}
+            ]},
+            "toolUseResult": {"plan": "# Kế hoạch"}
+        })
+    }
+
+    #[test]
+    fn compact_summary_becomes_system_step_not_user_input() {
+        let v = json!({
+            "type": "user",
+            "isCompactSummary": true,
+            "timestamp": "2026-12-22T23:07:00.000Z",
+            "message": {"role": "user", "content": "This session is being continued... Summary: 1. ..."}
+        });
+        let step = build_user_step(&v, 4, String::new(), "sid").unwrap();
+        assert_eq!(step.step_type, "SYSTEM_MESSAGE");
+        assert!(step.content.starts_with("Đã nén ngữ cảnh"));
+        assert!(!step.content.contains("Summary"));
+    }
+
+    #[test]
+    fn plan_approval_becomes_approved_user_step() {
+        let v = plan_approval_line(json!(
+            "User has approved your plan. You can now start coding.\n\nApproved Plan:\n# Kế hoạch"
+        ));
+        assert_eq!(plan_approval_text(&v), "approved");
+        let step = build_user_step(&v, 9, String::new(), "sid").unwrap();
+        assert_eq!(step.step_type, "USER_INPUT");
+        assert_eq!(step.content, "approved");
+    }
+
+    #[test]
+    fn plan_approval_accepts_block_array_content() {
+        let v = plan_approval_line(json!([
+            {"type": "text", "text": "User has approved your plan. Start coding."}
+        ]));
+        assert_eq!(plan_approval_text(&v), "approved");
+    }
+
+    #[test]
+    fn plan_feedback_or_other_tool_result_is_not_an_approval() {
+        let v = plan_approval_line(json!(
+            "The user doesn't want to proceed with this tool use."
+        ));
+        assert!(plan_approval_text(&v).is_empty());
+        assert!(build_user_step(&v, 9, String::new(), "sid").is_none());
+    }
+
     #[test]
     fn ordinary_user_line_has_no_answer_text() {
         let v = json!({
@@ -1197,6 +1339,7 @@ mod tool_result_tests {
             name: "general-purpose".into(),
             role: "A".into(),
             prompt: "Build A".into(),
+            model: String::new(),
             agent_id: None,
             completed: false,
         }];

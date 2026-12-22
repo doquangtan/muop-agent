@@ -100,7 +100,10 @@ void main() {
       await tester.pump();
       await tester.tap(find.text('Agent A'));
       await settleFrames(tester);
-      expect(find.text('Nhiệm vụ'), findsOneWidget);
+      expect(find.byKey(const Key('subagent-detail-view')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('subagent-tab-prompt')));
+      await settleFrames(tester);
+      expect(find.text('Prompt gọi sub-agent'), findsOneWidget);
 
       await tester.pumpWidget(
         MaterialApp(home: AgentMapScreen(sessionReader: () => null)),
@@ -234,11 +237,12 @@ void main() {
       expect(find.textContaining('tệp thay đổi'), findsNWidgets(2));
       expect(find.textContaining('Đang khởi động'), findsWidgets);
 
-      // Bấm nút Coordinator (gốc) phải mở được chi tiết
+      // Bấm nút Coordinator (gốc) phải mở được chi tiết thống nhất
       await tester.tap(find.text('Coordinator'));
       await settleFrames(tester);
-      expect(find.text('Công cụ đã gọi (0)'), findsOneWidget);
-      expect(find.text('Tệp đã thay đổi (0)'), findsOneWidget);
+      expect(find.byKey(const Key('subagent-detail-view')), findsOneWidget);
+      expect(find.byKey(const Key('subagent-tab-actions')), findsOneWidget);
+      expect(find.byKey(const Key('subagent-tab-files')), findsOneWidget);
     },
   );
 
@@ -346,10 +350,13 @@ void main() {
         );
       }
 
-      // Bấm vào nút gốc song song mở được chi tiết
+      // Bấm vào nút gốc song song mở được chi tiết thống nhất
       await tester.tap(find.text('Coordinator · Antigravity'));
       await settleFrames(tester);
-      expect(find.text('Nhiệm vụ'), findsOneWidget);
+      expect(find.byKey(const Key('subagent-detail-view')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('subagent-tab-prompt')));
+      await settleFrames(tester);
+      expect(find.text('Prompt gọi sub-agent'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );

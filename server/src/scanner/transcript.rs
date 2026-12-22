@@ -744,6 +744,7 @@ mod meta_tests {
                 status: "completed".into(),
                 last_action: "ok".into(),
                 tool_name: "invoke_subagent".into(),
+                model: String::new(),
             }],
             turn_spawn_start: 0,
             total_input_tokens: 10,

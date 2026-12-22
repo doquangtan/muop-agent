@@ -21,6 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::publish;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const COLS: u16 = 120;
@@ -122,8 +123,83 @@ pub fn pending_url() -> Option<String> {
     Some(session.login_url.clone())
 }
 
-/// Kiểm tra trạng thái xác thực hiện tại của Claude Code CLI
+/// Trạng thái đăng nhập đã lưu. Lưu trong DB (`app_settings`) để sau khi restart server màn Tài khoản
+/// đọc được ngay, không chờ spawn CLI. Watcher nền làm mới khi đã cũ; đăng nhập/đăng xuất làm mới ngay.
+const CLI_STATUS_KEY: &str = "claude_auth_status";
+/// Sau thời gian này, watcher nền đọc lại từ CLI. Thay đổi đăng nhập bên ngoài app có độ trễ tối đa ~TTL.
+const CLI_STATUS_TTL_MS: i64 = 60_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredAuth {
+    checked_at_ms: i64,
+    logged_in: bool,
+    email: String,
+    subscription_type: String,
+}
+
+static CLI_STATUS: Mutex<Option<StoredAuth>> = Mutex::new(None);
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// Trạng thái đã lưu: RAM trước, rồi DB (sau restart RAM trống).
+fn stored_auth() -> Option<StoredAuth> {
+    if let Ok(guard) = CLI_STATUS.lock() {
+        if let Some(s) = guard.as_ref() {
+            return Some(s.clone());
+        }
+    }
+    let loaded: StoredAuth = crate::infra::store::get_app_setting(CLI_STATUS_KEY)
+        .and_then(|raw| serde_json::from_str(&raw).ok())?;
+    if let Ok(mut guard) = CLI_STATUS.lock() {
+        *guard = Some(loaded.clone());
+    }
+    Some(loaded)
+}
+
+/// Trạng thái đăng nhập của Claude CLI từ dữ liệu đã lưu (không spawn CLI).
+/// Chỉ spawn CLI khi chưa từng có dữ liệu nào.
 pub fn cli_auth_status() -> Result<ClaudeAuthInfo, String> {
+    match stored_auth() {
+        Some(s) => Ok(ClaudeAuthInfo {
+            logged_in: s.logged_in,
+            email: s.email,
+            subscription_type: s.subscription_type,
+        }),
+        None => cli_auth_status_fresh(),
+    }
+}
+
+/// Đọc lại từ CLI rồi lưu RAM và DB. Dùng khi trạng thái vừa đổi (đăng nhập, đăng xuất) và khi watcher làm mới.
+/// Lỗi không được lưu, để giữ dữ liệu cũ đúng nhất.
+pub fn cli_auth_status_fresh() -> Result<ClaudeAuthInfo, String> {
+    let info = cli_auth_status_uncached()?;
+    let stored = StoredAuth {
+        checked_at_ms: now_ms(),
+        logged_in: info.logged_in,
+        email: info.email.clone(),
+        subscription_type: info.subscription_type.clone(),
+    };
+    if let Ok(raw) = serde_json::to_string(&stored) {
+        crate::infra::store::set_app_setting(CLI_STATUS_KEY, &raw);
+    }
+    if let Ok(mut guard) = CLI_STATUS.lock() {
+        *guard = Some(stored);
+    }
+    Ok(info)
+}
+
+/// Watcher nền: đọc lại từ CLI khi dữ liệu đã lưu quá `CLI_STATUS_TTL_MS` (hoặc chưa có).
+pub fn refresh_cli_auth_status_if_stale() {
+    let stale = stored_auth().is_none_or(|s| now_ms() - s.checked_at_ms >= CLI_STATUS_TTL_MS);
+    if stale {
+        let _ = cli_auth_status_fresh();
+    }
+}
+
+/// Kiểm tra trạng thái xác thực hiện tại của Claude Code CLI (spawn CLI, không cache)
+fn cli_auth_status_uncached() -> Result<ClaudeAuthInfo, String> {
     let bin = crate::claude::code::claude_bin()?;
     let child = Command::new(&bin)
         .args(["auth", "status", "--json"])
@@ -388,7 +464,7 @@ fn wait_result(session: &mut Session, from: usize) -> Result<ClaudeAuthInfo, Str
             || text.contains("Authentication successful")
         {
             thread::sleep(Duration::from_millis(800));
-            if let Ok(info) = cli_auth_status() {
+            if let Ok(info) = cli_auth_status_fresh() {
                 if info.logged_in {
                     return Ok(info);
                 }
@@ -402,14 +478,14 @@ fn wait_result(session: &mut Session, from: usize) -> Result<ClaudeAuthInfo, Str
         let now = Instant::now();
         if now >= next_check {
             next_check = now + STATUS_CHECK;
-            if let Ok(info) = cli_auth_status() {
+            if let Ok(info) = cli_auth_status_fresh() {
                 if info.logged_in {
                     return Ok(info);
                 }
             }
         }
         if closed {
-            if let Ok(info) = cli_auth_status() {
+            if let Ok(info) = cli_auth_status_fresh() {
                 if info.logged_in {
                     return Ok(info);
                 }

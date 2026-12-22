@@ -70,9 +70,7 @@ class _PmModeChipState extends State<PmModeChip> {
     if (next && current != null && !current.featureEnabled) {
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(
         const SnackBar(
-          content: Text(
-            'PM Mode đang tắt trong Cài đặt → Điều phối model.',
-          ),
+          content: Text('PM Mode đang tắt trong Cài đặt → Điều phối model.'),
         ),
       );
       return;
@@ -111,7 +109,7 @@ class _PmModeChipState extends State<PmModeChip> {
     final maxSub = _status?.maxSubagents ?? 0;
     final maxDepth = _status?.maxDepth ?? 1;
     final tooltip = enabled
-        ? 'PM Mode đang BẬT (maxDepth=$maxDepth, sub-agents=$used/$maxSub). Bấm để tắt.'
+        ? 'PM Mode đang BẬT (maxDepth=$maxDepth, slot sub-agent đang giữ=$used/$maxSub). Bấm để tắt.'
         : 'Bật PM Mode: model đóng vai Project Manager, tự phân rã và giao task qua MCP delegate_*.';
 
     return Tooltip(
@@ -156,11 +154,11 @@ class _PmModeChipState extends State<PmModeChip> {
               Text(
                 enabled && maxSub > 0 ? 'PM $used/$maxSub' : 'PM',
                 style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                      fontWeight: FontWeight.w700,
-                      color: enabled
-                          ? scheme.onPrimaryContainer
-                          : scheme.onSurfaceVariant,
-                    ),
+                  fontWeight: FontWeight.w700,
+                  color: enabled
+                      ? scheme.onPrimaryContainer
+                      : scheme.onSurfaceVariant,
+                ),
               ),
             ],
           ),

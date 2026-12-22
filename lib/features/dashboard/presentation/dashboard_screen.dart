@@ -48,6 +48,7 @@ import 'package:muop_agent/features/projects/presentation/explore_panel_screen.d
 import 'package:muop_agent/features/projects/presentation/project_git_history_sheet.dart';
 import 'package:muop_agent/features/projects/presentation/project_tree_explorer.dart';
 import 'package:muop_agent/features/sftp/presentation/download_progress.dart';
+import 'package:muop_agent/features/server_files/domain/server_file_entities.dart';
 import 'package:muop_agent/features/server_files/domain/server_files_repository.dart';
 import 'package:muop_agent/features/server_files/presentation/server_file_browser_sheet.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
@@ -256,6 +257,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   // Conversation đang tải chi tiết (lịch sử bước) và conversation tải lỗi
   final Set<String> _detailLoadingIds = {};
   final Set<String> _detailFailedIds = {};
+
+  /// Trạng thái Git changes thật của dự án đang mở (dùng cho Banner Task & Tab Changes)
+  ServerGitStatus? _activeGitStatus;
+  String _activeGitStatusPath = '';
+  bool _isFetchingGitStatus = false;
+  DateTime? _lastGitStatusFetchAt;
 
   /// Tăng mỗi khi có thay đổi do người dùng: đối soát trả về sau đó thì bỏ kết quả cũ
   int _retryEpoch = 0;
@@ -518,7 +525,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
           _refreshRetryState();
         }
       });
-      if (connected) _resyncSelectedConversation();
+      if (connected) {
+        _resyncSelectedConversation();
+        unawaited(_refreshActiveGitStatus(force: true));
+      }
     });
 
     // Lắng nghe cập nhật granular cho từng conversation riêng lẻ
@@ -541,6 +551,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
           );
         }
       });
+      unawaited(_refreshActiveGitStatus(force: true));
     });
 
     // Lắng nghe cập nhật Model Quotas độc lập
@@ -682,21 +693,43 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       // Sắp xếp các session theo updatedAt mới nhất lên đầu
       _sessions.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
 
-      // Cập nhật lại số lượng sessionCount và runningCount trong project tương ứng
+      // Cập nhật lại số lượng sessionCount, runningCount và tổng token dự án
       final pIndex = _projects.indexWhere((p) => p.name == updated.projectName);
       if (pIndex >= 0) {
         final p = _projects[pIndex];
-        final count = _sessions.where((s) => s.projectName == p.name).length;
-        final running = _sessions
-            .where(
-              (s) => s.projectName == p.name && s.status == AgentStatus.running,
-            )
+        final projectSessions = _sessions
+            .where((s) => s.projectName == p.name)
+            .toList();
+        final count = projectSessions.length;
+        final running = projectSessions
+            .where((s) => s.status == AgentStatus.running)
             .length;
+        var sumIn = 0;
+        var sumOut = 0;
+        for (final s in projectSessions) {
+          sumIn += s.totalInputTokens;
+          sumOut += s.totalOutputTokens;
+          for (final l in s.subagentLanes) {
+            if (l.spawned && l.id != 'Coordinator') {
+              sumIn += l.totalInputTokens;
+              sumOut += l.totalOutputTokens;
+            }
+          }
+        }
         _projects[pIndex] = p.copyWith(
           sessionCount: count,
           runningCount: running,
           lastActiveAt: updated.updatedAt,
+          totalInputTokens: sumIn > p.totalInputTokens
+              ? sumIn
+              : p.totalInputTokens,
+          totalOutputTokens: sumOut > p.totalOutputTokens
+              ? sumOut
+              : p.totalOutputTokens,
         );
+        if (_activeChatProject?.name == p.name) {
+          _activeChatProject = _projects[pIndex];
+        }
       }
 
       if (_selectedSessionId == updated.id) {
@@ -708,6 +741,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
         _syncDefaultSelections();
       }
     });
+    if (updated.id == _activeSession?.id ||
+        updated.projectPath == _resolveActiveGitProjectPath()) {
+      unawaited(
+        _refreshActiveGitStatus(
+          force: updated.status != AgentStatus.running,
+        ),
+      );
+    }
   }
 
   /// Lane của session: khi server đã dựng đầy đủ (`lanesLoaded`) thì lấy đúng danh sách đó, kể cả
@@ -1391,14 +1432,16 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     if (sessions != null) _applySessionsList(sessions);
   }
 
-  /// Model mặc định theo provider: ưu tiên Claude Sonnet 5.5 (claude-cli), còn lại lấy model đầu tiên cùng provider
+  /// Model mặc định theo provider: ưu tiên model đầu tiên cùng provider (Claude mặc định là Sonnet 5.5)
   String _defaultModelFor(String source) {
     const claudeDefault = 'claude-cli:claude-sonnet-5-5';
     final sameProvider = _availableModels
         .where((m) => _sourceFromModel(m) == source)
         .toList();
     final pool = sameProvider.isNotEmpty ? sameProvider : _availableModels;
-    if (pool.isEmpty) return claudeDefault;
+    if (pool.isEmpty) {
+      return source == 'codex' ? 'codex:' : claudeDefault;
+    }
     // Model đầu tiên trong danh sách; nếu nhóm có nhiều mức thì dùng mức Medium
     final first = pool.first;
     final group = groupModels(
@@ -1430,6 +1473,17 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       final candidate = 'agy:$raw';
       return _availableModels.contains(candidate) ? candidate : null;
     }
+    if (session.source == 'codex') {
+      final direct = raw.startsWith('codex:') ? raw : 'codex:$raw';
+      if (_availableModels.contains(direct)) return direct;
+      final groups = groupModels(
+        _availableModels,
+        _modelLabels,
+        effortLevels: resolveEffortLevels(_effortLevels),
+      );
+      final group = groups.where((g) => g.id == direct).firstOrNull;
+      return group?.preferredOption().id;
+    }
     final id = raw.replaceFirst(RegExp(r'-\d{8}$'), '');
     final candidate = 'claude-cli:$id';
     final groups = groupModels(
@@ -1444,6 +1498,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   static String _sourceFromModel(String model) {
     // Model máy phụ: provider là provider của model trên máy đó
     if (isPeerModel(model)) return _sourceFromModel(remoteModelId(model));
+    if (model.startsWith('codex:')) {
+      return 'codex';
+    }
     if (model.startsWith('claude-cli:') ||
         model == 'sonnet' ||
         model == 'opus' ||
@@ -1494,8 +1551,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
 
   String _getAgentForSession(ConversationSession? session) {
     if (session == null) return 'Coordinator';
-    // Session của claude-cli chỉ dùng agent của claude-cli (Coordinator)
-    if (session.source == 'claude-cli') {
+    // Session của claude-cli và codex chỉ dùng agent Coordinator
+    if (session.source == 'claude-cli' || session.source == 'codex') {
       return 'Coordinator';
     }
     // Session của agy dùng agent của agy
@@ -2250,7 +2307,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     if (candidate.isNotEmpty && _availableModels.contains(candidate)) {
       return candidate;
     }
-    return _defaultModelFor(s.source == 'claude-cli' ? 'claude-cli' : 'agy');
+    return _defaultModelFor(s.source.isNotEmpty ? s.source : 'agy');
   }
 
   /// Chia sẻ lịch sử của conversation đang mở, từ bước [stepIndex] tới tin mới nhất:
@@ -2836,6 +2893,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
         _activeChatProject?.path ??
         activeSession?.projectPath ??
         _serverWorkspaceRoot;
+    final totals = _activeProjectTokenTotals();
 
     ServerFileBrowserSheet.show(
       context,
@@ -2845,6 +2903,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       projects: _projects,
       sessionFiles: activeSession?.filesTouched ?? const [],
       initialTab: initialTab,
+      projectTotalInputTokens: totals.input,
+      projectTotalOutputTokens: totals.output,
+      initialGitStatus: _activeGitStatusPath == initialDir
+          ? _activeGitStatus
+          : null,
+      onGitCommitted: () {
+        unawaited(_refreshActiveGitStatus(force: true));
+      },
     );
   }
 
@@ -3309,7 +3375,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   String get _quotaScope => _quotaTarget.scope;
 
   /// Lấy quota đúng theo model đang chọn ở chatbox: Claude → `/api/quota/claude`,
-  /// agy → `/api/quota/agy`, máy bridge (`peer:*`) → `/api/bridge/quota?provider=*`.
+  /// agy → `/api/quota/agy`, Codex → `/api/quota/codex`, máy bridge (`peer:*`) → `/api/bridge/quota?provider=*`.
   /// Không kết nối được thì báo "không có dữ liệu", không giữ số cũ.
   Future<void> _refreshQuota() async {
     final scope = _quotaScope;
@@ -3342,7 +3408,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       setState(() {
         for (final p
             in scope.isEmpty
-                ? const [kQuotaProviderAgy, kQuotaProviderClaude]
+                ? const [
+                    kQuotaProviderAgy,
+                    kQuotaProviderClaude,
+                    kQuotaProviderCodex,
+                  ]
                 : [scope]) {
           _quotaReports.putIfAbsent(p, () => QuotaReport.loading(p));
         }
@@ -3359,6 +3429,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
             snapshot?.claude ??
             QuotaReport.missing(
               kQuotaProviderClaude,
+              'Không kết nối được server',
+            );
+        _quotaReports[kQuotaProviderCodex] =
+            snapshot?.codex ??
+            QuotaReport.missing(
+              kQuotaProviderCodex,
               'Không kết nối được server',
             );
       });
@@ -3550,6 +3626,100 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     _closePanelPages();
   }
 
+  String _resolveActiveGitProjectPath() {
+    final session = _activeSession;
+    return (_activeChatProject?.path.trim().isNotEmpty == true)
+        ? _activeChatProject!.path.trim()
+        : (session?.projectPath.trim().isNotEmpty == true)
+        ? session!.projectPath.trim()
+        : '';
+  }
+
+  ({int input, int output}) _activeProjectTokenTotals() {
+    final session = _activeSession;
+    final projectName =
+        _activeChatProject?.name ?? session?.projectName ?? '';
+    final projectPath = _resolveActiveGitProjectPath();
+    ProjectWorkspace? matched = _activeChatProject;
+    if (matched == null && (projectName.isNotEmpty || projectPath.isNotEmpty)) {
+      for (final p in _projects) {
+        if ((projectPath.isNotEmpty && p.path == projectPath) ||
+            (projectName.isNotEmpty && p.name == projectName)) {
+          matched = p;
+          break;
+        }
+      }
+    }
+    var totalIn = matched?.totalInputTokens ?? 0;
+    var totalOut = matched?.totalOutputTokens ?? 0;
+
+    // Fallback cộng dồn từ danh sách sessions hiện có nếu server chưa trả tổng trên ProjectWorkspace
+    if (totalIn == 0 && totalOut == 0) {
+      for (final s in _sessions) {
+        final sameProject =
+            (projectPath.isNotEmpty && s.projectPath == projectPath) ||
+            (projectName.isNotEmpty && s.projectName == projectName);
+        if (!sameProject) continue;
+        totalIn += s.totalInputTokens;
+        totalOut += s.totalOutputTokens;
+        for (final l in s.subagentLanes) {
+          if (l.spawned && l.id != 'Coordinator') {
+            totalIn += l.totalInputTokens;
+            totalOut += l.totalOutputTokens;
+          }
+        }
+      }
+    }
+    if (totalIn == 0 && totalOut == 0 && session != null) {
+      totalIn = session.totalInputTokens;
+      totalOut = session.totalOutputTokens;
+    }
+    return (input: totalIn, output: totalOut);
+  }
+
+  Future<void> _refreshActiveGitStatus({bool force = false}) async {
+    final path = _resolveActiveGitProjectPath();
+    if (path.isEmpty) {
+      if (_activeGitStatus != null || _activeGitStatusPath.isNotEmpty) {
+        setState(() {
+          _activeGitStatus = null;
+          _activeGitStatusPath = '';
+        });
+      }
+      return;
+    }
+    final changedPath = path != _activeGitStatusPath;
+    if (!force && !changedPath) {
+      final last = _lastGitStatusFetchAt;
+      if (last != null &&
+          DateTime.now().difference(last) < const Duration(milliseconds: 1500)) {
+        return;
+      }
+    }
+    if (_isFetchingGitStatus && !changedPath) return;
+    _isFetchingGitStatus = true;
+    _lastGitStatusFetchAt = DateTime.now();
+    if (changedPath && mounted) {
+      setState(() {
+        _activeGitStatusPath = path;
+        _activeGitStatus = null;
+      });
+    }
+    final res = await _serverFilesRepo.fetchGitStatus(
+      address: _serverAddress,
+      projectPath: path,
+    );
+    _isFetchingGitStatus = false;
+    if (!mounted) return;
+    if (_resolveActiveGitProjectPath() != path) return;
+    if (res.ok) {
+      setState(() {
+        _activeGitStatusPath = path;
+        _activeGitStatus = res;
+      });
+    }
+  }
+
   void _syncExploreTarget() {
     final session = _activeSession;
     final projectRoot = _activeChatProject?.path ?? session?.projectPath ?? '';
@@ -3559,6 +3729,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       projectName: projectName,
       fileStatuses: _explorerFileStatuses(session),
     );
+    unawaited(_refreshActiveGitStatus(force: projectRoot != _activeGitStatusPath));
   }
 
   /// Quay về màn hình chính: đóng mọi trang panel đang mở.
@@ -4337,6 +4508,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       onGitPush: _handleGitPush,
       onOpenGitHistory: _openActiveGitHistory,
       onShareFromStep: _shareFromStep,
+      gitStatus: _activeGitStatusPath == _resolveActiveGitProjectPath()
+          ? _activeGitStatus
+          : null,
+      projectTotalInputTokens: _activeProjectTokenTotals().input,
+      projectTotalOutputTokens: _activeProjectTokenTotals().output,
     );
   }
 

@@ -61,6 +61,7 @@ fn poll_once(state: &AppState, ws: &mut WatchState) {
         state.broadcast_session_update(&cid);
         // Lượt nhận lại đã kết thúc (không đi qua `finish_turn`): gửi tin đang xếp hàng follow-up của nó
         crate::chat::queue::drain_follow_up(state, &cid);
+        crate::delegation::wake::kick(&cid);
     }
     let changes = scanner::detect_changed_sessions(&mut ws.tracker);
 

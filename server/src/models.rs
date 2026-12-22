@@ -25,6 +25,12 @@ pub struct ProjectWorkspace {
     /// Project được ghim lên đầu danh sách sidebar (lưu ở máy chủ, xem `store::set_project_pinned`)
     #[serde(default)]
     pub pinned: bool,
+    /// Tổng input token của toàn bộ các phiên thuộc dự án này
+    #[serde(default)]
+    pub total_input_tokens: u64,
+    /// Tổng output token của toàn bộ các phiên thuộc dự án này
+    #[serde(default)]
+    pub total_output_tokens: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -142,7 +148,7 @@ pub struct AgentStep {
     pub image_urls: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubagentLane {
     pub id: String,
@@ -206,6 +212,33 @@ pub struct SubagentLane {
     /// Lịch sử fallback (`"modelA -> modelB (reason)"`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallback_history: Vec<String>,
+    /// Tổng token đầu vào của toàn bộ phiên sub-agent (không bị mất khi `steps` chỉ giữ 25 bước cuối).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub total_input_tokens: u64,
+    /// Tổng token đầu ra của toàn bộ phiên sub-agent.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub total_output_tokens: u64,
+    /// Tổng token đọc từ cache.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub total_cache_tokens: u64,
+    /// Số token trong cửa sổ ngữ cảnh ở lượt gọi gần nhất.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub context_tokens: u64,
+    /// Tổng số bước thực tế của sub-agent (có thể lớn hơn `steps.len()`).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub total_steps: usize,
+    /// Mức độ suy nghĩ (`low`, `medium`, `high`, `xhigh`, `max`, `none`, `minimal`...), rỗng nếu mặc định/không rõ.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reasoning_effort: String,
+    /// Thời điểm bắt đầu thực tế của sub-agent (RFC 3339), dùng tính thời lượng không bị trôi khi >25 bước.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub started_at: String,
+    /// Tổng số dòng thêm ở các tệp sub-agent đã chỉnh sửa.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub files_added_lines: usize,
+    /// Tổng số dòng xóa ở các tệp sub-agent đã chỉnh sửa.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub files_removed_lines: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -651,6 +684,36 @@ pub struct GitPushRequest {
 pub struct GitPushResponse {
     pub ok: bool,
     pub message: String,
+    #[serde(default)]
+    pub output: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+fn default_stage_all() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommitCreateRequest {
+    pub project_path: String,
+    pub message: String,
+    #[serde(default = "default_stage_all")]
+    pub stage_all: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommitCreateResponse {
+    pub ok: bool,
+    pub message: String,
+    #[serde(default)]
+    pub commit_hash: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub committed_files: usize,
     #[serde(default)]
     pub output: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1554,6 +1617,128 @@ fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+/// Trạng thái stream trực tiếp của một sub-agent (đọc từ `active_streams` hoặc nhận qua `delegation:stream`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentLiveStateDto {
+    pub is_running: bool,
+    #[serde(default)]
+    pub active_step_type: String,
+    #[serde(default)]
+    pub streaming_text: String,
+    #[serde(default)]
+    pub thinking_text: String,
+    #[serde(default)]
+    pub thinking_tokens: u64,
+    #[serde(default)]
+    pub error: String,
+}
+
+/// Ngữ cảnh PM Plan gắn với một sub-agent (khi sub-agent thuộc kế hoạch phân rã PM).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentPmContextDto {
+    pub plan_id: String,
+    pub plan_task_id: String,
+    #[serde(default)]
+    pub plan_status: String,
+    #[serde(default)]
+    pub wave: u32,
+    #[serde(default)]
+    pub estimated_complexity: String,
+    #[serde(default)]
+    pub priority_rank: Option<u32>,
+    #[serde(default)]
+    pub scope_files: Vec<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub acceptance_criteria: Vec<String>,
+    #[serde(default)]
+    pub retries_used: u32,
+}
+
+/// Thông tin chi tiết đầy đủ cho widget `SubagentDetailSheet` (`GET /api/subagent/detail`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentDetailDto {
+    pub id: String,
+    #[serde(default)]
+    pub task_id: String,
+    #[serde(default)]
+    pub child_conversation_id: String,
+    #[serde(default)]
+    pub parent_id: String,
+    #[serde(default)]
+    pub root_conversation_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub target_repo: String,
+    pub status: String,
+    #[serde(default)]
+    pub is_delegated: bool,
+    #[serde(default)]
+    pub depth: u8,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub assigned_model: String,
+    #[serde(default)]
+    pub requested_model: String,
+    #[serde(default)]
+    pub executed_model: String,
+    #[serde(default)]
+    pub reasoning_effort: String,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub current_action_text: String,
+    #[serde(default)]
+    pub current_tool_name: String,
+    #[serde(default)]
+    pub started_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+    #[serde(default)]
+    pub total_input_tokens: u64,
+    #[serde(default)]
+    pub total_output_tokens: u64,
+    #[serde(default)]
+    pub total_cache_tokens: u64,
+    #[serde(default)]
+    pub context_tokens: u64,
+    #[serde(default)]
+    pub total_steps: usize,
+    #[serde(default)]
+    pub steps: Vec<AgentStep>,
+    #[serde(default)]
+    pub files_touched: Vec<FileTouchRecord>,
+    #[serde(default)]
+    pub fallback_attempts: u32,
+    #[serde(default)]
+    pub fallback_history: Vec<String>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub live: Option<SubagentLiveStateDto>,
+    #[serde(default)]
+    pub pm_context: Option<SubagentPmContextDto>,
+}
+
 // ---------------------------------------------------------------------------
 // Delegation / PM Mode DTOs
 // ---------------------------------------------------------------------------
@@ -1571,6 +1756,10 @@ pub struct DelegationModelRule {
     pub max_concurrent: u32,
     #[serde(default)]
     pub skip_when_quota_below_pct: Option<u8>,
+    /// Các độ khó wave mà model này được ưu tiên đảm nhận (`"small"`, `"medium"`, `"large"`).
+    /// Rỗng = áp dụng chung / fallback theo thứ tự Priority.
+    #[serde(default)]
+    pub complexities: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -1595,6 +1784,18 @@ fn default_max_concurrent_total() -> u32 {
 
 fn default_timeout_secs() -> u64 {
     600
+}
+
+fn default_max_task_retries() -> u32 {
+    2
+}
+
+fn default_decision_timeout_mins() -> u32 {
+    15
+}
+
+fn default_max_verify_rounds() -> u32 {
+    3
 }
 
 /// Cấu hình điều phối đa model & PM Mode trong Cài đặt.
@@ -1623,6 +1824,15 @@ pub struct DelegationSettings {
     /// Thời gian chờ mặc định cho một lượt giao việc (giây).
     #[serde(default = "default_timeout_secs")]
     pub default_timeout_secs: u64,
+    #[serde(default = "default_max_task_retries")]
+    pub max_task_retries: u32,
+    #[serde(default = "default_decision_timeout_mins")]
+    pub decision_timeout_mins: u32,
+    #[serde(default = "default_max_verify_rounds")]
+    pub max_verify_rounds: u32,
+    /// Ưu tiên model theo độ khó của task/wave (`"small"` | `"medium"` | `"large"` → model ID).
+    #[serde(default)]
+    pub complexity_models: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for DelegationSettings {
@@ -1636,6 +1846,10 @@ impl Default for DelegationSettings {
             auto_fallback_on_error: true,
             auto_approve_plan: false,
             default_timeout_secs: default_timeout_secs(),
+            max_task_retries: default_max_task_retries(),
+            decision_timeout_mins: default_decision_timeout_mins(),
+            max_verify_rounds: default_max_verify_rounds(),
+            complexity_models: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -1668,6 +1882,33 @@ pub struct DelegatedTaskDto {
     pub updated_at: String,
     #[serde(default)]
     pub files_modified: Vec<String>,
+}
+
+/// Sự kiện PM đã được ghi vào nhật ký của conversation cha.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PmEventDto {
+    pub seq: i64,
+    pub parent_conversation_id: String,
+    pub plan_id: String,
+    pub kind: String,
+    pub task_id: String,
+    pub created_at: String,
+    pub payload: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskReport {
+    pub status: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub files_changed: Vec<String>,
+    #[serde(default)]
+    pub checks: Vec<String>,
+    #[serde(default)]
+    pub issues: Vec<String>,
 }
 
 /// Trạng thái PM Mode + ngân sách sub-agent của một conversation.
@@ -1719,6 +1960,8 @@ pub struct DelegationStartRequest {
 pub struct DelegationReplyRequest {
     pub task_id: String,
     pub prompt: String,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1752,6 +1995,8 @@ pub struct PmPlanTaskInput {
     #[serde(default)]
     pub estimated_complexity: String,
 }
+
+pub type PmPlanSubmitTask = PmPlanTaskInput;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1793,7 +2038,7 @@ pub struct PmPlanTaskDto {
     pub acceptance_criteria: Vec<String>,
     #[serde(default)]
     pub estimated_complexity: String,
-    /// `planned` | `queued` | `running` | `completed` | `failed` | `cancelled`
+    /// `planned` | `queued` | `running` | `completed` | `failed` | `interrupted` | `cancelled` | `blocked` | `superseded` | `skipped`
     pub status: String,
     #[serde(default)]
     pub task_id: String,
@@ -1805,6 +2050,10 @@ pub struct PmPlanTaskDto {
     pub error: String,
     #[serde(default)]
     pub fallback_attempts: u32,
+    #[serde(default)]
+    pub retries_used: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(super) failure_kind: String,
     #[serde(default)]
     pub files_modified: Vec<String>,
 }
@@ -1822,13 +2071,17 @@ pub struct PmPlanDto {
     pub assumptions: Vec<String>,
     #[serde(default)]
     pub verification_steps: Vec<String>,
-    /// `pending_approval` | `approved` | `executing` | `completed` | `failed` | `rejected`
+    /// `pending_approval` | `approved` | `executing` | `verifying` | `needs_fix` | `completed` | `unresolved` | `rejected` | `cancelled`
     pub status: String,
     #[serde(default)]
     pub auto_approved: bool,
     #[serde(default)]
     pub reject_reason: String,
     pub tasks: Vec<PmPlanTaskDto>,
+    #[serde(default)]
+    pub verify_round: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) decision_deadline_at: Option<chrono::DateTime<chrono::Utc>>,
     pub created_at: String,
     pub updated_at: String,
 }

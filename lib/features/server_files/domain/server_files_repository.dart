@@ -25,6 +25,13 @@ abstract class ServerFilesRepository {
     required String projectPath,
   });
 
+  Future<GitCommitCreateResponse> commitGitChanges({
+    required String address,
+    required String projectPath,
+    required String message,
+    bool stageAll = true,
+  });
+
   String getFileDownloadUrl({
     required String address,
     required String remotePath,

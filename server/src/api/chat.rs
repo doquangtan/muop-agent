@@ -459,11 +459,28 @@ pub async fn handle_permission_mode_get(Query(q): Query<PermissionModeQuery>) ->
                 ),
             }
         }
-        _ => Json(json!({"ok": false, "error": "provider phải là claude hoặc agy"})),
+        // Quyền Codex đọc từ cấu hình Codex dùng chung (cũng là cấu hình của extension VS Code)
+        "codex" => match crate::chat::codex_permission_read().await {
+            Ok(full) => {
+                let mode = if full {
+                    crate::chat::CLAUDE_PERMISSION_FULL
+                } else {
+                    crate::chat::CLAUDE_PERMISSION_ASK
+                };
+                Json(
+                    json!({"ok": true, "provider": "codex", "mode": mode, "editable": true, "error": ""}),
+                )
+            }
+            Err(error) => Json(
+                json!({"ok": false, "provider": "codex", "mode": "", "editable": false, "error": error}),
+            ),
+        },
+        _ => Json(json!({"ok": false, "error": "provider phải là claude, agy hoặc codex"})),
     }
 }
 
 pub async fn handle_permission_mode_set(
+    State(state): State<AppState>,
     Json(req): Json<PermissionModeRequest>,
 ) -> impl IntoResponse {
     let full = match req.mode.trim() {
@@ -493,7 +510,17 @@ pub async fn handle_permission_mode_set(
             Ok(Err(error)) => Json(json!({"ok": false, "provider": "agy", "error": error})),
             Err(e) => Json(json!({"ok": false, "provider": "agy", "error": e.to_string()})),
         },
-        _ => Json(json!({"ok": false, "error": "provider phải là claude hoặc agy"})),
+        "codex" => match crate::chat::codex_permission_write(full).await {
+            Ok(()) => {
+                // Đổi sang toàn quyền thì duyệt luôn các yêu cầu đang treo của lượt Codex đang chạy
+                if full {
+                    crate::chat::allow_pending_codex_approvals(&state);
+                }
+                Json(json!({"ok": true, "provider": "codex", "mode": mode, "error": ""}))
+            }
+            Err(error) => Json(json!({"ok": false, "provider": "codex", "error": error})),
+        },
+        _ => Json(json!({"ok": false, "error": "provider phải là claude, agy hoặc codex"})),
     }
 }
 

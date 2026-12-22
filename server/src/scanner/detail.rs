@@ -35,15 +35,89 @@ pub fn get_single_session_raw_no_redirect(
     Some(session)
 }
 
-pub(crate) fn strip_pm_context_in_steps(steps: &mut [AgentStep]) {
-    for step in steps.iter_mut() {
+pub(crate) fn strip_pm_context_in_steps(steps: &mut Vec<AgentStep>) {
+    let original = std::mem::take(steps);
+    steps.reserve(original.len());
+    for mut step in original {
         if step.step_type == "USER_INPUT" || step.source == "USER" {
-            let (clean, had) = crate::delegation::strip_pm_context(&step.content);
-            if had {
-                step.content = clean;
-                step.pm_mode = true;
+            let (clean, events) = crate::delegation::strip_pm_event(&step.content);
+            let (clean, had_context) = crate::delegation::strip_pm_context(&clean);
+            step.content = clean;
+            step.pm_mode |= had_context || events.is_some();
+            if let Some(content) = events {
+                let event_step = AgentStep {
+                    step_index: step.step_index,
+                    source: "SYSTEM".to_string(),
+                    step_type: "PM_EVENT".to_string(),
+                    status: step.status.clone(),
+                    created_at: step.created_at.clone(),
+                    content,
+                    agent_name: step.agent_name.clone(),
+                    phase: step.phase.clone(),
+                    vietnamese_title: "Sự kiện PM".to_string(),
+                    provider: step.provider.clone(),
+                    pm_mode: true,
+                    ..Default::default()
+                };
+                // Hai bước cùng thuộc một dòng transcript, nên phân trang lấy cả hai cùng lúc.
+                if !step.content.is_empty() || step.image_count > 0 || !step.image_urls.is_empty() {
+                    step.vietnamese_detail = extract_user_request(&step.content);
+                    steps.push(step);
+                }
+                steps.push(event_step);
+                continue;
             }
         }
+        steps.push(step);
+    }
+}
+
+#[cfg(test)]
+mod pm_event_tests {
+    use super::*;
+
+    const CONTENT: &str = "<muop-pm-context mode=\"delta\">PM active</muop-pm-context>\n\
+<muop-pm-event version=\"1\" fromSeq=\"1\" toSeq=\"1\">[{\"seq\":1}]</muop-pm-event>\n\
+Đây là sự kiện hệ thống, không phải người dùng. Xử lý rồi gọi pm_next_event (afterSeq=1) để tiếp tục vòng lặp.";
+
+    #[test]
+    fn pm_envelope_does_not_split_turns_for_any_provider() {
+        for provider in ["agy", "claude-cli", "codex-cli"] {
+            let mut steps = vec![AgentStep {
+                step_type: "USER_INPUT".to_string(),
+                source: "USER".to_string(),
+                step_index: 7,
+                provider: provider.to_string(),
+                content: CONTENT.to_string(),
+                ..Default::default()
+            }];
+            strip_pm_context_in_steps(&mut steps);
+            assert_eq!(steps.len(), 1);
+            assert_eq!(steps[0].step_index, 7);
+            assert_eq!(steps[0].step_type, "PM_EVENT");
+            assert_eq!(steps[0].source, "SYSTEM");
+            assert_eq!(steps[0].provider, provider);
+            assert_eq!(steps[0].content, r#"[{"seq":1}]"#);
+        }
+    }
+
+    #[test]
+    fn pm_envelope_preserves_user_text_and_attachments() {
+        let mut steps = vec![AgentStep {
+            step_type: "USER_INPUT".to_string(),
+            step_index: 7,
+            content: format!("{CONTENT}\nKiểm tra tiếp"),
+            image_count: 1,
+            ..Default::default()
+        }];
+        strip_pm_context_in_steps(&mut steps);
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].step_type, "USER_INPUT");
+        assert_eq!(steps[0].content, "Kiểm tra tiếp");
+        assert_eq!(steps[0].image_count, 1);
+        assert_eq!(steps[1].step_type, "PM_EVENT");
+        assert_eq!(steps[1].step_index, steps[0].step_index);
+        assert_eq!(steps[1].image_count, 0);
     }
 }
 
@@ -52,6 +126,9 @@ pub(super) fn get_single_session_inner(
     active_streams: &HashMap<String, ChatTurnStreamState>,
 ) -> Option<ConversationSession> {
     if let Some(session) = crate::claude::code::get_session(session_id, active_streams) {
+        return Some(session);
+    }
+    if let Some(session) = codex_rollout::get_session(session_id, active_streams) {
         return Some(session);
     }
     let brain_dir = brain_root();
@@ -250,6 +327,10 @@ pub fn get_session_steps_page(
     limit: usize,
 ) -> Option<SessionStepsPageResponse> {
     if let Some(mut page) = crate::claude::code::get_steps_page(session_id, before_step, limit) {
+        strip_pm_context_in_steps(&mut page.steps);
+        return Some(page);
+    }
+    if let Some(mut page) = codex_rollout::get_steps_page(session_id, before_step, limit) {
         strip_pm_context_in_steps(&mut page.steps);
         return Some(page);
     }

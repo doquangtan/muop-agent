@@ -8,6 +8,8 @@ mod bridge;
 mod chat;
 mod claude;
 mod claude_auth;
+mod codex;
+mod codex_auth;
 mod delegation;
 mod docker;
 mod explore;
@@ -36,9 +38,11 @@ mod web;
 mod zalobot;
 
 use crate::chat::AppState;
+use crate::infra::isolation::{self, Step};
 use axum::http::header;
 use serde_json::json;
 use socketioxide::SocketIo;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use tokio::time::{interval, Duration};
 use tower_http::compression::{
@@ -51,6 +55,12 @@ use tower_http::cors::CorsLayer;
 const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 fn main() {
+    if isolation::is_isolated() {
+        if let Err(error) = isolation::validate() {
+            eprintln!("Không thể khởi động máy chủ cô lập: {error}");
+            std::process::exit(2);
+        }
+    }
     // MCP stdio của máy này: Claude CLI khởi chạy `muop-agent-server mcp`. Chạy trước khi có runtime tokio
     // và không ghi gì ra stdout ngoài khung JSON-RPC.
     if std::env::args().nth(1).as_deref() == Some("mcp") {
@@ -121,6 +131,24 @@ async fn serve() {
         )
         .init();
 
+    let isolated = isolation::is_isolated();
+    let steps = isolation::startup_steps(isolated);
+    let run_web = steps.contains(&Step::Web) || std::env::var_os("MUOP_WEB_PORT").is_some();
+    let port = scanner::listen_port();
+    if isolated {
+        let root = std::env::var_os("MUOP_ISOLATED_ROOT").unwrap_or_default();
+        let skipped = isolation::startup_steps(false)
+            .into_iter()
+            .filter(|step| !run_web || *step != Step::Web)
+            .map(Step::description)
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!(
+            "Máy chủ cô lập trên cổng {port}, thư mục gốc {}. Bỏ qua: {skipped}.",
+            std::path::Path::new(&root).display()
+        );
+    }
+
     // Socket.IO mặc định chỉ nhận 100KB mỗi gói; chat:send có thể mang nhiều ảnh base64
     let (io_layer, io) = SocketIo::builder()
         .max_payload(MAX_REQUEST_BODY_BYTES as u64)
@@ -128,20 +156,33 @@ async fn serve() {
     let app_state = AppState::new(io.clone());
     // Chuỗi conversation (bàn giao cũ): dựng từ local_handoffs nếu chưa có bảng conversation_threads
     chat::thread::backfill();
+    if isolated {
+        // Lọc PID trước khi lịch gửi lại, scanner hay API có thể truy cập trạng thái recovery.
+        let state = app_state.clone();
+        tokio::task::spawn_blocking(move || adopt_isolated_turns(&state))
+            .await
+            .expect("Không thể nhận lại lượt chat của máy chủ cô lập");
+    }
     chat::schedule::resume_all(&app_state);
     chat::retry::resume_all(&app_state);
     let screen_manager = app_state.screen.clone();
-    app_state.screen.init();
+    if steps.contains(&Step::ScreenInit) {
+        app_state.screen.init();
+    }
 
     socket::setup_socket_handlers(&io, app_state.clone());
 
     // Bridge tới máy A (nếu đã cấu hình): gửi lệnh và chuyển tiếp sự kiện của A
-    bridge::start(io.clone());
+    if steps.contains(&Step::Bridge) {
+        bridge::start(io.clone());
+    }
 
     // Lượt chat còn chạy từ trước khi server khởi động lại: đưa lại vào trạng thái stream
-    let adopt_state = app_state.clone();
-    let _ =
-        tokio::task::spawn_blocking(move || chat::recovery::adopt_live_turns(&adopt_state)).await;
+    if !isolated {
+        let adopt_state = app_state.clone();
+        let _ = tokio::task::spawn_blocking(move || chat::recovery::adopt_live_turns(&adopt_state))
+            .await;
+    }
 
     // Watcher ngầm theo dõi các session độc lập: mỗi loại thay đổi phát một event riêng
     //  - session:update  : đúng conversation có thay đổi
@@ -152,18 +193,22 @@ async fn serve() {
     tokio::spawn(session_watch::run(watcher_state));
 
     // Watcher quota: định kỳ hỏi daemon, chỉ phát `quotas:update` khi số liệu thực sự thay đổi
-    let quota_state = app_state.clone();
-    tokio::spawn(async move {
-        let mut ticker = interval(Duration::from_secs(15));
-        loop {
-            ticker.tick().await;
-            // Khử trùng theo khóa: nếu lần trước còn chạy (quota qua TUI có thể 30 giây) thì bỏ qua lần này
-            let st = quota_state.clone();
-            crate::infra::jobs::submit("quota-tick", move || {
-                let _ = st.broadcast_quotas_update(false);
-            });
-        }
-    });
+    if steps.contains(&Step::QuotaRefresh) {
+        let quota_state = app_state.clone();
+        tokio::spawn(async move {
+            let mut ticker = interval(Duration::from_secs(15));
+            loop {
+                ticker.tick().await;
+                // Ghi quota Claude/Codex khi đến hạn (chạy nền trên luồng riêng, không chặn nhịp này)
+                scanner::quota_refresh::tick(&quota_state);
+                // Khử trùng theo khóa: nếu lần trước còn chạy thì bỏ qua lần này. Đọc DB nên nhanh.
+                let st = quota_state.clone();
+                crate::infra::jobs::submit("quota-tick", move || {
+                    let _ = st.broadcast_quotas_update(false);
+                });
+            }
+        });
+    }
 
     // Watchdog: lượt agy kẹt vì hết quota (tiến trình không thoát) được dừng và gửi lại sau khi reset
     let stall_state = app_state.clone();
@@ -179,24 +224,26 @@ async fn serve() {
     });
 
     // Mount sót từ lần chạy trước được gỡ ở nền; watchdog gỡ mount không liên lạc được quá lâu
-    fsmount::cleanup_leftover_mounts();
-    fsmount::spawn_mount_watchdog();
+    if steps.contains(&Step::MountMaintenance) {
+        fsmount::cleanup_leftover_mounts();
+        fsmount::spawn_mount_watchdog();
 
-    // FUSE-T cài sau khi server chạy: khởi động lại server khi không có lượt chat nào đang chạy
-    let fuse_state = app_state.clone();
-    fsmount::spawn_fuse_reload_watch(move || {
-        let streams_idle = fuse_state
-            .active_streams
-            .lock()
-            .map(|m| m.is_empty())
-            .unwrap_or(false);
-        let pids_idle = fuse_state
-            .running_pids
-            .lock()
-            .map(|m| m.is_empty())
-            .unwrap_or(false);
-        streams_idle && pids_idle
-    });
+        // FUSE-T cài sau khi server chạy: khởi động lại server khi không có lượt chat nào đang chạy
+        let fuse_state = app_state.clone();
+        fsmount::spawn_fuse_reload_watch(move || {
+            let streams_idle = fuse_state
+                .active_streams
+                .lock()
+                .map(|m| m.is_empty())
+                .unwrap_or(false);
+            let pids_idle = fuse_state
+                .running_pids
+                .lock()
+                .map(|m| m.is_empty())
+                .unwrap_or(false);
+            streams_idle && pids_idle
+        });
+    }
 
     // Dọn phiên terminal SSH không được dùng quá lâu
     tokio::spawn(async {
@@ -232,38 +279,40 @@ async fn serve() {
             .and(NotForContentType::const_new("multipart/x-mixed-replace")),
     );
 
-    // 1. Router nội bộ CHỈ nhận lưu lượng đi vào từ Reverse Tunnel (`WSS + Yamux`):
-    //    - KHÔNG gắn `local_admin_router` (/api/proxy/*, /api/local-auth/devices*) -> Proxy không thể gọi dù bị hack!
-    //    - BẮT BUỘC qua `tunnel_ed25519_guard` (Lớp 4: Ed25519 + SHA256(body) + Nonce 120s)
-    let tunnel_guard_state = app_state.clone();
-    let tunnel_app = api::router()
-        .layer(compression_layer.clone())
-        .layer(io_layer.clone())
-        .layer(axum::middleware::from_fn(
-            move |req: axum::extract::Request, next: axum::middleware::Next| {
-                let st = tunnel_guard_state.clone();
-                async move { local_auth::verify::tunnel_ed25519_guard(st, req, next).await }
-            },
-        ))
-        .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
-        .with_state(app_state.clone());
+    if steps.contains(&Step::ReverseTunnel) {
+        // 1. Router nội bộ CHỈ nhận lưu lượng đi vào từ Reverse Tunnel (`WSS + Yamux`):
+        //    - KHÔNG gắn `local_admin_router` (/api/proxy/*, /api/local-auth/devices*) -> Proxy không thể gọi dù bị hack!
+        //    - BẮT BUỘC qua `tunnel_ed25519_guard` (Lớp 4: Ed25519 + SHA256(body) + Nonce 120s)
+        let tunnel_guard_state = app_state.clone();
+        let tunnel_app = api::router()
+            .layer(compression_layer.clone())
+            .layer(io_layer.clone())
+            .layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let st = tunnel_guard_state.clone();
+                    async move { local_auth::verify::tunnel_ed25519_guard(st, req, next).await }
+                },
+            ))
+            .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+            .with_state(app_state.clone());
 
-    let tunnel_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("Không mở được cổng nội bộ cho Reverse Tunnel");
-    let tunnel_internal_addr = tunnel_listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(
-            tunnel_listener,
-            tunnel_app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await;
-    });
-    proxy_tunnel::connector::spawn_tunnel_loop(
-        app_state.proxy_tunnel.clone(),
-        app_state.local_auth.clone(),
-        tunnel_internal_addr,
-    );
+        let tunnel_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Không mở được cổng nội bộ cho Reverse Tunnel");
+        let tunnel_internal_addr = tunnel_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                tunnel_listener,
+                tunnel_app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        proxy_tunnel::connector::spawn_tunnel_loop(
+            app_state.proxy_tunnel.clone(),
+            app_state.local_auth.clone(),
+            tunnel_internal_addr,
+        );
+    }
 
     // 2. Router cục bộ / LAN (đọc MUOP_BIND_ADDR; khi bind 127.0.0.1 hoặc MUOP_STRICT_LOCAL=1 sẽ chặn DNS Rebinding & Origin lạ)
     let mut local_app = api::router()
@@ -284,65 +333,80 @@ async fn serve() {
     let app = local_app
         // Ảnh đính kèm gửi dạng base64 trong JSON: mặc định của axum chỉ 2MB
         .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
-        .with_state(app_state);
+        .with_state(app_state.clone());
 
-    let port = scanner::listen_port();
     let bind_ip: std::net::IpAddr = std::env::var("MUOP_BIND_ADDR")
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
     let addr = SocketAddr::new(bind_ip, port);
 
-    let ips = scanner::detect_lan_ips();
     println!("==============================================================");
     println!("🦀 MƯỚP AGENT RUST SERVER (AXUM + SOCKET.IO v4)");
     println!("--------------------------------------------------------------");
     println!("📡 Đang lắng nghe trên cổng: {}:{}", bind_ip, port);
-    for ip in &ips {
-        println!("👉 Địa chỉ kết nối (LAN/VPN): {}:{}", ip, port);
+    if !isolated {
+        for ip in scanner::detect_lan_ips() {
+            println!("👉 Địa chỉ kết nối (LAN/VPN): {}:{}", ip, port);
+        }
     }
     println!("⚡ Socket.IO Realtime Events: session:update, sessions:list, meta:update, streams:update, chat:stream");
     println!("📂 File Server API: /api/files/list & /api/files/download");
-    println!("🌐 Bản web: cổng {}", web::web_port());
-    println!("🔔 System Tray: Biểu tượng khay hệ thống hiển thị logo Mướp Agent");
+    if run_web {
+        println!("🌐 Bản web: cổng {}", web::web_port());
+    }
+    if steps.contains(&Step::Tray) {
+        println!("🔔 System Tray: Biểu tượng khay hệ thống hiển thị logo Mướp Agent");
+    }
     println!("==============================================================");
 
-    // Khởi chạy biểu tượng System Tray nền (StatusNotifierItem)
-    crate::infra::tray::spawn_system_tray(screen_manager, local_otp);
-    // Biểu tượng menu bar trên macOS: do máy chủ khởi chạy (helper cạnh binary)
-    crate::infra::mac_tray::spawn_menu_bar();
+    if steps.contains(&Step::Tray) {
+        crate::infra::tray::spawn_system_tray(screen_manager, local_otp);
+        crate::infra::mac_tray::spawn_menu_bar();
+    }
 
     // Phiên Docker của lần chạy trước (ControlMaster còn sót) đã mất theo tiến trình cũ: dọn đi
-    crate::docker::sessions::cleanup_stale();
-    crate::processes::conn::cleanup_stale();
-    crate::sftp::cleanup_stale();
-    // Phiên SSH không giữ qua lần restart: dọn thư mục tạm (key, askpass) của lần chạy trước
-    let _ = crate::ssh::terminal::cleanup_stale();
+    if steps.contains(&Step::StaleSessions) {
+        crate::docker::sessions::cleanup_stale();
+        crate::processes::conn::cleanup_stale();
+        crate::sftp::cleanup_stale();
+        let _ = crate::ssh::terminal::cleanup_stale();
+    }
     crate::setup::ssh::ensure_local_host();
+    // Hàm này cũng gọi delegation::plan::reconcile_on_startup.
     crate::delegation::reconcile_on_startup();
 
     // Bản web (Flutter) ở cổng riêng, chạy nền: lỗi của nó không làm dừng máy chủ chính
-    tokio::spawn(web::serve(web::web_port(), web::web_root()));
+    if run_web {
+        tokio::spawn(web::serve(web::web_port(), web::web_root()));
+    }
 
     // Đăng ký MCP muop-agent vào Claude CLI (user scope) nếu chưa có hoặc đang trỏ tới binary cũ
-    let mcp_note = tokio::task::spawn_blocking(|| {
-        format!(
-            "{}; {}",
-            mcp::install::ensure_claude_registration(),
-            mcp::install::ensure_agy_registration()
-        )
-    });
-    tokio::spawn(async move {
-        if let Ok(note) = mcp_note.await {
-            tracing::info!("{note}");
-        }
-    });
+    if steps.contains(&Step::McpRegistration) {
+        let mcp_note = tokio::task::spawn_blocking(|| {
+            format!(
+                "{}; {}; {}",
+                mcp::install::ensure_claude_registration(),
+                mcp::install::ensure_agy_registration(),
+                mcp::install::ensure_codex_registration()
+            )
+        });
+        tokio::spawn(async move {
+            if let Ok(note) = mcp_note.await {
+                tracing::info!("{note}");
+            }
+        });
+    }
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
-        .expect("Không thể bind cổng 8787");
+        .unwrap_or_else(|error| panic!("Không thể mở cổng {addr}: {error}"));
+    delegation::wake::spawn_loop(app_state);
+    tokio::task::spawn_blocking(delegation::wake::kick_pending);
     // Đồng bộ danh sách lệnh slash của Telegram Bot ở nền sau khi máy chủ sẵn sàng
-    telegram::spawn_sync_commands();
+    if steps.contains(&Step::TelegramSync) {
+        telegram::spawn_sync_commands();
+    }
     let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -352,12 +416,74 @@ async fn serve() {
     tokio::select! {
         res = server => res.unwrap(),
         _ = shutdown_signal() => {
-            tracing::info!("🛑 Nhận tín hiệu dừng, đóng hub agy và thoát");
+            tracing::info!("🛑 Nhận tín hiệu dừng, máy chủ đang thoát");
         }
     }
-    let _ = tokio::task::spawn_blocking(agy_account::shutdown_hub).await;
+    if steps.contains(&Step::AgyBackground) {
+        let _ = tokio::task::spawn_blocking(agy_account::shutdown_hub).await;
+    }
     // Thoát ngay: không chờ runtime tokio dọn các tác vụ blocking còn treo (long-poll, tiến trình con)
     std::process::exit(0);
+}
+
+/// Recovery còn dò argv toàn hệ thống. Chỉ giữ lượt có đúng id, PID và thời điểm khởi chạy trong DB thử.
+fn adopt_isolated_turns(state: &AppState) {
+    let recorded = infra::store::list_running_turns()
+        .into_iter()
+        .map(|row| (row.conversation_id, (row.pid, row.start_ticks)))
+        .collect();
+    chat::recovery::adopt_live_turns(state);
+    retain_recorded_turns(state, &recorded);
+}
+
+fn retain_recorded_turns(state: &AppState, recorded: &HashMap<String, (u32, u64)>) {
+    let mut adopted = state.adopted_turns.lock().unwrap();
+    adopted.retain(|id, process| recorded.get(id) == Some(process));
+    state
+        .running_pids
+        .lock()
+        .unwrap()
+        .retain(|id, _| adopted.contains_key(id));
+    state
+        .active_streams
+        .lock()
+        .unwrap()
+        .retain(|id, _| adopted.contains_key(id));
+}
+
+#[cfg(test)]
+#[test]
+fn isolated_recovery_keeps_only_processes_recorded_in_its_database() {
+    let (_layer, io) = SocketIo::builder().build_layer();
+    let state = AppState::new(io);
+    for (id, pid, ticks) in [("local", 10, 1), ("foreign", 20, 2), ("reused", 30, 3)] {
+        state
+            .adopted_turns
+            .lock()
+            .unwrap()
+            .insert(id.into(), (pid, ticks));
+        state.running_pids.lock().unwrap().insert(id.into(), pid);
+        state
+            .active_streams
+            .lock()
+            .unwrap()
+            .insert(id.into(), Default::default());
+    }
+    let recorded = HashMap::from([("local".into(), (10, 1)), ("reused".into(), (30, 2))]);
+
+    retain_recorded_turns(&state, &recorded);
+
+    assert_eq!(
+        *state.adopted_turns.lock().unwrap(),
+        HashMap::from([("local".into(), (10, 1))])
+    );
+    assert_eq!(
+        *state.running_pids.lock().unwrap(),
+        HashMap::from([("local".into(), 10)])
+    );
+    let streams = state.active_streams.lock().unwrap();
+    assert_eq!(streams.len(), 1);
+    assert!(streams.contains_key("local"));
 }
 
 /// Chờ Ctrl+C hoặc SIGTERM (systemd, launchd gửi SIGTERM khi dừng dịch vụ)

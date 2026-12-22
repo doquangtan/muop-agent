@@ -1,7 +1,9 @@
 //! Lưu trữ trạng thái của app trong một cơ sở dữ liệu SQLite duy nhất,
 //! thay cho các file JSON/JSONL rời rạc.
 
-use crate::models::{ChatSendRequest, RetryConfigDto, RetryDecisionDto, ScheduledSendDto};
+use crate::models::{
+    ChatSendRequest, PmEventDto, RetryConfigDto, RetryDecisionDto, ScheduledSendDto,
+};
 use rusqlite::{params, Connection};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -16,6 +18,21 @@ fn legacy_agy_turn_models() -> PathBuf {
 }
 
 static DB: OnceLock<Option<Mutex<Connection>>> = OnceLock::new();
+
+const PM_EVENT_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS pm_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    parent_conversation_id TEXT NOT NULL,
+    plan_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pm_events_parent_seq ON pm_events (parent_conversation_id, seq);
+CREATE TABLE IF NOT EXISTS pm_event_cursor (
+    parent_conversation_id TEXT PRIMARY KEY,
+    acked_seq INTEGER NOT NULL
+);";
 
 fn db_path() -> PathBuf {
     super::paths::db_path()
@@ -107,6 +124,14 @@ fn open() -> Option<Connection> {
              byte_offset INTEGER NOT NULL,
              byte_len INTEGER NOT NULL,
              PRIMARY KEY (conversation_id, seq)
+         );
+         CREATE TABLE IF NOT EXISTS codex_transcript_lines (
+             conversation_id TEXT NOT NULL,
+             step_index INTEGER NOT NULL,
+             byte_offset INTEGER NOT NULL,
+             byte_len INTEGER NOT NULL,
+             model TEXT NOT NULL DEFAULT '',
+             PRIMARY KEY (conversation_id, step_index)
          );
          CREATE TABLE IF NOT EXISTS conversation_context (
              conversation_id TEXT PRIMARY KEY,
@@ -356,6 +381,7 @@ fn open() -> Option<Connection> {
              error TEXT NOT NULL DEFAULT '',
              fallback_attempts INTEGER NOT NULL DEFAULT 0,
              fallback_history_json TEXT NOT NULL DEFAULT '[]',
+             retries_used INTEGER NOT NULL DEFAULT 0,
              spawned_at TEXT NOT NULL,
              finished_at TEXT,
              updated_at TEXT NOT NULL
@@ -375,6 +401,7 @@ fn open() -> Option<Connection> {
          CREATE INDEX IF NOT EXISTS idx_pm_plans_root ON pm_plans (root_conversation_id, updated_at DESC);",
     )
     .ok()?;
+    conn.execute_batch(PM_EVENT_SCHEMA).ok()?;
     migrate_schema(&conn);
     import_legacy_agy_turn_models(&conn);
     seed_claude_context_limits(&conn);
@@ -386,6 +413,11 @@ fn open() -> Option<Connection> {
 /// Nâng cấp bảng đã tồn tại từ phiên bản cũ: `CREATE TABLE IF NOT EXISTS` không thêm cột mới vào bảng có sẵn.
 /// Thiếu bước này thì mọi truy vấn dùng cột mới đều lỗi âm thầm (đã gặp với bảng `hidden_*`).
 fn migrate_schema(conn: &Connection) {
+    add_missing_columns(
+        conn,
+        "delegated_tasks",
+        &[("retries_used", "INTEGER NOT NULL DEFAULT 0")],
+    );
     add_missing_columns(
         conn,
         "telegram_users",
@@ -992,6 +1024,93 @@ pub fn claude_line_rows(
     .unwrap_or_default()
 }
 
+/// Ghi kết quả đồng bộ một rollout Codex trong một transaction: metadata, trạng thái và các dòng chỉ mục mới.
+/// Mỗi dòng là (step_index, offset, độ dài, model). `reset`: xóa chỉ mục cũ trước.
+pub fn codex_sync_write(
+    conversation_id: &str,
+    fingerprint: &str,
+    meta_json: &str,
+    state_json: &str,
+    rows: &[(i64, i64, i64, String)],
+    reset: bool,
+) -> bool {
+    with_db(|c| {
+        let tx = c.unchecked_transaction().ok()?;
+        let now = chrono::Utc::now().to_rfc3339();
+        if reset {
+            tx.execute(
+                "DELETE FROM codex_transcript_lines WHERE conversation_id = ?1",
+                params![conversation_id],
+            )
+            .ok()?;
+        }
+        for (step_index, offset, len, model) in rows {
+            tx.execute(
+                "INSERT OR REPLACE INTO codex_transcript_lines
+                     (conversation_id, step_index, byte_offset, byte_len, model)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![conversation_id, step_index, offset, len, model],
+            )
+            .ok()?;
+        }
+        tx.execute(
+            "INSERT INTO transcript_meta (kind, conversation_id, fingerprint, meta_json, updated_at)
+             VALUES ('codex', ?1, ?2, ?3, ?4)
+             ON CONFLICT(kind, conversation_id) DO UPDATE SET
+                 fingerprint = excluded.fingerprint,
+                 meta_json = excluded.meta_json,
+                 updated_at = excluded.updated_at",
+            params![conversation_id, fingerprint, meta_json, now],
+        )
+        .ok()?;
+        tx.execute(
+            "INSERT INTO transcript_state (kind, conversation_id, state_json) VALUES ('codex', ?1, ?2)
+             ON CONFLICT(kind, conversation_id) DO UPDATE SET state_json = excluded.state_json",
+            params![conversation_id, state_json],
+        )
+        .ok()?;
+        tx.commit().ok()?;
+        Some(())
+    })
+    .is_some()
+}
+
+/// Các dòng chỉ mục Codex có step_index < `before` (nếu có), lấy `limit` dòng cuối, theo thứ tự tăng dần
+pub fn codex_line_rows(
+    conversation_id: &str,
+    before: Option<i64>,
+    limit: usize,
+) -> Vec<(i64, i64, i64, String)> {
+    with_db(|c| {
+        let mut stmt = c
+            .prepare(
+                "SELECT step_index, byte_offset, byte_len, model FROM (
+                     SELECT step_index, byte_offset, byte_len, model FROM codex_transcript_lines
+                     WHERE conversation_id = ?1 AND step_index < ?2
+                     ORDER BY step_index DESC LIMIT ?3
+                 ) ORDER BY step_index ASC",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map(
+                params![conversation_id, before.unwrap_or(i64::MAX), limit as i64],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .ok()?
+            .filter_map(Result::ok)
+            .collect();
+        Some(rows)
+    })
+    .unwrap_or_default()
+}
+
 /// Xóa metadata, trạng thái và chỉ mục của các conversation không còn trên đĩa. Trả về số conversation đã xóa.
 pub fn transcript_meta_prune(kind: &str, keep: &std::collections::HashSet<String>) -> usize {
     with_db(|c| {
@@ -1023,6 +1142,12 @@ pub fn transcript_meta_prune(kind: &str, keep: &std::collections::HashSet<String
             if kind == "claude" {
                 let _ = c.execute(
                     "DELETE FROM claude_transcript_lines WHERE conversation_id = ?1",
+                    params![id],
+                );
+            }
+            if kind == "codex" {
+                let _ = c.execute(
+                    "DELETE FROM codex_transcript_lines WHERE conversation_id = ?1",
                     params![id],
                 );
             }
@@ -3634,6 +3759,7 @@ pub struct DelegatedTaskRow {
     pub error: String,
     pub fallback_attempts: u32,
     pub fallback_history_json: String,
+    pub retries_used: u32,
     pub spawned_at: String,
     pub finished_at: Option<String>,
     pub updated_at: String,
@@ -3663,13 +3789,14 @@ fn map_delegated_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DelegatedTa
         spawned_at: r.get(19)?,
         finished_at: r.get(20)?,
         updated_at: r.get(21)?,
+        retries_used: r.get(22)?,
     })
 }
 
 const DELEGATED_TASK_SELECT: &str = "SELECT task_id, root_conversation_id, parent_conversation_id,
     parent_member_source, parent_step_index, depth, child_conversation_id, child_provider,
     requested_model, assigned_model, title, role, prompt_brief, project_path, status,
-    summary, error, fallback_attempts, fallback_history_json, spawned_at, finished_at, updated_at
+    summary, error, fallback_attempts, fallback_history_json, spawned_at, finished_at, updated_at, retries_used
     FROM delegated_tasks";
 
 pub fn delegation_settings() -> crate::models::DelegationSettings {
@@ -3748,9 +3875,12 @@ pub fn save_pm_context_snapshot(
 }
 
 pub fn insert_delegated_task(row: &DelegatedTaskRow) -> bool {
-    with_db(|c| {
-        c.execute(
-            "INSERT OR REPLACE INTO delegated_tasks (
+    with_db(|c| insert_delegated_task_on(c, row).ok()).is_some()
+}
+
+fn insert_delegated_task_on(c: &Connection, row: &DelegatedTaskRow) -> rusqlite::Result<()> {
+    c.execute(
+            "INSERT INTO delegated_tasks (
                 task_id, root_conversation_id, parent_conversation_id,
                 parent_member_source, parent_step_index, depth, child_conversation_id,
                 child_provider, requested_model, assigned_model, title, role,
@@ -3782,9 +3912,7 @@ pub fn insert_delegated_task(row: &DelegatedTaskRow) -> bool {
                 row.updated_at,
             ],
         )
-        .ok()
-    })
-    .is_some()
+        .map(|_| ())
 }
 
 pub fn delegated_task_by_id(task_id: &str) -> Option<DelegatedTaskRow> {
@@ -3862,19 +3990,6 @@ pub fn count_delegated_running_by_model(model: &str) -> u32 {
     .max(0) as u32
 }
 
-pub fn count_delegated_by_root(root_id: &str) -> u32 {
-    with_db(|c| {
-        c.query_row(
-            "SELECT COUNT(*) FROM delegated_tasks WHERE root_conversation_id = ?1",
-            params![root_id],
-            |r| r.get::<_, i64>(0),
-        )
-        .ok()
-    })
-    .unwrap_or(0)
-    .max(0) as u32
-}
-
 pub fn count_delegated_running_by_root(root_id: &str) -> u32 {
     with_db(|c| {
         c.query_row(
@@ -3900,7 +4015,7 @@ pub fn update_delegated_task_status(
         c.execute(
             "UPDATE delegated_tasks
              SET status = ?2, summary = ?3, error = ?4, finished_at = ?5, updated_at = ?6
-             WHERE task_id = ?1",
+             WHERE task_id = ?1 AND (?2 <> 'cancelled' OR status NOT IN ('cancelled', 'skipped', 'superseded'))",
             params![task_id, status, summary, error, finished_at, now],
         )
         .ok()
@@ -3908,8 +4023,78 @@ pub fn update_delegated_task_status(
     .is_some_and(|n| n == 1)
 }
 
+pub fn resume_delegated_task(row: &DelegatedTaskRow, model: &str) -> bool {
+    with_db(|c| {
+        c.execute(
+            "UPDATE delegated_tasks
+             SET status = 'running', assigned_model = ?2, retries_used = retries_used + 1,
+                 error = '', finished_at = NULL, updated_at = ?3
+             WHERE task_id = ?1 AND status = ?4 AND retries_used = ?5",
+            params![
+                row.task_id,
+                model,
+                chrono::Utc::now().to_rfc3339(),
+                row.status,
+                row.retries_used
+            ],
+        )
+        .ok()
+    })
+    .is_some_and(|n| n == 1)
+}
+
+pub fn rollback_delegated_reply(row: &DelegatedTaskRow) {
+    let _ = with_db(|c| {
+        c.execute(
+            "UPDATE delegated_tasks
+             SET status = ?2, assigned_model = ?3, retries_used = ?4, error = ?5,
+                 finished_at = ?6, updated_at = ?7
+             WHERE task_id = ?1 AND status = 'running' AND retries_used = ?4 + 1",
+            params![
+                row.task_id,
+                row.status,
+                row.assigned_model,
+                row.retries_used,
+                row.error,
+                row.finished_at,
+                chrono::Utc::now().to_rfc3339(),
+            ],
+        )
+        .ok()
+    });
+}
+
+pub fn finish_active_delegated_task(
+    row: &DelegatedTaskRow,
+    status: &str,
+    summary: &str,
+    error: &str,
+    finished_at: &str,
+) -> bool {
+    with_db(|c| {
+        c.execute(
+            "UPDATE delegated_tasks
+             SET status = ?3, summary = ?4, error = ?5, finished_at = ?6, updated_at = ?6
+             WHERE task_id = ?1 AND child_conversation_id = ?2 AND status IN ('queued', 'running')
+               AND retries_used = ?7 AND fallback_attempts = ?8",
+            params![
+                row.task_id,
+                row.child_conversation_id,
+                status,
+                summary,
+                error,
+                finished_at,
+                row.retries_used,
+                row.fallback_attempts,
+            ],
+        )
+        .ok()
+    })
+    .is_some_and(|n| n == 1)
+}
+
 pub fn update_delegated_task_fallback(
-    task_id: &str,
+    row: &DelegatedTaskRow,
     new_child_id: &str,
     new_provider: &str,
     new_model: &str,
@@ -3929,15 +4114,19 @@ pub fn update_delegated_task_fallback(
                  error = '',
                  finished_at = NULL,
                  updated_at = ?7
-             WHERE task_id = ?1",
+             WHERE task_id = ?1 AND status IN ('queued', 'running') AND fallback_attempts = ?8
+               AND retries_used = ?9 AND child_conversation_id = ?10",
             params![
-                task_id,
+                row.task_id,
                 new_child_id,
                 new_provider,
                 new_model,
                 fallback_attempts as i64,
                 fallback_history_json,
-                now
+                now,
+                row.fallback_attempts,
+                row.retries_used,
+                row.child_conversation_id,
             ],
         )
         .ok()
@@ -3945,62 +4134,113 @@ pub fn update_delegated_task_fallback(
     .is_some_and(|n| n == 1)
 }
 
-pub fn mark_running_delegated_tasks_interrupted() -> usize {
+pub const DELEGATED_TASK_RESTART_ERROR: &str = "Máy chủ khởi động lại khi sub-agent đang chạy";
+
+#[cfg(test)]
+thread_local! {
+    static PM_RECOVERY_ROOT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_pm_recovery_root(root: &str, reconcile: impl FnOnce()) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PM_RECOVERY_ROOT.set(None);
+        }
+    }
+    assert!(PM_RECOVERY_ROOT.replace(Some(root.to_owned())).is_none());
+    let _reset = Reset;
+    reconcile();
+}
+
+fn pm_recovery_root() -> Option<String> {
+    #[cfg(test)]
+    return PM_RECOVERY_ROOT.with(|root| root.borrow().clone());
+    #[cfg(not(test))]
+    None
+}
+
+pub fn mark_running_delegated_tasks_interrupted() -> Vec<DelegatedTaskRow> {
     let now = chrono::Utc::now().to_rfc3339();
+    let root = pm_recovery_root();
     with_db(|c| {
-        c.execute(
+        let tx = c.unchecked_transaction().ok()?;
+        let rows = {
+            let mut stmt = tx
+                .prepare(&format!(
+                    "{DELEGATED_TASK_SELECT} WHERE status IN ('queued', 'running')
+                     AND (?1 IS NULL OR root_conversation_id = ?1)"
+                ))
+                .ok()?;
+            let mapped = stmt.query_map([&root], map_delegated_task_row).ok()?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>().ok()?
+        };
+        tx.execute(
             "UPDATE delegated_tasks
              SET status = 'interrupted',
-                 error = 'Máy chủ khởi động lại khi sub-agent đang chạy',
+                 error = ?2,
                  finished_at = ?1,
                  updated_at = ?1
-             WHERE status IN ('queued', 'running')",
-            params![now],
+             WHERE status IN ('queued', 'running') AND (?3 IS NULL OR root_conversation_id = ?3)",
+            params![now, DELEGATED_TASK_RESTART_ERROR, root],
         )
-        .ok()
-    })
-    .unwrap_or(0)
-}
-
-pub fn delete_delegated_tasks_for_root(root_id: &str) -> Vec<String> {
-    let rows = delegated_tasks_by_root(root_id);
-    let children: Vec<String> = rows.into_iter().map(|r| r.child_conversation_id).collect();
-    let _ = with_db(|c| {
-        c.execute(
-            "DELETE FROM delegated_tasks WHERE root_conversation_id = ?1",
-            params![root_id],
-        )
-        .ok()
-    });
-    children
-}
-
-pub fn running_delegated_child_ids_for_root(root_id: &str) -> Vec<String> {
-    with_db(|c| {
-        let mut stmt = c
-            .prepare(
-                "SELECT child_conversation_id FROM delegated_tasks
-                 WHERE root_conversation_id = ?1 AND status IN ('queued', 'running')",
-            )
-            .ok()?;
-        let rows = stmt
-            .query_map(params![root_id], |r| r.get::<_, String>(0))
-            .ok()?;
-        Some(rows.filter_map(Result::ok).collect())
+        .ok()?;
+        tx.commit().ok()?;
+        Some(rows)
     })
     .unwrap_or_default()
+}
+
+/// Xóa cùng lúc cả cây task và dữ liệu PM để không mất liên kết tới các parent
+/// con nếu một thao tác trong giao dịch thất bại.
+pub fn delete_pm_data_for_root(root_id: &str, parent_ids: &[String]) -> bool {
+    with_db(|c| {
+        let tx = c.unchecked_transaction().ok()?;
+        for sql in [
+            "DELETE FROM pm_events WHERE parent_conversation_id = ?1",
+            "DELETE FROM pm_event_cursor WHERE parent_conversation_id = ?1",
+            "DELETE FROM conversation_pm_state WHERE conversation_id = ?1",
+        ] {
+            let mut stmt = tx.prepare(sql).ok()?;
+            stmt.execute([root_id]).ok()?;
+            for parent in parent_ids {
+                stmt.execute([parent]).ok()?;
+            }
+        }
+        tx.execute(
+            "DELETE FROM pm_plans WHERE root_conversation_id = ?1",
+            [root_id],
+        )
+        .ok()?;
+        tx.execute(
+            "DELETE FROM delegated_tasks WHERE root_conversation_id = ?1",
+            [root_id],
+        )
+        .ok()?;
+        tx.commit().ok()
+    })
+    .is_some()
 }
 
 // ---------------------------------------------------------------------------
 // PM Decomposition Plans persistence
 // ---------------------------------------------------------------------------
 
-pub fn upsert_pm_plan(plan: &crate::models::PmPlanDto) -> bool {
+pub fn upsert_pm_plan(
+    plan: &crate::models::PmPlanDto,
+    new_worker: Option<&DelegatedTaskRow>,
+    resolved_workers: &[&str],
+) -> bool {
     let Ok(raw) = serde_json::to_string(plan) else {
         return false;
     };
     with_db(|c| {
-        c.execute(
+        let tx = c.unchecked_transaction().ok()?;
+        if let Some(row) = new_worker {
+            insert_delegated_task_on(&tx, row).ok()?;
+        }
+        tx.execute(
             "INSERT INTO pm_plans (plan_id, root_conversation_id, parent_conversation_id, status, plan_json, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(plan_id) DO UPDATE SET
@@ -4017,7 +4257,15 @@ pub fn upsert_pm_plan(plan: &crate::models::PmPlanDto) -> bool {
                 plan.updated_at
             ],
         )
-        .ok()
+        .ok()?;
+        for task in plan.tasks.iter().filter(|task| resolved_workers.contains(&task.task_id.as_str())) {
+            tx.execute(
+                "UPDATE delegated_tasks SET status = ?2, error = ?3,
+                     finished_at = ?4, updated_at = ?4 WHERE task_id = ?1",
+                params![task.task_id, task.status, task.error, plan.updated_at],
+            ).ok()?;
+        }
+        tx.commit().ok()
     })
     .is_some()
 }
@@ -4067,10 +4315,11 @@ pub fn active_pm_plans() -> Vec<crate::models::PmPlanDto> {
     with_db(|c| {
         let mut stmt = c
             .prepare(
-                "SELECT plan_json FROM pm_plans WHERE status IN ('approved', 'executing') ORDER BY updated_at DESC",
+                "SELECT plan_json FROM pm_plans WHERE status IN ('approved', 'executing', 'verifying', 'needs_fix')
+                 AND (?1 IS NULL OR root_conversation_id = ?1) ORDER BY updated_at DESC",
             )
             .ok()?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).ok()?;
+        let rows = stmt.query_map([pm_recovery_root()], |r| r.get::<_, String>(0)).ok()?;
         Some(
             rows.filter_map(Result::ok)
                 .filter_map(|raw| serde_json::from_str(&raw).ok())
@@ -4078,4 +4327,239 @@ pub fn active_pm_plans() -> Vec<crate::models::PmPlanDto> {
         )
     })
     .unwrap_or_default()
+}
+
+pub fn pm_event_append(
+    parent: &str,
+    plan_id: &str,
+    kind: &str,
+    task_id: &str,
+    payload: Value,
+) -> Option<PmEventDto> {
+    if !payload.is_object()
+        || !matches!(
+            kind,
+            "plan_approved"
+                | "plan_rejected"
+                | "task_started"
+                | "task_completed"
+                | "task_failed"
+                | "task_blocked"
+                | "task_fallback"
+                | "task_cancelled"
+                | "task_superseded"
+                | "task_skipped"
+                | "decision_required"
+                | "verify_requested"
+                | "plan_closed"
+        )
+    {
+        return None;
+    }
+    let mut event = PmEventDto {
+        seq: 0,
+        parent_conversation_id: parent.to_string(),
+        plan_id: plan_id.to_string(),
+        kind: kind.to_string(),
+        task_id: task_id.to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+        payload,
+    };
+    event.seq = with_db(|c| insert_pm_event(c, &event).ok())?;
+    Some(event)
+}
+
+fn insert_pm_event(c: &Connection, event: &PmEventDto) -> rusqlite::Result<i64> {
+    let tx = c.unchecked_transaction()?;
+    tx.execute(
+        "INSERT INTO pm_events (parent_conversation_id, plan_id, kind, task_id, payload_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![event.parent_conversation_id, event.plan_id, event.kind, event.task_id,
+            event.payload.to_string(), event.created_at],
+    )?;
+    let seq = tx.last_insert_rowid();
+    if seq <= read_pm_event_cursor(&tx, &event.parent_conversation_id)? {
+        prune_pm_events(&tx, &event.parent_conversation_id)?;
+    }
+    tx.commit()?;
+    Ok(seq)
+}
+
+pub fn pm_events_after(parent: &str, after_seq: i64, limit: usize) -> Vec<PmEventDto> {
+    with_db(|c| read_pm_events(c, parent, after_seq, limit).ok()).unwrap_or_default()
+}
+
+fn read_pm_events(
+    c: &Connection,
+    parent: &str,
+    after_seq: i64,
+    limit: usize,
+) -> rusqlite::Result<Vec<PmEventDto>> {
+    let mut stmt = c.prepare(
+        "SELECT seq, parent_conversation_id, plan_id, kind, task_id, created_at, payload_json
+         FROM pm_events WHERE parent_conversation_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+    )?;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let rows = stmt.query_map(params![parent, after_seq, limit], |r| {
+        let raw: String = r.get(6)?;
+        let payload = serde_json::from_str(&raw).map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(err))
+        })?;
+        Ok(PmEventDto {
+            seq: r.get(0)?,
+            parent_conversation_id: r.get(1)?,
+            plan_id: r.get(2)?,
+            kind: r.get(3)?,
+            task_id: r.get(4)?,
+            created_at: r.get(5)?,
+            payload,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn pm_event_ack(parent: &str, seq: i64) -> bool {
+    with_db(|c| ack_pm_event(c, parent, seq).ok()).is_some()
+}
+
+fn ack_pm_event(c: &Connection, parent: &str, seq: i64) -> rusqlite::Result<()> {
+    let tx = c.unchecked_transaction()?;
+    tx.execute(
+        "INSERT INTO pm_event_cursor (parent_conversation_id, acked_seq) VALUES (?1, ?2)
+         ON CONFLICT(parent_conversation_id) DO UPDATE
+         SET acked_seq = MAX(acked_seq, excluded.acked_seq)",
+        params![parent, seq.max(0)],
+    )?;
+    prune_pm_events(&tx, parent)?;
+    tx.commit()
+}
+
+fn prune_pm_events(c: &Connection, parent: &str) -> rusqlite::Result<()> {
+    c.execute(
+        "DELETE FROM pm_events WHERE parent_conversation_id = ?1 AND seq < (
+           SELECT seq FROM pm_events WHERE parent_conversation_id = ?1
+             AND seq <= (SELECT acked_seq FROM pm_event_cursor WHERE parent_conversation_id = ?1)
+           ORDER BY seq DESC LIMIT 1 OFFSET 499
+         )",
+        params![parent],
+    )?;
+    Ok(())
+}
+
+pub fn pm_event_cursor(parent: &str) -> i64 {
+    with_db(|c| read_pm_event_cursor(c, parent).ok()).unwrap_or(0)
+}
+
+fn read_pm_event_cursor(c: &Connection, parent: &str) -> rusqlite::Result<i64> {
+    c.query_row(
+        "SELECT COALESCE((SELECT acked_seq FROM pm_event_cursor WHERE parent_conversation_id = ?1), 0)",
+        params![parent],
+        |r| r.get(0),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn pm_journal_from_reopened_db(parent: &str) -> (i64, Vec<PmEventDto>) {
+    let path = with_db(|c| c.path().map(str::to_owned)).expect("SQLite test path");
+    let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("reopen SQLite test database");
+    (
+        read_pm_event_cursor(&c, parent).unwrap(),
+        read_pm_events(&c, parent, 0, usize::MAX).unwrap(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn cleanup_pm_recovery_test(root: &str, children: &[String]) {
+    with_db(|c| {
+        let tx = c.unchecked_transaction().ok()?;
+        for child in children {
+            tx.execute(
+                "DELETE FROM running_turns WHERE conversation_id = ?1",
+                [child],
+            )
+            .ok()?;
+        }
+        for statement in [
+            "DELETE FROM delegated_tasks WHERE root_conversation_id = ?1",
+            "DELETE FROM pm_plans WHERE root_conversation_id = ?1",
+        ] {
+            tx.execute(statement, [root]).ok()?;
+        }
+        for statement in [
+            "DELETE FROM pm_events WHERE parent_conversation_id = ?1",
+            "DELETE FROM pm_event_cursor WHERE parent_conversation_id = ?1",
+            "DELETE FROM conversation_pm_state WHERE conversation_id = ?1",
+        ] {
+            for parent in std::iter::once(root).chain(children.iter().map(String::as_str)) {
+                tx.execute(statement, [parent]).ok()?;
+            }
+        }
+        tx.commit().ok()
+    })
+    .expect("clean up PM recovery fixture");
+}
+
+#[cfg(test)]
+mod pm_event_tests {
+    use super::*;
+
+    fn append(c: &Connection, parent: &str) -> i64 {
+        insert_pm_event(
+            c,
+            &PmEventDto {
+                seq: 0,
+                parent_conversation_id: parent.to_string(),
+                plan_id: "plan".to_string(),
+                kind: "task_completed".to_string(),
+                task_id: "task".to_string(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+                payload: serde_json::json!({"planTaskId": "T1"}),
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn events_are_ordered_and_scoped_to_parent() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(PM_EVENT_SCHEMA).unwrap();
+        let first = append(&c, "parent-a");
+        let other = append(&c, "parent-b");
+        let second = append(&c, "parent-a");
+        assert!(first < other && other < second);
+        let events = read_pm_events(&c, "parent-a", 0, 2).unwrap();
+        assert_eq!(
+            events.iter().map(|event| event.seq).collect::<Vec<_>>(),
+            [first, second]
+        );
+        let event = &read_pm_events(&c, "parent-a", first, 1).unwrap()[0];
+        let json = serde_json::to_value(event).unwrap();
+        assert_eq!(json["seq"], second);
+        assert_eq!(json["parentConversationId"], "parent-a");
+        assert_eq!(json["planId"], "plan");
+        assert_eq!(json["taskId"], "task");
+        assert_eq!(json["payload"]["planTaskId"], "T1");
+        assert!(chrono::DateTime::parse_from_rfc3339(&event.created_at).is_ok());
+    }
+
+    #[test]
+    fn ack_only_advances_and_retains_latest_500_acknowledged_events() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(PM_EVENT_SCHEMA).unwrap();
+        assert_eq!(read_pm_event_cursor(&c, "parent-a").unwrap(), 0);
+        let other = append(&c, "parent-b");
+        let acked: Vec<_> = (0..505).map(|_| append(&c, "parent-a")).collect();
+        let latest_acked = acked[504];
+        let unacked = append(&c, "parent-a");
+        ack_pm_event(&c, "parent-a", latest_acked).unwrap();
+        ack_pm_event(&c, "parent-a", acked[10]).unwrap();
+        assert_eq!(read_pm_event_cursor(&c, "parent-a").unwrap(), latest_acked);
+        let events = read_pm_events(&c, "parent-a", 0, 600).unwrap();
+        assert_eq!(events.len(), 501);
+        assert_eq!(events[0].seq, acked[5]);
+        assert_eq!(events[500].seq, unacked);
+        assert_eq!(read_pm_events(&c, "parent-b", 0, 1).unwrap()[0].seq, other);
+        assert_eq!(read_pm_event_cursor(&c, "parent-b").unwrap(), 0);
+    }
 }

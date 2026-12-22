@@ -16,6 +16,9 @@ pub(super) struct SpawnedAgent {
     /// Thời điểm dòng transcript chứa lần gọi (RFC 3339), dùng để gắn lane vào đúng lượt
     #[serde(default)]
     pub(super) created_at: String,
+    /// Model yêu cầu khi gọi tool `Agent`/`Task` (nếu có)
+    #[serde(default)]
+    pub(super) model: String,
 }
 
 /// Parse một file session thành `ConversationSession` (tối đa `TAIL_STEPS` bước cuối, có lanes) trong bộ nhớ,

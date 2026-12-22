@@ -85,6 +85,8 @@ class ProjectWorkspace {
     this.isMount = false,
     this.mountLive = false,
     this.pinned = false,
+    this.totalInputTokens = 0,
+    this.totalOutputTokens = 0,
   });
 
   final String id;
@@ -106,6 +108,12 @@ class ProjectWorkspace {
   /// Project được ghim lên đầu danh sách sidebar (lưu ở máy chủ, xem `/api/project/pin`)
   final bool pinned;
 
+  /// Tổng input token của toàn bộ các phiên thuộc dự án
+  final int totalInputTokens;
+
+  /// Tổng output token của toàn bộ các phiên thuộc dự án
+  final int totalOutputTokens;
+
   ProjectWorkspace copyWith({
     String? id,
     String? name,
@@ -119,6 +127,8 @@ class ProjectWorkspace {
     bool? isMount,
     bool? mountLive,
     bool? pinned,
+    int? totalInputTokens,
+    int? totalOutputTokens,
   }) {
     return ProjectWorkspace(
       id: id ?? this.id,
@@ -133,6 +143,8 @@ class ProjectWorkspace {
       isMount: isMount ?? this.isMount,
       mountLive: mountLive ?? this.mountLive,
       pinned: pinned ?? this.pinned,
+      totalInputTokens: totalInputTokens ?? this.totalInputTokens,
+      totalOutputTokens: totalOutputTokens ?? this.totalOutputTokens,
     );
   }
 
@@ -149,6 +161,8 @@ class ProjectWorkspace {
         'isMount': isMount,
         'mountLive': mountLive,
         'pinned': pinned,
+        'totalInputTokens': totalInputTokens,
+        'totalOutputTokens': totalOutputTokens,
       };
 
   factory ProjectWorkspace.fromJson(Map<String, dynamic> json) {
@@ -175,6 +189,8 @@ class ProjectWorkspace {
       isMount: json['isMount'] == true,
       mountLive: json['mountLive'] == true,
       pinned: json['pinned'] == true,
+      totalInputTokens: (json['totalInputTokens'] as num?)?.toInt() ?? 0,
+      totalOutputTokens: (json['totalOutputTokens'] as num?)?.toInt() ?? 0,
       sessionCount: (json['sessionCount'] as num?)?.toInt() ?? 0,
       runningCount: (json['runningCount'] as num?)?.toInt() ?? 0,
       lastActiveAt: json['lastActiveAt'] != null

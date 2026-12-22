@@ -79,7 +79,7 @@ extension _CanvasExtPmPlans on _ChatCanvasViewState {
     }
     if (sid.isNotEmpty) {
       for (final plan in _pmPlansOfTurn(turn)) {
-        if (!(plan.isPendingApproval || plan.isExecuting)) continue;
+        if (!plan.isActive) continue;
         banners.add(
           Padding(
             key: ValueKey('pm-plan-banner-${plan.planId}'),
@@ -107,7 +107,9 @@ extension _CanvasExtPmPlans on _ChatCanvasViewState {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final accent = switch (plan.status) {
       'completed' => context.status.success,
-      'failed' => colorScheme.error,
+      'needs_fix' => context.status.warning,
+      'failed' || 'unresolved' => colorScheme.error,
+      'cancelled' || 'rejected' => colorScheme.outline,
       _ => colorScheme.primary,
     };
     return InkWell(

@@ -159,20 +159,146 @@ class ServerFileReadResponse {
   }
 }
 
+/// Một tệp đang thay đổi trong Git working tree / index (so với HEAD)
+class GitFileChange {
+  const GitFileChange({
+    required this.path,
+    required this.relativePath,
+    required this.status,
+    this.staged = false,
+    this.unstaged = true,
+    this.addedLines = 0,
+    this.removedLines = 0,
+    this.isBinary = false,
+  });
+
+  final String path;
+  final String relativePath;
+
+  /// "created" | "modified" | "deleted" | "renamed"
+  final String status;
+  final bool staged;
+  final bool unstaged;
+  final int addedLines;
+  final int removedLines;
+  final bool isBinary;
+
+  String get basename {
+    final parts = relativePath.isNotEmpty
+        ? relativePath.split('/')
+        : path.split('/');
+    return parts.isNotEmpty ? parts.last : path;
+  }
+
+  String get actionCode => switch (status) {
+        'created' => 'WRITE',
+        'deleted' => 'DELETE',
+        'renamed' => 'RENAME',
+        _ => 'EDIT',
+      };
+
+  factory GitFileChange.fromJson(Map<String, dynamic> json) {
+    return GitFileChange(
+      path: '${json['path'] ?? ''}',
+      relativePath: '${json['relativePath'] ?? ''}',
+      status: '${json['status'] ?? 'modified'}',
+      staged: json['staged'] == true,
+      unstaged: json['unstaged'] == true,
+      addedLines: (json['addedLines'] as num?)?.toInt() ?? 0,
+      removedLines: (json['removedLines'] as num?)?.toInt() ?? 0,
+      isBinary: json['isBinary'] == true,
+    );
+  }
+}
+
 /// Trạng thái git của project so với HEAD (`/api/git/status`)
 class ServerGitStatus {
   const ServerGitStatus({
     required this.ok,
     required this.isRepo,
     required this.kinds,
+    this.repoRoot = '',
+    this.branch = '',
+    this.changes = const [],
+    this.totalAddedLines = 0,
+    this.totalRemovedLines = 0,
+    this.truncated = false,
     this.error = '',
   });
 
   final bool ok;
   final bool isRepo;
+
   /// Đường dẫn tuyệt đối → "created" | "modified" | "deleted"
   final Map<String, String> kinds;
+  final String repoRoot;
+  final String branch;
+  final List<GitFileChange> changes;
+  final int totalAddedLines;
+  final int totalRemovedLines;
+  final bool truncated;
   final String error;
+
+  factory ServerGitStatus.fromJson(Map<String, dynamic> json) {
+    final raw = json['kinds'];
+    final kinds = <String, String>{};
+    if (raw is Map) {
+      raw.forEach((k, v) => kinds['$k'] = '$v');
+    }
+    final changes = <GitFileChange>[];
+    if (json['changes'] is List) {
+      for (final item in json['changes'] as List) {
+        if (item is Map) {
+          changes.add(GitFileChange.fromJson(Map<String, dynamic>.from(item)));
+        }
+      }
+    }
+    return ServerGitStatus(
+      ok: json['ok'] == true,
+      isRepo: json['isRepo'] == true,
+      kinds: kinds,
+      repoRoot: '${json['repoRoot'] ?? ''}',
+      branch: '${json['branch'] ?? ''}',
+      changes: changes,
+      totalAddedLines: (json['totalAddedLines'] as num?)?.toInt() ?? 0,
+      totalRemovedLines: (json['totalRemovedLines'] as num?)?.toInt() ?? 0,
+      truncated: json['truncated'] == true,
+      error: '${json['error'] ?? ''}',
+    );
+  }
+}
+
+/// Kết quả tạo Git commit (`POST /api/git/commit`)
+class GitCommitCreateResponse {
+  const GitCommitCreateResponse({
+    required this.ok,
+    required this.message,
+    this.commitHash = '',
+    this.branch = '',
+    this.committedFiles = 0,
+    this.output = '',
+    this.error = '',
+  });
+
+  final bool ok;
+  final String message;
+  final String commitHash;
+  final String branch;
+  final int committedFiles;
+  final String output;
+  final String error;
+
+  factory GitCommitCreateResponse.fromJson(Map<String, dynamic> json) {
+    return GitCommitCreateResponse(
+      ok: json['ok'] == true,
+      message: '${json['message'] ?? ''}',
+      commitHash: '${json['commitHash'] ?? ''}',
+      branch: '${json['branch'] ?? ''}',
+      committedFiles: (json['committedFiles'] as num?)?.toInt() ?? 0,
+      output: '${json['output'] ?? ''}',
+      error: '${json['error'] ?? ''}',
+    );
+  }
 }
 
 class ServerDirListResponse {

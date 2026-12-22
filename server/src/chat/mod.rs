@@ -25,6 +25,8 @@ use tokio::time::{timeout, Duration};
 /// Tiền tố id model để UI chọn đúng backend (phải khớp với `scanner::default_models`)
 pub const AGY_PREFIX: &str = "agy:";
 pub const CLAUDE_PREFIX: &str = "claude-cli:";
+/// Tiền tố id model của Codex (`codex app-server`)
+pub const CODEX_PREFIX: &str = "codex:";
 
 mod acp;
 mod agy_cascade;
@@ -32,9 +34,13 @@ pub(crate) use agy_cascade::active_turns as agy_active_turns;
 pub(crate) use agy_cascade::cascade_busy as agy_cascade_busy;
 mod args;
 mod claude_channel;
+mod codex_session;
 
-/// Từ chối câu hỏi đang chờ của Claude (nếu có) để lượt không treo; `true` nếu có câu hỏi.
+/// Từ chối câu hỏi đang chờ của Claude hoặc Codex (nếu có) để lượt không treo; `true` nếu có câu hỏi.
 pub(crate) async fn cancel_claude_question(state: &AppState, cid: &str, reason: &str) -> bool {
+    if codex_session::cancel_user_input(state, cid, reason) {
+        return true;
+    }
     claude_channel::cancel_pending(state, cid, reason).await
 }
 mod claude_session;
@@ -49,12 +55,18 @@ mod turn;
 pub(crate) use acp::ASK_QUESTION_TOOL;
 use acp::*;
 pub use args::*;
-pub(crate) use claude_channel::answer_permission as answer_claude_permission;
 pub(crate) use claude_channel::answer_plan as answer_claude_plan;
 pub(crate) use claude_channel::set_stream_permission as set_acp_stream_permission;
 pub(crate) use claude_channel::PlanAnswer;
-pub(crate) use claude_channel::PERMISSION_WAIT;
 use claude_channel::*;
+/// Trả lời yêu cầu quyền dùng tool: Codex trước (yêu cầu của `codex app-server`), còn lại là Claude
+pub(crate) use codex_session::answer_permission as answer_claude_permission;
+// Chế độ quyền của Codex: API cài đặt quyền (provider `codex`) dùng hai hàm này
+#[allow(unused_imports)]
+pub use codex_session::{
+    allow_pending_approvals as allow_pending_codex_approvals, codex_full_access,
+    codex_permission_read, codex_permission_write,
+};
 use events::*;
 pub use finish::*;
 pub use provider::*;

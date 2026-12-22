@@ -23,12 +23,14 @@ List<TurnAction> buildTurnActions(Iterable<AgentStep> steps) {
     if (step.thinking.trim().isNotEmpty) {
       actions.add(TurnAction(kind: TurnActionKind.thinking, step: step));
     }
-    if (step.content.trim().isNotEmpty) {
+    final isSystem = step.type == 'SYSTEM_MESSAGE' || step.type == 'PM_EVENT';
+    // Mục text dùng nội dung đã bỏ dòng metadata; bước chỉ có metadata thì không tạo mục text trống
+    if (isSystem
+        ? step.content.trim().isNotEmpty
+        : actionPreviewText(step.content).isNotEmpty) {
       actions.add(
         TurnAction(
-          kind: step.type == 'SYSTEM_MESSAGE'
-              ? TurnActionKind.system
-              : TurnActionKind.text,
+          kind: isSystem ? TurnActionKind.system : TurnActionKind.text,
           step: step,
         ),
       );
@@ -45,5 +47,28 @@ List<TurnAction> buildTurnActions(Iterable<AgentStep> steps) {
   return actions;
 }
 
+/// Dòng metadata agy đứng đầu kết quả tool (`Created At:`, `Completed At:`, `Duration:`). Không phải
+/// nội dung cần đọc trong dialog nên bỏ khi xem trước; thời gian của lượt hiện ở nhãn phản hồi.
+final _agyMetaLine = RegExp(r'^(Created At|Completed At|Duration):');
+
+/// Nội dung xem trước của một mục text trong dialog actions: bỏ dòng metadata agy, giữ phần còn lại.
+String actionPreviewText(String content) {
+  return content
+      .split('\n')
+      .where((line) => !_agyMetaLine.hasMatch(line.trimLeft()))
+      .join('\n')
+      .trim();
+}
+
+/// Thư mục cha của một đường dẫn, rút gọn còn tối đa [maxSegments] đoạn cuối (ví dụ `…/lib/features/x`).
+String shortParentDir(String path, {int maxSegments = 3}) {
+  final parts = path.split('/').where((p) => p.isNotEmpty).toList();
+  if (parts.length <= 1) return '/';
+  final dirs = parts.sublist(0, parts.length - 1);
+  if (dirs.length <= maxSegments) return '/${dirs.join('/')}';
+  return '…/${dirs.sublist(dirs.length - maxSegments).join('/')}';
+}
+
 /// Nhãn chip/tiêu đề: "1 action", "3 actions".
-String turnActionsLabel(int count) => '$count ${count == 1 ? 'action' : 'actions'}';
+String turnActionsLabel(int count) =>
+    '$count ${count == 1 ? 'action' : 'actions'}';

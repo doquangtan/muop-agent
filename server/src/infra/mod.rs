@@ -1,3 +1,4 @@
+pub mod isolation;
 pub mod jobs;
 pub mod mac_tray;
 pub mod paths;

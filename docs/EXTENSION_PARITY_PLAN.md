@@ -208,3 +208,53 @@ Phát hiện thêm khi kiểm chứng:
 - CLI chặn lệnh `sleep N` đứng riêng (`Blocked: sleep ...`, yêu cầu dùng Monitor), nên probe cần dùng lệnh khác (python).
 - Tác vụ bị dừng (`stop_task`) **không** đánh thức model; vì vậy trạng thái chờ có bộ hẹn giờ thoát (`WAIT_EXIT_GRACE` 4s) khi tác vụ nền hết mà không có lượt tự sinh.
 - `tool_progress` do CLI phát mỗi 30s trong lúc lệnh foreground chạy (chưa dùng làm nhịp sống).
+
+---
+
+## 8. Codex: so sánh giao thức với extension OpenAI (`openai.chatgpt`, 2026-12-22)
+
+Extension: `openai.chatgpt-26.1215.61830-linux-x64`. Nó đóng gói `codex` **0.179.0** (`bin/linux-x86_64/codex-package.json`), trùng với `codex-cli 0.179.0` trên PATH của máy này. Cả hai đều nói `codex app-server` (JSON-RPC qua stdin/stdout). Muop-agent tìm binary bằng `tools::require("codex")`, không hardcode đường dẫn.
+
+Các method extension tham chiếu (đếm số file trong `out/` và `webview/`): `initialize`, `model/list`, `thread/start`, `thread/resume`, `turn/start`, `turn/steer`, `turn/interrupt`, `account/read`, `account/login/start`, `account/login/cancel`, `account/logout`, `account/rateLimits/read`, `account/login/completed`, `item/commandExecution/requestApproval`, `item/fileChange/requestApproval`, `item/permissions/requestApproval`, `item/tool/requestUserInput`, `turn/plan/updated`. Muop-agent dùng cùng tên method.
+
+Mỗi dòng có trạng thái:
+- **[VERIFIED]**: đã chạy thật trên server (script `server/scripts/test_codex_chat.py`, 25/25 PASS ngày 2026-12-22).
+- **[CODE]**: suy ra từ đọc code, chưa chạy lại.
+- **[TODO-LIVE]**: cần lượt thật hoặc thao tác khác để kiểm chứng (tốn quota, hoặc cần thao tác người dùng).
+
+| # | Hạng mục | Extension (openai.chatgpt 26.1215) | muop-agent | Lệch | Trạng thái |
+|---|---|---|---|---|---|
+| X1 | Binary | `codex` 0.179.0 đóng gói trong extension | `codex` trên PATH (0.179.0), dò bằng `tools::require` (`codex/mod.rs`) | Không (cùng phiên bản) | [VERIFIED] so sánh phiên bản |
+| X2 | Handshake `initialize` | `clientInfo {name: "Codex Extension", title: "Codex Extension"}`, `capabilities: {experimentalApi: true, extensions: {...}, mcpServerOpenaiFormElicitation: true, ...}` | `clientInfo {name: "muop-agent", title: "muop-agent"}`, `capabilities: {experimentalApi: true}` (`codex/mod.rs`) | Lệch: thiếu `extensions` và `mcpServerOpenaiFormElicitation` | [VERIFIED] handshake chạy (mọi lượt live đều qua đây); [TODO-LIVE] có cần hai capability còn lại cho yêu cầu form/elicitation không |
+| X3 | `model/list` và id model | Liệt kê model, dùng mức từ `supportedReasoningEfforts` | Mỗi mức là một id `codex:<model>-<mức>`; model ẩn bỏ qua; cache 10 phút (`scanner/catalog.rs`) | Không | [VERIFIED] 53 id `codex:*` lấy từ server live |
+| X4 | Thread mới / tiếp tục | `thread/start`, `thread/resume` | Lượt đầu `thread/start` (`ephemeral: false`), lượt sau `thread/resume` với `excludeTurns: true` (`chat/codex_session.rs::open_thread`) | Không | [VERIFIED] lượt mới và lượt nối tiếp nhớ ngữ cảnh (mã `CODEX-ALPHA-7319`) |
+| X5 | `turn/start` với ảnh | Ảnh là item | Ảnh là item `localImage` với đường dẫn trên máy (`user_input`) | Không rõ phía extension | [TODO-LIVE] chưa gửi lượt có ảnh |
+| X6 | Chèn tin khi đang chạy | `turn/steer` | `turn/steer` khi lượt đang chạy; `delivery: "steer"` (`chat/start.rs`) | Không | [VERIFIED] tin chèn được nhận, câu trả lời của lượt chứa marker chèn |
+| X7 | Dừng lượt | `turn/interrupt` | `turn/interrupt`; tiến trình app-server dùng chung được giữ lại (`interrupt`) | Không | [VERIFIED] `stopped: true`, stream rời `activeStreams`, session `interrupted`, lượt sau trong cùng conversation trả lời đúng (`ALIVE-22`) |
+| X8 | Quyền lệnh (chế độ hỏi) | `on-request`, `workspace-write` | Cùng chính sách; yêu cầu hiện trên stream dưới dạng `permissionRequest`, trả lời bằng `POST /api/chat/permission` (`answer_permission`) | Không | [VERIFIED] lệnh `touch` ghi ra ngoài vùng ghi: yêu cầu `Bash` hiện trên stream, allow thì lệnh chạy thật, lượt hoàn tất |
+| X9 | Quyền: từ chối (deny) | Trả lời `decline` | `answer_approval(allow=false)` | Không | [TODO-LIVE] |
+| X10 | Quyền: toàn quyền | `approvalPolicy: never`, `danger-full-access` | Cùng giá trị khi `codex_permission_mode = full` (`policy_params`) | Không | [TODO-LIVE] chưa đổi chế độ để kiểm chứng (chế độ mặc định là hỏi, khóa `codex_permission_mode` chưa có trong DB) |
+| X11 | Câu hỏi `item/tool/requestUserInput` | Hiện câu hỏi cho người dùng | Bật `awaitingAnswer`; tin kế tiếp là đáp án (`try_answer`) | Không | [CODE] |
+| X12 | Kế hoạch `turn/plan/updated` | Hiện checklist | Ghi thành bước (`checklist_text`) | Không | [CODE] |
+| X13 | Đăng nhập: đọc trạng thái | `account/read` | `account/read` qua `codex_auth` (`GET /api/codex/auth/status`) | Không | [VERIFIED] trả `loggedIn: true`, email, gói `plus` |
+| X14 | Đăng nhập: bắt đầu | `account/login/start` (`chatgpt`) | `account/login/start {type: "chatgpt"}`, trả `authUrl` (`codex_auth/mod.rs`) | Không | [CODE]; [TODO-LIVE] chưa chạy luồng đăng nhập (chưa đăng xuất, theo yêu cầu) |
+| X15 | Đăng nhập: hoàn tất | Notification `account/login/completed` | Nhận notification, đẩy `codex:auth:update` và làm mới model `codex:*` | Không | [CODE]; [TODO-LIVE] |
+| X16 | Đăng xuất | `account/logout` | `account/logout` xóa model và quota Codex đã lưu | Không | [CODE]; **không kiểm chứng** (theo yêu cầu không thử đăng xuất thật) |
+| X17 | Quota | `account/rateLimits/read` | `GET /api/quota/codex`, notification `account/rateLimits/updated` đẩy `quotas:update` (`scanner/quotas.rs`) | Không | [CODE]; [TODO-LIVE] không gọi trong phiên này |
+| X18 | Lịch sử từ rollout | Extension đọc lịch sử qua app-server | Đọc `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (`scanner/codex_rollout.rs`) | **Lỗi phát hiện**: xem X19 | [VERIFIED] bước trả lời và `provider: codex-cli` đúng; session `source: codex` |
+| X19 | Bước tin người dùng (USER_INPUT) | Tin người dùng hiển thị khi mở lại | Parser chỉ đọc `event_msg.user_message` (`build_step`). Rollout Codex 0.179 không có `event_msg.user_message` mà ghi `event_msg.item_completed` với `item.type = "UserMessage"` | **LỖI phía server**: tin người dùng không thành bước, nên không hiện khi mở lại; tiêu đề session thành "Phiên Codex" | [VERIFIED] lượt live có 0 bước USER_INPUT; rollout có 8 dòng `response_item` role user nhưng 0 `user_message`. **Chưa sửa** (ngoài phạm vi, ghi nhận để xử lý riêng) |
+| X20 | Khôi phục lượt sau khi server restart | Không rõ | Không có pid theo lượt, nên lượt Codex đang chạy không được nhận lại (`chat/codex_session.rs` đầu file) | Có chủ đích | [TODO-LIVE] |
+| X21 | Chế độ quyền lưu ở đâu | Cài đặt của extension | Khóa `codex_permission_mode` (`ask` khi chưa đặt), tách với `claude_permission_mode` | Không | [VERIFIED] DB có `claude_permission_mode = full` nhưng không có `codex_permission_mode`, lượt Codex vẫn hỏi quyền |
+
+### Kết quả kiểm chứng live (2026-12-22)
+
+Lần chạy đầu (trước khi sửa script) báo 21 PASS nhưng **không đáng tin**: bước "nhớ mã" và bước steer cắt câu trả lời theo bước USER_INPUT, mà server không dựng bước này cho Codex (X19), nên lấy toàn bộ câu trả lời. Bước quyền không kích hoạt vì lệnh `touch /tmp/...` nằm trong vùng ghi của `workspace-write` (Codex cho phép ghi `/tmp`). Đã sửa script: cắt theo số bước trước khi gửi, và ghi tệp probe ra HOME (ngoài cwd và `/tmp`).
+
+Lần chạy sau khi sửa: 25 PASS, 0 FAIL, 0 SKIP (`server/scripts/test_codex_chat.py`, model `codex:gpt-6.3-astra-low`, tài khoản plus).
+
+### Việc còn lại
+- X19: sửa `scanner/codex_rollout.rs` để dựng USER_INPUT từ `event_msg.item_completed` (`UserMessage`) và giữ `event_msg.user_message` cho bản cũ.
+- X2: quyết định có gửi `extensions` và `mcpServerOpenaiFormElicitation` hay không.
+- X9, X10, X11, X12, X14, X15, X17, X20: cần lượt hoặc thao tác riêng.
+- Chưa kiểm chứng đăng xuất (X16) theo yêu cầu.
+- `server/src/codex/mod.rs` đầu file còn ghi "Module này chưa được gọi từ phần chat", nhưng `chat/codex_session.rs` đã gọi. Cần cập nhật comment.

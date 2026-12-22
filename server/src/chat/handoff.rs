@@ -11,9 +11,7 @@
 //! cũng tiếp tục đúng conversation. Conversation đích được trả về để giao diện chuyển sang đó (như lượt
 //! tạo conversation mới), nên không cần đồng bộ luồng sự kiện của đích về conversation nguồn.
 
-use crate::bridge::continuation::{
-    best_share_url, build_delta_prompt, build_handoff_prompt, source_of_model,
-};
+use crate::bridge::continuation::{best_share_url, build_delta_prompt, build_handoff_prompt};
 use crate::chat::thread;
 use crate::chat::{self, AppState};
 use crate::infra::store::{self, LocalHandoffRow, ThreadMemberRow};
@@ -429,12 +427,23 @@ pub async fn handoff(state: AppState, req: HandoffRequest) -> ChatSendResponse {
     }
 }
 
-/// Provider (`claude-cli` hoặc `agy`) của một conversation theo trường `source` của session
-fn provider_of(source: &str) -> &str {
-    if source == "claude-cli" {
-        "claude-cli"
+/// Provider đích của một model: `codex-cli` cho `codex:`, còn lại theo quy tắc chung của bridge
+/// (bridge chỉ biết Claude và agy nên không được dùng trực tiếp cho model Codex).
+fn source_of_model(model: &str) -> &'static str {
+    let raw = model.trim().strip_prefix("peer:").unwrap_or(model.trim());
+    if raw.starts_with(chat::CODEX_PREFIX) {
+        chat::CODEX_SOURCE
     } else {
-        "agy"
+        crate::bridge::continuation::source_of_model(model)
+    }
+}
+
+/// Provider (`claude-cli`, `codex` hoặc `agy`) của một conversation theo trường `source` của session
+fn provider_of(source: &str) -> &str {
+    match source {
+        "claude-cli" => "claude-cli",
+        s if s == chat::CODEX_SOURCE => chat::CODEX_SOURCE,
+        _ => "agy",
     }
 }
 

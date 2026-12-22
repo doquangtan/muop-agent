@@ -1,8 +1,38 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:muop_agent/core/config/server_config.dart';
+import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/core/network/rest_client.dart';
 import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
+
+/// Model khả dụng của máy chủ: id (`claude-cli:…`, `agy:…`), nhãn hiển thị theo id và mức suy nghĩ.
+/// Model dùng được cho điều phối (PM mode), lấy từ `availableModels` của `/api/meta`.
+/// Giữ đủ ba provider: Claude (`claude-cli:`), agy (`agy:`) và Codex (`codex:`).
+List<String> delegationModelsFromMeta(Object? raw) {
+  if (raw is! List) return const <String>[];
+  return raw
+      .map((e) => '$e')
+      .where(
+        (m) =>
+            m.startsWith('claude-cli:') ||
+            m.startsWith('agy:') ||
+            m.startsWith('codex:'),
+      )
+      .toList();
+}
+
+class DelegationModelMeta {
+  const DelegationModelMeta({
+    this.models = const [],
+    this.labels = const {},
+    this.effortLevels = const [],
+  });
+
+  final List<String> models;
+  final Map<String, String> labels;
+  final List<String> effortLevels;
+}
 
 /// Giao tiếp REST với `/api/delegation/*` trên Rust server.
 class DelegationRepository {
@@ -84,7 +114,12 @@ class DelegationRepository {
     }
   }
 
-  Future<List<String>> fetchAvailableModels(String address) async {
+  Future<List<String>> fetchAvailableModels(String address) async =>
+      (await fetchModelMeta(address)).models;
+
+  /// Model Claude/agy khả dụng, nhãn hiển thị và danh sách mức suy nghĩ, từ `/api/meta`.
+  /// Lỗi thì trả giá trị rỗng, không ném ngoại lệ.
+  Future<DelegationModelMeta> fetchModelMeta(String address) async {
     final baseUrl = normalizeBaseUrl(address);
     try {
       final reply = await httpRequest(
@@ -92,17 +127,26 @@ class DelegationRepository {
         Uri.parse('$baseUrl/api/meta'),
         timeout: const Duration(seconds: 12),
       );
-      if (reply.status != 200) return const [];
+      if (reply.status != 200) return const DelegationModelMeta();
       final body = jsonDecode(reply.text);
-      if (body is! Map) return const [];
-      final raw = body['availableModels'];
-      if (raw is! List) return const [];
-      return raw
-          .map((e) => '$e')
-          .where((m) => m.startsWith('claude-cli:') || m.startsWith('agy:'))
-          .toList();
+      if (body is! Map) return const DelegationModelMeta();
+      final models = delegationModelsFromMeta(body['availableModels']);
+      final labels = <String, String>{};
+      final rawLabels = body['modelLabels'];
+      if (rawLabels is Map) {
+        rawLabels.forEach((k, v) => labels['$k'] = '$v');
+      }
+      final rawEfforts = body['effortLevels'];
+      final efforts = rawEfforts is List
+          ? [for (final e in rawEfforts) '$e']
+          : const <String>[];
+      return DelegationModelMeta(
+        models: models,
+        labels: labels,
+        effortLevels: efforts,
+      );
     } catch (_) {
-      return const [];
+      return const DelegationModelMeta();
     }
   }
 
@@ -113,9 +157,8 @@ class DelegationRepository {
     if (conversationId.trim().isEmpty) return null;
     final baseUrl = normalizeBaseUrl(address);
     try {
-      final uri = Uri.parse('$baseUrl/api/delegation/pm-mode').replace(
-        queryParameters: {'conversationId': conversationId},
-      );
+      final uri = Uri.parse('$baseUrl/api/delegation/pm-mode')
+          .replace(queryParameters: {'conversationId': conversationId});
       final reply = await httpRequest(
         'GET',
         uri,
@@ -217,10 +260,7 @@ class DelegationRepository {
       final reply = await httpRequest(
         'POST',
         Uri.parse('$baseUrl/api/delegation/plan/approve'),
-        json: {
-          'planId': planId,
-          'enableAutoApprove': ?enableAutoApprove,
-        },
+        json: {'planId': planId, 'enableAutoApprove': ?enableAutoApprove},
         timeout: const Duration(seconds: 15),
       );
       final body = reply.text.isEmpty ? null : jsonDecode(reply.text);
@@ -281,11 +321,7 @@ class DelegationRepository {
       final reply = await httpRequest(
         'PUT',
         Uri.parse('$baseUrl/api/delegation/plan/task-model'),
-        json: {
-          'planId': planId,
-          'planTaskId': planTaskId,
-          'model': model,
-        },
+        json: {'planId': planId, 'planTaskId': planTaskId, 'model': model},
         timeout: const Duration(seconds: 12),
       );
       final body = reply.text.isEmpty ? null : jsonDecode(reply.text);
@@ -304,4 +340,130 @@ class DelegationRepository {
       return (plan: null, error: 'Không kết nối được máy chủ. Thử lại sau.');
     }
   }
+
+  /// Đối soát nhật ký sự kiện PM bằng REST (KHÔNG truyền `afterSeq > 0` khi chỉ đọc,
+  /// vì `afterSeq` trên server dùng để xác nhận model đã nhận sự kiện).
+  Future<PmEventsResponse> fetchEvents(
+    String address, {
+    required String parentConversationId,
+  }) async {
+    final cid = parentConversationId.trim();
+    if (cid.isEmpty) {
+      return const PmEventsResponse(ok: true, events: [], nextSeq: 0);
+    }
+    final baseUrl = normalizeBaseUrl(address);
+    try {
+      final uri = Uri.parse('$baseUrl/api/delegation/events').replace(
+        queryParameters: {
+          'parentId': cid,
+          'afterSeq': '0',
+          'timeoutSecs': '0',
+          'peek': 'true',
+        },
+      );
+      final reply = await httpRequest(
+        'GET',
+        uri,
+        timeout: const Duration(seconds: 12),
+      );
+      if (reply.status != 200) {
+        return const PmEventsResponse(
+          ok: false,
+          error: 'Không tải được nhật ký sự kiện PM.',
+        );
+      }
+      final body = jsonDecode(reply.text);
+      if (body is! Map || body['ok'] != true) {
+        final err = body is Map ? '${body['error'] ?? ''}' : '';
+        return PmEventsResponse(
+          ok: false,
+          error: err.isNotEmpty ? err : 'Không tải được nhật ký sự kiện PM.',
+        );
+      }
+      final rawEvents = body['events'];
+      final events = <PmEvent>[];
+      if (rawEvents is List) {
+        for (final item in rawEvents) {
+          if (item is Map) {
+            events.add(PmEvent.fromJson(Map<String, dynamic>.from(item)));
+          }
+        }
+      }
+      final nextSeq = (body['nextSeq'] as num?)?.toInt() ?? 0;
+      return PmEventsResponse(ok: true, events: events, nextSeq: nextSeq);
+    } catch (_) {
+      return const PmEventsResponse(
+        ok: false,
+        error: 'Không kết nối được máy chủ. Thử lại sau.',
+      );
+    }
+  }
+
+  /// Lắng nghe sự kiện `pm:event` realtime từ socket (không polling).
+  Stream<PmEvent> watchPmEvents({
+    required String parentConversationId,
+    Stream<dynamic>? rawStream,
+  }) {
+    final source = rawStream ?? AppDependencies.socket.on('pm:event');
+    final target = parentConversationId.trim();
+    return source
+        .map(
+          (data) =>
+              parsePmEventSocketPayload(data, parentConversationId: target),
+        )
+        .where((event) => event != null)
+        .cast<PmEvent>();
+  }
+
+  /// Phát mỗi khi socket vừa kết nối lại để UI đối soát bằng REST GET.
+  Stream<void> watchReconnect({Stream<void>? connectEvents}) =>
+      connectEvents ?? AppDependencies.socket.connectEvents;
 }
+
+/// Giải mã payload socket `pm:event` (`{parentConversationId, event}`).
+/// Nếu [parentConversationId] được truyền và không khớp thì trả `null`.
+PmEvent? parsePmEventSocketPayload(
+  dynamic data, {
+  String? parentConversationId,
+}) {
+  if (data is! Map) return null;
+  final outerParent = '${data['parentConversationId'] ?? ''}'.trim();
+  final rawEvent = data['event'];
+  final Map<String, dynamic>? eventMap = rawEvent is Map
+      ? Map<String, dynamic>.from(rawEvent)
+      : (data.containsKey('kind') ? Map<String, dynamic>.from(data) : null);
+  if (eventMap == null) return null;
+  final parsed = PmEvent.fromJson(eventMap);
+  final filter = (parentConversationId ?? '').trim();
+  if (filter.isNotEmpty) {
+    final matchesOuter = outerParent == filter;
+    final matchesInner = parsed.parentConversationId == filter;
+    if (!matchesOuter && !matchesInner) return null;
+  }
+  return parsed;
+}
+
+/// Gộp và sắp xếp danh sách sự kiện PM theo `seq` tăng dần, loại bỏ trùng lặp.
+List<PmEvent> mergePmEvents(
+  Iterable<PmEvent> current,
+  Iterable<PmEvent> incoming,
+) {
+  final byKey = <String, PmEvent>{};
+  for (final event in current) {
+    byKey[_pmEventDedupKey(event)] = event;
+  }
+  for (final event in incoming) {
+    byKey[_pmEventDedupKey(event)] = event;
+  }
+  final merged = byKey.values.toList()
+    ..sort((a, b) {
+      final seqCmp = a.seq.compareTo(b.seq);
+      if (seqCmp != 0) return seqCmp;
+      return a.createdAt.compareTo(b.createdAt);
+    });
+  return merged;
+}
+
+String _pmEventDedupKey(PmEvent e) => e.seq > 0
+    ? 'seq:${e.seq}'
+    : '${e.planId}:${e.kind}:${e.taskId}:${e.createdAt}';

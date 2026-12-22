@@ -42,6 +42,7 @@ use cache::*;
 pub use cli::*;
 pub use extensions::*;
 use file_changes::*;
+pub use lanes::claude_subagent_detail;
 use lanes::*;
 pub use limits::*;
 pub use paths::*;

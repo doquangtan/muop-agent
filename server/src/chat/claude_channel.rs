@@ -43,9 +43,6 @@ pub(crate) enum PlanAnswer {
 /// `None` khi đã đóng (CLI nhận EOF). tokio không đóng pipe khi gọi `shutdown()`, nên phải drop `ChildStdin`.
 pub(crate) type SharedStdin = Arc<tokio::sync::Mutex<Option<ChildStdin>>>;
 
-/// Thời gian chờ người dùng quyết định một yêu cầu quyền dùng tool. Hết thời gian thì từ chối để lượt tiếp tục.
-pub(crate) const PERMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-
 /// Yêu cầu hỏi đang chờ đáp án
 #[derive(Clone)]
 pub(crate) struct PendingAsk {
@@ -97,14 +94,25 @@ pub(crate) fn register(state: &AppState, cid: &str, stdin: &SharedStdin) {
 /// Gỡ kênh khi lượt kết thúc. Chỉ gỡ nếu kênh vẫn là của tiến trình này (lượt mới có thể đã thay thế).
 #[track_caller]
 pub(crate) fn unregister(state: &AppState, cid: &str, stdin: &SharedStdin) {
-    if let Ok(mut map) = state.claude_channels.lock() {
-        if map.get(cid).is_some_and(|c| Arc::ptr_eq(&c.stdin, stdin)) {
-            eprintln!(
-                "[CLAUDE_CHANNEL] xóa kênh conv='{cid}' (unregister) tại {}",
-                std::panic::Location::caller()
-            );
-            map.remove(cid);
+    let removed = match state.claude_channels.lock() {
+        Ok(mut map) => {
+            if map.get(cid).is_some_and(|c| Arc::ptr_eq(&c.stdin, stdin)) {
+                eprintln!(
+                    "[CLAUDE_CHANNEL] xóa kênh conv='{cid}' (unregister) tại {}",
+                    std::panic::Location::caller()
+                );
+                map.remove(cid);
+                true
+            } else {
+                false
+            }
         }
+        Err(_) => false,
+    };
+    // Tiến trình đã gỡ thì không còn ai trả lời được yêu cầu quyền/kế hoạch đang chờ: bỏ thẻ khỏi stream,
+    // nếu không thẻ cũ vẫn hiện mãi và bấm duyệt chỉ nhận lỗi "không có kế hoạch đang chờ duyệt".
+    if removed {
+        set_stream_permission(state, cid, None);
     }
 }
 
@@ -328,6 +336,23 @@ pub(crate) fn restore_plan_card(state: &AppState, cid: &str) {
     }
 }
 
+/// Trả lại yêu cầu quyền đã lấy ra khỏi kênh khi không ghi được quyết định vào tiến trình, rồi đặt lại thẻ trên stream
+fn restore_pending_permission(state: &AppState, cid: &str, pending: PendingPermission) {
+    let restored = match state.claude_channels.lock() {
+        Ok(mut map) => match map.get_mut(cid) {
+            Some(channel) if channel.permission.is_none() => {
+                channel.permission = Some(pending);
+                true
+            }
+            _ => false,
+        },
+        Err(_) => false,
+    };
+    if restored {
+        restore_plan_card(state, cid);
+    }
+}
+
 /// Dừng lượt khi đang chờ duyệt quyền: từ chối yêu cầu đó để tiến trình Claude không treo mãi
 pub(crate) fn deny_pending_on_stop(state: &AppState, cid: &str) {
     let rid = state.claude_channels.lock().ok().and_then(|m| {
@@ -344,7 +369,7 @@ pub(crate) fn deny_pending_on_stop(state: &AppState, cid: &str) {
 }
 
 /// Ghi nhận yêu cầu quyền dùng tool của conversation: hiện trên luồng stream để người dùng quyết định.
-/// Trả `false` khi conversation chưa có kênh (khi đó người gọi từ chối ngay). Quá [`PERMISSION_WAIT`] thì từ chối.
+/// Trả `false` khi conversation chưa có kênh (khi đó người gọi từ chối ngay). Không có hạn chờ.
 pub(crate) fn set_permission_pending(
     state: &AppState,
     cid: &str,
@@ -379,32 +404,8 @@ pub(crate) fn set_permission_pending(
             created_at: Utc::now().to_rfc3339(),
         }),
     );
-    // Kế hoạch (ExitPlanMode) không hẹn giờ: người dùng duyệt bất cứ lúc nào, như agy (xem `answer_plan`)
-    if tool_name == PLAN_TOOL {
-        return true;
-    }
-    let state_timeout = state.clone();
-    let cid_timeout = cid.to_string();
-    let rid_timeout = request_id.to_string();
-    tokio::spawn(async move {
-        tokio::time::sleep(PERMISSION_WAIT).await;
-        let still_waiting = state_timeout
-            .claude_channels
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&cid_timeout).and_then(|c| c.permission.clone()))
-            .is_some_and(|p| p.request_id == rid_timeout);
-        if still_waiting {
-            let _ = answer_permission(
-                &state_timeout,
-                &cid_timeout,
-                &rid_timeout,
-                false,
-                "Hết thời gian chờ người dùng cho phép dùng tool này.",
-            )
-            .await;
-        }
-    });
+    // Không có hạn chờ: cả kế hoạch (ExitPlanMode) lẫn quyền dùng tool đều chờ người dùng quyết định
+    // bao lâu cũng được, như extension Claude Code. Lượt bị dừng thì `deny_pending_on_stop` từ chối yêu cầu.
     true
 }
 
@@ -490,7 +491,6 @@ pub(crate) async fn answer_plan(
                 ),
             }
         };
-    set_stream_permission(state, cid, None);
     // Duyệt hoặc góp ý thì CLI còn làm tiếp trong cùng tiến trình: mở lại lượt để nhận các sự kiện đó.
     // Hủy thì không mở lại (lượt kết thúc theo CLI, không có gì để hiện).
     let reopen = !matches!(answer, PlanAnswer::Cancel);
@@ -508,7 +508,13 @@ pub(crate) async fn answer_plan(
         }
         PlanAnswer::Cancel => (deny_line(&pending.request_id, PLAN_CANCEL_MESSAGE), true),
     };
-    write_line(&stdin, &line).await?;
+    if let Err(e) = write_line(&stdin, &line).await {
+        // Không gửi được quyết định (luồng đã đóng): trả yêu cầu lại kênh và thẻ trên stream để người dùng
+        // thấy kế hoạch vẫn đang chờ thay vì bị mất lặng lẽ.
+        restore_pending_permission(state, cid, pending);
+        return Err(e);
+    }
+    set_stream_permission(state, cid, None);
     if reopen {
         super::claude_session::reopen_after_plan(cid);
     }
@@ -863,6 +869,65 @@ mod tests {
         assert_eq!(perm["type"], "setMode");
         assert_eq!(perm["mode"], "default");
         assert_eq!(perm["destination"], "session");
+    }
+
+    fn stream_has_permission(state: &AppState, cid: &str) -> bool {
+        state
+            .active_streams
+            .lock()
+            .map(|s| s.get(cid).is_some_and(|x| x.permission_request.is_some()))
+            .unwrap_or(false)
+    }
+
+    #[tokio::test]
+    async fn unregister_clears_stream_permission_card() {
+        // Tiến trình thoát khi đang chờ duyệt: gỡ kênh thì thẻ duyệt cũ không được còn trên stream
+        let cid = "cid-unreg";
+        let state = test_state(cid, false);
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn cat");
+        let stdin: SharedStdin =
+            Arc::new(tokio::sync::Mutex::new(Some(child.stdin.take().unwrap())));
+        register(&state, cid, &stdin);
+        assert!(set_permission_pending(
+            &state,
+            cid,
+            "plan-unreg",
+            PLAN_TOOL,
+            &json!({"plan": "# Kế hoạch"}),
+        ));
+        assert!(stream_has_permission(&state, cid));
+
+        unregister(&state, cid, &stdin);
+
+        assert!(!has_permission_pending(&state, cid));
+        assert!(!stream_has_permission(&state, cid));
+        let _ = child.kill().await;
+    }
+
+    #[tokio::test]
+    async fn approve_write_failure_keeps_plan_pending_for_retry() {
+        // Luồng đã đóng nên ghi quyết định thất bại: kế hoạch vẫn phải chờ duyệt, không bị mất
+        let cid = "cid-restore";
+        let state = test_state(cid, true);
+        let stdin: SharedStdin = Arc::new(tokio::sync::Mutex::new(None));
+        register(&state, cid, &stdin);
+        assert!(set_permission_pending(
+            &state,
+            cid,
+            "plan-restore",
+            PLAN_TOOL,
+            &json!({"plan": "# Kế hoạch"}),
+        ));
+
+        let result = answer_plan(&state, cid, "plan-restore", PlanAnswer::Approve).await;
+
+        assert!(result.is_err());
+        assert!(has_permission_pending(&state, cid));
+        assert!(stream_has_permission(&state, cid));
     }
 
     /// Kênh có một yêu cầu `ExitPlanMode` đang chờ, stdin là `cat` để đọc lại dòng đã ghi

@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chính sách bảo mật — Mướp Agents</title>
+  <meta name="description" content="Chính sách bảo mật của ứng dụng Mướp Agents và dịch vụ proxy agents.muop.vn: dữ liệu nào được lưu, lưu ở đâu, và bạn có thể xóa như thế nào.">
+  <link rel="icon" type="image/png" href="assets/img/favicon.png">
+  <link rel="stylesheet" href="assets/css/style.css?v=6">
+</head>
+<body>
+
+<header class="site-header">
+  <nav class="wrap nav">
+    <a class="brand" href="index.html">
+      <img class="brand-logo" src="assets/img/logo-96.png" alt="" width="36" height="36">
+      <span>Mướp Agents</span>
+    </a>
+    <button class="nav-toggle" id="navToggle" aria-label="Mở menu">☰</button>
+    <div class="nav-links" id="navLinks">
+      <a href="tinh-nang.html">Tính năng</a>
+      <a href="dich-vu-proxy.html">Dịch vụ proxy</a>
+      <a href="tai-ve.html">Tải về</a>
+      <a href="cai-dat.html">Cài đặt</a>
+      <a href="api.html" class="btn btn-ghost btn-small">Tài liệu API</a>
+    </div>
+  </nav>
+</header>
+
+<main>
+
+<section class="section">
+  <div class="wrap" style="max-width: 820px;">
+    <div class="section-head">
+      <span class="eyebrow">Pháp lý</span>
+      <h2>Chính sách bảo mật</h2>
+      <p class="lead">Cập nhật lần cuối: 22/12/2026. Áp dụng cho ứng dụng Mướp Agents (Android và Linux) và dịch vụ proxy tại <code>agents.muop.vn/proxy</code>.</p>
+    </div>
+
+    <h3>1. Tóm tắt</h3>
+    <ul>
+      <li>Mướp Agents là công cụ để bạn xem và trò chuyện với các AI coding agent chạy trên <strong>máy chủ của chính bạn</strong> (phần mềm <code>muop-agent-server</code>).</li>
+      <li>Chat, lịch sử, file, cấu hình và khóa truy cập của bạn nằm trên máy chủ do bạn quản lý. Nhà phát triển <strong>không</strong> nhận các dữ liệu này.</li>
+      <li>Ứng dụng không có quảng cáo, không có công cụ phân tích hay theo dõi, và không bán dữ liệu.</li>
+      <li>Chỉ khi bạn bật dịch vụ proxy thì một số dữ liệu tài khoản (email Google, thông tin thiết bị, nhật ký truy cập) được xử lý trên hạ tầng proxy. Mục 4 mô tả chi tiết.</li>
+    </ul>
+
+    <h3>2. Nhà phát triển</h3>
+    <p>Tên nhà phát triển: <strong>Đỗ Quang Tân</strong><br>
+    Email liên hệ về quyền riêng tư: <strong>johndylan1995@gmail.com</strong></p>
+
+    <h3>3. Dữ liệu lưu trên thiết bị của bạn</h3>
+    <p>Ứng dụng lưu các dữ liệu sau trong bộ nhớ riêng của ứng dụng trên thiết bị. Dữ liệu này không được gửi cho nhà phát triển.</p>
+    <ul>
+      <li>Địa chỉ máy chủ bạn đã kết nối và danh sách máy chủ đã dùng gần đây.</li>
+      <li>Cài đặt giao diện (chủ đề, màu, bố cục) và một số tùy chọn hiển thị.</li>
+      <li>Thông tin đăng nhập dịch vụ proxy (token truy cập và khóa thiết bị). Các thông tin này được mã hóa AES-256-GCM trước khi ghi xuống bộ nhớ, và khóa mã hóa nằm trong bộ nhớ riêng của ứng dụng.</li>
+      <li>Nháp tin nhắn và ảnh đang soạn, lưu theo từng cuộc trò chuyện để không mất khi đóng ứng dụng.</li>
+    </ul>
+    <p>Gỡ cài đặt ứng dụng sẽ xóa các dữ liệu trên. Đăng xuất khỏi dịch vụ proxy sẽ thu hồi token đã lưu.</p>
+
+    <h3>4. Dịch vụ proxy (tùy chọn)</h3>
+    <p>Dịch vụ proxy chỉ được dùng khi bạn đăng ký và đăng nhập. Nếu không dùng, mục này không áp dụng với bạn.</p>
+    <p><strong>Dữ liệu tài khoản được lưu trên máy chủ proxy:</strong></p>
+    <ul>
+      <li>Địa chỉ email Google và mã định danh người dùng Google (dùng để nhận diện tài khoản).</li>
+      <li>Trạng thái xác thực TOTP. Bí mật TOTP được mã hóa khi lưu.</li>
+      <li>Mã thiết bị đã ghép cặp, tên máy chủ local bạn đăng ký, và trạng thái quyền truy cập.</li>
+      <li>Mã băm của token truy cập. Máy chủ proxy không lưu token ở dạng gốc.</li>
+    </ul>
+    <p><strong>Nhật ký bảo mật:</strong> proxy ghi lại thời điểm, địa chỉ IP, email, mã thiết bị, phương thức và đường dẫn yêu cầu, mã trạng thái phản hồi, và các sự kiện đăng nhập hoặc thao tác quản trị. Nhật ký dùng để phát hiện truy cập bất thường. Nhật ký được giữ trong <strong>30</strong> ngày rồi xóa.</p>
+    <p><strong>Nội dung đi qua proxy:</strong> khi bạn dùng ứng dụng từ ngoài mạng nhà, các yêu cầu và phản hồi (tin nhắn, file, ảnh, luồng màn hình, terminal) được chuyển tiếp qua proxy đến máy chủ của bạn. Proxy không ghi nội dung này vào nhật ký và không lưu lại sau khi chuyển tiếp xong.</p>
+    <p>Dữ liệu proxy được dùng để cung cấp dịch vụ và bảo mật. Không dùng cho quảng cáo, không chia sẻ cho bên thứ ba ngoài nhà cung cấp hạ tầng.</p>
+
+    <h3>5. Dữ liệu trên máy chủ của bạn</h3>
+    <p>Máy chủ <code>muop-agent-server</code> do bạn cài và vận hành. Các dữ liệu sau nằm trên máy đó: lịch sử cuộc trò chuyện, nội dung file dự án, kết quả lệnh SSH và Docker, cấu hình bot Telegram và Zalo (bao gồm token bot), và danh sách tài khoản được phép dùng bot. Nhà phát triển không truy cập các dữ liệu này.</p>
+    <p>Khi bạn chat với AI, nội dung gửi đi được xử lý bởi nhà cung cấp mô hình bạn đã cấu hình (ví dụ Anthropic cho Claude Code, Google cho Antigravity). Việc xử lý đó tuân theo chính sách của nhà cung cấp đó.</p>
+
+    <h3>6. Quyền truy cập trên Android</h3>
+    <ul>
+      <li><strong>Internet</strong> và <strong>trạng thái mạng</strong>: để kết nối tới máy chủ của bạn và kiểm tra kết nối.</li>
+      <li>Ứng dụng <strong>không</strong> yêu cầu quyền camera, vị trí, danh bạ, micro hay truy cập toàn bộ bộ nhớ.</li>
+      <li>Ảnh, tệp hoặc văn bản chỉ được đọc khi bạn chủ động chọn để đính kèm hoặc chia sẻ.</li>
+    </ul>
+
+    <h3>7. Bảo mật kết nối</h3>
+    <p>Khi dùng dịch vụ proxy, kết nối được mã hóa HTTPS/WSS. Khi kết nối trực tiếp trong mạng LAN tới máy chủ của bạn, kết nối là HTTP không mã hóa, nên chỉ nên dùng trong mạng tin cậy.</p>
+
+    <h3>8. Trẻ em</h3>
+    <p>Ứng dụng không hướng tới trẻ em dưới 13 tuổi và không cố ý thu thập dữ liệu từ trẻ em.</p>
+
+    <h3>9. Quyền của bạn</h3>
+    <ul>
+      <li>Xóa dữ liệu trên thiết bị: gỡ cài đặt ứng dụng.</li>
+      <li>Gỡ máy khỏi dịch vụ proxy: chạy <code>muop-agent-server proxy logout</code> trên máy chủ, hoặc đăng xuất trong ứng dụng. Thao tác này thu hồi các thiết bị đã ghép cặp.</li>
+      <li>Xóa tài khoản proxy hoặc yêu cầu xem, sửa, xóa dữ liệu proxy liên quan đến bạn: gửi email đến địa chỉ ở mục 2.</li>
+    </ul>
+
+    <h3>10. Thay đổi chính sách</h3>
+    <p>Khi chính sách thay đổi, trang này sẽ được cập nhật và ngày cập nhật ở đầu trang sẽ thay đổi. Thay đổi quan trọng sẽ được thông báo trong ứng dụng hoặc trên trang tải về.</p>
+
+    <hr style="margin: 32px 0; border: 0; border-top: 1px solid rgba(255,255,255,.12);">
+
+    <h3>Privacy Policy (English summary)</h3>
+    <p><strong>Last updated:</strong> December 22, 2026.</p>
+    <p>Mướp Agents is a client app (Android and Linux) for AI coding agents running on <em>your own</em> server (<code>muop-agent-server</code>). Your chats, history, files and credentials stay on your server, which the developer does not access. The app has no ads, no analytics and does not sell data.</p>
+    <p><strong>On your device:</strong> server addresses, UI settings, unsent drafts, and proxy login tokens (encrypted with AES-256-GCM). Uninstalling the app deletes this data.</p>
+    <p><strong>Optional proxy service (agents.muop.vn/proxy):</strong> stores your Google email and Google user ID, TOTP status (encrypted secret), paired device IDs, your local server name, hashed access tokens, and security logs (time, IP, email, device ID, method, path, status code) kept for <strong>30</strong> days. Request and response contents relayed through the proxy are not written to logs and are not stored after forwarding.</p>
+    <p><strong>Permissions (Android):</strong> Internet and network state only. No camera, location, contacts, microphone or broad storage access.</p>
+    <p><strong>Security:</strong> proxy traffic uses HTTPS/WSS. Direct LAN connections use unencrypted HTTP.</p>
+    <p><strong>Children:</strong> not directed at children under 13.</p>
+    <p><strong>Contact / deletion requests:</strong> johndylan1995@gmail.com</p>
+
+  </div>
+</section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <div class="footer-links">
+      <a href="index.html">Trang chủ</a>
+      <a href="tinh-nang.html">Tính năng</a>
+      <a href="dich-vu-proxy.html">Dịch vụ proxy</a>
+      <a href="tai-ve.html">Tải về</a>
+      <a href="cai-dat.html">Cài đặt</a>
+      <a href="chinh-sach-bao-mat.html">Chính sách bảo mật</a>
+      <a href="api.html">Tài liệu API</a>
+      <a href="https://github.com/doquangtan/muop-agent" target="_blank" rel="noopener noreferrer">GitHub</a>
+    </div>
+  </div>
+</footer>
+
+<script src="assets/js/main.js?v=3"></script>
+</body>
+</html>

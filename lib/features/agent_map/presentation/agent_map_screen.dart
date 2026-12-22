@@ -7,11 +7,12 @@ import 'package:material_ui/material_ui.dart';
 import 'package:muop_agent/core/state/server_address_provider.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/glass_scaffold.dart';
-import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/bridge/domain/peer_models.dart';
-import 'package:muop_agent/features/delegation/data/delegation_repository.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
+import 'package:muop_agent/features/subagents/domain/subagent_detail_models.dart';
+import 'package:muop_agent/features/subagents/domain/subagent_model_parser.dart';
+import 'package:muop_agent/features/subagents/presentation/subagent_detail_sheet.dart';
 
 /// Sơ đồ cây các agent của một conversation.
 ///
@@ -449,11 +450,8 @@ class _AgentMapScreenState extends State<AgentMapScreen> {
   }
 
   String _laneSubtitle(SubagentLane lane) {
-    final tokens = lane.steps.fold<int>(
-      0,
-      (sum, step) => sum + step.inputTokens + step.outputTokens,
-    );
-    final start = lane.steps.isNotEmpty ? lane.steps.first.createdAt : null;
+    final tokens = lane.totalTokens;
+    final start = lane.effectiveStartedAt;
     final isLive =
         lane.status == AgentStatus.running ||
         lane.status == AgentStatus.waiting;
@@ -461,20 +459,65 @@ class _AgentMapScreenState extends State<AgentMapScreen> {
         ? DateTime.now()
         : (lane.lastUpdated ??
               (lane.steps.isNotEmpty ? lane.steps.last.createdAt : null));
+    final modelInfo = parseSubagentModelInfo(
+      rawModel: lane.assignedModel,
+      explicitEffort: lane.reasoningEffort,
+      fallbackProvider: lane.memberSource,
+    );
     final parts = <String>[];
-    if (start != null && end != null) {
-      parts.add(_formatDuration(end.difference(start)));
+    if (modelInfo.hasModel) {
+      parts.add(
+        modelInfo.hasEffort
+            ? '${modelInfo.displayModel} (${modelInfo.effortKey})'
+            : modelInfo.displayModel,
+      );
     }
-    parts.add('${_formatTokens(tokens)} tokens');
+    if (start != null && end != null) {
+      parts.add(formatSubagentDuration(end.difference(start)));
+    }
+    parts.add('${formatCompactTokens(tokens)} tokens');
     return parts.join(' · ');
   }
 
+  String _resolveServerAddress(BuildContext context) {
+    try {
+      return ProviderScope.containerOf(
+        context,
+        listen: false,
+      ).read(serverAddressProvider);
+    } catch (_) {
+      return '';
+    }
+  }
+
   void _showNodeDetail(BuildContext context, _MapNode node) {
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      showDragHandle: true,
-      builder: (sheetContext) => _NodeDetailSheet(node: node),
+    final session = widget.sessionReader();
+    final serverAddress = _resolveServerAddress(context);
+    final SubagentDetailSource source;
+    if (node.lane != null) {
+      source = SubagentDetailSource.lane(
+        node.lane!,
+        sessionReader: widget.sessionReader,
+        parentConversationId: session?.id ?? '',
+        isRoot: node.isRoot,
+      );
+    } else {
+      source = SubagentDetailSource.coordinator(
+        session: session,
+        sessionReader: widget.sessionReader,
+        title: node.title,
+        role: node.detail,
+        stepsOverride: node.steps,
+        statusOverride: node.status,
+        promptOverride: node.prompt,
+      );
+    }
+    unawaited(
+      showSubagentDetailSheet(
+        context,
+        source: source,
+        serverAddress: serverAddress,
+      ),
     );
   }
 
@@ -823,11 +866,13 @@ Color _statusColor(BuildContext context, AgentStatus status) {
     case AgentStatus.running:
       return context.status.success;
     case AgentStatus.waiting:
+    case AgentStatus.blocked:
       return context.status.warning;
     case AgentStatus.error:
     case AgentStatus.interrupted:
       return context.scheme.error;
     case AgentStatus.completed:
+    case AgentStatus.cancelled:
     case AgentStatus.idle:
       return context.scheme.outline;
   }
@@ -878,262 +923,6 @@ class _BracketPainter extends CustomPainter {
       if (a[i] != b[i]) return false;
     }
     return true;
-  }
-}
-
-/// Chi tiết một agent: nhiệm vụ, file đã sửa và lịch sử bước của agent đó
-class _NodeDetailSheet extends ConsumerStatefulWidget {
-  const _NodeDetailSheet({required this.node});
-
-  final _MapNode node;
-
-  @override
-  ConsumerState<_NodeDetailSheet> createState() => _NodeDetailSheetState();
-}
-
-class _NodeDetailSheetState extends ConsumerState<_NodeDetailSheet> {
-  bool _cancelling = false;
-
-  Future<void> _cancelDelegatedTask(String taskId) async {
-    if (_cancelling || taskId.isEmpty) return;
-    setState(() => _cancelling = true);
-    final address = ref.read(serverAddressProvider);
-    final err = await const DelegationRepository().cancelTask(address, taskId);
-    if (!mounted) return;
-    setState(() => _cancelling = false);
-    if (err != null) {
-      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-        SnackBar(
-          content: Text(err),
-          backgroundColor: Theme.of(context).colorScheme.error,
-        ),
-      );
-    } else {
-      Navigator.of(context).maybePop();
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final node = widget.node;
-    final lane = node.lane;
-    final scheme = Theme.of(context).colorScheme;
-    final textTheme = Theme.of(context).textTheme;
-    final steps = node.steps.reversed.toList();
-    // Model đang dùng: lấy từ lane điều phối hoặc từ bước gần nhất có ghi model
-    final withModel = steps.where((step) => step.model.isNotEmpty);
-    final model = (lane?.assignedModel.isNotEmpty == true)
-        ? lane!.assignedModel
-        : (withModel.isEmpty ? '' : withModel.first.model);
-    final tools = [
-      for (final step in node.steps)
-        for (final tool in step.toolCalls) (step, tool),
-    ].reversed.take(200).toList();
-    return SizedBox(
-      height: MediaQuery.sizeOf(context).height * 0.85,
-      child: ListView(
-        padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
-        children: [
-          Text(
-            node.title,
-            style: textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800),
-          ),
-          if (node.isRoot && node.detail.isNotEmpty) ...[
-            const SizedBox(height: 2),
-            Text(
-              node.detail,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 13,
-                color: scheme.onSurface.withAlpha(210),
-              ),
-            ),
-          ],
-          const SizedBox(height: 4),
-          Row(
-            children: [
-              Container(
-                width: 8,
-                height: 8,
-                decoration: BoxDecoration(
-                  color: _statusColor(context, node.status),
-                  shape: BoxShape.circle,
-                ),
-              ),
-              const SizedBox(width: 6),
-              Text(
-                node.status.label,
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w700,
-                  color: scheme.onSurfaceVariant,
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  node.subtitle,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          if (model.isNotEmpty) ...[
-            const SizedBox(height: 8),
-            Text(
-              'Model: $model',
-              style: TextStyle(
-                fontSize: 12.5,
-                fontWeight: FontWeight.w600,
-                color: scheme.primary,
-              ),
-            ),
-          ],
-          if (lane?.isDelegated == true) ...[
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                if (lane!.depth > 0)
-                  _InfoChip(
-                    icon: Icons.layers_outlined,
-                    label: 'Tầng ${lane.depth}',
-                  ),
-                if (lane.fallbackAttempts > 0)
-                  _InfoChip(
-                    icon: Icons.swap_horiz_rounded,
-                    label: 'Fallback ${lane.fallbackAttempts} lần',
-                  ),
-                if (lane.status == AgentStatus.running &&
-                    lane.taskId.isNotEmpty)
-                  FilledButton.tonalIcon(
-                    onPressed: _cancelling
-                        ? null
-                        : () => _cancelDelegatedTask(lane.taskId),
-                    icon: _cancelling
-                        ? const SizedBox(
-                            width: 14,
-                            height: 14,
-                            child: ThrottledSpinner(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.stop_circle_outlined, size: 16),
-                    label: Text(_cancelling ? 'Đang hủy…' : 'Hủy task'),
-                  ),
-              ],
-            ),
-            if (lane.fallbackHistory.isNotEmpty) ...[
-              const SizedBox(height: 6),
-              for (final h in lane.fallbackHistory)
-                Text(
-                  '• $h',
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                ),
-            ],
-            if (lane.error.isNotEmpty) ...[
-              const SizedBox(height: 6),
-              Text(
-                'Lỗi: ${lane.error}',
-                style: TextStyle(fontSize: 12, color: scheme.error),
-              ),
-            ],
-            if (lane.summary.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              Text(
-                'Tóm tắt kết quả',
-                style: textTheme.labelLarge?.copyWith(
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              const SizedBox(height: 4),
-              Text(
-                lane.summary,
-                style: TextStyle(
-                  fontSize: 12.5,
-                  color: scheme.onSurface.withAlpha(220),
-                ),
-              ),
-            ],
-          ],
-          if (node.prompt.isNotEmpty) ...[
-            const SizedBox(height: 14),
-            Text('Nhiệm vụ', style: _sectionStyle(context)),
-            const SizedBox(height: 4),
-            Text(
-              node.prompt,
-              maxLines: 10,
-              overflow: TextOverflow.ellipsis,
-              style: textTheme.bodySmall,
-            ),
-          ],
-          const SizedBox(height: 14),
-          Text(
-            'Công cụ đã gọi (${node.toolCount})',
-            style: _sectionStyle(context),
-          ),
-          const SizedBox(height: 6),
-          if (tools.isEmpty)
-            Text(
-              'Chưa gọi công cụ nào.',
-              style: TextStyle(color: scheme.onSurfaceVariant),
-            )
-          else
-            for (final (step, tool) in tools)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 6),
-                child: Text(
-                  '#${step.stepIndex} · ${tool.summaryLabel.isEmpty ? tool.name : tool.summaryLabel}',
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 12.5),
-                ),
-              ),
-          const SizedBox(height: 14),
-          Text(
-            'Tệp đã thay đổi (${node.files.length})',
-            style: _sectionStyle(context),
-          ),
-          const SizedBox(height: 4),
-          if (node.files.isEmpty)
-            Text(
-              'Chưa thay đổi tệp nào.',
-              style: TextStyle(color: scheme.onSurfaceVariant),
-            )
-          else
-            for (final path in node.files.take(60))
-              Text(
-                path,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 12,
-                  fontFamily: 'monospace',
-                  color: scheme.onSurfaceVariant,
-                ),
-              ),
-          const SizedBox(height: 14),
-          Text('Lịch sử (${steps.length} bước)', style: _sectionStyle(context)),
-          const SizedBox(height: 6),
-          if (steps.isEmpty)
-            Text(
-              'Chưa có bước nào.',
-              style: TextStyle(color: scheme.onSurfaceVariant),
-            )
-          else
-            for (final step in steps) _StepTile(step: step),
-        ],
-      ),
-    );
   }
 }
 
@@ -1235,21 +1024,6 @@ class _StepTile extends StatelessWidget {
       ),
     );
   }
-}
-
-TextStyle _sectionStyle(BuildContext context) => TextStyle(
-  fontSize: 12,
-  fontWeight: FontWeight.w800,
-  letterSpacing: 0.3,
-  color: Theme.of(context).colorScheme.primary,
-);
-
-String _formatDuration(Duration d) {
-  final total = d.inSeconds < 0 ? 0 : d.inSeconds;
-  if (total < 60) return '${total}s';
-  final minutes = total ~/ 60;
-  if (minutes < 60) return '${minutes}m ${total % 60}s';
-  return '${minutes ~/ 60}h ${minutes % 60}m';
 }
 
 String _formatTokens(int tokens) {

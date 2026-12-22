@@ -2,7 +2,7 @@ import 'package:muop_agent/core/network/rest_client.dart';
 import 'package:muop_agent/features/quota/domain/quota_entities.dart';
 import 'package:muop_agent/features/quota/domain/quota_repository.dart';
 
-/// Đọc quota agy có thể mở TUI agy để đọc màn /usage (lần đầu khoảng 30 giây)
+/// Đọc quota agy từ hub (hoặc codex qua app-server, lần đầu có thể chờ)
 const Duration _quotaTimeout = Duration(seconds: 120);
 
 class QuotaRepositoryImpl implements QuotaRepository {

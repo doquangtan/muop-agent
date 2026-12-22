@@ -204,6 +204,13 @@ fn feed(
             } else {
                 type_name
             };
+            let model = tc
+                .args
+                .get("Model")
+                .and_then(|v| v.as_str())
+                .filter(|m| !m.trim().is_empty() && !m.eq_ignore_ascii_case("inherit"))
+                .unwrap_or("")
+                .to_string();
             let idx = state.spawned_subagents.len();
             state.spawned_subagents.push(SpawnedSubagentMeta {
                 id: String::new(),
@@ -215,6 +222,7 @@ fn feed(
                 status: "running".to_string(),
                 last_action: format!("Đang khởi chạy Subagent: {}", role),
                 tool_name: "invoke_subagent".to_string(),
+                model,
             });
             state.pending_subagent_indices.push(idx);
         }

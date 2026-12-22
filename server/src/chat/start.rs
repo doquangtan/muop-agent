@@ -1,5 +1,6 @@
 use super::agy_cascade;
 use super::claude_session;
+use super::codex_session;
 use super::*;
 use crate::models::ChatImage;
 use attachments::PreparedImage;
@@ -283,6 +284,20 @@ async fn start_chat_turn_internal(
             };
         }
     }
+    // Codex: tin trả lời câu hỏi đang chờ (`requestUserInput`) của lượt đang chạy
+    if provider == Provider::Codex
+        && !clean_conv_id.is_empty()
+        && codex_session::try_answer(&state, &clean_conv_id, &user_text)
+    {
+        return ChatSendResponse {
+            ok: true,
+            conversation_id: clean_conv_id,
+            project_path: effective_cwd,
+            error: String::new(),
+            source: provider_source(provider).to_string(),
+            delivery: String::new(),
+        };
+    }
     // Người dùng gửi tay thì lịch tự gửi lại đang chờ của conversation này không còn cần nữa
     if attempt == 0 && !clean_conv_id.is_empty() {
         crate::chat::retry::cancel(&state, &clean_conv_id);
@@ -316,7 +331,22 @@ async fn start_chat_turn_internal(
     } else {
         None
     };
-    let pm_conv_id = pre_claude_sid.as_deref().unwrap_or(&clean_conv_id);
+    // Codex ở PM Mode, cuộc hội thoại mới: tạo thread trước để ngữ cảnh PM có id thật (giống Claude)
+    let pre_codex_tid = if provider == Provider::Codex && !is_resume && req.pm_mode {
+        match codex_session::create_thread(&effective_cwd, &req.model).await {
+            Ok(tid) => Some(tid),
+            Err(e) => {
+                eprintln!("[CODEX] không tạo được thread PM trước lượt: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let pm_conv_id = pre_claude_sid
+        .as_deref()
+        .or(pre_codex_tid.as_deref())
+        .unwrap_or(&clean_conv_id);
     let (prompt_for_cli, pm_commit) = crate::delegation::maybe_inject_pm_context(
         pm_conv_id,
         &effective_cwd,
@@ -378,6 +408,8 @@ async fn start_chat_turn_internal(
             // Luôn toàn quyền: `agy acp --dangerously-skip-permissions` (agy không hỏi từng lệnh)
             (bin, agy_acp_args(req.agent_name.trim(), true), None)
         }
+        // Codex đi qua `codex_session` (app-server), không có tiến trình theo lượt
+        Provider::Codex => (String::new(), Vec::new(), None),
     };
 
     eprintln!(
@@ -469,6 +501,111 @@ async fn start_chat_turn_internal(
             attempt,
             provider,
         );
+    }
+
+    // Codex: lượt đang chạy nhận tin bằng `turn/steer` (không chèn được thì xếp hàng follow-up).
+    // Không có lượt đang chạy: cuộc mới mở thread bằng `thread/start`, cuộc cũ tiếp tục bằng `thread/resume`,
+    // rồi `turn/start` cho lượt này.
+    if provider == Provider::Codex {
+        if running {
+            match codex_session::steer(&clean_conv_id, &prompt_for_cli, &images).await {
+                Ok(()) => {
+                    eprintln!(
+                        "[CHAT_QUEUE] conv='{clean_conv_id}' chèn tin nhắn vào lượt Codex đang chạy (steer)"
+                    );
+                    if !peer_commits.is_empty() {
+                        crate::bridge::commit_peer_delta(&clean_conv_id, &peer_commits);
+                    }
+                    if let Some(c) = pm_commit.clone() {
+                        crate::delegation::commit_pm_context(c, &clean_conv_id);
+                    }
+                    if let (Some(id), 0) = (client_id.as_deref(), attempt) {
+                        crate::infra::store::set_client_message_conversation(id, &clean_conv_id);
+                    }
+                    return ChatSendResponse {
+                        ok: true,
+                        conversation_id: clean_conv_id,
+                        project_path: effective_cwd,
+                        error: String::new(),
+                        source: provider_source(provider).to_string(),
+                        delivery: queue::DELIVERY_STEER.to_string(),
+                    };
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[CHAT_QUEUE] conv='{clean_conv_id}' không chèn được vào lượt Codex, xếp hàng: {e}"
+                    );
+                }
+            }
+            return enqueue_follow_up(
+                request_snapshot,
+                &clean_conv_id,
+                &effective_cwd,
+                client_id.as_deref(),
+                attempt,
+                provider,
+            );
+        }
+        let ctx = TurnCtx {
+            state: state.clone(),
+            pid: 0,
+            cwd: effective_cwd.clone(),
+            prompt: user_text.clone(),
+            started_at: Utc::now().to_rfc3339(),
+            model: model.clone(),
+            request: request_snapshot,
+            attempt,
+            provider,
+            origin_project,
+            autonomous: false,
+            delegated_root: delegated_root.clone(),
+        };
+        // Thread đã tạo trước (PM Mode) thì tiếp tục đúng thread đó
+        let pre_created = pre_codex_tid.is_some();
+        let resume = pre_codex_tid.or_else(|| resume_id.map(String::from));
+        return match codex_session::start_turn(
+            ctx,
+            resume,
+            pre_created,
+            prompt_for_cli.clone(),
+            images,
+            client_id.clone(),
+        )
+        .await
+        {
+            Ok(cid) => {
+                if !peer_commits.is_empty() {
+                    crate::bridge::commit_peer_delta(&cid, &peer_commits);
+                }
+                if let Some(c) = pm_commit.clone() {
+                    crate::delegation::commit_pm_context(c, &cid);
+                }
+                if let (Some(id), 0) = (client_id.as_deref(), attempt) {
+                    crate::infra::store::set_client_message_conversation(id, &cid);
+                }
+                ChatSendResponse {
+                    ok: true,
+                    conversation_id: cid,
+                    project_path: effective_cwd,
+                    error: String::new(),
+                    source: provider_source(provider).to_string(),
+                    delivery: String::new(),
+                }
+            }
+            Err(error) => {
+                if let (Some(id), 0) = (client_id.as_deref(), attempt) {
+                    crate::infra::store::release_client_message(id);
+                }
+                ChatSendResponse {
+                    ok: false,
+                    conversation_id: clean_conv_id,
+                    project_path: effective_cwd,
+                    error,
+                    source: provider_source(provider).to_string(),
+                    delivery: String::new(),
+                }
+            }
+        };
     }
 
     // Claude: tiến trình của cuộc hội thoại còn sống và đúng cấu hình thì ghi lượt mới vào stdin, không spawn lại
@@ -687,6 +824,7 @@ async fn start_chat_turn_internal(
             let label = match provider {
                 Provider::ClaudeCli => "Claude Code CLI",
                 Provider::Agy => "agy CLI",
+                Provider::Codex => "Codex CLI",
             };
             return ChatSendResponse {
                 ok: false,
@@ -723,6 +861,8 @@ async fn start_chat_turn_internal(
     if provider == Provider::Agy {
         crate::agy_account::request_refresh();
     }
+    // Claude và Codex: ghi quota của đúng provider vừa được gửi tới (chạy nền, không chặn lượt)
+    crate::scanner::quota_refresh::request(&state, provider);
     if !clean_conv_id.is_empty() {
         ctx.register(&clean_conv_id);
         ctx.emit(&clean_conv_id, String::new(), "starting", String::new());

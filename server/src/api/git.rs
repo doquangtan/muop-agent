@@ -76,6 +76,227 @@ pub async fn handle_git_push(
     }
 }
 
+/// Thực thi `git add -A` (khi `stage_all = true`) và `git commit -m <message>` trên thư mục dự án.
+pub fn execute_git_commit(
+    req: &crate::models::GitCommitCreateRequest,
+) -> (StatusCode, crate::models::GitCommitCreateResponse) {
+    let fail = |status: StatusCode, msg: String, err: &str, output: String| {
+        (
+            status,
+            crate::models::GitCommitCreateResponse {
+                ok: false,
+                message: msg,
+                commit_hash: String::new(),
+                branch: String::new(),
+                committed_files: 0,
+                output,
+                error: Some(err.to_string()),
+            },
+        )
+    };
+
+    let commit_message = req.message.trim();
+    if commit_message.is_empty() {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "Vui lòng nhập nội dung commit message.".to_string(),
+            "EmptyCommitMessage",
+            String::new(),
+        );
+    }
+
+    let project_path = req.project_path.trim();
+    if project_path.is_empty() {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "Thiếu đường dẫn dự án (projectPath).".to_string(),
+            "MissingProjectPath",
+            String::new(),
+        );
+    }
+
+    if !crate::fsmount::mount_reachable(project_path) {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "Thư mục mount đã mất kết nối với máy gửi.".to_string(),
+            "MountDisconnected",
+            String::new(),
+        );
+    }
+
+    let p = PathBuf::from(project_path);
+    if !p.exists() || !p.is_dir() {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            format!("Thư mục dự án không tồn tại: {}", project_path),
+            "PathNotFound",
+            String::new(),
+        );
+    }
+
+    let top_out = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(&p)
+        .output();
+    let repo_root = match top_out {
+        Ok(o) if o.status.success() => PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()),
+        _ => {
+            return fail(
+                StatusCode::BAD_REQUEST,
+                "Thư mục này không phải kho lưu trữ Git.".to_string(),
+                "NotAGitRepo",
+                String::new(),
+            );
+        }
+    };
+
+    if req.stage_all {
+        match Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(&repo_root)
+            .output()
+        {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                let err_out = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                )
+                .trim()
+                .to_string();
+                return fail(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Lỗi khi chạy git add -A: {}", err_out),
+                    "GitAddFailed",
+                    err_out,
+                );
+            }
+            Err(e) => {
+                return fail(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Không thể khởi chạy git add: {}", e),
+                    "GitAddSpawnFailed",
+                    String::new(),
+                );
+            }
+        }
+    }
+
+    let staged_files = Command::new("git")
+        .args(["diff", "--cached", "--name-only"])
+        .current_dir(&repo_root)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .count()
+        })
+        .unwrap_or(0);
+
+    if staged_files == 0 {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "Không có thay đổi nào để commit.".to_string(),
+            "NothingToCommit",
+            String::new(),
+        );
+    }
+
+    match Command::new("git")
+        .args(["commit", "-m", commit_message])
+        .current_dir(&repo_root)
+        .output()
+    {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+            let combined = format!("{}\n{}", stdout, stderr).trim().to_string();
+            if out.status.success() {
+                let commit_hash = Command::new("git")
+                    .args(["rev-parse", "--short", "HEAD"])
+                    .current_dir(&repo_root)
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .unwrap_or_default();
+                let branch = Command::new("git")
+                    .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                    .current_dir(&repo_root)
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .unwrap_or_default();
+                (
+                    StatusCode::OK,
+                    crate::models::GitCommitCreateResponse {
+                        ok: true,
+                        message: format!(
+                            "Đã commit thành công {} tệp ({})",
+                            staged_files,
+                            if commit_hash.is_empty() {
+                                "HEAD"
+                            } else {
+                                &commit_hash
+                            }
+                        ),
+                        commit_hash,
+                        branch,
+                        committed_files: staged_files,
+                        output: combined,
+                        error: None,
+                    },
+                )
+            } else {
+                fail(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Lỗi khi chạy git commit: {}", combined),
+                    "GitCommitFailed",
+                    combined,
+                )
+            }
+        }
+        Err(e) => fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Không thể khởi chạy git commit: {}", e),
+            "GitCommitSpawnFailed",
+            String::new(),
+        ),
+    }
+}
+
+/// `POST /api/git/commit` — stage tất cả thay đổi và tạo commit mới
+pub async fn handle_git_commit_create(
+    State(state): State<AppState>,
+    Json(req): Json<crate::models::GitCommitCreateRequest>,
+) -> impl IntoResponse {
+    let (status, resp) = tokio::task::spawn_blocking(move || execute_git_commit(&req))
+        .await
+        .unwrap_or_else(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                crate::models::GitCommitCreateResponse {
+                    ok: false,
+                    message: format!("Lỗi nội bộ khi commit: {}", e),
+                    commit_hash: String::new(),
+                    branch: String::new(),
+                    committed_files: 0,
+                    output: String::new(),
+                    error: Some("InternalError".to_string()),
+                },
+            )
+        });
+    if resp.ok {
+        state.broadcast_projects_update();
+    }
+    (status, Json(resp))
+}
+
 #[derive(serde::Deserialize)]
 pub struct GitHistoryQuery {
     project_path: String,
@@ -509,4 +730,79 @@ pub async fn handle_git_commit(Query(params): Query<GitCommitQuery>) -> impl Int
     });
 
     (StatusCode::OK, Json(res))
+}
+
+#[cfg(test)]
+mod commit_tests {
+    use super::execute_git_commit;
+    use crate::models::GitCommitCreateRequest;
+    use axum::http::StatusCode;
+    use std::fs;
+    use std::process::Command;
+
+    fn make_temp_dir(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "muop_git_commit_{}_{}_{}",
+            label,
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn commit_rejects_empty_message() {
+        let root = make_temp_dir("empty");
+        let req = GitCommitCreateRequest {
+            project_path: root.to_str().unwrap().to_string(),
+            message: "   ".to_string(),
+            stage_all: true,
+        };
+        let (status, resp) = execute_git_commit(&req);
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!resp.ok);
+        assert_eq!(resp.error.as_deref(), Some("EmptyCommitMessage"));
+    }
+
+    #[test]
+    fn commit_stages_all_and_commits_cleanly() {
+        let root = make_temp_dir("ok");
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "user.email", "test@example.com"]);
+
+        fs::write(root.join("hello.txt"), "hello world\n").unwrap();
+        let req = GitCommitCreateRequest {
+            project_path: root.to_str().unwrap().to_string(),
+            message: "feat: first commit".to_string(),
+            stage_all: true,
+        };
+        let (status, resp) = execute_git_commit(&req);
+        assert_eq!(status, StatusCode::OK);
+        assert!(resp.ok);
+        assert_eq!(resp.committed_files, 1);
+        assert_eq!(resp.branch, "main");
+        assert!(!resp.commit_hash.is_empty());
+
+        // Gọi lại lần 2 khi không còn thay đổi -> báo NothingToCommit
+        let (status2, resp2) = execute_git_commit(&req);
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(status2, StatusCode::BAD_REQUEST);
+        assert!(!resp2.ok);
+        assert_eq!(resp2.error.as_deref(), Some("NothingToCommit"));
+    }
 }

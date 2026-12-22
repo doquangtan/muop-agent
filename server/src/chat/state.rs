@@ -60,8 +60,10 @@ impl AppState {
     }
 
     pub fn broadcast_stream_state(&self, state: &ChatTurnStreamState) {
-        // Sub-agent được giao việc (`delegated_tasks`) không phát `chat:stream` riêng ra sidebar/khung chat chính
+        // Sub-agent được giao việc (`delegated_tasks`) không phát `chat:stream` ra sidebar/khung chat chính,
+        // mà phát `delegation:stream` gắn theo task để màn sơ đồ PM hiển thị tiến trình đang chạy
         if crate::delegation::is_delegated_child(&state.conversation_id) {
+            crate::delegation::emit_child_stream(self, state);
             return;
         }
         // Lượt của thành viên chuỗi được phát dưới id của root (conversation giao diện đang mở)

@@ -6,21 +6,92 @@
 //! - Hỗ trợ duyệt thủ công (`approve_plan`), từ chối (`reject_plan`), đổi model từng task
 //!   (`override_task_model`), và tự duyệt (`auto_approve_plan`).
 //! - Tự chạy theo từng wave song song tôn trọng `max_concurrent_total` và khi toàn bộ task xong
-//!   thì tự gửi lượt yêu cầu PM kiểm chứng & tổng hợp kết quả.
+//!   thì phát sự kiện để PM quyết định hoặc kiểm chứng kết quả.
 
 use super::{
-    current_quota_pct_map, get_settings, row_to_dto, running_by_model_map, selector, start_task,
+    current_quota_pct_map, events, get_settings, knobs, row_to_dto, running_by_model_map, selector,
 };
 use crate::chat::{self, AppState};
 use crate::infra::store;
 use crate::models::{
-    ChatSendRequest, DelegationSettings, DelegationStartRequest, PmPlanDto, PmPlanSubmitRequest,
-    PmPlanTaskDto,
+    DelegatedTaskDto, DelegationSettings, DelegationStartRequest, PmPlanDto, PmPlanSubmitRequest,
+    PmPlanSubmitTask, PmPlanTaskDto,
 };
-use chrono::Utc;
-use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
+
+// Tuần tự hóa các lần đọc–sửa–ghi kế hoạch. Không giữ khóa trong lúc gửi lượt cho worker.
+fn lock_plans() -> MutexGuard<'static, ()> {
+    static PLANS: Mutex<()> = Mutex::new(());
+    PLANS.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+type PlanResult<T> = Result<T, (u16, String)>;
+
+fn load_plan(plan_id: &str) -> PlanResult<PmPlanDto> {
+    store::pm_plan_by_id(plan_id.trim())
+        .ok_or_else(|| (404, format!("Không tìm thấy kế hoạch {plan_id}")))
+}
+
+type PlanEvent = (&'static str, String, Value);
+
+fn publish(state: Option<&AppState>, plan: &PmPlanDto, (kind, task_id, payload): PlanEvent) {
+    if let Some(state) = state {
+        events::append(
+            state,
+            &plan.parent_conversation_id,
+            &plan.plan_id,
+            kind,
+            &task_id,
+            payload,
+        );
+    } else {
+        events::persist(
+            &plan.parent_conversation_id,
+            &plan.plan_id,
+            kind,
+            &task_id,
+            payload,
+        );
+    }
+}
+
+fn save_plan(
+    state: Option<&AppState>,
+    plan: &mut PmPlanDto,
+    events: Vec<PlanEvent>,
+) -> PlanResult<()> {
+    save_plan_with_worker(state, plan, events, None)
+}
+
+fn save_plan_with_worker(
+    state: Option<&AppState>,
+    plan: &mut PmPlanDto,
+    events: Vec<PlanEvent>,
+    new_worker: Option<&store::DelegatedTaskRow>,
+) -> PlanResult<()> {
+    let resolved_workers: Vec<_> = events
+        .iter()
+        .filter(|(kind, id, _)| {
+            !id.is_empty() && matches!(*kind, "task_cancelled" | "task_superseded" | "task_skipped")
+        })
+        .map(|(_, id, _)| id.as_str())
+        .collect();
+    plan.updated_at = Utc::now().to_rfc3339();
+    if !store::upsert_pm_plan(plan, new_worker, &resolved_workers) {
+        return Err((500, "Không lưu được kế hoạch PM vào SQLite.".to_string()));
+    }
+    for event in events {
+        publish(state, plan, event);
+    }
+    if let Some(state) = state {
+        emit_plan_update(state, plan);
+    }
+    Ok(())
+}
 
 fn priority_rank_of(settings: &DelegationSettings, model: &str) -> Option<u32> {
     settings
@@ -125,14 +196,109 @@ fn build_task_prompt(plan: &PmPlanDto, task: &PmPlanTaskDto) -> String {
             .collect::<Vec<_>>()
             .join("\n")
     };
-    format!(
+    super::report::worker_prompt(&format!(
         "## Mục tiêu chung\n{}\n\n\
 ## Task {} — {} (role: {})\n{}\n\n\
 ## Phạm vi file được phép sửa\n{files}\n\n\
 ## Tiêu chí nghiệm thu\n{criteria}\n\n\
-Chỉ sửa trong phạm vi file trên. Khi xong báo cáo ngắn gọn file đã tạo/sửa và kết quả kiểm tra.",
+Chỉ sửa trong phạm vi file trên. Khi xong báo cáo ngắn gọn file đã tạo/sửa và kết quả kiểm tra.\n\
+Nếu không thể tiếp tục, hãy báo status=blocked và ghi lý do trong issues.",
         plan.goal, task.id, task.title, task.role, task.prompt
-    )
+    ))
+}
+
+fn prepare_task(
+    settings: &DelegationSettings,
+    ctx: &selector::SelectionContext,
+    t: PmPlanSubmitTask,
+    id: String,
+) -> PlanResult<PmPlanTaskDto> {
+    let title = t.title.trim().to_string();
+    let prompt = t.prompt.trim().to_string();
+    if title.is_empty() || prompt.is_empty() {
+        return Err((
+            400,
+            format!("Task '{id}' thiếu title hoặc prompt chi tiết."),
+        ));
+    }
+    let role = if t.role.trim().is_empty() {
+        "worker".to_string()
+    } else {
+        t.role.trim().to_string()
+    };
+    let hint = if !t.preferred_role_hint.trim().is_empty() {
+        t.preferred_role_hint.trim().to_string()
+    } else {
+        role.clone()
+    };
+    let complexity = match t.estimated_complexity.trim().to_ascii_lowercase().as_str() {
+        "small" | "medium" | "large" => t.estimated_complexity.trim().to_ascii_lowercase(),
+        _ => "medium".to_string(),
+    };
+    let sel_ctx = selector::SelectionContext {
+        requested_model: t.model.trim().to_string(),
+        preferred_role_hint: hint.clone(),
+        complexity: complexity.clone(),
+        ..ctx.clone()
+    };
+    let assigned = selector::select_next_model(settings, &sel_ctx)
+        .map_err(|e| (409, format!("Task '{id}': {}", e.message())))?;
+    let rank = priority_rank_of(settings, &assigned);
+    Ok(PmPlanTaskDto {
+        id,
+        title,
+        role,
+        preferred_role_hint: hint,
+        requested_model: t.model.trim().to_string(),
+        assigned_model: assigned,
+        priority_rank: rank,
+        wave: 0,
+        scope_files: t
+            .scope_files
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        depends_on: t
+            .depends_on
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        prompt,
+        acceptance_criteria: t
+            .acceptance_criteria
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        estimated_complexity: complexity,
+        status: "planned".to_string(),
+        task_id: String::new(),
+        child_conversation_id: String::new(),
+        summary: String::new(),
+        error: String::new(),
+        fallback_attempts: 0,
+        retries_used: 0,
+        failure_kind: String::new(),
+        files_modified: Vec::new(),
+    })
+}
+
+fn selection_context(settings: &DelegationSettings) -> selector::SelectionContext {
+    selector::SelectionContext {
+        running_by_model: running_by_model_map(settings),
+        quota_pct_by_model: current_quota_pct_map(),
+        ..Default::default()
+    }
+}
+
+fn set_waves(tasks: &mut [PmPlanTaskDto]) -> PlanResult<()> {
+    let waves = compute_waves(tasks).map_err(|err| (400, err))?;
+    for (task, wave) in tasks.iter_mut().zip(waves) {
+        task.wave = wave;
+    }
+    Ok(())
 }
 
 pub fn submit_plan(state: &AppState, req: PmPlanSubmitRequest) -> Result<PmPlanDto, (u16, String)> {
@@ -160,15 +326,13 @@ pub fn submit_plan(state: &AppState, req: PmPlanSubmitRequest) -> Result<PmPlanD
     } else {
         chat::thread::root_of(raw_parent)
     };
-    let used = store::count_delegated_by_root(&root_id);
-    let remaining = settings.max_subagents.saturating_sub(used);
-    if (req.tasks.len() as u32) > remaining {
+    if req.tasks.len() > super::MAX_PLAN_TASKS {
         return Err((
             409,
             format!(
-                "Kế hoạch yêu cầu {} task nhưng chỉ còn {remaining} slot sub-agent (đã dùng {used}/{}). Hãy gộp task nhỏ lại hoặc tăng maxSubagents trong Cài đặt.",
+                "Kế hoạch có {} task, vượt giới hạn {} task mỗi kế hoạch. Hãy gộp task nhỏ lại (số task được phép nhiều hơn số slot: server chạy theo dependsOn và trả slot khi task xong).",
                 req.tasks.len(),
-                settings.max_subagents
+                super::MAX_PLAN_TASKS
             ),
         ));
     }
@@ -181,8 +345,7 @@ pub fn submit_plan(state: &AppState, req: PmPlanSubmitRequest) -> Result<PmPlanD
             .unwrap_or_default()
     };
 
-    let running_map = running_by_model_map(&settings);
-    let quota_map = current_quota_pct_map();
+    let ctx = selection_context(&settings);
     let mut tasks = Vec::with_capacity(req.tasks.len());
     for (idx, t) in req.tasks.into_iter().enumerate() {
         let id = if t.id.trim().is_empty() {
@@ -190,85 +353,13 @@ pub fn submit_plan(state: &AppState, req: PmPlanSubmitRequest) -> Result<PmPlanD
         } else {
             t.id.trim().to_string()
         };
-        let title = t.title.trim().to_string();
-        let prompt = t.prompt.trim().to_string();
-        if title.is_empty() || prompt.is_empty() {
-            return Err((
-                400,
-                format!("Task '{id}' thiếu title hoặc prompt chi tiết."),
-            ));
-        }
-        let role = if t.role.trim().is_empty() {
-            "worker".to_string()
-        } else {
-            t.role.trim().to_string()
-        };
-        let hint = if !t.preferred_role_hint.trim().is_empty() {
-            t.preferred_role_hint.trim().to_string()
-        } else {
-            role.clone()
-        };
-        let sel_ctx = selector::SelectionContext {
-            running_by_model: running_map.clone(),
-            quota_pct_by_model: quota_map.clone(),
-            attempted: HashSet::new(),
-            requested_model: t.model.trim().to_string(),
-            preferred_role_hint: hint.clone(),
-        };
-        let assigned = selector::select_next_model(&settings, &sel_ctx)
-            .map_err(|e| (409, format!("Task '{id}': {}", e.message())))?;
-        let rank = priority_rank_of(&settings, &assigned);
-        let complexity = match t.estimated_complexity.trim().to_ascii_lowercase().as_str() {
-            "small" | "medium" | "large" => t.estimated_complexity.trim().to_ascii_lowercase(),
-            _ => "medium".to_string(),
-        };
-        tasks.push(PmPlanTaskDto {
-            id,
-            title,
-            role,
-            preferred_role_hint: hint,
-            requested_model: t.model.trim().to_string(),
-            assigned_model: assigned,
-            priority_rank: rank,
-            wave: 0,
-            scope_files: t
-                .scope_files
-                .into_iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
-            depends_on: t
-                .depends_on
-                .into_iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
-            prompt,
-            acceptance_criteria: t
-                .acceptance_criteria
-                .into_iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
-            estimated_complexity: complexity,
-            status: "planned".to_string(),
-            task_id: String::new(),
-            child_conversation_id: String::new(),
-            summary: String::new(),
-            error: String::new(),
-            fallback_attempts: 0,
-            files_modified: Vec::new(),
-        });
+        tasks.push(prepare_task(&settings, &ctx, t, id)?);
     }
-
-    let waves = compute_waves(&tasks).map_err(|e| (400, e))?;
-    for (t, w) in tasks.iter_mut().zip(waves) {
-        t.wave = w;
-    }
+    set_waves(&mut tasks)?;
 
     let now = Utc::now().to_rfc3339();
     let auto_approved = settings.auto_approve_plan;
-    let plan = PmPlanDto {
+    let mut plan = PmPlanDto {
         plan_id: format!("plan-{}", Uuid::new_v4().simple()),
         root_conversation_id: root_id.clone(),
         parent_conversation_id: raw_parent.to_string(),
@@ -287,28 +378,32 @@ pub fn submit_plan(state: &AppState, req: PmPlanSubmitRequest) -> Result<PmPlanD
             .filter(|s| !s.is_empty())
             .collect(),
         status: if auto_approved {
-            "approved".to_string()
+            "executing".to_string()
         } else {
             "pending_approval".to_string()
         },
         auto_approved,
         reject_reason: String::new(),
         tasks,
+        verify_round: 0,
+        decision_deadline_at: None,
         created_at: now.clone(),
         updated_at: now,
     };
 
-    if !store::upsert_pm_plan(&plan) {
-        return Err((500, "Không lưu được kế hoạch PM vào SQLite.".to_string()));
-    }
-    emit_plan_update(state, &plan);
-
+    let _guard = lock_plans();
+    let events = if auto_approved {
+        vec![(
+            "plan_approved",
+            String::new(),
+            json!({ "autoApproved": true }),
+        )]
+    } else {
+        Vec::new()
+    };
+    save_plan(Some(state), &mut plan, events)?;
     if auto_approved {
-        let st = state.clone();
-        let pid = plan.plan_id.clone();
-        tokio::spawn(async move {
-            dispatch_ready_tasks(st, &pid).await;
-        });
+        schedule_dispatch(state, &plan.plan_id);
     }
     Ok(plan)
 }
@@ -319,8 +414,8 @@ pub fn override_task_model(
     plan_task_id: &str,
     model: &str,
 ) -> Result<PmPlanDto, (u16, String)> {
-    let mut plan = store::pm_plan_by_id(plan_id.trim())
-        .ok_or_else(|| (404, format!("Không tìm thấy kế hoạch {plan_id}")))?;
+    let _guard = lock_plans();
+    let mut plan = load_plan(plan_id)?;
     if !matches!(plan.status.as_str(), "pending_approval" | "approved") {
         return Err((
             409,
@@ -344,9 +439,7 @@ pub fn override_task_model(
     task.requested_model = clean_model.to_string();
     task.assigned_model = clean_model.to_string();
     task.priority_rank = priority_rank_of(&settings, clean_model);
-    plan.updated_at = Utc::now().to_rfc3339();
-    store::upsert_pm_plan(&plan);
-    emit_plan_update(state, &plan);
+    save_plan(Some(state), &mut plan, Vec::new())?;
     Ok(plan)
 }
 
@@ -355,13 +448,8 @@ pub async fn approve_plan(
     plan_id: &str,
     enable_auto_approve: Option<bool>,
 ) -> Result<PmPlanDto, (u16, String)> {
-    if let Some(flag) = enable_auto_approve {
-        let mut settings = get_settings();
-        settings.auto_approve_plan = flag;
-        let _ = super::save_settings(settings);
-    }
-    let mut plan = store::pm_plan_by_id(plan_id.trim())
-        .ok_or_else(|| (404, format!("Không tìm thấy kế hoạch {plan_id}")))?;
+    let _guard = lock_plans();
+    let mut plan = load_plan(plan_id)?;
     if plan.status != "pending_approval" && plan.status != "approved" {
         return Err((
             409,
@@ -371,16 +459,22 @@ pub async fn approve_plan(
             ),
         ));
     }
+    if let Some(flag) = enable_auto_approve {
+        let mut settings = get_settings();
+        settings.auto_approve_plan = flag;
+        let _ = super::save_settings(settings);
+    }
     plan.status = "executing".to_string();
-    plan.updated_at = Utc::now().to_rfc3339();
-    store::upsert_pm_plan(&plan);
-    emit_plan_update(&state, &plan);
-
-    let st = state.clone();
-    let pid = plan.plan_id.clone();
-    tokio::spawn(async move {
-        dispatch_ready_tasks(st, &pid).await;
-    });
+    save_plan(
+        Some(&state),
+        &mut plan,
+        vec![(
+            "plan_approved",
+            String::new(),
+            json!({ "autoApproved": false }),
+        )],
+    )?;
+    schedule_dispatch(&state, &plan.plan_id);
     Ok(plan)
 }
 
@@ -389,236 +483,851 @@ pub fn reject_plan(
     plan_id: &str,
     reason: &str,
 ) -> Result<PmPlanDto, (u16, String)> {
-    let mut plan = store::pm_plan_by_id(plan_id.trim())
-        .ok_or_else(|| (404, format!("Không tìm thấy kế hoạch {plan_id}")))?;
+    let _guard = lock_plans();
+    let mut plan = load_plan(plan_id)?;
     if !matches!(plan.status.as_str(), "pending_approval" | "approved") {
         return Err((409, "Chỉ từ chối được kế hoạch đang chờ duyệt.".to_string()));
     }
-    plan.status = "rejected".to_string();
     plan.reject_reason = reason.trim().to_string();
-    for t in &mut plan.tasks {
-        if t.status == "planned" {
-            t.status = "cancelled".to_string();
-        }
-    }
-    plan.updated_at = Utc::now().to_rfc3339();
-    store::upsert_pm_plan(&plan);
-    emit_plan_update(state, &plan);
+    let mut events = vec![(
+        "plan_rejected",
+        String::new(),
+        json!({ "reason": plan.reject_reason }),
+    )];
+    cancel_waiting_tasks(&mut plan, &mut events, reason, |task| is_waiting(task));
+    close_plan(&mut plan, &mut events, "rejected", reason, Vec::new());
+    save_plan(Some(state), &mut plan, events)?;
     Ok(plan)
 }
 
-/// Khởi chạy mọi task đã đủ điều kiện (`dependsOn` đã `completed`), tôn trọng `max_concurrent_total`.
-pub async fn dispatch_ready_tasks(state: AppState, plan_id: &str) {
-    let settings = get_settings();
-    let Some(mut plan) = store::pm_plan_by_id(plan_id) else {
-        return;
-    };
-    if !matches!(plan.status.as_str(), "approved" | "executing") {
-        return;
-    }
+fn is_waiting(task: &PmPlanTaskDto) -> bool {
+    matches!(task.status.as_str(), "planned" | "queued")
+        || (task.status == "blocked" && task.failure_kind.is_empty())
+}
 
-    let status_by_id: HashMap<String, String> = plan
+fn needs_decision(task: &PmPlanTaskDto) -> bool {
+    matches!(task.status.as_str(), "failed" | "interrupted")
+        || (task.status == "cancelled" && task.failure_kind != "dependency_cancelled")
+        || (task.status == "blocked" && !task.failure_kind.is_empty())
+}
+
+fn task_event(kind: &'static str, task: &PmPlanTaskDto, mut payload: Value) -> PlanEvent {
+    payload["planTaskId"] = json!(task.id);
+    (kind, task.task_id.clone(), payload)
+}
+
+fn cancel_waiting_tasks(
+    plan: &mut PmPlanDto,
+    events: &mut Vec<PlanEvent>,
+    reason: &str,
+    mut should_cancel: impl FnMut(&PmPlanTaskDto) -> bool,
+) {
+    for task in &mut plan.tasks {
+        if should_cancel(task) {
+            task.status = "cancelled".to_string();
+            task.failure_kind = "dependency_cancelled".to_string();
+            task.error = reason.to_string();
+            events.push(task_event(
+                "task_cancelled",
+                task,
+                json!({ "error": reason }),
+            ));
+        }
+    }
+}
+
+fn failed_tasks(plan: &PmPlanDto) -> Vec<String> {
+    plan.tasks
+        .iter()
+        .filter(|task| needs_decision(task) || task.status == "cancelled")
+        .map(|task| task.id.clone())
+        .collect()
+}
+
+fn close_plan(
+    plan: &mut PmPlanDto,
+    events: &mut Vec<PlanEvent>,
+    verdict: &str,
+    notes: &str,
+    failed: Vec<String>,
+) {
+    plan.status = if verdict == "pass" {
+        "completed"
+    } else {
+        verdict
+    }
+    .to_string();
+    plan.decision_deadline_at = None;
+    events.push((
+        "plan_closed",
+        String::new(),
+        json!({ "verdict": verdict, "notes": notes, "failedTasks": failed }),
+    ));
+}
+
+/// Truyền trạng thái blocked theo thứ tự DAG, kể cả khi đã kín slot chạy.
+fn ready_tasks(plan: &mut PmPlanDto, events: &mut Vec<PlanEvent>) -> Vec<usize> {
+    let mut order: Vec<_> = (0..plan.tasks.len()).collect();
+    order.sort_by_key(|&idx| plan.tasks[idx].wave);
+    let indexes: HashMap<_, _> = plan
         .tasks
         .iter()
-        .map(|t| (t.id.clone(), t.status.clone()))
+        .enumerate()
+        .map(|(idx, task)| (task.id.clone(), idx))
         .collect();
-    let mut running_count = plan.tasks.iter().filter(|t| t.status == "running").count() as u32;
-    let max_c = settings.max_concurrent_total.max(1);
-
-    let mut to_launch = Vec::new();
-    for i in 0..plan.tasks.len() {
-        if running_count >= max_c {
-            break;
-        }
-        let t = &plan.tasks[i];
-        if !matches!(t.status.as_str(), "planned" | "queued") {
+    let mut ready = Vec::new();
+    for idx in order {
+        if !is_waiting(&plan.tasks[idx]) {
             continue;
         }
-        let deps_done = t
+        let deps = plan.tasks[idx]
             .depends_on
             .iter()
-            .all(|d| status_by_id.get(d).map(String::as_str) == Some("completed"));
-        if deps_done {
-            to_launch.push(i);
-            running_count += 1;
-        } else if t.depends_on.iter().any(|d| {
-            matches!(
-                status_by_id.get(d).map(String::as_str),
-                Some("failed" | "cancelled")
-            )
-        }) {
-            plan.tasks[i].status = "cancelled".to_string();
-            plan.tasks[i].error = "Task phụ thuộc trước đó thất bại hoặc bị hủy.".to_string();
+            .filter_map(|id| indexes.get(id));
+        let failed: Vec<_> = deps
+            .clone()
+            .filter_map(|&dep| {
+                let task = &plan.tasks[dep];
+                (needs_decision(task) || task.status == "blocked").then_some(task.id.clone())
+            })
+            .collect();
+        if !failed.is_empty() && plan.tasks[idx].status != "blocked" {
+            let task = &mut plan.tasks[idx];
+            task.status = "blocked".to_string();
+            task.error = format!("Đang chờ xử lý task phụ thuộc: {}.", failed.join(", "));
+            events.push(task_event(
+                "task_blocked",
+                task,
+                json!({
+                    "dependsOn": failed, "error": task.error
+                }),
+            ));
+        } else if deps.clone().count() == plan.tasks[idx].depends_on.len()
+            && deps
+                .clone()
+                .all(|&dep| matches!(plan.tasks[dep].status.as_str(), "completed" | "skipped"))
+        {
+            ready.push(idx);
         }
     }
+    ready
+}
 
-    if !to_launch.is_empty() {
-        plan.status = "executing".to_string();
-        for &idx in &to_launch {
+fn check_plan_completion(
+    plan: &mut PmPlanDto,
+    settings: &DelegationSettings,
+    now: DateTime<Utc>,
+    events: &mut Vec<PlanEvent>,
+) {
+    check_plan_completion_with_knobs(plan, settings, now, events, knobs::get());
+}
+
+fn check_plan_completion_with_knobs(
+    plan: &mut PmPlanDto,
+    settings: &DelegationSettings,
+    now: DateTime<Utc>,
+    events: &mut Vec<PlanEvent>,
+    timing: &knobs::PmKnobs,
+) {
+    if plan
+        .tasks
+        .iter()
+        .any(|task| matches!(task.status.as_str(), "running" | "planned" | "queued"))
+    {
+        return;
+    }
+    let pending: Vec<_> = plan.tasks.iter().filter(|task| needs_decision(task)).map(|task| {
+        let kind = if task.failure_kind.is_empty() {
+            super::failure_kind(&task.error, matches!(task.status.as_str(), "interrupted" | "cancelled"), None)
+        } else {
+            &task.failure_kind
+        };
+        json!({
+            "planTaskId": task.id, "taskId": task.task_id, "failureKind": kind, "error": task.error,
+        })
+    }).collect();
+    if !pending.is_empty() {
+        match plan.decision_deadline_at {
+            Some(deadline) if deadline <= now => {
+                let failed = failed_tasks(plan);
+                let reason = "Đã hết thời gian chờ quyết định xử lý task.";
+                cancel_waiting_tasks(plan, events, reason, |task| task.status == "blocked");
+                close_plan(plan, events, "unresolved", reason, failed);
+            }
+            Some(_) => {}
+            None => {
+                let deadline = now
+                    + chrono::Duration::seconds(
+                        timing.decision_timeout_secs(settings.decision_timeout_mins),
+                    );
+                plan.status = "executing".to_string();
+                plan.decision_deadline_at = Some(deadline);
+                events.push((
+                    "decision_required",
+                    String::new(),
+                    json!({
+                        "pending": pending, "deadlineAt": deadline,
+                    }),
+                ));
+            }
+        }
+        return;
+    }
+    plan.decision_deadline_at = None;
+    plan.status = "verifying".to_string();
+    plan.verify_round += 1;
+    let files: BTreeSet<_> = plan
+        .tasks
+        .iter()
+        .flat_map(|task| &task.files_modified)
+        .collect();
+    let tasks: Vec<_> = plan
+        .tasks
+        .iter()
+        .map(|task| {
+            json!({
+                "planTaskId": task.id, "title": task.title, "status": task.status,
+                "summary": task.summary, "filesModified": task.files_modified,
+            })
+        })
+        .collect();
+    events.push((
+        "verify_requested",
+        String::new(),
+        json!({
+            "round": plan.verify_round, "maxVerifyRounds": settings.max_verify_rounds,
+            "tasks": tasks, "filesModified": files, "verificationSteps": plan.verification_steps,
+            "failedTasks": failed_tasks(plan),
+        }),
+    ));
+}
+
+fn schedule_decision(state: Option<&AppState>, plan: &PmPlanDto, deadline: DateTime<Utc>) {
+    let state = state.cloned();
+    let plan_id = plan.plan_id.clone();
+    tokio::spawn(async move {
+        let delay = (deadline - Utc::now()).to_std().unwrap_or_default();
+        tokio::time::sleep(delay).await;
+        let _guard = lock_plans();
+        let Ok(mut plan) = load_plan(&plan_id) else {
+            return;
+        };
+        if plan.status != "executing" || plan.decision_deadline_at != Some(deadline) {
+            return;
+        }
+        let now = Utc::now();
+        if now < deadline {
+            schedule_decision(state.as_ref(), &plan, deadline);
+            return;
+        }
+        let mut events = Vec::new();
+        check_plan_completion(&mut plan, &get_settings(), now, &mut events);
+        if !events.is_empty() {
+            let _ = save_plan(state.as_ref(), &mut plan, events);
+        }
+    });
+}
+
+fn schedule_dispatch(state: &AppState, plan_id: &str) {
+    let state = state.clone();
+    let plan_id = plan_id.to_string();
+    tokio::spawn(async move { dispatch_ready_tasks(state, &plan_id).await });
+}
+
+fn reserve_task(state: &AppState, plan_id: &str) -> PlanResult<Option<(PmPlanDto, usize)>> {
+    let _guard = lock_plans();
+    let mut plan = load_plan(plan_id)?;
+    if !matches!(plan.status.as_str(), "approved" | "executing") {
+        return Ok(None);
+    }
+    let settings = get_settings();
+    let mut events = Vec::new();
+    let ready = ready_tasks(&mut plan, &mut events);
+    let mut launch = None;
+    let previous_deadline = plan.decision_deadline_at;
+    if let Some(&idx) = ready.first() {
+        let running = store::count_delegated_running_by_root(&plan.root_conversation_id);
+        let launching = store::active_pm_plans()
+            .iter()
+            .filter(|other| other.root_conversation_id == plan.root_conversation_id)
+            .any(|other| {
+                other
+                    .tasks
+                    .iter()
+                    .any(|task| task.status == "running" && task.task_id.is_empty())
+            });
+        if running < super::max_active_subagents(&settings) && !launching {
+            launch = Some(idx);
+            plan.status = "executing".to_string();
+            plan.decision_deadline_at = None;
             plan.tasks[idx].status = "running".to_string();
+            plan.tasks[idx].error.clear();
         }
-        plan.updated_at = Utc::now().to_rfc3339();
-        store::upsert_pm_plan(&plan);
-        emit_plan_update(&state, &plan);
+    } else {
+        check_plan_completion(&mut plan, &settings, Utc::now(), &mut events);
     }
+    if launch.is_some() || !events.is_empty() {
+        save_plan(Some(state), &mut plan, events)?;
+        if let Some(deadline) = plan
+            .decision_deadline_at
+            .filter(|d| Some(*d) != previous_deadline)
+        {
+            schedule_decision(Some(state), &plan, deadline);
+        }
+    }
+    Ok(launch.map(|idx| (plan, idx)))
+}
 
-    for idx in to_launch {
-        let t = plan.tasks[idx].clone();
-        let prompt = build_task_prompt(&plan, &t);
+pub async fn dispatch_ready_tasks(state: AppState, plan_id: &str) {
+    loop {
+        let (plan, idx) = match reserve_task(&state, plan_id) {
+            Ok(Some(reservation)) => reservation,
+            Ok(None) => return,
+            Err((_, error)) => {
+                tracing::warn!(plan_id, %error, "Không điều phối được kế hoạch PM");
+                return;
+            }
+        };
+        let task = &plan.tasks[idx];
         let req = DelegationStartRequest {
             parent_conversation_id: plan.parent_conversation_id.clone(),
             project_path: plan.project_path.clone(),
-            title: format!("{} · {}", t.id, t.title),
-            prompt,
-            role: t.role.clone(),
-            model: t.requested_model.clone(),
-            preferred_role_hint: t.preferred_role_hint.clone(),
+            title: format!("{} · {}", task.id, task.title),
+            prompt: build_task_prompt(&plan, task),
+            role: task.role.clone(),
+            model: task.assigned_model.clone(),
+            preferred_role_hint: task.preferred_role_hint.clone(),
             parent_step_index: 0,
         };
-        let res = start_task(state.clone(), req).await;
-        if let Some(mut fresh) = store::pm_plan_by_id(plan_id) {
-            if let Some(slot) = fresh.tasks.get_mut(idx) {
-                match res {
-                    Ok((dto, _)) => {
-                        slot.status = "running".to_string();
-                        slot.task_id = dto.task_id;
-                        slot.child_conversation_id = dto.child_conversation_id;
-                        slot.assigned_model = dto.assigned_model;
-                        slot.error.clear();
-                    }
-                    Err((_, err)) => {
-                        slot.status = "failed".to_string();
-                        slot.error = err;
-                    }
+        if let Err((_, error)) = super::start_plan_task(state.clone(), req, plan_id, &task.id).await
+        {
+            let _guard = lock_plans();
+            let Ok(mut current) = load_plan(plan_id) else {
+                return;
+            };
+            let slot = &mut current.tasks[idx];
+            if slot.status == "running" && slot.task_id.is_empty() {
+                slot.status = "failed".to_string();
+                slot.failure_kind = super::failure_kind(&error, false, None).to_string();
+                slot.error = error;
+                let settings = get_settings();
+                let event = task_event(
+                    "task_failed",
+                    slot,
+                    super::failure_payload(
+                        &slot.title,
+                        &slot.assigned_model,
+                        &slot.failure_kind,
+                        &slot.error,
+                        &slot.summary,
+                        &slot.files_modified,
+                        Vec::new(),
+                        slot.retries_used,
+                        false,
+                        &settings,
+                    ),
+                );
+                if save_plan(Some(&state), &mut current, vec![event]).is_err() {
+                    return;
                 }
             }
-            fresh.updated_at = Utc::now().to_rfc3339();
-            store::upsert_pm_plan(&fresh);
-            emit_plan_update(&state, &fresh);
-            check_plan_completion(state.clone(), &fresh.plan_id).await;
+        }
+        // Nếu worker kết thúc ngay lúc khởi tạo, kết quả đã được đồng bộ trước khi đến đây.
+        wake_other_plans(&state, &plan.root_conversation_id, plan_id);
+    }
+}
+
+pub(super) fn bind_plan_worker(
+    state: &AppState,
+    plan_id: &str,
+    plan_task_id: &str,
+    row: &store::DelegatedTaskRow,
+) -> bool {
+    let _guard = lock_plans();
+    let Ok(mut plan) = load_plan(plan_id) else {
+        return false;
+    };
+    let Some(task) = plan.tasks.iter_mut().find(|task| task.id == plan_task_id) else {
+        return false;
+    };
+    if plan.status != "executing" || task.status != "running" || !task.task_id.is_empty() {
+        return false;
+    }
+    task.task_id.clone_from(&row.task_id);
+    task.child_conversation_id
+        .clone_from(&row.child_conversation_id);
+    task.assigned_model.clone_from(&row.assigned_model);
+    let event = task_event(
+        "task_started",
+        task,
+        json!({ "title": task.title, "model": task.assigned_model }),
+    );
+    save_plan_with_worker(Some(state), &mut plan, vec![event], Some(row)).is_ok()
+}
+
+fn wake_other_plans(state: &AppState, root: &str, exclude: &str) {
+    for plan in store::list_pm_plans_for_root(root) {
+        if plan.plan_id != exclude && matches!(plan.status.as_str(), "executing" | "approved") {
+            schedule_dispatch(state, &plan.plan_id);
         }
     }
 }
 
-/// Đồng bộ kết quả 1 `delegated_task` vào `pm_plans` và tự kích hoạt wave kế tiếp hoặc bước kiểm chứng PM.
+fn copy_worker_state(
+    task: &mut PmPlanTaskDto,
+    dto: DelegatedTaskDto,
+    retries_used: u32,
+    kind: Option<&str>,
+    files: &[String],
+) {
+    if let Some(kind) = kind {
+        task.failure_kind = kind.to_string();
+    } else if task.status != dto.status {
+        task.failure_kind.clear();
+    }
+    task.status = dto.status;
+    task.assigned_model = dto.assigned_model;
+    task.child_conversation_id = dto.child_conversation_id;
+    task.summary = dto.summary;
+    task.error = dto.error;
+    task.fallback_attempts = dto.fallback_attempts;
+    task.retries_used = retries_used;
+    if task.status == "blocked" && task.failure_kind.is_empty() {
+        task.failure_kind = "worker_blocked".to_string();
+    }
+    task.files_modified.extend(dto.files_modified);
+    task.files_modified.extend_from_slice(files);
+    task.files_modified.sort();
+    task.files_modified.dedup();
+}
+
 pub fn sync_from_delegated_task(state: &AppState, task_id: &str) {
+    sync_worker_result(state, task_id, None, &[]);
+}
+
+pub(super) fn sync_worker_result(
+    state: &AppState,
+    task_id: &str,
+    kind: Option<&str>,
+    files: &[String],
+) {
     let Some(row) = store::delegated_task_by_id(task_id) else {
         return;
     };
-    let dto = row_to_dto(row);
-    for mut plan in store::active_pm_plans() {
-        let mut touched = false;
-        for t in &mut plan.tasks {
-            if t.task_id == task_id {
-                t.status = dto.status.clone();
-                t.assigned_model = dto.assigned_model.clone();
-                t.child_conversation_id = dto.child_conversation_id.clone();
-                t.summary = dto.summary.clone();
-                t.error = dto.error.clone();
-                t.fallback_attempts = dto.fallback_attempts;
-                t.files_modified = dto.files_modified.clone();
-                touched = true;
-            }
+    let dto = row_to_dto(row.clone());
+    let _guard = lock_plans();
+    if !store::delegated_task_by_id(task_id).is_some_and(|fresh| fresh.updated_at == row.updated_at)
+    {
+        return;
+    }
+    for mut plan in store::list_pm_plans_for_root(&row.root_conversation_id) {
+        if !matches!(plan.status.as_str(), "executing" | "needs_fix") {
+            continue;
         }
-        if touched {
-            plan.updated_at = Utc::now().to_rfc3339();
-            store::upsert_pm_plan(&plan);
-            emit_plan_update(state, &plan);
-            let st = state.clone();
-            let pid = plan.plan_id.clone();
-            tokio::spawn(async move {
-                check_plan_completion(st.clone(), &pid).await;
-                dispatch_ready_tasks(st, &pid).await;
-            });
+        let Some(task) = plan.tasks.iter_mut().find(|task| task.task_id == task_id) else {
+            continue;
+        };
+        if matches!(task.status.as_str(), "skipped" | "superseded")
+            || task.failure_kind == "dependency_cancelled"
+        {
+            continue;
         }
+        copy_worker_state(task, dto.clone(), row.retries_used, kind, files);
+        let _ = save_plan(Some(state), &mut plan, Vec::new());
+    }
+    wake_other_plans(state, &row.root_conversation_id, "");
+}
+
+fn check_retry_limit(retries_used: u32, settings: &DelegationSettings) -> PlanResult<()> {
+    if retries_used >= settings.max_task_retries {
+        return Err((
+            409,
+            "Đã hết lượt thử lại, phải thay thế hoặc bỏ qua task.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn begin_reply(
+    state: &AppState,
+    row: &store::DelegatedTaskRow,
+    model: &str,
+) -> PlanResult<store::DelegatedTaskRow> {
+    let _guard = lock_plans();
+    let settings = get_settings();
+    let mut linked = store::list_pm_plans_for_root(&row.root_conversation_id)
+        .into_iter()
+        .find_map(|plan| {
+            let idx = plan
+                .tasks
+                .iter()
+                .position(|task| task.task_id == row.task_id)?;
+            Some((plan, idx))
+        });
+    if let Some((plan, idx)) = &linked {
+        check_editable(plan)?;
+        if !needs_decision(&plan.tasks[*idx]) {
+            return Err((409, "Task không ở trạng thái cần tiếp tục.".to_string()));
+        }
+    }
+    if !matches!(
+        row.status.as_str(),
+        "failed" | "interrupted" | "blocked" | "cancelled" | "completed"
+    ) {
+        return Err((409, "Task đang chạy hoặc không thể tiếp tục.".to_string()));
+    }
+    check_retry_limit(row.retries_used, &settings)?;
+    if store::count_delegated_running_by_root(&row.root_conversation_id)
+        >= super::max_active_subagents(&settings)
+    {
+        return Err((
+            409,
+            "Đã đạt giới hạn task chạy đồng thời. Hãy chờ một task hoàn tất.".to_string(),
+        ));
+    }
+    if !store::resume_delegated_task(row, model) {
+        return Err((
+            409,
+            "Task đã đổi trạng thái trong lúc tiếp tục.".to_string(),
+        ));
+    }
+    if let Some((plan, idx)) = &mut linked {
+        let task = &mut plan.tasks[*idx];
+        task.status = "running".to_string();
+        task.retries_used = row.retries_used + 1;
+        task.assigned_model = model.to_string();
+        task.priority_rank = priority_rank_of(&settings, model);
+        task.error.clear();
+        task.failure_kind.clear();
+        plan.status = "executing".to_string();
+        plan.decision_deadline_at = None;
+        if let Err(err) = save_plan(Some(state), plan, Vec::new()) {
+            store::rollback_delegated_reply(row);
+            return Err(err);
+        }
+    }
+    store::delegated_task_by_id(&row.task_id)
+        .ok_or_else(|| (500, "Không đọc lại được task đang tiếp tục.".to_string()))
+}
+
+fn task_index(plan: &PmPlanDto, id: &str) -> PlanResult<usize> {
+    plan.tasks
+        .iter()
+        .position(|task| task.id == id.trim())
+        .ok_or_else(|| (404, format!("Không tìm thấy task {id}")))
+}
+
+fn check_editable(plan: &PmPlanDto) -> PlanResult<()> {
+    if plan
+        .decision_deadline_at
+        .is_some_and(|deadline| deadline <= Utc::now())
+    {
+        return Err((
+            409,
+            "Đã hết thời gian chờ quyết định xử lý task.".to_string(),
+        ));
+    }
+    if matches!(plan.status.as_str(), "executing" | "needs_fix") {
+        Ok(())
+    } else {
+        Err((
+            409,
+            "Kế hoạch không ở trạng thái thực thi hoặc chờ sửa.".to_string(),
+        ))
     }
 }
 
-async fn check_plan_completion(state: AppState, plan_id: &str) {
-    let Some(mut plan) = store::pm_plan_by_id(plan_id) else {
-        return;
-    };
-    if !matches!(plan.status.as_str(), "executing" | "approved") {
-        return;
+fn insert_task(
+    plan: &mut PmPlanDto,
+    task: PmPlanTaskDto,
+    replaces: Option<&str>,
+) -> PlanResult<Vec<PlanEvent>> {
+    if task.id.is_empty() || plan.tasks.iter().any(|existing| existing.id == task.id) {
+        return Err((400, "ID task mới bị trống hoặc trùng lặp.".to_string()));
     }
-    let all_terminal = plan.tasks.iter().all(|t| {
-        matches!(
-            t.status.as_str(),
-            "completed" | "failed" | "cancelled" | "interrupted"
-        )
-    });
-    if !all_terminal {
-        return;
+    let mut tasks = plan.tasks.clone();
+    let mut events = Vec::new();
+    if let Some(id) = replaces {
+        let idx = task_index(plan, id)?;
+        if !needs_decision(&tasks[idx]) && tasks[idx].status != "blocked" {
+            return Err((
+                409,
+                "Chỉ thay thế được task gặp lỗi hoặc đang bị chặn.".to_string(),
+            ));
+        }
+        let replaced = &mut tasks[idx];
+        replaced.status = "superseded".to_string();
+        replaced.failure_kind.clear();
+        events.push(task_event(
+            "task_superseded",
+            replaced,
+            json!({ "replacementPlanTaskId": task.id }),
+        ));
+        for existing in &mut tasks {
+            for dep in &mut existing.depends_on {
+                if dep == id.trim() {
+                    dep.clone_from(&task.id);
+                }
+            }
+        }
     }
-    let any_failed = plan
-        .tasks
-        .iter()
-        .any(|t| matches!(t.status.as_str(), "failed" | "interrupted"));
-    plan.status = if any_failed {
-        "failed".to_string()
-    } else {
-        "completed".to_string()
-    };
-    plan.updated_at = Utc::now().to_rfc3339();
-    store::upsert_pm_plan(&plan);
-    emit_plan_update(&state, &plan);
-
-    // Gửi lượt kiểm chứng & tổng hợp về cho conversation PM cha (nếu không phải auto-mode bị chặn)
-    let parent_model = store::conversation_model(&plan.parent_conversation_id)
-        .or_else(|| store::conversation_model(&plan.root_conversation_id))
-        .unwrap_or_default();
-    if parent_model.is_empty() || plan.project_path.is_empty() {
-        return;
-    }
-    let summary_lines: Vec<String> = plan
-        .tasks
-        .iter()
-        .map(|t| {
-            let short = if !t.summary.is_empty() {
-                t.summary.chars().take(240).collect::<String>()
-            } else if !t.error.is_empty() {
-                t.error.clone()
-            } else {
-                String::new()
-            };
+    if tasks.len() >= super::MAX_PLAN_TASKS {
+        return Err((
+            409,
             format!(
-                "- {} `{}` ({}) — `{}`: {}",
-                t.id, t.title, t.assigned_model, t.status, short
-            )
+                "Kế hoạch đã có {} task, đạt giới hạn mỗi kế hoạch. Hãy hủy hoặc bỏ qua bớt task trước khi thêm.",
+                super::MAX_PLAN_TASKS
+            ),
+        ));
+    }
+    if task.depends_on.iter().any(|dep| {
+        tasks.iter().any(|t| {
+            t.id == *dep && (t.status == "superseded" || t.failure_kind == "dependency_cancelled")
         })
-        .collect();
-    let verify_lines = if plan.verification_steps.is_empty() {
-        "- Chạy kiểm tra phù hợp và review `git diff`.".to_string()
-    } else {
-        plan.verification_steps
+    }) {
+        return Err((
+            400,
+            "Task mới phụ thuộc vào task đã bị hủy hoặc thay thế.".to_string(),
+        ));
+    }
+    tasks.push(task);
+    set_waves(&mut tasks)?;
+    plan.tasks = tasks;
+    Ok(events)
+}
+
+pub async fn add_task(
+    state: &AppState,
+    plan_id: &str,
+    task: PmPlanSubmitTask,
+    replaces: Option<&str>,
+) -> PlanResult<PmPlanDto> {
+    let settings = get_settings();
+    let id = task.id.trim().to_string();
+    if replaces.is_some_and(|old| task.depends_on.iter().any(|dep| dep.trim() == old.trim())) {
+        return Err((
+            400,
+            "Task thay thế không thể phụ thuộc vào task bị thay thế.".to_string(),
+        ));
+    }
+    let task = prepare_task(&settings, &selection_context(&settings), task, id)?;
+    {
+        let _guard = lock_plans();
+        let mut plan = load_plan(plan_id)?;
+        check_editable(&plan)?;
+        let events = insert_task(&mut plan, task, replaces)?;
+        plan.status = "executing".to_string();
+        plan.decision_deadline_at = None;
+        save_plan(Some(state), &mut plan, events)?;
+    }
+    dispatch_ready_tasks(state.clone(), plan_id.trim()).await;
+    load_plan(plan_id)
+}
+
+fn apply_skip(
+    plan: &mut PmPlanDto,
+    id: &str,
+    reason: &str,
+    unblock: bool,
+) -> PlanResult<Vec<PlanEvent>> {
+    let idx = task_index(plan, id)?;
+    let task = &mut plan.tasks[idx];
+    if !needs_decision(task) && task.status != "blocked" {
+        return Err((
+            409,
+            "Chỉ bỏ qua được task gặp lỗi hoặc đang bị chặn.".to_string(),
+        ));
+    }
+    task.status = "skipped".to_string();
+    task.error = reason.to_string();
+    task.failure_kind.clear();
+    let mut events = vec![task_event(
+        "task_skipped",
+        task,
+        json!({
+            "reason": reason, "unblockDependents": unblock,
+        }),
+    )];
+    if !unblock {
+        let mut descendants = BTreeSet::from([task.id.clone()]);
+        let mut ordered: Vec<_> = plan.tasks.iter().collect();
+        ordered.sort_by_key(|task| task.wave);
+        for task in ordered {
+            if task.depends_on.iter().any(|dep| descendants.contains(dep)) {
+                descendants.insert(task.id.clone());
+            }
+        }
+        cancel_waiting_tasks(
+            plan,
+            &mut events,
+            "Task phụ thuộc vào task đã bị bỏ qua.",
+            |task| (is_waiting(task) || task.status == "blocked") && descendants.contains(&task.id),
+        );
+    }
+    Ok(events)
+}
+
+pub async fn skip_task(
+    state: &AppState,
+    plan_id: &str,
+    plan_task_id: &str,
+    reason: &str,
+    unblock_dependents: bool,
+) -> PlanResult<PmPlanDto> {
+    {
+        let _guard = lock_plans();
+        let mut plan = load_plan(plan_id)?;
+        check_editable(&plan)?;
+        let events = apply_skip(&mut plan, plan_task_id, reason.trim(), unblock_dependents)?;
+        plan.status = "executing".to_string();
+        plan.decision_deadline_at = None;
+        save_plan(Some(state), &mut plan, events)?;
+    }
+    dispatch_ready_tasks(state.clone(), plan_id.trim()).await;
+    load_plan(plan_id)
+}
+
+fn apply_verification(
+    plan: &mut PmPlanDto,
+    settings: &DelegationSettings,
+    verdict: &str,
+    notes: &str,
+    failed: &[String],
+) -> PlanResult<Vec<PlanEvent>> {
+    if plan.status != "verifying" {
+        return Err((409, "Kế hoạch không chờ kết quả kiểm chứng.".to_string()));
+    }
+    let mut events = Vec::new();
+    let failed: BTreeSet<_> = failed.iter().map(|id| id.trim()).collect();
+    let mut indexes = Vec::new();
+    for id in failed {
+        let idx = plan
+            .tasks
             .iter()
-            .map(|v| format!("- {v}"))
-            .collect::<Vec<_>>()
-            .join("\n")
+            .position(|task| task.id == id || (!id.is_empty() && task.task_id == id))
+            .ok_or_else(|| (400, format!("Task kiểm chứng '{id}' không thuộc kế hoạch.")))?;
+        if matches!(plan.tasks[idx].status.as_str(), "skipped" | "superseded") {
+            return Err((409, format!("Task '{id}' đã được bỏ qua hoặc thay thế.")));
+        }
+        indexes.push(idx);
+    }
+    match verdict {
+        "pass" if indexes.is_empty() => close_plan(plan, &mut events, "pass", notes, Vec::new()),
+        "pass" => {
+            return Err((
+                400,
+                "Kết quả đạt không thể kèm task kiểm chứng thất bại.".to_string(),
+            ))
+        }
+        "fail" if plan.verify_round >= settings.max_verify_rounds => {
+            let failed = indexes
+                .into_iter()
+                .map(|idx| plan.tasks[idx].id.clone())
+                .collect();
+            close_plan(plan, &mut events, "unresolved", notes, failed);
+        }
+        "fail" => {
+            plan.status = "needs_fix".to_string();
+            for idx in indexes {
+                let task = &mut plan.tasks[idx];
+                task.status = "failed".to_string();
+                task.failure_kind = "verification_failed".to_string();
+                task.error = notes.to_string();
+            }
+        }
+        _ => {
+            return Err((
+                400,
+                "Kết quả kiểm chứng phải là pass hoặc fail.".to_string(),
+            ))
+        }
+    }
+    Ok(events)
+}
+
+pub fn report_verification(
+    state: &AppState,
+    plan_id: &str,
+    verdict: &str,
+    notes: &str,
+    failed_tasks: &[String],
+) -> PlanResult<PmPlanDto> {
+    let _guard = lock_plans();
+    let mut plan = load_plan(plan_id)?;
+    let events = apply_verification(
+        &mut plan,
+        &get_settings(),
+        verdict.trim(),
+        notes.trim(),
+        failed_tasks,
+    )?;
+    save_plan(Some(state), &mut plan, events)?;
+    Ok(plan)
+}
+
+pub fn cancel_plan(state: &AppState, plan_id: &str, reason: &str) -> PlanResult<PmPlanDto> {
+    let (plan, children) = {
+        let _guard = lock_plans();
+        let mut plan = load_plan(plan_id)?;
+        if !matches!(
+            plan.status.as_str(),
+            "pending_approval" | "approved" | "executing" | "verifying" | "needs_fix"
+        ) {
+            return Err((409, "Kế hoạch đã kết thúc.".to_string()));
+        }
+        let failed = failed_tasks(&plan);
+        let mut events = Vec::new();
+        cancel_waiting_tasks(&mut plan, &mut events, reason, |task| {
+            is_waiting(task) || matches!(task.status.as_str(), "running" | "blocked")
+        });
+        let children: Vec<_> = plan
+            .tasks
+            .iter()
+            .filter(|task| task.status == "cancelled" && !task.child_conversation_id.is_empty())
+            .map(|task| task.child_conversation_id.clone())
+            .collect();
+        close_plan(&mut plan, &mut events, "cancelled", reason, failed);
+        save_plan(Some(state), &mut plan, events)?;
+        (plan, children)
     };
-    let followup_prompt = format!(
-        "Kế hoạch PM `{}` ({}) đã chạy xong tất cả task:\n{}\n\n\
-Hãy thực hiện các bước kiểm chứng sau:\n{verify_lines}\n\n\
-Nếu còn lỗi, bạn có thể gọi `delegate_reply` vào đúng `taskId` để sửa tiếp; nếu đạt, hãy báo cáo tổng hợp ngắn gọn cho người dùng.",
-        plan.goal,
-        plan.status,
-        summary_lines.join("\n")
-    );
-    let _ = chat::handoff::send_routed(
-        state,
-        ChatSendRequest {
-            prompt: followup_prompt,
-            project_path: plan.project_path,
-            conversation_id: plan.parent_conversation_id,
-            agent_name: String::new(),
-            model: parent_model,
-            images: Vec::new(),
-            remote_project: None,
-            client_message_id: None,
-            pm_mode: false,
-        },
-    )
-    .await;
+    for child in children {
+        let _ = chat::stop_chat_turn(state, &child);
+    }
+    Ok(plan)
+}
+
+pub fn reconcile_on_startup() {
+    let _guard = lock_plans();
+    let settings = get_settings();
+    for mut plan in store::active_pm_plans() {
+        if !matches!(plan.status.as_str(), "executing" | "approved") {
+            continue;
+        }
+        let mut changed = false;
+        for task in &mut plan.tasks {
+            if task.status != "running" {
+                continue;
+            }
+            if let Some(row) = store::delegated_task_by_id(&task.task_id) {
+                let retries = row.retries_used;
+                copy_worker_state(task, row_to_dto(row), retries, None, &[]);
+            } else {
+                task.status = "interrupted".to_string();
+                task.error = store::DELEGATED_TASK_RESTART_ERROR.to_string();
+            }
+            changed = true;
+        }
+        let mut events = Vec::new();
+        if ready_tasks(&mut plan, &mut events).is_empty() {
+            check_plan_completion(&mut plan, &settings, Utc::now(), &mut events);
+        }
+        if (changed || !events.is_empty()) && save_plan(None, &mut plan, events).is_err() {
+            continue;
+        }
+        if let Some(deadline) = plan.decision_deadline_at {
+            schedule_decision(None, &plan, deadline);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -646,8 +1355,20 @@ mod tests {
             summary: String::new(),
             error: String::new(),
             fallback_attempts: 0,
+            retries_used: 0,
+            failure_kind: String::new(),
             files_modified: vec![],
         }
+    }
+
+    #[test]
+    fn legacy_task_json_defaults_the_retry_count() {
+        let task: PmPlanTaskDto = serde_json::from_value(json!({
+            "id": "a", "title": "Kiểm thử", "role": "worker",
+            "prompt": "Chạy kiểm tra", "status": "failed",
+        }))
+        .unwrap();
+        assert_eq!(task.retries_used, 0);
     }
 
     #[test]
@@ -674,5 +1395,269 @@ mod tests {
     fn rejects_duplicate_task_ids() {
         let dup = vec![mk_task("T1", &[]), mk_task("T1", &[])];
         assert!(compute_waves(&dup).is_err());
+    }
+
+    fn mk_plan(tasks: Vec<PmPlanTaskDto>) -> PmPlanDto {
+        let mut plan = serde_json::from_value::<PmPlanDto>(json!({
+            "planId": "plan-test", "rootConversationId": "root", "parentConversationId": "parent",
+            "projectPath": "", "goal": "Chạy kiểm tra", "status": "executing",
+            "verificationSteps": ["Kiểm tra kết quả"], "tasks": tasks,
+            "createdAt": "", "updatedAt": "",
+        }))
+        .unwrap();
+        set_waves(&mut plan.tasks).unwrap();
+        assert_eq!(plan.verify_round, 0);
+        plan
+    }
+
+    fn failed_plan() -> PmPlanDto {
+        let mut failed = mk_task("a", &[]);
+        failed.status = "failed".to_string();
+        failed.task_id = "worker-a".to_string();
+        failed.error = "Hết quota".to_string();
+        mk_plan(vec![failed, mk_task("b", &["a"]), mk_task("c", &["b"])])
+    }
+
+    #[test]
+    fn blocks_dependents_and_runs_independent_tasks_before_requesting_decision() {
+        let mut plan = failed_plan();
+        plan.tasks.push(mk_task("independent", &[]));
+        let mut events = Vec::new();
+        assert_eq!(ready_tasks(&mut plan, &mut events), [3]);
+        assert_eq!(plan.tasks[1].status, "blocked");
+        assert_eq!(plan.tasks[2].status, "blocked");
+        assert_eq!(
+            events.iter().map(|event| event.0).collect::<Vec<_>>(),
+            ["task_blocked", "task_blocked"]
+        );
+        let now = Utc::now();
+        let settings = DelegationSettings::default();
+        check_plan_completion(&mut plan, &settings, now, &mut events);
+        assert!(plan.decision_deadline_at.is_none());
+
+        plan.tasks[3].status = "completed".to_string();
+        events.clear();
+        check_plan_completion(&mut plan, &settings, now, &mut events);
+        assert_eq!(plan.status, "executing");
+        assert_eq!(events[0].0, "decision_required");
+        assert_eq!(
+            events[0].2["pending"],
+            json!([{
+                "planTaskId": "a", "taskId": "worker-a", "failureKind": "rate_limit", "error": "Hết quota",
+            }])
+        );
+        let deadline = plan.decision_deadline_at.unwrap();
+        assert_eq!(deadline - now, chrono::Duration::minutes(15));
+        let mut restored: PmPlanDto =
+            serde_json::from_value(serde_json::to_value(plan).unwrap()).unwrap();
+        events.clear();
+        check_plan_completion(
+            &mut restored,
+            &settings,
+            deadline - chrono::Duration::seconds(1),
+            &mut events,
+        );
+        assert!(events.is_empty());
+        check_plan_completion(&mut restored, &settings, deadline, &mut events);
+        assert_eq!(restored.status, "unresolved");
+        assert_eq!(restored.tasks[1].status, "cancelled");
+        assert_eq!(restored.tasks[2].status, "cancelled");
+        let closed = events.last().unwrap();
+        assert_eq!(closed.0, "plan_closed");
+        assert_eq!(closed.2["verdict"], "unresolved");
+        assert_eq!(closed.2["failedTasks"], json!(["a"]));
+    }
+
+    #[test]
+    fn isolated_decision_deadline_uses_seconds_and_survives_reload() {
+        let timing = knobs::PmKnobs::read(|name| match name {
+            "MUOP_ISOLATED" => Some("1".to_owned()),
+            "MUOP_PM_DECISION_TIMEOUT_SECS" => Some("2".to_owned()),
+            _ => None,
+        });
+        let mut plan = failed_plan();
+        let mut events = Vec::new();
+        assert!(ready_tasks(&mut plan, &mut events).is_empty());
+        events.clear();
+        let now = Utc::now();
+        let settings = DelegationSettings::default();
+        check_plan_completion_with_knobs(&mut plan, &settings, now, &mut events, &timing);
+
+        let deadline = now + chrono::Duration::seconds(2);
+        assert_eq!(plan.decision_deadline_at, Some(deadline));
+        assert_eq!(events[0].0, "decision_required");
+        assert_eq!(events[0].2["deadlineAt"], json!(deadline));
+
+        let mut restored = serde_json::from_value(serde_json::to_value(plan).unwrap()).unwrap();
+        events.clear();
+        check_plan_completion(
+            &mut restored,
+            &settings,
+            now + chrono::Duration::seconds(1),
+            &mut events,
+        );
+        assert_eq!(restored.decision_deadline_at, Some(deadline));
+        assert!(events.is_empty());
+        check_plan_completion(&mut restored, &settings, deadline, &mut events);
+        assert_eq!(restored.status, "unresolved");
+        assert_eq!(events.last().unwrap().0, "plan_closed");
+    }
+
+    #[test]
+    fn keeps_dependents_blocked_while_a_resume_is_running() {
+        let mut plan = failed_plan();
+        let mut events = Vec::new();
+        ready_tasks(&mut plan, &mut events);
+        plan.tasks[0].status = "running".to_string();
+        assert!(ready_tasks(&mut plan, &mut events).is_empty());
+        assert_eq!(plan.tasks[1].status, "blocked");
+        plan.tasks[0].status = "completed".to_string();
+        assert_eq!(ready_tasks(&mut plan, &mut events), [1]);
+    }
+
+    #[test]
+    fn adds_tasks_and_reconnects_replaced_dependencies() {
+        let mut plan = failed_plan();
+        let mut events = Vec::new();
+        ready_tasks(&mut plan, &mut events);
+        assert!(insert_task(&mut plan, mk_task("d", &[]), None)
+            .unwrap()
+            .is_empty());
+        let events = insert_task(&mut plan, mk_task("replacement", &["d"]), Some("a")).unwrap();
+        assert_eq!(events[0].0, "task_superseded");
+        assert_eq!(events[0].2["replacementPlanTaskId"], "replacement");
+        assert_eq!(plan.tasks[0].status, "superseded");
+        assert_eq!(plan.tasks[1].depends_on, ["replacement"]);
+        assert_eq!(plan.tasks[1].wave, 2);
+        assert_eq!(plan.tasks[2].wave, 3);
+    }
+
+    #[test]
+    fn add_rejects_duplicate_cycle_and_slots_without_mutation() {
+        let mut plan = failed_plan();
+        assert_eq!(
+            insert_task(&mut plan, mk_task("a", &[]), None)
+                .unwrap_err()
+                .0,
+            400
+        );
+        assert_eq!(
+            insert_task(&mut plan, mk_task("r", &["c"]), Some("a"))
+                .unwrap_err()
+                .0,
+            400
+        );
+        let before = plan.tasks.len();
+        let mut full = plan.clone();
+        while full.tasks.len() < crate::delegation::MAX_PLAN_TASKS {
+            let id = format!("pad{}", full.tasks.len());
+            full.tasks.push(mk_task(&id, &[]));
+        }
+        assert_eq!(
+            insert_task(&mut full, mk_task("extra", &[]), None)
+                .unwrap_err()
+                .0,
+            409
+        );
+        assert_eq!(full.tasks.len(), crate::delegation::MAX_PLAN_TASKS);
+        assert_eq!(plan.tasks.len(), before);
+        assert_eq!(plan.tasks[0].status, "failed");
+        assert_eq!(plan.tasks[1].depends_on, ["a"]);
+    }
+
+    #[test]
+    fn skip_can_unblock_or_cancel_the_dependent_branch() {
+        for unblock in [true, false] {
+            let mut plan = failed_plan();
+            let mut events = Vec::new();
+            ready_tasks(&mut plan, &mut events);
+            let mut events = apply_skip(&mut plan, "a", "Bỏ qua phần tùy chọn", unblock).unwrap();
+            assert_eq!(events[0].0, "task_skipped");
+            assert_eq!(plan.tasks[0].status, "skipped");
+            let ready = ready_tasks(&mut plan, &mut events);
+            if unblock {
+                assert_eq!(ready, [1]);
+                assert_eq!(events.len(), 1);
+            } else {
+                assert!(ready.is_empty());
+                assert_eq!(events.len(), 3);
+                assert!(plan.tasks[1..]
+                    .iter()
+                    .all(|task| task.status == "cancelled"));
+                check_plan_completion(
+                    &mut plan,
+                    &DelegationSettings::default(),
+                    Utc::now(),
+                    &mut events,
+                );
+                assert_eq!(plan.status, "verifying");
+                assert_eq!(events.last().unwrap().0, "verify_requested");
+            }
+        }
+    }
+
+    #[test]
+    fn verification_requests_aggregate_files_and_close_on_pass_or_round_limit() {
+        let mut a = mk_task("a", &[]);
+        a.status = "completed".to_string();
+        a.summary = "Đã cập nhật".to_string();
+        a.files_modified = vec!["b.rs".to_string(), "b.rs".to_string()];
+        let mut b = mk_task("b", &[]);
+        b.status = "completed".to_string();
+        b.files_modified = vec!["a.rs".to_string()];
+        let mut plan = mk_plan(vec![a, b]);
+        let settings = DelegationSettings {
+            max_verify_rounds: 2,
+            ..Default::default()
+        };
+        let mut events = Vec::new();
+        check_plan_completion(&mut plan, &settings, Utc::now(), &mut events);
+        assert_eq!(plan.status, "verifying");
+        assert_eq!(events[0].0, "verify_requested");
+        assert_eq!(events[0].2["round"], 1);
+        assert_eq!(events[0].2["maxVerifyRounds"], 2);
+        assert_eq!(events[0].2["filesModified"], json!(["a.rs", "b.rs"]));
+        assert_eq!(
+            events[0].2["verificationSteps"],
+            json!(["Kiểm tra kết quả"])
+        );
+        assert_eq!(events[0].2["tasks"][0]["summary"], "Đã cập nhật");
+
+        let mut passing = plan.clone();
+        let closed =
+            apply_verification(&mut passing, &settings, "pass", "Đã kiểm tra", &[]).unwrap();
+        assert_eq!(passing.status, "completed");
+        assert_eq!(closed[0].2["verdict"], "pass");
+
+        let failed = ["a".to_string()];
+        assert!(
+            apply_verification(&mut plan, &settings, "fail", "Cần sửa", &failed)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(plan.status, "needs_fix");
+        assert!(needs_decision(&plan.tasks[0]));
+        assert_eq!(plan.tasks[0].failure_kind, "verification_failed");
+        plan.tasks[0].status = "completed".to_string();
+        plan.tasks[0].failure_kind.clear();
+        plan.status = "executing".to_string();
+        check_plan_completion(&mut plan, &settings, Utc::now(), &mut events);
+        assert_eq!(plan.verify_round, 2);
+        let closed = apply_verification(&mut plan, &settings, "fail", "Vẫn lỗi", &failed).unwrap();
+        assert_eq!(plan.status, "unresolved");
+        assert_eq!(closed[0].2["failedTasks"], json!(["a"]));
+        assert_eq!(closed[0].2["verdict"], "unresolved");
+    }
+
+    #[test]
+    fn rejects_resume_at_the_retry_cap() {
+        let settings = DelegationSettings::default();
+        assert!(check_retry_limit(1, &settings).is_ok());
+        assert_eq!(check_retry_limit(2, &settings).unwrap_err().0, 409);
+        let settings = DelegationSettings {
+            max_task_retries: 0,
+            ..settings
+        };
+        assert_eq!(check_retry_limit(0, &settings).unwrap_err().0, 409);
     }
 }
