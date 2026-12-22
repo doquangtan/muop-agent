@@ -50,8 +50,7 @@ pub fn save(data_dir: &Path, cfg: &ProxyNodeConfig) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
-    fs::rename(&tmp, &path)
-        .map_err(|e| format!("Không lưu được {}: {e}", path.display()))?;
+    fs::rename(&tmp, &path).map_err(|e| format!("Không lưu được {}: {e}", path.display()))?;
     Ok(())
 }
 

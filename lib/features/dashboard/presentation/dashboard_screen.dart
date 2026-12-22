@@ -30,6 +30,7 @@ import 'package:muop_agent/features/chat/domain/outgoing_message.dart';
 import 'package:muop_agent/features/chat/domain/pending_new_conversation.dart';
 import 'package:muop_agent/features/sessions/domain/selection_detail.dart';
 import 'package:muop_agent/features/chat/presentation/chat_canvas_view.dart';
+import 'package:muop_agent/features/interactions/presentation/interaction_dialogs.dart';
 import 'package:muop_agent/features/connection/domain/connection_repository.dart';
 import 'package:muop_agent/features/docker/presentation/docker_screen.dart';
 import 'package:muop_agent/features/processes/presentation/process_screen.dart';
@@ -2527,6 +2528,30 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     return error;
   }
 
+  /// Quyết định kế hoạch (`ExitPlanMode`) của Claude: duyệt, góp ý (ở lại plan mode) hoặc hủy
+  Future<String?> _handleAnswerPlan(
+    String requestId,
+    PlanDecision decision,
+    String feedback,
+  ) async {
+    final cid = _selectedSessionId ?? '';
+    if (cid.isEmpty) return 'Chưa chọn cuộc hội thoại';
+    final wire = switch (decision) {
+      PlanDecision.approve => 'approve',
+      PlanDecision.feedback => 'feedback',
+      PlanDecision.cancel => 'cancel',
+    };
+    final error = await _chatRepo.answerRemotePlan(
+      address: _serverAddress,
+      conversationId: cid,
+      requestId: requestId,
+      decision: wire,
+      feedback: feedback,
+    );
+    _sessionsRepo.requestSync();
+    return error;
+  }
+
   Future<void> _handleStopTurn() async {
     final cid = _selectedSessionId ?? '';
     if (cid.isEmpty) return;
@@ -4261,6 +4286,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       serverBaseUrl: normalizeBaseUrl(_serverAddress),
       onStopTurn: _handleStopTurn,
       onAnswerPermission: _handleAnswerPermission,
+      onAnswerPlan: _handleAnswerPlan,
       onRecheckAgyVerification: _recheckAgyVerification,
       pendingRetry: _pendingRetryFor(_selectedSessionId),
       onCancelRetry: _selectedSessionId == null

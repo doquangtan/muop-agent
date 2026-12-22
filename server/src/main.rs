@@ -8,6 +8,7 @@ mod bridge;
 mod chat;
 mod claude;
 mod claude_auth;
+mod delegation;
 mod docker;
 mod explore;
 mod files;
@@ -318,6 +319,7 @@ async fn serve() {
     // Phiên SSH không giữ qua lần restart: dọn thư mục tạm (key, askpass) của lần chạy trước
     let _ = crate::ssh::terminal::cleanup_stale();
     crate::setup::ssh::ensure_local_host();
+    crate::delegation::reconcile_on_startup();
 
     // Bản web (Flutter) ở cổng riêng, chạy nền: lỗi của nó không làm dừng máy chủ chính
     tokio::spawn(web::serve(web::web_port(), web::web_root()));
@@ -400,7 +402,9 @@ async fn run_cli_subcommand() {
                 if let Some(cfg) = proxy_tunnel::config::load(&data_dir) {
                     let res = match proxy_tunnel::client::unregister_self_node(&cfg).await {
                         Ok(()) => Ok(()),
-                        Err((true, _)) => match proxy_tunnel::client::refresh_node_tokens(&cfg).await {
+                        Err((true, _)) => match proxy_tunnel::client::refresh_node_tokens(&cfg)
+                            .await
+                        {
                             Ok(fresh) => proxy_tunnel::client::unregister_self_node(&fresh).await,
                             Err(e) => Err((false, e)),
                         },
@@ -446,19 +450,26 @@ async fn run_cli_subcommand() {
                     std::process::exit(1);
                 }
                 let hostname = scanner::detect_hostname();
-                let pending = match proxy_tunnel::client::start_google_device_flow(&url, &name, &hostname).await {
-                    Ok(p) => p,
-                    Err(e) => {
-                        eprintln!("Lỗi khởi tạo gắn máy: {e}");
-                        std::process::exit(1);
-                    }
-                };
+                let pending =
+                    match proxy_tunnel::client::start_google_device_flow(&url, &name, &hostname)
+                        .await
+                    {
+                        Ok(p) => p,
+                        Err(e) => {
+                            eprintln!("Lỗi khởi tạo gắn máy: {e}");
+                            std::process::exit(1);
+                        }
+                    };
                 println!("🔐 Mở đường dẫn sau trên trình duyệt, đăng nhập Google và nhập mã TOTP 6 số để xác nhận:");
                 println!("   {}", pending.authorize_url);
                 println!("   Mã xác nhận máy: {}", pending.user_code);
-                println!("⏳ Đang chờ xác nhận (tối đa {} giây)...", pending.expires_in_secs);
+                println!(
+                    "⏳ Đang chờ xác nhận (tối đa {} giây)...",
+                    pending.expires_in_secs
+                );
 
-                let deadline = std::time::Instant::now() + Duration::from_secs(pending.expires_in_secs);
+                let deadline =
+                    std::time::Instant::now() + Duration::from_secs(pending.expires_in_secs);
                 while std::time::Instant::now() < deadline {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     match proxy_tunnel::client::poll_google_device_flow(&pending).await {
@@ -468,7 +479,10 @@ async fn run_cli_subcommand() {
                                 eprintln!("Không lưu được cấu hình: {e}");
                                 std::process::exit(1);
                             }
-                            println!("✅ Đã gắn máy '{}' (node_id={}) vào tài khoản {}!", cfg.node_name, cfg.node_id, cfg.owner_email);
+                            println!(
+                                "✅ Đã gắn máy '{}' (node_id={}) vào tài khoản {}!",
+                                cfg.node_name, cfg.node_id, cfg.owner_email
+                            );
                             println!("   Khởi động (hoặc restart) muop-agent-server để kích hoạt Reverse Tunnel.");
                             return;
                         }
@@ -493,11 +507,27 @@ async fn run_cli_subcommand() {
                 Ok(resp) => match resp.json::<serde_json::Value>().await {
                     Ok(v) => {
                         if let Some(p) = v.get("pending").filter(|x| !x.is_null()) {
-                            println!("🔐 MÃ GHÉP CẶP 6 SỐ : {}", p["otpCode"].as_str().unwrap_or(""));
-                            println!("   Thiết bị         : {} ({})", p["deviceName"].as_str().unwrap_or(""), p["platform"].as_str().unwrap_or(""));
-                            println!("   Tài khoản        : {}", p["email"].as_str().unwrap_or(""));
-                            println!("   IP nguồn         : {}", p["actorIp"].as_str().unwrap_or(""));
-                            println!("   Còn lại          : {} giây", p["remainingSecs"].as_i64().unwrap_or(0));
+                            println!(
+                                "🔐 MÃ GHÉP CẶP 6 SỐ : {}",
+                                p["otpCode"].as_str().unwrap_or("")
+                            );
+                            println!(
+                                "   Thiết bị         : {} ({})",
+                                p["deviceName"].as_str().unwrap_or(""),
+                                p["platform"].as_str().unwrap_or("")
+                            );
+                            println!(
+                                "   Tài khoản        : {}",
+                                p["email"].as_str().unwrap_or("")
+                            );
+                            println!(
+                                "   IP nguồn         : {}",
+                                p["actorIp"].as_str().unwrap_or("")
+                            );
+                            println!(
+                                "   Còn lại          : {} giây",
+                                p["remainingSecs"].as_i64().unwrap_or(0)
+                            );
                         } else {
                             println!("Hiện không có yêu cầu ghép cặp nào đang chờ.");
                         }
@@ -508,7 +538,8 @@ async fn run_cli_subcommand() {
             }
         }
         Some("local-devices") => {
-            let store = local_auth::store::TrustedDeviceStore::new(data_dir.join("trusted_devices.json"));
+            let store =
+                local_auth::store::TrustedDeviceStore::new(data_dir.join("trusted_devices.json"));
             match args.get(1).map(String::as_str) {
                 Some("list") | None => {
                     let list = store.list();
@@ -516,7 +547,10 @@ async fn run_cli_subcommand() {
                         println!("Chưa có thiết bị nào được ghép cặp.");
                     } else {
                         for d in list {
-                            println!("{} | {} ({}) | {} | paired_at={}", d.device_id, d.name, d.platform, d.email, d.paired_at);
+                            println!(
+                                "{} | {} ({}) | {} | paired_at={}",
+                                d.device_id, d.name, d.platform, d.email, d.paired_at
+                            );
                         }
                     }
                 }
@@ -534,7 +568,9 @@ async fn run_cli_subcommand() {
                     }
                     println!("🛑 Đã thu hồi thiết bị {did} tại máy local và trên Proxy.");
                 }
-                _ => eprintln!("Cách dùng: muop-agent-server local-devices <list|revoke <device-id>>"),
+                _ => eprintln!(
+                    "Cách dùng: muop-agent-server local-devices <list|revoke <device-id>>"
+                ),
             }
         }
         Some("local-key") if args.get(1).map(String::as_str) == Some("rotate") => {
@@ -542,12 +578,15 @@ async fn run_cli_subcommand() {
                 eprintln!("Lỗi xoay khóa: {e}");
                 std::process::exit(1);
             }
-            let store = local_auth::store::TrustedDeviceStore::new(data_dir.join("trusted_devices.json"));
+            let store =
+                local_auth::store::TrustedDeviceStore::new(data_dir.join("trusted_devices.json"));
             let _ = store.clear_all();
             if let Some(cfg) = proxy_tunnel::config::load(&data_dir) {
                 let _ = proxy_tunnel::client::clear_all_device_keys(&cfg).await;
             }
-            println!("🔄 Đã xoay khóa máy chủ local (server_key) và vô hiệu hóa toàn bộ thiết bị cũ!");
+            println!(
+                "🔄 Đã xoay khóa máy chủ local (server_key) và vô hiệu hóa toàn bộ thiết bị cũ!"
+            );
         }
         _ => {}
     }

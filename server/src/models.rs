@@ -134,6 +134,9 @@ pub struct AgentStep {
     /// Số ảnh đính kèm của bước người dùng (chỉ có ý nghĩa với `USER_INPUT`)
     #[serde(default)]
     pub image_count: usize,
+    /// `true` nếu bước người dùng này được gửi trong chế độ Project Manager (PM Mode)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pm_mode: bool,
     /// URL lấy từng ảnh đính kèm (`/api/chat/attachment?...`), chỉ có với `USER_INPUT`
     #[serde(default)]
     pub image_urls: Vec<String>,
@@ -176,6 +179,33 @@ pub struct SubagentLane {
     /// Lượt trả lời của một provider chỉ lấy các lane cùng nguồn.
     #[serde(default)]
     pub member_source: String,
+    /// `true` nếu lane là sub-agent được giao việc qua API/MCP `/api/delegation/*` (không phải spawn native).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_delegated: bool,
+    /// Id task điều phối (`delegated_tasks.task_id`) khi `is_delegated == true`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub task_id: String,
+    /// Id conversation worker thật (có thể mở xem log đầy đủ khi `is_delegated == true`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub child_conversation_id: String,
+    /// Model thực tế được giao (`claude-cli:...` hoặc `agy:...`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub assigned_model: String,
+    /// Độ sâu trong cây điều phối (`1` = con trực tiếp của PM).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub depth: u8,
+    /// Số lần tự chuyển sang model dự phòng khi lỗi/hết quota.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub fallback_attempts: u32,
+    /// Tóm tắt kết quả cuối của worker (dùng trong chi tiết Agent map).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    /// Lỗi cuối cùng (nếu thất bại).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+    /// Lịch sử fallback (`"modelA -> modelB (reason)"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_history: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -410,6 +440,9 @@ pub struct ChatSendRequest {
     /// không tạo lượt trùng: server nhớ mã đã nhận trong `chat_client_messages`.
     #[serde(default)]
     pub client_message_id: Option<String>,
+    /// Bật chế độ Project Manager cho lượt gửi này (server tiêm ngữ cảnh delta).
+    #[serde(default)]
+    pub pm_mode: bool,
 }
 
 /// Thư mục project trên máy khác: các địa chỉ có thể dùng để kết nối tới máy đó và đường dẫn tuyệt đối
@@ -1511,4 +1544,310 @@ pub struct ProcessKillResponse {
     pub password_kind: String,
     /// Danh sách sau thao tác (đối soát), có cả khi thao tác lỗi nếu đọc được
     pub snapshot: Option<ProcessSnapshotDto>,
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+// ---------------------------------------------------------------------------
+// Delegation / PM Mode DTOs
+// ---------------------------------------------------------------------------
+
+/// Một dòng trong bảng thứ tự ưu tiên giao việc (priority theo thứ tự trong mảng, 0 = cao nhất).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegationModelRule {
+    pub model: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub role_hint: String,
+    #[serde(default = "default_model_max_concurrent")]
+    pub max_concurrent: u32,
+    #[serde(default)]
+    pub skip_when_quota_below_pct: Option<u8>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_model_max_concurrent() -> u32 {
+    2
+}
+
+fn default_max_depth() -> u8 {
+    1
+}
+
+fn default_max_subagents() -> u32 {
+    6
+}
+
+fn default_max_concurrent_total() -> u32 {
+    2
+}
+
+fn default_timeout_secs() -> u64 {
+    600
+}
+
+/// Cấu hình điều phối đa model & PM Mode trong Cài đặt.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegationSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub models: Vec<DelegationModelRule>,
+    /// Độ sâu tối đa của cây giao việc (1..=4, mặc định 1 = chỉ PM chính giao việc).
+    #[serde(default = "default_max_depth")]
+    pub max_depth: u8,
+    /// Tổng số sub-agent tối đa được tạo trên toàn bộ cây conversation gốc.
+    #[serde(default = "default_max_subagents")]
+    pub max_subagents: u32,
+    /// Số sub-agent chạy đồng thời tối đa trên toàn bộ cây conversation gốc.
+    #[serde(default = "default_max_concurrent_total")]
+    pub max_concurrent_total: u32,
+    /// Tự chuyển sang model ưu tiên tiếp theo khi model trước lỗi / rate-limit.
+    #[serde(default = "default_true")]
+    pub auto_fallback_on_error: bool,
+    /// Tự động duyệt và thực thi kế hoạch phân rã PM (không chờ người dùng bấm duyệt).
+    #[serde(default)]
+    pub auto_approve_plan: bool,
+    /// Thời gian chờ mặc định cho một lượt giao việc (giây).
+    #[serde(default = "default_timeout_secs")]
+    pub default_timeout_secs: u64,
+}
+
+impl Default for DelegationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            models: Vec::new(),
+            max_depth: default_max_depth(),
+            max_subagents: default_max_subagents(),
+            max_concurrent_total: default_max_concurrent_total(),
+            auto_fallback_on_error: true,
+            auto_approve_plan: false,
+            default_timeout_secs: default_timeout_secs(),
+        }
+    }
+}
+
+/// Bản ghi một task giao việc đã lưu trong SQLite.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegatedTaskDto {
+    pub task_id: String,
+    pub root_conversation_id: String,
+    pub parent_conversation_id: String,
+    pub parent_member_source: String,
+    pub parent_step_index: usize,
+    pub depth: u8,
+    pub child_conversation_id: String,
+    pub child_provider: String,
+    pub requested_model: String,
+    pub assigned_model: String,
+    pub title: String,
+    pub role: String,
+    pub prompt_brief: String,
+    pub project_path: String,
+    pub status: String,
+    pub summary: String,
+    pub error: String,
+    pub fallback_attempts: u32,
+    pub fallback_history: Vec<String>,
+    pub spawned_at: String,
+    pub finished_at: Option<String>,
+    pub updated_at: String,
+    #[serde(default)]
+    pub files_modified: Vec<String>,
+}
+
+/// Trạng thái PM Mode + ngân sách sub-agent của một conversation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PmModeStatusDto {
+    pub conversation_id: String,
+    pub root_conversation_id: String,
+    pub enabled: bool,
+    pub feature_enabled: bool,
+    pub configured_model_count: usize,
+    pub depth: u8,
+    pub max_depth: u8,
+    pub used_subagents: u32,
+    pub max_subagents: u32,
+    pub remaining_subagents: u32,
+    pub running_subagents: u32,
+    pub max_concurrent_total: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PmModeSetRequest {
+    pub conversation_id: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegationStartRequest {
+    pub parent_conversation_id: String,
+    #[serde(default)]
+    pub project_path: String,
+    #[serde(default)]
+    pub title: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub preferred_role_hint: String,
+    #[serde(default)]
+    pub parent_step_index: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegationReplyRequest {
+    pub task_id: String,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegationCancelRequest {
+    pub task_id: String,
+}
+
+// ---------------------------------------------------------------------------
+// PM Decomposition Plan DTOs (khung phân rã công việc + duyệt / tự duyệt)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PmPlanTaskInput {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub preferred_role_hint: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub scope_files: Vec<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub acceptance_criteria: Vec<String>,
+    #[serde(default)]
+    pub estimated_complexity: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PmPlanSubmitRequest {
+    pub parent_conversation_id: String,
+    #[serde(default)]
+    pub project_path: String,
+    pub goal: String,
+    #[serde(default)]
+    pub assumptions: Vec<String>,
+    #[serde(default)]
+    pub verification_steps: Vec<String>,
+    pub tasks: Vec<PmPlanTaskInput>,
+}
+
+/// Một task trong bản kế hoạch PM (đã gán model dự kiến, tầng wave và trạng thái thực thi live).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PmPlanTaskDto {
+    pub id: String,
+    pub title: String,
+    pub role: String,
+    #[serde(default)]
+    pub preferred_role_hint: String,
+    #[serde(default)]
+    pub requested_model: String,
+    #[serde(default)]
+    pub assigned_model: String,
+    #[serde(default)]
+    pub priority_rank: Option<u32>,
+    #[serde(default)]
+    pub wave: usize,
+    #[serde(default)]
+    pub scope_files: Vec<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub acceptance_criteria: Vec<String>,
+    #[serde(default)]
+    pub estimated_complexity: String,
+    /// `planned` | `queued` | `running` | `completed` | `failed` | `cancelled`
+    pub status: String,
+    #[serde(default)]
+    pub task_id: String,
+    #[serde(default)]
+    pub child_conversation_id: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub fallback_attempts: u32,
+    #[serde(default)]
+    pub files_modified: Vec<String>,
+}
+
+/// Kế hoạch phân rã công việc của PM Mode cho một conversation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PmPlanDto {
+    pub plan_id: String,
+    pub root_conversation_id: String,
+    pub parent_conversation_id: String,
+    pub project_path: String,
+    pub goal: String,
+    #[serde(default)]
+    pub assumptions: Vec<String>,
+    #[serde(default)]
+    pub verification_steps: Vec<String>,
+    /// `pending_approval` | `approved` | `executing` | `completed` | `failed` | `rejected`
+    pub status: String,
+    #[serde(default)]
+    pub auto_approved: bool,
+    #[serde(default)]
+    pub reject_reason: String,
+    pub tasks: Vec<PmPlanTaskDto>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PmPlanActionRequest {
+    pub plan_id: String,
+    #[serde(default)]
+    pub reason: String,
+    /// Khi duyệt có thể bật luôn tự duyệt cho các kế hoạch sau.
+    #[serde(default)]
+    pub enable_auto_approve: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PmPlanTaskOverrideRequest {
+    pub plan_id: String,
+    pub plan_task_id: String,
+    pub model: String,
 }

@@ -223,6 +223,69 @@ impl ToolBackend for RestBackend {
                     .json(&body)
                     .send()
             }
+            "delegate_list_models" => self
+                .http
+                .get(format!("{}/api/delegation/models", self.base))
+                .send(),
+            "delegate_start" => self
+                .http
+                .post(format!("{}/api/delegation/start", self.base))
+                .json(args)
+                .send(),
+            "delegate_reply" => self
+                .http
+                .post(format!("{}/api/delegation/reply", self.base))
+                .json(args)
+                .send(),
+            "delegate_status" => {
+                let task_id = args.get("taskId").and_then(Value::as_str).unwrap_or("");
+                self.http
+                    .get(format!("{}/api/delegation/status", self.base))
+                    .query(&[("taskId", task_id)])
+                    .send()
+            }
+            "delegate_wait" => {
+                let task_id = args.get("taskId").and_then(Value::as_str).unwrap_or("");
+                let timeout_secs = args
+                    .get("timeoutSecs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(22)
+                    .clamp(1, 25)
+                    .to_string();
+                self.http
+                    .get(format!("{}/api/delegation/wait", self.base))
+                    .query(&[("taskId", task_id), ("timeoutSecs", timeout_secs.as_str())])
+                    .send()
+            }
+            "delegate_cancel" => self
+                .http
+                .post(format!("{}/api/delegation/cancel", self.base))
+                .json(args)
+                .send(),
+            "delegate_submit_plan" => self
+                .http
+                .post(format!("{}/api/delegation/plan", self.base))
+                .json(args)
+                .send(),
+            "delegate_plan_status" => {
+                let plan_id = args.get("planId").and_then(Value::as_str).unwrap_or("");
+                let parent_id = args
+                    .get("parentConversationId")
+                    .or_else(|| args.get("parentId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !plan_id.is_empty() {
+                    self.http
+                        .get(format!("{}/api/delegation/plan", self.base))
+                        .query(&[("planId", plan_id)])
+                        .send()
+                } else {
+                    self.http
+                        .get(format!("{}/api/delegation/plan", self.base))
+                        .query(&[("parentId", parent_id)])
+                        .send()
+                }
+            }
             other => return Err(format!("Không có tool {other}")),
         }
         .map_err(|e| format!("Không gọi được muop-agent trên máy này: {e}"))?;
@@ -452,7 +515,7 @@ pub fn build_raw_input_payload(args: &Value) -> Result<Value, String> {
 
 /// Định nghĩa tool gửi cho client qua `tools/list`
 pub fn tool_definitions() -> Value {
-    json!([
+    let mut tools = match json!([
         {
             "name": "verify_start",
             "description": "Chạy kiểm tra (phân tích tĩnh, build, test) cho một project trong thư mục project đã chọn. Lệnh lấy từ manifest của project, bạn không truyền lệnh vào được. Bị từ chối nếu Makefile, Cargo.toml, build.rs, pubspec.yaml hay go.mod khác git HEAD (đã sửa mà chưa commit). Chỉ chạy một job cho mỗi project. Trả về jobId; kết quả lấy bằng verify_status vì lệnh có thể chạy vài phút.",
@@ -643,7 +706,135 @@ pub fn tool_definitions() -> Value {
                 "required": ["events"]
             }
         }
-    ])
+    ]) {
+        Value::Array(v) => v,
+        _ => Vec::new(),
+    };
+    let mut delegation_tools = match json!([
+        {
+            "name": "delegate_list_models",
+            "description": "Xem danh sách model được cấu hình theo thứ tự ưu tiên (priority) trong Cài đặt → Điều phối model cùng trạng thái bận, quota, maxDepth và maxSubagents.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "delegate_start",
+            "description": "Giao một task cho sub-agent (Claude hoặc agy) theo thứ tự ưu tiên priority. Conversation con sẽ bị ẩn khỏi sidebar, không vào Thùng rác, và hiện trong Agent map của conversation cha.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "parentConversationId": { "type": "string", "description": "ID của conversation đang gọi (bắt buộc)." },
+                    "projectPath": { "type": "string", "description": "Đường dẫn tuyệt đối của thư mục project." },
+                    "title": { "type": "string", "description": "Tiêu đề ngắn gọn hiển thị trên Agent map." },
+                    "prompt": { "type": "string", "description": "Yêu cầu chi tiết, phạm vi file và tiêu chí hoàn thành." },
+                    "role": { "type": "string", "description": "Vai trò ngắn gọn: backend, frontend, review, test, worker..." },
+                    "model": { "type": "string", "description": "Tùy chọn: chỉ định model (để trống để tự chọn theo bảng priority)." },
+                    "preferredRoleHint": { "type": "string", "description": "Tùy chọn: lọc ưu tiên model khớp roleHint." },
+                    "parentStepIndex": { "type": "integer", "description": "Tùy chọn: chỉ số bước gọi trong transcript cha." }
+                },
+                "required": ["parentConversationId", "prompt"]
+            }
+        },
+        {
+            "name": "delegate_status",
+            "description": "Xem trạng thái, tóm tắt kết quả, danh sách file đã sửa và lỗi của một task đã giao.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "taskId": { "type": "string" }
+                },
+                "required": ["taskId"]
+            }
+        },
+        {
+            "name": "delegate_wait",
+            "description": "Chờ tối đa 25 giây mỗi lần gọi cho một task hoàn tất. Nếu `stillRunning` là true hãy gọi lại để chờ tiếp.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "taskId": { "type": "string" },
+                    "timeoutSecs": { "type": "integer", "description": "1..25 giây (mặc định 22)." }
+                },
+                "required": ["taskId"]
+            }
+        },
+        {
+            "name": "delegate_reply",
+            "description": "Gửi phản hồi/yêu cầu chỉnh sửa tiếp cho cùng sub-agent khi kết quả kiểm chứng chưa đạt.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "taskId": { "type": "string" },
+                    "prompt": { "type": "string" }
+                },
+                "required": ["taskId", "prompt"]
+            }
+        },
+        {
+            "name": "delegate_cancel",
+            "description": "Dừng khẩn cấp một sub-agent đang chạy.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "taskId": { "type": "string" }
+                },
+                "required": ["taskId"]
+            }
+        },
+        {
+            "name": "delegate_submit_plan",
+            "description": "Gửi bản phân rã công việc chuẩn của PM Mode để ứng dụng vẽ Sơ đồ phân rã công việc kèm model dự kiến theo Priority. Nếu autoApprovePlan=false, kế hoạch ở trạng thái pending_approval (chờ người dùng duyệt trên UI rồi server tự chạy). Nếu autoApprovePlan=true, server tự chạy ngay theo từng wave dependsOn.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "parentConversationId": { "type": "string" },
+                    "projectPath": { "type": "string" },
+                    "goal": { "type": "string", "description": "Mục tiêu tổng thể ngắn gọn." },
+                    "assumptions": { "type": "array", "items": { "type": "string" } },
+                    "verificationSteps": { "type": "array", "items": { "type": "string" } },
+                    "tasks": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string", "description": "ID ngắn duy nhất: T1, T2, ..." },
+                                "title": { "type": "string" },
+                                "role": { "type": "string" },
+                                "preferredRoleHint": { "type": "string" },
+                                "model": { "type": "string", "description": "Để trống để tự chọn theo Priority." },
+                                "scopeFiles": { "type": "array", "items": { "type": "string" } },
+                                "dependsOn": { "type": "array", "items": { "type": "string" } },
+                                "prompt": { "type": "string" },
+                                "acceptanceCriteria": { "type": "array", "items": { "type": "string" } },
+                                "estimatedComplexity": { "type": "string", "enum": ["small", "medium", "large"] }
+                            },
+                            "required": ["id", "title", "role", "scopeFiles", "prompt", "acceptanceCriteria"]
+                        }
+                    }
+                },
+                "required": ["parentConversationId", "goal", "verificationSteps", "tasks"]
+            }
+        },
+        {
+            "name": "delegate_plan_status",
+            "description": "Xem trạng thái duyệt và tiến độ thực thi của bản kế hoạch phân rã PM.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "planId": { "type": "string" },
+                    "parentConversationId": { "type": "string" }
+                }
+            }
+        }
+    ]) {
+        Value::Array(v) => v,
+        _ => Vec::new(),
+    };
+    tools.append(&mut delegation_tools);
+    Value::Array(tools)
 }
 
 /// Tên đầy đủ của tool theo quy ước Claude Code: `mcp__<server>__<tool>`
@@ -909,6 +1100,14 @@ mod tests {
                 "screen_type",
                 "screen_key",
                 "screen_input",
+                "delegate_list_models",
+                "delegate_start",
+                "delegate_status",
+                "delegate_wait",
+                "delegate_reply",
+                "delegate_cancel",
+                "delegate_submit_plan",
+                "delegate_plan_status",
             ]
         );
     }
@@ -971,6 +1170,14 @@ mod tests {
                 "mcp__muop-agent__screen_type",
                 "mcp__muop-agent__screen_key",
                 "mcp__muop-agent__screen_input",
+                "mcp__muop-agent__delegate_list_models",
+                "mcp__muop-agent__delegate_start",
+                "mcp__muop-agent__delegate_status",
+                "mcp__muop-agent__delegate_wait",
+                "mcp__muop-agent__delegate_reply",
+                "mcp__muop-agent__delegate_cancel",
+                "mcp__muop-agent__delegate_submit_plan",
+                "mcp__muop-agent__delegate_plan_status",
             ]
         );
         assert!(items.iter().all(|i| i["kind"] == "mcp"));

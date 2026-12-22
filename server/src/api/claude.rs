@@ -182,6 +182,7 @@ pub async fn handle_claude_respond(
             images: Vec::new(),
             remote_project: None,
             client_message_id: None,
+            pm_mode: false,
         },
     )
     .await;

@@ -193,11 +193,31 @@ mod tests {
     #[test]
     fn victims_skip_kept_hub_and_its_children() {
         let marked = [
-            Marked { pid: 10, ppid: 1, uid: 501 },   // hub giữ lại
-            Marked { pid: 11, ppid: 10, uid: 501 },  // mcp con của hub giữ lại: phải giữ
-            Marked { pid: 20, ppid: 1, uid: 501 },   // hub mồ côi: dọn
-            Marked { pid: 21, ppid: 20, uid: 501 },  // con của hub mồ côi: dọn
-            Marked { pid: 30, ppid: 1, uid: 0 },     // user khác: giữ
+            Marked {
+                pid: 10,
+                ppid: 1,
+                uid: 501,
+            }, // hub giữ lại
+            Marked {
+                pid: 11,
+                ppid: 10,
+                uid: 501,
+            }, // mcp con của hub giữ lại: phải giữ
+            Marked {
+                pid: 20,
+                ppid: 1,
+                uid: 501,
+            }, // hub mồ côi: dọn
+            Marked {
+                pid: 21,
+                ppid: 20,
+                uid: 501,
+            }, // con của hub mồ côi: dọn
+            Marked {
+                pid: 30,
+                ppid: 1,
+                uid: 0,
+            }, // user khác: giữ
         ];
         let mut victims = select_victims(&marked, 501, &[10]);
         victims.sort();

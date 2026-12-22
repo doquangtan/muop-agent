@@ -41,6 +41,20 @@ pub async fn handle_plan_action(
         );
     }
 
+    // Tên tệp phải là tên thuần trong thư mục brain (chặn `../` ghi ra ngoài brain)
+    if !is_valid_plan_file_name(&req.file_name) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Tên tệp kế hoạch không hợp lệ" })),
+        );
+    }
+    if !matches!(req.action.as_str(), "approve" | "reject" | "cancel") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "action phải là approve, reject hoặc cancel" })),
+        );
+    }
+
     // Lượt phê duyệt/góp ý chạy trong đúng project của conversation (không dùng đường dẫn cố định)
     let cid_for_lookup = conv_id.to_string();
     let project_path = tokio::task::spawn_blocking(move || {
@@ -60,6 +74,13 @@ pub async fn handle_plan_action(
 
     let brain_dir = scanner::brain_root().join(conv_id);
     let meta_file = brain_dir.join(format!("{}.metadata.json", req.file_name));
+    // Kế hoạch phải tồn tại trong conversation này trước khi đổi trạng thái hoặc gửi lượt mới
+    if !meta_file.is_file() || !brain_dir.join(&req.file_name).is_file() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Không tìm thấy kế hoạch này trong conversation" })),
+        );
+    }
 
     if req.action == "approve" || req.action == "cancel" {
         // Cập nhật metadata: requestFeedback = false
@@ -98,6 +119,7 @@ pub async fn handle_plan_action(
             images: Vec::new(),
             remote_project: None,
             client_message_id: None,
+            pm_mode: false,
         };
 
         let result = chat::start_chat_turn(state.clone(), send_req).await;
@@ -136,6 +158,7 @@ pub async fn handle_plan_action(
             images: Vec::new(),
             remote_project: None,
             client_message_id: None,
+            pm_mode: false,
         };
 
         let result = chat::start_chat_turn(state.clone(), send_req).await;
@@ -151,5 +174,40 @@ pub async fn handle_plan_action(
                 "chatResult": result
             })),
         )
+    }
+}
+
+/// Tên tệp kế hoạch hợp lệ: một tên thuần, không có dấu phân cách đường dẫn, không phải `.`/`..`
+/// và không phải tệp metadata.
+pub(crate) fn is_valid_plan_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+        && !name.ends_with(".metadata.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_valid_plan_file_name;
+
+    #[test]
+    fn plain_names_are_valid() {
+        assert!(is_valid_plan_file_name("implementation_plan.md"));
+        assert!(is_valid_plan_file_name("ke hoach 2.md"));
+    }
+
+    #[test]
+    fn path_like_or_empty_names_are_rejected() {
+        assert!(!is_valid_plan_file_name(""));
+        assert!(!is_valid_plan_file_name("."));
+        assert!(!is_valid_plan_file_name(".."));
+        assert!(!is_valid_plan_file_name("../../etc/passwd"));
+        assert!(!is_valid_plan_file_name("sub/plan.md"));
+        assert!(!is_valid_plan_file_name("..\\plan.md"));
+        assert!(!is_valid_plan_file_name("plan\0.md"));
+        assert!(!is_valid_plan_file_name("plan.md.metadata.json"));
     }
 }

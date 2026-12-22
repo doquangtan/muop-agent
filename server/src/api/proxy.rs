@@ -38,7 +38,10 @@ pub async fn handle_proxy_login_start(
     Json(req): Json<ProxyLoginStartReq>,
 ) -> Response {
     if req.proxy_url.trim().is_empty() {
-        return err_resp(StatusCode::BAD_REQUEST, "Vui lòng nhập địa chỉ máy chủ Proxy");
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "Vui lòng nhập địa chỉ máy chủ Proxy",
+        );
     }
     let hostname = crate::scanner::detect_hostname();
     let node_name = if req.node_name.trim().is_empty() {
@@ -118,7 +121,9 @@ pub async fn handle_proxy_toggle(
     Json(req): Json<ProxyToggleReq>,
 ) -> Response {
     match state.proxy_tunnel.set_enabled(req.enabled) {
-        Ok(()) => Json(json!({ "ok": true, "status": state.proxy_tunnel.status() })).into_response(),
+        Ok(()) => {
+            Json(json!({ "ok": true, "status": state.proxy_tunnel.status() })).into_response()
+        }
         Err(e) => err_resp(StatusCode::BAD_REQUEST, &e),
     }
 }
@@ -135,7 +140,9 @@ pub async fn handle_proxy_logout(State(state): State<AppState>) -> Response {
         );
     }
     match state.proxy_tunnel.logout() {
-        Ok(()) => Json(json!({ "ok": true, "status": state.proxy_tunnel.status() })).into_response(),
+        Ok(()) => {
+            Json(json!({ "ok": true, "status": state.proxy_tunnel.status() })).into_response()
+        }
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e),
     }
 }

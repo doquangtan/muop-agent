@@ -219,13 +219,17 @@ pub fn spawn_tunnel_loop(
                     if msg.contains("401") || msg.contains("Unauthorized") {
                         match manager.refresh_tokens().await {
                             Ok(_) => {
-                                tracing::info!("🔄 Đã tự động làm mới node_access_token cho Proxy tunnel");
+                                tracing::info!(
+                                    "🔄 Đã tự động làm mới node_access_token cho Proxy tunnel"
+                                );
                                 continue;
                             }
                             Err(re) => {
                                 manager.set_runtime_state(
                                     false,
-                                    Some(format!("Hết hạn phiên node trên Proxy ({re}) — cần đăng nhập lại")),
+                                    Some(format!(
+                                        "Hết hạn phiên node trên Proxy ({re}) — cần đăng nhập lại"
+                                    )),
                                 );
                             }
                         }
@@ -266,9 +270,7 @@ fn build_ws_request(
         "x-node-id",
         HeaderValue::from_str(node_id).map_err(|e| format!("Header X-Node-Id lỗi: {e}"))?,
     );
-    req.headers_mut().insert(
-        "x-tunnel-proto",
-        HeaderValue::from_static("yamux-v1"),
-    );
+    req.headers_mut()
+        .insert("x-tunnel-proto", HeaderValue::from_static("yamux-v1"));
     Ok(req)
 }

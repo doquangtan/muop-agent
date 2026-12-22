@@ -133,6 +133,9 @@ extension _CanvasExtTurns on _ChatCanvasViewState {
     }
     flushGroup();
 
+    for (var i = 0; i + 1 < groups.length; i++) {
+      groups[i].nextTurnStart = groups[i + 1].userStep?.createdAt;
+    }
     return groups;
   }
 

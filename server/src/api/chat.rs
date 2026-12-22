@@ -327,6 +327,46 @@ pub struct ChatPermissionRequest {
     pub message: String,
 }
 
+/// Quyết định cho kế hoạch đang chờ duyệt (`ExitPlanMode`) của Claude: `approve`, `feedback` (ở lại plan
+/// mode, `feedback` là góp ý) hoặc `cancel`. Trả lời trong cùng tiến trình, không mở lượt mới.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatPlanAnswerRequest {
+    pub conversation_id: String,
+    pub request_id: String,
+    pub decision: String,
+    #[serde(default)]
+    pub feedback: String,
+}
+
+pub async fn handle_chat_plan_answer(
+    State(state): State<AppState>,
+    Json(req): Json<ChatPlanAnswerRequest>,
+) -> impl IntoResponse {
+    use crate::chat::PlanAnswer;
+    let answer = match req.decision.trim() {
+        "approve" => PlanAnswer::Approve,
+        "feedback" => PlanAnswer::Stay(req.feedback.trim().to_string()),
+        "cancel" => PlanAnswer::Cancel,
+        _ => {
+            return Json(
+                json!({"ok": false, "error": "decision phải là approve, feedback hoặc cancel"}),
+            );
+        }
+    };
+    match crate::chat::answer_claude_plan(
+        &state,
+        req.conversation_id.trim(),
+        req.request_id.trim(),
+        answer,
+    )
+    .await
+    {
+        Ok(()) => Json(json!({"ok": true, "error": ""})),
+        Err(error) => Json(json!({"ok": false, "error": error})),
+    }
+}
+
 pub async fn handle_chat_permission(
     State(state): State<AppState>,
     Json(req): Json<ChatPermissionRequest>,

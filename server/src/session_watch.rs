@@ -65,6 +65,9 @@ fn poll_once(state: &AppState, ws: &mut WatchState) {
     let changes = scanner::detect_changed_sessions(&mut ws.tracker);
 
     for rid in &changes.removed_ids {
+        if crate::delegation::is_delegated_child(rid) {
+            continue;
+        }
         if let Some(io) = state.io.of("/") {
             let _ = io.emit("session:removed", &json!({ "id": rid }));
         }
@@ -75,21 +78,31 @@ fn poll_once(state: &AppState, ws: &mut WatchState) {
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
-    if let Ok(serialized) = serde_json::to_string(&streams_now) {
+    let visible_streams: std::collections::HashMap<_, _> = streams_now
+        .iter()
+        .filter(|(id, _)| !crate::delegation::is_delegated_child(id))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if let Ok(serialized) = serde_json::to_string(&visible_streams) {
         if ws.last_streams.as_deref() != Some(serialized.as_str()) {
             ws.last_streams = Some(serialized);
             if let Some(io) = state.io.of("/") {
                 let _ = io.emit(
                     "streams:update",
-                    &json!({ "activeStreams": crate::chat::thread::root_streams(&streams_now) }),
+                    &json!({ "activeStreams": crate::chat::thread::root_streams(&visible_streams) }),
                 );
             }
         }
     }
 
     if !changes.changed_sessions.is_empty() {
+        let mut emitted = std::collections::HashSet::new();
         for sid in &changes.changed_sessions {
-            state.broadcast_session_update(sid);
+            let target =
+                crate::delegation::root_for_delegated_child(sid).unwrap_or_else(|| sid.clone());
+            if emitted.insert(target.clone()) {
+                state.broadcast_session_update(&target);
+            }
         }
     }
 

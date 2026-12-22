@@ -157,6 +157,7 @@ pub(super) fn parse_single_agent_step(
         vietnamese_detail: vn_detail,
         model: String::new(),
         provider: String::new(),
+        pm_mode: false,
     }
 }
 

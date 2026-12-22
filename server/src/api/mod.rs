@@ -3,6 +3,7 @@ pub mod bridge;
 pub mod chat;
 pub mod claude;
 pub mod claude_auth;
+pub mod delegation;
 pub mod deletion;
 pub mod docker;
 pub mod files;
@@ -43,7 +44,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/sessions", get(sessions::handle_sessions_list))
         .route("/api/meta", get(meta::handle_meta))
         .route("/api/permissions/status", get(permissions::handle_status))
-        .route("/api/permissions/request", post(permissions::handle_request))
+        .route(
+            "/api/permissions/request",
+            post(permissions::handle_request),
+        )
         .route("/api/permissions/open", post(permissions::handle_open))
         .route("/api/screen/status", get(screen::handle_screen_status))
         .route("/api/screen/screens", get(screen::handle_screen_list))
@@ -80,6 +84,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/chat/handoff", post(chat::handle_chat_handoff))
         .route("/api/chat/stop", post(chat::handle_chat_stop))
         .route("/api/chat/permission", post(chat::handle_chat_permission))
+        .route("/api/chat/plan/answer", post(chat::handle_chat_plan_answer))
         .route(
             "/api/settings/permission",
             get(chat::handle_permission_mode_get).post(chat::handle_permission_mode_set),
@@ -198,6 +203,41 @@ pub fn router() -> Router<AppState> {
         .route("/api/verify/start", post(verify_job::handle_start))
         .route("/api/verify/status", get(verify_job::handle_status))
         .route("/api/verify/cancel", post(verify_job::handle_cancel))
+        // Điều phối đa model (PM Mode & Delegation)
+        .route(
+            "/api/delegation/settings",
+            get(delegation::handle_get_settings).put(delegation::handle_set_settings),
+        )
+        .route(
+            "/api/delegation/models",
+            get(delegation::handle_list_models),
+        )
+        .route(
+            "/api/delegation/pm-mode",
+            get(delegation::handle_pm_mode_get).put(delegation::handle_pm_mode_set),
+        )
+        .route("/api/delegation/start", post(delegation::handle_start))
+        .route("/api/delegation/reply", post(delegation::handle_reply))
+        .route("/api/delegation/status", get(delegation::handle_status))
+        .route("/api/delegation/wait", get(delegation::handle_wait))
+        .route("/api/delegation/list", get(delegation::handle_list))
+        .route("/api/delegation/cancel", post(delegation::handle_cancel))
+        .route(
+            "/api/delegation/plan",
+            get(delegation::handle_plan_get).post(delegation::handle_plan_submit),
+        )
+        .route(
+            "/api/delegation/plan/approve",
+            post(delegation::handle_plan_approve),
+        )
+        .route(
+            "/api/delegation/plan/reject",
+            post(delegation::handle_plan_reject),
+        )
+        .route(
+            "/api/delegation/plan/task-model",
+            put(delegation::handle_plan_task_model),
+        )
         .route(
             "/api/lsp/settings",
             get(lsp::handle_lsp_settings_get).post(lsp::handle_lsp_settings_set),
@@ -403,8 +443,14 @@ pub fn router() -> Router<AppState> {
 pub fn local_admin_router() -> Router<AppState> {
     Router::new()
         .route("/api/proxy/status", get(proxy::handle_proxy_status))
-        .route("/api/proxy/login/start", post(proxy::handle_proxy_login_start))
-        .route("/api/proxy/login/poll", post(proxy::handle_proxy_login_poll))
+        .route(
+            "/api/proxy/login/start",
+            post(proxy::handle_proxy_login_start),
+        )
+        .route(
+            "/api/proxy/login/poll",
+            post(proxy::handle_proxy_login_poll),
+        )
         .route("/api/proxy/toggle", post(proxy::handle_proxy_toggle))
         .route("/api/proxy/logout", post(proxy::handle_proxy_logout))
         .route(

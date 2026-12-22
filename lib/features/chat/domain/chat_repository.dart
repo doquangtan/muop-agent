@@ -42,4 +42,15 @@ abstract class ChatRepository {
     required String requestId,
     required bool allow,
   });
+
+  /// Quyết định kế hoạch đang chờ duyệt (`ExitPlanMode`) qua `POST /api/chat/plan/answer`.
+  /// `decision` là `approve`, `feedback` (kèm góp ý) hoặc `cancel`. Trả về `null` khi máy chủ nhận,
+  /// hoặc thông báo lỗi.
+  Future<String?> answerRemotePlan({
+    required String address,
+    required String conversationId,
+    required String requestId,
+    required String decision,
+    String feedback = '',
+  });
 }

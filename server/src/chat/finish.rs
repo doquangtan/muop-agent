@@ -152,6 +152,15 @@ pub(super) fn finish_turn(
         streams.insert(st.tracked_id.clone(), final_state.clone());
     }
     state.broadcast_stream_state(&final_state);
+    crate::delegation::on_child_turn_finished(
+        state,
+        &st.tracked_id,
+        is_ok,
+        stopped,
+        waiting,
+        &final_state.streaming_text,
+        &final_state.error,
+    );
     state.broadcast_session_update(&st.tracked_id);
     // Lượt từ webhook Zalo: gửi kết quả vào nhóm khi không còn lượt tự gửi lại và không còn tác vụ nền.
     // Lượt đang chờ tác vụ nền thì chưa gửi: kết quả cuối đến từ lượt tự sinh hoặc khi tác vụ nền kết thúc.
@@ -210,7 +219,8 @@ pub(super) fn finish_turn(
         let mut removed = false;
         if let Ok(mut streams) = cleanup_state.active_streams.lock() {
             if let Some(s) = streams.get(&cid_cleanup) {
-                if !s.is_running {
+                // Còn yêu cầu duyệt (kế hoạch Claude) thì giữ stream để thẻ duyệt không biến mất
+                if !s.is_running && s.permission_request.is_none() {
                     streams.remove(&cid_cleanup);
                     removed = true;
                 }
@@ -224,6 +234,27 @@ pub(super) fn finish_turn(
 
 /// Thời gian chờ sau SIGTERM trước khi SIGKILL. agy bắt SIGTERM (có handler) nên không thoát khi chỉ nhận TERM.
 const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Luồng theo dõi lượt chết bất ngờ (panic) trước khi kịp kết thúc lượt: gỡ dấu đang chạy và đưa stream về `error`,
+/// để stream không bị kẹt ở trạng thái đang chạy mãi.
+pub(super) fn mark_stream_crashed(state: &AppState, cid: &str) {
+    if let Ok(mut pids) = state.running_pids.lock() {
+        pids.remove(cid);
+    }
+    crate::infra::store::delete_running_turn(cid);
+    let updated = state.active_streams.lock().ok().and_then(|mut m| {
+        m.get_mut(cid).filter(|s| s.is_running).map(|s| {
+            s.is_running = false;
+            s.active_step_type = "error".to_string();
+            s.error = "Lỗi nội bộ khi theo dõi lượt, hãy gửi lại".to_string();
+            s.clone()
+        })
+    });
+    if let Some(st) = updated {
+        state.broadcast_stream_state(&st);
+    }
+    state.broadcast_session_update(cid);
+}
 
 fn process_alive(pid: u32) -> bool {
     std::process::Command::new("kill")
@@ -308,6 +339,8 @@ fn stop_one_turn(state: &AppState, cid: &str) -> bool {
     // Claude (tiến trình sống nhiều lượt): dừng bằng interrupt và GIỮ tiến trình, như extension Claude Code.
     // Không có kênh đó thì dừng theo pid như trước.
     // Dừng cả tác vụ nền (đang chờ `background_wait` hoặc còn chạy sau khi dừng lượt)
+    // Đang chờ duyệt kế hoạch/quyền (không còn hẹn giờ): dừng thì từ chối để tiến trình Claude không treo
+    super::claude_channel::deny_pending_on_stop(state, cid);
     let stopped_tasks = super::claude_session::stop_background(cid);
     if !super::claude_session::interrupt(cid) && !stopped_tasks {
         let Some(pid) = pid_opt else {

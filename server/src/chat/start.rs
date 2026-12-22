@@ -95,6 +95,12 @@ pub(super) fn spawn_agy_sync(cid: String, delay_ms: u64) {
 /// trả lời qua tin nhắn tiếp theo (xem `claude_channel::try_answer`). Các tool khác cần quyền bị từ chối:
 /// máy chủ không có người duyệt, và tiến trình không được treo chờ.
 /// Trả về `true` khi yêu cầu là câu hỏi của người dùng (đang chờ đáp án).
+/// Quyết định có tự cho phép quyền dùng tool này không: chỉ khi toàn quyền, và không phải duyệt kế hoạch
+/// (`ExitPlanMode` là tương tác với người, không phải quyền). Hàm thuần, có test.
+pub(super) fn auto_allows_tool(tool: &str, full_access: bool) -> bool {
+    full_access && tool != PLAN_TOOL
+}
+
 pub(super) async fn handle_claude_control(
     state: &AppState,
     stdin: &SharedStdin,
@@ -133,9 +139,24 @@ pub(super) async fn handle_claude_control(
         set_pending(state, cid, &request_id, &input);
         return true;
     }
+    // Toàn quyền: quyền dùng tool được cho phép ngay, không chờ người dùng (như extension Claude Code khi bypass).
+    // Chỉ áp dụng cho quyền dùng tool. `ExitPlanMode` (duyệt kế hoạch) vẫn chờ người dùng như trước.
+    if auto_allows_tool(tool, claude_full_access()) {
+        eprintln!("[CLAUDE_PERMISSION] conv='{cid}' tool={tool} request={request_id} toàn quyền: cho phép ngay");
+        let line = crate::chat::claude_channel::allow_line(&request_id, &input);
+        if let Err(e) = write_line(stdin, &line).await {
+            eprintln!("[CLAUDE_PERMISSION] conv='{cid}' tool={tool} không gửi được cho phép: {e}");
+        }
+        return false;
+    }
     // Tool khác cần quyền: hỏi người dùng cho phép hoặc từ chối, như extension Claude Code. Chưa có kênh
     // của conversation thì không có chỗ để hỏi, nên từ chối.
-    if !cid.is_empty() && set_permission_pending(state, cid, &request_id, tool, &input) {
+    let registered =
+        !cid.is_empty() && set_permission_pending(state, cid, &request_id, tool, &input);
+    eprintln!(
+        "[CLAUDE_PERMISSION] conv='{cid}' tool={tool} request={request_id} đã_ghi_nhận={registered}"
+    );
+    if registered {
         return false;
     }
     let message = "Máy chủ không cho phép tool này trong lượt chat.";
@@ -144,14 +165,33 @@ pub(super) async fn handle_claude_control(
 }
 
 pub async fn start_chat_turn(state: AppState, req: ChatSendRequest) -> ChatSendResponse {
-    start_chat_turn_attempt(state, req, 0).await
+    start_chat_turn_internal(state, req, 0, None).await
+}
+
+/// Gửi lượt cho một sub-agent được giao việc (`delegated_tasks`), gắn `delegated_root` ngay khi
+/// biết `cid` để không bao giờ rò rỉ ra sidebar.
+pub(crate) async fn start_chat_turn_delegated(
+    state: AppState,
+    req: ChatSendRequest,
+    delegated_root: String,
+) -> ChatSendResponse {
+    start_chat_turn_internal(state, req, 0, Some(delegated_root)).await
 }
 
 /// Gửi một lượt chat. `attempt` = 0 khi người dùng gửi; > 0 khi hệ thống tự gửi lại sau rate limit.
 pub async fn start_chat_turn_attempt(
     state: AppState,
+    req: ChatSendRequest,
+    attempt: u32,
+) -> ChatSendResponse {
+    start_chat_turn_internal(state, req, attempt, None).await
+}
+
+async fn start_chat_turn_internal(
+    state: AppState,
     mut req: ChatSendRequest,
     attempt: u32,
+    delegated_root: Option<String>,
 ) -> ChatSendResponse {
     // Project ở máy khác: mount về đây và chạy agent trên điểm mount. Làm trước khi chụp snapshot
     // để lượt tự gửi lại (retry) dùng luôn điểm mount, không mount lại theo đường dẫn của máy gửi.
@@ -258,7 +298,7 @@ pub async fn start_chat_turn_attempt(
     // Nếu conversation vừa chạy trên máy phụ rồi chuyển lại về máy chính: chèn phần ngữ cảnh mới.
     // Mốc đồng bộ chỉ được ghi sau khi tiến trình khởi chạy (`peer_commits`), nên lượt lỗi hoặc gửi lại lấy lại delta.
     let mut peer_commits: Vec<(String, i64)> = Vec::new();
-    let prompt_for_cli = if is_resume && origin_project.is_empty() {
+    let prompt_with_peer = if is_resume && origin_project.is_empty() {
         match crate::bridge::take_peer_delta_for_local(&clean_conv_id).await {
             Some(delta) if !delta.text.is_empty() => {
                 peer_commits = delta.commits;
@@ -269,6 +309,21 @@ pub async fn start_chat_turn_attempt(
     } else {
         user_text.clone()
     };
+    // Với cuộc hội thoại Claude mới ở PM Mode, cấp trước UUID (--session-id) để ngữ cảnh PM
+    // ngay ở lượt đầu đã có `parentConversationId` thật (tránh model gửi kế hoạch với id "new").
+    let pre_claude_sid = if provider == Provider::ClaudeCli && !is_resume && req.pm_mode {
+        Some(uuid::Uuid::new_v4().to_string())
+    } else {
+        None
+    };
+    let pm_conv_id = pre_claude_sid.as_deref().unwrap_or(&clean_conv_id);
+    let (prompt_for_cli, pm_commit) = crate::delegation::maybe_inject_pm_context(
+        pm_conv_id,
+        &effective_cwd,
+        &prompt_with_peer,
+        req.pm_mode,
+        provider_source(provider),
+    );
 
     // `stdin_payload`: nội dung gửi qua stdin (Claude stream-json khi có ảnh); None = không dùng stdin
     // Nội dung gửi qua ACP cho lượt agy (đã ghép ghi chú project và đường dẫn ảnh)
@@ -292,17 +347,18 @@ pub async fn start_chat_turn_attempt(
                 Ok(bin) => bin,
                 Err(e) => return tool_missing_response(&req, e),
             };
-            (
-                bin,
-                claude_args(
-                    &model,
-                    resume_id,
-                    &effective_cwd,
-                    plan_mode,
-                    claude_full_access(),
-                ),
-                payload,
-            )
+            let mut built_args = claude_args(
+                &model,
+                resume_id,
+                &effective_cwd,
+                plan_mode,
+                claude_full_access(),
+            );
+            if let Some(sid) = pre_claude_sid.as_deref() {
+                built_args.push("--session-id".to_string());
+                built_args.push(sid.to_string());
+            }
+            (bin, built_args, payload)
         }
         Provider::Agy => {
             // Project trên mount: nhắc agent dùng thư mục mount, vì conversation cũ có thể nhớ đường dẫn khác
@@ -441,6 +497,9 @@ pub async fn start_chat_turn_attempt(
                 if !peer_commits.is_empty() {
                     crate::bridge::commit_peer_delta(&clean_conv_id, &peer_commits);
                 }
+                if let Some(c) = pm_commit.clone() {
+                    crate::delegation::commit_pm_context(c, &clean_conv_id);
+                }
                 if let (Some(id), 0) = (client_id.as_deref(), attempt) {
                     crate::infra::store::set_client_message_conversation(id, &clean_conv_id);
                 }
@@ -467,6 +526,7 @@ pub async fn start_chat_turn_attempt(
                     provider,
                     origin_project,
                     autonomous: false,
+                    delegated_root: delegated_root.clone(),
                 };
                 ctx.register(&clean_conv_id);
                 ctx.emit(&clean_conv_id, String::new(), "starting", String::new());
@@ -486,6 +546,9 @@ pub async fn start_chat_turn_attempt(
                 }
                 if !peer_commits.is_empty() {
                     crate::bridge::commit_peer_delta(&clean_conv_id, &peer_commits);
+                }
+                if let Some(c) = pm_commit.clone() {
+                    crate::delegation::commit_pm_context(c, &clean_conv_id);
                 }
                 if let (Some(id), 0) = (client_id.as_deref(), attempt) {
                     crate::infra::store::set_client_message_conversation(id, &clean_conv_id);
@@ -542,6 +605,7 @@ pub async fn start_chat_turn_attempt(
                         provider,
                         origin_project,
                         autonomous: false,
+                        delegated_root: delegated_root.clone(),
                     };
                     ctx.register(&cid);
                     ctx.emit(&cid, String::new(), "starting", String::new());
@@ -549,6 +613,9 @@ pub async fn start_chat_turn_attempt(
                     spawn_agy_sync(cid.clone(), 2200);
                     if !peer_commits.is_empty() {
                         crate::bridge::commit_peer_delta(&cid, &peer_commits);
+                    }
+                    if let Some(c) = pm_commit.clone() {
+                        crate::delegation::commit_pm_context(c, &cid);
                     }
                     if let (Some(id), 0) = (client_id.as_deref(), attempt) {
                         crate::infra::store::set_client_message_conversation(id, &cid);
@@ -649,6 +716,7 @@ pub async fn start_chat_turn_attempt(
         provider,
         origin_project,
         autonomous: false,
+        delegated_root,
     };
 
     // Quota agy lấy khi bắt đầu lượt (không chờ): watcher lấy từ API/hub rồi đẩy `quotas:update`
@@ -747,8 +815,19 @@ pub async fn start_chat_turn_attempt(
         let stderr_start = stderr_lines.len().saturating_sub(20);
         let stderr_msg = stderr_lines[stderr_start..].join("\n");
 
-        // Chờ CLI tự thoát. Không kill: việc dừng lượt là do người dùng (chat:stop) quyết định.
-        let status = child.wait().await;
+        // Chờ CLI tự thoát. Lượt đã xong và stdin đã đóng nên tiến trình phải thoát; nếu không thoát trong 15 giây
+        // thì dừng hẳn để stream không treo ở trạng thái đang chạy (dừng thủ công vẫn dùng được như trước).
+        let status = match timeout(Duration::from_secs(15), child.wait()).await {
+            Ok(status) => status,
+            Err(_) => {
+                eprintln!(
+                    "[CHAT] conv='{}' tiến trình không thoát sau lượt, dừng",
+                    st.tracked_id
+                );
+                let _ = child.start_kill();
+                child.wait().await
+            }
+        };
         if provider == Provider::Agy {
             eprintln!(
                 "[AGY_ACP] conv='{}' thoát: {:?}, stderr: {}",
@@ -767,6 +846,9 @@ pub async fn start_chat_turn_attempt(
         Ok(Ok(cid)) => cid,
         _ => clean_conv_id,
     };
+    if let Some(c) = pm_commit {
+        crate::delegation::commit_pm_context(c, &resolved_id);
+    }
     if let (Some(id), 0) = (client_id.as_deref(), attempt) {
         if !resolved_id.is_empty() {
             crate::infra::store::set_client_message_conversation(id, &resolved_id);
@@ -780,5 +862,22 @@ pub async fn start_chat_turn_attempt(
         error: String::new(),
         source: provider_source(provider).to_string(),
         delivery: String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tool_permission_tests {
+    use super::*;
+
+    #[test]
+    fn full_access_auto_allows_tools_but_never_plan_approval() {
+        assert!(auto_allows_tool("Bash", true));
+        assert!(auto_allows_tool("Write", true));
+        assert!(auto_allows_tool("mcp__x__y", true));
+        // Ask mode: không tự duyệt, giữ hành vi hỏi người dùng
+        assert!(!auto_allows_tool("Bash", false));
+        // Duyệt kế hoạch là tương tác với người, không bao giờ tự duyệt
+        assert!(!auto_allows_tool(PLAN_TOOL, true));
+        assert!(!auto_allows_tool(PLAN_TOOL, false));
     }
 }

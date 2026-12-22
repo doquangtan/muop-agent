@@ -49,7 +49,10 @@ impl LocalAuthManager {
         self.store.clear_all()?;
         self.otp.clear_active();
         if let Some(ns) = self.io.of("/") {
-            let _ = ns.emit("local-auth:devices-updated", &serde_json::json!({ "rotated": true }));
+            let _ = ns.emit(
+                "local-auth:devices-updated",
+                &serde_json::json!({ "rotated": true }),
+            );
         }
         Ok(())
     }

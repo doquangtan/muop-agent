@@ -28,6 +28,9 @@ pub(super) struct TurnCtx {
     /// Lượt do CLI tự sinh (tác vụ nền xong thì CLI đánh thức model), không có tin nhắn người dùng.
     /// Không tự gửi lại khi lỗi giới hạn và không coi "không có câu trả lời" là lỗi.
     pub(super) autonomous: bool,
+    /// Khi khác `None`, lượt này là sub-agent được giao việc thuộc `root_conversation_id`.
+    /// Được đăng ký in-memory ngay khi biết `cid` để chặn rò rỉ `session:update` / `chat:stream` ra sidebar.
+    pub(super) delegated_root: Option<String>,
 }
 
 impl TurnCtx {
@@ -48,10 +51,14 @@ impl TurnCtx {
             provider: self.provider,
             origin_project: self.origin_project.clone(),
             autonomous: true,
+            delegated_root: self.delegated_root.clone(),
         }
     }
 
     pub(super) fn emit(&self, cid: &str, text: String, step: &str, thinking: String) {
+        if let Some(root) = self.delegated_root.as_deref() {
+            crate::delegation::register_child_mapping(cid, root);
+        }
         // Số token thinking chỉ có ý nghĩa trong block thinking: giữ giá trị đang có khi còn
         // ở bước thinking, ngoài ra đặt lại về 0
         let mut thinking_tokens = 0;
@@ -103,6 +110,9 @@ impl TurnCtx {
     /// Đăng ký session id khi CLI báo init (cũng ghi pid để có thể dừng)
     pub(super) fn register(&self, cid: &str) {
         // Lượt bàn giao đang chờ conversation đích: báo conversation vừa biết cho người gửi
+        if let Some(root) = self.delegated_root.as_deref() {
+            crate::delegation::register_child_mapping(cid, root);
+        }
         super::handoff::on_conversation_known(self.request.client_message_id.as_deref(), cid);
         // Lượt từ Zalo: gắn conversation vào bản chờ trả lời (để nhận lại được sau khi restart)
         if let Some(client) = self.request.client_message_id.as_deref() {

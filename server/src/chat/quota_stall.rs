@@ -80,6 +80,7 @@ pub fn check(state: &AppState) -> Vec<String> {
             images: Vec::new(),
             remote_project: None,
             client_message_id: None,
+            pm_mode: false,
         };
         stop_stalled(state, &cid, pid, &err.message);
         if remaining > 0 && !request.prompt.is_empty() {

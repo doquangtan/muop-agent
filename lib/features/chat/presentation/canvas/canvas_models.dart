@@ -21,6 +21,9 @@ class _ChatTurnGroup {
   final List<AgentStep> agentSteps;
   final List<GroupedFileChange> groupedFiles;
 
+  /// Mốc bắt đầu của lượt kế tiếp (gán sau khi nhóm xong). `null` = lượt cuối.
+  DateTime? nextTurnStart;
+
   /// Ảnh của lượt AI, lấy từ danh sách tool của các bước trả lời: tham số đường dẫn của tool call
   /// (`read_file` của agy, `Read` của Claude) khi đường dẫn là file ảnh. Theo thứ tự xuất hiện, không trùng.
   /// Chỉ dựng URL; server kiểm tra quyền đọc file. Hiện ở đầu thẻ AI, giống ảnh người dùng gửi.

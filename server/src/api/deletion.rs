@@ -82,6 +82,7 @@ pub async fn handle_conversation_delete(
         }
         for m in &members {
             drop_pending_work(&st, m);
+            crate::delegation::on_parent_deleted(&st, m, false);
         }
         for m in &members {
             // Lưu metadata lúc ẩn để thùng rác hiển thị được sau này

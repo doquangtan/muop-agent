@@ -134,4 +134,91 @@ void main() {
     expect(providerOfSource('claude-cli'), 'claude');
     expect(providerOfSource('agy'), 'agy');
   });
+  test('sub-agent duyệt kế hoạch chạy trong khe giữa hai lượt thuộc lượt đã lập kế hoạch', () {
+    // Lượt A 10:00–10:05, lượt B bắt đầu 11:00. Sub-agent được gọi lúc 10:30 (khi duyệt kế hoạch)
+    final spanA = TurnSpan(
+      stepIndices: const {},
+      start: t0,
+      end: t1,
+      nextStart: t2,
+    );
+    final lanes = [_lane('gap', at: DateTime.utc(2026, 12, 21, 10, 30))];
+    expect(lanesForTurn(lanes, spanA).map((l) => l.id), ['gap']);
+    // Lượt cuối (không có lượt kế tiếp) không nhận khe sau nó
+    final lastSpan = TurnSpan(stepIndices: const {}, start: t0, end: t1);
+    expect(lanesForTurn(lanes, lastSpan), isEmpty);
+  });
+
+  test('khe giữa hai lượt không lấy lane gọi sau khi lượt kế tiếp bắt đầu', () {
+    final spanA = TurnSpan(
+      stepIndices: const {},
+      start: t0,
+      end: t1,
+      nextStart: t2,
+    );
+    final lanes = [_lane('sau-B', at: t2.add(const Duration(minutes: 5)))];
+    expect(lanesForTurn(lanes, spanA), isEmpty);
+  });
+  test('kịch bản thật: 6 sub-agent duyệt PM sau lượt lập kế hoạch thuộc lượt đó, lượt sau không có', () {
+    DateTime u(int h, int m, int sec, [int ms = 0]) =>
+        DateTime.utc(2026, 12, 22, h, m, sec, ms);
+    AgentStep agent(int index, DateTime at, String model) => AgentStep(
+      stepIndex: index,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      createdAt: at,
+      content: '',
+      thinking: '',
+      toolCalls: const [],
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      agentName: 'Coordinator',
+      model: model,
+      phase: AgentWorkflowPhase.contractDiscovery,
+      vietnameseTitle: '',
+      vietnameseDetail: '',
+    );
+    AgentStep user(int index, DateTime at) => AgentStep(
+      stepIndex: index,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      status: 'DONE',
+      createdAt: at,
+      content: 'x',
+      thinking: '',
+      toolCalls: const [],
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      agentName: 'user',
+      phase: AgentWorkflowPhase.contractDiscovery,
+      vietnameseTitle: '',
+      vietnameseDetail: '',
+    );
+    const haiku = 'claude-haiku-5-5';
+    final userA = user(0, u(3, 27, 32, 797));
+    final agentsA = [agent(1, u(3, 27, 34, 762), haiku), agent(6, u(3, 27, 48), haiku)];
+    final userB = user(7, u(3, 29, 5));
+    final agentsB = [agent(8, u(3, 29, 6), haiku), agent(12, u(3, 29, 9, 472), haiku)];
+    final nextStartA = userB.createdAt;
+
+    final spanA = turnSpan(agentSteps: agentsA, userStep: userA, nextStart: nextStartA);
+    final spanB = turnSpan(agentSteps: agentsB, userStep: userB);
+    final delegated = [
+      for (final (id, at) in [
+        ('T1', u(3, 28, 4, 506)),
+        ('T2', u(3, 28, 5, 135)),
+        ('T3', u(3, 28, 14, 381)),
+        ('T4', u(3, 28, 17, 893)),
+        ('T5', u(3, 28, 22, 40)),
+        ('T6', u(3, 28, 44, 701)),
+      ])
+        _lane(id, at: at, member: 'claude-cli'),
+    ];
+    expect(lanesForTurn(delegated, spanA).map((l) => l.id).toList(),
+        ['T1', 'T2', 'T3', 'T4', 'T5', 'T6']);
+    expect(lanesForTurn(delegated, spanB), isEmpty);
+  });
 }

@@ -473,6 +473,7 @@ async fn submit(
             images: Vec::new(),
             remote_project: None,
             client_message_id: None,
+            pm_mode: false,
         };
         let res = crate::chat::handoff::send_routed(state.clone(), req).await;
         if !res.ok {

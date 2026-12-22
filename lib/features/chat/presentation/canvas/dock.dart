@@ -90,16 +90,6 @@ extension _CanvasExtDock on _ChatCanvasViewState {
               ),
       ),
     );
-    final pendingPlans =
-        widget.session?.pendingPlans.where((p) => p.requestFeedback).toList() ??
-        const [];
-    final claudeInteraction = widget.pendingClaudeInteraction;
-    final showClaudeInteraction =
-        claudeInteraction != null &&
-        widget.onRespondClaudeInteraction != null &&
-        claudeInteraction.conversationId == widget.session?.id &&
-        !isTurnRunning;
-
     final gitSync =
         widget.session?.gitSyncStatus ??
         widget.selectedProject?.gitSyncStatus ??
@@ -205,12 +195,6 @@ extension _CanvasExtDock on _ChatCanvasViewState {
 
     final children = <Widget>[
       verificationArea,
-      if (pendingPlans.isNotEmpty)
-        for (final plan in pendingPlans)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 6),
-            child: _buildPlanBanner(context, plan),
-          ),
       retryArea,
       // Đang đặt lịch: chờ máy chủ trả lời, hiện ngay để người dùng thấy đang xử lý
       if (widget.schedulingInFlight)
@@ -243,11 +227,6 @@ extension _CanvasExtDock on _ChatCanvasViewState {
                 ? 'Đang hủy lịch…'
                 : null,
           ),
-        ),
-      if (showClaudeInteraction)
-        Padding(
-          padding: const EdgeInsets.only(bottom: 6),
-          child: _buildClaudeInteractionBanner(context, claudeInteraction),
         ),
       if (showInterrupted)
         _buildInterruptedNoticeBanner(context, widget.session!, isMobile),

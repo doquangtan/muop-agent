@@ -172,7 +172,40 @@ class ChatRepositoryImpl implements ChatRepository {
         },
         timeout: const Duration(seconds: 8),
       );
-      final body = reply.text.isEmpty ? null : jsonDecode(reply.text);
+      final body = _decodeJsonOrNull(reply.text);
+      if (reply.status == 200 && body is Map && body['ok'] == true) {
+        return null;
+      }
+      final error = body is Map ? '${body['error'] ?? ''}' : '';
+      return error.isNotEmpty ? error : 'Không gửi được quyết định tới máy chủ';
+    } catch (_) {
+      return 'Không kết nối được máy chủ. Thử lại sau.';
+    }
+  }
+
+  /// Quyết định kế hoạch (`ExitPlanMode`) qua `POST /api/chat/plan/answer`
+  @override
+  Future<String?> answerRemotePlan({
+    required String address,
+    required String conversationId,
+    required String requestId,
+    required String decision,
+    String feedback = '',
+  }) async {
+    final baseUrl = normalizeBaseUrl(address);
+    try {
+      final reply = await httpRequest(
+        'POST',
+        Uri.parse('$baseUrl/api/chat/plan/answer'),
+        json: {
+          'conversationId': conversationId,
+          'requestId': requestId,
+          'decision': decision,
+          'feedback': feedback,
+        },
+        timeout: const Duration(seconds: 8),
+      );
+      final body = _decodeJsonOrNull(reply.text);
       if (reply.status == 200 && body is Map && body['ok'] == true) {
         return null;
       }
@@ -201,5 +234,16 @@ class ChatRepositoryImpl implements ChatRepository {
     } catch (_) {
       return false;
     }
+  }
+}
+
+/// Đọc JSON của phản hồi; thân không phải JSON (ví dụ lỗi 500 dạng chữ) trả `null` thay vì ném lỗi,
+/// để người dùng thấy thông báo đúng thay vì "không kết nối được máy chủ".
+Object? _decodeJsonOrNull(String text) {
+  if (text.isEmpty) return null;
+  try {
+    return jsonDecode(text);
+  } on FormatException {
+    return null;
   }
 }

@@ -534,6 +534,15 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                                   repository: AppDependencies.permissionMode,
                                 ),
                               ),
+                            if (widget.session != null &&
+                                widget.session!.id.isNotEmpty)
+                              IgnorePointer(
+                                ignoring: composerLocked || isTurnRunning,
+                                child: PmModeChip(
+                                  serverAddress: widget.serverBaseUrl,
+                                  conversationId: widget.session!.id,
+                                ),
+                              ),
                             // Màn hẹp / chia đôi: menu gọn project/agent; màn rộng: hai pill đầy đủ
                             if (compactControls)
                               _buildCompactContextMenuButton(

@@ -111,6 +111,7 @@ mod tests {
             images: Vec::new(),
             remote_project: None,
             client_message_id: None,
+            pm_mode: false,
         }
     }
 

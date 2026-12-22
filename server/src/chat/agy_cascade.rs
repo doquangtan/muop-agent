@@ -186,11 +186,14 @@ fn start_blocking(client: &HubClient, req: Request) -> Result<Started, String> {
             .to_string()
     };
     let cursor = total_steps(client, &cid)?;
+    let message_text = req
+        .text
+        .replace(crate::delegation::PENDING_NEW_CONV_ID, &cid);
     client.call(
         "SendUserCascadeMessage",
         &json!({
             "cascadeId": cid,
-            "items": [{ "text": req.text }],
+            "items": [{ "text": message_text }],
             "cascadeConfig": send_cascade_config(&enum_name),
         }),
         RPC_TIMEOUT,
@@ -273,31 +276,51 @@ fn answer_blocking(client: &HubClient, cid: &str, q: &Question, text: &str) -> R
 
 /// Chạy nền việc theo dõi một lượt đã bắt đầu, rồi kết thúc lượt. `ctx` và `st` đã được chuẩn bị.
 /// Body `HandleCascadeUserInteraction` duyệt một bước XIN QUYỀN CHẠY LỆNH của hub (`requestedInteraction.permission`
-/// với `resource.action == "command"`, đang WAITING). Trả `None` nếu bước không phải yêu cầu như vậy.
+/// với `resource.action == "command"`, đang WAITING) hoặc gọi MCP của chính `muop-agent`
+/// (`resource.action == "mcp"` và `resource.target` bắt đầu bằng `"muop-agent/"`). Trả `None` nếu bước không phải yêu cầu như vậy.
 /// Cho phép lệnh và chạy ngoài sandbox (`sandboxOverride`): app không có giao diện duyệt nên hub sẽ treo mãi.
 /// Trường nằm đúng trong `CascadeUserInteraction.permission` (đối chiếu descriptor của binary agy 1.5.32).
-pub(crate) fn command_permission_answer(cid: &str, step: &Value, index: u64) -> Option<Value> {
+///
+/// `full_access` (preset agy là toàn quyền): tự cho phép MỌI quyền đang chờ (file, mcp, mạng...), không chỉ lệnh và
+/// MCP của muop. Khi đang hỏi, chỉ lệnh và MCP của muop được tự duyệt như trước.
+pub(crate) fn command_permission_answer(
+    cid: &str,
+    step: &Value,
+    index: u64,
+    full_access: bool,
+) -> Option<Value> {
     if step.get("status").and_then(Value::as_str) != Some("CORTEX_STEP_STATUS_WAITING") {
         return None;
     }
     let permission = step.pointer("/requestedInteraction/permission")?;
-    if permission
+    let action = permission
         .pointer("/resource/action")
+        .and_then(Value::as_str);
+    let target = permission
+        .pointer("/resource/target")
         .and_then(Value::as_str)
-        != Some("command")
-    {
+        .unwrap_or("");
+    let is_command = action == Some("command");
+    let mcp_prefix = format!("{}/", crate::mcp::SERVER_NAME);
+    let is_muop_mcp = action == Some("mcp") && target.starts_with(&mcp_prefix);
+    if !full_access && !is_command && !is_muop_mcp {
         return None;
     }
     let trajectory_id = step
         .pointer("/metadata/sourceTrajectoryStepInfo/trajectoryId")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let perm_answer = if is_command {
+        json!({ "allow": true, "sandboxOverride": true })
+    } else {
+        json!({ "allow": true })
+    };
     Some(json!({
         "cascadeId": cid,
         "interaction": {
             "trajectoryId": trajectory_id,
             "stepIndex": index,
-            "permission": { "allow": true, "sandboxOverride": true },
+            "permission": perm_answer,
         },
     }))
 }
@@ -307,11 +330,26 @@ pub(crate) fn command_permission_answer(cid: &str, step: &Value, index: u64) -> 
 const PERMISSION_LOOKBACK: u64 = 8;
 
 /// Tự duyệt các bước xin quyền chạy lệnh đang chờ trong cửa sổ gần nhất. Mỗi bước chỉ gửi một lần (`approved`).
+/// Preset agy là toàn quyền (TURBO/AUTO/NONE). Không đọc được preset thì coi là đang hỏi: lỗi thoáng qua không được
+/// làm lượt tự duyệt quyền file.
+fn agy_full_access(client: &HubClient) -> bool {
+    client
+        .call("GetPermissionSettings", &json!({}), Duration::from_secs(5))
+        .ok()
+        .and_then(|v| {
+            v.get("globalPreset")
+                .and_then(Value::as_str)
+                .map(crate::chat::agy_preset_is_full)
+        })
+        .unwrap_or(false)
+}
+
 fn approve_waiting_commands(
     client: &HubClient,
     cid: &str,
     cursor: u64,
     approved: &mut std::collections::HashSet<u64>,
+    full_access: bool,
 ) {
     let from = cursor.saturating_sub(PERMISSION_LOOKBACK);
     let Ok(root) = client.call(
@@ -329,7 +367,7 @@ fn approve_waiting_commands(
         if index >= cursor {
             break;
         }
-        let Some(body) = command_permission_answer(cid, step, index) else {
+        let Some(body) = command_permission_answer(cid, step, index, full_access) else {
             continue;
         };
         if !approved.insert(index) {
@@ -337,16 +375,36 @@ fn approve_waiting_commands(
         }
         match client.call("HandleCascadeUserInteraction", &body, RPC_TIMEOUT) {
             Ok(_) => {
-                eprintln!("[AGY_CASCADE] cid={cid} đã duyệt lệnh ngoài sandbox ở bước {index}")
+                eprintln!("[AGY_CASCADE] cid={cid} đã duyệt quyền (command/muop-agent MCP) ở bước {index}")
             }
-            Err(e) => eprintln!("[AGY_CASCADE] cid={cid} duyệt lệnh bước {index} lỗi: {e}"),
+            Err(e) => eprintln!("[AGY_CASCADE] cid={cid} duyệt quyền bước {index} lỗi: {e}"),
         }
     }
 }
 
 pub(crate) fn spawn_run(ctx: TurnCtx, st: TurnState, client: HubClient, cid: String, cursor: u64) {
-    tokio::task::spawn_blocking(move || run(ctx, st, client, cid, cursor));
+    let state = ctx.state.clone();
+    let cid_guard = cid.clone();
+    tokio::task::spawn_blocking(move || {
+        // Nếu vòng theo dõi panic, stream vẫn phải được chốt (không để kẹt ở trạng thái đang chạy)
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(ctx, st, client, cid, cursor)
+        }));
+        if outcome.is_err() {
+            eprintln!("[AGY_CASCADE] cid={cid_guard} vòng theo dõi bị panic, chốt stream");
+            if let Ok(mut r) = registry().lock() {
+                r.turns.remove(&cid_guard);
+            }
+            super::finish::mark_stream_crashed(&state, &cid_guard);
+        }
+    });
 }
+
+/// Trần cho lượt agy còn tác vụ nền: quá mức này thì dừng theo dõi (cùng cỡ với giới hạn của lệnh build/test dài)
+const BG_WAIT_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
+/// Cascade không bao giờ chuyển sang `RUNNING` (tin nhắn không được xử lý) quá mức này thì báo lỗi, không đợi đến hết
+/// [`TURN_LIMIT`]
+const NEVER_STARTED_LIMIT: Duration = Duration::from_secs(60);
 
 /// Mã subagent trong một bước: bước tạo subagent (`Created the following subagent: {conversationId: ...}`)
 /// hoặc danh sách subagent đang hoạt động (`You have N active subagent(s): [...]`).
@@ -885,6 +943,8 @@ fn run(ctx: TurnCtx, mut st: TurnState, client: HubClient, cid: String, mut curs
     }
     st.tracked_id = cid.clone();
     let started = Instant::now();
+    // Preset agy đọc một lần khi bắt đầu lượt. Toàn quyền thì quyền đang chờ được tự duyệt (xem command_permission_answer)
+    let full_access = agy_full_access(&client);
     let mut seen_running = false;
     let mut planner_seen = false;
     let mut errors = 0u32;
@@ -895,7 +955,12 @@ fn run(ctx: TurnCtx, mut st: TurnState, client: HubClient, cid: String, mut curs
     let mut idle_since: Option<Instant> = None;
     // Đang chờ tác vụ nền (lệnh shell agy chuyển nền): không tính vào TURN_LIMIT, vì lệnh build có thể rất lâu
     let mut bg_waiting = false;
+    let mut bg_since: Option<Instant> = None;
     let mut bg_published: Vec<BackgroundTask> = Vec::new();
+    // Thời điểm bắt đầu chuỗi IDLE mà cascade chưa từng chạy (không có bước, chưa có văn bản)
+    let mut never_started_since: Option<Instant> = None;
+    // Lỗi đọc trạng thái cascade liên tiếp (tách với lỗi đọc bước)
+    let mut status_errors = 0u32;
     // Văn bản đã phát cho từng bước trả lời (chung cho luồng stream và poll, không phát trùng)
     let mut emitted: HashMap<u64, String> = HashMap::new();
     // Bước xin quyền lệnh đã được duyệt (tránh gửi lại mỗi lần poll)
@@ -919,6 +984,17 @@ fn run(ctx: TurnCtx, mut st: TurnState, client: HubClient, cid: String, mut curs
         if !bg_waiting && started.elapsed() > TURN_LIMIT {
             st.result_error = Some("Lượt agy quá thời gian".to_string());
             break;
+        }
+        // Đang chờ tác vụ nền thì không tính TURN_LIMIT, nhưng vẫn có trần riêng để không treo mãi
+        if bg_waiting {
+            let since = *bg_since.get_or_insert_with(Instant::now);
+            if since.elapsed() > BG_WAIT_LIMIT {
+                st.result_error =
+                    Some("Tác vụ nền của lượt agy chạy quá 2 giờ, đã dừng theo dõi".to_string());
+                break;
+            }
+        } else {
+            bg_since = None;
         }
         // Chờ đến lần poll kế tiếp nhưng phát văn bản stream ngay khi có (token theo token)
         let pause = if waiting { SUBAGENT_POLL } else { POLL_EVERY };
@@ -954,7 +1030,16 @@ fn run(ctx: TurnCtx, mut st: TurnState, client: HubClient, cid: String, mut curs
                     .and_then(Value::as_str)
                     .map(str::to_string)
             });
-        approve_waiting_commands(&client, &cid, cursor, &mut approved_perms);
+        if status_before.is_none() {
+            status_errors += 1;
+            if status_errors >= MAX_POLL_ERRORS {
+                st.result_error = Some("Không đọc được trạng thái lượt agy".to_string());
+                break;
+            }
+        } else {
+            status_errors = 0;
+        }
+        approve_waiting_commands(&client, &cid, cursor, &mut approved_perms, full_access);
         let steps = match client.call(
             "GetCascadeTrajectorySteps",
             &json!({ "cascadeId": cid, "stepOffset": cursor }),
@@ -1033,6 +1118,7 @@ fn run(ctx: TurnCtx, mut st: TurnState, client: HubClient, cid: String, mut curs
             break;
         }
         if new_steps > 0 || status_before.as_deref() == Some(RUN_RUNNING) {
+            never_started_since = None;
             idle_since = None;
             // Agent chạy lại (tác vụ nền xong, hoặc đang làm việc): không còn ở trạng thái chờ tác vụ nền
             bg_waiting = false;
@@ -1095,6 +1181,15 @@ fn run(ctx: TurnCtx, mut st: TurnState, client: HubClient, cid: String, mut curs
                         break;
                     }
                     waiting = true;
+                }
+            }
+            // Cascade báo IDLE mà chưa từng chạy và chưa có bước nào: tin nhắn không được xử lý. Chờ một khoảng
+            // rồi báo lỗi, không để lượt treo đến TURN_LIMIT.
+            Some(RUN_IDLE) if new_steps == 0 && !seen_running && !planner_seen && !bg_waiting => {
+                let since = *never_started_since.get_or_insert_with(Instant::now);
+                if since.elapsed() > NEVER_STARTED_LIMIT {
+                    st.result_error = Some("agy không bắt đầu xử lý tin nhắn".to_string());
+                    break;
                 }
             }
             _ => {}
@@ -1182,6 +1277,7 @@ mod tests {
             "cid-1",
             &waiting_command_step("command", "CORTEX_STEP_STATUS_WAITING"),
             4,
+            false,
         )
         .expect("bước xin quyền lệnh phải được duyệt");
         assert_eq!(body["cascadeId"], "cid-1");
@@ -1192,25 +1288,81 @@ mod tests {
     }
 
     #[test]
+    fn muop_agent_mcp_permission_is_approved_without_sandbox_override() {
+        let step = json!({
+            "type": "CORTEX_STEP_TYPE_GENERIC",
+            "status": "CORTEX_STEP_STATUS_WAITING",
+            "metadata": { "sourceTrajectoryStepInfo": { "trajectoryId": "traj-mcp", "stepIndex": 6 } },
+            "requestedInteraction": {
+                "permission": {
+                    "resource": { "action": "mcp", "target": "muop-agent/delegate_submit_plan" },
+                    "triggerSource": { "type": "TYPE_DEFAULT_FALLBACK" }
+                }
+            }
+        });
+        let body = command_permission_answer("cid-2", &step, 6, false)
+            .expect("bước xin quyền MCP muop-agent phải được duyệt");
+        assert_eq!(body["cascadeId"], "cid-2");
+        assert_eq!(body["interaction"]["trajectoryId"], "traj-mcp");
+        assert_eq!(body["interaction"]["stepIndex"], 6);
+        assert_eq!(body["interaction"]["permission"]["allow"], true);
+        assert!(body["interaction"]["permission"]
+            .get("sandboxOverride")
+            .is_none());
+
+        // MCP của server khác không tự duyệt
+        let other = json!({
+            "type": "CORTEX_STEP_TYPE_GENERIC",
+            "status": "CORTEX_STEP_STATUS_WAITING",
+            "metadata": { "sourceTrajectoryStepInfo": { "trajectoryId": "traj-mcp", "stepIndex": 7 } },
+            "requestedInteraction": {
+                "permission": {
+                    "resource": { "action": "mcp", "target": "other-server/delete_all" },
+                    "triggerSource": { "type": "TYPE_DEFAULT_FALLBACK" }
+                }
+            }
+        });
+        assert!(command_permission_answer("cid-2", &other, 7, false).is_none());
+    }
+
+    #[test]
     fn non_command_or_not_waiting_permission_is_left_alone() {
         assert!(command_permission_answer(
             "c",
             &waiting_command_step("file", "CORTEX_STEP_STATUS_WAITING"),
-            1
+            1,
+            false
         )
         .is_none());
         assert!(command_permission_answer(
             "c",
             &waiting_command_step("command", "CORTEX_STEP_STATUS_RUNNING"),
-            1
+            1,
+            false
         )
         .is_none());
         assert!(command_permission_answer(
             "c",
             &json!({"status": "CORTEX_STEP_STATUS_WAITING"}),
-            1
+            1,
+            false
         )
         .is_none());
+    }
+
+    #[test]
+    fn full_access_approves_any_waiting_permission_but_not_running_ones() {
+        // Toàn quyền: quyền file (không phải lệnh/MCP muop) được duyệt, không kèm sandboxOverride
+        let file = waiting_command_step("file", "CORTEX_STEP_STATUS_WAITING");
+        let body = command_permission_answer("cid-f", &file, 3, true)
+            .expect("toàn quyền phải duyệt quyền file đang chờ");
+        assert_eq!(body["interaction"]["permission"]["allow"], true);
+        assert!(body["interaction"]["permission"]
+            .get("sandboxOverride")
+            .is_none());
+        // Bước không còn chờ thì không duyệt
+        let running = waiting_command_step("file", "CORTEX_STEP_STATUS_RUNNING");
+        assert!(command_permission_answer("cid-f", &running, 3, true).is_none());
     }
 
     #[test]

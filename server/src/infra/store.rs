@@ -327,7 +327,52 @@ fn open() -> Option<Connection> {
              from_id TEXT NOT NULL,
              outcome TEXT NOT NULL,
              payload_json TEXT NOT NULL
-         );",
+         );
+         CREATE TABLE IF NOT EXISTS conversation_pm_state (
+             conversation_id TEXT PRIMARY KEY,
+             enabled INTEGER NOT NULL DEFAULT 0,
+             last_context_hash TEXT NOT NULL DEFAULT '',
+             last_snapshot_json TEXT NOT NULL DEFAULT '',
+             last_provider TEXT NOT NULL DEFAULT '',
+             updated_at TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS delegated_tasks (
+             task_id TEXT PRIMARY KEY,
+             root_conversation_id TEXT NOT NULL,
+             parent_conversation_id TEXT NOT NULL,
+             parent_member_source TEXT NOT NULL DEFAULT '',
+             parent_step_index INTEGER NOT NULL DEFAULT 0,
+             depth INTEGER NOT NULL DEFAULT 1,
+             child_conversation_id TEXT NOT NULL UNIQUE,
+             child_provider TEXT NOT NULL,
+             requested_model TEXT NOT NULL DEFAULT '',
+             assigned_model TEXT NOT NULL,
+             title TEXT NOT NULL,
+             role TEXT NOT NULL DEFAULT 'worker',
+             prompt_brief TEXT NOT NULL,
+             project_path TEXT NOT NULL,
+             status TEXT NOT NULL,
+             summary TEXT NOT NULL DEFAULT '',
+             error TEXT NOT NULL DEFAULT '',
+             fallback_attempts INTEGER NOT NULL DEFAULT 0,
+             fallback_history_json TEXT NOT NULL DEFAULT '[]',
+             spawned_at TEXT NOT NULL,
+             finished_at TEXT,
+             updated_at TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_delegated_root ON delegated_tasks (root_conversation_id);
+         CREATE INDEX IF NOT EXISTS idx_delegated_parent ON delegated_tasks (parent_conversation_id);
+         CREATE INDEX IF NOT EXISTS idx_delegated_child ON delegated_tasks (child_conversation_id);
+         CREATE TABLE IF NOT EXISTS pm_plans (
+             plan_id TEXT PRIMARY KEY,
+             root_conversation_id TEXT NOT NULL,
+             parent_conversation_id TEXT NOT NULL,
+             status TEXT NOT NULL,
+             plan_json TEXT NOT NULL,
+             created_at TEXT NOT NULL,
+             updated_at TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_pm_plans_root ON pm_plans (root_conversation_id, updated_at DESC);",
     )
     .ok()?;
     migrate_schema(&conn);
@@ -3552,4 +3597,485 @@ pub fn zalo_group_set_list_kind_project(chat_id: &str) -> bool {
         .ok()
     })
     .is_some_and(|n| n == 1)
+}
+
+// ---------------------------------------------------------------------------
+// Delegation & PM Mode persistence
+// ---------------------------------------------------------------------------
+
+const DELEGATION_SETTINGS_KEY: &str = "delegation_config";
+
+#[derive(Debug, Clone)]
+pub struct PmStateRow {
+    pub enabled: bool,
+    pub last_context_hash: String,
+    pub last_snapshot_json: String,
+    pub last_provider: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DelegatedTaskRow {
+    pub task_id: String,
+    pub root_conversation_id: String,
+    pub parent_conversation_id: String,
+    pub parent_member_source: String,
+    pub parent_step_index: usize,
+    pub depth: u8,
+    pub child_conversation_id: String,
+    pub child_provider: String,
+    pub requested_model: String,
+    pub assigned_model: String,
+    pub title: String,
+    pub role: String,
+    pub prompt_brief: String,
+    pub project_path: String,
+    pub status: String,
+    pub summary: String,
+    pub error: String,
+    pub fallback_attempts: u32,
+    pub fallback_history_json: String,
+    pub spawned_at: String,
+    pub finished_at: Option<String>,
+    pub updated_at: String,
+}
+
+fn map_delegated_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DelegatedTaskRow> {
+    Ok(DelegatedTaskRow {
+        task_id: r.get(0)?,
+        root_conversation_id: r.get(1)?,
+        parent_conversation_id: r.get(2)?,
+        parent_member_source: r.get(3)?,
+        parent_step_index: r.get::<_, i64>(4)?.max(0) as usize,
+        depth: r.get::<_, i64>(5)?.clamp(0, 255) as u8,
+        child_conversation_id: r.get(6)?,
+        child_provider: r.get(7)?,
+        requested_model: r.get(8)?,
+        assigned_model: r.get(9)?,
+        title: r.get(10)?,
+        role: r.get(11)?,
+        prompt_brief: r.get(12)?,
+        project_path: r.get(13)?,
+        status: r.get(14)?,
+        summary: r.get(15)?,
+        error: r.get(16)?,
+        fallback_attempts: r.get::<_, i64>(17)?.max(0) as u32,
+        fallback_history_json: r.get(18)?,
+        spawned_at: r.get(19)?,
+        finished_at: r.get(20)?,
+        updated_at: r.get(21)?,
+    })
+}
+
+const DELEGATED_TASK_SELECT: &str = "SELECT task_id, root_conversation_id, parent_conversation_id,
+    parent_member_source, parent_step_index, depth, child_conversation_id, child_provider,
+    requested_model, assigned_model, title, role, prompt_brief, project_path, status,
+    summary, error, fallback_attempts, fallback_history_json, spawned_at, finished_at, updated_at
+    FROM delegated_tasks";
+
+pub fn delegation_settings() -> crate::models::DelegationSettings {
+    get_app_setting(DELEGATION_SETTINGS_KEY)
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn set_delegation_settings(settings: &crate::models::DelegationSettings) -> bool {
+    let Ok(raw) = serde_json::to_string(settings) else {
+        return false;
+    };
+    set_app_setting(DELEGATION_SETTINGS_KEY, &raw)
+}
+
+pub fn pm_state(conversation_id: &str) -> Option<PmStateRow> {
+    with_db(|c| {
+        c.query_row(
+            "SELECT enabled, last_context_hash, last_snapshot_json, last_provider
+             FROM conversation_pm_state WHERE conversation_id = ?1",
+            params![conversation_id],
+            |r| {
+                Ok(PmStateRow {
+                    enabled: r.get::<_, i64>(0)? != 0,
+                    last_context_hash: r.get(1)?,
+                    last_snapshot_json: r.get(2)?,
+                    last_provider: r.get(3)?,
+                })
+            },
+        )
+        .ok()
+    })
+}
+
+pub fn set_pm_mode_enabled(conversation_id: &str, enabled: bool) -> bool {
+    let now = chrono::Utc::now().to_rfc3339();
+    let en = if enabled { 1_i64 } else { 0_i64 };
+    with_db(|c| {
+        c.execute(
+            "INSERT INTO conversation_pm_state (conversation_id, enabled, last_context_hash, last_snapshot_json, last_provider, updated_at)
+             VALUES (?1, ?2, '', '', '', ?3)
+             ON CONFLICT(conversation_id) DO UPDATE SET
+               enabled = excluded.enabled,
+               last_context_hash = CASE WHEN excluded.enabled = 0 THEN '' ELSE conversation_pm_state.last_context_hash END,
+               last_snapshot_json = CASE WHEN excluded.enabled = 0 THEN '' ELSE conversation_pm_state.last_snapshot_json END,
+               updated_at = excluded.updated_at",
+            params![conversation_id, en, now],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+pub fn save_pm_context_snapshot(
+    conversation_id: &str,
+    context_hash: &str,
+    snapshot_json: &str,
+    provider: &str,
+) -> bool {
+    let now = chrono::Utc::now().to_rfc3339();
+    with_db(|c| {
+        c.execute(
+            "INSERT INTO conversation_pm_state (conversation_id, enabled, last_context_hash, last_snapshot_json, last_provider, updated_at)
+             VALUES (?1, 1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(conversation_id) DO UPDATE SET
+               enabled = 1,
+               last_context_hash = excluded.last_context_hash,
+               last_snapshot_json = excluded.last_snapshot_json,
+               last_provider = excluded.last_provider,
+               updated_at = excluded.updated_at",
+            params![conversation_id, context_hash, snapshot_json, provider, now],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+pub fn insert_delegated_task(row: &DelegatedTaskRow) -> bool {
+    with_db(|c| {
+        c.execute(
+            "INSERT OR REPLACE INTO delegated_tasks (
+                task_id, root_conversation_id, parent_conversation_id,
+                parent_member_source, parent_step_index, depth, child_conversation_id,
+                child_provider, requested_model, assigned_model, title, role,
+                prompt_brief, project_path, status, summary, error,
+                fallback_attempts, fallback_history_json, spawned_at, finished_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+            params![
+                row.task_id,
+                row.root_conversation_id,
+                row.parent_conversation_id,
+                row.parent_member_source,
+                row.parent_step_index as i64,
+                row.depth as i64,
+                row.child_conversation_id,
+                row.child_provider,
+                row.requested_model,
+                row.assigned_model,
+                row.title,
+                row.role,
+                row.prompt_brief,
+                row.project_path,
+                row.status,
+                row.summary,
+                row.error,
+                row.fallback_attempts as i64,
+                row.fallback_history_json,
+                row.spawned_at,
+                row.finished_at,
+                row.updated_at,
+            ],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+pub fn delegated_task_by_id(task_id: &str) -> Option<DelegatedTaskRow> {
+    with_db(|c| {
+        c.query_row(
+            &format!("{DELEGATED_TASK_SELECT} WHERE task_id = ?1"),
+            params![task_id],
+            map_delegated_task_row,
+        )
+        .ok()
+    })
+}
+
+pub fn delegated_task_by_child(child_id: &str) -> Option<DelegatedTaskRow> {
+    with_db(|c| {
+        c.query_row(
+            &format!("{DELEGATED_TASK_SELECT} WHERE child_conversation_id = ?1"),
+            params![child_id],
+            map_delegated_task_row,
+        )
+        .ok()
+    })
+}
+
+pub fn delegated_tasks_by_root(root_id: &str) -> Vec<DelegatedTaskRow> {
+    with_db(|c| {
+        let mut stmt = c
+            .prepare(&format!(
+                "{DELEGATED_TASK_SELECT} WHERE root_conversation_id = ?1 ORDER BY spawned_at ASC"
+            ))
+            .ok()?;
+        let rows = stmt
+            .query_map(params![root_id], map_delegated_task_row)
+            .ok()?;
+        Some(rows.filter_map(Result::ok).collect())
+    })
+    .unwrap_or_default()
+}
+
+pub fn delegated_child_ids() -> std::collections::HashSet<String> {
+    with_db(|c| {
+        let mut stmt = c
+            .prepare("SELECT child_conversation_id FROM delegated_tasks")
+            .ok()?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).ok()?;
+        Some(rows.filter_map(Result::ok).collect())
+    })
+    .unwrap_or_default()
+}
+
+/// Bản đồ `child_conversation_id -> root_conversation_id` để giữ trạng thái `running` của cha ở sidebar.
+pub fn delegated_child_roots() -> HashMap<String, String> {
+    with_db(|c| {
+        let mut stmt = c
+            .prepare("SELECT child_conversation_id, root_conversation_id FROM delegated_tasks")
+            .ok()?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .ok()?;
+        Some(rows.filter_map(Result::ok).collect())
+    })
+    .unwrap_or_default()
+}
+
+pub fn count_delegated_running_by_model(model: &str) -> u32 {
+    with_db(|c| {
+        c.query_row(
+            "SELECT COUNT(*) FROM delegated_tasks WHERE status IN ('queued', 'running') AND assigned_model = ?1",
+            params![model],
+            |r| r.get::<_, i64>(0),
+        )
+        .ok()
+    })
+    .unwrap_or(0)
+    .max(0) as u32
+}
+
+pub fn count_delegated_by_root(root_id: &str) -> u32 {
+    with_db(|c| {
+        c.query_row(
+            "SELECT COUNT(*) FROM delegated_tasks WHERE root_conversation_id = ?1",
+            params![root_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .ok()
+    })
+    .unwrap_or(0)
+    .max(0) as u32
+}
+
+pub fn count_delegated_running_by_root(root_id: &str) -> u32 {
+    with_db(|c| {
+        c.query_row(
+            "SELECT COUNT(*) FROM delegated_tasks WHERE root_conversation_id = ?1 AND status IN ('queued', 'running')",
+            params![root_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .ok()
+    })
+    .unwrap_or(0)
+    .max(0) as u32
+}
+
+pub fn update_delegated_task_status(
+    task_id: &str,
+    status: &str,
+    summary: &str,
+    error: &str,
+    finished_at: Option<&str>,
+) -> bool {
+    let now = chrono::Utc::now().to_rfc3339();
+    with_db(|c| {
+        c.execute(
+            "UPDATE delegated_tasks
+             SET status = ?2, summary = ?3, error = ?4, finished_at = ?5, updated_at = ?6
+             WHERE task_id = ?1",
+            params![task_id, status, summary, error, finished_at, now],
+        )
+        .ok()
+    })
+    .is_some_and(|n| n == 1)
+}
+
+pub fn update_delegated_task_fallback(
+    task_id: &str,
+    new_child_id: &str,
+    new_provider: &str,
+    new_model: &str,
+    fallback_attempts: u32,
+    fallback_history_json: &str,
+) -> bool {
+    let now = chrono::Utc::now().to_rfc3339();
+    with_db(|c| {
+        c.execute(
+            "UPDATE delegated_tasks
+             SET child_conversation_id = ?2,
+                 child_provider = ?3,
+                 assigned_model = ?4,
+                 fallback_attempts = ?5,
+                 fallback_history_json = ?6,
+                 status = 'running',
+                 error = '',
+                 finished_at = NULL,
+                 updated_at = ?7
+             WHERE task_id = ?1",
+            params![
+                task_id,
+                new_child_id,
+                new_provider,
+                new_model,
+                fallback_attempts as i64,
+                fallback_history_json,
+                now
+            ],
+        )
+        .ok()
+    })
+    .is_some_and(|n| n == 1)
+}
+
+pub fn mark_running_delegated_tasks_interrupted() -> usize {
+    let now = chrono::Utc::now().to_rfc3339();
+    with_db(|c| {
+        c.execute(
+            "UPDATE delegated_tasks
+             SET status = 'interrupted',
+                 error = 'Máy chủ khởi động lại khi sub-agent đang chạy',
+                 finished_at = ?1,
+                 updated_at = ?1
+             WHERE status IN ('queued', 'running')",
+            params![now],
+        )
+        .ok()
+    })
+    .unwrap_or(0)
+}
+
+pub fn delete_delegated_tasks_for_root(root_id: &str) -> Vec<String> {
+    let rows = delegated_tasks_by_root(root_id);
+    let children: Vec<String> = rows.into_iter().map(|r| r.child_conversation_id).collect();
+    let _ = with_db(|c| {
+        c.execute(
+            "DELETE FROM delegated_tasks WHERE root_conversation_id = ?1",
+            params![root_id],
+        )
+        .ok()
+    });
+    children
+}
+
+pub fn running_delegated_child_ids_for_root(root_id: &str) -> Vec<String> {
+    with_db(|c| {
+        let mut stmt = c
+            .prepare(
+                "SELECT child_conversation_id FROM delegated_tasks
+                 WHERE root_conversation_id = ?1 AND status IN ('queued', 'running')",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map(params![root_id], |r| r.get::<_, String>(0))
+            .ok()?;
+        Some(rows.filter_map(Result::ok).collect())
+    })
+    .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// PM Decomposition Plans persistence
+// ---------------------------------------------------------------------------
+
+pub fn upsert_pm_plan(plan: &crate::models::PmPlanDto) -> bool {
+    let Ok(raw) = serde_json::to_string(plan) else {
+        return false;
+    };
+    with_db(|c| {
+        c.execute(
+            "INSERT INTO pm_plans (plan_id, root_conversation_id, parent_conversation_id, status, plan_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(plan_id) DO UPDATE SET
+               status = excluded.status,
+               plan_json = excluded.plan_json,
+               updated_at = excluded.updated_at",
+            params![
+                plan.plan_id,
+                plan.root_conversation_id,
+                plan.parent_conversation_id,
+                plan.status,
+                raw,
+                plan.created_at,
+                plan.updated_at
+            ],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+pub fn pm_plan_by_id(plan_id: &str) -> Option<crate::models::PmPlanDto> {
+    with_db(|c| {
+        c.query_row(
+            "SELECT plan_json FROM pm_plans WHERE plan_id = ?1",
+            params![plan_id],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+    })
+    .and_then(|raw| serde_json::from_str(&raw).ok())
+}
+
+pub fn latest_pm_plan_for_root(root_id: &str) -> Option<crate::models::PmPlanDto> {
+    with_db(|c| {
+        c.query_row(
+            "SELECT plan_json FROM pm_plans WHERE root_conversation_id = ?1 ORDER BY updated_at DESC LIMIT 1",
+            params![root_id],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+    })
+    .and_then(|raw| serde_json::from_str(&raw).ok())
+}
+
+pub fn list_pm_plans_for_root(root_id: &str) -> Vec<crate::models::PmPlanDto> {
+    with_db(|c| {
+        let mut stmt = c
+            .prepare(
+                "SELECT plan_json FROM pm_plans WHERE root_conversation_id = ?1 ORDER BY updated_at DESC",
+            )
+            .ok()?;
+        let rows = stmt.query_map(params![root_id], |r| r.get::<_, String>(0)).ok()?;
+        Some(
+            rows.filter_map(Result::ok)
+                .filter_map(|raw| serde_json::from_str(&raw).ok())
+                .collect(),
+        )
+    })
+    .unwrap_or_default()
+}
+
+pub fn active_pm_plans() -> Vec<crate::models::PmPlanDto> {
+    with_db(|c| {
+        let mut stmt = c
+            .prepare(
+                "SELECT plan_json FROM pm_plans WHERE status IN ('approved', 'executing') ORDER BY updated_at DESC",
+            )
+            .ok()?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).ok()?;
+        Some(
+            rows.filter_map(Result::ok)
+                .filter_map(|raw| serde_json::from_str(&raw).ok())
+                .collect(),
+        )
+    })
+    .unwrap_or_default()
 }

@@ -57,5 +57,6 @@ pub async fn handle_streams(State(state): State<AppState>) -> impl IntoResponse 
         .map(|g| g.clone())
         .unwrap_or_default();
     streams.extend(crate::bridge::active_peer_streams());
+    streams.retain(|id, _| !crate::delegation::is_delegated_child(id));
     Json(json!({ "activeStreams": streams }))
 }

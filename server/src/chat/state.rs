@@ -43,7 +43,8 @@ impl AppState {
         let screen = crate::screen::ScreenManager::new(io.clone());
         let data_dir = crate::infra::paths::app_data_dir();
         let local_auth = crate::local_auth::LocalAuthManager::new(io.clone(), data_dir.clone());
-        let proxy_tunnel = crate::proxy_tunnel::ProxyTunnelManager::new_with_io(io.clone(), data_dir);
+        let proxy_tunnel =
+            crate::proxy_tunnel::ProxyTunnelManager::new_with_io(io.clone(), data_dir);
         Self {
             io,
             screen,
@@ -59,6 +60,10 @@ impl AppState {
     }
 
     pub fn broadcast_stream_state(&self, state: &ChatTurnStreamState) {
+        // Sub-agent được giao việc (`delegated_tasks`) không phát `chat:stream` riêng ra sidebar/khung chat chính
+        if crate::delegation::is_delegated_child(&state.conversation_id) {
+            return;
+        }
         // Lượt của thành viên chuỗi được phát dưới id của root (conversation giao diện đang mở)
         let state = super::thread::stream_for_client(state);
         if let Ok(val) = serde_json::to_value(&state) {
@@ -124,15 +129,23 @@ impl AppState {
         }
     }
 
-    /// Phát event cập nhật chỉ riêng cho 1 session cụ thể (Granular Event)
+    /// Phát event cập nhật chỉ riêng cho 1 session cụ thể (Granular Event).
+    /// Nếu `session_id` là sub-agent được giao việc thì chuyển hướng phát cập nhật về `root_conversation_id`
+    /// để KHÔNG làm lộ conversation con ra sidebar và giữ đúng trạng thái `subagentLanes`/tiến độ ở cha.
     pub fn broadcast_session_update(&self, session_id: &str) {
+        let target_id = crate::delegation::root_for_delegated_child(session_id)
+            .unwrap_or_else(|| session_id.to_string());
+        if target_id != session_id {
+            self.broadcast_session_update(&target_id);
+            return;
+        }
         let mut streams = self
             .active_streams
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
         streams.extend(crate::bridge::active_peer_streams());
-        if let Some(session) = super::thread::session_view(session_id, &streams) {
+        if let Some(session) = super::thread::session_view(&target_id, &streams) {
             let enriched = crate::bridge::enrich_local_session_cached(session);
             if let Ok(val) = serde_json::to_value(&enriched) {
                 if let Some(ns) = self.io.of("/") {
@@ -144,13 +157,15 @@ impl AppState {
 
     /// Phát files change vào room conversation (để chỉ UI client trong conversation đó nhận)
     pub fn emit_session_files_to_room(&self, session_id: &str) {
+        let target_id = crate::delegation::root_for_delegated_child(session_id)
+            .unwrap_or_else(|| session_id.to_string());
         let mut streams = self
             .active_streams
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
         streams.extend(crate::bridge::active_peer_streams());
-        if let Some(session) = super::thread::session_view(session_id, &streams) {
+        if let Some(session) = super::thread::session_view(&target_id, &streams) {
             let enriched = crate::bridge::enrich_local_session_cached(session);
             if let Ok(val) = serde_json::to_value(&enriched) {
                 let room = format!("conv:{}", enriched.id);

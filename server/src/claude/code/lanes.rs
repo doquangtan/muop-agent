@@ -296,6 +296,15 @@ fn build_lane(
         spawned_at: spawn.created_at.clone(),
         member_source: String::new(),
         spawned: true,
+        is_delegated: false,
+        task_id: String::new(),
+        child_conversation_id: String::new(),
+        assigned_model: String::new(),
+        depth: 0,
+        fallback_attempts: 0,
+        summary: String::new(),
+        error: String::new(),
+        fallback_history: Vec::new(),
     }
 }
 
