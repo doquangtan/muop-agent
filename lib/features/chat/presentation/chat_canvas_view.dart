@@ -13,6 +13,9 @@ import 'package:muop_agent/features/agy_auth/data/agy_verification_api.dart';
 import 'package:muop_agent/features/agy_auth/presentation/agy_verification_banner.dart';
 import 'package:muop_agent/features/agent_map/domain/turn_lanes.dart';
 import 'package:muop_agent/features/chat/domain/ask_questions.dart';
+import 'package:muop_agent/features/delegation/data/delegation_repository.dart';
+import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
+import 'package:muop_agent/features/delegation/presentation/pm_plan_map_screen.dart';
 import 'package:muop_agent/features/chat/domain/checklist_steps.dart';
 import 'package:muop_agent/core/theme/chat_theme_painter.dart';
 import 'package:muop_agent/core/widgets/authenticated_network_image.dart';
@@ -31,7 +34,10 @@ import 'package:muop_agent/features/chat/presentation/composer_clipboard_image.d
 import 'package:muop_agent/features/chat/presentation/composer_image_picker.dart';
 import 'package:muop_agent/features/chat/presentation/outgoing_message_bubble.dart';
 import 'package:muop_agent/features/chat/presentation/permission_request_card.dart';
+import 'package:muop_agent/features/chat/presentation/plan_permission_card.dart';
 import 'package:muop_agent/features/chat/presentation/permission_mode_chip.dart';
+import 'package:muop_agent/features/delegation/presentation/pm_mode_chip.dart';
+import 'package:muop_agent/features/delegation/presentation/pm_plan_banner_card.dart';
 import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/features/bridge/domain/peer_models.dart';
 import 'package:muop_agent/features/chat/presentation/quota_detail_sheet.dart';
@@ -63,6 +69,7 @@ part 'canvas/dock.dart';
 part 'canvas/files_changed_card.dart';
 part 'canvas/markdown_segment.dart';
 part 'canvas/model_bar.dart';
+part 'canvas/pm_plans.dart';
 part 'canvas/prompt_widgets.dart';
 part 'canvas/running_modals.dart';
 part 'canvas/scroll.dart';
@@ -125,6 +132,7 @@ class ChatCanvasView extends StatefulWidget {
     this.isPeerSession = false,
     required this.onStopTurn,
     this.onAnswerPermission,
+    this.onAnswerPlan,
     required this.onOpenFileBrowser,
     required this.onOpenChangesTab,
     required this.onInspectFileChange,
@@ -138,6 +146,7 @@ class ChatCanvasView extends StatefulWidget {
     this.onFetchClaudeExtensions,
     this.onFetchMcpTools,
     this.onOpenTurnAgentMap,
+    this.pmPlansRepository = const DelegationRepository(),
     this.onOpenCreateProject,
     this.onGitPush,
     this.onOpenGitHistory,
@@ -219,6 +228,15 @@ class ChatCanvasView extends StatefulWidget {
   final Future<String?> Function(String requestId, bool allow)?
   onAnswerPermission;
 
+  /// Quyết định kế hoạch đang chờ duyệt (`ExitPlanMode`) của Claude. Trả về `null` khi máy chủ nhận,
+  /// hoặc thông báo lỗi. Không truyền thì thẻ kế hoạch không hiện.
+  final Future<String?> Function(
+    String requestId,
+    PlanDecision decision,
+    String feedback,
+  )?
+  onAnswerPlan;
+
   /// Lịch tự gửi lại sau rate limit của conversation đang mở (null nếu không có)
   final PendingRetry? pendingRetry;
   final Future<void> Function()? onCancelRetry;
@@ -297,6 +315,9 @@ class ChatCanvasView extends StatefulWidget {
   /// Mở sơ đồ Agent map của MỘT lượt (chip ở hàng actions của thẻ AI). Nhận khoảng của lượt;
   /// sơ đồ chỉ gồm các sub-agent được gọi trong khoảng đó.
   final ValueChanged<TurnSpan>? onOpenTurnAgentMap;
+
+  /// Nguồn danh sách kế hoạch PM của conversation (chip Sơ đồ phân rã). Mặc định là máy chủ đang kết nối.
+  final DelegationRepository pmPlansRepository;
   final VoidCallback? onOpenCreateProject;
   final Future<GitPushResponse> Function(String projectPath, String branch)?
   onGitPush;
@@ -333,6 +354,10 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
   final FocusNode _inputFocusNode = FocusNode();
 
   int _loadedTurnCount = _pageSize;
+
+  /// Kế hoạch PM của conversation đang mở (chip Sơ đồ phân rã nằm ở lượt đã lập kế hoạch)
+  List<PmPlan> _pmPlans = const <PmPlan>[];
+  int _pmPlansRequest = 0;
   bool _isLoadingMoreTurns = false;
   bool _hasLoadedAllServerHistory = false;
   bool _hasOlderHistoryError = false;
@@ -396,6 +421,7 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
   void initState() {
     super.initState();
     _scrollController.addListener(_onScroll);
+    unawaited(_refreshPmPlans());
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _scrollToBottom(animated: false);
       _maybeLoadOlderTurns();
@@ -407,6 +433,11 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
     super.didUpdateWidget(oldWidget);
     // Lượt đã dừng hoặc kết thúc: trạng thái "đang dừng" không còn ý nghĩa
     if (!_ChatCanvasViewState._isTurnRunning(widget)) _stopRequested = false;
+    if (oldWidget.session?.id != widget.session?.id ||
+        oldWidget.session?.updatedAt != widget.session?.updatedAt ||
+        oldWidget.serverBaseUrl != widget.serverBaseUrl) {
+      unawaited(_refreshPmPlans());
+    }
     final oldId = oldWidget.session?.id;
     final newId = widget.session?.id;
     if (oldId != newId ||

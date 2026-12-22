@@ -285,6 +285,7 @@ pub fn scan_all_sessions_unfiltered(
                         provider: String::new(),
                         image_count: 0,
                         image_urls: Vec::new(),
+                        pm_mode: false,
                     });
                 }
             }
@@ -397,6 +398,53 @@ pub fn scan_all_sessions(
             }
         }
         sessions.retain(|s| !members.contains_key(&s.id));
+    }
+    // Ẩn các sub-agent được giao việc (`delegated_tasks`) khỏi sidebar (KHÔNG đưa vào Thùng rác).
+    // Nếu sub-agent đang chạy thì giữ trạng thái `running` cho conversation gốc.
+    let delegated_roots = crate::infra::store::delegated_child_roots();
+    if !delegated_roots.is_empty() {
+        let mut running_delegated_roots: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for s in &sessions {
+            if let Some(root) = delegated_roots.get(&s.id) {
+                if s.status == "running" {
+                    running_delegated_roots.insert(root.clone());
+                }
+            }
+        }
+        // Đồng thời tin trạng thái trong bảng `delegated_tasks` (phòng lúc child chưa kịp quét)
+        for s in sessions.iter_mut() {
+            if !delegated_roots.contains_key(&s.id) {
+                let extra = crate::delegation::build_delegated_lanes(
+                    &s.id,
+                    active_streams,
+                    s.lanes_loaded,
+                    false,
+                );
+                if !extra.is_empty() {
+                    if extra.iter().any(|l| l.status == "running") {
+                        running_delegated_roots.insert(s.id.clone());
+                    }
+                    s.subagent_lanes.extend(extra);
+                    s.has_parallel_flow = true;
+                }
+            }
+        }
+        for s in sessions.iter_mut() {
+            if running_delegated_roots.contains(&s.id) {
+                s.status = "running".to_string();
+                s.is_interrupted = false;
+                s.interrupted_reason = None;
+            }
+        }
+        sessions.retain(|s| {
+            !delegated_roots.contains_key(&s.id) && !crate::delegation::is_delegated_child(&s.id)
+        });
+    } else {
+        sessions.retain(|s| !crate::delegation::is_delegated_child(&s.id));
+    }
+    for s in sessions.iter_mut() {
+        crate::scanner::strip_pm_context_in_steps(&mut s.steps);
     }
     let hidden_convs = crate::infra::store::hidden_conversation_ids();
     let hidden_projects = crate::infra::store::hidden_project_names();

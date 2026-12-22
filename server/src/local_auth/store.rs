@@ -87,9 +87,7 @@ fn load_from_disk(path: &PathBuf) -> HashMap<String, TrustedDevice> {
     let Ok(list) = serde_json::from_str::<Vec<TrustedDevice>>(&raw) else {
         return HashMap::new();
     };
-    list.into_iter()
-        .map(|d| (d.device_id.clone(), d))
-        .collect()
+    list.into_iter().map(|d| (d.device_id.clone(), d)).collect()
 }
 
 fn save_to_disk(path: &PathBuf, map: &HashMap<String, TrustedDevice>) -> Result<(), String> {
@@ -107,8 +105,7 @@ fn save_to_disk(path: &PathBuf, map: &HashMap<String, TrustedDevice>) -> Result<
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
-    fs::rename(&tmp, path)
-        .map_err(|e| format!("Không đổi tên tới {}: {e}", path.display()))?;
+    fs::rename(&tmp, path).map_err(|e| format!("Không đổi tên tới {}: {e}", path.display()))?;
     Ok(())
 }
 

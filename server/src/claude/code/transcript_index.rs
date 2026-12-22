@@ -1158,6 +1158,7 @@ mod tool_result_tests {
             model: String::new(),
             image_count: 0,
             image_urls: Vec::new(),
+            pm_mode: false,
         }];
         attach_tool_results(&mut steps, &results);
         assert!(steps[0].tool_calls[0].result_brief.contains("jobId=job-7"));

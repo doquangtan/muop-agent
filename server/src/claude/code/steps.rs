@@ -91,6 +91,7 @@ pub(super) fn make_step(
         provider: String::new(),
         image_count: 0,
         image_urls: Vec::new(),
+        pm_mode: false,
     }
 }
 

@@ -443,6 +443,7 @@ pub async fn launch_turn(
         images,
         remote_project: None,
         client_message_id: Some(client_id.clone()),
+        pm_mode: false,
     };
     // Tin "Đang xử lý…" gửi ngay và tự thử lại nếu lỗi; cập nhật theo stream
     progress::start(state.clone(), client_id.clone());

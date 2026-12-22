@@ -10,7 +10,41 @@ pub fn get_single_session_with_streams(
     session.selected_model =
         crate::infra::store::conversation_model(session_id).unwrap_or_default();
     session.pinned = crate::infra::store::pinned_conversation_ids().contains(session_id);
+    strip_pm_context_in_steps(&mut session.steps);
+    let extra = crate::delegation::build_delegated_lanes(&session.id, active_streams, true, false);
+    if !extra.is_empty() {
+        let any_running = extra.iter().any(|l| l.status == "running");
+        session.subagent_lanes.extend(extra);
+        session.has_parallel_flow = true;
+        session.lanes_loaded = true;
+        if any_running && session.status != "running" {
+            session.status = "running".to_string();
+        }
+    }
     Some(session)
+}
+
+/// Đọc session thô theo đúng `session_id` (không gắn lại lane đệ quy, không redirect) — dùng nội bộ
+/// khi đọc chi tiết worker `delegated_tasks` để tránh đệ quy vô hạn.
+pub fn get_single_session_raw_no_redirect(
+    session_id: &str,
+    active_streams: &HashMap<String, ChatTurnStreamState>,
+) -> Option<ConversationSession> {
+    let mut session = get_single_session_inner(session_id, active_streams)?;
+    strip_pm_context_in_steps(&mut session.steps);
+    Some(session)
+}
+
+pub(crate) fn strip_pm_context_in_steps(steps: &mut [AgentStep]) {
+    for step in steps.iter_mut() {
+        if step.step_type == "USER_INPUT" || step.source == "USER" {
+            let (clean, had) = crate::delegation::strip_pm_context(&step.content);
+            if had {
+                step.content = clean;
+                step.pm_mode = true;
+            }
+        }
+    }
 }
 
 pub(super) fn get_single_session_inner(
@@ -154,6 +188,7 @@ pub(super) fn get_single_session_inner(
                     provider: String::new(),
                     image_count: 0,
                     image_urls: Vec::new(),
+                    pm_mode: false,
                 });
             }
         }
@@ -214,7 +249,8 @@ pub fn get_session_steps_page(
     before_step: Option<usize>,
     limit: usize,
 ) -> Option<SessionStepsPageResponse> {
-    if let Some(page) = crate::claude::code::get_steps_page(session_id, before_step, limit) {
+    if let Some(mut page) = crate::claude::code::get_steps_page(session_id, before_step, limit) {
+        strip_pm_context_in_steps(&mut page.steps);
         return Some(page);
     }
     let brain_dir = brain_root();
@@ -252,10 +288,11 @@ pub fn get_session_steps_page(
         let count = candidate_steps.len();
         let take_count = limit.min(count);
         let start_idx = count.saturating_sub(take_count);
-        let page_steps: Vec<AgentStep> = candidate_steps[start_idx..count]
+        let mut page_steps: Vec<AgentStep> = candidate_steps[start_idx..count]
             .iter()
             .map(|&s| s.clone())
             .collect();
+        strip_pm_context_in_steps(&mut page_steps);
 
         let earliest_step_index = page_steps.first().map(|s| s.step_index).unwrap_or(0);
         let has_more = earliest_step_index > 0;
@@ -389,7 +426,8 @@ pub(super) fn read_steps_page_from_file(
         }
     }
 
-    let page_steps: Vec<AgentStep> = candidate_deque.into_iter().collect();
+    let mut page_steps: Vec<AgentStep> = candidate_deque.into_iter().collect();
+    strip_pm_context_in_steps(&mut page_steps);
     let earliest_step_index = page_steps.first().map(|s| s.step_index).unwrap_or(0);
     let has_more = earliest_step_index > 0;
 

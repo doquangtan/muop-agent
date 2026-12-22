@@ -25,7 +25,7 @@ Mỗi mục có trạng thái:
 | C7 | Dòng kết thúc tiến trình | Không có: SDK coi tiến trình là dài hạn | `read_loop` thấy EOF → `finish_active("tiến trình Claude đã thoát…")` (`chat/claude_session.rs:406-407`) → ghi đè trạng thái "stopped" bằng "error" | Lệch | [CODE] |
 | C8 | Hàng đợi tin nhắn khi đang chạy | CLI nhận tin nhắn khi lượt đang chạy, phát `command_lifecycle` `queued`; có `send_now` (kèm `interrupt`) và `cancel` (`change_queued_message`) | Từ chối: "Lượt trước vẫn đang chạy" (`chat/start.rs:312-323`) | Lệch lớn (UX) | [TODO-LIVE] xác nhận CLI có xếp hàng khi `-p`/stream-json |
 | C9 | Sự kiện ngoài lượt | Hiển thị đầy đủ: task nền (`system/task_started`, `background_tasks_changed`), `result` có `num_turns:0` và `origin.kind:"task-notification"` | Bỏ qua khi không có lượt (`chat/claude_session.rs:279-282`) | Lệch | [VERIFIED] CLI phát `system/task_started` khi Bash `run_in_background`; [CODE] muop bỏ |
-| C10 | Plan mode | `ExitPlanMode` đi qua `can_use_tool` để người dùng duyệt | `ExitPlanMode` bị từ chối cùng các tool khác | Lệch | [CODE] |
+| C10 | Plan mode | `ExitPlanMode` đi qua `can_use_tool` để người dùng duyệt | Đã khớp: `ExitPlanMode` hiện thẻ kế hoạch; duyệt = `allow` + `setMode default` (session) trong cùng tiến trình; góp ý = `deny` với "Comments on the plan"; hủy/không góp ý = `deny` + ngắt lượt. `POST /api/chat/plan/answer` | Đã sửa, kiểm chứng live (haiku, 2026-12-22): duyệt → thực thi trong cùng tiến trình, lượt `completed`; góp ý → model trình lại kế hoạch trong cùng lượt | [VERIFIED live] |
 | C11 | Stream token | `stream_event` theo `--include-partial-messages` | Đã xử lý (`chat/events.rs:142-208`) | Không | [CODE] |
 | C12 | Trả lời câu hỏi | `can_use_tool` cho `AskUserQuestion`, trả `updatedInput` | Đã làm đúng (`chat/claude_channel.rs:159-173`, `try_answer`) | Không | [CODE] |
 | C13 | Binary | Native 2.1.341 trong extension | `claude_bin()` chỉ dò PATH và `~/.local/bin` (`claude/code/cli.rs:5-12`). Máy này không có `claude` nào dùng được | Môi trường | [VERIFIED] |
@@ -79,7 +79,7 @@ Mỗi mục có trạng thái:
 - [ ] Ghi chú: probe v1 (có MCP `muop-agent mcp` từ cấu hình Claude) treo hơn 17 phút, không kill theo quy tắc. Probe v2 (`--strict-mcp-config`, output không buffer) chạy xong trong 19 giây. Nghi ngờ MCP con là nguyên nhân treo, chưa kiểm chứng.
 - [ ] **B-2 (A6)** Gửi tin agy khi cascade đang RUNNING: xem hub xếp hàng, từ chối hay ghi lẫn.
 - [ ] **B-3 (C9)** Bash `run_in_background` hoàn tất sau `result`: muop có hiện được không.
-- [ ] **B-4 (C10)** Plan mode: `ExitPlanMode` bị từ chối có làm lượt dừng giữa chừng không.
+- [x] **B-4 (C10)** Plan mode: `ExitPlanMode` bị từ chối có làm lượt dừng giữa chừng không. Đã kiểm chứng live: góp ý có nội dung không ngắt lượt (model trình lại kế hoạch trong cùng lượt); không góp ý và hủy thì ngắt lượt như extension (chưa kiểm chứng riêng nhánh này).
 
 ### Đợt C: thay đổi lớn, cần quyết định của bạn
 

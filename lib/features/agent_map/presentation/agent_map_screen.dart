@@ -1,12 +1,16 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'package:muop_agent/core/state/server_address_provider.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/glass_scaffold.dart';
+import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/bridge/domain/peer_models.dart';
+import 'package:muop_agent/features/delegation/data/delegation_repository.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 
 /// Sơ đồ cây các agent của một conversation.
@@ -697,6 +701,15 @@ class _AgentCardState extends State<_AgentCard> {
                           label: '${node.files.length} tệp thay đổi',
                         ),
                       ),
+                      if (node.lane?.isDelegated == true) ...[
+                        const SizedBox(width: 6),
+                        _InfoChip(
+                          icon: Icons.account_tree_rounded,
+                          label: node.lane!.depth > 0
+                              ? 'PM L${node.lane!.depth}'
+                              : 'PM',
+                        ),
+                      ],
                     ],
                   ),
                 ],
@@ -869,19 +882,49 @@ class _BracketPainter extends CustomPainter {
 }
 
 /// Chi tiết một agent: nhiệm vụ, file đã sửa và lịch sử bước của agent đó
-class _NodeDetailSheet extends StatelessWidget {
+class _NodeDetailSheet extends ConsumerStatefulWidget {
   const _NodeDetailSheet({required this.node});
 
   final _MapNode node;
 
   @override
+  ConsumerState<_NodeDetailSheet> createState() => _NodeDetailSheetState();
+}
+
+class _NodeDetailSheetState extends ConsumerState<_NodeDetailSheet> {
+  bool _cancelling = false;
+
+  Future<void> _cancelDelegatedTask(String taskId) async {
+    if (_cancelling || taskId.isEmpty) return;
+    setState(() => _cancelling = true);
+    final address = ref.read(serverAddressProvider);
+    final err = await const DelegationRepository().cancelTask(address, taskId);
+    if (!mounted) return;
+    setState(() => _cancelling = false);
+    if (err != null) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(
+          content: Text(err),
+          backgroundColor: Theme.of(context).colorScheme.error,
+        ),
+      );
+    } else {
+      Navigator.of(context).maybePop();
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final node = widget.node;
+    final lane = node.lane;
     final scheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
     final steps = node.steps.reversed.toList();
-    // Model đang dùng: lấy từ bước gần nhất có ghi model
+    // Model đang dùng: lấy từ lane điều phối hoặc từ bước gần nhất có ghi model
     final withModel = steps.where((step) => step.model.isNotEmpty);
-    final model = withModel.isEmpty ? '' : withModel.first.model;
+    final model = (lane?.assignedModel.isNotEmpty == true)
+        ? lane!.assignedModel
+        : (withModel.isEmpty ? '' : withModel.first.model);
     final tools = [
       for (final step in node.steps)
         for (final tool in step.toolCalls) (step, tool),
@@ -951,6 +994,76 @@ class _NodeDetailSheet extends StatelessWidget {
                 color: scheme.primary,
               ),
             ),
+          ],
+          if (lane?.isDelegated == true) ...[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                if (lane!.depth > 0)
+                  _InfoChip(
+                    icon: Icons.layers_outlined,
+                    label: 'Tầng ${lane.depth}',
+                  ),
+                if (lane.fallbackAttempts > 0)
+                  _InfoChip(
+                    icon: Icons.swap_horiz_rounded,
+                    label: 'Fallback ${lane.fallbackAttempts} lần',
+                  ),
+                if (lane.status == AgentStatus.running &&
+                    lane.taskId.isNotEmpty)
+                  FilledButton.tonalIcon(
+                    onPressed: _cancelling
+                        ? null
+                        : () => _cancelDelegatedTask(lane.taskId),
+                    icon: _cancelling
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: ThrottledSpinner(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.stop_circle_outlined, size: 16),
+                    label: Text(_cancelling ? 'Đang hủy…' : 'Hủy task'),
+                  ),
+              ],
+            ),
+            if (lane.fallbackHistory.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              for (final h in lane.fallbackHistory)
+                Text(
+                  '• $h',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+            ],
+            if (lane.error.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              Text(
+                'Lỗi: ${lane.error}',
+                style: TextStyle(fontSize: 12, color: scheme.error),
+              ),
+            ],
+            if (lane.summary.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text(
+                'Tóm tắt kết quả',
+                style: textTheme.labelLarge?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                lane.summary,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: scheme.onSurface.withAlpha(220),
+                ),
+              ),
+            ],
           ],
           if (node.prompt.isNotEmpty) ...[
             const SizedBox(height: 14),

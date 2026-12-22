@@ -1,0 +1,153 @@
+part of '../chat_canvas_view.dart';
+
+extension _CanvasExtPmPlans on _ChatCanvasViewState {
+  /// Tải lại kế hoạch PM của conversation đang mở. Gọi khi mở conversation, khi session đổi, và khi banner
+  /// nhận sự kiện `pm:plan:update`. Phản hồi cũ (conversation đã đổi) bị bỏ.
+  Future<void> _refreshPmPlans() async {
+    final cid = widget.session?.id ?? '';
+    final address = widget.serverBaseUrl;
+    final request = ++_pmPlansRequest;
+    if (cid.isEmpty || address.isEmpty || widget.isNewConversationMode) {
+      if (_pmPlans.isNotEmpty) _applyState(() => _pmPlans = const <PmPlan>[]);
+      return;
+    }
+    final plans = await widget.pmPlansRepository.fetchPlansForParent(
+      address,
+      parentConversationId: cid,
+    );
+    if (!mounted || request != _pmPlansRequest) return;
+    _applyState(() {
+      _pmPlans = [
+        for (final p in plans)
+          if (p.parentConversationId == cid || p.rootConversationId == cid) p,
+      ];
+    });
+  }
+
+  /// Kế hoạch được lập trong lượt này (thời điểm gọi `delegate_submit_plan` thuộc lượt, hoặc khe ngay sau
+  /// lượt đó). Kế hoạch đã từ chối không hiện.
+  List<PmPlan> _pmPlansOfTurn(_ChatTurnGroup turn) {
+    if (_pmPlans.isEmpty) return const <PmPlan>[];
+    final span = turnSpan(
+      agentSteps: turn.agentSteps,
+      userStep: turn.userStep,
+      nextStart: turn.nextTurnStart,
+    );
+    return [
+      for (final plan in _pmPlans)
+        if (plan.status != 'rejected' &&
+            _pmPlanInTurn(plan, span))
+          plan,
+    ];
+  }
+
+  /// Banner của kế hoạch (agy, Claude, PM) nằm TRONG bong bóng lượt AI, không ở thanh ghim trên cùng:
+  /// - agy: plan đang chờ phản hồi (`requestFeedback`) và Claude: plan/câu hỏi đang chờ, chỉ ở lượt cuối
+  /// - PM: kế hoạch còn đang chạy (chờ duyệt, đã duyệt, đang thực thi) thuộc lượt đã lập kế hoạch
+  List<Widget> _planBannersOfTurn(
+    BuildContext context,
+    _ChatTurnGroup turn, {
+    required bool isLastTurn,
+  }) {
+    final session = widget.session;
+    final sid = session?.id ?? '';
+    final banners = <Widget>[];
+    if (isLastTurn) {
+      for (final plan in session?.pendingPlans ?? const <PlanArtifactInfo>[]) {
+        if (!plan.requestFeedback) continue;
+        banners.add(
+          Padding(
+            key: ValueKey('agy-plan-banner-${plan.fileName}'),
+            padding: const EdgeInsets.only(bottom: 6),
+            child: _buildPlanBanner(context, plan),
+          ),
+        );
+      }
+      final claude = widget.pendingClaudeInteraction;
+      if (claude != null &&
+          widget.onRespondClaudeInteraction != null &&
+          claude.conversationId == sid &&
+          !_ChatCanvasViewState._isTurnRunning(widget)) {
+        banners.add(
+          Padding(
+            key: const ValueKey('claude-interaction-banner'),
+            padding: const EdgeInsets.only(bottom: 6),
+            child: _buildClaudeInteractionBanner(context, claude),
+          ),
+        );
+      }
+    }
+    if (sid.isNotEmpty) {
+      for (final plan in _pmPlansOfTurn(turn)) {
+        if (!(plan.isPendingApproval || plan.isExecuting)) continue;
+        banners.add(
+          Padding(
+            key: ValueKey('pm-plan-banner-${plan.planId}'),
+            padding: const EdgeInsets.only(bottom: 6),
+            child: PmPlanBannerCard(
+              serverAddress: widget.serverBaseUrl,
+              conversationId: sid,
+              onChanged: _refreshPmPlans,
+            ),
+          ),
+        );
+      }
+    }
+    return banners;
+  }
+
+  bool _pmPlanInTurn(PmPlan plan, TurnSpan span) {
+    final at = DateTime.tryParse(plan.createdAt);
+    return at != null && atTimeInTurn(at, span);
+  }
+
+  /// Chip "Sơ đồ phân rã" ở hàng actions của thẻ AI: mở sơ đồ của kế hoạch PM đã lập trong lượt này
+  Widget _buildPmPlanChip(BuildContext context, PmPlan plan) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final accent = switch (plan.status) {
+      'completed' => context.status.success,
+      'failed' => colorScheme.error,
+      _ => colorScheme.primary,
+    };
+    return InkWell(
+      key: Key('chat-turn-pm-plan-${plan.planId}'),
+      borderRadius: BorderRadius.circular(12),
+      onTap: () => Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => PmPlanMapScreen(
+            serverAddress: widget.serverBaseUrl,
+            initialPlan: plan,
+          ),
+        ),
+      ),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+        decoration: BoxDecoration(
+          color: isDark
+              ? Colors.white.withValues(alpha: 0.06)
+              : Colors.black.withValues(alpha: 0.04),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: accent.withAlpha(150),
+            width: 0.8,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.account_tree_rounded, size: 14.5, color: accent),
+            const SizedBox(width: 6),
+            Text(
+              'Sơ đồ phân rã · ${plan.tasks.length} việc',
+              style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                fontWeight: FontWeight.w600,
+                color: colorScheme.onSurface,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

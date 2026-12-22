@@ -231,7 +231,9 @@ impl LocalOtpManager {
             otp_view.otp_code
         );
         if let Some(ns) = self.io.of("/") {
-            let _ = ns.to("local-only").emit("local-auth:pairing-request", &otp_view);
+            let _ = ns
+                .to("local-only")
+                .emit("local-auth:pairing-request", &otp_view);
         }
         spawn_desktop_notification(&otp_view);
         // Cập nhật ngay menu System Tray để hiển thị mã 6 số OTP + lên lịch dọn khi hết hạn 3 phút
@@ -263,7 +265,10 @@ impl LocalOtpManager {
                 return Err((
                     axum::http::StatusCode::TOO_MANY_REQUESTS,
                     "LOCAL_PAIRING_LOCKED".into(),
-                    format!("Ghép cặp tạm khóa do sai nhiều lần (thử lại sau {}s)", rem.as_secs().max(1)),
+                    format!(
+                        "Ghép cặp tạm khóa do sai nhiều lần (thử lại sau {}s)",
+                        rem.as_secs().max(1)
+                    ),
                 ));
             }
             g.locked_until = None;
@@ -295,11 +300,8 @@ impl LocalOtpManager {
         }
 
         let clean_otp: String = otp_code.chars().filter(|c| c.is_ascii_digit()).collect();
-        let otp_matches: bool = clean_otp.len() == 6
-            && clean_otp
-                .as_bytes()
-                .ct_eq(ch.otp_code.as_bytes())
-                .into();
+        let otp_matches: bool =
+            clean_otp.len() == 6 && clean_otp.as_bytes().ct_eq(ch.otp_code.as_bytes()).into();
 
         if !otp_matches {
             ch.attempts += 1;
@@ -326,13 +328,18 @@ impl LocalOtpManager {
                 self.emit_cleared(if locked { "locked" } else { "failed" });
             }
             let msg = if locked {
-                "Nhập sai mã 6 số quá nhiều lần — máy chủ local đã tạm khóa ghép cặp 30 phút".to_string()
+                "Nhập sai mã 6 số quá nhiều lần — máy chủ local đã tạm khóa ghép cặp 30 phút"
+                    .to_string()
             } else if cancel_now {
                 "Sai mã 6 số 3 lần — mã đã bị hủy, vui lòng tạo yêu cầu mới".to_string()
             } else {
                 "Mã 6 số không chính xác".to_string()
             };
-            return Err((axum::http::StatusCode::UNAUTHORIZED, "INVALID_LOCAL_OTP".into(), msg));
+            return Err((
+                axum::http::StatusCode::UNAUTHORIZED,
+                "INVALID_LOCAL_OTP".into(),
+                msg,
+            ));
         }
 
         // Xác minh Proof-of-Possession: thiết bị thực sự giữ Private Key Ed25519 tương ứng với `ed25519_pubkey_b64`
@@ -345,22 +352,21 @@ impl LocalOtpManager {
                     "Khóa công khai bị hỏng".into(),
                 )
             })?;
-        let vk = VerifyingKey::from_bytes(&pub_bytes.clone().try_into().unwrap()).map_err(|_| {
-            (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "PUBKEY_ERROR".into(),
-                "Khóa công khai không hợp lệ".into(),
-            )
-        })?;
-        let sig_bytes = URL_SAFE_NO_PAD
-            .decode(proof_sig_b64.trim())
-            .map_err(|_| {
+        let vk =
+            VerifyingKey::from_bytes(&pub_bytes.clone().try_into().unwrap()).map_err(|_| {
                 (
-                    axum::http::StatusCode::UNAUTHORIZED,
-                    "INVALID_POP_SIG".into(),
-                    "Chữ ký xác minh khóa thiết bị sai định dạng".into(),
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "PUBKEY_ERROR".into(),
+                    "Khóa công khai không hợp lệ".into(),
                 )
             })?;
+        let sig_bytes = URL_SAFE_NO_PAD.decode(proof_sig_b64.trim()).map_err(|_| {
+            (
+                axum::http::StatusCode::UNAUTHORIZED,
+                "INVALID_POP_SIG".into(),
+                "Chữ ký xác minh khóa thiết bị sai định dạng".into(),
+            )
+        })?;
         let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| {
             (
                 axum::http::StatusCode::UNAUTHORIZED,
@@ -369,7 +375,10 @@ impl LocalOtpManager {
             )
         })?;
         let sig = Signature::from_bytes(&sig_arr);
-        let pop_msg = format!("{}\n{}\n{}", ch.challenge_id, clean_otp, ch.ed25519_pubkey_b64);
+        let pop_msg = format!(
+            "{}\n{}\n{}",
+            ch.challenge_id, clean_otp, ch.ed25519_pubkey_b64
+        );
         if vk.verify(pop_msg.as_bytes(), &sig).is_err() {
             return Err((
                 axum::http::StatusCode::UNAUTHORIZED,
@@ -402,10 +411,9 @@ impl LocalOtpManager {
 
     fn emit_cleared(&self, reason: &str) {
         if let Some(ns) = self.io.of("/") {
-            let _ = ns.to("local-only").emit(
-                "local-auth:pairing-cleared",
-                &json!({ "reason": reason }),
-            );
+            let _ = ns
+                .to("local-only")
+                .emit("local-auth:pairing-cleared", &json!({ "reason": reason }));
         }
         crate::infra::tray::refresh();
     }

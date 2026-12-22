@@ -37,6 +37,23 @@ const INTERRUPT_WAIT: Duration = Duration::from_secs(10);
 /// Sau khi tác vụ nền hết mà không có lượt tự sinh nào bắt đầu trong khoảng này (ví dụ tác vụ bị dừng, CLI không
 /// đánh thức model) thì thoát trạng thái `background_wait`.
 const WAIT_EXIT_GRACE: Duration = Duration::from_secs(4);
+/// Trần sau `result` khi còn tác vụ nền (cùng trần 10 phút của extension Claude Code). Hết trần thì stream chốt
+/// `done`; tiến trình và tác vụ vẫn chạy, lượt tự sinh sau đó vẫn được theo dõi như lượt thường.
+const BG_RUN_END_CEILING: Duration = Duration::from_secs(10 * 60);
+/// Tác vụ nền cũ hơn mức này không còn giữ tiến trình sống (tác vụ đã mồ côi, không có thông báo kết thúc).
+const BG_TASK_MAX_AGE_SECS: i64 = 2 * 60 * 60;
+
+/// Tác vụ nền còn "sống" (bắt đầu trong vòng [`BG_TASK_MAX_AGE_SECS`] tính đến `now`)
+fn task_is_live(started_at: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    match chrono::DateTime::parse_from_rfc3339(started_at) {
+        Ok(start) => {
+            now.signed_duration_since(start.with_timezone(&chrono::Utc))
+                < chrono::Duration::seconds(BG_TASK_MAX_AGE_SECS)
+        }
+        // Không đọc được thời điểm bắt đầu thì giữ tiến trình như trước (không đoán là mồ côi)
+        Err(_) => true,
+    }
+}
 
 /// Kết quả tra cứu tiến trình của cuộc hội thoại cho một lượt mới
 pub(crate) enum Lookup {
@@ -95,7 +112,7 @@ pub(crate) fn spec_of(args: &[String]) -> Vec<String> {
             skip_value = false;
             continue;
         }
-        if arg == "--resume" {
+        if arg == "--resume" || arg == "--session-id" {
             skip_value = true;
             continue;
         }
@@ -210,7 +227,21 @@ pub(crate) async fn adopt(
         tokio::spawn(async move { drain_stderr(s, err).await });
     }
     let reader = Arc::clone(&session);
-    tokio::spawn(async move { read_loop(reader, stdout, child).await });
+    let watched = tokio::spawn(async move { read_loop(reader, stdout, child).await });
+    // Nếu vòng đọc panic thì không ai kết thúc lượt: chốt stream và gỡ lượt đang chạy, để stream không kẹt
+    let crashed = Arc::clone(&session);
+    tokio::spawn(async move {
+        if watched.await.is_err() {
+            eprintln!("[CLAUDE_SESSION] vòng đọc stdout bị panic, chốt stream");
+            if let Ok(mut t) = crashed.turn.lock() {
+                t.take();
+            }
+            let cid = crashed.cid();
+            if !cid.is_empty() {
+                super::finish::mark_stream_crashed(&crashed.state, &cid);
+            }
+        }
+    });
     session.send_payload(payload).await;
 }
 
@@ -362,7 +393,52 @@ impl ClaudeSession {
                 self.stderr_text(),
                 Provider::ClaudeCli,
             );
+            if self.has_background_tasks() {
+                self.schedule_bg_ceiling();
+            }
         }
+    }
+
+    /// Kế hoạch (`ExitPlanMode`) đã trình: lượt dừng ở trạng thái xong như agy, nhưng yêu cầu duyệt vẫn được giữ trên
+    /// luồng stream và trong kênh của tiến trình (CLI đang chờ trả lời). Duyệt/góp ý sau đó mở lại lượt.
+    fn end_turn_for_plan(&self) {
+        let cid = self.cid();
+        let active = self.turn.lock().ok().and_then(|mut t| t.take());
+        let Some(active) = active else {
+            return;
+        };
+        finish_turn(
+            &active.ctx,
+            active.st,
+            true,
+            self.stderr_text(),
+            Provider::ClaudeCli,
+        );
+        if !cid.is_empty() {
+            claude_channel::restore_plan_card(&self.state, &cid);
+        }
+    }
+
+    /// Trần sau `result` khi còn tác vụ nền: nếu sau [`BG_RUN_END_CEILING`] vẫn chưa có gì thay đổi thì chốt stream.
+    /// Danh sách tác vụ vẫn được giữ, nên tiến trình không bị đóng và lượt tự sinh vẫn được theo dõi.
+    fn schedule_bg_ceiling(self: &Arc<Self>) {
+        let epoch = self.wait_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(BG_RUN_END_CEILING).await;
+            if me.wait_epoch.load(Ordering::SeqCst) != epoch || me.is_busy() {
+                return;
+            }
+            if !me.has_background_tasks() {
+                return;
+            }
+            eprintln!(
+                "[CLAUDE_SESSION] conv='{}' quá {}s sau result vẫn còn tác vụ nền, chốt stream",
+                me.cid(),
+                BG_RUN_END_CEILING.as_secs()
+            );
+            me.finish_wait();
+        });
     }
 
     /// Dựng lượt tự sinh từ ngữ cảnh của lượt gần nhất (không có ngữ cảnh thì bỏ qua sự kiện)
@@ -387,6 +463,15 @@ impl ClaudeSession {
 
     fn has_background_tasks(&self) -> bool {
         self.bg_tasks.lock().map(|t| !t.is_empty()).unwrap_or(false)
+    }
+
+    /// Có tác vụ nền còn sống (không quá cũ): dùng để quyết định có giữ tiến trình khi rảnh không
+    fn has_live_background_tasks(&self) -> bool {
+        let now = chrono::Utc::now();
+        self.bg_tasks
+            .lock()
+            .map(|t| t.iter().any(|task| task_is_live(&task.started_at, now)))
+            .unwrap_or(false)
     }
 
     /// Cập nhật danh sách tác vụ nền từ sự kiện `system/*` của CLI
@@ -709,6 +794,33 @@ pub(crate) fn interrupt(cid: &str) -> bool {
     true
 }
 
+/// Yêu cầu `can_use_tool` cho tool `ExitPlanMode` (trình kế hoạch để người dùng duyệt)
+fn is_plan_request(map: &Value) -> bool {
+    map.pointer("/request/subtype").and_then(Value::as_str) == Some("can_use_tool")
+        && map.pointer("/request/tool_name").and_then(Value::as_str)
+            == Some(claude_channel::PLAN_TOOL)
+}
+
+/// Người dùng đã trả lời kế hoạch (duyệt hoặc góp ý): CLI làm tiếp trong cùng tiến trình. Mở lại lượt để các sự kiện
+/// sau đó được hiển thị; không có tiến trình thì không làm gì.
+pub(crate) fn reopen_after_plan(cid: &str) {
+    let Some(session) = registry().lock().ok().and_then(|m| m.get(cid).cloned()) else {
+        return;
+    };
+    let Ok(mut turn) = session.turn.lock() else {
+        return;
+    };
+    if turn.is_some() {
+        return;
+    }
+    *turn = session.begin_autonomous_turn();
+    if let Some(active) = turn.as_ref() {
+        active
+            .ctx
+            .emit(cid, String::new(), "starting", String::new());
+    }
+}
+
 /// Đọc stdout của tiến trình đến khi nó thoát
 async fn read_loop(session: Arc<ClaudeSession>, stdout: ChildStdout, mut child: Child) {
     let mut lines = BufReader::new(stdout).lines();
@@ -727,9 +839,17 @@ async fn read_loop(session: Arc<ClaudeSession>, stdout: ChildStdout, mut child: 
             .to_string();
         if kind == "control_request" {
             let cid = session.cid();
+            let plan = is_plan_request(&map);
             let asked = handle_claude_control(&session.state, &session.stdin, &cid, &map).await;
             if asked {
                 session.mark_asked();
+            }
+            // Kế hoạch đã trình: lượt dừng ở trạng thái xong, yêu cầu duyệt vẫn được giữ (xem `end_turn_for_plan`)
+            if plan
+                && !cid.is_empty()
+                && claude_channel::has_permission_pending(&session.state, &cid)
+            {
+                session.end_turn_for_plan();
             }
             continue;
         }
@@ -778,8 +898,14 @@ async fn reap_loop() {
                 .lock()
                 .map(|t| t.elapsed() > IDLE_TIMEOUT)
                 .unwrap_or(false);
-            // Còn tác vụ nền thì giữ tiến trình: đóng sẽ mất lượt tự sinh khi tác vụ xong
-            if idle && !session.is_busy() && !session.has_background_tasks() {
+            // Còn tác vụ nền còn sống thì giữ tiến trình: đóng sẽ mất lượt tự sinh khi tác vụ xong.
+            // Tác vụ quá cũ (mồ côi) không còn giữ tiến trình.
+            // Đang chờ người dùng duyệt kế hoạch/quyền thì giữ tiến trình: đóng sẽ mất yêu cầu đang chờ
+            if idle
+                && !session.is_busy()
+                && !session.has_live_background_tasks()
+                && !claude_channel::has_permission_pending(&session.state, &cid)
+            {
                 forget(&cid, &session);
                 close_stdin(&session.stdin).await;
             }
@@ -897,6 +1023,31 @@ mod tests {
         // Sự kiện không liên quan không đổi danh sách
         apply_background_event(&mut tasks, "task_updated", &json!({"task_id": "a"}));
         assert_eq!(tasks.len(), 2);
+    }
+
+    #[test]
+    fn only_exit_plan_permission_requests_are_plan_requests() {
+        let plan = json!({"type": "control_request", "request": {"subtype": "can_use_tool", "tool_name": "ExitPlanMode"}});
+        let bash = json!({"type": "control_request", "request": {"subtype": "can_use_tool", "tool_name": "Bash"}});
+        let ask = json!({"type": "control_request", "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion"}});
+        let other = json!({"type": "control_request", "request": {"subtype": "interrupt"}});
+        assert!(is_plan_request(&plan));
+        assert!(!is_plan_request(&bash));
+        assert!(!is_plan_request(&ask));
+        assert!(!is_plan_request(&other));
+    }
+
+    #[test]
+    fn background_task_is_live_only_within_max_age() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-22T06:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        // Mới bắt đầu: còn sống
+        assert!(task_is_live("2026-12-22T05:30:00Z", now));
+        // Quá 2 giờ: mồ côi, không còn giữ tiến trình
+        assert!(!task_is_live("2026-12-22T03:30:00Z", now));
+        // Không đọc được thời điểm: giữ như trước
+        assert!(task_is_live("không phải thời gian", now));
     }
 
     #[test]

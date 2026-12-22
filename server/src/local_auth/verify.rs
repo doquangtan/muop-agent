@@ -75,7 +75,11 @@ pub async fn local_host_origin_guard(req: Request, next: Next) -> Response {
         return next.run(req).await;
     }
 
-    if let Some(host) = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()) {
+    if let Some(host) = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+    {
         let bare_host = strip_port(host);
         if !is_allowed_local_host(&bare_host) {
             tracing::warn!("🛑 Chặn DNS Rebinding với Host header lạ: {host}");
@@ -121,7 +125,11 @@ pub fn strict_local_enabled() -> bool {
 fn strip_port(host: &str) -> String {
     let h = host.trim();
     if h.starts_with('[') {
-        h.split(']').next().unwrap_or(h).trim_start_matches('[').to_ascii_lowercase()
+        h.split(']')
+            .next()
+            .unwrap_or(h)
+            .trim_start_matches('[')
+            .to_ascii_lowercase()
     } else {
         h.split(':').next().unwrap_or(h).to_ascii_lowercase()
     }
@@ -159,11 +167,7 @@ fn is_allowed_local_origin(origin: &str) -> bool {
 
 /// Middleware **Lớp 4 (Zero-Trust Ed25519 + SHA256(body) + Nonce)** gắn RIÊNG lên internal tunnel listener (`127.0.0.1:<ephemeral>`).
 /// Mọi byte đi qua Yamux tunnel từ VPS Proxy BẮT BUỘC phải đi qua middleware này — Proxy không thể giả mạo bỏ qua!
-pub async fn tunnel_ed25519_guard(
-    state: AppState,
-    mut req: Request,
-    next: Next,
-) -> Response {
+pub async fn tunnel_ed25519_guard(state: AppState, mut req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
     let actor_role = req
         .headers()
@@ -224,7 +228,11 @@ pub async fn tunnel_ed25519_guard(
 
     // 2. Kiểm tra mốc thời gian (±60 giây) và Nonce chống replay 120 giây
     let Ok(ts) = ts_str.parse::<i64>() else {
-        return err_json(StatusCode::FORBIDDEN, "INVALID_LOCAL_TS", "Timestamp chữ ký không hợp lệ");
+        return err_json(
+            StatusCode::FORBIDDEN,
+            "INVALID_LOCAL_TS",
+            "Timestamp chữ ký không hợp lệ",
+        );
     };
     let now = Utc::now().timestamp();
     if (now - ts).abs() > MAX_CLOCK_SKEW_SECS {
@@ -275,10 +283,10 @@ pub async fn tunnel_ed25519_guard(
     };
 
     // 4. Xác minh chữ ký Ed25519 bằng `ed25519_pubkey` lưu cục bộ trong `trusted_devices.json`
-    let payload = format!(
-        "{node_id}\n{ts}\n{nonce}\n{method}\n{path_and_query}\n{body_sha256_hex}"
-    );
-    if verify_ed25519_signature(&trusted.ed25519_pubkey_b64, payload.as_bytes(), &sig_b64).is_err() {
+    let payload =
+        format!("{node_id}\n{ts}\n{nonce}\n{method}\n{path_and_query}\n{body_sha256_hex}");
+    if verify_ed25519_signature(&trusted.ed25519_pubkey_b64, payload.as_bytes(), &sig_b64).is_err()
+    {
         tracing::warn!(
             device_id = %device_id,
             path = %path,
@@ -422,9 +430,13 @@ mod tests {
         let pop_sig = URL_SAFE_NO_PAD.encode(sk.sign(pop_msg.as_bytes()).to_bytes());
 
         // Sai OTP -> từ chối
-        assert!(otp_mgr.verify_challenge("dev-1", &ch_id, "999999", &pop_sig).is_err());
+        assert!(otp_mgr
+            .verify_challenge("dev-1", &ch_id, "999999", &pop_sig)
+            .is_err());
         // Đúng OTP + Đúng chữ ký PoP Ed25519 -> ghép cặp thành công & xóa OTP khỏi RAM ngay!
-        let trusted = otp_mgr.verify_challenge("dev-1", &ch_id, &code, &pop_sig).unwrap();
+        let trusted = otp_mgr
+            .verify_challenge("dev-1", &ch_id, &code, &pop_sig)
+            .unwrap();
         assert_eq!(trusted.device_id, "dev-1");
         assert!(otp_mgr.current_display().is_none());
     }

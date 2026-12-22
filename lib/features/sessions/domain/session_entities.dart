@@ -125,6 +125,7 @@ class AgentStep {
     this.provider = '',
     this.imageCount = 0,
     this.imageUrls = const [],
+    this.pmMode = false,
   });
 
   final int stepIndex;
@@ -155,6 +156,9 @@ class AgentStep {
   /// Đường dẫn tương đối tới từng ảnh đính kèm (vd. `/api/chat/attachment?...`)
   final List<String> imageUrls;
 
+  /// `true` nếu tin nhắn người dùng này gửi ở chế độ Project Manager (PM Mode)
+  final bool pmMode;
+
   Map<String, dynamic> toJson() => {
         'stepIndex': stepIndex,
         'source': source,
@@ -175,6 +179,7 @@ class AgentStep {
         if (provider.isNotEmpty) 'provider': provider,
         'imageCount': imageCount,
         'imageUrls': imageUrls,
+        if (pmMode) 'pmMode': pmMode,
       };
 
   factory AgentStep.fromJson(Map<String, dynamic> json) {
@@ -211,6 +216,7 @@ class AgentStep {
       imageCount: (json['imageCount'] as num?)?.toInt() ?? 0,
       imageUrls:
           (json['imageUrls'] as List?)?.map((e) => '$e').toList() ?? const [],
+      pmMode: json['pmMode'] == true,
     );
   }
 }
@@ -236,6 +242,15 @@ class SubagentLane {
     this.spawnStepIndex = 0,
     this.spawnedAt,
     this.memberSource = '',
+    this.isDelegated = false,
+    this.taskId = '',
+    this.childConversationId = '',
+    this.assignedModel = '',
+    this.depth = 0,
+    this.fallbackAttempts = 0,
+    this.summary = '',
+    this.error = '',
+    this.fallbackHistory = const [],
   });
 
   final String id;
@@ -270,6 +285,17 @@ class SubagentLane {
   /// Nguồn (`claude-cli` | `agy`) của thành viên chuỗi sinh ra lane; rỗng khi không thuộc chuỗi
   final String memberSource;
 
+  /// Sub-agent được giao việc qua API/MCP `/api/delegation/*` (không phải spawn native)
+  final bool isDelegated;
+  final String taskId;
+  final String childConversationId;
+  final String assignedModel;
+  final int depth;
+  final int fallbackAttempts;
+  final String summary;
+  final String error;
+  final List<String> fallbackHistory;
+
   /// Lane cũ của một session đã dừng: lane còn đang chạy/chờ thì chuyển sang trạng thái kết thúc,
   /// để không hiển thị subagent "đang chạy" khi conversation đã hoàn tất hoặc bị gián đoạn.
   SubagentLane settledFor(AgentStatus sessionStatus) {
@@ -299,6 +325,15 @@ class SubagentLane {
       spawnStepIndex: spawnStepIndex,
       spawnedAt: spawnedAt,
       memberSource: memberSource,
+      isDelegated: isDelegated,
+      taskId: taskId,
+      childConversationId: childConversationId,
+      assignedModel: assignedModel,
+      depth: depth,
+      fallbackAttempts: fallbackAttempts,
+      summary: summary,
+      error: error,
+      fallbackHistory: fallbackHistory,
     );
   }
 
@@ -311,6 +346,16 @@ class SubagentLane {
         'spawnStepIndex': spawnStepIndex,
         'spawnedAt': spawnedAt?.toIso8601String() ?? '',
         'memberSource': memberSource,
+        if (isDelegated) 'isDelegated': isDelegated,
+        if (taskId.isNotEmpty) 'taskId': taskId,
+        if (childConversationId.isNotEmpty)
+          'childConversationId': childConversationId,
+        if (assignedModel.isNotEmpty) 'assignedModel': assignedModel,
+        if (depth > 0) 'depth': depth,
+        if (fallbackAttempts > 0) 'fallbackAttempts': fallbackAttempts,
+        if (summary.isNotEmpty) 'summary': summary,
+        if (error.isNotEmpty) 'error': error,
+        if (fallbackHistory.isNotEmpty) 'fallbackHistory': fallbackHistory,
         'targetRepo': targetRepo,
         'status': status.name,
         'currentPhase': currentPhase.name,
@@ -365,6 +410,18 @@ class SubagentLane {
       spawnStepIndex: (json['spawnStepIndex'] as num?)?.toInt() ?? 0,
       spawnedAt: DateTime.tryParse('${json['spawnedAt'] ?? ''}'),
       memberSource: '${json['memberSource'] ?? ''}',
+      isDelegated: json['isDelegated'] == true,
+      taskId: '${json['taskId'] ?? ''}',
+      childConversationId: '${json['childConversationId'] ?? ''}',
+      assignedModel: '${json['assignedModel'] ?? ''}',
+      depth: (json['depth'] as num?)?.toInt() ?? 0,
+      fallbackAttempts: (json['fallbackAttempts'] as num?)?.toInt() ?? 0,
+      summary: '${json['summary'] ?? ''}',
+      error: '${json['error'] ?? ''}',
+      fallbackHistory: (json['fallbackHistory'] as List?)
+              ?.map((e) => '$e')
+              .toList() ??
+          const [],
     );
   }
 }

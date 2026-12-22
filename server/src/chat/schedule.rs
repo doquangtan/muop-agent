@@ -143,6 +143,7 @@ async fn fire(state: AppState, dto: ScheduledSendDto) {
         images: Vec::new(),
         remote_project: None,
         client_message_id: None,
+        pm_mode: false,
     };
     let res = super::handoff::send_routed(state.clone(), req).await;
     state.broadcast_session_update(&res.conversation_id);

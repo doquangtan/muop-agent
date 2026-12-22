@@ -224,6 +224,7 @@ pub async fn handoff(state: AppState, req: HandoffRequest) -> ChatSendResponse {
                 images: req.images.clone(),
                 remote_project: None,
                 client_message_id: req.client_message_id.clone(),
+                pm_mode: false,
             },
         )
         .await;
@@ -329,6 +330,7 @@ pub async fn handoff(state: AppState, req: HandoffRequest) -> ChatSendResponse {
         images: req.images.clone(),
         remote_project: None,
         client_message_id: Some(client_id.clone()),
+        pm_mode: false,
     };
     let res = chat::start_chat_turn(state.clone(), chat_req).await;
     if !res.ok {

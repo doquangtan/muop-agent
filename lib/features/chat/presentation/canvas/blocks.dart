@@ -662,6 +662,7 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
     final turnSpanOfTurn = turnSpan(
       agentSteps: turn.agentSteps,
       userStep: turn.userStep,
+      nextStart: turn.nextTurnStart,
     );
     final turnLaneCount = lanesForTurn(
       widget.session?.subagentLanes ?? const [],
@@ -774,11 +775,27 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
               isMobile: isMobile,
             ),
           ),
+        // Banner kế hoạch (agy, Claude, PM) nằm trong bong bóng lượt trả lời này
+        ..._planBannersOfTurn(context, turn, isLastTurn: isLastTurn),
         // Lượt phản hồi cuối cùng của AI là dạng hỏi (agy hoặc Claude): luôn render bộ câu hỏi,
         // không kiểm tra điều kiện luồng stream hay cờ awaitingAnswer. Điều kiện luồng stream chỉ
         // kiểm tra khi người dùng gửi đáp án (nếu luồng đã dừng thì gửi như một lượt chat mới).
         // Yêu cầu quyền dùng tool đang chờ người dùng (Claude `can_use_tool`): thẻ cho phép / từ chối
         if (isLastTurn &&
+            liveStream?.permissionRequest != null &&
+            liveStream!.permissionRequest!.isPlan &&
+            widget.onAnswerPlan != null) ...[
+          const SizedBox(height: 10),
+          PlanPermissionCard(
+            key: ValueKey('plan_${liveStream.permissionRequest!.requestId}'),
+            request: liveStream.permissionRequest!,
+            onDecision: (decision, feedback) => widget.onAnswerPlan!(
+              liveStream.permissionRequest!.requestId,
+              decision,
+              feedback,
+            ),
+          ),
+        ] else if (isLastTurn &&
             liveStream?.permissionRequest != null &&
             widget.onAnswerPermission != null) ...[
           const SizedBox(height: 10),
@@ -839,6 +856,8 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
             children: [
               if (hasActions) _buildActionsButton(context, turn),
               if (hasAgentMap) _buildAgentMapChip(context, turn, turnLaneCount),
+              for (final plan in _pmPlansOfTurn(turn))
+                _buildPmPlanChip(context, plan),
               if (turn.groupedFiles.isNotEmpty) _buildFilesChip(context, turn),
             ],
           ),
@@ -972,7 +991,11 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
       borderRadius: BorderRadius.circular(12),
       onTap: () =>
           widget.onOpenTurnAgentMap?.call(
-            turnSpan(agentSteps: turn.agentSteps, userStep: turn.userStep),
+            turnSpan(
+              agentSteps: turn.agentSteps,
+              userStep: turn.userStep,
+              nextStart: turn.nextTurnStart,
+            ),
           ),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),

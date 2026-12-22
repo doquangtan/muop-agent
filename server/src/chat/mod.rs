@@ -40,7 +40,7 @@ pub(crate) async fn cancel_claude_question(state: &AppState, cid: &str, reason: 
 mod claude_session;
 mod events;
 mod finish;
-mod provider;
+pub(crate) mod provider;
 pub(crate) mod queue;
 mod start;
 mod state;
@@ -50,7 +50,9 @@ pub(crate) use acp::ASK_QUESTION_TOOL;
 use acp::*;
 pub use args::*;
 pub(crate) use claude_channel::answer_permission as answer_claude_permission;
+pub(crate) use claude_channel::answer_plan as answer_claude_plan;
 pub(crate) use claude_channel::set_stream_permission as set_acp_stream_permission;
+pub(crate) use claude_channel::PlanAnswer;
 pub(crate) use claude_channel::PERMISSION_WAIT;
 use claude_channel::*;
 use events::*;

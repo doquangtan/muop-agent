@@ -43,7 +43,7 @@ static void my_application_activate(GApplication* application) {
     gtk_window_set_title(window, "Mướp Agents");
   }
 
-  gtk_window_set_default_size(window, 1440, 900);
+  gtk_window_set_default_size(window, 1200, 800);
 
   // Icon cửa sổ: lấy theo tên icon trùng application id (cài bởi .desktop/.deb
   // hoặc `make install-desktop-entry`), không dùng đường dẫn cố định.

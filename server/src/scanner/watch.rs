@@ -109,6 +109,10 @@ pub fn detect_changed_sessions(tracker: &mut SessionChangeTracker) -> DetectedCh
             subagent_ids.insert(id.clone());
         }
     }
+    for (child_id, root_id) in crate::infra::store::delegated_child_roots() {
+        child_to_parent.insert(child_id.clone(), root_id);
+        subagent_ids.insert(child_id);
+    }
 
     // 1. Quét các directory trong brain
     if let Ok(entries) = fs::read_dir(brain_dir) {

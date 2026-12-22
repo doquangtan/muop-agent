@@ -7,6 +7,7 @@ class TurnSpan {
     this.start,
     this.end,
     this.provider,
+    this.nextStart,
   });
 
   /// Chỉ số bước của các bước agent trong lượt (dùng khi lane không có thời điểm)
@@ -18,12 +19,16 @@ class TurnSpan {
 
   /// Provider của lượt trả lời (`claude` | `agy`), lấy từ model của bước agent. `null` = không xác định.
   final String? provider;
+
+  /// Mốc bắt đầu của lượt kế tiếp (tin người dùng kế tiếp). `null` = đây là lượt cuối.
+  final DateTime? nextStart;
 }
 
 /// Khoảng của một lượt từ các bước của nó. Hàm thuần.
 TurnSpan turnSpan({
   required Iterable<AgentStep> agentSteps,
   AgentStep? userStep,
+  DateTime? nextStart,
 }) {
   final steps = agentSteps.toList();
   DateTime? first;
@@ -39,6 +44,7 @@ TurnSpan turnSpan({
     start: userStep?.createdAt ?? first,
     end: last,
     provider: provider,
+    nextStart: nextStart,
   );
 }
 
@@ -93,12 +99,24 @@ bool _sameProvider(SubagentLane lane, TurnSpan span) {
   return turn == member;
 }
 
+/// Thời điểm [at] thuộc lượt: nằm trong khoảng của lượt, hoặc trong khe giữa lượt này và lượt kế tiếp.
+/// Khe đó là lúc duyệt kế hoạch (Sơ đồ PM) chạy sub-agent sau khi lượt đã trả lời xong và trước khi
+/// người dùng gửi lượt mới: các sub-agent và kế hoạch đó thuộc lượt đã lập kế hoạch.
+bool atTimeInTurn(DateTime at, TurnSpan span) {
+  final start = span.start;
+  final end = span.end;
+  if (start == null || end == null) return false;
+  if (!at.isBefore(start) && !at.isAfter(end)) return true;
+  final next = span.nextStart;
+  return next != null && at.isAfter(end) && at.isBefore(next);
+}
+
 bool _callInTurn(SubagentLane lane, TurnSpan span) {
   final at = lane.spawnedAt;
   final start = span.start;
   final end = span.end;
   if (at != null && start != null && end != null) {
-    return !at.isBefore(start) && !at.isAfter(end);
+    return atTimeInTurn(at, span);
   }
   return span.stepIndices.contains(lane.spawnStepIndex);
 }

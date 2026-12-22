@@ -227,17 +227,28 @@ pub async fn sync_all_device_keys(
         .json(&json!({ "items": payload }))
         .send()
         .await
-        .map_err(|e| (false, format!("Không đồng bộ được khóa thiết bị lên Proxy: {e}")))?;
+        .map_err(|e| {
+            (
+                false,
+                format!("Không đồng bộ được khóa thiết bị lên Proxy: {e}"),
+            )
+        })?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
         return Err((true, "Node token hết hạn".into()));
     }
     if !resp.status().is_success() {
-        return Err((false, format!("Proxy trả lỗi đồng bộ HTTP {}", resp.status())));
+        return Err((
+            false,
+            format!("Proxy trả lỗi đồng bộ HTTP {}", resp.status()),
+        ));
     }
     Ok(())
 }
 
-pub async fn delete_device_key(cfg: &ProxyNodeConfig, device_id: &str) -> Result<(), (bool, String)> {
+pub async fn delete_device_key(
+    cfg: &ProxyNodeConfig,
+    device_id: &str,
+) -> Result<(), (bool, String)> {
     let http = build_http().map_err(|e| (false, e))?;
     let resp = http
         .delete(proxy_v1_url(
@@ -247,7 +258,12 @@ pub async fn delete_device_key(cfg: &ProxyNodeConfig, device_id: &str) -> Result
         .bearer_auth(&cfg.node_access_token)
         .send()
         .await
-        .map_err(|e| (false, format!("Không xóa được khóa thiết bị trên Proxy: {e}")))?;
+        .map_err(|e| {
+            (
+                false,
+                format!("Không xóa được khóa thiết bị trên Proxy: {e}"),
+            )
+        })?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
         return Err((true, "Node token hết hạn".into()));
     }
@@ -261,7 +277,12 @@ pub async fn clear_all_device_keys(cfg: &ProxyNodeConfig) -> Result<(), (bool, S
         .bearer_auth(&cfg.node_access_token)
         .send()
         .await
-        .map_err(|e| (false, format!("Không xóa được toàn bộ khóa thiết bị trên Proxy: {e}")))?;
+        .map_err(|e| {
+            (
+                false,
+                format!("Không xóa được toàn bộ khóa thiết bị trên Proxy: {e}"),
+            )
+        })?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
         return Err((true, "Node token hết hạn".into()));
     }
@@ -281,7 +302,10 @@ pub async fn unregister_self_node(cfg: &ProxyNodeConfig) -> Result<(), (bool, St
         return Err((true, "Node token hết hạn".into()));
     }
     if !resp.status().is_success() {
-        return Err((false, format!("Proxy trả lỗi HTTP {} khi xóa node", resp.status())));
+        return Err((
+            false,
+            format!("Proxy trả lỗi HTTP {} khi xóa node", resp.status()),
+        ));
     }
     Ok(())
 }

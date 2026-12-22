@@ -57,6 +57,12 @@ class PermissionRequest {
   final Map<String, dynamic> input;
   final DateTime createdAt;
 
+  /// Yêu cầu duyệt kế hoạch của Claude (`ExitPlanMode`): hiện thẻ kế hoạch thay cho thẻ quyền thường
+  bool get isPlan => toolName == 'ExitPlanMode';
+
+  /// Nội dung kế hoạch (markdown) gửi kèm `ExitPlanMode`
+  String get planMarkdown => '${input['plan'] ?? ''}';
+
   /// Tóm tắt ngắn để người dùng biết tool làm gì: lệnh, đường dẫn tệp hoặc một trường đầu tiên có chữ
   String get summary {
     // Khóa của Claude (snake_case) và của agy (PascalCase: CommandLine, Path)

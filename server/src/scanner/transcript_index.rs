@@ -662,6 +662,7 @@ mod agy_tool_result_tests {
             provider: String::new(),
             image_count: 0,
             image_urls: Vec::new(),
+            pm_mode: false,
         }
     }
 

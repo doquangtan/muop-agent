@@ -157,7 +157,24 @@ struct AcpConn<'a> {
     accepting: bool,
 }
 
+/// Im lặng quá khoảng này (không có thông báo nào từ agy, và không đang chờ duyệt quyền) thì coi lượt bị treo
+const ACP_IDLE_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+/// Sự kiện chờ trong một lượt ACP: quyết định quyền từ người dùng, hoặc một dòng từ agy
+enum AcpEvent {
+    Decision(PermDecision),
+    Line(std::io::Result<Option<String>>),
+}
+
 impl AcpConn<'_> {
+    /// Lượt này đang có yêu cầu quyền chờ người duyệt (khi đó im lặng là bình thường)
+    fn has_pending_permission(&self) -> bool {
+        acp_pending()
+            .lock()
+            .map(|m| m.values().any(|(c, _)| *c == self.cid))
+            .unwrap_or(false)
+    }
+
     /// Ghi phản hồi cho một yêu cầu quyền: optionId đã chọn, hoặc hủy khi `None`
     async fn write_decision(
         &mut self,
@@ -282,15 +299,33 @@ impl AcpConn<'_> {
 
         let wait = async {
             loop {
-                // Vừa đọc stdout vừa nhận quyết định quyền: quyết định được ghi vào stdin ngay khi có
-                let raw = tokio::select! {
-                    biased;
-                    Some((rpc_id, option)) = self.perm_rx.recv() => {
+                // Vừa đọc stdout vừa nhận quyết định quyền: quyết định được ghi vào stdin ngay khi có.
+                // Im lặng quá ACP_IDLE_LIMIT thì báo lỗi để lượt không treo mãi, trừ khi đang chờ người duyệt quyền.
+                let event = tokio::time::timeout(ACP_IDLE_LIMIT, async {
+                    tokio::select! {
+                        biased;
+                        Some(decision) = self.perm_rx.recv() => AcpEvent::Decision(decision),
+                        line = self.lines.next_line() => AcpEvent::Line(line),
+                    }
+                })
+                .await;
+                let raw = match event {
+                    Err(_) => {
+                        if self.has_pending_permission() {
+                            continue;
+                        }
+                        return Err(format!(
+                            "agy im lặng quá {} phút, đã dừng lượt",
+                            ACP_IDLE_LIMIT.as_secs() / 60
+                        ));
+                    }
+                    Ok(AcpEvent::Decision((rpc_id, option))) => {
                         self.write_decision(rpc_id, option).await?;
                         continue;
                     }
-                    line = self.lines.next_line() => line
-                        .map_err(|e| format!("Lỗi đọc phản hồi của agy: {e}"))?,
+                    Ok(AcpEvent::Line(line)) => {
+                        line.map_err(|e| format!("Lỗi đọc phản hồi của agy: {e}"))?
+                    }
                 };
                 let Some(raw) = raw else {
                     return Err("agy đã thoát trước khi trả lời".to_string());
