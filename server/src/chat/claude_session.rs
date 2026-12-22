@@ -9,6 +9,10 @@
 //! mà còn tác vụ, stream giữ trạng thái `background_wait` (đang chạy). Tác vụ xong thì CLI tự đánh thức model và
 //! sinh một lượt không có tin nhắn người dùng ("lượt tự sinh"): lượt đó được dựng lại từ ngữ cảnh của lượt gần
 //! nhất (`TurnCtx::for_autonomous`) nên có stream, trạng thái đang chạy và `finish_turn` như lượt thường.
+//!
+//! Hẹn đánh thức (`ScheduleWakeup`, tool_use trong tin `assistant`): CLI không có tác vụ nền nên không báo qua
+//! `system/*`, phải tự theo dõi. Lần hẹn chưa tới giờ được tính như tác vụ chờ (dòng `wakeup:` trong danh sách,
+//! stream giữ `background_wait`, tiến trình không bị đóng khi rảnh). Tới giờ, sự kiện đầu tiên của CLI mở lượt tự sinh.
 
 use super::claude_channel::{self, SharedStdin};
 use super::events::handle_claude_event;
@@ -42,6 +46,90 @@ const WAIT_EXIT_GRACE: Duration = Duration::from_secs(4);
 const BG_RUN_END_CEILING: Duration = Duration::from_secs(10 * 60);
 /// Tác vụ nền cũ hơn mức này không còn giữ tiến trình sống (tác vụ đã mồ côi, không có thông báo kết thúc).
 const BG_TASK_MAX_AGE_SECS: i64 = 2 * 60 * 60;
+/// Giới hạn số giây của một lần `ScheduleWakeup` (cùng giới hạn của công cụ)
+const WAKEUP_MIN_SECS: i64 = 60;
+const WAKEUP_MAX_SECS: i64 = 60 * 60;
+/// Sau giờ đánh thức mà CLI chưa mở lượt tự sinh trong khoảng này thì thôi chờ
+const WAKEUP_GRACE: Duration = Duration::from_secs(5 * 60);
+/// Tiền tố id của dòng hiển thị cho lần đánh thức đang chờ. Không phải tác vụ nền thật nên không gửi `stop_task`.
+const WAKEUP_ID_PREFIX: &str = "wakeup:";
+
+/// Lần đánh thức đã đặt bằng `ScheduleWakeup`, chưa tới giờ. CLI tự đánh thức model lúc `due`.
+#[derive(Clone, Debug)]
+struct PendingWakeup {
+    due: chrono::DateTime<chrono::Utc>,
+    reason: String,
+    set_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Một lệnh `ScheduleWakeup` trong tin `assistant`
+#[derive(Debug, PartialEq)]
+pub(crate) enum WakeupCall {
+    Schedule { delay_secs: i64, reason: String },
+    Stop,
+}
+
+/// Các lệnh `ScheduleWakeup` trong một tin `assistant` (hàm thuần, có test)
+pub(crate) fn wakeup_calls_in(map: &Value) -> Vec<WakeupCall> {
+    map.pointer("/message/content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|b| {
+            b.get("type").and_then(Value::as_str) == Some("tool_use")
+                && b.get("name").and_then(Value::as_str) == Some("ScheduleWakeup")
+        })
+        .map(|b| {
+            let input = b.get("input").cloned().unwrap_or(Value::Null);
+            if input.get("stop").and_then(Value::as_bool) == Some(true) {
+                return WakeupCall::Stop;
+            }
+            let delay = input
+                .get("delaySeconds")
+                .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+                .unwrap_or(WAKEUP_MIN_SECS);
+            WakeupCall::Schedule {
+                delay_secs: delay.clamp(WAKEUP_MIN_SECS, WAKEUP_MAX_SECS),
+                reason: input
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+            }
+        })
+        .collect()
+}
+
+/// Dòng hiển thị cho lần đánh thức đang chờ: nằm trong danh sách tác vụ của `background_wait`
+fn wakeup_task(w: &PendingWakeup) -> BackgroundTask {
+    let at = w.due.with_timezone(&chrono::Local).format("%H:%M");
+    let description = if w.reason.is_empty() {
+        format!("Đánh thức lúc {at}")
+    } else {
+        format!("Đánh thức lúc {at}: {}", w.reason)
+    };
+    BackgroundTask {
+        id: format!("{WAKEUP_ID_PREFIX}{}", w.due.to_rfc3339()),
+        description,
+        started_at: w.set_at.to_rfc3339(),
+    }
+}
+
+/// Trần chờ sau `result`. Có lần đánh thức thì chờ tới giờ đó cộng [`WAKEUP_GRACE`] (không cắt lúc còn chờ),
+/// không thì [`BG_RUN_END_CEILING`]. Không bao giờ ngắn hơn trần của tác vụ nền.
+pub(crate) fn wait_ceiling(
+    wakeup_due: Option<chrono::DateTime<chrono::Utc>>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Duration {
+    match wakeup_due {
+        Some(due) => {
+            let until = Duration::from_millis((due - now).num_milliseconds().max(0) as u64);
+            (until + WAKEUP_GRACE).max(BG_RUN_END_CEILING)
+        }
+        None => BG_RUN_END_CEILING,
+    }
+}
 
 /// Tác vụ nền còn "sống" (bắt đầu trong vòng [`BG_TASK_MAX_AGE_SECS`] tính đến `now`)
 fn task_is_live(started_at: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
@@ -90,6 +178,8 @@ pub(crate) struct ClaudeSession {
     template: Mutex<Option<TurnCtx>>,
     /// Tác vụ nền đang chạy (theo `background_tasks_changed`)
     bg_tasks: Mutex<Vec<BackgroundTask>>,
+    /// Lần đánh thức `ScheduleWakeup` đang chờ (tối đa một): CLI tự sinh lượt khi tới giờ
+    wakeup: Mutex<Option<PendingWakeup>>,
     /// Tăng mỗi khi có lượt bắt đầu hoặc bộ hẹn giờ thoát chờ bị thay: hẹn giờ cũ tự bỏ
     wait_epoch: AtomicU64,
 }
@@ -213,6 +303,7 @@ pub(crate) async fn adopt(
         last_used: Mutex::new(Instant::now()),
         template: Mutex::new(Some(template)),
         bg_tasks: Mutex::new(Vec::new()),
+        wakeup: Mutex::new(None),
         wait_epoch: AtomicU64::new(0),
     });
     if !known.is_empty() {
@@ -354,7 +445,9 @@ impl ClaudeSession {
             let Ok(mut turn) = self.turn.lock() else {
                 return;
             };
-            if turn.is_none() && kind == "system" && subtype == "init" {
+            // Lượt tự sinh: `system/init`, hoặc tin đầu tiên sau khi tới giờ `ScheduleWakeup` (lần hẹn đó được xóa)
+            let woke = turn.is_none() && self.take_due_wakeup(kind, subtype);
+            if turn.is_none() && (woke || (kind == "system" && subtype == "init")) {
                 *turn = self.begin_autonomous_turn();
             }
             match turn.as_mut() {
@@ -366,6 +459,9 @@ impl ClaudeSession {
                     return;
                 }
                 Some(active) => {
+                    if kind == "assistant" {
+                        self.track_wakeup(map);
+                    }
                     handle_claude_event(&active.ctx, &mut active.st, map);
                     if kind == "system" && subtype == "init" {
                         let tid = active.st.tracked_id.clone();
@@ -424,8 +520,9 @@ impl ClaudeSession {
     fn schedule_bg_ceiling(self: &Arc<Self>) {
         let epoch = self.wait_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         let me = Arc::clone(self);
+        let ceiling = wait_ceiling(self.wakeup_due(), chrono::Utc::now());
         tokio::spawn(async move {
-            tokio::time::sleep(BG_RUN_END_CEILING).await;
+            tokio::time::sleep(ceiling).await;
             if me.wait_epoch.load(Ordering::SeqCst) != epoch || me.is_busy() {
                 return;
             }
@@ -433,9 +530,9 @@ impl ClaudeSession {
                 return;
             }
             eprintln!(
-                "[CLAUDE_SESSION] conv='{}' quá {}s sau result vẫn còn tác vụ nền, chốt stream",
+                "[CLAUDE_SESSION] conv='{}' quá {}s sau result vẫn còn tác vụ nền hoặc lượt hẹn, chốt stream",
                 me.cid(),
-                BG_RUN_END_CEILING.as_secs()
+                ceiling.as_secs()
             );
             me.finish_wait();
         });
@@ -457,21 +554,92 @@ impl ClaudeSession {
         })
     }
 
+    /// Danh sách hiển thị của `background_wait`: tác vụ nền thật, cộng dòng lần đánh thức đang chờ (nếu có)
     fn bg_snapshot(&self) -> Vec<BackgroundTask> {
-        self.bg_tasks.lock().map(|t| t.clone()).unwrap_or_default()
+        let mut tasks = self.bg_tasks.lock().map(|t| t.clone()).unwrap_or_default();
+        if let Some(w) = self.wakeup.lock().ok().and_then(|w| w.clone()) {
+            tasks.push(wakeup_task(&w));
+        }
+        tasks
     }
 
+    /// Còn việc chờ (tác vụ nền hoặc lần đánh thức): lượt xong vẫn giữ trạng thái đang chạy
     fn has_background_tasks(&self) -> bool {
-        self.bg_tasks.lock().map(|t| !t.is_empty()).unwrap_or(false)
+        let has_tasks = self.bg_tasks.lock().map(|t| !t.is_empty()).unwrap_or(false);
+        has_tasks || self.wakeup.lock().map(|w| w.is_some()).unwrap_or(false)
     }
 
-    /// Có tác vụ nền còn sống (không quá cũ): dùng để quyết định có giữ tiến trình khi rảnh không
+    /// Có tác vụ nền còn sống (không quá cũ) hoặc lần đánh thức chưa quá giờ + [`WAKEUP_GRACE`]:
+    /// dùng để quyết định có giữ tiến trình khi rảnh không
     fn has_live_background_tasks(&self) -> bool {
         let now = chrono::Utc::now();
-        self.bg_tasks
+        let tasks_live = self
+            .bg_tasks
             .lock()
             .map(|t| t.iter().any(|task| task_is_live(&task.started_at, now)))
-            .unwrap_or(false)
+            .unwrap_or(false);
+        let wakeup_live = self
+            .wakeup
+            .lock()
+            .map(|w| {
+                w.as_ref().is_some_and(|p| {
+                    now < p.due + chrono::Duration::seconds(WAKEUP_GRACE.as_secs() as i64)
+                })
+            })
+            .unwrap_or(false);
+        tasks_live || wakeup_live
+    }
+
+    fn wakeup_due(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.wakeup
+            .lock()
+            .ok()
+            .and_then(|w| w.as_ref().map(|p| p.due))
+    }
+
+    /// Hẹn đánh thức từ tin `assistant`: `ScheduleWakeup` thay lần hẹn đang chờ, `stop: true` hủy
+    fn track_wakeup(&self, map: &Value) {
+        let calls = wakeup_calls_in(map);
+        if calls.is_empty() {
+            return;
+        }
+        let Ok(mut wakeup) = self.wakeup.lock() else {
+            return;
+        };
+        for call in calls {
+            *wakeup = match call {
+                WakeupCall::Stop => None,
+                WakeupCall::Schedule { delay_secs, reason } => {
+                    let now = chrono::Utc::now();
+                    Some(PendingWakeup {
+                        due: now + chrono::Duration::seconds(delay_secs),
+                        reason,
+                        set_at: now,
+                    })
+                }
+            };
+        }
+    }
+
+    /// Tới giờ đánh thức thì xóa lần hẹn và báo `true`: CLI sinh lượt tự động từ sự kiện này. Chỉ các sự kiện có
+    /// thể mở lượt tự sinh được tính (`system/init`, tin `assistant`, `user`, `stream_event`).
+    fn take_due_wakeup(&self, kind: &str, subtype: &str) -> bool {
+        let trigger = (kind == "system" && subtype == "init")
+            || matches!(kind, "assistant" | "user" | "stream_event");
+        if !trigger {
+            return false;
+        }
+        let Ok(mut wakeup) = self.wakeup.lock() else {
+            return false;
+        };
+        // Sai số vài giây: CLI có thể đánh thức sớm hơn giờ ghi nhận một chút
+        let due = wakeup
+            .as_ref()
+            .is_some_and(|p| p.due <= chrono::Utc::now() + chrono::Duration::seconds(5));
+        if due {
+            *wakeup = None;
+        }
+        due
     }
 
     /// Cập nhật danh sách tác vụ nền từ sự kiện `system/*` của CLI
@@ -591,6 +759,17 @@ impl ClaudeSession {
 
     /// Dừng mọi tác vụ nền bằng `control_request stop_task` (như SDK). Trả `true` nếu có tác vụ để dừng.
     pub(crate) fn stop_background_tasks(self: &Arc<Self>) -> bool {
+        // Lần đánh thức không có lệnh hủy trong giao thức stream-json: dừng cả tiến trình để CLI không tự sinh lượt
+        // sau khi người dùng đã dừng. Tác vụ nền cũng mất theo tiến trình.
+        let had_wakeup = self
+            .wakeup
+            .lock()
+            .map(|mut w| w.take().is_some())
+            .unwrap_or(false);
+        if had_wakeup {
+            super::finish::terminate_turn_process(self.pid);
+            return true;
+        }
         let tasks = self.bg_snapshot();
         if tasks.is_empty() {
             return false;
@@ -857,9 +1036,12 @@ async fn read_loop(session: Arc<ClaudeSession>, stdout: ChildStdout, mut child: 
     }
     let status = child.wait().await;
     session.finish_active(format!("tiến trình Claude đã thoát ({status:?})"));
-    // Tiến trình đã thoát thì các tác vụ nền của nó cũng không còn: thoát trạng thái chờ
+    // Tiến trình đã thoát thì các tác vụ nền và lần đánh thức của nó cũng không còn: thoát trạng thái chờ
     if let Ok(mut t) = session.bg_tasks.lock() {
         t.clear();
+    }
+    if let Ok(mut w) = session.wakeup.lock() {
+        *w = None;
     }
     session.finish_wait();
     let cid = session.cid();
@@ -1059,5 +1241,110 @@ mod tests {
         assert_eq!(v["request"]["subtype"], "stop_task");
         assert_eq!(v["request"]["task_id"], "abc");
         assert_eq!(v["request_id"], "stop-task-abc");
+    }
+
+    fn assistant_with(tool_input: Option<Value>) -> Value {
+        let mut content = vec![json!({"type": "text", "text": "đang chờ"})];
+        if let Some(input) = tool_input {
+            content.push(json!({"type": "tool_use", "id": "t1",
+                "name": "ScheduleWakeup", "input": input}));
+        }
+        json!({"type": "assistant", "message": {"content": content}})
+    }
+
+    #[test]
+    fn schedule_wakeup_is_parsed_with_clamped_delay() {
+        let calls = wakeup_calls_in(&assistant_with(Some(
+            json!({"delaySeconds": 600, "reason": "  kiểm tra kế hoạch  ", "prompt": "x"}),
+        )));
+        assert_eq!(
+            calls,
+            vec![WakeupCall::Schedule {
+                delay_secs: 600,
+                reason: "kiểm tra kế hoạch".to_string(),
+            }]
+        );
+        // Dưới 60 giây hoặc trên 1 giờ thì kẹp vào giới hạn của công cụ
+        let short = wakeup_calls_in(&assistant_with(Some(json!({"delaySeconds": 5}))));
+        assert!(matches!(
+            short[0],
+            WakeupCall::Schedule { delay_secs: 60, .. }
+        ));
+        let long = wakeup_calls_in(&assistant_with(Some(json!({"delaySeconds": 99999}))));
+        assert!(matches!(
+            long[0],
+            WakeupCall::Schedule {
+                delay_secs: 3600,
+                ..
+            }
+        ));
+        // Số thực cũng đọc được
+        let float = wakeup_calls_in(&assistant_with(Some(json!({"delaySeconds": 120.0}))));
+        assert!(matches!(
+            float[0],
+            WakeupCall::Schedule {
+                delay_secs: 120,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn stop_wakeup_and_unrelated_tools_are_recognized() {
+        assert_eq!(
+            wakeup_calls_in(&assistant_with(Some(json!({"stop": true})))),
+            vec![WakeupCall::Stop]
+        );
+        // Tin không có ScheduleWakeup (hoặc công cụ khác) không tạo lần hẹn nào
+        assert!(wakeup_calls_in(&assistant_with(None)).is_empty());
+        let other = json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Bash", "input": {"command": "ls"}}]}});
+        assert!(wakeup_calls_in(&other).is_empty());
+    }
+
+    #[test]
+    fn wait_ceiling_follows_the_wakeup_due_time() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-22T06:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        // Không có lần hẹn: trần cũ 10 phút
+        assert_eq!(wait_ceiling(None, now), BG_RUN_END_CEILING);
+        // Hẹn 30 phút nữa: chờ tới giờ đó cộng 5 phút, không bị cắt ở 10 phút
+        let due = now + chrono::Duration::minutes(30);
+        assert_eq!(wait_ceiling(Some(due), now), Duration::from_secs(35 * 60));
+        // Giờ đã qua: vẫn giữ tối thiểu trần 10 phút
+        let past = now - chrono::Duration::minutes(3);
+        assert_eq!(wait_ceiling(Some(past), now), BG_RUN_END_CEILING);
+    }
+
+    #[test]
+    fn wakeup_line_describes_the_due_time_and_reason() {
+        let due = chrono::DateTime::parse_from_rfc3339("2026-12-22T06:30:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let w = PendingWakeup {
+            due,
+            reason: "kiểm tra build".to_string(),
+            set_at: due - chrono::Duration::minutes(30),
+        };
+        let at = due
+            .with_timezone(&chrono::Local)
+            .format("%H:%M")
+            .to_string();
+        let task = wakeup_task(&w);
+        assert!(task.id.starts_with(WAKEUP_ID_PREFIX));
+        assert_eq!(
+            task.description,
+            format!("Đánh thức lúc {at}: kiểm tra build")
+        );
+        // Không có lý do thì chỉ còn giờ đánh thức
+        let bare = PendingWakeup {
+            reason: String::new(),
+            ..w
+        };
+        assert_eq!(
+            wakeup_task(&bare).description,
+            format!("Đánh thức lúc {at}")
+        );
     }
 }

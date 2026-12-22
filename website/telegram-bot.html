@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Telegram Bot — Mướp Agents</title>
+  <meta name="description" content="Nhận lệnh agent qua chat riêng với Telegram Bot: tạo bot bằng BotFather, đặt webhook và chọn project.">
+  <meta property="og:title" content="Telegram Bot — Mướp Agents">
+  <meta property="og:description" content="Nhận lệnh agent qua chat riêng với Telegram Bot: tạo bot bằng BotFather, đặt webhook và chọn project.">
+  <meta property="og:image" content="assets/img/dashboard.png">
+  <link rel="icon" type="image/png" href="assets/img/favicon.png">
+  <link rel="stylesheet" href="assets/css/style.css?v=6">
+</head>
+<body>
+
+<header class="site-header">
+  <nav class="wrap nav">
+    <a class="brand" href="index.html">
+      <img class="brand-logo" src="assets/img/logo-96.png" alt="" width="36" height="36">
+      <span>Mướp Agents</span>
+    </a>
+    <button class="nav-toggle" id="navToggle" aria-label="Mở menu">☰</button>
+    <div class="nav-links" id="navLinks">
+      <a href="tinh-nang.html">Tính năng</a>
+      <a href="index.html#pm-mode">PM Mode</a>
+      <a href="dich-vu-proxy.html">Dịch vụ proxy</a>
+      <a href="tai-ve.html">Tải về</a>
+      <a href="cai-dat.html">Cài đặt</a>
+      <a href="https://github.com/doquangtan/muop-agent" target="_blank" rel="noopener noreferrer">GitHub</a>
+      <a href="api.html" class="btn btn-ghost btn-small">Tài liệu API</a>
+    </div>
+  </nav>
+</header>
+
+<main>
+
+<section class="section" id="telegram-bot">
+  <div class="wrap">
+    <div class="section-head">
+      <span class="eyebrow">Telegram Bot</span>
+      <h2>Nhận lệnh qua chat riêng với Telegram Bot</h2>
+      <p class="lead">Bot nhận tin nhắn riêng qua webhook rồi chuyển cho agent trên máy server. Nhóm bị bỏ qua. Chỉ người được cho phép mới có phản hồi, và kết quả gửi lại dạng HTML; nội dung dài hơn một tin được tách thành nhiều tin.</p>
+    </div>
+
+    <figure class="shot wide">
+      <button type="button" data-zoom="assets/img/telegram-bot-settings.png" aria-label="Phóng to ảnh cấu hình Telegram Bot">
+        <img src="assets/img/telegram-bot-settings.png" alt="Màn Cài đặt, tab Telegram Bot: thông tin bot, cấu hình, webhook và người dùng nhắn tin riêng" loading="lazy" width="1492" height="999">
+      </button>
+      <figcaption><b>Cài đặt → Telegram Bot.</b> Token, URL công khai, secret và thông tin người dùng đã được che trong ảnh.</figcaption>
+    </figure>
+
+    <div class="steps" style="margin-top: 32px;">
+      <div class="step">
+        <div class="num">BƯỚC 1</div>
+        <h3>Tạo bot bằng @BotFather</h3>
+        <p>Trong Telegram, mở <code>@BotFather</code> và gửi <code>/newbot</code>. Đặt tên hiển thị và username (phải kết thúc bằng <code>bot</code>). BotFather trả về <strong>BOT_TOKEN</strong>. Tài liệu: <a href="https://core.telegram.org/bots/api" target="_blank" rel="noopener noreferrer">core.telegram.org/bots/api</a>.</p>
+      </div>
+
+      <div class="step">
+        <div class="num">BƯỚC 2</div>
+        <h3>Đưa webhook ra địa chỉ https</h3>
+        <p>Telegram chỉ gọi webhook qua <code>https</code> và chỉ tới các cổng 443, 80, 88 hoặc 8443. Đưa đường dẫn <code>/api/telegram/webhook</code> của cổng <code>8787</code> ra một địa chỉ https công khai bằng reverse proxy hoặc tunnel bạn đang dùng. Địa chỉ này là ô <strong>URL công khai</strong> trong app.</p>
+      </div>
+
+      <div class="step">
+        <div class="num">BƯỚC 3</div>
+        <h3>Nhập cấu hình trong app</h3>
+        <ol class="vpn-steps">
+          <li>Mở <strong>Cài đặt → Telegram Bot</strong>.</li>
+          <li>Nhập <strong>BOT_TOKEN</strong> và <strong>URL công khai (https)</strong>, chọn model và mức suy luận, rồi bấm <strong>Lưu cấu hình</strong>. Khối thông tin bot sẽ hiện tên và username lấy từ Telegram.</li>
+        </ol>
+      </div>
+
+      <div class="step">
+        <div class="num">BƯỚC 4</div>
+        <h3>Đặt webhook</h3>
+        <ol class="vpn-steps">
+          <li>Bấm <strong>Set webhook</strong>. Server gọi <code>setWebhook</code> kèm secret rồi kiểm tra lại. Khi Telegram nhận được, dòng <em>Telegram kiểm tra endpoint: thành công</em> sẽ hiện ra.</li>
+          <li>Telegram gửi lại secret trong header <code>X-Telegram-Bot-Api-Secret-Token</code>. Yêu cầu sai secret bị từ chối với 403. Muốn đổi secret thì bấm nút xoay rồi đặt webhook lại.</li>
+          <li>Nếu webhook được đặt trước bản có nút bấm, hãy bấm <strong>Set webhook</strong> lại để Telegram gửi cả <code>callback_query</code>.</li>
+        </ol>
+      </div>
+
+      <div class="step">
+        <div class="num">BƯỚC 5</div>
+        <h3>Cho phép người dùng</h3>
+        <p>Mỗi người nhắn riêng cho bot sẽ xuất hiện trong mục <strong>Người dùng nhắn tin riêng</strong>. Bật công tắc <strong>Cho phép</strong> cho từng người. Người chưa được phép không nhận được phản hồi.</p>
+      </div>
+
+      <div class="step">
+        <div class="num">BƯỚC 6</div>
+        <h3>Chọn project, cuộc trò chuyện và model</h3>
+        <ol class="vpn-steps">
+          <li><code>/dir</code> (rút gọn <code>/d</code>): liệt kê và chọn project.</li>
+          <li><code>/list</code> (rút gọn <code>/l</code>): liệt kê cuộc trò chuyện của project.</li>
+          <li><code>/model</code> (rút gọn <code>/m</code>): chọn nhóm model, rồi chọn mức suy nghĩ.</li>
+          <li><code>/new</code>: bắt đầu cuộc trò chuyện mới. <code>/next</code> và <code>/prev</code> (<code>/n</code>, <code>/p</code>) đổi trang danh sách.</li>
+          <li><code>/help</code> (<code>/h</code>): xem hướng dẫn và menu nút bấm. Tin thường được gửi thẳng cho agent.</li>
+        </ol>
+      </div>
+    </div>
+
+    <div class="callout" style="margin-top: 24px;">
+      <div class="mark">!</div>
+      <div>
+        <p><strong>Lưu ý bảo mật.</strong> Token và secret của bot được lưu dạng văn bản trong cơ sở dữ liệu của máy server (file quyền 0600). Không dán token vào chat, ảnh chụp hay issue. Nếu token bị lộ, gửi <code>/revoke</code> cho @BotFather rồi nhập token mới trong app.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="wrap footer-grid">
+    <div>
+      <p class="foot-brand"><img src="assets/img/logo-96.png" alt="" width="28" height="28"><strong style="color:var(--text)">Mướp Agents</strong> · phiên bản ứng dụng 1.1.18 · server 1.0.0</p>
+      <p>Giao diện Flutter, server Rust. Dữ liệu đọc từ máy của bạn; không có dịch vụ đám mây trung gian.</p>
+    </div>
+    <div class="footer-links">
+      <a href="index.html">Trang chủ</a>
+      <a href="tinh-nang.html">Tính năng</a>
+      <a href="dich-vu-proxy.html">Dịch vụ proxy</a>
+      <a href="tai-ve.html">Tải về</a>
+      <a href="cai-dat.html">Cài đặt</a>
+      <a href="tu-xa.html">Dùng qua internet</a>
+      <a href="zalo-bot.html">Zalo Bot</a>
+      <a href="telegram-bot.html">Telegram Bot</a>
+      <a href="ung-ho.html">Ủng hộ</a>
+      <a href="api.html">Tài liệu API</a>
+      <a href="chinh-sach-bao-mat.html">Chính sách bảo mật</a>
+      <a href="https://github.com/doquangtan/muop-agent" target="_blank" rel="noopener noreferrer">GitHub</a>
+    </div>
+  </div>
+</footer>
+
+<div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Ảnh phóng to">
+  <button type="button" id="lightboxClose" aria-label="Đóng">✕</button>
+  <img id="lightboxImg" alt="">
+</div>
+
+<script src="assets/js/main.js?v=3"></script>
+</body>
+</html>

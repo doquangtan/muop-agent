@@ -829,6 +829,7 @@ mod tests {
             last_updated: None,
             parent_id: parent_id.to_string(),
             spawned,
+            ..Default::default()
         }
     }
 

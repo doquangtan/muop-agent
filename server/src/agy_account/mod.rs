@@ -251,11 +251,14 @@ pub(crate) fn chat_hub_client() -> Option<HubClient> {
 }
 
 fn logged_in_for_hub() -> bool {
-    matches!(crate::agy_auth::status(), Ok(true))
+    !crate::infra::isolation::is_isolated() && matches!(crate::agy_auth::status(), Ok(true))
 }
 
 /// Client của hub tài khoản để đăng nhập qua RPC: không cần đang đăng nhập (hub được mở nếu chưa có)
 pub(crate) fn login_hub_client() -> Result<HubClient, String> {
+    if crate::infra::isolation::is_isolated() {
+        return Err("Hub agy bị tắt trong chế độ cô lập.".into());
+    }
     hub::account_client()
 }
 
@@ -276,6 +279,9 @@ pub fn request_refresh() {
 /// - xác minh tài khoản: RPC `GetAuthStatus` (`authResult.verificationRequired`).
 /// Hub được dựng lại nếu đã sống quá `REFRESH_EVERY`, vì số quota của hub là số lúc nó khởi động.
 fn refresh() -> Result<(), String> {
+    if crate::infra::isolation::is_isolated() {
+        return Err("Làm mới quota agy qua hub bị tắt trong chế độ cô lập.".into());
+    }
     let state = crate::agy_auth::acp::account_state()?;
     if !state.logged_in {
         return Err("agy chưa đăng nhập".into());
@@ -375,7 +381,7 @@ fn hub_verification(
 
 /// Kiểm tra xác minh qua hub (dùng khi không có URL từ lỗi của lượt chat)
 fn probe_hub_verification() -> Result<Option<AgyVerificationRequired>, String> {
-    let client = hub::account_client()?;
+    let client = login_hub_client()?;
     hub_verification(&client)
 }
 

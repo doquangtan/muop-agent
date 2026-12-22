@@ -28,6 +28,10 @@ extension AgentStatusUi on AgentStatus {
         return Icons.check_circle_rounded;
       case AgentStatus.interrupted:
         return Icons.warning_amber_rounded;
+      case AgentStatus.cancelled:
+        return Icons.stop_circle_outlined;
+      case AgentStatus.blocked:
+        return Icons.block_rounded;
       case AgentStatus.error:
         return Icons.error_rounded;
       case AgentStatus.idle:

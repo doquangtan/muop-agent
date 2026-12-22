@@ -94,6 +94,17 @@ class _ChatTurnGroup {
     return extractLatestChecklistSteps(agentSteps);
   }
 
+  /// Tổng input token của các bước AI trong lượt này.
+  int get totalInputTokens =>
+      agentSteps.fold<int>(0, (sum, s) => sum + s.inputTokens);
+
+  /// Tổng output token của các bước AI trong lượt này.
+  int get totalOutputTokens =>
+      agentSteps.fold<int>(0, (sum, s) => sum + s.outputTokens);
+
+  /// Tổng cache read token của các bước AI trong lượt này.
+  int get totalCacheTokens =>
+      agentSteps.fold<int>(0, (sum, s) => sum + s.cacheReadTokens);
 }
 
 enum _ChatBlockKind {

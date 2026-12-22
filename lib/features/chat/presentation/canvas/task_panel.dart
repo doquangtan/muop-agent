@@ -37,8 +37,31 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
     }
 
     final groupedSessionFiles = _cachedGroupedSessionFiles;
-    final totalAdded = _cachedTotalAdded;
-    final totalRemoved = _cachedTotalRemoved;
+    final gitStatus = widget.gitStatus;
+    final useGitChanges =
+        gitStatus != null && gitStatus.ok && gitStatus.isRepo;
+    final changedFilesCount = useGitChanges
+        ? gitStatus.changes.length
+        : groupedSessionFiles.length;
+    final totalAdded = useGitChanges
+        ? gitStatus.totalAddedLines
+        : _cachedTotalAdded;
+    final totalRemoved = useGitChanges
+        ? gitStatus.totalRemovedLines
+        : _cachedTotalRemoved;
+
+    final int projectInputTokens = widget.projectTotalInputTokens > 0
+        ? widget.projectTotalInputTokens
+        : ((widget.selectedProject?.totalInputTokens ?? 0) > 0
+              ? widget.selectedProject!.totalInputTokens
+              : (session?.totalInputTokens ?? 0));
+    final int projectOutputTokens = widget.projectTotalOutputTokens > 0
+        ? widget.projectTotalOutputTokens
+        : ((widget.selectedProject?.totalOutputTokens ?? 0) > 0
+              ? widget.selectedProject!.totalOutputTokens
+              : (session?.totalOutputTokens ?? 0));
+    final bool hasProjectTokens =
+        projectInputTokens > 0 || projectOutputTokens > 0;
 
     final runningSubagents =
         (!widget.isNewConversationMode &&
@@ -47,6 +70,8 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
         ? session.subagentLanes
               .where(
                 (lane) =>
+                    lane.spawned &&
+                    lane.id != 'Coordinator' &&
                     lane.name != 'Coordinator' &&
                     lane.status == AgentStatus.running,
               )
@@ -57,16 +82,17 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
     final int activeTaskCount =
         (isCoordinatorRunning ? 1 : 0) + runningSubagents.length;
 
-    // Khi không có tác vụ nào đang chạy và không có file changed:
+    // Khi không có tác vụ đang chạy, không có file thay đổi, không có tệp tải về và chưa có token dự án:
     // Ẩn hoàn toàn panel tasks running
     if (activeTaskCount == 0 &&
-        groupedSessionFiles.isEmpty &&
-        lastDownloaded == null) {
+        changedFilesCount == 0 &&
+        lastDownloaded == null &&
+        !hasProjectTokens) {
       return const SizedBox.shrink();
     }
 
-    // Khi không có task nào đang chạy nhưng có file đã thay đổi:
-    // Hiển thị thanh ghim kiểu Pinned Message (có vạch nhấn bên trái, gọn 1 dòng)
+    // Khi không có task nào đang chạy nhưng có file thay đổi / token dự án / tệp tải xuống:
+    // Hiển thị thanh ghim kiểu Pinned Message (có vạch nhấn bên trái, gọn và không tràn trên mobile)
     if (activeTaskCount == 0) {
       return LiquidGlassPill(
         cornerRadius: 16,
@@ -79,50 +105,73 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
                 width: 2.5,
                 height: 22,
                 decoration: BoxDecoration(
-                  color: context.status.success,
+                  color: changedFilesCount > 0
+                      ? context.status.success
+                      : colorScheme.primary,
                   borderRadius: BorderRadius.circular(2),
                 ),
               ),
               const SizedBox(width: 9),
               Expanded(
-                child: Row(
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    Flexible(
-                      child: Text(
-                        groupedSessionFiles.isNotEmpty
-                            ? '${groupedSessionFiles.length} tệp đã cập nhật'
-                            : 'Tệp vừa tải xuống',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: textTheme.bodySmall?.copyWith(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                          color: colorScheme.onSurface,
-                        ),
+                    Text(
+                      changedFilesCount > 0
+                          ? '$changedFilesCount tệp đã cập nhật'
+                          : (lastDownloaded != null &&
+                                    lastDownloaded.trim().isNotEmpty
+                                ? 'Tệp vừa tải xuống'
+                                : (useGitChanges
+                                      ? 'Git sạch'
+                                      : 'Token toàn dự án')),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: textTheme.bodySmall?.copyWith(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: colorScheme.onSurface,
                       ),
                     ),
-                    if (totalAdded > 0 || totalRemoved > 0) ...[
-                      const SizedBox(width: 8),
-                      Text(
-                        '+$totalAdded',
-                        style: TextStyle(
-                          fontFamily: 'monospace',
-                          fontSize: 10.5,
-                          fontWeight: FontWeight.w700,
-                          color: context.status.success,
-                        ),
+                    if (totalAdded > 0 || totalRemoved > 0)
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            '+$totalAdded',
+                            style: TextStyle(
+                              fontFamily: 'monospace',
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w700,
+                              color: context.status.success,
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            '-$totalRemoved',
+                            style: TextStyle(
+                              fontFamily: 'monospace',
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w700,
+                              color: context.scheme.error,
+                            ),
+                          ),
+                        ],
                       ),
-                      const SizedBox(width: 4),
-                      Text(
-                        '-$totalRemoved',
-                        style: TextStyle(
-                          fontFamily: 'monospace',
-                          fontSize: 10.5,
-                          fontWeight: FontWeight.w700,
-                          color: context.scheme.error,
+                    if (hasProjectTokens)
+                      TokenPairChips(
+                        key: const Key('task-banner-project-tokens'),
+                        inputKey: const Key('task-banner-project-input-token'),
+                        outputKey: const Key(
+                          'task-banner-project-output-token',
                         ),
+                        inputTokens: projectInputTokens,
+                        outputTokens: projectOutputTokens,
+                        tooltipPrefix: 'Toàn dự án',
+                        compact: true,
                       ),
-                    ],
                   ],
                 ),
               ),
@@ -152,7 +201,7 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
                   ),
                 ),
               ],
-              if (groupedSessionFiles.isNotEmpty) ...[
+              if (changedFilesCount > 0 || useGitChanges) ...[
                 const SizedBox(width: 6),
                 InkWell(
                   borderRadius: BorderRadius.circular(8),
@@ -167,7 +216,7 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
                       borderRadius: BorderRadius.circular(8),
                     ),
                     child: Text(
-                      'Review',
+                      changedFilesCount > 0 ? 'Review' : 'Changes',
                       style: TextStyle(
                         fontSize: 11,
                         fontWeight: FontWeight.w700,
@@ -408,16 +457,37 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
                     ),
                   ),
                   const SizedBox(width: 8),
-                  Flexible(
-                    child: Text(
-                      taskTitle,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: textTheme.bodySmall?.copyWith(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                        color: colorScheme.onSurface,
-                      ),
+                  Expanded(
+                    child: Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text(
+                          taskTitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: textTheme.bodySmall?.copyWith(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            color: colorScheme.onSurface,
+                          ),
+                        ),
+                        if (hasProjectTokens)
+                          TokenPairChips(
+                            key: const Key('task-banner-project-tokens'),
+                            inputKey: const Key(
+                              'task-banner-project-input-token',
+                            ),
+                            outputKey: const Key(
+                              'task-banner-project-output-token',
+                            ),
+                            inputTokens: projectInputTokens,
+                            outputTokens: projectOutputTokens,
+                            tooltipPrefix: 'Toàn dự án',
+                            compact: true,
+                          ),
+                      ],
                     ),
                   ),
                   const SizedBox(width: 6),
@@ -464,8 +534,8 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
                     ),
                     const SizedBox(width: 6),
                   ],
-                  // Nút Files Changed (nếu có)
-                  if (groupedSessionFiles.isNotEmpty) ...[
+                  // Nút Files Changed (lấy từ Git Changes thật nếu là git repo)
+                  if (changedFilesCount > 0) ...[
                     InkWell(
                       borderRadius: BorderRadius.circular(6),
                       onTap: widget.onOpenChangesTab,
@@ -492,8 +562,8 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
                             const SizedBox(width: 3),
                             Text(
                               isMobile
-                                  ? '${groupedSessionFiles.length}'
-                                  : '${groupedSessionFiles.length} tệp',
+                                  ? '$changedFilesCount'
+                                  : '$changedFilesCount tệp',
                               style: textTheme.labelSmall?.copyWith(
                                 fontSize: 9.5,
                                 fontWeight: FontWeight.w700,
@@ -501,7 +571,7 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
                               ),
                             ),
                             if (totalAdded > 0 || totalRemoved > 0) ...[
-                              const SizedBox(width: 2),
+                              const SizedBox(width: 3),
                               Text(
                                 '+$totalAdded',
                                 style: textTheme.labelSmall?.copyWith(
@@ -511,6 +581,18 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
                                   color: context.status.success,
                                 ),
                               ),
+                              if (totalRemoved > 0) ...[
+                                const SizedBox(width: 2),
+                                Text(
+                                  '-$totalRemoved',
+                                  style: textTheme.labelSmall?.copyWith(
+                                    fontFamily: 'monospace',
+                                    fontSize: 8.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: context.scheme.error,
+                                  ),
+                                ),
+                              ],
                             ],
                           ],
                         ),
@@ -758,91 +840,150 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
               ],
             ),
 
-          // [Subagent Running Rows] CHỈ hiện Agent nào ĐANG CHẠY: bấm vào để xem chi tiết bên trong
+          // [Subagent Running Rows] CHỈ hiện Agent nào ĐANG CHẠY: bấm vào để xem chi tiết thống nhất
           for (final lane in runningSubagents) ...[
-            InkWell(
-              borderRadius: BorderRadius.circular(8),
-              onTap: () => _showRunningAgentDetailModal(context, lane),
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(14, 4, 14, 7),
-                child: Row(
-                  children: [
-                    SizedBox(
-                      width: 14,
-                      height: 14,
-                      child: ThrottledSpinner(
-                        strokeWidth: 1.8,
-                        color: context.status.warning,
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Row(
+            Builder(
+              builder: (context) {
+                final modelInfo = parseSubagentModelInfo(
+                  rawModel: lane.assignedModel,
+                  explicitEffort: lane.reasoningEffort,
+                  fallbackProvider: lane.memberSource,
+                );
+                return InkWell(
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: () => _showRunningAgentDetailModal(context, lane),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 4, 14, 7),
+                    child: Row(
+                      children: [
+                        SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: ThrottledSpinner(
+                            strokeWidth: 1.8,
+                            color: context.status.warning,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
                             children: [
-                              Flexible(
-                                child: Text(
-                                  lane.name,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: textTheme.labelSmall?.copyWith(
-                                    fontWeight: FontWeight.w700,
-                                    color: context.status.warning,
-                                  ),
-                                ),
-                              ),
-                              if (lane.targetRepo.isNotEmpty) ...[
-                                const SizedBox(width: 6),
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 5,
-                                    vertical: 1,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: colorScheme.surfaceContainer,
-                                    borderRadius: BorderRadius.circular(4),
-                                  ),
-                                  child: Text(
-                                    lane.targetRepo.split('/').last,
-                                    style: TextStyle(
-                                      fontFamily: 'monospace',
-                                      fontSize: 9.5,
-                                      color: colorScheme.onSurfaceVariant,
+                              Wrap(
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                spacing: 6,
+                                runSpacing: 2,
+                                children: [
+                                  Text(
+                                    lane.name,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: textTheme.labelSmall?.copyWith(
+                                      fontWeight: FontWeight.w700,
+                                      color: context.status.warning,
                                     ),
                                   ),
+                                  if (modelInfo.hasModel)
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 5,
+                                        vertical: 1,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: colorScheme.primary.withAlpha(24),
+                                        borderRadius: BorderRadius.circular(4),
+                                      ),
+                                      child: Text(
+                                        modelInfo.hasEffort
+                                            ? '${modelInfo.displayModel} · ${modelInfo.effortKey}'
+                                            : modelInfo.displayModel,
+                                        style: TextStyle(
+                                          fontSize: 9.5,
+                                          fontWeight: FontWeight.w600,
+                                          color: colorScheme.primary,
+                                        ),
+                                      ),
+                                    ),
+                                  if (lane.currentToolName.isNotEmpty)
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 5,
+                                        vertical: 1,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: colorScheme.tertiary
+                                            .withAlpha(26),
+                                        borderRadius: BorderRadius.circular(4),
+                                      ),
+                                      child: Text(
+                                        lane.currentToolName,
+                                        style: TextStyle(
+                                          fontFamily: 'monospace',
+                                          fontSize: 9.5,
+                                          fontWeight: FontWeight.w700,
+                                          color: colorScheme.tertiary,
+                                        ),
+                                      ),
+                                    ),
+                                  if (lane.totalTokens > 0)
+                                    Text(
+                                      '${formatCompactTokens(lane.totalTokens)} tok',
+                                      style: TextStyle(
+                                        fontFamily: 'monospace',
+                                        fontSize: 9.5,
+                                        color: colorScheme.onSurfaceVariant,
+                                      ),
+                                    ),
+                                  if (lane.targetRepo.isNotEmpty)
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 5,
+                                        vertical: 1,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: colorScheme.surfaceContainer,
+                                        borderRadius: BorderRadius.circular(4),
+                                      ),
+                                      child: Text(
+                                        lane.targetRepo.split('/').last,
+                                        style: TextStyle(
+                                          fontFamily: 'monospace',
+                                          fontSize: 9.5,
+                                          color: colorScheme.onSurfaceVariant,
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                lane.currentActionText.isNotEmpty
+                                    ? lane.currentActionText
+                                    : (lane.role.isNotEmpty
+                                          ? lane.role
+                                          : 'Đang xử lý tác vụ…'),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: colorScheme.onSurface.withAlpha(200),
                                 ),
-                              ],
+                              ),
                             ],
                           ),
-                          const SizedBox(height: 2),
-                          Text(
-                            lane.currentActionText.isNotEmpty
-                                ? lane.currentActionText
-                                : (lane.role.isNotEmpty
-                                      ? lane.role
-                                      : 'Đang xử lý tác vụ...'),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: colorScheme.onSurface.withAlpha(200),
-                            ),
-                          ),
-                        ],
-                      ),
+                        ),
+                        const SizedBox(width: 6),
+                        Icon(
+                          Icons.chevron_right_rounded,
+                          size: 16,
+                          color: colorScheme.onSurfaceVariant.withAlpha(140),
+                        ),
+                      ],
                     ),
-                    const SizedBox(width: 6),
-                    Icon(
-                      Icons.chevron_right_rounded,
-                      size: 16,
-                      color: colorScheme.onSurfaceVariant.withAlpha(140),
-                    ),
-                  ],
-                ),
-              ),
+                  ),
+                );
+              },
             ),
           ],
 

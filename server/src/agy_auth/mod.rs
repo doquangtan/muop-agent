@@ -73,6 +73,9 @@ enum Outcome {
 /// Gắn Socket.IO để phát event. Gọi một lần khi khởi tạo socket.
 pub fn init(io: SocketIo) {
     let _ = IO.set(io);
+    if crate::infra::isolation::is_isolated() {
+        return;
+    }
     crate::agy_account::start();
     // TUI của lần chạy trước (server đã thoát) còn sót thì tắt đi
     host::cleanup_stale();

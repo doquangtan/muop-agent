@@ -330,31 +330,32 @@ void main() {
   });
 
   testWidgets(
-    'xóa tất cả: phải gõ XÓA; đang xóa thì khóa các nút, xong thì đối soát',
+    'xóa tất cả: phải gõ CONFIRM; đang xóa thì khóa các nút, xong thì đối soát',
     (tester) async {
       final repo = FakeTrashRepository(sample())..gate = Completer<void>();
       await pump(tester, repo);
       await tester.tap(find.byKey(const ValueKey('purge-all-button')));
       await tester.pump();
+      expect(find.text('Gõ CONFIRM để xác nhận'), findsOneWidget);
 
       FilledButton confirm() => tester.widget<FilledButton>(
         find.byKey(const Key('trash-confirm-purge-all')),
       );
-      expect(confirm().onPressed, isNull);
-      await tester.enterText(
-        find.byKey(const Key('trash-confirm-purge-all-field')),
-        'xóa',
+      final confirmationField = find.byKey(
+        const Key('trash-confirm-purge-all-field'),
       );
+      expect(confirm().onPressed, isNull);
+      await tester.enterText(confirmationField, 'XÓA');
+      await tester.pump();
+      expect(confirm().onPressed, isNull);
+      await tester.enterText(confirmationField, 'confirm');
       await tester.pump();
       expect(
         confirm().onPressed,
         isNull,
         reason: 'gõ chữ thường thì chưa cho xóa',
       );
-      await tester.enterText(
-        find.byKey(const Key('trash-confirm-purge-all-field')),
-        'XÓA',
-      );
+      await tester.enterText(confirmationField, 'CONFIRM');
       await tester.pump();
       expect(confirm().onPressed, isNotNull);
 
@@ -402,7 +403,7 @@ void main() {
     await tester.pump();
     await tester.enterText(
       find.byKey(const Key('trash-confirm-purge-all-field')),
-      'XÓA',
+      'CONFIRM',
     );
     await tester.pump();
     await tester.tap(find.byKey(const Key('trash-confirm-purge-all')));

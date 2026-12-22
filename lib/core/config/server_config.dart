@@ -17,8 +17,10 @@ String get defaultHostAddress {
 }
 
 /// Danh sách model ban đầu trước khi có metadata đầu tiên. Model Claude cố định;
-/// model Antigravity (`agy:`) lấy động từ server (`agy models`).
+/// model Antigravity (`agy:`) lấy động từ server (`agy models`);
+/// model OpenAI Codex (`codex:`) chỉ xuất hiện trong metadata sau khi đã đăng nhập.
 /// - `claude-cli:<model-id>` → Claude Code CLI (`claude --model <model-id>`, ID đầy đủ có version)
+/// - `codex:<model-id>[-<effort>]` → OpenAI Codex (`codex app-server`)
 const List<String> defaultModels = [
   'claude-cli:claude-sonnet-5-5',
   'claude-cli:claude-opus-5-5',

@@ -1,8 +1,8 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
-/// Thời gian giữ dữ liệu usage lấy từ endpoint OAuth trước khi gọi lại
-pub(super) const LIMITS_CACHE_TTL: Duration = Duration::from_secs(60);
+/// Chu kỳ lấy usage từ CLI khi không có lượt chat nào kích hoạt. Chỉ watcher nền (`scanner::quota_refresh`) đọc hằng này.
+pub(super) const USAGE_REFRESH_EVERY: Duration = Duration::from_secs(300);
 /// Sau lỗi khi lấy usage từ CLI (không chạy được, định dạng lạ...), chờ trước khi thử lại
 pub(super) const USAGE_ERROR_BACKOFF: Duration = Duration::from_secs(60);
 /// Khoá `app_settings` lưu trạng thái usage (cửa sổ đã biết, backoff, lỗi gần nhất) để sống qua khởi động lại
@@ -78,14 +78,6 @@ fn persist(s: &LimitsState) {
     };
     if let Ok(raw) = serde_json::to_string(&saved) {
         crate::infra::store::set_app_setting(USAGE_STATE_KEY, &raw);
-    }
-}
-
-/// Xoá TTL của usage để lần lấy kế tiếp gọi lại API (dùng sau mỗi lượt chat Claude).
-/// Không xoá backoff: lượt chat không làm endpoint usage hết bị giới hạn.
-pub fn invalidate_limits_cache() {
-    if let Ok(mut s) = limits_state().lock() {
-        s.usage_fetched_at = None;
     }
 }
 
@@ -299,20 +291,35 @@ pub fn windows_from_usage(usage: &Value, now_ms: i64) -> Vec<LimitWindow> {
     out
 }
 
-/// Lấy usage từ CLI nếu đã đến lúc: không trong TTL, không trong backoff. Backoff nằm trong DB nên còn hiệu lực
-/// sau khi server khởi động lại. Không giữ lock khi chạy CLI.
-pub(super) fn refresh_usage_if_due() {
-    let now = Instant::now();
+/// Đã đến lúc lấy usage từ CLI chưa: chưa lấy lần nào, hoặc đã qua `USAGE_REFRESH_EVERY`, và không trong backoff.
+/// Chỉ watcher nền dùng hàm này. Đường đọc quota không bao giờ chạy CLI.
+pub fn usage_refresh_due() -> bool {
+    let Ok(s) = limits_state().lock() else {
+        return false;
+    };
+    if chrono::Utc::now().timestamp_millis() < s.backoff_until_ms {
+        return false;
+    }
+    !s.usage_fetched_at
+        .is_some_and(|t| t.elapsed() < USAGE_REFRESH_EVERY)
+}
+
+/// Lấy usage từ CLI ngay rồi ghi state và DB (lượt chat gọi khi bắt đầu/kết thúc; watcher gọi khi đến hạn).
+/// Không kiểm tra chu kỳ. Vẫn tôn trọng backoff (DB, còn hiệu lực sau restart) và bỏ qua khi chưa đăng nhập.
+/// Không giữ lock khi chạy CLI.
+pub fn refresh_usage_now() {
+    if !claude_account().0 {
+        // Chưa đăng nhập: đánh dấu đã thử để watcher không hỏi `claude auth status` mỗi nhịp
+        if let Ok(mut s) = limits_state().lock() {
+            s.usage_fetched_at = Some(Instant::now());
+        }
+        return;
+    }
     {
         let Ok(s) = limits_state().lock() else {
             return;
         };
         if chrono::Utc::now().timestamp_millis() < s.backoff_until_ms {
-            return;
-        }
-        if s.usage_fetched_at
-            .is_some_and(|t| now.duration_since(t) < LIMITS_CACHE_TTL)
-        {
             return;
         }
     }
@@ -418,34 +425,18 @@ pub fn build_limit_group(
 /// Claude Code CLI đã đăng nhập chưa, và gói (ví dụ "pro") từ `~/.claude/.credentials.json`
 pub fn claude_account() -> (bool, String) {
     // Hỏi `claude auth status --json` (native, đúng cả trên macOS: token nằm trong Keychain, không có file
-    // credentials). Cache ngắn để mở màn Tài khoản không chạy CLI mỗi lần.
-    static CACHE: Mutex<Option<(Instant, (bool, String))>> = Mutex::new(None);
-    const TTL: Duration = Duration::from_secs(10);
-    if let Ok(guard) = CACHE.lock() {
-        if let Some((at, value)) = guard.as_ref() {
-            if at.elapsed() < TTL {
-                return value.clone();
-            }
-        }
-    }
-    let value = match crate::claude_auth::cli_auth_status() {
+    // credentials), qua cache chung của `claude_auth` để không spawn CLI mỗi lần.
+    match crate::claude_auth::cli_auth_status() {
         Ok(info) if info.logged_in => (true, info.subscription_type),
         _ => (false, String::new()),
-    };
-    if let Ok(mut guard) = CACHE.lock() {
-        *guard = Some((Instant::now(), value.clone()));
     }
-    value
 }
 
 /// Limit Claude Code CLI dưới dạng `ModelQuotaGroup` để dùng chung luồng quota với Antigravity.
-/// Dữ liệu gộp từ hai nguồn: sự kiện `rate_limit_event` của các lượt chat và `get_usage` của CLI
-/// (gọi tối đa mỗi `LIMITS_CACHE_TTL`). Trả về `None` khi chưa đăng nhập và chưa có cửa sổ nào đã lưu.
+/// Dữ liệu gộp từ hai nguồn đã lưu: sự kiện `rate_limit_event` của các lượt chat và `get_usage` của CLI
+/// (ghi bởi `refresh_usage_now`). Chỉ đọc state, không chạy CLI. Trả về `None` khi chưa đăng nhập và chưa có cửa sổ nào đã lưu.
 pub fn fetch_limit_group() -> Option<ModelQuotaGroup> {
     let (logged_in, plan) = claude_account();
-    if logged_in {
-        refresh_usage_if_due();
-    }
     let (windows, last_error) = match limits_state().lock() {
         Ok(s) => (s.windows.clone(), s.last_error.clone()),
         Err(_) => (Vec::new(), String::new()),

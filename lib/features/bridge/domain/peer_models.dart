@@ -53,6 +53,7 @@ List<String> modelsForConversation({
 /// Provider (`claude-cli` hoặc `agy`) của một model. Model máy phụ xét theo id gốc trên máy đó.
 String providerOfModel(String id) {
   final raw = remoteModelId(id).trim();
+  if (raw.startsWith('codex:')) return 'codex';
   if (raw.startsWith('claude-cli:') ||
       raw == 'sonnet' ||
       raw == 'opus' ||

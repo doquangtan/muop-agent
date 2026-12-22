@@ -1,7 +1,15 @@
 use super::*;
 
 pub fn discover_projects(sessions: &[ConversationSession]) -> Vec<ProjectWorkspace> {
-    let mut project_map: HashMap<String, (String, usize, usize, Option<String>)> = HashMap::new();
+    struct ProjectAgg {
+        path: String,
+        session_count: usize,
+        running_count: usize,
+        last_active_at: Option<String>,
+        total_input_tokens: u64,
+        total_output_tokens: u64,
+    }
+    let mut project_map: HashMap<String, ProjectAgg> = HashMap::new();
 
     // Chưa khởi tạo (hoặc chưa chọn thư mục project) thì không quét project nào
     let hidden_projects = crate::infra::store::hidden_project_names();
@@ -13,7 +21,14 @@ pub fn discover_projects(sessions: &[ConversationSession]) -> Vec<ProjectWorkspa
                     if !name.starts_with('.') && !hidden_projects.contains(name) {
                         project_map.insert(
                             name.to_string(),
-                            (path.to_string_lossy().to_string(), 0, 0, None),
+                            ProjectAgg {
+                                path: path.to_string_lossy().to_string(),
+                                session_count: 0,
+                                running_count: 0,
+                                last_active_at: None,
+                                total_input_tokens: 0,
+                                total_output_tokens: 0,
+                            },
                         );
                     }
                 }
@@ -24,45 +39,74 @@ pub fn discover_projects(sessions: &[ConversationSession]) -> Vec<ProjectWorkspa
     for s in sessions {
         let entry = project_map
             .entry(s.project_name.clone())
-            .or_insert_with(|| (s.project_path.clone(), 0, 0, None));
-        entry.1 += 1;
+            .or_insert_with(|| ProjectAgg {
+                path: s.project_path.clone(),
+                session_count: 0,
+                running_count: 0,
+                last_active_at: None,
+                total_input_tokens: 0,
+                total_output_tokens: 0,
+            });
+        entry.session_count += 1;
         if s.status == "running" {
-            entry.2 += 1;
+            entry.running_count += 1;
         }
+        let sub_in: u64 = s
+            .subagent_lanes
+            .iter()
+            .filter(|l| l.spawned && l.id != "Coordinator")
+            .map(|l| l.total_input_tokens)
+            .sum();
+        let sub_out: u64 = s
+            .subagent_lanes
+            .iter()
+            .filter(|l| l.spawned && l.id != "Coordinator")
+            .map(|l| l.total_output_tokens)
+            .sum();
+        entry.total_input_tokens = entry
+            .total_input_tokens
+            .saturating_add(s.total_input_tokens)
+            .saturating_add(sub_in);
+        entry.total_output_tokens = entry
+            .total_output_tokens
+            .saturating_add(s.total_output_tokens)
+            .saturating_add(sub_out);
         let update_str = s.updated_at.clone();
-        match &entry.3 {
+        match &entry.last_active_at {
             Some(prev) => {
                 if update_str > *prev {
-                    entry.3 = Some(update_str);
+                    entry.last_active_at = Some(update_str);
                 }
             }
-            None => entry.3 = Some(update_str),
+            None => entry.last_active_at = Some(update_str),
         }
     }
 
     let pinned_projects = crate::infra::store::pinned_project_names();
     let mut list: Vec<ProjectWorkspace> = project_map
         .into_iter()
-        .map(|(name, (path, count, running, last_active))| {
-            let git_sync_status = check_git_sync_status(&path);
+        .map(|(name, agg)| {
+            let git_sync_status = check_git_sync_status(&agg.path);
             let (custom_agents, available_agents) =
-                scan_project_agents_and_skills(Path::new(&path));
-            let is_mount = crate::fsmount::is_mount_path(&path);
-            let mount_live = is_mount && crate::fsmount::is_alive(Path::new(&path));
+                scan_project_agents_and_skills(Path::new(&agg.path));
+            let is_mount = crate::fsmount::is_mount_path(&agg.path);
+            let mount_live = is_mount && crate::fsmount::is_alive(Path::new(&agg.path));
             let pinned = pinned_projects.contains(&name);
             ProjectWorkspace {
                 id: name.clone(),
                 name,
-                path,
-                session_count: count,
-                running_count: running,
-                last_active_at: last_active,
+                path: agg.path,
+                session_count: agg.session_count,
+                running_count: agg.running_count,
+                last_active_at: agg.last_active_at,
                 git_sync_status,
                 custom_agents,
                 available_agents,
                 is_mount,
                 mount_live,
                 pinned,
+                total_input_tokens: agg.total_input_tokens,
+                total_output_tokens: agg.total_output_tokens,
             }
         })
         .collect();
@@ -181,6 +225,8 @@ pub fn create_new_project(
         is_mount: false,
         mount_live: false,
         pinned: false,
+        total_input_tokens: 0,
+        total_output_tokens: 0,
     })
 }
 

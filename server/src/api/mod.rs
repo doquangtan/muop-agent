@@ -3,6 +3,7 @@ pub mod bridge;
 pub mod chat;
 pub mod claude;
 pub mod claude_auth;
+pub mod codex;
 pub mod delegation;
 pub mod deletion;
 pub mod docker;
@@ -70,6 +71,28 @@ pub fn router() -> Router<AppState> {
         .route("/api/quota", get(quota::handle_quota_all))
         .route("/api/quota/agy", get(quota::handle_quota_agy))
         .route("/api/quota/claude", get(quota::handle_quota_claude))
+        .route("/api/quota/codex", get(quota::handle_quota_codex))
+        .route(
+            "/api/codex/auth/status",
+            get(codex::handle_codex_auth_status),
+        )
+        .route(
+            "/api/codex/auth/login/start",
+            post(codex::handle_codex_login_start),
+        )
+        .route(
+            "/api/codex/auth/login/cancel",
+            post(codex::handle_codex_login_cancel),
+        )
+        .route(
+            "/api/codex/auth/start",
+            post(codex::handle_codex_login_start),
+        )
+        .route(
+            "/api/codex/auth/cancel",
+            post(codex::handle_codex_login_cancel),
+        )
+        .route("/api/codex/auth/logout", post(codex::handle_codex_logout))
         .route("/api/session", get(sessions::handle_session_detail))
         .route("/api/session/detail", get(sessions::handle_session_detail))
         .route("/api/session/steps", get(sessions::handle_session_steps))
@@ -221,6 +244,11 @@ pub fn router() -> Router<AppState> {
         .route("/api/delegation/status", get(delegation::handle_status))
         .route("/api/delegation/wait", get(delegation::handle_wait))
         .route("/api/delegation/list", get(delegation::handle_list))
+        .route(
+            "/api/subagent/detail",
+            get(delegation::handle_subagent_detail),
+        )
+        .route("/api/delegation/events", get(delegation::handle_events))
         .route("/api/delegation/cancel", post(delegation::handle_cancel))
         .route(
             "/api/delegation/plan",
@@ -237,6 +265,18 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/delegation/plan/task-model",
             put(delegation::handle_plan_task_model),
+        )
+        .route(
+            "/api/delegation/plan/add-task",
+            post(delegation::handle_plan_add_task),
+        )
+        .route(
+            "/api/delegation/task/skip",
+            post(delegation::handle_task_skip),
+        )
+        .route(
+            "/api/delegation/plan/verify-report",
+            post(delegation::handle_plan_verify_report),
         )
         .route(
             "/api/lsp/settings",
@@ -370,7 +410,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/mcp/tools", get(mcp::handle_mcp_tools))
         .route("/api/git/push", post(git::handle_git_push))
         .route("/api/git/history", get(git::handle_git_history))
-        .route("/api/git/commit", get(git::handle_git_commit))
+        .route(
+            "/api/git/commit",
+            get(git::handle_git_commit).post(git::handle_git_commit_create),
+        )
         .route(
             "/api/git/status",
             get(crate::git::status::handle_git_status),

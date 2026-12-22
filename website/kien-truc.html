@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kiến trúc — Mướp Agents</title>
+  <meta name="description" content="Kiến trúc Mướp Agents: máy chủ Rust, ứng dụng Flutter, Socket.IO và cách dữ liệu được đọc từ máy của bạn.">
+  <meta property="og:title" content="Kiến trúc — Mướp Agents">
+  <meta property="og:description" content="Kiến trúc Mướp Agents: máy chủ Rust, ứng dụng Flutter, Socket.IO và cách dữ liệu được đọc từ máy của bạn.">
+  <meta property="og:image" content="assets/img/dashboard.png">
+  <link rel="icon" type="image/png" href="assets/img/favicon.png">
+  <link rel="stylesheet" href="assets/css/style.css?v=6">
+</head>
+<body>
+
+<header class="site-header">
+  <nav class="wrap nav">
+    <a class="brand" href="index.html">
+      <img class="brand-logo" src="assets/img/logo-96.png" alt="" width="36" height="36">
+      <span>Mướp Agents</span>
+    </a>
+    <button class="nav-toggle" id="navToggle" aria-label="Mở menu">☰</button>
+    <div class="nav-links" id="navLinks">
+      <a href="tinh-nang.html">Tính năng</a>
+      <a href="index.html#pm-mode">PM Mode</a>
+      <a href="dich-vu-proxy.html">Dịch vụ proxy</a>
+      <a href="tai-ve.html">Tải về</a>
+      <a href="cai-dat.html">Cài đặt</a>
+      <a href="https://github.com/doquangtan/muop-agent" target="_blank" rel="noopener noreferrer">GitHub</a>
+      <a href="api.html" class="btn btn-ghost btn-small">Tài liệu API</a>
+    </div>
+  </nav>
+</header>
+
+<main>
+
+<!-- ============ KIẾN TRÚC ============ -->
+<section class="section" id="kien-truc">
+  <div class="wrap">
+    <div class="section-head">
+      <span class="eyebrow">Kiến trúc</span>
+      <h2>Client mỏng, server làm việc nặng</h2>
+      <p class="lead">Ứng dụng không đọc file hay chạy tiến trình trên máy server. Mọi dữ liệu đi qua server qua REST và Socket.IO trên cổng <code>8787</code>.</p>
+    </div>
+
+    <div class="arch">
+      <div class="arch-col">
+        <div class="arch-box">
+          <h4>Client (Flutter)</h4>
+          <p>Giao diện thuần túy cho Linux Desktop và Android. Không có mã truy cập hệ thống file.</p>
+          <ul>
+            <li>Socket.IO v4 (WebSocket)</li>
+            <li>REST cho tải lịch sử, upload, quản lý</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="arch-link"><span class="line"></span><span class="arrow">⇄</span><span>Socket.IO<br>+ REST</span><span class="line"></span></div>
+
+      <div class="arch-col">
+        <div class="arch-box core">
+          <h4>Server (Rust · axum · socketioxide)</h4>
+          <p>Một tiến trình duy nhất, lắng nghe <code>0.0.0.0:8787</code>.</p>
+          <ul>
+            <li>Đọc transcript và SQLite của agent (chỉ đọc)</li>
+            <li>Chạy và dừng <code>claude</code> và <code>agy</code> theo từng lượt</li>
+            <li>Gửi lại lượt khi hết rate limit</li>
+            <li>Quản lý phiên SSH, Docker, LSP, hub agy</li>
+            <li>Lưu cấu hình trong SQLite WAL</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="arch-link"><span class="line"></span><span class="arrow">→</span><span>tiến trình<br>và socket</span><span class="line"></span></div>
+
+      <div class="arch-col">
+        <div class="arch-box">
+          <h4>Dịch vụ trên máy server</h4>
+          <ul>
+            <li><span class="tag">claude</span> Claude Code CLI</li>
+            <li><span class="tag">agy</span> Antigravity CLI</li>
+            <li><span class="tag">ssh</span> máy từ xa</li>
+            <li><span class="tag">docker</span> container</li>
+            <li><span class="tag">gopls</span> <span class="tag">dart</span> <span class="tag">rust-analyzer</span></li>
+            <li><span class="tag">:8788</span> bản web (màn hình, chat)</li>
+            <li><span class="tag">FUSE</span> mount project máy khác</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ BẢO MẬT ============ -->
+<section class="section">
+  <div class="wrap">
+    <div class="callout">
+      <div class="mark">!</div>
+      <div>
+        <p><strong>Chỉ dùng trong mạng LAN hoặc VPN tin cậy.</strong> Server hiện chưa có xác thực: ai truy cập được cổng <code>8787</code> đều có thể đọc, ghi file và chạy lệnh qua các API tương ứng (SSH, Docker, agent, file system).
+        Không mở cổng 8787 ra internet. Mật khẩu SSH và private key đang lưu dạng chưa mã hóa trong SQLite (quyền file <code>0600</code>).</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="wrap footer-grid">
+    <div>
+      <p class="foot-brand"><img src="assets/img/logo-96.png" alt="" width="28" height="28"><strong style="color:var(--text)">Mướp Agents</strong> · phiên bản ứng dụng 1.1.18 · server 1.0.0</p>
+      <p>Giao diện Flutter, server Rust. Dữ liệu đọc từ máy của bạn; không có dịch vụ đám mây trung gian.</p>
+    </div>
+    <div class="footer-links">
+      <a href="index.html">Trang chủ</a>
+      <a href="tinh-nang.html">Tính năng</a>
+      <a href="dich-vu-proxy.html">Dịch vụ proxy</a>
+      <a href="tai-ve.html">Tải về</a>
+      <a href="cai-dat.html">Cài đặt</a>
+      <a href="tu-xa.html">Dùng qua internet</a>
+      <a href="zalo-bot.html">Zalo Bot</a>
+      <a href="telegram-bot.html">Telegram Bot</a>
+      <a href="ung-ho.html">Ủng hộ</a>
+      <a href="api.html">Tài liệu API</a>
+      <a href="chinh-sach-bao-mat.html">Chính sách bảo mật</a>
+      <a href="https://github.com/doquangtan/muop-agent" target="_blank" rel="noopener noreferrer">GitHub</a>
+    </div>
+  </div>
+</footer>
+
+<div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Ảnh phóng to">
+  <button type="button" id="lightboxClose" aria-label="Đóng">✕</button>
+  <img id="lightboxImg" alt="">
+</div>
+
+<script src="assets/js/main.js?v=3"></script>
+</body>
+</html>

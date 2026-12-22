@@ -8,6 +8,7 @@ import 'package:muop_agent/features/agy_auth/domain/agy_auth_repository.dart';
 import 'package:muop_agent/features/agy_auth/presentation/accounts_screen.dart';
 import 'package:muop_agent/features/claude_auth/domain/claude_auth_entities.dart';
 import 'package:muop_agent/features/claude_auth/domain/claude_auth_repository.dart';
+import 'package:muop_agent/features/codex_auth/domain/codex_auth_entities.dart';
 import 'package:muop_agent/features/quota/domain/quota_entities.dart';
 import 'package:muop_agent/features/quota/domain/quota_repository.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
@@ -195,6 +196,7 @@ Future<void> _pump(
   WidgetTester tester,
   _FakeAgyAuthRepository repo, {
   bool claudeLoggedIn = false,
+  bool codexLoggedIn = false,
   QuotaRepository? quotaRepository,
   // Spinner đang quay không bao giờ "settle": màn có spinner dùng settle: false
   bool settle = true,
@@ -208,6 +210,7 @@ Future<void> _pump(
       home: AccountsScreen(
         repository: repo,
         claudeRepository: _FakeClaudeRepo(loggedIn: claudeLoggedIn),
+        codexRepository: _FakeCodexRepo(loggedIn: codexLoggedIn),
         quotaRepository: quotaRepository ?? _FakeQuotaRepo(),
       ),
     ),));
@@ -256,7 +259,10 @@ void main() {
 
     expect(find.text('Mở link'), findsOneWidget);
     expect(find.byType(SshTerminalPanel), findsNothing);
-    await tester.tap(find.text('Mở terminal (chỉ khi cần)'));
+    final openTermBtn = find.text('Mở terminal (chỉ khi cần)');
+    await tester.ensureVisible(openTermBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(openTermBtn);
     await tester.pumpAndSettle();
     expect(find.byType(SshTerminalPanel), findsOneWidget);
     // Mở terminal không làm mất link
@@ -593,6 +599,102 @@ void main() {
     expect(find.text('Đang tải…'), findsNothing);
     expect(find.text('42%'), findsOneWidget);
   });
+
+  testWidgets('desktop hiển thị 3 tài khoản (agy, Claude, Codex) dạng lưới 3 cột ngang hàng', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final repo = _FakeAgyAuthRepository(status: _in());
+    await _pump(tester, repo, claudeLoggedIn: true, codexLoggedIn: true);
+
+    expect(find.byKey(const Key('accounts-desktop-grid')), findsOneWidget);
+    expect(find.byKey(const Key('accounts-mobile-list')), findsNothing);
+    expect(find.text('Antigravity (agy)'), findsOneWidget);
+    expect(find.text('Claude Code CLI'), findsOneWidget);
+    expect(find.text('OpenAI Codex'), findsOneWidget);
+
+    final agyPos = tester.getTopLeft(find.byKey(const Key('account-card-agy')));
+    final claudePos = tester.getTopLeft(find.byKey(const Key('account-card-claude')));
+    final codexPos = tester.getTopLeft(find.byKey(const Key('account-card-codex')));
+    // 3 cột cùng hàng ngang (cùng y), từ trái sang phải
+    expect(agyPos.dy, claudePos.dy);
+    expect(claudePos.dy, codexPos.dy);
+    expect(agyPos.dx, lessThan(claudePos.dx));
+    expect(claudePos.dx, lessThan(codexPos.dx));
+  });
+
+  testWidgets('mobile hiển thị 3 tài khoản xếp dọc', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final repo = _FakeAgyAuthRepository(status: _in());
+    await _pump(tester, repo, claudeLoggedIn: true);
+
+    expect(find.byKey(const Key('accounts-mobile-list')), findsOneWidget);
+    expect(find.byKey(const Key('accounts-desktop-grid')), findsNothing);
+    expect(find.text('Antigravity (agy)'), findsOneWidget);
+    expect(find.text('Claude Code CLI'), findsOneWidget);
+    expect(find.text('OpenAI Codex'), findsOneWidget);
+  });
+}
+
+class _FakeCodexRepo implements CodexAuthRepository {
+  _FakeCodexRepo({this.loggedIn = false});
+
+  final bool loggedIn;
+
+  @override
+  Stream<CodexAuthState> get updates => const Stream.empty();
+
+  @override
+  Future<CodexAuthState?> fetchStatusRest(String serverAddress) async =>
+      CodexAuthState(
+        ok: true,
+        loggedIn: loggedIn,
+        email: loggedIn ? 'codex@example.com' : '',
+        planType: loggedIn ? 'plus' : '',
+        loginUrl: '',
+        error: '',
+        phase: loggedIn ? 'logged_in' : 'logged_out',
+      );
+
+  @override
+  Future<CodexAuthState> fetchStatus() async => CodexAuthState(
+    ok: true,
+    loggedIn: loggedIn,
+    loginUrl: '',
+    error: '',
+    phase: loggedIn ? 'logged_in' : 'logged_out',
+  );
+
+  @override
+  Future<CodexAuthState> startLogin() async => const CodexAuthState(
+    ok: true,
+    loggedIn: false,
+    loginUrl: '',
+    error: '',
+  );
+
+  @override
+  Future<CodexAuthState> cancelLogin() async => const CodexAuthState(
+    ok: true,
+    loggedIn: false,
+    loginUrl: '',
+    error: '',
+  );
+
+  @override
+  Future<CodexAuthState> logout() async => const CodexAuthState(
+    ok: true,
+    loggedIn: false,
+    loginUrl: '',
+    error: '',
+    phase: 'logged_out',
+  );
 }
 
 class _CallbackQuotaRepo implements QuotaRepository {

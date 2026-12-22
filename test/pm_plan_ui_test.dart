@@ -250,8 +250,9 @@ void main() {
 
     await tester.tap(find.byKey(const ValueKey('pm-plan-node-T1')));
     await tester.pumpAndSettle();
-    expect(find.text('Tiêu chí nghiệm thu'), findsOneWidget);
-    expect(find.text('✓ add(2,3) == 5'), findsOneWidget);
+    expect(find.byKey(const Key('subagent-detail-view')), findsOneWidget);
+    expect(find.textContaining('Tiêu chí nghiệm thu'), findsOneWidget);
+    expect(find.text('add(2,3) == 5'), findsOneWidget);
 
     await tester.tapAt(const Offset(10, 10));
     await tester.pumpAndSettle();
@@ -259,6 +260,74 @@ void main() {
     await tester.tap(find.byKey(const Key('pm-plan-map-approve')));
     await tester.pumpAndSettle();
     expect(repo.approvedPlanId, 'plan-1');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('PmPlanMapScreen cho phép zoom nhỏ dưới 0.3 và nút Vừa màn hình thu gọn full map', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(360, 640);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    // 10 wave (12 cột ~4168px) vượt xa giới hạn cũ minScale: 0.3 trên mobile 360px
+    final widePlan = PmPlan(
+      planId: 'plan-wide',
+      rootConversationId: 'conv-wide',
+      parentConversationId: 'conv-wide',
+      projectPath: '/tmp/pm-wide',
+      goal: 'Kế hoạch nhiều wave',
+      status: 'executing',
+      tasks: [
+        for (var w = 0; w < 10; w++)
+          PmPlanTask(
+            id: 'T${w + 1}',
+            title: 'Wave $w',
+            role: 'worker',
+            prompt: 'p',
+            status: 'planned',
+            assignedModel: 'agy:gemini-helium-high',
+            wave: w,
+            dependsOn: w == 0 ? const [] : ['T$w'],
+          ),
+      ],
+    );
+    final repo = _FakePlanRepo(widePlan);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildAppTheme(
+          seedColor: const Color(0xFF4C8DFF),
+          brightness: Brightness.dark,
+        ),
+        home: PmPlanMapScreen(
+          serverAddress: 'localhost:8787',
+          initialPlan: widePlan,
+          repository: repo,
+          planStream: const Stream<dynamic>.empty(),
+          childStream: const Stream<dynamic>.empty(),
+          eventStream: const Stream<dynamic>.empty(),
+          connectEvents: const Stream<void>.empty(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final viewer = tester.widget<InteractiveViewer>(
+      find.byKey(const Key('pm-plan-map-viewer')),
+    );
+    expect(viewer.minScale, lessThanOrEqualTo(0.05));
+    expect(viewer.boundaryMargin, const EdgeInsets.all(double.infinity));
+    final ctrl = viewer.transformationController!;
+    final initialScale = ctrl.value.getMaxScaleOnAxis();
+    expect(initialScale, lessThan(0.15));
+    expect(initialScale, greaterThanOrEqualTo(0.05));
+
+    // Đặt lại thủ công về 1.0 rồi bấm "Vừa màn hình" → tự thu nhỏ lại thấy full map
+    ctrl.value = Matrix4.identity();
+    expect(ctrl.value.getMaxScaleOnAxis(), closeTo(1.0, 0.001));
+    await tester.tap(find.byKey(const Key('pm-plan-map-fit')));
+    await tester.pumpAndSettle();
+    expect(ctrl.value.getMaxScaleOnAxis(), closeTo(initialScale, 0.001));
     expect(tester.takeException(), isNull);
   });
 }

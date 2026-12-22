@@ -7,6 +7,8 @@ pub struct SessionChangeTracker {
     pub sqlite_mtime: u64,
     /// Fingerprint (mtime, size) của các file session Claude Code CLI
     pub claude_fingerprints: HashMap<String, (u64, u64)>,
+    /// Fingerprint (mtime, size) của các rollout Codex, theo session id
+    pub codex_fingerprints: HashMap<String, (u64, u64)>,
 }
 
 pub fn init_session_change_tracker() -> SessionChangeTracker {
@@ -60,9 +62,9 @@ pub struct DetectedChanges {
     pub projects_changed: bool,
 }
 
-/// Xoá cache quota để lần fetch kế tiếp lấy dữ liệu mới nhất từ daemon
+/// Xoá cache quota agy (TTL 10 giây) để lần đọc kế tiếp lấy snapshot DB mới nhất.
+/// Quota Claude và Codex không có cache đọc: ghi DB do `scanner::quota_refresh` đảm nhiệm.
 pub fn invalidate_quota_cache() {
-    crate::claude::code::invalidate_limits_cache();
     if let Some(cache) = QUOTA_CACHE.get() {
         if let Ok(mut guard) = cache.lock() {
             guard.at = Instant::now() - Duration::from_secs(3600);
@@ -149,12 +151,24 @@ pub fn detect_changed_sessions(tracker: &mut SessionChangeTracker) -> DetectedCh
                     tracker
                         .transcript_fingerprints
                         .insert(id.clone(), (mtime, size));
-                    // Nếu id là subagent, trigger cập nhật session cha
+                    // Nếu id là subagent (kể cả agent cháu đa tầng), leo lên tới session gốc để phát session:update
                     if subagent_ids.contains(&id) {
                         changed_child_ids.push(id.clone());
                     }
-                    if let Some(parent) = child_to_parent.get(&id) {
-                        changed_top_ids.insert(parent.clone());
+                    if child_to_parent.contains_key(&id) {
+                        let mut cur = id.as_str();
+                        let mut visited = HashSet::new();
+                        visited.insert(cur);
+                        for _ in 0..4 {
+                            let Some(next) = child_to_parent.get(cur) else {
+                                break;
+                            };
+                            if !visited.insert(next.as_str()) {
+                                break;
+                            }
+                            cur = next.as_str();
+                        }
+                        changed_top_ids.insert(cur.to_string());
                     } else if !subagent_ids.contains(&id) {
                         // Nếu là top-level session
                         changed_top_ids.insert(id.clone());
@@ -183,6 +197,14 @@ pub fn detect_changed_sessions(tracker: &mut SessionChangeTracker) -> DetectedCh
         removed_ids.extend(claude_changes.removed_ids.iter().cloned());
     }
     if claude_changes.added {
+        projects_changed = true;
+    }
+
+    // 1d. Rollout của Codex (~/.codex/sessions)
+    let codex_changes = codex_rollout::detect_changes(&mut tracker.codex_fingerprints);
+    changed_top_ids.extend(codex_changes.changed_ids);
+    removed_ids.extend(codex_changes.removed_ids);
+    if codex_changes.added {
         projects_changed = true;
     }
 

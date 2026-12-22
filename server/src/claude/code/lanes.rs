@@ -181,6 +181,7 @@ impl LaneBuilder<'_> {
                 parent_id,
                 spawn_step,
                 running_allowed,
+                depth as u8,
             );
             let lane_id = lane.id.clone();
             self.out.push(lane);
@@ -238,7 +239,9 @@ fn build_lane(
     parent_id: &str,
     spawn_step: usize,
     running_allowed: bool,
+    depth: u8,
 ) -> SubagentLane {
+    let total_steps = child.map(|c| c.steps.len()).unwrap_or(0);
     let mut steps = child.map(|c| c.steps.clone()).unwrap_or_default();
     if steps.len() > SNAPSHOT_STEP_LIMIT {
         steps = steps.split_off(steps.len() - SNAPSHOT_STEP_LIMIT);
@@ -254,12 +257,18 @@ fn build_lane(
     } else {
         "interrupted"
     };
+    let mut files_added_lines = 0usize;
+    let mut files_removed_lines = 0usize;
     let files_modified = child
         .map(|c| {
             let mut out: Vec<String> = Vec::new();
             for f in &c.files_touched {
-                if (f.action == "created" || f.action == "modified") && !out.contains(&f.path) {
-                    out.push(f.path.clone());
+                if f.action == "created" || f.action == "modified" {
+                    files_added_lines += f.added_lines;
+                    files_removed_lines += f.removed_lines;
+                    if !out.contains(&f.path) {
+                        out.push(f.path.clone());
+                    }
                 }
             }
             out
@@ -272,6 +281,26 @@ fn build_lane(
     } else {
         0.15
     };
+    let assigned_model = if !spawn.model.trim().is_empty() {
+        spawn.model.clone()
+    } else if let Some(m) = child
+        .map(|c| c.context_model.as_str())
+        .filter(|m| !m.is_empty())
+    {
+        m.to_string()
+    } else {
+        steps
+            .iter()
+            .rev()
+            .find(|s| !s.model.is_empty())
+            .map(|s| s.model.clone())
+            .unwrap_or_default()
+    };
+    let reasoning_effort = crate::delegation::lanes::extract_reasoning_effort(&assigned_model);
+    let started_at = child
+        .map(|c| c.created_at.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| spawn.created_at.clone());
 
     SubagentLane {
         id: spawn.tool_use_id.clone(),
@@ -298,14 +327,192 @@ fn build_lane(
         spawned: true,
         is_delegated: false,
         task_id: String::new(),
-        child_conversation_id: String::new(),
-        assigned_model: String::new(),
-        depth: 0,
+        child_conversation_id: spawn.agent_id.clone().unwrap_or_default(),
+        assigned_model,
+        depth,
         fallback_attempts: 0,
         summary: String::new(),
         error: String::new(),
         fallback_history: Vec::new(),
+        total_input_tokens: child.map(|c| c.total_input_tokens).unwrap_or(0),
+        total_output_tokens: child.map(|c| c.total_output_tokens).unwrap_or(0),
+        total_cache_tokens: child.map(|c| c.total_cache_tokens).unwrap_or(0),
+        context_tokens: child.map(|c| c.context_tokens).unwrap_or(0),
+        total_steps,
+        reasoning_effort,
+        started_at,
+        files_added_lines,
+        files_removed_lines,
     }
+}
+
+/// Chi tiết đầy đủ cho một sub-agent Claude Code native (prompt gốc không bị cắt 500 ký tự, đầy đủ diff & token).
+pub fn claude_subagent_detail(
+    parent_id: &str,
+    lane_id: &str,
+) -> Option<crate::models::SubagentDetailDto> {
+    let session_path = find_session_file(parent_id)?;
+    let (parent_session, spawns) = parse_session_parts(&session_path, false)?;
+    let dir = subagent_dir(&session_path);
+    let files: Vec<PathBuf> = fs::read_dir(&dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut used = HashSet::new();
+    find_claude_detail_level(
+        &dir,
+        &files,
+        &mut used,
+        &spawns,
+        parent_id,
+        &parent_session.project_name,
+        lane_id,
+        1,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_claude_detail_level(
+    dir: &Path,
+    files: &[PathBuf],
+    used: &mut HashSet<PathBuf>,
+    spawns: &[SpawnedAgent],
+    parent_id: &str,
+    project_name: &str,
+    target_lane_id: &str,
+    depth: u8,
+) -> Option<crate::models::SubagentDetailDto> {
+    let mut transcripts: Vec<Option<PathBuf>> = spawns
+        .iter()
+        .map(|spawn| {
+            spawn
+                .agent_id
+                .as_ref()
+                .map(|id| dir.join(format!("agent-{id}.jsonl")))
+                .filter(|p| p.is_file())
+        })
+        .collect();
+    for path in transcripts.iter().flatten() {
+        used.insert(path.clone());
+    }
+    for (spawn, slot) in spawns.iter().zip(transcripts.iter_mut()) {
+        if slot.is_some() {
+            continue;
+        }
+        let wanted = spawn.prompt.trim();
+        *slot = files
+            .iter()
+            .find(|f| !used.contains(*f) && first_user_prompt(f).as_deref() == Some(wanted))
+            .cloned();
+        if let Some(p) = slot {
+            used.insert(p.clone());
+        }
+    }
+    for (spawn, transcript) in spawns.iter().zip(transcripts) {
+        let child = transcript.and_then(|p| parse_session_parts(&p, true));
+        let (child_session, child_spawns) = match child {
+            Some((session, spawns)) => (Some(session), spawns),
+            None => (None, Vec::new()),
+        };
+        if spawn.tool_use_id == target_lane_id || spawn.agent_id.as_deref() == Some(target_lane_id)
+        {
+            let lane = build_lane(
+                spawn,
+                child_session.as_ref(),
+                project_name,
+                parent_id,
+                spawn.step_index,
+                !spawn.completed,
+                depth,
+            );
+            let steps = child_session
+                .as_ref()
+                .map(|c| {
+                    let total = c.steps.len();
+                    let start = total.saturating_sub(200);
+                    c.steps[start..].to_vec()
+                })
+                .unwrap_or_default();
+            let files_touched = child_session
+                .as_ref()
+                .map(|c| {
+                    c.files_touched
+                        .iter()
+                        .filter(|f| f.action == "created" || f.action == "modified")
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let executed_model = child_session
+                .as_ref()
+                .map(|c| c.context_model.clone())
+                .filter(|m| !m.is_empty())
+                .or_else(|| {
+                    steps
+                        .iter()
+                        .rev()
+                        .find(|s| !s.model.is_empty())
+                        .map(|s| s.model.clone())
+                })
+                .unwrap_or_default();
+            return Some(crate::models::SubagentDetailDto {
+                id: lane.id,
+                task_id: String::new(),
+                child_conversation_id: lane.child_conversation_id,
+                parent_id: parent_id.to_string(),
+                root_conversation_id: parent_id.to_string(),
+                name: lane.name,
+                role: lane.role,
+                target_repo: lane.target_repo,
+                status: lane.status,
+                is_delegated: false,
+                depth,
+                provider: "claude-cli".to_string(),
+                assigned_model: lane.assigned_model,
+                requested_model: spawn.model.clone(),
+                executed_model,
+                reasoning_effort: lane.reasoning_effort,
+                prompt: spawn.prompt.clone(),
+                current_action_text: lane.current_action_text,
+                current_tool_name: lane.current_tool_name,
+                started_at: lane.started_at,
+                updated_at: lane.last_updated.unwrap_or_default(),
+                finished_at: None,
+                total_input_tokens: lane.total_input_tokens,
+                total_output_tokens: lane.total_output_tokens,
+                total_cache_tokens: lane.total_cache_tokens,
+                context_tokens: lane.context_tokens,
+                total_steps: lane.total_steps,
+                steps,
+                files_touched,
+                fallback_attempts: 0,
+                fallback_history: Vec::new(),
+                summary: String::new(),
+                error: String::new(),
+                live: None,
+                pm_context: None,
+            });
+        }
+        if (depth as usize) < MAX_LANE_DEPTH && !child_spawns.is_empty() {
+            if let Some(found) = find_claude_detail_level(
+                dir,
+                files,
+                used,
+                &child_spawns,
+                &spawn.tool_use_id,
+                project_name,
+                target_lane_id,
+                depth + 1,
+            ) {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -363,6 +570,7 @@ mod lane_tree_tests {
             name: "general-purpose".into(),
             role: "A".into(),
             prompt: "Build A".into(),
+            model: String::new(),
             agent_id: Some("A1".into()),
             completed: false,
         }];
@@ -386,6 +594,7 @@ mod lane_tree_tests {
             name: "general-purpose".into(),
             role: "r".into(),
             prompt: "p".into(),
+            model: String::new(),
             agent_id: None,
             completed,
         }
@@ -394,14 +603,14 @@ mod lane_tree_tests {
     #[test]
     fn unfinished_lane_from_earlier_turn_is_interrupted_not_running() {
         // Lượt trước, chưa có thông báo hoàn tất: không được hiện "đang chạy"
-        let old = build_lane(&spawn_at(3, false), None, "proj", "", 3, false);
+        let old = build_lane(&spawn_at(3, false), None, "proj", "", 3, false, 1);
         assert_eq!(old.status, "interrupted");
         assert_eq!(old.spawn_step_index, 3);
         // Lượt hiện tại chưa xong: đang chạy
-        let current = build_lane(&spawn_at(9, false), None, "proj", "", 9, true);
+        let current = build_lane(&spawn_at(9, false), None, "proj", "", 9, true, 1);
         assert_eq!(current.status, "running");
         // Đã có thông báo hoàn tất: luôn completed
-        let done = build_lane(&spawn_at(1, true), None, "proj", "", 1, false);
+        let done = build_lane(&spawn_at(1, true), None, "proj", "", 1, false, 1);
         assert_eq!(done.status, "completed");
     }
 

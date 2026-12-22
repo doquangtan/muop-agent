@@ -352,6 +352,11 @@ pub fn scan_all_sessions_unfiltered(
 
     // Session của Claude Code CLI (~/.claude/projects) được gộp chung vào danh sách
     sessions.extend(crate::claude::code::scan_sessions(active_streams));
+    // Session của Codex (~/.codex/sessions, rollout JSONL)
+    sessions.extend(codex_rollout::scan_sessions(active_streams));
+    for session in &mut sessions {
+        crate::scanner::strip_pm_context_in_steps(&mut session.steps);
+    }
     // Trả bộ nhớ của các bản parse tạm về hệ điều hành (glibc giữ lại trong arena)
     crate::infra::platform::release_unused_memory();
     sessions
@@ -442,9 +447,6 @@ pub fn scan_all_sessions(
         });
     } else {
         sessions.retain(|s| !crate::delegation::is_delegated_child(&s.id));
-    }
-    for s in sessions.iter_mut() {
-        crate::scanner::strip_pm_context_in_steps(&mut s.steps);
     }
     let hidden_convs = crate::infra::store::hidden_conversation_ids();
     let hidden_projects = crate::infra::store::hidden_project_names();

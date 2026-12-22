@@ -46,6 +46,7 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
     crate::agy_auth::init(io.clone());
     crate::fsmount::init(io.clone());
     crate::claude_auth::init(io.clone());
+    crate::codex_auth::init(io.clone());
     crate::setup::init(io.clone());
     crate::explore::init(io.clone());
     crate::docker::watch::init(io.clone());
@@ -66,6 +67,7 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
         // Đăng nhập agy / claude: đẩy trạng thái hiện tại và nhận lệnh `*:auth:*`
         crate::agy_auth::socket::register(&socket);
         crate::claude_auth::socket::register(&socket);
+        crate::codex_auth::socket::register(&socket);
         // Khởi tạo server: trạng thái tool/CLI và lệnh `setup:*`
         crate::setup::register(&socket);
 

@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dịch vụ proxy — Mướp Agents</title>
+  <meta name="description" content="Đăng ký dịch vụ proxy tại agents.muop.vn/proxy để dùng máy chủ local từ ngoài mạng nhà, không cần mở cổng router.">
+  <meta property="og:title" content="Dịch vụ proxy — Mướp Agents">
+  <meta property="og:description" content="Đăng ký dịch vụ proxy tại agents.muop.vn/proxy để dùng máy chủ local từ ngoài mạng nhà, không cần mở cổng router.">
+  <meta property="og:image" content="assets/img/dashboard.png">
+  <link rel="icon" type="image/png" href="assets/img/favicon.png">
+  <link rel="stylesheet" href="assets/css/style.css?v=6">
+</head>
+<body>
+
+<header class="site-header">
+  <nav class="wrap nav">
+    <a class="brand" href="index.html">
+      <img class="brand-logo" src="assets/img/logo-96.png" alt="" width="36" height="36">
+      <span>Mướp Agents</span>
+    </a>
+    <button class="nav-toggle" id="navToggle" aria-label="Mở menu">☰</button>
+    <div class="nav-links" id="navLinks">
+      <a href="tinh-nang.html">Tính năng</a>
+      <a href="index.html#pm-mode">PM Mode</a>
+      <a href="dich-vu-proxy.html">Dịch vụ proxy</a>
+      <a href="tai-ve.html">Tải về</a>
+      <a href="cai-dat.html">Cài đặt</a>
+      <a href="https://github.com/doquangtan/muop-agent" target="_blank" rel="noopener noreferrer">GitHub</a>
+      <a href="api.html" class="btn btn-ghost btn-small">Tài liệu API</a>
+    </div>
+  </nav>
+</header>
+
+<main>
+
+<section class="section" id="proxy">
+  <div class="wrap">
+    <div class="section-head">
+      <span class="eyebrow">Dịch vụ proxy</span>
+      <h2>Dùng máy chủ local từ ngoài mạng nhà</h2>
+      <p class="lead">Dịch vụ proxy giữ kết nối từ máy chủ local ra ngoài, nên ứng dụng ở mạng khác vẫn chạm được máy của bạn mà không phải mở cổng trên router. Mọi thiết bị đều phải đăng nhập bằng Google và xác thực TOTP; máy local ghép cặp thêm bằng mã OTP 6 số.</p>
+    </div>
+
+    <div class="grid-3" style="margin-top: 8px;">
+      <div class="card">
+        <div class="ico">→</div>
+        <h3>Địa chỉ đăng ký</h3>
+        <p>Mở <a href="https://agents.muop.vn/proxy" target="_blank" rel="noopener noreferrer"><code>https://agents.muop.vn/proxy</code></a> để đăng ký dịch vụ và quản lý máy chủ local của bạn.</p>
+      </div>
+      <div class="card">
+        <div class="ico">✓</div>
+        <h3>Cần có</h3>
+        <p>Tài khoản Google, ứng dụng Google Authenticator hoặc Authy, và máy chạy <code>muop-agent-server</code> phiên bản 1.1.18 trở lên.</p>
+      </div>
+      <div class="card">
+        <div class="ico">!</div>
+        <h3>Chờ duyệt</h3>
+        <p>Tài khoản mới phải được quản trị viên cấp quyền gắn máy chủ trước khi kết nối. Chưa được cấp thì ứng dụng báo <strong>Đang chờ quản trị viên duyệt gắn máy</strong>.</p>
+      </div>
+    </div>
+
+    <div class="steps" style="margin-top: 36px;">
+      <div class="step">
+        <div class="num">BƯỚC 1</div>
+        <h3>Đăng ký tài khoản</h3>
+        <ol class="vpn-steps">
+          <li>Mở <a href="https://agents.muop.vn/proxy" target="_blank" rel="noopener noreferrer">agents.muop.vn/proxy</a> và bấm <strong>Đăng nhập bằng Google</strong>.</li>
+          <li>Quét mã QR bằng Google Authenticator hoặc Authy, rồi nhập mã 6 số để kích hoạt TOTP.</li>
+          <li>Lưu <strong>8 mã khôi phục</strong> ở nơi an toàn. Trang chỉ hiện các mã này một lần.</li>
+        </ol>
+      </div>
+
+      <div class="step">
+        <div class="num">BƯỚC 2</div>
+        <h3>Chờ quản trị viên cấp quyền</h3>
+        <p>Quản trị viên xem danh sách người đăng ký và cấp quyền <strong>gắn máy chủ</strong> cho tài khoản của bạn. Việc này không tự động. Khi có quyền, bạn mới đăng ký được máy local.</p>
+      </div>
+
+      <div class="step">
+        <div class="num">BƯỚC 3</div>
+        <h3>Gắn máy chủ local</h3>
+        <p>Trên máy đang chạy <code>muop-agent-server</code>, chạy lệnh sau và làm theo hướng dẫn trên terminal để đăng nhập bằng cùng tài khoản Google:</p>
+        <div class="codeblock">
+          <pre style="white-space: pre-wrap; word-break: break-all; padding-right: 96px;">muop-agent-server proxy login --url https://agents.muop.vn/proxy --name pc-nha</pre>
+          <button class="copy" type="button">Sao chép</button>
+        </div>
+        <p>Trên máy có giao diện, bạn cũng có thể vào <strong>Cài đặt → Proxy &amp; Bảo mật</strong> và bấm <strong>Đăng nhập Google để gắn máy này</strong>.</p>
+      </div>
+
+      <div class="step">
+        <div class="num">BƯỚC 4</div>
+        <h3>Kết nối từ ứng dụng ở mạng khác</h3>
+        <ol class="vpn-steps">
+          <li>Trong ứng dụng Mướp Agents, đăng nhập bằng cùng tài khoản Google và chọn máy local.</li>
+          <li>Lần đầu, ứng dụng yêu cầu mã OTP 6 số từ máy local. Mã xem được trên ứng dụng Mướp Agents của máy đó, thông báo trên màn hình, hoặc menu khay hệ thống. Mã hiệu lực 3 phút.</li>
+          <li>Nhập mã và bấm <strong>Xác nhận &amp; Kết nối</strong>.</li>
+        </ol>
+      </div>
+    </div>
+
+    <h3 style="margin-top: 40px;">Ảnh minh họa</h3>
+    <div class="gallery" style="margin-top: 16px;">
+      <figure class="shot wide">
+        <button type="button" data-zoom="assets/img/proxy-tai-khoan.png" aria-label="Phóng to ảnh tài khoản đã được kích hoạt">
+          <img src="assets/img/proxy-tai-khoan.png" alt="Trang đăng ký báo tài khoản Google đã được kích hoạt dịch vụ kết nối máy chủ local" loading="lazy" width="1568" height="882">
+        </button>
+        <figcaption><b>Bước 2 · Tài khoản đã được kích hoạt.</b> Trang đăng ký báo tài khoản đã được cấp quyền gắn máy chủ local, và số máy tối đa được phép.</figcaption>
+      </figure>
+      <figure class="shot wide">
+        <button type="button" data-zoom="assets/img/proxy-cai-dat-mac.png" aria-label="Phóng to ảnh cài đặt proxy và bảo mật trên Mac">
+          <img src="assets/img/proxy-cai-dat-mac.png" alt="Cài đặt, tab Proxy và Bảo mật: địa chỉ proxy, nút Đăng nhập Google để gắn máy này" loading="lazy" width="1438" height="920">
+        </button>
+        <figcaption><b>Bước 3 · Gắn máy từ giao diện.</b> Tab <strong>Proxy &amp; Bảo mật</strong> giữ địa chỉ proxy và nút đăng nhập Google để gắn máy này. Không cần dùng CLI.</figcaption>
+      </figure>
+      <figure class="shot wide">
+        <button type="button" data-zoom="assets/img/proxy-may-chu.png" aria-label="Phóng to ảnh danh sách máy chủ đã kết nối trước đây">
+          <img src="assets/img/proxy-may-chu.png" alt="Danh sách máy chủ đã kết nối trước đây, có nút Nhập OTP ở máy đang chờ mã" loading="lazy" width="1291" height="899">
+        </button>
+        <figcaption><b>Bước 4 · Chọn máy local.</b> Máy đang chờ mã OTP hiện nút <strong>Nhập OTP</strong>. Máy đang kết nối có dấu tích xanh.</figcaption>
+      </figure>
+      <figure class="shot wide">
+        <button type="button" data-zoom="assets/img/proxy-otp-mac.png" aria-label="Phóng to ảnh mã ghép cặp hiện trên máy local">
+          <img src="assets/img/proxy-otp-mac.png" alt="Thanh thông báo trên máy local hiện mã ghép cặp 6 số và thời gian còn lại" loading="lazy" width="1438" height="920">
+        </button>
+        <figcaption><b>Bước 4 · Mã OTP trên máy local.</b> Khi thiết bị mới yêu cầu ghép cặp, máy local hiện mã 6 số trong thanh thông báo, kèm thời gian còn hiệu lực.</figcaption>
+      </figure>
+      <figure class="shot wide">
+        <button type="button" data-zoom="assets/img/proxy-otp-linux.png" aria-label="Phóng to ảnh hộp thoại nhập mã OTP">
+          <img src="assets/img/proxy-otp-linux.png" alt="Hộp thoại Nhập mã 6 số OTP từ máy local, nút Xác nhận và Kết nối" loading="lazy" width="1291" height="899">
+        </button>
+        <figcaption><b>Bước 4 · Nhập mã OTP.</b> Nhập 6 số từ máy local vào hộp thoại, rồi bấm <strong>Xác nhận &amp; Kết nối</strong>.</figcaption>
+      </figure>
+    </div>
+
+    <h3 style="margin-top: 40px;">Quản lý máy đã gắn</h3>
+    <p>Chạy các lệnh sau trên máy local:</p>
+    <div class="codeblock" style="margin-top: 12px;">
+      <pre>muop-agent-server proxy status     # xem máy đang gắn với proxy nào
+muop-agent-server proxy logout     # gỡ máy khỏi proxy và xóa mọi thiết bị đã ghép cặp</pre>
+      <button class="copy" type="button">Sao chép</button>
+    </div>
+    <p class="dl-hint" style="margin-top: 12px;">Sau khi chạy <code>proxy logout</code>, khởi động lại <code>muop-agent-server</code> nếu đang chạy.</p>
+
+    <div class="callout" style="margin-top: 32px;">
+      <div class="mark">!</div>
+      <div>
+        <p><strong>Bảo mật.</strong> Proxy chỉ chuyển tiếp kết nối, và không cần mở cổng 8787 ra internet. Mỗi thiết bị cần đăng nhập Google và mã TOTP; máy local cần mã OTP để ghép cặp thiết bị. Nếu mất điện thoại hoặc nghi ngờ lộ tài khoản, hãy báo quản trị viên để thu hồi quyền, và chạy <code>proxy logout</code> trên máy local. Đăng ký tài khoản mới có giới hạn số lượt theo mạng (tối đa 3 tài khoản mỗi 24 giờ cho mỗi dải IP).</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="wrap footer-grid">
+    <div>
+      <p class="foot-brand"><img src="assets/img/logo-96.png" alt="" width="28" height="28"><strong style="color:var(--text)">Mướp Agents</strong> · phiên bản ứng dụng 1.1.18 · server 1.0.0</p>
+      <p>Giao diện Flutter, server Rust. Dữ liệu đọc từ máy của bạn; không có dịch vụ đám mây trung gian.</p>
+    </div>
+    <div class="footer-links">
+      <a href="index.html">Trang chủ</a>
+      <a href="tinh-nang.html">Tính năng</a>
+      <a href="dich-vu-proxy.html">Dịch vụ proxy</a>
+      <a href="tai-ve.html">Tải về</a>
+      <a href="cai-dat.html">Cài đặt</a>
+      <a href="tu-xa.html">Dùng qua internet</a>
+      <a href="zalo-bot.html">Zalo Bot</a>
+      <a href="telegram-bot.html">Telegram Bot</a>
+      <a href="ung-ho.html">Ủng hộ</a>
+      <a href="api.html">Tài liệu API</a>
+      <a href="chinh-sach-bao-mat.html">Chính sách bảo mật</a>
+      <a href="https://github.com/doquangtan/muop-agent" target="_blank" rel="noopener noreferrer">GitHub</a>
+    </div>
+  </div>
+</footer>
+
+<div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Ảnh phóng to">
+  <button type="button" id="lightboxClose" aria-label="Đóng">✕</button>
+  <img id="lightboxImg" alt="">
+</div>
+
+<script src="assets/js/main.js?v=3"></script>
+</body>
+</html>

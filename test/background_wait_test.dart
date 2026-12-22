@@ -166,4 +166,31 @@ void main() {
       expect(find.text('Đang chờ tác vụ nền: khác (+1)'), findsOneWidget);
     },
   );
+
+  testWidgets('chỉ có lần đánh thức đã hẹn: nhãn đánh thức, không nói là tác vụ nền', (
+    tester,
+  ) async {
+    await pump(
+      tester,
+      waiting(
+        tasks: const [
+          BackgroundTask(
+            id: 'wakeup:2026-12-22T06:30:00Z',
+            description: 'Đánh thức lúc 13:30: kiểm tra kế hoạch PM',
+          ),
+        ],
+      ),
+    );
+    expect(
+      find.text('Đang chờ · Đánh thức lúc 13:30: kiểm tra kế hoạch PM'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('tác vụ nền'), findsNothing);
+    // Vẫn đang chạy: ô nhập gõ được và có nút dừng
+    final field = tester.widget<TextField>(
+      find.byKey(const Key('composer-text-field')),
+    );
+    expect(field.readOnly, isFalse);
+    expect(find.byKey(const Key('composer-stop-button')), findsOneWidget);
+  });
 }

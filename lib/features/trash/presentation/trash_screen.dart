@@ -169,15 +169,16 @@ class _TrashScreenViewState extends State<TrashScreenView> {
     await _load();
   }
 
-  /// Hộp thoại xác nhận xóa tất cả. Phải gõ `XÓA` mới được xác nhận.
+  /// Hộp thoại xác nhận xóa tất cả.
   Future<bool> _confirmPurgeAll(TrashSnapshot snapshot) async {
+    const confirmationText = 'CONFIRM';
     final controller = TextEditingController();
     final result = await showDialog<bool>(
       context: context,
       builder: (ctx) {
         return StatefulBuilder(
           builder: (ctx, setDialogState) {
-            final canConfirm = controller.text.trim() == 'XÓA';
+            final canConfirm = controller.text.trim() == confirmationText;
             return AlertDialog(
               title: const Text('Xóa vĩnh viễn tất cả?'),
               content: Column(
@@ -195,7 +196,7 @@ class _TrashScreenViewState extends State<TrashScreenView> {
                     controller: controller,
                     autofocus: true,
                     decoration: const InputDecoration(
-                      labelText: 'Gõ XÓA để xác nhận',
+                      labelText: 'Gõ $confirmationText để xác nhận',
                     ),
                     onChanged: (_) => setDialogState(() {}),
                   ),

@@ -5,15 +5,25 @@
 
 use crate::models::{DelegationModelRule, DelegationSettings};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 pub const PM_TAG_OPEN: &str = "<muop-pm-context";
 pub const PM_TAG_CLOSE: &str = "</muop-pm-context>";
+const PM_PROTOCOL: u8 = 4;
+pub(super) const PM_EVENT_OPEN: &str = "<muop-pm-event ";
+pub(super) const PM_EVENT_CLOSE: &str = "</muop-pm-event>";
+
+pub(super) fn pm_event_instruction(to_seq: &str) -> String {
+    format!("Đây là sự kiện hệ thống, không phải người dùng. Xử lý rồi gọi pm_next_event (afterSeq={to_seq}) để tiếp tục vòng lặp.")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PmSnapshot {
+    #[serde(default)]
+    pub protocol: u8,
     pub depth: u8,
     pub max_depth: u8,
     pub used_subagents: u32,
@@ -23,6 +33,8 @@ pub struct PmSnapshot {
     #[serde(default)]
     pub auto_approve_plan: bool,
     pub models_summary: Vec<String>,
+    #[serde(default)]
+    pub complexity_summary: Vec<String>,
     pub project_path: String,
     pub root_conversation_id: String,
     pub parent_conversation_id: String,
@@ -47,7 +59,23 @@ impl PmSnapshot {
             .filter(|(_, r)| r.enabled)
             .map(|(i, r)| format_model_line(i + 1, r, running_by_model, quota_pct_by_model))
             .collect();
+        let complexity_summary = ["large", "medium", "small"]
+            .into_iter()
+            .filter_map(|tier| {
+                let model = settings.complexity_models.get(tier)?.trim();
+                if model.is_empty() {
+                    return None;
+                }
+                let label = match tier {
+                    "large" => "Khó (large)",
+                    "medium" => "Vừa (medium)",
+                    _ => "Dễ (small)",
+                };
+                Some(format!("- {label}: `{model}`"))
+            })
+            .collect();
         Self {
+            protocol: PM_PROTOCOL,
             depth,
             max_depth: settings.max_depth,
             used_subagents,
@@ -56,6 +84,7 @@ impl PmSnapshot {
             max_concurrent_total: settings.max_concurrent_total,
             auto_approve_plan: settings.auto_approve_plan,
             models_summary,
+            complexity_summary,
             project_path: project_path.to_string(),
             root_conversation_id: root_conversation_id.to_string(),
             parent_conversation_id: parent_conversation_id.to_string(),
@@ -86,6 +115,11 @@ fn format_model_line(
     } else {
         r.role_hint.trim()
     };
+    let wave_col = if r.complexities.is_empty() {
+        "all".to_string()
+    } else {
+        r.complexities.join(", ")
+    };
     let status = if running >= r.max_concurrent.max(1) {
         format!("Bận ({running}/{})", r.max_concurrent.max(1))
     } else if let Some(min_q) = r.skip_when_quota_below_pct {
@@ -102,7 +136,7 @@ fn format_model_line(
         format!("Sẵn sàng (quota {quota})")
     };
     format!(
-        "| {rank} | `{}` | `{hint}` | {status} | {}/{} |",
+        "| {rank} | `{}` | `{hint}` | `{wave_col}` | {status} | {}/{} |",
         r.model,
         running,
         r.max_concurrent.max(1)
@@ -117,8 +151,8 @@ pub fn render_pm_context(
 ) -> (String, String, String) {
     let snap_json = serde_json::to_string(snap).unwrap_or_default();
     let hash = snap.hash_hex();
-    let need_full = previous_json.map(str::trim).unwrap_or("").is_empty()
-        || !previous_json.unwrap_or("").contains("auto_approve_plan")
+    let prev: Option<PmSnapshot> = previous_json.and_then(|raw| serde_json::from_str(raw).ok());
+    let need_full = prev.as_ref().is_none_or(|p| p.protocol < PM_PROTOCOL)
         || (!previous_provider.is_empty() && previous_provider != current_provider);
 
     if snap.depth >= snap.max_depth {
@@ -143,8 +177,16 @@ Bạn là **worker cấp lá** (`depth={}/{}`, `rootConversationId={}`). Hãy tr
         } else {
             snap.models_summary.join("\n")
         };
+        let complexity_block = if snap.complexity_summary.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n## Ưu tiên model theo độ khó Wave (tự động áp dụng nếu để trống `model`)\n{}\n",
+                snap.complexity_summary.join("\n")
+            )
+        };
         let block = format!(
-            "<muop-pm-context version=\"2\" mode=\"full\">\n\
+            "<muop-pm-context version=\"{PM_PROTOCOL}\" mode=\"full\">\n\
 Bạn đang ở chế độ **Project Manager (PM)** trong `muop-agent`.\n\
 \n\
 ## Ngữ cảnh phiên hiện tại\n\
@@ -152,14 +194,14 @@ Bạn đang ở chế độ **Project Manager (PM)** trong `muop-agent`.\n\
 - `parentConversationId`: `{}`\n\
 - `projectPath`: `{}`\n\
 - Độ sâu hiện tại: `depth = {}` / `maxDepth = {}`\n\
-- Hạn mức sub-agent toàn cây: đã tạo `{}` / `{}` (còn lại `{}`, đang chạy `{}/{}`)\n\
+- Slot sub-agent trong cây: đang giữ `{}` / `{}` (còn trống `{}`; sub-agent xong, lỗi hoặc bị hủy sẽ trả slot ngay; tối đa `{}` chạy cùng lúc, đang chạy `{}`)\n\
 - Chế độ duyệt kế hoạch: **{approval_mode_label}**\n\
 \n\
 ## Bảng model & thứ tự ưu tiên giao việc (Priority)\n\
-| # | Model ID | Vai trò gợi ý | Trạng thái | Đang chạy/Tối đa |\n\
-|---|---|---|---|---|\n\
+| # | Model ID | Vai trò gợi ý | Độ khó Wave | Trạng thái | Đang chạy/Tối đa |\n\
+|---|---|---|---|---|---|\n\
 {table_rows}\n\
-\n\
+{complexity_block}\n\
 ## KHUNG PHÂN RÃ CÔNG VIỆC BẮT BUỘC (để app vẽ Sơ đồ PM chính xác)\n\
 Trước khi giao bất kỳ sub-agent nào, hãy **luôn gọi MCP tool `delegate_submit_plan`** với cấu trúc JSON chính xác sau:\n\
 ```json\n\
@@ -186,24 +228,29 @@ Trước khi giao bất kỳ sub-agent nào, hãy **luôn gọi MCP tool `delega
 }}\n\
 ```\n\
 **Quy tắc phân rã nghiêm ngặt:**\n\
-- Số phần tử `tasks` KHÔNG vượt quá số sub-agent còn lại (`{remaining}`).\n\
+- Kế hoạch có thể nhiều task hơn số slot: server chạy theo `dependsOn` và chỉ giữ tối đa `{remaining}` task chạy cùng lúc, slot được trả khi task xong (tối đa 100 task mỗi kế hoạch).\n\
 - Hai task chạy cùng wave (không phụ thuộc nhau qua `dependsOn`) **không được sửa chung file** trong `scopeFiles`.\n\
 - `id` ngắn gọn (`T1`, `T2`, `T3`…), duy nhất; `dependsOn` chỉ trỏ tới `id` có thật và **không tạo vòng lặp**.\n\
 - Mọi task phải có `scopeFiles`, `prompt` đầy đủ và `acceptanceCriteria` kiểm tra được.\n\
 \n\
-## Công cụ MCP `muop-agent` (hỗ trợ cả Claude & agy)\n\
-1. `delegate_submit_plan`: gửi bản phân rã công việc chuẩn theo khung trên (app sẽ vẽ Sơ đồ phân rã kèm model dự kiến cho từng việc).\n\
-2. `delegate_plan_status`: kiểm tra trạng thái duyệt / tiến độ thực thi của kế hoạch.\n\
-3. `delegate_list_models`: xem lại bảng model priority & trạng thái bận/quota.\n\
-4. `delegate_reply`: gửi yêu cầu sửa tiếp vào cùng sub-agent (`taskId`, `prompt`) khi kiểm chứng chưa đạt.\n\
-5. `delegate_cancel`: dừng sub-agent đang chạy (`taskId`).\n\
-6. `delegate_start` / `delegate_wait` / `delegate_status`: chỉ dùng thủ công nếu muốn giao lẻ ngoài kế hoạch đã lập.\n\
+## Công cụ MCP `muop-agent`\n\
+1. `delegate_submit_plan` (submit_plan): gửi bản phân rã theo khung trên. Server chạy các task đã duyệt theo `dependsOn`.\n\
+2. `pm_next_event`: nhận lô sự kiện tiếp theo theo `parentConversationId` và `afterSeq`.\n\
+3. `delegate_reply`: tiếp tục task đã có bằng `taskId` và `prompt`. Có thể chọn `model` khác.\n\
+4. `pm_add_task`: bổ sung task vào kế hoạch. Đặt `replaces` khi thay task cũ.\n\
+5. `pm_skip_task`: bỏ qua task trong kế hoạch. `delegate_cancel`: dừng task đã giao.\n\
+6. `pm_report_verification`: báo kết quả kiểm chứng của `planId` với `verdict: pass | fail`, ghi chú và các task chưa đạt khi có.\n\
+7. `delegate_plan_status` / `delegate_list_models`: tra cứu bổ sung. `delegate_start` / `delegate_status` / `delegate_wait` chỉ dùng khi giao lẻ ngoài kế hoạch.\n\
 \n\
 ## Quy trình PM bắt buộc\n\
-1. Hiểu yêu cầu → phân rã thành các task độc lập → **gọi `delegate_submit_plan`**.\n\
-2. Nếu chế độ duyệt là **CHỜ NGƯỜI DÙNG DUYỆT** (`status: \"pending_approval\"`): **DỪNG LẠI** sau khi gửi kế hoạch, tóm tắt ngắn gọn các task + model dự kiến để người dùng duyệt trên **Sơ đồ phân rã PM** trong app. **KHÔNG** tự gọi `delegate_start` khi người dùng chưa duyệt.\n\
-3. Nếu chế độ duyệt là **TỰ ĐỘNG DUYỆT** (`status: \"approved\"`): server sẽ **tự chạy các task theo từng wave** (`dependsOn`) và tự gửi lượt nhắc kiểm chứng lại khi tất cả hoàn tất. Bạn chỉ cần tóm tắt ngắn kế hoạch đã gửi.\n\
-4. Khi nhận lượt kiểm chứng sau khi các task xong: **bắt buộc tự kiểm tra `git diff` / chạy test/verify**. Chưa đạt → gọi `delegate_reply` sửa tiếp; đạt rồi mới báo cáo kết quả cho người dùng.\n\
+1. Hiểu yêu cầu, phân rã công việc và gọi `delegate_submit_plan`. Nếu `status=pending_approval`, nhả lượt bằng một dòng trạng thái chờ duyệt. Server sẽ đánh thức bằng sự kiện `plan_approved` khi người dùng duyệt trên app. Nếu tự duyệt, vào ngay vòng lặp sự kiện.\n\
+2. Gọi `pm_next_event` và xử lý các sự kiện theo thứ tự `seq`. Nếu nhận phong bì `<muop-pm-event>`, xử lý lô trong phong bì trước, dùng `parentConversationId` của sự kiện và gọi tiếp với `afterSeq` bằng `toSeq` của phong bì. Với lô từ công cụ, dùng seq cuối đã xử lý làm `afterSeq` cho lần gọi tiếp.\n\
+   - `plan_approved`: tiếp tục vòng lặp. `plan_rejected`: đọc lý do và chờ `plan_closed`.\n\
+   - `task_completed`: đọc `summary` và `filesModified`. Tiếp tục vòng lặp khi kết quả bình thường.\n\
+   - `task_failed`, `task_blocked`, `decision_required`: đọc lỗi, phân tích phụ thuộc rồi tự quyết định. Gọi `delegate_reply` để resume (chỉ đổi được model trong CÙNG provider; muốn đổi sang provider khác thì dùng `pm_add_task` với `replaces`), `pm_add_task` với `replaces` để thay bằng task mới, `pm_skip_task` để bỏ qua, hoặc `delegate_cancel` để hủy task.\n\
+   - `verify_requested`: tự kiểm chứng kết quả bằng `verify_*` hoặc shell theo `verificationSteps`. BẮT BUỘC gọi `pm_report_verification` với verdict `pass` hoặc `fail`, rồi tiếp tục vòng lặp để nhận sự kiện kế tiếp.\n\
+   - `plan_closed`: kết thúc vòng lặp và trả lời người dùng theo kết quả của kế hoạch.\n\
+3. Khi `suggestion=yield`, nhả lượt bằng một dòng trạng thái. Khi `idle=true` mà chưa có đề nghị yield, gọi lại `pm_next_event` ngay, không viết thêm. Không dùng `delegate_wait` trong quy trình thường.\n\
 </muop-pm-context>\n\n",
             snap.root_conversation_id,
             snap.parent_conversation_id,
@@ -213,15 +260,14 @@ Trước khi giao bất kỳ sub-agent nào, hãy **luôn gọi MCP tool `delega
             snap.used_subagents,
             snap.max_subagents,
             remaining,
-            snap.running_subagents,
             snap.max_concurrent_total,
+            snap.running_subagents,
             snap.parent_conversation_id,
             snap.project_path,
         );
         return (block, hash, snap_json);
     }
 
-    let prev: Option<PmSnapshot> = previous_json.and_then(|raw| serde_json::from_str(raw).ok());
     let mut changes = Vec::new();
     if let Some(p) = prev {
         if p.auto_approve_plan != snap.auto_approve_plan {
@@ -236,11 +282,11 @@ Trước khi giao bất kỳ sub-agent nào, hãy **luôn gọi MCP tool `delega
             || p.max_concurrent_total != snap.max_concurrent_total
         {
             changes.push(format!(
-                "- Sub-agents toàn cây: đã tạo `{}/{}` (còn `{remaining}`, đang chạy `{}/{}`)",
+                "- Slot sub-agent đang giữ `{}/{}` (còn trống `{remaining}`, tối đa `{}` chạy cùng lúc, đang chạy `{}`)",
                 snap.used_subagents,
                 snap.max_subagents,
-                snap.running_subagents,
-                snap.max_concurrent_total
+                snap.max_concurrent_total,
+                snap.running_subagents
             ));
         }
         if p.models_summary != snap.models_summary {
@@ -248,6 +294,17 @@ Trước khi giao bất kỳ sub-agent nào, hãy **luôn gọi MCP tool `delega
                 "- Bảng model priority cập nhật:\n{}",
                 snap.models_summary.join("\n")
             ));
+        }
+        if p.complexity_summary != snap.complexity_summary {
+            let body = if snap.complexity_summary.is_empty() {
+                "- Đã xóa cấu hình ưu tiên theo độ khó wave (dùng thứ tự Priority).".to_string()
+            } else {
+                format!(
+                    "- Ưu tiên model theo độ khó Wave cập nhật:\n{}",
+                    snap.complexity_summary.join("\n")
+                )
+            };
+            changes.push(body);
         }
         if p.parent_conversation_id != snap.parent_conversation_id {
             changes.push(format!(
@@ -312,6 +369,58 @@ pub fn strip_pm_context(input: &str) -> (String, bool) {
     }
 }
 
+/// Tách phong bì hợp lệ và dòng hướng dẫn do server chèn, giữ lại văn bản người dùng.
+pub fn strip_pm_event(input: &str) -> (String, Option<String>) {
+    let mut remaining = input;
+    let mut clean = String::new();
+    let mut batches = Vec::new();
+    while let Some(start) = remaining.find(PM_EVENT_OPEN) {
+        let attrs = start + PM_EVENT_OPEN.len();
+        clean.push_str(&remaining[..attrs]);
+        remaining = &remaining[attrs..];
+        let Some((events, tail)) = parse_pm_event(remaining) else {
+            continue;
+        };
+        clean.truncate(clean.len() - PM_EVENT_OPEN.len());
+        batches.extend(events);
+        remaining = tail;
+    }
+    if batches.is_empty() {
+        return (input.to_string(), None);
+    }
+    clean.push_str(remaining);
+    (
+        clean.trim().to_string(),
+        Some(Value::Array(batches).to_string()),
+    )
+}
+
+fn parse_pm_event(input: &str) -> Option<(Vec<Value>, &str)> {
+    let (attrs, body) = input.split_once('>')?;
+    let attrs = attrs.strip_prefix("version=\"1\" fromSeq=\"")?;
+    let (from_seq, to_seq) = attrs.strip_suffix('"')?.split_once("\" toSeq=\"")?;
+    if from_seq.parse::<i64>().ok()? > to_seq.parse::<i64>().ok()? {
+        return None;
+    }
+    // Đọc JSON trước khi tìm thẻ đóng để chấp nhận cả chuỗi JSON chứa ký tự giống thẻ.
+    let mut json = serde_json::Deserializer::from_str(body).into_iter::<Vec<Value>>();
+    let events = json.next()?.ok()?;
+    if events.is_empty() {
+        return None;
+    }
+    let tail = body[json.byte_offset()..]
+        .trim_start()
+        .strip_prefix(PM_EVENT_CLOSE)?;
+    let instruction = pm_event_instruction(to_seq);
+    let tail = tail
+        .strip_prefix("\r\n")
+        .or_else(|| tail.strip_prefix('\n'))
+        .and_then(|line| line.strip_prefix(&instruction))
+        .filter(|rest| rest.is_empty() || rest.starts_with(['\r', '\n']))
+        .unwrap_or(tail);
+    Some((events, tail))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,6 +442,26 @@ mod tests {
     }
 
     #[test]
+    fn strip_pm_event_removes_envelope_and_instruction() {
+        let events = r#"[{"seq":2,"payload":{"summary":"</muop-pm-event>"}}]"#;
+        let prompt = format!(
+            "<muop-pm-event version=\"1\" fromSeq=\"2\" toSeq=\"2\">{events}</muop-pm-event>\r\n{}",
+            pm_event_instruction("2")
+        );
+        let expected: Value = serde_json::from_str(events).unwrap();
+        for trailing_text in ["", "Yêu cầu gốc"] {
+            let (clean, extracted) = strip_pm_event(&format!("{prompt}\n{trailing_text}"));
+            assert_eq!(clean, trailing_text);
+            assert_eq!(
+                serde_json::from_str::<Value>(&extracted.unwrap()).unwrap(),
+                expected
+            );
+        }
+        let invalid = r#"<muop-pm-event version="1" fromSeq="2" toSeq="2">[{"seq":2}]"#;
+        assert_eq!(strip_pm_event(invalid), (invalid.into(), None));
+    }
+
+    #[test]
     fn renders_full_then_compact_delta_then_changed_delta() {
         let settings = DelegationSettings {
             max_depth: 2,
@@ -344,6 +473,7 @@ mod tests {
                 role_hint: "backend".into(),
                 max_concurrent: 2,
                 skip_when_quota_below_pct: None,
+                complexities: Vec::new(),
             }],
             ..Default::default()
         };
@@ -362,6 +492,29 @@ mod tests {
         assert!(full.contains("mode=\"full\""));
         assert!(full.contains("delegate_start"));
         assert!(full.contains("claude-cli:sonnet"));
+        assert!(full.contains(&format!("version=\"{PM_PROTOCOL}\"")));
+        assert!(full.contains("pm_report_verification"));
+        assert_eq!(
+            serde_json::from_str::<PmSnapshot>(&json1).unwrap().protocol,
+            PM_PROTOCOL
+        );
+        let mut old: Value = serde_json::from_str(&json1).unwrap();
+        old.as_object_mut().unwrap().remove("protocol");
+        assert_eq!(
+            serde_json::from_value::<PmSnapshot>(old.clone())
+                .unwrap()
+                .protocol,
+            0
+        );
+        for old_snapshot in [
+            old.to_string(),
+            snap1.hash_hex(),
+            json1.replace(&format!("\"protocol\":{PM_PROTOCOL}"), "\"protocol\":3"),
+        ] {
+            let (upgraded, _, _) =
+                render_pm_context(&snap1, Some(&old_snapshot), "claude-cli", "claude-cli");
+            assert!(upgraded.contains(&format!("version=\"{PM_PROTOCOL}\" mode=\"full\"")));
+        }
 
         let (unchanged, _, _) = render_pm_context(&snap1, Some(&json1), "claude-cli", "claude-cli");
         assert!(unchanged.contains("mode=\"delta\""));
@@ -380,7 +533,7 @@ mod tests {
         );
         let (changed, _, _) = render_pm_context(&snap2, Some(&json1), "claude-cli", "claude-cli");
         assert!(changed.contains("mode=\"delta\""));
-        assert!(changed.contains("đã tạo `2/5`"));
+        assert!(changed.contains("đang giữ `2/5`"));
     }
 
     #[test]

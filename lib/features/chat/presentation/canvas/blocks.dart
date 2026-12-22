@@ -138,64 +138,58 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
                         final collapsedPrompt = layout.collapsedText;
 
                         return Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
+                          crossAxisAlignment: CrossAxisAlignment.end,
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            // Nút xem toàn bộ nằm trên cùng, căn phải
+                            // Nút xem toàn bộ nằm trên cùng, căn phải (không dùng Align để bong bóng ôm gọn nội dung)
                             if (exceedsFiveLines) ...[
-                              Align(
-                                alignment: Alignment.centerRight,
-                                child: InkWell(
-                                  onTap: () {
-                                    _applyState(() {
-                                      if (isExpanded) {
-                                        _expandedPromptTurns.remove(turnIndex);
-                                      } else {
-                                        _expandedPromptTurns.add(turnIndex);
-                                      }
-                                    });
-                                  },
-                                  borderRadius: BorderRadius.circular(4),
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 6,
-                                      vertical: 3,
-                                    ),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Text(
-                                          isExpanded
-                                              ? 'Thu gọn'
-                                              : 'Xem toàn bộ ($hiddenPromptLines dòng ẩn)',
-                                          style: TextStyle(
-                                            fontSize: 12,
-                                            fontWeight: FontWeight.w600,
-                                            color: chatTheme.userBubbleLink,
-                                          ),
-                                        ),
-                                        const SizedBox(width: 2),
-                                        Icon(
-                                          isExpanded
-                                              ? Icons.unfold_less_rounded
-                                              : Icons.unfold_more_rounded,
-                                          size: 16,
+                              InkWell(
+                                onTap: () {
+                                  _applyState(() {
+                                    if (isExpanded) {
+                                      _expandedPromptTurns.remove(turnIndex);
+                                    } else {
+                                      _expandedPromptTurns.add(turnIndex);
+                                    }
+                                  });
+                                },
+                                borderRadius: BorderRadius.circular(4),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 3,
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Text(
+                                        isExpanded
+                                            ? 'Thu gọn'
+                                            : 'Xem toàn bộ ($hiddenPromptLines dòng ẩn)',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w600,
                                           color: chatTheme.userBubbleLink,
                                         ),
-                                      ],
-                                    ),
+                                      ),
+                                      const SizedBox(width: 2),
+                                      Icon(
+                                        isExpanded
+                                            ? Icons.unfold_less_rounded
+                                            : Icons.unfold_more_rounded,
+                                        size: 16,
+                                        color: chatTheme.userBubbleLink,
+                                      ),
+                                    ],
                                   ),
                                 ),
                               ),
                               const SizedBox(height: 4),
                             ],
                             if (userStep.imageUrls.isNotEmpty) ...[
-                              Align(
-                                alignment: Alignment.centerRight,
-                                child: _ChatImageThumbs(
-                                  urls: userStep.imageUrls,
-                                  baseUrl: widget.serverBaseUrl,
-                                ),
+                              _ChatImageThumbs(
+                                urls: userStep.imageUrls,
+                                baseUrl: widget.serverBaseUrl,
                               ),
                               const SizedBox(height: 8),
                             ] else if (userStep.imageCount > 0) ...[
@@ -228,7 +222,40 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
                               (isExpanded || !exceedsFiveLines)
                                   ? promptContent
                                   : collapsedPrompt,
+                              textAlign: TextAlign.left,
                               style: textStyle,
+                            ),
+                            const SizedBox(height: 8),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 6,
+                              alignment: WrapAlignment.end,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                TokenPairChips(
+                                  key: ValueKey('user-tokens-$turnIndex'),
+                                  inputKey: ValueKey(
+                                    'user-input-token-$turnIndex',
+                                  ),
+                                  outputKey: ValueKey(
+                                    'user-output-token-$turnIndex',
+                                  ),
+                                  inputTokens: userStep.inputTokens > 0
+                                      ? userStep.inputTokens
+                                      : estimatePromptTokens(promptContent),
+                                  outputTokens: userStep.outputTokens,
+                                  tooltipPrefix: 'Tin người dùng',
+                                  inputColor: chatTheme.userBubbleText
+                                      .withValues(alpha: 0.86),
+                                  outputColor: chatTheme.userBubbleText
+                                      .withValues(alpha: 0.86),
+                                  textColor: chatTheme.userBubbleText,
+                                  backgroundColor: chatTheme.userBubbleText
+                                      .withValues(alpha: 0.08),
+                                  borderColor: chatTheme.userBubbleText
+                                      .withValues(alpha: 0.22),
+                                ),
+                              ],
                             ),
                           ],
                         );
@@ -444,6 +471,129 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
     );
   }
 
+  /// Khi lượt PM đang chạy live, trộn các bước văn bản (`PLANNER_RESPONSE`) và dòng sự kiện
+  /// `PM_EVENT` theo đúng thứ tự xuất hiện ngay trong phần live text (trên banner kế hoạch).
+  /// Khi live text kết thúc (`liveStream == null`), hàm này không được gọi nên các dòng sự kiện ẩn đi.
+  List<Widget> _buildLiveTextWithPmEvents(
+    BuildContext context,
+    _ChatTurnGroup turn, {
+    required String liveText,
+    required bool isExpanded,
+    required bool isMobile,
+  }) {
+    final textTheme = Theme.of(context).textTheme;
+    final questionStepIndices = turn.questionResponseSteps
+        .map((s) => s.stepIndex)
+        .toSet();
+    final lastPmIdx = turn.agentSteps.lastIndexWhere(
+      (s) => s.type == 'PM_EVENT',
+    );
+    final liveTrimmed = liveText.trim();
+    final items = <Widget>[];
+    String lastRenderedText = '';
+
+    for (var i = 0; i < turn.agentSteps.length; i++) {
+      final step = turn.agentSteps[i];
+      if (step.type == 'PM_EVENT') {
+        items.add(
+          Padding(
+            key: ValueKey('pm-event-step-${step.stepIndex}'),
+            padding: const EdgeInsets.only(bottom: 6),
+            child: PmEventRow(
+              stepContent: step.content,
+              stepIndex: step.stepIndex,
+              timestamp: step.createdAt,
+            ),
+          ),
+        );
+        continue;
+      }
+      if (step.type != 'PLANNER_RESPONSE') continue;
+      if (questionStepIndices.contains(step.stepIndex)) continue;
+      final stepTrimmed = step.content.trim();
+      if (stepTrimmed.isEmpty) continue;
+      if (i > lastPmIdx &&
+          liveTrimmed.isNotEmpty &&
+          (liveTrimmed == stepTrimmed || liveTrimmed.startsWith(stepTrimmed))) {
+        continue;
+      }
+      items.add(
+        Padding(
+          padding: const EdgeInsets.only(bottom: 6),
+          child: _buildResponseSegmentsColumn(
+            context,
+            stepTrimmed,
+            turnIndex: turn.turnIndex,
+            isExpanded: true,
+            isMobile: isMobile,
+          ),
+        ),
+      );
+      lastRenderedText = stepTrimmed;
+    }
+
+    if (liveTrimmed.isNotEmpty && liveTrimmed != lastRenderedText) {
+      final liveLines = liveText.trimRight().split('\n');
+      final canCollapseLive =
+          liveLines.length > _ChatCanvasViewState._collapsedTailLines;
+      final hiddenLiveLines = canCollapseLive
+          ? liveLines.length - _ChatCanvasViewState._collapsedTailLines
+          : 0;
+      if (canCollapseLive) {
+        items.add(
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              onPressed: () {
+                _applyState(() {
+                  if (isExpanded) {
+                    _expandedResponseTurns.remove(turn.turnIndex);
+                  } else {
+                    _expandedResponseTurns.add(turn.turnIndex);
+                  }
+                });
+              },
+              icon: Icon(
+                isExpanded
+                    ? Icons.unfold_less_rounded
+                    : Icons.unfold_more_rounded,
+                size: 16,
+              ),
+              label: Text(
+                isExpanded
+                    ? 'Thu gọn'
+                    : 'Xem toàn bộ ($hiddenLiveLines dòng ẩn)',
+                style: textTheme.labelSmall?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+          ),
+        );
+        items.add(const SizedBox(height: 4));
+      }
+      items.add(
+        _AiResponseTypewriter(
+          text: liveText,
+          builder: (ctx, visibleText) => _buildResponseSegmentsColumn(
+            ctx,
+            canCollapseLive && !isExpanded
+                ? _lastLinesOf(
+                    visibleText,
+                    _ChatCanvasViewState._collapsedTailLines,
+                  )
+                : visibleText.trimRight(),
+            turnIndex: turn.turnIndex,
+            isExpanded: isExpanded,
+            isMobile: isMobile,
+          ),
+        ),
+      );
+    }
+
+    return items;
+  }
+
   /// Thẻ AI đứng riêng khi stream đang chạy nhưng chưa gắn được vào lượt nào trong session
   Widget _buildStandaloneLiveCard(
     BuildContext context,
@@ -575,7 +725,15 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
       // Lượt đã xong nhưng còn tác vụ nền: model sẽ tự trả lời tiếp khi tác vụ xong
       final tasks = stream.backgroundTasks;
       if (tasks.isEmpty) return 'Đang chờ tác vụ nền…';
-      final first = tasks.first.description.trim();
+      // Lần đánh thức đã hẹn (ScheduleWakeup) có id bắt đầu bằng `wakeup:`: model tự trả lời đúng giờ đó
+      final real = tasks.where((t) => !t.id.startsWith('wakeup:')).toList();
+      if (real.isEmpty) {
+        final wake = tasks.first.description.trim();
+        return wake.isEmpty
+            ? 'Đang chờ đến giờ đánh thức…'
+            : 'Đang chờ · $wake';
+      }
+      final first = real.first.description.trim();
       final label = first.isEmpty
           ? 'Đang chờ tác vụ nền'
           : 'Đang chờ tác vụ nền: $first';
@@ -654,6 +812,8 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
     final liveText = liveStream?.streamingText ?? '';
+    final hasLivePmEvents =
+        liveStream != null && turn.agentSteps.any((s) => s.type == 'PM_EVENT');
     final responseText = liveText.trim().isNotEmpty
         ? liveText
         : turn.finalAgentResponse;
@@ -685,9 +845,10 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
     final responseModel = turn.agentSteps.reversed
         .map((s) => s.model)
         .firstWhere((m) => m.isNotEmpty, orElse: () => '');
-    // Thời gian phản hồi chỉ hiện khi lượt đã xong: lượt đang chạy chưa có bước cuối để đo
-    final turnRunning = turn.agentSteps.any((s) => s.status == 'RUNNING');
-    final responseEnd = turnRunning
+    // Thời gian phản hồi chỉ hiện khi lượt đã xong. Không suy ra từ status bước: agy giữ bước
+    // GENERIC ở RUNNING vĩnh viễn trong transcript (lệnh nền, bước đã xong nhưng không ghi DONE),
+    // nên dùng trạng thái thật của lượt (lượt cuối đang stream hoặc session đang chạy).
+    final responseEnd = isTurnActive
         ? null
         : turnResponseEnd(
             turn.agentSteps
@@ -731,79 +892,94 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
           ),
           const SizedBox(height: 10),
         ],
-        if (canCollapse)
-          Align(
-            alignment: Alignment.centerLeft,
-            child: TextButton.icon(
-              onPressed: () {
-                _applyState(() {
-                  if (isExpanded) {
-                    _expandedResponseTurns.remove(turn.turnIndex);
-                  } else {
-                    _expandedResponseTurns.add(turn.turnIndex);
-                  }
-                });
-              },
-              icon: Icon(
-                isExpanded
-                    ? Icons.unfold_less_rounded
-                    : Icons.unfold_more_rounded,
-                size: 16,
-              ),
-              label: Text(
-                isExpanded ? 'Thu gọn' : 'Xem toàn bộ ($hiddenLines dòng ẩn)',
-                style: textTheme.labelSmall?.copyWith(
-                  fontWeight: FontWeight.w700,
+        if (hasLivePmEvents)
+          ..._buildLiveTextWithPmEvents(
+            context,
+            turn,
+            liveText: liveText,
+            isExpanded: isExpanded,
+            isMobile: isMobile,
+          )
+        else ...[
+          if (canCollapse)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                onPressed: () {
+                  _applyState(() {
+                    if (isExpanded) {
+                      _expandedResponseTurns.remove(turn.turnIndex);
+                    } else {
+                      _expandedResponseTurns.add(turn.turnIndex);
+                    }
+                  });
+                },
+                icon: Icon(
+                  isExpanded
+                      ? Icons.unfold_less_rounded
+                      : Icons.unfold_more_rounded,
+                  size: 16,
+                ),
+                label: Text(
+                  isExpanded ? 'Thu gọn' : 'Xem toàn bộ ($hiddenLines dòng ẩn)',
+                  style: textTheme.labelSmall?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
               ),
             ),
-          ),
-        if (canCollapse) const SizedBox(height: 4),
-        if (responseText.isNotEmpty)
-          _AiResponseTypewriter(
-            text: responseText,
-            builder: (ctx, visibleText) => _buildResponseSegmentsColumn(
-              ctx,
-              canCollapse && !isExpanded
-                  ? _lastLinesOf(
-                      visibleText,
-                      _ChatCanvasViewState._collapsedTailLines,
-                    )
-                  : visibleText.trimRight(),
-              turnIndex: turn.turnIndex,
-              isExpanded: isExpanded,
-              isMobile: isMobile,
+          if (canCollapse) const SizedBox(height: 4),
+          if (responseText.isNotEmpty)
+            _AiResponseTypewriter(
+              text: responseText,
+              builder: (ctx, visibleText) => _buildResponseSegmentsColumn(
+                ctx,
+                canCollapse && !isExpanded
+                    ? _lastLinesOf(
+                        visibleText,
+                        _ChatCanvasViewState._collapsedTailLines,
+                      )
+                    : visibleText.trimRight(),
+                turnIndex: turn.turnIndex,
+                isExpanded: isExpanded,
+                isMobile: isMobile,
+              ),
             ),
-          ),
+        ],
         // Banner kế hoạch (agy, Claude, PM) nằm trong bong bóng lượt trả lời này
         ..._planBannersOfTurn(context, turn, isLastTurn: isLastTurn),
         // Lượt phản hồi cuối cùng của AI là dạng hỏi (agy hoặc Claude): luôn render bộ câu hỏi,
         // không kiểm tra điều kiện luồng stream hay cờ awaitingAnswer. Điều kiện luồng stream chỉ
         // kiểm tra khi người dùng gửi đáp án (nếu luồng đã dừng thì gửi như một lượt chat mới).
-        // Yêu cầu quyền dùng tool đang chờ người dùng (Claude `can_use_tool`): thẻ cho phép / từ chối
+        // Yêu cầu quyền dùng tool / duyệt kế hoạch đang chờ người dùng (Claude `can_use_tool`): thẻ cho phép /
+        // từ chối. Không gate bằng `liveStream` (chỉ có khi stream đang chạy): lượt đã trình kế hoạch thì stream
+        // đã dừng ở trạng thái xong nhưng yêu cầu duyệt vẫn được giữ trên stream.
         if (isLastTurn &&
-            liveStream?.permissionRequest != null &&
-            liveStream!.permissionRequest!.isPlan &&
+            widget.activeStream?.permissionRequest?.isPlan == true &&
             widget.onAnswerPlan != null) ...[
           const SizedBox(height: 10),
           PlanPermissionCard(
-            key: ValueKey('plan_${liveStream.permissionRequest!.requestId}'),
-            request: liveStream.permissionRequest!,
+            key: ValueKey(
+              'plan_${widget.activeStream!.permissionRequest!.requestId}',
+            ),
+            request: widget.activeStream!.permissionRequest!,
             onDecision: (decision, feedback) => widget.onAnswerPlan!(
-              liveStream.permissionRequest!.requestId,
+              widget.activeStream!.permissionRequest!.requestId,
               decision,
               feedback,
             ),
           ),
         ] else if (isLastTurn &&
-            liveStream?.permissionRequest != null &&
+            widget.activeStream?.permissionRequest != null &&
             widget.onAnswerPermission != null) ...[
           const SizedBox(height: 10),
           PermissionRequestCard(
-            key: ValueKey('perm_${liveStream!.permissionRequest!.requestId}'),
-            request: liveStream.permissionRequest!,
+            key: ValueKey(
+              'perm_${widget.activeStream!.permissionRequest!.requestId}',
+            ),
+            request: widget.activeStream!.permissionRequest!,
             onAnswer: (allow) => widget.onAnswerPermission!(
-              liveStream.permissionRequest!.requestId,
+              widget.activeStream!.permissionRequest!.requestId,
               allow,
             ),
           ),
@@ -846,22 +1022,45 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
             isTurnActive: isTurnActive,
           ),
         ],
-        if (hasActions || hasAgentMap || turn.groupedFiles.isNotEmpty) ...[
-          const SizedBox(height: 10),
-          // Wrap: trên màn hình hẹp các chip tự xuống dòng thay vì tràn
-          Wrap(
-            spacing: 8,
-            runSpacing: 6,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              if (hasActions) _buildActionsButton(context, turn),
-              if (hasAgentMap) _buildAgentMapChip(context, turn, turnLaneCount),
-              for (final plan in _pmPlansOfTurn(turn))
-                _buildPmPlanChip(context, plan),
-              if (turn.groupedFiles.isNotEmpty) _buildFilesChip(context, turn),
-            ],
-          ),
-        ],
+        () {
+          final pmPlans = _pmPlansOfTurn(turn);
+          final hasTokens =
+              turn.totalInputTokens > 0 || turn.totalOutputTokens > 0;
+          if (!hasActions &&
+              !hasAgentMap &&
+              pmPlans.isEmpty &&
+              turn.groupedFiles.isEmpty &&
+              !hasTokens) {
+            return const SizedBox.shrink();
+          }
+          return Padding(
+            padding: const EdgeInsets.only(top: 10),
+            // Wrap: trên màn hình hẹp các chip tự xuống dòng thay vì tràn
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                if (hasActions) _buildActionsButton(context, turn),
+                if (hasAgentMap)
+                  _buildAgentMapChip(context, turn, turnLaneCount),
+                for (final plan in pmPlans) _buildPmPlanChip(context, plan),
+                if (turn.groupedFiles.isNotEmpty)
+                  _buildFilesChip(context, turn),
+                if (hasTokens)
+                  TokenPairChips(
+                    key: ValueKey('ai-tokens-${turn.turnIndex}'),
+                    inputKey: ValueKey('ai-input-token-${turn.turnIndex}'),
+                    outputKey: ValueKey('ai-output-token-${turn.turnIndex}'),
+                    inputTokens: turn.totalInputTokens,
+                    outputTokens: turn.totalOutputTokens,
+                    cacheTokens: turn.totalCacheTokens,
+                    tooltipPrefix: 'Phản hồi AI',
+                  ),
+              ],
+            ),
+          );
+        }(),
       ],
     );
     final shareFrom = turn.agentSteps.isNotEmpty
@@ -983,20 +1182,23 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
   }
 
   /// Chip "Agent map · N" ở hàng actions của thẻ AI: mở sơ đồ các sub-agent được gọi trong lượt này
-  Widget _buildAgentMapChip(BuildContext context, _ChatTurnGroup turn, int count) {
+  Widget _buildAgentMapChip(
+    BuildContext context,
+    _ChatTurnGroup turn,
+    int count,
+  ) {
     final colorScheme = Theme.of(context).colorScheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
     return InkWell(
       key: Key('chat-turn-agent-map-${turn.turnIndex}'),
       borderRadius: BorderRadius.circular(12),
-      onTap: () =>
-          widget.onOpenTurnAgentMap?.call(
-            turnSpan(
-              agentSteps: turn.agentSteps,
-              userStep: turn.userStep,
-              nextStart: turn.nextTurnStart,
-            ),
-          ),
+      onTap: () => widget.onOpenTurnAgentMap?.call(
+        turnSpan(
+          agentSteps: turn.agentSteps,
+          userStep: turn.userStep,
+          nextStart: turn.nextTurnStart,
+        ),
+      ),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
         decoration: BoxDecoration(

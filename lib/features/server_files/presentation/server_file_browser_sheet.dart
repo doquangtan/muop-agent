@@ -4,6 +4,8 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
+import 'package:muop_agent/core/widgets/throttled_ticker.dart';
+import 'package:muop_agent/core/widgets/token_pair_chips.dart';
 
 import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
@@ -18,6 +20,7 @@ import 'package:muop_agent/features/projects/domain/project_entities.dart';
 import 'package:muop_agent/features/projects/presentation/project_git_history_sheet.dart';
 import 'package:muop_agent/features/sftp/presentation/download_progress.dart';
 import 'package:muop_agent/features/server_files/domain/server_file_entities.dart';
+import 'package:muop_agent/features/server_files/domain/server_files_repository.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:muop_agent/core/state/server_address_provider.dart';
@@ -168,6 +171,11 @@ class ServerFileBrowserSheet extends ConsumerWidget {
     this.initialTab = 0,
     this.workspaceRoot = '',
     this.homeDir = '',
+    this.projectTotalInputTokens = 0,
+    this.projectTotalOutputTokens = 0,
+    this.initialGitStatus,
+    this.onGitCommitted,
+    this.repository,
   });
 
   final String initialPath;
@@ -177,6 +185,11 @@ class ServerFileBrowserSheet extends ConsumerWidget {
   /// Thư mục project gốc và home của server (lấy từ `meta`, không đoán trên client)
   final String workspaceRoot;
   final String homeDir;
+  final int projectTotalInputTokens;
+  final int projectTotalOutputTokens;
+  final ServerGitStatus? initialGitStatus;
+  final VoidCallback? onGitCommitted;
+  final ServerFilesRepository? repository;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -190,6 +203,11 @@ class ServerFileBrowserSheet extends ConsumerWidget {
       initialTab: initialTab,
       workspaceRoot: workspaceRoot,
       homeDir: homeDir,
+      projectTotalInputTokens: projectTotalInputTokens,
+      projectTotalOutputTokens: projectTotalOutputTokens,
+      initialGitStatus: initialGitStatus,
+      onGitCommitted: onGitCommitted,
+      repository: repository,
     );
   }
   static Future<void> show(
@@ -200,6 +218,11 @@ class ServerFileBrowserSheet extends ConsumerWidget {
     int initialTab = 0,
     String workspaceRoot = '',
     String homeDir = '',
+    int projectTotalInputTokens = 0,
+    int projectTotalOutputTokens = 0,
+    ServerGitStatus? initialGitStatus,
+    VoidCallback? onGitCommitted,
+    ServerFilesRepository? repository,
   }) {
     return showModalBottomSheet<void>(
       context: context,
@@ -221,6 +244,11 @@ class ServerFileBrowserSheet extends ConsumerWidget {
               initialTab: initialTab,
               workspaceRoot: workspaceRoot,
               homeDir: homeDir,
+              projectTotalInputTokens: projectTotalInputTokens,
+              projectTotalOutputTokens: projectTotalOutputTokens,
+              initialGitStatus: initialGitStatus,
+              onGitCommitted: onGitCommitted,
+              repository: repository,
             ),
           ),
         ),
@@ -278,6 +306,11 @@ class ServerFileBrowserSheetView extends StatefulWidget {
     this.initialTab = 0,
     this.workspaceRoot = '',
     this.homeDir = '',
+    this.projectTotalInputTokens = 0,
+    this.projectTotalOutputTokens = 0,
+    this.initialGitStatus,
+    this.onGitCommitted,
+    this.repository,
   });
   final String serverAddress;
   final String initialPath;
@@ -286,6 +319,11 @@ class ServerFileBrowserSheetView extends StatefulWidget {
   final int initialTab;
   final String workspaceRoot;
   final String homeDir;
+  final int projectTotalInputTokens;
+  final int projectTotalOutputTokens;
+  final ServerGitStatus? initialGitStatus;
+  final VoidCallback? onGitCommitted;
+  final ServerFilesRepository? repository;
 
   @override
   State<ServerFileBrowserSheetView> createState() => _ServerFileBrowserSheetState();
@@ -298,11 +336,20 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
   bool _isLoading = true;
   String _errorMessage = '';
   String _searchFilter = '';
-  late int _activeTab; // 0 = SFTP Server Browser, 1 = Grouped Files Changed
+  late int _activeTab; // 0 = SFTP Server Browser, 1 = Git Changes & Commit
   bool _showHidden = false;
   _SftpSortMode _sortMode = _SftpSortMode.nameAsc;
   bool _isEditingPath = false;
   late TextEditingController _pathEditController;
+
+  // Trạng thái Git Changes thật & form commit tất cả thay đổi
+  ServerGitStatus? _gitStatus;
+  bool _isLoadingGitStatus = false;
+  String _gitStatusError = '';
+  final TextEditingController _commitMessageController = TextEditingController();
+  bool _isCommitting = false;
+  String _commitError = '';
+  String _commitSuccess = '';
 
   final Set<String> _selectedFilePaths = {};
   bool _isBatchDownloading = false;
@@ -316,6 +363,15 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
   String? _watchedDir;
   StreamSubscription<String>? _changedSub;
 
+  ServerFilesRepository get _repo =>
+      widget.repository ?? AppDependencies.serverFiles;
+
+  String get _gitProjectPath {
+    final p = widget.initialPath.trim();
+    if (p.isNotEmpty) return p;
+    return _currentPath;
+  }
+
   @override
   void initState() {
     super.initState();
@@ -324,13 +380,17 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
         ? widget.initialPath.trim()
         : (widget.workspaceRoot.isNotEmpty ? widget.workspaceRoot : widget.homeDir);
     _pathEditController = TextEditingController(text: _currentPath);
+    _gitStatus = widget.initialGitStatus;
     _changedSub = AppDependencies.explore.changedRooms.listen(_onRoomChanged);
     _loadDirectory(_currentPath);
+    unawaited(_loadGitStatus(silent: _gitStatus != null));
   }
 
   @override
   void dispose() {
     _changedSub?.cancel();
+    _pathEditController.dispose();
+    _commitMessageController.dispose();
     final watched = _watchedDir;
     if (watched != null) AppDependencies.explore.unwatch(watched);
     _watchedDir = null;
@@ -346,12 +406,94 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
     _watchedDir = dir;
   }
 
-  /// Server báo thư mục đang xem đã đổi: nạp lại danh sách, không hiện trạng thái đang tải
+  /// Server báo thư mục đang xem đã đổi: nạp lại danh sách & đối soát Git status
   void _onRoomChanged(String room) {
     final dir = _watchedDir;
     if (dir == null || !mounted) return;
     if (AppDependencies.explore.roomOf(dir) != room) return;
     _loadDirectory(_currentPath, silent: true);
+    unawaited(_loadGitStatus(silent: true));
+  }
+
+  Future<void> _loadGitStatus({bool silent = false}) async {
+    final path = _gitProjectPath.trim();
+    if (path.isEmpty) return;
+    if (!silent && mounted) {
+      setState(() {
+        _isLoadingGitStatus = true;
+        _gitStatusError = '';
+      });
+    }
+    final res = await _repo.fetchGitStatus(
+      address: widget.serverAddress,
+      projectPath: path,
+    );
+    if (!mounted) return;
+    setState(() {
+      _isLoadingGitStatus = false;
+      if (res.ok) {
+        _gitStatus = res;
+        _gitStatusError = '';
+      } else {
+        _gitStatusError = res.error.isNotEmpty
+            ? res.error
+            : 'Không thể đọc trạng thái Git từ máy chủ.';
+      }
+    });
+  }
+
+  Future<void> _handleCommitAll() async {
+    final message = _commitMessageController.text.trim();
+    if (_isCommitting || message.isEmpty) return;
+    final path = (_gitStatus != null && _gitStatus!.repoRoot.isNotEmpty)
+        ? _gitStatus!.repoRoot
+        : _gitProjectPath;
+    if (path.trim().isEmpty) return;
+
+    // Phản hồi tức thì trong 1 khung hình: bật trạng thái đang commit và khóa nút/ô nhập
+    setState(() {
+      _isCommitting = true;
+      _commitError = '';
+      _commitSuccess = '';
+    });
+
+    final res = await _repo.commitGitChanges(
+      address: widget.serverAddress,
+      projectPath: path,
+      message: message,
+      stageAll: true,
+    );
+    if (!mounted) return;
+
+    // Đối soát trạng thái Git thật từ máy chủ sau thao tác (kể cả khi lỗi)
+    final freshStatus = await _repo.fetchGitStatus(
+      address: widget.serverAddress,
+      projectPath: path,
+    );
+    if (!mounted) return;
+
+    setState(() {
+      _isCommitting = false;
+      if (freshStatus.ok) {
+        _gitStatus = freshStatus;
+        _gitStatusError = '';
+      }
+      if (res.ok) {
+        _commitMessageController.clear();
+        _commitSuccess = res.message.isNotEmpty
+            ? res.message
+            : 'Đã commit thành công tất cả thay đổi!';
+        _commitError = '';
+      } else {
+        _commitError = res.message.isNotEmpty
+            ? res.message
+            : 'Không thể tạo commit. Vui lòng kiểm tra lại.';
+      }
+    });
+
+    if (res.ok) {
+      widget.onGitCommitted?.call();
+    }
   }
 
   Future<void> _loadDirectory(String path, {bool silent = false}) async {
@@ -363,7 +505,7 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
       });
     }
 
-    final res = await AppDependencies.serverFiles.fetchServerDirectory(
+    final res = await _repo.fetchServerDirectory(
       address: widget.serverAddress,
       path: path,
       showHidden: _showHidden,
@@ -497,6 +639,9 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
     final textTheme = Theme.of(context).textTheme;
     final isMobile = MediaQuery.sizeOf(context).width < 680;
     final groupedFiles = _groupedSessionFiles;
+    final bool hasGitRepo = _gitStatus != null && _gitStatus!.ok && _gitStatus!.isRepo;
+    final int changesBadgeCount =
+        hasGitRepo ? _gitStatus!.changes.length : groupedFiles.length;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -590,8 +735,8 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
                             ),
                             label: Text(
                               isMobile
-                                  ? '${groupedFiles.length}'
-                                  : 'Changes (${groupedFiles.length})',
+                                  ? '$changesBadgeCount'
+                                  : 'Changes ($changesBadgeCount)',
                             ),
                           ),
                         ],
@@ -1464,7 +1609,8 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
     );
   }
 
-  /// Tab hiển thị các tệp đã nhóm theo Repo / Thư mục kèm số dòng +Added / -Removed và nút Xem Change
+  /// Tab Tệp đã cập nhật: hiển thị đúng Git Changes thật (`GET /api/git/status`),
+  /// chip token toàn dự án, và khung viết commit message + commit tất cả thay đổi.
   Widget _buildGroupedChangesTab(
     BuildContext context,
     List<GroupedFileChange> groupedFiles,
@@ -1472,150 +1618,763 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
     TextTheme textTheme,
     bool isMobile,
   ) {
-    if (groupedFiles.isEmpty) {
-      return Center(
-        child: Text(
-          'Phiên hội thoại này chưa có tệp nào được tác động.',
-          style: textTheme.bodySmall?.copyWith(
-            color: colorScheme.onSurfaceVariant,
-          ),
-        ),
-      );
-    }
+    final gitStatus = _gitStatus;
+    final isRepo = gitStatus != null && gitStatus.ok && gitStatus.isRepo;
+    final gitChanges = isRepo ? gitStatus.changes : const <GitFileChange>[];
+    final reduceMotion = reduceMotionOf(context);
+    final animDur =
+        reduceMotion ? Duration.zero : const Duration(milliseconds: 200);
 
-    // Nhóm theo Repo (`muop-erp-server`, `muop-erp-app`, `muop-agent`, `system`)
-    final byRepo = <String, List<GroupedFileChange>>{};
-    for (final f in groupedFiles) {
-      byRepo.putIfAbsent(f.repo, () => []).add(f);
-    }
+    final int totalAdded = isRepo
+        ? gitStatus.totalAddedLines
+        : groupedFiles.fold<int>(0, (s, f) => s + f.addedLines);
+    final int totalRemoved = isRepo
+        ? gitStatus.totalRemovedLines
+        : groupedFiles.fold<int>(0, (s, f) => s + f.removedLines);
+    final int filesCount = isRepo ? gitChanges.length : groupedFiles.length;
 
     return ListView(
       padding: const EdgeInsets.all(12),
       children: [
-        for (final entry in byRepo.entries) ...[
-          Padding(
-            padding: const EdgeInsets.only(bottom: 6, top: 4),
-            child: Row(
-              children: [
-                Icon(
-                  Icons.inventory_2_outlined,
-                  size: 15,
-                  color: colorScheme.primary,
-                ),
-                const SizedBox(width: 6),
-                Text(
-                  '${entry.key} (${entry.value.length} tệp)',
-                  style: textTheme.labelMedium?.copyWith(
-                    fontWeight: FontWeight.w800,
+        // 1. Thanh tóm tắt Git Changes & Token toàn dự án
+        Container(
+          key: const Key('changes-summary-header'),
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: colorScheme.surfaceContainerLow,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: colorScheme.outlineVariant),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(
+                    isRepo ? Icons.difference_rounded : Icons.folder_copy_outlined,
+                    size: 16,
                     color: colorScheme.primary,
                   ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text(
+                          isRepo
+                              ? '$filesCount tệp thay đổi (Git)'
+                              : '$filesCount tệp trong phiên',
+                          style: textTheme.labelLarge?.copyWith(
+                            fontWeight: FontWeight.w800,
+                            color: colorScheme.onSurface,
+                          ),
+                        ),
+                        if (isRepo && gitStatus.branch.isNotEmpty)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: colorScheme.primaryContainer.withAlpha(130),
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.account_tree_rounded,
+                                  size: 11,
+                                  color: colorScheme.primary,
+                                ),
+                                const SizedBox(width: 3),
+                                Text(
+                                  gitStatus.branch,
+                                  style: textTheme.labelSmall?.copyWith(
+                                    fontFamily: 'monospace',
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: colorScheme.primary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        if (totalAdded > 0 || totalRemoved > 0)
+                          _buildDiffStatPill(totalAdded, totalRemoved, textTheme),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    key: const Key('changes-refresh-btn'),
+                    tooltip: 'Đối soát lại Git Changes',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: (_isLoadingGitStatus || _isCommitting)
+                        ? null
+                        : () => unawaited(_loadGitStatus()),
+                    icon: _isLoadingGitStatus
+                        ? const SizedBox(
+                            width: 15,
+                            height: 15,
+                            child: ThrottledSpinner(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.refresh_rounded, size: 18),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(
+                    'Token toàn dự án:',
+                    style: textTheme.labelSmall?.copyWith(
+                      color: colorScheme.onSurfaceVariant,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  TokenPairChips(
+                    key: const Key('changes-tab-project-tokens'),
+                    inputKey: const Key('changes-tab-project-input-token'),
+                    outputKey: const Key('changes-tab-project-output-token'),
+                    inputTokens: widget.projectTotalInputTokens,
+                    outputTokens: widget.projectTotalOutputTokens,
+                    tooltipPrefix: 'Toàn dự án',
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 10),
+
+        // 2. Khu vực báo lỗi tải Git Status (nếu có)
+        if (_gitStatusError.isNotEmpty) ...[
+          Container(
+            key: const Key('changes-git-error'),
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: colorScheme.errorContainer.withAlpha(110),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: colorScheme.error.withAlpha(110)),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.error_outline_rounded, size: 16, color: colorScheme.error),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _gitStatusError,
+                    style: textTheme.bodySmall?.copyWith(color: colorScheme.error),
+                  ),
+                ),
+                TextButton(
+                  onPressed: _isLoadingGitStatus
+                      ? null
+                      : () => unawaited(_loadGitStatus()),
+                  child: const Text('Thử lại'),
                 ),
               ],
             ),
           ),
-          for (final f in entry.value)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 6),
-              child: InkWell(
-                borderRadius: BorderRadius.circular(10),
-                onTap: () => ServerFileBrowserSheet.showFilePreviewAndDiff(
-                  context,
-                  filePath: f.path,
-                  groupedChange: f,
-                  onDownloadFile: _downloadFile,
-                ),
-                child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          const SizedBox(height: 10),
+        ],
+
+        // 3. Khung Viết Commit Message & Commit tất cả Git Changes
+        AnimatedSize(
+          duration: animDur,
+          curve: Curves.easeOutCubic,
+          alignment: Alignment.topCenter,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (_commitSuccess.isNotEmpty) ...[
+                Container(
+                  key: const Key('git-commit-success'),
+                  margin: const EdgeInsets.only(bottom: 10),
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
                   decoration: BoxDecoration(
-                    color: colorScheme.surfaceContainerLow,
+                    color: context.status.success.withAlpha(28),
                     borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: colorScheme.outlineVariant),
+                    border: Border.all(
+                      color: context.status.success.withAlpha(110),
+                    ),
                   ),
                   child: Row(
                     children: [
-                      _buildActionBadge(f.action, textTheme),
+                      Icon(
+                        Icons.check_circle_rounded,
+                        size: 16,
+                        color: context.status.success,
+                      ),
                       const SizedBox(width: 8),
                       Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              children: [
-                                Expanded(
-                                  child: Text(
-                                    f.basename,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: textTheme.bodySmall?.copyWith(
-                                      fontWeight: FontWeight.w700,
-                                    ),
-                                  ),
-                                ),
-                                if (f.addedLines > 0 || f.removedLines > 0) ...[
-                                  const SizedBox(width: 6),
-                                  _buildDiffStatPill(
-                                    f.addedLines,
-                                    f.removedLines,
-                                    textTheme,
-                                  ),
-                                ],
-                              ],
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              f.path,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: textTheme.labelSmall?.copyWith(
-                                fontFamily: 'monospace',
-                                fontSize: 10,
-                                color: colorScheme.onSurfaceVariant,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      OutlinedButton.icon(
-                        onPressed: () =>
-                            ServerFileBrowserSheet.showFilePreviewAndDiff(
-                          context,
-                          filePath: f.path,
-                          groupedChange: f,
-                          onDownloadFile: _downloadFile,
-                        ),
-                        style: OutlinedButton.styleFrom(
-                          visualDensity: VisualDensity.compact,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 4,
+                        child: Text(
+                          _commitSuccess,
+                          style: textTheme.bodySmall?.copyWith(
+                            color: context.status.success,
+                            fontWeight: FontWeight.w700,
                           ),
                         ),
-                        icon: const Icon(Icons.difference_outlined, size: 14),
-                        label: Text(
-                          isMobile ? 'Diff' : 'Xem Change',
-                          style: const TextStyle(fontSize: 11.5),
-                        ),
                       ),
-                      const SizedBox(width: 4),
-                      IconButton.filledTonal(
-                        tooltip: 'Tải file về máy',
+                      IconButton(
                         visualDensity: VisualDensity.compact,
-                        onPressed: _downloadingPath == f.path
-                            ? null
-                            : () => _downloadFile(f.path),
-                        icon: const Icon(Icons.download_rounded, size: 15),
+                        onPressed: () => setState(() => _commitSuccess = ''),
+                        icon: const Icon(Icons.close_rounded, size: 16),
                       ),
                     ],
                   ),
                 ),
+              ],
+              if (_commitError.isNotEmpty) ...[
+                Container(
+                  key: const Key('git-commit-error'),
+                  margin: const EdgeInsets.only(bottom: 10),
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                  decoration: BoxDecoration(
+                    color: colorScheme.errorContainer.withAlpha(110),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: colorScheme.error.withAlpha(110)),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.error_outline_rounded,
+                        size: 16,
+                        color: colorScheme.error,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          _commitError,
+                          style: textTheme.bodySmall?.copyWith(
+                            color: colorScheme.error,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () => setState(() => _commitError = ''),
+                        icon: const Icon(Icons.close_rounded, size: 16),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              if (isRepo && gitChanges.isNotEmpty) ...[
+                Container(
+                  key: const Key('git-commit-box'),
+                  margin: const EdgeInsets.only(bottom: 12),
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: colorScheme.surfaceContainerLow,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: colorScheme.primary.withAlpha(90),
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(
+                            Icons.commit_rounded,
+                            size: 16,
+                            color: colorScheme.primary,
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              'Commit tất cả thay đổi (${gitChanges.length} tệp)',
+                              style: textTheme.labelMedium?.copyWith(
+                                fontWeight: FontWeight.w800,
+                                color: colorScheme.onSurface,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      ValueListenableBuilder<TextEditingValue>(
+                        valueListenable: _commitMessageController,
+                        builder: (ctx, value, _) {
+                          final canSubmit =
+                              !_isCommitting && value.text.trim().isNotEmpty;
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              TextField(
+                                key: const Key('git-commit-message-field'),
+                                controller: _commitMessageController,
+                                enabled: !_isCommitting,
+                                minLines: 2,
+                                maxLines: 4,
+                                textInputAction: TextInputAction.newline,
+                                style: textTheme.bodySmall,
+                                decoration: InputDecoration(
+                                  hintText:
+                                      'Nhập commit message cho tất cả git change (vd: feat: cập nhật giao diện)...',
+                                  isDense: true,
+                                  filled: true,
+                                  fillColor: colorScheme.surfaceContainerLowest,
+                                  border: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                  contentPadding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 10,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 6,
+                                alignment: WrapAlignment.spaceBetween,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  Text(
+                                    'Sẽ tự động stage toàn bộ (git add -A)',
+                                    style: textTheme.labelSmall?.copyWith(
+                                      color: colorScheme.onSurfaceVariant,
+                                      fontSize: 11,
+                                    ),
+                                  ),
+                                  FilledButton.icon(
+                                    key: const Key('git-commit-submit-btn'),
+                                    onPressed: canSubmit
+                                        ? () => unawaited(_handleCommitAll())
+                                        : null,
+                                    style: FilledButton.styleFrom(
+                                      visualDensity: VisualDensity.compact,
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 14,
+                                        vertical: 10,
+                                      ),
+                                    ),
+                                    icon: _isCommitting
+                                        ? SizedBox(
+                                            width: 14,
+                                            height: 14,
+                                            child: ThrottledSpinner(
+                                              strokeWidth: 2,
+                                              color: colorScheme.onPrimary,
+                                            ),
+                                          )
+                                        : const Icon(
+                                            Icons.check_rounded,
+                                            size: 16,
+                                          ),
+                                    label: Text(
+                                      _isCommitting
+                                          ? 'Đang commit…'
+                                          : 'Commit tất cả (${gitChanges.length})',
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          );
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+
+        // 4. Danh sách tệp thay đổi (ưu tiên Git Changes thật)
+        if (_isLoadingGitStatus && gitStatus == null)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 32),
+            child: Center(
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const ThrottledSpinner(size: 16, strokeWidth: 2),
+                  const SizedBox(width: 10),
+                  Text(
+                    'Đang đọc trạng thái Git từ máy chủ…',
+                    style: textTheme.bodySmall?.copyWith(
+                      color: colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
               ),
             ),
-          const SizedBox(height: 8),
+          )
+        else if (isRepo) ...[
+          if (gitChanges.isEmpty)
+            Container(
+              key: const Key('git-clean-empty-state'),
+              padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 16),
+              decoration: BoxDecoration(
+                color: colorScheme.surfaceContainerLow,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: colorScheme.outlineVariant),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.verified_outlined,
+                    size: 28,
+                    color: context.status.success,
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    'Working tree sạch — không có tệp thay đổi so với HEAD.',
+                    textAlign: TextAlign.center,
+                    style: textTheme.bodySmall?.copyWith(
+                      color: colorScheme.onSurfaceVariant,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  OutlinedButton.icon(
+                    onPressed: () {
+                      ProjectGitHistorySheet.show(
+                        context,
+                        projectPath: gitStatus.repoRoot.isNotEmpty
+                            ? gitStatus.repoRoot
+                            : _gitProjectPath,
+                      );
+                    },
+                    icon: const Icon(Icons.account_tree_outlined, size: 15),
+                    label: const Text('Xem lịch sử Commit'),
+                  ),
+                ],
+              ),
+            )
+          else
+            for (final change in gitChanges)
+              _buildGitChangeTile(
+                context,
+                change,
+                colorScheme,
+                textTheme,
+                isMobile,
+              ),
+        ] else ...[
+          // Không phải kho Git: fallback sang danh sách tệp chạm trong phiên
+          if (gitStatus != null && !gitStatus.isRepo)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text(
+                'Thư mục này chưa khởi tạo Git — hiển thị các tệp đã chạm trong phiên.',
+                style: textTheme.labelSmall?.copyWith(
+                  color: colorScheme.onSurfaceVariant,
+                  fontStyle: FontStyle.italic,
+                ),
+              ),
+            ),
+          if (groupedFiles.isEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 28),
+              child: Center(
+                child: Text(
+                  'Phiên hội thoại này chưa có tệp nào được tác động.',
+                  style: textTheme.bodySmall?.copyWith(
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            )
+          else
+            ..._buildSessionFallbackTiles(
+              context,
+              groupedFiles,
+              colorScheme,
+              textTheme,
+              isMobile,
+            ),
         ],
       ],
     );
+  }
+
+  Widget _buildGitChangeTile(
+    BuildContext context,
+    GitFileChange change,
+    ColorScheme colorScheme,
+    TextTheme textTheme,
+    bool isMobile,
+  ) {
+    final grouped = GroupedFileChange(
+      path: change.path,
+      action: change.actionCode,
+      repo: _gitStatus?.repoRoot.split('/').where((s) => s.isNotEmpty).lastOrNull ??
+          '',
+      agentNames: const [],
+      touchCount: 1,
+      addedLines: change.addedLines,
+      removedLines: change.removedLines,
+      diffPreview: '',
+      lastTimestamp: DateTime.now(),
+    );
+    final isDeleted = change.status == 'deleted';
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: () => ServerFileBrowserSheet.showFilePreviewAndDiff(
+          context,
+          filePath: change.path,
+          groupedChange: grouped,
+          onDownloadFile: _downloadFile,
+        ),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(
+            color: colorScheme.surfaceContainerLow,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: colorScheme.outlineVariant),
+          ),
+          child: Row(
+            children: [
+              _buildActionBadge(change.actionCode, textTheme),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            change.basename,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: textTheme.bodySmall?.copyWith(
+                              fontWeight: FontWeight.w700,
+                              decoration: isDeleted
+                                  ? TextDecoration.lineThrough
+                                  : null,
+                            ),
+                          ),
+                        ),
+                        if (change.isBinary) ...[
+                          const SizedBox(width: 6),
+                          Text(
+                            'Binary',
+                            style: textTheme.labelSmall?.copyWith(
+                              fontFamily: 'monospace',
+                              fontSize: 10,
+                              color: colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ] else if (change.addedLines > 0 ||
+                            change.removedLines > 0) ...[
+                          const SizedBox(width: 6),
+                          _buildDiffStatPill(
+                            change.addedLines,
+                            change.removedLines,
+                            textTheme,
+                          ),
+                        ],
+                      ],
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      change.relativePath.isNotEmpty
+                          ? change.relativePath
+                          : change.path,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: textTheme.labelSmall?.copyWith(
+                        fontFamily: 'monospace',
+                        fontSize: 10,
+                        color: colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                onPressed: () => ServerFileBrowserSheet.showFilePreviewAndDiff(
+                  context,
+                  filePath: change.path,
+                  groupedChange: grouped,
+                  onDownloadFile: _downloadFile,
+                ),
+                style: OutlinedButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
+                ),
+                icon: const Icon(Icons.difference_outlined, size: 14),
+                label: Text(
+                  isMobile ? 'Diff' : 'Xem Change',
+                  style: const TextStyle(fontSize: 11.5),
+                ),
+              ),
+              if (!isDeleted) ...[
+                const SizedBox(width: 4),
+                IconButton.filledTonal(
+                  tooltip: 'Tải file về máy',
+                  visualDensity: VisualDensity.compact,
+                  onPressed: _downloadingPath == change.path
+                      ? null
+                      : () => _downloadFile(change.path),
+                  icon: const Icon(Icons.download_rounded, size: 15),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  List<Widget> _buildSessionFallbackTiles(
+    BuildContext context,
+    List<GroupedFileChange> groupedFiles,
+    ColorScheme colorScheme,
+    TextTheme textTheme,
+    bool isMobile,
+  ) {
+    final byRepo = <String, List<GroupedFileChange>>{};
+    for (final f in groupedFiles) {
+      byRepo.putIfAbsent(f.repo, () => []).add(f);
+    }
+    return [
+      for (final entry in byRepo.entries) ...[
+        Padding(
+          padding: const EdgeInsets.only(bottom: 6, top: 4),
+          child: Row(
+            children: [
+              Icon(
+                Icons.inventory_2_outlined,
+                size: 15,
+                color: colorScheme.primary,
+              ),
+              const SizedBox(width: 6),
+              Text(
+                '${entry.key} (${entry.value.length} tệp)',
+                style: textTheme.labelMedium?.copyWith(
+                  fontWeight: FontWeight.w800,
+                  color: colorScheme.primary,
+                ),
+              ),
+            ],
+          ),
+        ),
+        for (final f in entry.value)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(10),
+              onTap: () => ServerFileBrowserSheet.showFilePreviewAndDiff(
+                context,
+                filePath: f.path,
+                groupedChange: f,
+                onDownloadFile: _downloadFile,
+              ),
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
+                decoration: BoxDecoration(
+                  color: colorScheme.surfaceContainerLow,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: colorScheme.outlineVariant),
+                ),
+                child: Row(
+                  children: [
+                    _buildActionBadge(f.action, textTheme),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  f.basename,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: textTheme.bodySmall?.copyWith(
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                              if (f.addedLines > 0 || f.removedLines > 0) ...[
+                                const SizedBox(width: 6),
+                                _buildDiffStatPill(
+                                  f.addedLines,
+                                  f.removedLines,
+                                  textTheme,
+                                ),
+                              ],
+                            ],
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            f.path,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: textTheme.labelSmall?.copyWith(
+                              fontFamily: 'monospace',
+                              fontSize: 10,
+                              color: colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    OutlinedButton.icon(
+                      onPressed: () =>
+                          ServerFileBrowserSheet.showFilePreviewAndDiff(
+                            context,
+                            filePath: f.path,
+                            groupedChange: f,
+                            onDownloadFile: _downloadFile,
+                          ),
+                      style: OutlinedButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 4,
+                        ),
+                      ),
+                      icon: const Icon(Icons.difference_outlined, size: 14),
+                      label: Text(
+                        isMobile ? 'Diff' : 'Xem Change',
+                        style: const TextStyle(fontSize: 11.5),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    IconButton.filledTonal(
+                      tooltip: 'Tải file về máy',
+                      visualDensity: VisualDensity.compact,
+                      onPressed: _downloadingPath == f.path
+                          ? null
+                          : () => _downloadFile(f.path),
+                      icon: const Icon(Icons.download_rounded, size: 15),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        const SizedBox(height: 8),
+      ],
+    ];
   }
 
   Widget _buildActionBadge(String action, TextTheme textTheme) {
@@ -1626,6 +2385,14 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
       bg = context.status.success.withAlpha(35);
       fg = context.status.success;
       label = 'NEW';
+    } else if (action == 'DELETE') {
+      bg = context.scheme.error.withAlpha(35);
+      fg = context.scheme.error;
+      label = 'DEL';
+    } else if (action == 'RENAME') {
+      bg = context.scheme.primary.withAlpha(35);
+      fg = context.scheme.primary;
+      label = 'REN';
     } else if (action == 'EDIT') {
       bg = context.status.warning.withAlpha(35);
       fg = context.status.warning;

@@ -87,11 +87,18 @@ class _TurnActionsSectionState extends State<_TurnActionsSection> {
                   Padding(
                     padding: const EdgeInsets.only(bottom: 6),
                     child: InkWell(
-                      key: ValueKey('turn-action-${action.step.stepIndex}-'
-                          '${action.kind.name}-${action.toolCall?.name ?? ''}'),
+                      key: ValueKey(
+                        'turn-action-${action.step.stepIndex}-'
+                        '${action.kind.name}-${action.toolCall?.name ?? ''}',
+                      ),
                       borderRadius: BorderRadius.circular(6),
                       onTap: () => widget.onTapStep(action.step),
-                      child: _buildAction(context, action, colorScheme, textTheme),
+                      child: _buildAction(
+                        context,
+                        action,
+                        colorScheme,
+                        textTheme,
+                      ),
                     ),
                   ),
               ],
@@ -128,8 +135,8 @@ class _TurnActionsSectionState extends State<_TurnActionsSection> {
         );
       case TurnActionKind.text:
         return Text(
-          action.step.content.trim(),
-          maxLines: 3,
+          actionPreviewText(action.step.content),
+          maxLines: 2,
           overflow: TextOverflow.ellipsis,
           style: textTheme.bodySmall?.copyWith(
             color: colorScheme.onSurface,
@@ -158,7 +165,11 @@ class _TurnActionsSectionState extends State<_TurnActionsSection> {
       case TurnActionKind.other:
         return Row(
           children: [
-            Icon(action.step.icon, size: 14, color: colorScheme.onSurfaceVariant),
+            Icon(
+              action.step.icon,
+              size: 14,
+              color: colorScheme.onSurfaceVariant,
+            ),
             const SizedBox(width: 6),
             Flexible(
               child: Text(
@@ -251,7 +262,7 @@ class _TurnActionsSectionState extends State<_TurnActionsSection> {
         break;
     }
 
-    return Row(
+    final row = Row(
       children: [
         Icon(icon, size: 14, color: colorScheme.onSurfaceVariant),
         const SizedBox(width: 6),
@@ -302,5 +313,29 @@ class _TurnActionsSectionState extends State<_TurnActionsSection> {
         ],
       ],
     );
+    // Tạo tệp: dòng thứ hai nêu thư mục đích để biết tệp nằm ở đâu (tối đa 2 dòng cho mục này)
+    if (tc.name == 'write_file' && path.isNotEmpty) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          row,
+          Padding(
+            padding: const EdgeInsets.only(left: 20, top: 1),
+            child: Text(
+              shortParentDir(path),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: textTheme.labelSmall?.copyWith(
+                fontFamily: 'monospace',
+                fontSize: 10,
+                color: colorScheme.onSurfaceVariant.withValues(alpha: 0.8),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+    return row;
   }
 }

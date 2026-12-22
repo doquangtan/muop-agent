@@ -83,6 +83,7 @@ pub(super) fn finish_turn(
             match provider {
                 Provider::Agy => agy_no_answer_reason(),
                 Provider::ClaudeCli => claude_no_answer_reason(),
+                Provider::Codex => no_answer_reason_for("Codex", &[]),
             }
         } else {
             friendly_error(&raw)
@@ -205,12 +206,15 @@ pub(super) fn finish_turn(
     // Tin xếp hàng follow-up của cuộc hội thoại được gửi sau khi lượt này đã ghi trạng thái kết thúc
     // (trạng thái `is_running` đã được cập nhật ở trên). Dừng lượt cũng không xóa hàng này.
     queue::drain_follow_up(state, &st.tracked_id);
+    crate::delegation::wake::kick(&st.tracked_id);
 
     if provider == Provider::Agy {
         spawn_agy_sync(st.tracked_id.clone(), 300);
         // Lượt vừa kết thúc (hoàn tất, lỗi hoặc bị dừng): lấy lại quota sau khi agy đã ghi nhận lượt
         crate::agy_account::request_refresh();
     }
+    // Claude và Codex: lượt vừa kết thúc thì ghi lại quota của đúng provider đó (nền, không chặn)
+    crate::scanner::quota_refresh::request(state, provider);
 
     let cleanup_state = state.clone();
     let cid_cleanup = st.tracked_id;
@@ -254,6 +258,7 @@ pub(super) fn mark_stream_crashed(state: &AppState, cid: &str) {
         state.broadcast_stream_state(&st);
     }
     state.broadcast_session_update(cid);
+    crate::delegation::wake::kick(cid);
 }
 
 fn process_alive(pid: u32) -> bool {
@@ -336,13 +341,16 @@ fn stop_one_turn(state: &AppState, cid: &str) -> bool {
     crate::infra::store::delete_running_turn(cid);
     clear_channel(state, cid);
 
+    // Codex: `turn/interrupt` cho lượt; tiến trình app-server dùng chung được giữ lại
+    let codex_interrupted = super::codex_session::interrupt(state, cid);
+
     // Claude (tiến trình sống nhiều lượt): dừng bằng interrupt và GIỮ tiến trình, như extension Claude Code.
     // Không có kênh đó thì dừng theo pid như trước.
     // Dừng cả tác vụ nền (đang chờ `background_wait` hoặc còn chạy sau khi dừng lượt)
     // Đang chờ duyệt kế hoạch/quyền (không còn hẹn giờ): dừng thì từ chối để tiến trình Claude không treo
     super::claude_channel::deny_pending_on_stop(state, cid);
     let stopped_tasks = super::claude_session::stop_background(cid);
-    if !super::claude_session::interrupt(cid) && !stopped_tasks {
+    if !codex_interrupted && !super::claude_session::interrupt(cid) && !stopped_tasks {
         let Some(pid) = pid_opt else {
             return false;
         };
@@ -395,6 +403,7 @@ pub(crate) fn provider_text_error(provider: Provider, text: &str) -> Option<Stri
                 || lower.starts_with("api error:")
                 || lower.starts_with("error:")
         }
+        Provider::Codex => lower.starts_with("error:") || lower.starts_with("you've hit your "),
     };
     let is_agy_verification = provider == Provider::Agy
         && has_error_prefix

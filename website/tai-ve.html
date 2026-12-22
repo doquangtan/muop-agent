@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tải về — Mướp Agents</title>
+  <meta name="description" content="Tải Mướp Agents cho Linux (deb), macOS (pkg), Android (APK) và iOS (IPA, TrollStore).">
+  <meta property="og:title" content="Tải về — Mướp Agents">
+  <meta property="og:description" content="Tải Mướp Agents cho Linux (deb), macOS (pkg), Android (APK) và iOS (IPA, TrollStore).">
+  <meta property="og:image" content="assets/img/dashboard.png">
+  <link rel="icon" type="image/png" href="assets/img/favicon.png">
+  <link rel="stylesheet" href="assets/css/style.css?v=6">
+</head>
+<body>
+
+<header class="site-header">
+  <nav class="wrap nav">
+    <a class="brand" href="index.html">
+      <img class="brand-logo" src="assets/img/logo-96.png" alt="" width="36" height="36">
+      <span>Mướp Agents</span>
+    </a>
+    <button class="nav-toggle" id="navToggle" aria-label="Mở menu">☰</button>
+    <div class="nav-links" id="navLinks">
+      <a href="tinh-nang.html">Tính năng</a>
+      <a href="index.html#pm-mode">PM Mode</a>
+      <a href="dich-vu-proxy.html">Dịch vụ proxy</a>
+      <a href="tai-ve.html">Tải về</a>
+      <a href="cai-dat.html">Cài đặt</a>
+      <a href="https://github.com/doquangtan/muop-agent" target="_blank" rel="noopener noreferrer">GitHub</a>
+      <a href="api.html" class="btn btn-ghost btn-small">Tài liệu API</a>
+    </div>
+  </nav>
+</header>
+
+<main>
+
+<!-- ============ TẢI VỀ ============ -->
+<section class="section" id="tai-ve">
+  <div class="wrap">
+    <div class="section-head">
+      <span class="eyebrow">Tải về</span>
+      <h2>Cài server trước, rồi cài app</h2>
+      <p class="lead">Mướp Agents gồm hai phần. <strong>Server</strong> chạy trên máy Linux hoặc Mac có agent và là bắt buộc. Trên Mac, app đã đóng gói sẵn server. <strong>App điện thoại</strong> chỉ hoạt động sau khi đã kết nối tới server.</p>
+    </div>
+
+    <div class="dl-flow">
+      <div class="dl-servers">
+      <div class="dl-card dl-server">
+        <span class="dl-step-tag dl-step-required">Bước 1 · Bắt buộc</span>
+        <div class="dl-os">Server · Linux Ubuntu / Debian (amd64)</div>
+        <h3>Cài bằng một lệnh</h3>
+        <p class="dl-meta">muop-agent-server_1.1.18-18 · 19.8 MB · muop-agent-ui_1.1.18-18 · 11.5 MB</p>
+        <p>Chạy lệnh dưới đây trong terminal (cần quyền sudo). Script tự tải đúng gói và hỏi bạn cài <strong>máy chủ</strong>, <strong>ứng dụng</strong> hoặc cả hai. Chạy lại đúng lệnh này để nâng cấp lên bản mới.</p>
+        <div class="codeblock">
+          <pre>curl -fsSL https://agents.muop.vn/install.sh | sh</pre>
+          <button class="copy" type="button">Sao chép</button>
+        </div>
+        <div class="callout" style="margin: 14px 0;">
+          <div class="mark">!</div>
+          <p><strong>Không muốn cài ứng dụng?</strong> Chỉ cần cài <strong>server</strong>, sau đó mở <code>http://&lt;ip-máy-chủ&gt;:8788</code> trên trình duyệt (máy tính hoặc điện thoại cùng mạng LAN) để dùng toàn bộ giao diện web. Cách này tiện hơn khi không muốn cài app.</p>
+        </div>
+        <div style="display: flex; gap: 10px; flex-wrap: wrap; margin: 12px 0;">
+          <a class="btn btn-primary dl-btn" href="assets/downloads/muop-agent-server_1.1.18-18_amd64.deb" download>Tải server .deb</a>
+          <a class="btn btn-ghost dl-btn" href="assets/downloads/muop-agent-ui_1.1.18-18_amd64.deb" download>Tải ứng dụng .deb</a>
+        </div>
+        <p class="dl-count"><span data-dl-platform="linux">—</span> lượt tải</p>
+        <div class="sha">SHA-256 server <code>960013faf6379cf888feec84b484551182f412e024a10c5511f70e8f684653b7</code></div>
+        <div class="sha">SHA-256 ứng dụng <code>30de577792c65cc0e1edf16606d4edbc70f4adae4a35b7664b8dcd7ad03ef416</code></div>
+      </div>
+      <div class="dl-card dl-server">
+        <span class="dl-step-tag dl-step-required">Bước 1 · Bắt buộc</span>
+        <div class="dl-os">Server · macOS (Apple Silicon)</div>
+        <h3>Gói cài đặt .pkg (có sẵn server)</h3>
+        <p class="dl-meta">muop-agent-macos-1.1.18-18.pkg · 51.9 MB · v1.1.18 (18)</p>
+        <div class="codeblock">
+          <pre>curl -fsSL https://agents.muop.vn/install.sh | sh</pre>
+          <button class="copy" type="button">Sao chép</button>
+        </div>
+        <div class="callout" style="margin: 14px 0;">
+          <div class="mark">!</div>
+          <p><strong>Không muốn cài ứng dụng?</strong> Trong trình cài đặt, giữ <strong>Máy chủ</strong> và bỏ chọn <strong>Ứng dụng</strong>. Sau đó mở <code>http://&lt;ip-máy-chủ&gt;:8788</code> trên trình duyệt (máy tính hoặc điện thoại cùng mạng LAN) để dùng toàn bộ giao diện web. Cách này tiện hơn khi không muốn cài app.</p>
+        </div>
+        <p>Mở file <code>.pkg</code> và làm theo trình cài đặt. Trình cài đặt cài app <strong>Mướp Agents</strong> và <strong>server</strong> đi kèm; server tự chạy nền, không cần cài riêng. Thoát app không tắt server; muốn tắt server thì dùng icon trên thanh menu. Nếu thiếu ffmpeg hoặc FUSE-T, trình cài mở Terminal để cài (cần mật khẩu admin). Bản này chỉ chạy trên Mac chip Apple Silicon.</p>
+        <p class="dl-hint">Nếu macOS chặn lần mở đầu, bấm chuột phải vào file và chọn Mở.</p>
+        <p class="dl-count"><span data-dl-platform="macos">—</span> lượt tải</p>
+        <a class="btn btn-primary dl-btn" href="assets/downloads/muop-agent-macos-1.1.18-18.pkg" download>Tải .pkg</a>
+        <div class="sha">SHA-256 <code>d5d88e3362246f74799444bdf3083bc1883a7e1ece9f8b89a393e27d6cf415f0</code></div>
+      </div>
+      </div>
+
+      <div class="dl-link" role="note">
+        <span class="dl-line" aria-hidden="true"></span>
+        <span class="dl-arrow" aria-hidden="true">▼</span>
+        <p>Sau khi server chạy trên Linux hoặc macOS, điện thoại kết nối tới server qua mạng LAN. Trong app, nhập địa chỉ <code>http://&lt;ip-máy-server&gt;:8787</code>. Nếu tường lửa đang bật, mở cổng <code>8787</code>.</p>
+      </div>
+
+      <div class="dl-clients-head">
+        <span class="dl-step-tag">Bước 2 · Cài app trên điện thoại</span>
+      </div>
+
+      <div class="dl-clients">
+      <div class="dl-card dl-client">
+        <div class="dl-os">Android</div>
+        <h3>File .apk</h3>
+        <p class="dl-meta">muop-agent-release.apk · 67.3 MB</p>
+        <p>Mở file APK trên điện thoại. Lần đầu, Android sẽ yêu cầu cho phép cài từ nguồn ngoài Google Play cho trình quản lý file bạn dùng.</p>
+        <p class="dl-hint">Khi mở lần đầu, nhập địa chỉ server (cổng 8787).</p>
+        <p class="dl-count"><span data-dl-platform="android">—</span> lượt tải</p>
+        <a class="btn btn-primary dl-btn" href="assets/downloads/muop-agent-release.apk" download>Tải .apk</a>
+        <div class="sha">SHA-256 <code>867c0fc7b721b8a02959345a94c12bbad7c0320c70643cbb9c92a686f46fcaeb</code></div>
+      </div>
+
+      <div class="dl-card dl-client">
+        <div class="dl-os">iOS · TrollStore</div>
+        <h3>File .ipa</h3>
+        <p class="dl-meta">muop-agent-trollstore.ipa · 11.9 MB</p>
+        <p>Cài bằng <strong>TrollStore</strong> trên thiết bị đã hỗ trợ. Không dùng để cài trực tiếp qua App Store hay TestFlight.</p>
+        <p class="dl-hint">Khi mở lần đầu, nhập địa chỉ server (cổng 8787).</p>
+        <p class="dl-count"><span data-dl-platform="ios">—</span> lượt tải</p>
+        <a class="btn btn-primary dl-btn" href="assets/downloads/muop-agent-trollstore.ipa" download>Tải .ipa</a>
+        <div class="sha">SHA-256 <code>6e4a3d62c42b3e6f9958b879ab40405b27b83b4b86f2da799230318039c00e2e</code></div>
+      </div>
+
+      </div>
+    </div>
+
+    <p class="dl-total">Tổng lượt tải: <strong data-dl-total>—</strong> <span class="dl-total-note">(cộng dồn mọi phiên bản)</span></p>
+    <p class="dl-note">Kiểm tra file trước khi cài bằng cách so sánh SHA-256 với giá trị trên trang. Lệnh: <code>sha256sum &lt;tên-file&gt;</code> (Linux) hoặc <code>shasum -a 256 &lt;tên-file&gt;</code> (macOS).</p>
+  </div>
+</section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="wrap footer-grid">
+    <div>
+      <p class="foot-brand"><img src="assets/img/logo-96.png" alt="" width="28" height="28"><strong style="color:var(--text)">Mướp Agents</strong> · phiên bản ứng dụng 1.1.18 · server 1.0.0</p>
+      <p>Giao diện Flutter, server Rust. Dữ liệu đọc từ máy của bạn; không có dịch vụ đám mây trung gian.</p>
+    </div>
+    <div class="footer-links">
+      <a href="index.html">Trang chủ</a>
+      <a href="tinh-nang.html">Tính năng</a>
+      <a href="dich-vu-proxy.html">Dịch vụ proxy</a>
+      <a href="tai-ve.html">Tải về</a>
+      <a href="cai-dat.html">Cài đặt</a>
+      <a href="tu-xa.html">Dùng qua internet</a>
+      <a href="zalo-bot.html">Zalo Bot</a>
+      <a href="telegram-bot.html">Telegram Bot</a>
+      <a href="ung-ho.html">Ủng hộ</a>
+      <a href="api.html">Tài liệu API</a>
+      <a href="chinh-sach-bao-mat.html">Chính sách bảo mật</a>
+      <a href="https://github.com/doquangtan/muop-agent" target="_blank" rel="noopener noreferrer">GitHub</a>
+    </div>
+  </div>
+</footer>
+
+<div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Ảnh phóng to">
+  <button type="button" id="lightboxClose" aria-label="Đóng">✕</button>
+  <img id="lightboxImg" alt="">
+</div>
+
+<script src="assets/js/main.js?v=3"></script>
+</body>
+</html>

@@ -79,6 +79,7 @@ extension _CanvasExtTurns on _ChatCanvasViewState {
         if (hasOpenGroup) count++;
         hasOpenGroup = true;
       } else {
+        // PM_EVENT và các bước không phải USER_INPUT luôn nằm trong lượt AI.
         hasOpenGroup = true;
       }
     }
@@ -127,6 +128,9 @@ extension _CanvasExtTurns on _ChatCanvasViewState {
         flushGroup();
         currentUser = step;
         currentAgentSteps = <AgentStep>[];
+      } else if (step.type == 'PM_EVENT') {
+        // Sự kiện vòng lặp PM thuộc lượt AI, không tạo bong bóng người dùng.
+        currentAgentSteps.add(step);
       } else {
         currentAgentSteps.add(step);
       }
@@ -254,7 +258,7 @@ extension _CanvasExtTurns on _ChatCanvasViewState {
     final peer = isPeerModel(trimmed);
     final id = remoteModelId(trimmed);
     String base = '';
-    for (final prefix in const ['', 'agy:', 'claude-cli:']) {
+    for (final prefix in const ['', 'agy:', 'claude-cli:', 'codex:']) {
       final key = peer ? toPeerModelId('$prefix$id') : '$prefix$id';
       final label = widget.modelLabels[key] ?? widget.modelLabels['$prefix$id'];
       if (label != null && label.isNotEmpty) {
@@ -267,6 +271,10 @@ extension _CanvasExtTurns on _ChatCanvasViewState {
         base = 'Antigravity';
       } else if (id == 'claude-cli') {
         base = 'Claude Code';
+      } else if (id == 'codex' || id == 'codex-cli') {
+        base = 'Codex';
+      } else if (id.startsWith('codex:')) {
+        base = id.substring('codex:'.length);
       } else if (id.startsWith('claude-')) {
         final parts = id.split('-');
         if (parts.length < 2) {

@@ -25,6 +25,7 @@ import 'package:muop_agent/core/widgets/mermaid/mermaid_diagram_view.dart';
 import 'package:muop_agent/core/widgets/spinning_icon.dart';
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
+import 'package:muop_agent/core/widgets/token_pair_chips.dart';
 import 'package:muop_agent/features/chat/domain/chat_entities.dart';
 import 'package:muop_agent/features/chat/domain/model_groups.dart';
 import 'package:muop_agent/features/chat/domain/outgoing_message.dart';
@@ -52,10 +53,15 @@ import 'package:muop_agent/features/interactions/presentation/retry_config_sheet
 import 'package:muop_agent/features/interactions/presentation/schedule_send_sheet.dart';
 import 'package:muop_agent/features/quota/domain/quota_entities.dart';
 import 'package:muop_agent/features/projects/domain/project_entities.dart';
+import 'package:muop_agent/features/server_files/domain/server_file_entities.dart';
 import 'package:muop_agent/features/server_files/presentation/server_file_browser_sheet.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 import 'package:muop_agent/features/sessions/domain/step_merge.dart';
 import 'package:muop_agent/features/sessions/presentation/agent_presentation.dart';
+import 'package:muop_agent/features/subagents/domain/subagent_detail_models.dart';
+import 'package:muop_agent/features/subagents/domain/subagent_model_parser.dart';
+import 'package:muop_agent/features/subagents/presentation/agent_step_detail_sheet.dart';
+import 'package:muop_agent/features/subagents/presentation/subagent_detail_sheet.dart';
 
 part 'canvas/ask_question_card.dart';
 part 'canvas/blocks.dart';
@@ -70,7 +76,6 @@ part 'canvas/files_changed_card.dart';
 part 'canvas/markdown_segment.dart';
 part 'canvas/model_bar.dart';
 part 'canvas/pm_plans.dart';
-part 'canvas/prompt_widgets.dart';
 part 'canvas/running_modals.dart';
 part 'canvas/scroll.dart';
 part 'canvas/task_panel.dart';
@@ -152,6 +157,9 @@ class ChatCanvasView extends StatefulWidget {
     this.onOpenGitHistory,
     this.onShareFromStep,
     this.onRecheckAgyVerification,
+    this.gitStatus,
+    this.projectTotalInputTokens = 0,
+    this.projectTotalOutputTokens = 0,
     this.floatingTopHeader,
     this.desktopLeftInset = 0.0,
   });
@@ -326,6 +334,13 @@ class ChatCanvasView extends StatefulWidget {
   /// Chia sẻ lịch sử conversation đang mở, bắt đầu từ bước có `stepIndex` này
   final ValueChanged<int>? onShareFromStep;
 
+  /// Trạng thái Git changes thật của dự án đang mở (dùng cho Banner Task & đếm tệp đã cập nhật)
+  final ServerGitStatus? gitStatus;
+
+  /// Tổng input/output token của toàn dự án đang mở (hiện trên Banner Task)
+  final int projectTotalInputTokens;
+  final int projectTotalOutputTokens;
+
   /// Thanh header Liquid Glass nổi trên luồng chat (tùy chọn, dùng trong DashboardScreen).
   final Widget? floatingTopHeader;
 
@@ -433,9 +448,15 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
     super.didUpdateWidget(oldWidget);
     // Lượt đã dừng hoặc kết thúc: trạng thái "đang dừng" không còn ý nghĩa
     if (!_ChatCanvasViewState._isTurnRunning(widget)) _stopRequested = false;
+    // Lượt vừa chuyển từ đang chạy sang đã xong: kế hoạch PM được lập trong lượt thường được lưu
+    // ngay trước khi lượt kết thúc, nhưng `updatedAt` có thể không đổi nên phải tải lại theo trạng thái.
+    final turnJustEnded =
+        _ChatCanvasViewState._isTurnRunning(oldWidget) &&
+        !_ChatCanvasViewState._isTurnRunning(widget);
     if (oldWidget.session?.id != widget.session?.id ||
         oldWidget.session?.updatedAt != widget.session?.updatedAt ||
-        oldWidget.serverBaseUrl != widget.serverBaseUrl) {
+        oldWidget.serverBaseUrl != widget.serverBaseUrl ||
+        turnJustEnded) {
       unawaited(_refreshPmPlans());
     }
     final oldId = oldWidget.session?.id;
@@ -610,6 +631,10 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
       // Cờ chờ đáp án đổi thì thẻ câu hỏi phải được dựng lại dù transcript chưa đổi
       widget.activeStream?.awaitingAnswer,
       widget.activeStream?.backgroundTasks.length,
+      // Kế hoạch PM tải về sau (không đổi transcript) vẫn phải làm dựng lại khối chat
+      Object.hashAll(
+        _pmPlans.map((p) => Object.hash(p.planId, p.status, p.tasks.length)),
+      ),
     );
     // Tin đang gửi/lỗi là dữ liệu của khung chat: đổi trạng thái thì khối chat phải dựng lại
     final currentOutgoingHash = Object.hashAll(

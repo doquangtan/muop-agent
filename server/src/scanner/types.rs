@@ -24,6 +24,9 @@ pub(super) struct SpawnedSubagentMeta {
     pub status: String,
     pub last_action: String,
     pub tool_name: String,
+    /// Model yêu cầu khi gọi `invoke_subagent` (nếu có)
+    #[serde(default)]
+    pub model: String,
 }
 
 /// Bước cuối của transcript: đủ để xác định trạng thái và việc agy có bị cắt không

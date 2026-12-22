@@ -3,7 +3,7 @@
 //! Mỗi lần khởi động: nếu Claude CLI đã có `muop-agent` trỏ đúng binary hiện tại với đối số `mcp` thì không
 //! làm gì; chưa có hoặc trỏ tới binary khác (sau khi build/cài lại) thì gỡ rồi thêm lại.
 //! agy: cấu hình MCP người dùng (`agy mcp add/list`, file `mcp_config.json`) được kiểm tra và đăng ký
-//! theo cùng cách.
+//! theo cùng cách. Codex: `codex mcp add/list --json` (cấu hình `config.toml` dùng chung với extension).
 
 use std::process::Command;
 
@@ -117,6 +117,56 @@ pub fn ensure_agy_registration() -> String {
     }
 }
 
+/// Đầu ra `codex mcp list --json` có `muop-agent` trỏ tới binary này (đối số đúng `mcp`) và đang bật
+pub fn codex_list_matches(text: &str, exe: &str) -> bool {
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(text)
+    else {
+        return false;
+    };
+    items.iter().any(|item| {
+        item.get("name").and_then(|v| v.as_str()) == Some(SERVER_NAME)
+            && item.get("enabled").and_then(|v| v.as_bool()) == Some(true)
+            && item.pointer("/transport/command").and_then(|v| v.as_str()) == Some(exe)
+            && item
+                .pointer("/transport/args")
+                .and_then(|v| v.as_array())
+                .is_some_and(|args| args.len() == 1 && args[0].as_str() == Some("mcp"))
+    })
+}
+
+/// Đảm bảo Codex có `muop-agent` trỏ tới binary đang chạy. Chưa khớp thì gỡ rồi thêm lại (như Claude).
+pub fn ensure_codex_registration() -> String {
+    let Some(bin) = crate::infra::tools::resolve("codex") else {
+        return "Bỏ qua đăng ký MCP cho Codex: không tìm thấy codex".to_string();
+    };
+    let exe = match std::env::current_exe().and_then(|p| p.canonicalize()) {
+        Ok(p) => p.to_string_lossy().into_owned(),
+        Err(e) => return format!("Không xác định được đường dẫn binary: {e}"),
+    };
+    if let Ok(out) = Command::new(&bin).args(["mcp", "list", "--json"]).output() {
+        if out.status.success() && codex_list_matches(&String::from_utf8_lossy(&out.stdout), &exe) {
+            return "MCP muop-agent đã đăng ký trong Codex".to_string();
+        }
+    }
+    // Gỡ bản cũ (nếu có) trước, lỗi gỡ (chưa có) không quan trọng
+    let _ = Command::new(&bin)
+        .args(["mcp", "remove", SERVER_NAME])
+        .output();
+    match Command::new(&bin)
+        .args(["mcp", "add", SERVER_NAME, "--", &exe, "mcp"])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            format!("Đã đăng ký MCP muop-agent trong Codex ({exe} mcp)")
+        }
+        Ok(out) => format!(
+            "Đăng ký MCP muop-agent trong Codex thất bại: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        Err(e) => format!("Không chạy được codex để đăng ký MCP: {e}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,5 +198,17 @@ mod tests {
         assert!(!matches_current(text, "/a/c"));
         assert!(!matches_current("  Command: /a/b\n  Args: serve\n", "/a/b"));
         assert!(!matches_current("no such server", "/a/b"));
+    }
+
+    #[test]
+    fn codex_list_matches_only_enabled_entry_for_same_binary() {
+        let ok = r#"[{"name":"muop-agent","enabled":true,"transport":{"type":"stdio","command":"/x/muop","args":["mcp"]}}]"#;
+        assert!(codex_list_matches(ok, "/x/muop"));
+        assert!(!codex_list_matches(ok, "/y/muop"));
+        let disabled = ok.replace("\"enabled\":true", "\"enabled\":false");
+        assert!(!codex_list_matches(&disabled, "/x/muop"));
+        let other_args = ok.replace("[\"mcp\"]", "[\"serve\"]");
+        assert!(!codex_list_matches(&other_args, "/x/muop"));
+        assert!(!codex_list_matches("No MCP servers configured", "/x/muop"));
     }
 }

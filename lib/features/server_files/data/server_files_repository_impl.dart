@@ -132,19 +132,48 @@ class ServerFilesRepositoryImpl implements ServerFilesRepository {
       );
       final reply = await httpRequest('GET', uri, timeout: const Duration(seconds: 20));
       final map = jsonDecode(reply.text) as Map<String, dynamic>;
-      final raw = map['kinds'];
-      final kinds = <String, String>{};
-      if (raw is Map) {
-        raw.forEach((k, v) => kinds['$k'] = '$v');
-      }
-      return ServerGitStatus(
-        ok: map['ok'] == true,
-        isRepo: map['isRepo'] == true,
-        kinds: kinds,
-        error: '${map['error'] ?? ''}',
-      );
+      return ServerGitStatus.fromJson(map);
     } catch (e) {
       return ServerGitStatus(ok: false, isRepo: false, kinds: const {}, error: '$e');
+    }
+  }
+
+  /// Stage tất cả thay đổi và tạo Git commit mới (`POST /api/git/commit`)
+  @override
+  Future<GitCommitCreateResponse> commitGitChanges({
+    required String address,
+    required String projectPath,
+    required String message,
+    bool stageAll = true,
+  }) async {
+    final baseUrl = normalizeBaseUrl(address);
+    try {
+      final uri = Uri.parse('$baseUrl/api/git/commit');
+      final reply = await httpRequest(
+        'POST',
+        uri,
+        json: {
+          'projectPath': projectPath,
+          'message': message,
+          'stageAll': stageAll,
+        },
+        timeout: const Duration(seconds: 30),
+      );
+      if (reply.text.trim().isEmpty) {
+        return GitCommitCreateResponse(
+          ok: false,
+          message: 'Máy chủ trả về phản hồi rỗng (HTTP ${reply.status})',
+          error: 'EmptyResponse',
+        );
+      }
+      final map = jsonDecode(reply.text) as Map<String, dynamic>;
+      return GitCommitCreateResponse.fromJson(map);
+    } catch (e) {
+      return GitCommitCreateResponse(
+        ok: false,
+        message: 'Không thể gửi yêu cầu commit tới máy chủ: $e',
+        error: '$e',
+      );
     }
   }
 

@@ -20,7 +20,7 @@ pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// Số dòng log giữ lại để gửi xuống client
 const MAX_LOG_LINES: usize = 300;
 /// Các CLI người dùng có thể chọn trong wizard
-pub const CLI_IDS: [&str; 2] = ["agy", "claude"];
+pub const CLI_IDS: [&str; 3] = ["agy", "claude", "codex"];
 
 struct ToolSpec {
     id: &'static str,
@@ -114,6 +114,16 @@ const TOOLS: &[ToolSpec] = &[
         bin: "claude",
         install_script: Some("curl -fsSL https://claude.ai/install.sh | bash"),
         hint: "",
+        extra_check: None,
+    },
+    // Codex CLI: chưa xác minh được script cài chính thức nên chỉ hiển thị gợi ý, không tự cài
+    ToolSpec {
+        id: "codex",
+        label: "Codex CLI (codex)",
+        group: "cli",
+        bin: "codex",
+        install_script: None,
+        hint: "npm i -g @openai/codex",
         extra_check: None,
     },
     ToolSpec {
@@ -685,6 +695,21 @@ mod tests {
             apt_install_command(&[st("git", true), st("curl", false), st("fuse3", false)]),
             "sudo apt-get install -y curl fuse3"
         );
+    }
+
+    #[test]
+    fn codex_is_a_selectable_cli_with_hint_only() {
+        let codex = TOOLS
+            .iter()
+            .find(|t| t.id == "codex")
+            .expect("có mục codex");
+        assert_eq!(codex.group, "cli");
+        assert!(
+            codex.install_script.is_none(),
+            "chưa xác minh script cài chính thức"
+        );
+        assert!(codex.hint.contains("@openai/codex"));
+        assert!(CLI_IDS.contains(&"codex"));
     }
 
     #[test]

@@ -298,7 +298,7 @@ pub(crate) fn hub_chat_models(v: &Value) -> Vec<(String, String)> {
         .iter()
         .filter(|(id, _)| {
             let key = id.as_str();
-            if deprecated.contains(key) {
+            if deprecated.contains(key) || is_disabled_model_id(key) {
                 return false;
             }
             if !allowed.is_empty() {
@@ -384,6 +384,12 @@ fn is_internal_hub_model_id(id: &str) -> bool {
         || lower.contains("-tiered")
 }
 
+/// Model agy bị tài khoản vô hiệu hóa có hậu tố `-disabled` (ví dụ `gemini-4-neon-disabled`). Không đưa vào
+/// danh sách chọn model (chat và điều phối), kể cả khi tên hiển thị không đổi.
+pub(crate) fn is_disabled_model_id(id: &str) -> bool {
+    id.trim().ends_with("-disabled")
+}
+
 /// Ưu tiên model Gemini lên đầu trong danh sách model agy, sau đó đến các model khác (Claude, GPT, Orchestrator, Tab...).
 /// Trong cùng nhóm ưu tiên, sắp theo số phiên bản mới nhất trước rồi theo id tăng dần.
 pub(crate) fn sort_agy_models(models: &mut [(String, String)]) {
@@ -450,6 +456,9 @@ fn list_models_via_acp() -> Result<Vec<(String, String)>, String> {
                 .iter()
                 .filter_map(|m| {
                     let id = m.get("modelId")?.as_str()?.trim();
+                    if is_disabled_model_id(id) {
+                        return None;
+                    }
                     let name = m.get("name")?.as_str()?.trim();
                     (!id.is_empty()).then(|| (id.to_string(), name.to_string()))
                 })
@@ -630,5 +639,25 @@ mod tests {
     #[test]
     fn hub_chat_models_empty_response_is_empty() {
         assert!(hub_chat_models(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn disabled_models_are_hidden_from_hub_list() {
+        // Model có hậu tố -disabled không được đưa vào danh sách chọn, kể cả khi không có agentModelSorts
+        let v = json!({"response": {"models": {
+            "gemini-4-neon-high": {"displayName": "Gemini Neon (High)"},
+            "gemini-4-neon-disabled": {"displayName": "Gemini Neon"},
+            "claude-opus-5-5-disabled": {"displayName": "Claude Opus 5.5"},
+        }}});
+        let ids: Vec<String> = hub_chat_models(&v).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, vec!["gemini-4-neon-high".to_string()]);
+    }
+
+    #[test]
+    fn disabled_suffix_detection() {
+        assert!(is_disabled_model_id("gemini-4-neon-disabled"));
+        assert!(is_disabled_model_id(" claude-opus-5-5-disabled "));
+        assert!(!is_disabled_model_id("gemini-4-neon-high"));
+        assert!(!is_disabled_model_id("gemini-disabled-tester"));
     }
 }

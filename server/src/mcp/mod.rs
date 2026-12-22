@@ -2,7 +2,7 @@
 //!
 //! Mỗi máy chạy một tiến trình như vậy. Claude CLI khởi chạy nó theo cấu hình user-scope (xem
 //! `install.rs`), nên mọi lượt chat Claude trên máy này đều có các tool. Tool chỉ gọi REST của chính
-//! máy này (`127.0.0.1`), không mở cổng mới và không ghi gì ngoài job kiểm tra.
+//! máy này (`127.0.0.1`) và không mở cổng mới.
 //!
 //! Lưu ý: chế độ này không được ghi gì ra stdout ngoài khung JSON-RPC, nên không khởi tạo tracing.
 
@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 pub const SERVER_NAME: &str = "muop-agent";
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const PM_EVENT_HTTP_TIMEOUT: Duration = Duration::from_secs(35);
 
 /// Nơi tool thực thi. Bản thật gọi REST cục bộ; test dùng bản giả.
 pub trait ToolBackend {
@@ -286,6 +287,50 @@ impl ToolBackend for RestBackend {
                         .send()
                 }
             }
+            "pm_next_event" => {
+                let parent = args
+                    .get("parentConversationId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .ok_or("Thiếu parentConversationId")?;
+                let after_seq = match args.get("afterSeq") {
+                    Some(value) => value
+                        .as_i64()
+                        .filter(|seq| *seq >= 0)
+                        .ok_or("afterSeq phải là số nguyên không âm.")?,
+                    None => 0,
+                };
+                let timeout_secs = match args.get("timeoutSecs") {
+                    Some(value) => value.as_i64().ok_or("timeoutSecs phải là số nguyên.")?,
+                    None => 25,
+                }
+                .clamp(1, 25);
+                self.http
+                    .get(format!("{}/api/delegation/events", self.base))
+                    .query(&[
+                        ("parentId", parent),
+                        ("afterSeq", &after_seq.to_string()),
+                        ("timeoutSecs", &timeout_secs.to_string()),
+                    ])
+                    .timeout(PM_EVENT_HTTP_TIMEOUT)
+                    .send()
+            }
+            "pm_add_task" => self
+                .http
+                .post(format!("{}/api/delegation/plan/add-task", self.base))
+                .json(args)
+                .send(),
+            "pm_skip_task" => self
+                .http
+                .post(format!("{}/api/delegation/task/skip", self.base))
+                .json(args)
+                .send(),
+            "pm_report_verification" => self
+                .http
+                .post(format!("{}/api/delegation/plan/verify-report", self.base))
+                .json(args)
+                .send(),
             other => return Err(format!("Không có tool {other}")),
         }
         .map_err(|e| format!("Không gọi được muop-agent trên máy này: {e}"))?;
@@ -762,12 +807,13 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "delegate_reply",
-            "description": "Gửi phản hồi/yêu cầu chỉnh sửa tiếp cho cùng sub-agent khi kết quả kiểm chứng chưa đạt.",
+            "description": "Tiếp tục cùng sub-agent khi task gặp lỗi hoặc cần sửa sau kiểm chứng. Có thể chọn model khác cùng provider.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "taskId": { "type": "string" },
-                    "prompt": { "type": "string" }
+                    "prompt": { "type": "string" },
+                    "model": { "type": "string", "description": "Để trống để dùng model hiện tại của task." }
                 },
                 "required": ["taskId", "prompt"]
             }
@@ -785,7 +831,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "delegate_submit_plan",
-            "description": "Gửi bản phân rã công việc chuẩn của PM Mode để ứng dụng vẽ Sơ đồ phân rã công việc kèm model dự kiến theo Priority. Nếu autoApprovePlan=false, kế hoạch ở trạng thái pending_approval (chờ người dùng duyệt trên UI rồi server tự chạy). Nếu autoApprovePlan=true, server tự chạy ngay theo từng wave dependsOn.",
+            "description": "Gửi bản phân rã công việc của PM Mode. Nếu autoApprovePlan=false, kế hoạch chờ người dùng duyệt trên UI. Nếu autoApprovePlan=true, server tự chạy theo từng wave dependsOn. Sau khi nộp kế hoạch, gọi pm_next_event để nhận sự kiện duyệt và theo dõi thực thi.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -827,6 +873,60 @@ pub fn tool_definitions() -> Value {
                     "planId": { "type": "string" },
                     "parentConversationId": { "type": "string" }
                 }
+            }
+        },
+        {
+            "name": "pm_next_event",
+            "description": "Gọi pm_next_event liên tục sau khi nộp hoặc duyệt kế hoạch. Xử lý hết từng lô sự kiện rồi gọi lại với afterSeq = nextSeq. Nếu chưa nhận plan_closed và suggestion=yield, kết thúc lượt bằng một dòng trạng thái. Server sẽ đánh thức khi có sự kiện. Các lần idle=true còn lại thì gọi lại ngay và giữ im lặng. Khi nhận plan_closed, xác nhận lô với afterSeq = nextSeq và timeoutSecs=1 rồi trả lời tổng kết cho người dùng.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "parentConversationId": { "type": "string" },
+                    "afterSeq": { "type": "integer", "minimum": 0, "default": 0 },
+                    "timeoutSecs": { "type": "integer", "minimum": 1, "maximum": 25, "default": 25 }
+                },
+                "required": ["parentConversationId"]
+            }
+        },
+        {
+            "name": "pm_add_task",
+            "description": "Thêm task vào kế hoạch đang chạy. Dùng replaces để thay task lỗi hoặc bị chặn, rồi tiếp tục gọi pm_next_event.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "planId": { "type": "string" },
+                    "task": crate::api::delegation::pm_plan_task_input_schema(),
+                    "replaces": { "type": "string", "description": "ID task trong kế hoạch cần thay thế." }
+                },
+                "required": ["planId", "task"]
+            }
+        },
+        {
+            "name": "pm_skip_task",
+            "description": "Bỏ qua task lỗi hoặc bị chặn. Đặt unblockDependents=true để cho phép chạy các task phụ thuộc, hoặc false để hủy các task phụ thuộc còn chờ. Sau đó gọi lại pm_next_event.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "planId": { "type": "string" },
+                    "planTaskId": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "unblockDependents": { "type": "boolean" }
+                },
+                "required": ["planId", "planTaskId", "reason", "unblockDependents"]
+            }
+        },
+        {
+            "name": "pm_report_verification",
+            "description": "Báo kết quả sau khi thực hiện các bước kiểm chứng trong verify_requested. verdict=pass đi với failedTasks rỗng. Sau khi gửi, tiếp tục pm_next_event để nhận plan_closed hoặc xử lý các task cần sửa.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "planId": { "type": "string" },
+                    "verdict": { "type": "string", "enum": ["pass", "fail"] },
+                    "notes": { "type": "string" },
+                    "failedTasks": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["planId", "verdict", "notes", "failedTasks"]
             }
         }
     ]) {
@@ -1108,6 +1208,10 @@ mod tests {
                 "delegate_cancel",
                 "delegate_submit_plan",
                 "delegate_plan_status",
+                "pm_next_event",
+                "pm_add_task",
+                "pm_skip_task",
+                "pm_report_verification",
             ]
         );
     }
@@ -1121,6 +1225,115 @@ mod tests {
         let calls = b.calls.borrow();
         assert_eq!(calls[0].0, "verify_start");
         assert_eq!(calls[0].1["projectPath"], "/x/y");
+    }
+
+    fn pm_tool_calls() -> [(&'static str, &'static str, Value); 5] {
+        [
+            (
+                "pm_next_event",
+                "/api/delegation/events",
+                json!({
+                    "parentConversationId": "parent", "afterSeq": 17, "timeoutSecs": 99
+                }),
+            ),
+            (
+                "pm_add_task",
+                "/api/delegation/plan/add-task",
+                json!({
+                    "planId": "plan", "task": {"id": "T2", "title": "Sửa lỗi", "prompt": "Sửa và kiểm tra"},
+                    "replaces": "T1"
+                }),
+            ),
+            (
+                "pm_skip_task",
+                "/api/delegation/task/skip",
+                json!({
+                    "planId": "plan", "planTaskId": "T1", "reason": "Task tùy chọn", "unblockDependents": false
+                }),
+            ),
+            (
+                "pm_report_verification",
+                "/api/delegation/plan/verify-report",
+                json!({
+                    "planId": "plan", "verdict": "fail", "notes": "Còn lỗi", "failedTasks": ["T1"]
+                }),
+            ),
+            (
+                "delegate_reply",
+                "/api/delegation/reply",
+                json!({
+                    "taskId": "worker", "prompt": "Sửa lỗi", "model": "claude-cli:sonnet"
+                }),
+            ),
+        ]
+    }
+
+    #[test]
+    fn tools_call_forwards_pm_arguments_to_backend() {
+        let backend = fake();
+        for (name, _, args) in pm_tool_calls() {
+            let msg = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": name, "arguments": args}});
+            let response = handle_message(&msg, &backend).unwrap();
+            assert_eq!(response["result"]["isError"], false);
+            assert_eq!(
+                backend.calls.borrow_mut().pop(),
+                Some((name.to_string(), args))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pm_mcp_backend_maps_calls_to_the_rest_contract() {
+        use axum::{body::to_bytes, extract::Request, Json, Router};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = Router::new().fallback(|req: Request| async move {
+            let (parts, body) = req.into_parts();
+            let bytes = to_bytes(body, 64 * 1024).await.unwrap();
+            let body = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+            Json(json!({
+                "ok": true, "method": parts.method.as_str(), "path": parts.uri.path(),
+                "query": parts.uri.query(), "body": body,
+            }))
+        });
+        let _server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        tokio::task::spawn_blocking(move || {
+            let backend = RestBackend {
+                base,
+                ..RestBackend::new()
+            };
+            for (name, path, args) in pm_tool_calls() {
+                let response = backend.call(name, &args).unwrap();
+                assert_eq!(response["path"], path);
+                if name == "pm_next_event" {
+                    assert_eq!(response["method"], "GET");
+                    assert_eq!(
+                        response["query"],
+                        "parentId=parent&afterSeq=17&timeoutSecs=25"
+                    );
+                    let response = backend
+                        .call(
+                            name,
+                            &json!({"parentConversationId": "parent", "timeoutSecs": 0}),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        response["query"],
+                        "parentId=parent&afterSeq=0&timeoutSecs=1"
+                    );
+                } else {
+                    assert_eq!(response["method"], "POST");
+                    assert_eq!(response["body"], args);
+                }
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[test]
@@ -1178,6 +1391,10 @@ mod tests {
                 "mcp__muop-agent__delegate_cancel",
                 "mcp__muop-agent__delegate_submit_plan",
                 "mcp__muop-agent__delegate_plan_status",
+                "mcp__muop-agent__pm_next_event",
+                "mcp__muop-agent__pm_add_task",
+                "mcp__muop-agent__pm_skip_task",
+                "mcp__muop-agent__pm_report_verification",
             ]
         );
         assert!(items.iter().all(|i| i["kind"] == "mcp"));

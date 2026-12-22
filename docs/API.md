@@ -17,6 +17,7 @@ Tài liệu này mô tả toàn bộ REST API và sự kiện Socket.IO do Rust 
 4. [Dự án](#4-dự-án)
 5. [Git](#5-git)
 6. [Kế hoạch (Plan)](#6-kế-hoạch-plan)
+   - [Điều phối PM theo sự kiện](#6b-điều-phối-pm-theo-sự-kiện)
 7. [Tương tác Claude Code](#7-tương-tác-claude-code)
 8. [Câu hỏi AI (agy)](#8-câu-hỏi-ai-agy)
 9. [Model theo conversation](#9-model-theo-conversation)
@@ -66,9 +67,9 @@ Kiểm tra server sống:
 
 ### `GET /api/quota`
 
-`QuotaSnapshot`: `{ "agy": QuotaReport, "claude": QuotaReport }`. Hai nguồn lấy song song; nguồn lỗi thì `error` ghi lý do, nguồn còn lại vẫn có dữ liệu. Quota agy lấy từ hub do server quản lý; chưa có trong DB thì server hỏi hub ngay (lần đầu có thể tới khoảng 60 giây).
+`QuotaSnapshot`: `{ "agy": QuotaReport, "claude": QuotaReport, "codex": QuotaReport }`. Ba nguồn lấy song song; nguồn lỗi thì `error` ghi lý do, nguồn còn lại vẫn có dữ liệu. Quota agy lấy từ hub do server quản lý; chưa có trong DB thì server hỏi hub ngay (lần đầu có thể tới khoảng 60 giây). Quota Codex gọi `account/rateLimits/read` (xem `GET /api/quota/codex`).
 
-`QuotaReport`: `{ "provider": "agy" | "claude", "groups": [ModelQuotaGroup], "error": "" }`. `ModelQuotaGroup`: `{ displayName, description, buckets: [ModelQuotaBucket] }`. `ModelQuotaBucket`: `{ bucketId, displayName, description, window, remainingFraction, remainingPercent, resetTime }`.
+`QuotaReport`: `{ "provider": "agy" | "claude" | "codex", "groups": [ModelQuotaGroup], "error": "" }`. `ModelQuotaGroup`: `{ displayName, description, buckets: [ModelQuotaBucket] }`. `ModelQuotaBucket`: `{ bucketId, displayName, description, window, remainingFraction, remainingPercent, resetTime }`.
 
 Không có dữ liệu thì `groups` rỗng và `error` ghi lý do; server không trả số cũ hay số mặc định.
 
@@ -79,6 +80,10 @@ Quota Antigravity, đọc từ bảng `agy_account` (hub do server quản lý). 
 ### `GET /api/quota/claude`
 
 Quota Claude Code CLI, đọc từ endpoint usage của Anthropic (không phụ thuộc tiến trình).
+
+### `GET /api/quota/codex`
+
+`QuotaReport` của Codex (ChatGPT), đọc `account/rateLimits/read` của codex app-server. Nhóm `Codex (<gói>)` có hai bucket: `five_hour` (cửa sổ ≤ 6 giờ, `window: "5h"`, nhãn "Phiên 5 giờ") và `seven_day` (cửa sổ ≥ 7 ngày, `window: "weekly"`, nhãn "Tuần"). `remainingPercent` = 100 − `usedPercent`; `resetTime` là RFC 3339 (rỗng khi cửa sổ đã reset). Notification `account/rateLimits/updated` cập nhật báo cáo và đẩy `quotas:update`. Không đăng nhập hoặc lỗi thì `groups` rỗng và `error` ghi lý do.
 
 ---
 
@@ -281,6 +286,82 @@ Body `PlanActionRequest`:
 
 ---
 
+## 6b. Điều phối PM theo sự kiện
+
+### `GET /api/delegation/events?parentId=<id>&afterSeq=0&timeoutSecs=0`
+
+`parentId` là ID conversation hoặc root. Server tra root như `GET /api/delegation/list` và đọc nhật ký theo conversation đã nộp kế hoạch mới cập nhật nhất của root. Khi chưa có kế hoạch, server đọc nhật ký của root. `afterSeq` (mặc định 0) xác nhận mọi sự kiện có `seq <= afterSeq`. Server lưu mốc xác nhận lớn nhất trong SQLite. Sự kiện đã xác nhận được giữ lại tối đa 500 mục mỗi nhật ký.
+
+**`peek=true` (chỉ đọc lịch sử, dùng cho UI và script đối soát):** trả mọi sự kiện có `seq > afterSeq` còn lưu (tối đa 500), kể cả sự kiện model đã xác nhận. Chế độ này KHÔNG ack, KHÔNG đánh dấu waiter (không chặn đường đánh thức), KHÔNG tính `idlePolls` và không chờ (`timeoutSecs` bị bỏ qua). Không có `peek` thì `afterSeq` luôn là ack và chỉ trả sự kiện chưa xác nhận của model.
+
+Server trả ngay khi đã có sự kiện chưa xác nhận. Khi chưa có, server chờ tối đa `timeoutSecs` (0–25 giây, mặc định 0) để mở lô, rồi dành 300 ms để gom sự kiện đến gần nhau. Sự kiện được trả theo thứ tự `seq` tăng dần.
+
+```json
+{
+  "ok": true,
+  "events": [],
+  "nextSeq": 42,
+  "idle": true,
+  "idlePolls": 12,
+  "suggestion": "yield",
+  "running": 1,
+  "pendingDecisions": [],
+  "tasks": [
+    {"planTaskId": "T1", "taskId": "dt-123", "title": "Sửa phân trang", "status": "running", "model": "claude-cli:sonnet"}
+  ]
+}
+```
+
+- `nextSeq` là mốc của sự kiện cuối trong lô, hoặc mốc đã xác nhận nếu lô rỗng. Gửi lại làm `afterSeq` sau khi xử lý hết lô.
+- `idlePolls` đếm các lần liên tiếp có lô rỗng và về 0 khi nhận sự kiện. `suggestion` là `"yield"` từ lần rỗng thứ 12, còn lại là chuỗi rỗng.
+- `running` đếm task `queued` hoặc `running` trong kế hoạch hiện tại. `tasks` liệt kê mọi task trong kế hoạch. `taskId` rỗng trước khi gắn worker. `pendingDecisions` liệt kê task đang cần PM xử lý, mỗi mục gồm `planTaskId`, `taskId`, `failureKind` và `error`.
+
+### `POST /api/delegation/plan/add-task`
+
+Body gồm `planId`, `task` và `replaces` (tùy chọn). `task` dùng cùng dữ liệu với task trong `POST /api/delegation/plan`. Các trường bắt buộc là `id`, `title` và `prompt`. Các trường tùy chọn gồm `role`, `preferredRoleHint`, `model`, `scopeFiles`, `dependsOn`, `acceptanceCriteria` và `estimatedComplexity` (`small`, `medium`, `large`). `scopeFiles`, `dependsOn` và `acceptanceCriteria` là mảng chuỗi. `dependsOn` chứa ID task trong kế hoạch. Bỏ trống `model` để chọn theo Priority.
+
+Khi có `replaces`, server đánh dấu task lỗi hoặc đang bị chặn bằng ID đó là `superseded` và chuyển các phụ thuộc sang task mới. Trả `{ok, plan}`.
+
+### `POST /api/delegation/task/skip`
+
+Body `{planId, planTaskId, reason, unblockDependents}`. Bỏ qua task lỗi hoặc bị chặn. Nếu `unblockDependents=true`, task phụ thuộc được chạy khi đủ điều kiện. Nếu `false`, server hủy các task phụ thuộc còn chờ hoặc bị chặn. Trả `{ok, plan}`.
+
+### `POST /api/delegation/plan/verify-report`
+
+Body `{planId, verdict, notes, failedTasks}`. Gửi sau khi thực hiện các bước trong `verify_requested`. `verdict` nhận `pass` hoặc `fail`. `notes` ghi kết quả kiểm chứng và `failedTasks` là mảng ID task trong kế hoạch. Khi `pass`, `failedTasks` phải rỗng và kế hoạch đóng. Khi `fail`, kế hoạch chuyển sang `needs_fix` để sửa tiếp, hoặc đóng với `unresolved` nếu đã hết số vòng kiểm chứng. Trả `{ok, plan}`.
+
+### `POST /api/delegation/reply`
+
+Body `{taskId, prompt, model?}`. Tiếp tục conversation của sub-agent cho task đã có worker. `model` tùy chọn, bỏ trống để giữ model hiện tại. Model mới phải thuộc cùng provider. Muốn đổi provider thì tạo task thay thế. Trả `{ok, task, status}`.
+
+### Sự kiện và payload
+
+Mỗi sự kiện gồm `{seq, parentConversationId, planId, kind, taskId, createdAt, payload}`. `createdAt` theo RFC 3339. `taskId` rỗng với sự kiện cấp kế hoạch hoặc khi task chưa có worker. `planId` có thể rỗng với task giao độc lập.
+
+| `kind` | Các trường trong `payload` |
+| --- | --- |
+| `plan_approved` | `autoApproved`. |
+| `plan_rejected` | `reason`. |
+| `task_started` | `planTaskId`, `title`, `model`. Khi tiếp tục task có thêm `retriesUsed`. |
+| `task_completed` | `planTaskId`, `title`, `model`, `summary`, `filesModified`, `durationSecs`, `reportParsed` và `report` gồm `status`, `summary`, `filesChanged`, `checks`, `issues`. |
+| `task_failed` | `planTaskId`, `title`, `model`, `failureKind`, `error`, `fallbackHistory`, `partial: {summary, filesModified}`, `retriesUsed`, `maxTaskRetries`, `options` (có thể gồm `resume`, `replace`, `skip`, `cancel`), `suggestedModels` và `reportParsed` (boolean). Khi đọc được báo cáo, `reportParsed=true` và `report` là object gồm `status`, `summary`, `filesChanged`, `checks`, `issues` như trong `task_completed`. Khi báo cáo thiếu hoặc không hợp lệ, `reportParsed=false` và payload không có trường `report`. |
+| `task_blocked` | `planTaskId`, `error` và `dependsOn` nếu bị chặn bởi task khác, hoặc `failureKind` nếu worker báo bị chặn. |
+| `task_fallback` | `from`, `to` là hai model và `reason` là lý do đổi. |
+| `task_cancelled` | `planTaskId`, `error`. Sự kiện từ worker có thêm `title`, `model`, `summary`. |
+| `task_superseded` | `planTaskId`, `replacementPlanTaskId`. |
+| `task_skipped` | `planTaskId`, `reason`, `unblockDependents`. |
+| `decision_required` | `pending: [{planTaskId, taskId, failureKind, error}]` và `deadlineAt` (RFC 3339). |
+| `verify_requested` | `round`, `maxVerifyRounds`, `tasks: [{planTaskId, title, status, summary, filesModified}]`, `filesModified`, `verificationSteps`, `failedTasks`. |
+| `plan_closed` | `verdict` (`pass`, `unresolved`, `rejected`, `cancelled`), `notes`, `failedTasks`. |
+
+Socket.IO phát `pm:event` với `{parentConversationId, event}` sau khi ghi sự kiện. Dùng REST để đọc lại sự kiện khi kết nối lại và xác nhận bằng `afterSeq`.
+
+### Vòng lặp MCP
+
+Sau `delegate_submit_plan` hoặc sau khi kế hoạch được duyệt, gọi `pm_next_event({parentConversationId, afterSeq, timeoutSecs})`. Tool mặc định chờ 25 giây và kẹp `timeoutSecs` trong khoảng 1–25 giây. Xử lý hết lô rồi gọi lại với `afterSeq = nextSeq`. Nếu `suggestion="yield"` trước khi kế hoạch đóng, kết thúc lượt bằng một dòng trạng thái để server đánh thức khi có sự kiện. Các lần `idle=true` còn lại thì gọi lại ngay và giữ im lặng. Khi nhận `plan_closed`, xác nhận lô với `afterSeq = nextSeq` và `timeoutSecs=1` rồi gửi tổng kết cho người dùng.
+
+`pm_add_task`, `pm_skip_task`, `pm_report_verification` và `delegate_reply` dùng cùng tham số với các body REST tương ứng. Tiếp tục gọi `pm_next_event` sau khi xử lý task hoặc gửi kết quả kiểm chứng.
+
 ## 7. Tương tác Claude Code
 
 Các tương tác `AskUserQuestion` và `ExitPlanMode` của Claude Code đang chờ người dùng trả lời.
@@ -444,6 +525,25 @@ Trạng thái đăng nhập không dùng hub; dùng `agy models` và log agy. Lu
 
 ---
 
+## 12b. Đăng nhập Codex
+
+`CodexAuthEvent`: `{ "ok", "phase", "loggedIn", "email", "planType", "loginUrl", "error" }`. `phase`: `idle | logged_out | waiting_login | logged_in | cancelled | failed`. Lỗi nghiệp vụ nằm trong `phase`/`error` với HTTP 200 (`ok: false` khi `phase` là `failed`). `loginUrl` là link ChatGPT đang chờ trình duyệt (rỗng nếu không có lần đăng nhập).
+
+Trạng thái đọc bằng `account/read` của `codex app-server`. Đăng nhập ChatGPT: server gọi `account/login/start` rồi trả link; khi người dùng hoàn tất trên trình duyệt, app-server gửi notification `account/login/completed` và server đẩy `codex:auth:update` cùng `quotas:update`. Đăng nhập thành công thì server làm mới danh sách model `codex:*`. Đăng xuất xóa danh sách model và quota Codex đã lưu.
+
+| Method | Path | Ghi chú |
+| :--- | :--- | :--- |
+| GET | `/api/codex/auth/status` | Trạng thái, email và gói (`account/read`). |
+| POST | `/api/codex/auth/login/start` | Alias: `/api/codex/auth/start`. Trả `loginUrl`. |
+| POST | `/api/codex/auth/login/cancel` | Alias: `/api/codex/auth/cancel`. Gọi `account/login/cancel`. |
+| POST | `/api/codex/auth/logout` | Gọi `account/logout`. Xóa model và quota Codex đã lưu. |
+
+Model `codex:*` xuất hiện trong `GET /api/meta` (và `modelLabels`) chỉ khi đã đăng nhập. Id có dạng `codex:<model>-<mức suy luận>`, lấy từ `model/list` (mỗi mức suy luận trong `supportedReasoningEfforts` là một id; model ẩn bỏ qua). Danh sách cache 10 phút.
+
+Công cụ `codex` được kiểm tra trong `GET /api/setup/status` (mục `tools`, nhóm `cli`) và chọn bằng `setup:select` / `POST /api/setup/select` cùng `agy` và `claude`. Codex không tự cài: hiển thị gợi ý `npm i -g @openai/codex`.
+
+---
+
 ## 13. Khởi tạo server (setup)
 
 `SetupStatus`: `{ "ok", "error", "completed", "selectedClis", "tools": [ToolStatus], "job": JobStatus | null, "ssh": SshStatus }`.
@@ -546,7 +646,7 @@ Xem log container không dùng REST mà dùng socket `docker:logs:*` (mục 17).
 
 Namespace mặc định `/`, Socket.IO v4, WebSocket và polling. Ack là giá trị trả về của callback.
 
-Ngay khi kết nối, server gửi: `retry:update`, `screen:status`, `setup:update`, `agy:auth:update`, `claude:auth:update`, và `quotas:update` (quota hiện tại). Client mới nên gọi `request-sessions`, `request-meta`, `request-streams` ngay sau khi kết nối (và sau khi kết nối lại).
+Ngay khi kết nối, server gửi: `retry:update`, `screen:status`, `setup:update`, `agy:auth:update`, `claude:auth:update`, `codex:auth:update`, và `quotas:update` (quota hiện tại). Client mới nên gọi `request-sessions`, `request-meta`, `request-streams` ngay sau khi kết nối (và sau khi kết nối lại).
 
 ### 17.1. Client gửi (có ack)
 
@@ -607,12 +707,14 @@ Ngay khi kết nối, server gửi: `retry:update`, `screen:status`, `setup:upda
 | `fileschange` | File trong conversation thay đổi (phát vào room `conv:<id>`) | Dữ liệu thay đổi file của conversation. |
 | `joined-conversation` | Sau `join-conversation` | `{ "ok": true, "conversationId" }`. |
 | `projects:update` | Danh sách project thay đổi | Mảng `ProjectWorkspace`. |
-| `quotas:update` | Số liệu quota đổi (và khi kết nối) | `QuotaSnapshot`: `{ "agy": QuotaReport, "claude": QuotaReport }` (mục 1). Client tải lại quota khi nhận. |
+| `quotas:update` | Số liệu quota đổi (và khi kết nối) | `QuotaSnapshot`: `{ "agy": QuotaReport, "claude": QuotaReport, "codex": QuotaReport }` (mục 1). `codex` chỉ có khi server đã có báo cáo Codex (sau `GET /api/quota*`, notification `account/rateLimits/updated`, hoặc đăng nhập/đăng xuất Codex). Watcher quota của chat chưa gộp Codex nên các lần phát đó không có `codex`. Client tải lại quota khi nhận. |
+| `codex:auth:update` | Khi kết nối và khi trạng thái đăng nhập Codex đổi (chỉ phát khi nội dung đổi) | `CodexAuthEvent` (mục 12b). Ack của `codex:auth:status`, `codex:auth:start`, `codex:auth:cancel`, `codex:auth:logout` cùng dạng. |
 | `schedule:update` | Khi kết nối và mỗi lần lịch hẹn giờ đổi | Mảng `ScheduledSendDto` (xem `POST /api/chat/schedule`), sớm nhất trước. |
 | `schedule:result` | Khi máy chủ gửi xong một tin hẹn giờ | `{ id, conversationId, ok, error }`. |
 | `retry:decision:update` | Khi kết nối và mỗi lần quyết định chờ xác nhận đổi (auto retry tắt, lượt bị giới hạn) | Mảng `RetryDecisionDto`: `conversationId`, `provider`, `reason` (lỗi gốc), `attempt`, `maxAttempts`, `createdAt` (RFC3339). Lưu trong SQLite nên còn sau khi khởi động lại. |
 | `retry:update` | Khi kết nối và mỗi lần lịch tự gửi lại đổi | Mảng `PendingRetryDto`: `conversationId`, `provider`, `reason`, `retryAt` (RFC3339 UTC), `attempt`, `maxAttempts`, `waitSource` (`quota`/`message`/`interval`), `waitDetail`, `resetAt` (RFC3339, chỉ khi `quota`). |
 | `ai-question:answered` | Sau khi trả lời câu hỏi AI | `AIQuestion` đã trả lời. |
+| `pm:event` | Sau khi ghi sự kiện điều phối PM | `{ parentConversationId, event }` (mục 6b). |
 | `screen:status` | Khi kết nối, sau `request-screen-status`, khi trạng thái quay màn hình đổi | Trạng thái quay màn hình (có `viewerUrl` là trang xem trên web app khi đang bật). |
 | `setup:update` | Khi kết nối và khi tiến trình cài đổi | `SetupStatus`, kèm `job.log` 300 dòng cuối. |
 | `agy:auth:update` | Khi kết nối và khi trạng thái đăng nhập agy đổi (chỉ phát khi nội dung đổi) | `AgyAuthEvent`. |

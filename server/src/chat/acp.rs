@@ -159,6 +159,8 @@ struct AcpConn<'a> {
 
 /// Im lặng quá khoảng này (không có thông báo nào từ agy, và không đang chờ duyệt quyền) thì coi lượt bị treo
 const ACP_IDLE_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// Chỉ đường ACP (agy dự phòng): hết thời gian chờ người dùng cho phép tool thì từ chối để lượt không treo mãi.
+const ACP_PERMISSION_WAIT: Duration = Duration::from_secs(10 * 60);
 
 /// Sự kiện chờ trong một lượt ACP: quyết định quyền từ người dùng, hoặc một dòng từ agy
 enum AcpEvent {
@@ -261,7 +263,7 @@ impl AcpConn<'_> {
         // Hết thời gian chờ thì từ chối để lượt không treo mãi
         let state = ctx.state.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(crate::chat::PERMISSION_WAIT).await;
+            tokio::time::sleep(ACP_PERMISSION_WAIT).await;
             if let Some(res) = answer_acp_permission(
                 &state,
                 &cid,

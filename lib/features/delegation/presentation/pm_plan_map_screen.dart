@@ -7,8 +7,14 @@ import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/glass_scaffold.dart';
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
+import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/delegation/data/delegation_repository.dart';
 import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
+import 'package:muop_agent/features/delegation/presentation/pm_event_log_sheet.dart';
+import 'package:muop_agent/features/subagents/data/subagent_repository.dart';
+import 'package:muop_agent/features/subagents/domain/subagent_detail_models.dart';
+import 'package:muop_agent/features/subagents/domain/subagent_model_parser.dart';
+import 'package:muop_agent/features/subagents/presentation/subagent_detail_sheet.dart';
 
 /// Màn hình **Sơ đồ phân rã công việc (PM Mode)**: vẽ DAG từ mục tiêu chính → các wave task con
 /// (kèm model dự kiến theo bảng Priority, cho phép đổi model trước khi duyệt) → bước kiểm chứng PM.
@@ -19,12 +25,24 @@ class PmPlanMapScreen extends StatefulWidget {
     required this.initialPlan,
     this.repository = const DelegationRepository(),
     this.planStream,
+    this.childStream,
+    this.eventStream,
+    this.connectEvents,
   });
 
   final String serverAddress;
   final PmPlan initialPlan;
   final DelegationRepository repository;
   final Stream<dynamic>? planStream;
+
+  /// Sự kiện `delegation:stream` (tiến trình live của lượt con); mặc định là socket
+  final Stream<dynamic>? childStream;
+
+  /// Sự kiện `pm:event` (vòng lặp sự kiện PM); mặc định là socket
+  final Stream<dynamic>? eventStream;
+
+  /// Sự kiện kết nối lại socket để đối soát bằng GET
+  final Stream<void>? connectEvents;
 
   @override
   State<PmPlanMapScreen> createState() => _PmPlanMapScreenState();
@@ -34,28 +52,51 @@ const double _pmNodeW = 292;
 const double _pmNodeH = 152;
 const double _pmColGap = 56;
 const double _pmRowGap = 18;
+const double _pmMinScale = 0.05;
+const double _pmMaxScale = 2.0;
 
 class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
   late PmPlan _plan = widget.initialPlan;
   List<String> _availableModels = const [];
+  List<PmEvent> _events = const [];
   bool _busy = false;
   bool _autoApproveNext = false;
   String _busyLabel = '';
   String _error = '';
   final TransformationController _viewCtrl = TransformationController();
+  Size _viewportSize = Size.zero;
+  Size _contentSize = Size.zero;
+  bool _fitPending = true;
+  bool _userInteracted = false;
   StreamSubscription<dynamic>? _planSub;
+  StreamSubscription<dynamic>? _childSub;
+  StreamSubscription<PmEvent>? _eventSub;
+  StreamSubscription<void>? _reconnectSub;
+
+  /// Tiến trình live của các task đang chạy (taskId → đuôi văn bản). Tách khỏi `setState` để sự kiện
+  /// stream chỉ dựng lại sheet đang mở, không dựng lại cả sơ đồ.
+  final ValueNotifier<Map<String, PmChildStream>> _live = ValueNotifier(
+    const {},
+  );
+
+  String get _parentConversationId => _plan.parentConversationId.isNotEmpty
+      ? _plan.parentConversationId
+      : _plan.rootConversationId;
 
   @override
   void initState() {
     super.initState();
     _autoApproveNext = widget.initialPlan.autoApproved;
     _subscribe();
+    _subscribeChild();
+    _subscribeEvents();
     unawaited(_refresh());
     unawaited(_loadModels());
   }
 
   void _subscribe() {
-    final stream = widget.planStream ?? AppDependencies.socket.on('pm:plan:update');
+    final stream =
+        widget.planStream ?? AppDependencies.socket.on('pm:plan:update');
     _planSub = stream.listen((data) {
       if (!mounted || data is! Map) return;
       final raw = data['plan'];
@@ -67,14 +108,73 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
     });
   }
 
+  void _subscribeChild() {
+    final stream =
+        widget.childStream ?? AppDependencies.socket.on('delegation:stream');
+    _childSub = stream.listen((data) {
+      if (!mounted || data is! Map) return;
+      final event = PmChildStream.fromJson(Map<String, dynamic>.from(data));
+      if (event == null) return;
+      // Chỉ nhận tiến trình của đúng kế hoạch này (lọc theo conversation gốc)
+      final root = _plan.rootConversationId;
+      if (root.isNotEmpty &&
+          event.rootConversationId.isNotEmpty &&
+          event.rootConversationId != root) {
+        return;
+      }
+      final next = Map<String, PmChildStream>.of(_live.value);
+      if (event.isRunning) {
+        next[event.taskId] = event;
+      } else {
+        next.remove(event.taskId);
+      }
+      _live.value = next;
+    });
+  }
+
+  void _subscribeEvents() {
+    _eventSub = widget.repository
+        .watchPmEvents(
+          parentConversationId: _parentConversationId,
+          rawStream: widget.eventStream,
+        )
+        .listen((event) {
+          if (!mounted) return;
+          if (event.planId.isNotEmpty && event.planId != _plan.planId) return;
+          setState(() {
+            _events = mergePmEvents(_events, [event]);
+          });
+        });
+    _reconnectSub = widget.repository
+        .watchReconnect(connectEvents: widget.connectEvents)
+        .listen((_) {
+          if (!mounted) return;
+          unawaited(_refresh());
+        });
+  }
+
   Future<void> _refresh() async {
     final fresh = await widget.repository.fetchLatestPlan(
       widget.serverAddress,
       planId: _plan.planId,
     );
-    if (mounted && fresh != null) {
+    if (!mounted) return;
+    if (fresh != null) {
       setState(() => _plan = fresh);
     }
+    final eventsRes = await widget.repository.fetchEvents(
+      widget.serverAddress,
+      parentConversationId: _parentConversationId,
+    );
+    if (!mounted || !eventsRes.ok) return;
+    setState(() {
+      _events = mergePmEvents(
+        _events,
+        eventsRes.events.where(
+          (e) => e.planId.isEmpty || e.planId == _plan.planId,
+        ),
+      );
+    });
   }
 
   Future<void> _loadModels() async {
@@ -86,9 +186,62 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
     }
   }
 
+  PmEvent? _activeDecisionEvent() {
+    if (!_plan.isActive && _plan.status != 'executing') return null;
+    for (var i = _events.length - 1; i >= 0; i--) {
+      final e = _events[i];
+      if (e.kind == 'plan_closed' ||
+          e.kind == 'plan_rejected' ||
+          e.kind == 'verify_requested') {
+        return null;
+      }
+      if (e.kind == 'decision_required') {
+        return e;
+      }
+    }
+    return null;
+  }
+
+  void _openEventLog() {
+    unawaited(
+      showPmEventLogSheet(
+        context,
+        serverAddress: widget.serverAddress,
+        parentConversationId: _parentConversationId,
+        planId: _plan.planId,
+        repository: widget.repository,
+        eventStream: widget.eventStream,
+        connectEvents: widget.connectEvents,
+        initialEvents: _events,
+      ),
+    );
+  }
+
+  void _fitToViewport() {
+    if (_viewportSize.isEmpty || _contentSize.isEmpty) return;
+    const margin = 24.0;
+    final availW = math.max(1.0, _viewportSize.width - margin * 2);
+    final availH = math.max(1.0, _viewportSize.height - margin * 2);
+    final scale = math
+        .min(availW / _contentSize.width, availH / _contentSize.height)
+        .clamp(_pmMinScale, 1.0)
+        .toDouble();
+    final dx = (_viewportSize.width - _contentSize.width * scale) / 2;
+    final dy = (_viewportSize.height - _contentSize.height * scale) / 2;
+    _viewCtrl.value = Matrix4.identity()
+      ..translateByDouble(dx, dy, 0, 1)
+      // Đồng bộ cả trục Z vì InteractiveViewer dùng getMaxScaleOnAxis() để clamp zoom
+      ..scaleByDouble(scale, scale, scale, 1);
+    _userInteracted = false;
+  }
+
   @override
   void dispose() {
     _planSub?.cancel();
+    _childSub?.cancel();
+    _eventSub?.cancel();
+    _reconnectSub?.cancel();
+    _live.dispose();
     _viewCtrl.dispose();
     super.dispose();
   }
@@ -152,8 +305,8 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
     });
   }
 
-  Future<void> _overrideModel(PmPlanTask task, String newModel) async {
-    if (_busy || newModel == task.assignedModel) return;
+  Future<String?> _overrideModel(PmPlanTask task, String newModel) async {
+    if (_busy || newModel == task.assignedModel) return null;
     setState(() {
       _busy = true;
       _busyLabel = 'Đang đổi model…';
@@ -165,12 +318,12 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
       planTaskId: task.id,
       model: newModel,
     );
-    if (!mounted) return;
+    if (!mounted) return res.error;
     final fresh = await widget.repository.fetchLatestPlan(
       widget.serverAddress,
       planId: _plan.planId,
     );
-    if (!mounted) return;
+    if (!mounted) return res.error;
     setState(() {
       _busy = false;
       _busyLabel = '';
@@ -181,48 +334,28 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
       }
       if (res.error != null) _error = res.error!;
     });
-  }
-
-  Future<void> _cancelTask(String taskId) async {
-    if (_busy || taskId.isEmpty) return;
-    setState(() {
-      _busy = true;
-      _busyLabel = 'Đang dừng sub-agent…';
-      _error = '';
-    });
-    final err = await widget.repository.cancelTask(
-      widget.serverAddress,
-      taskId,
-    );
-    if (!mounted) return;
-    await _refresh();
-    if (!mounted) return;
-    setState(() {
-      _busy = false;
-      _busyLabel = '';
-      if (err != null) _error = err;
-    });
+    return res.error;
   }
 
   void _openTaskDetail(PmPlanTask task) {
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      showDragHandle: true,
-      builder: (ctx) => _TaskDetailSheet(
-        task: task,
+    final initialLive = task.taskId.isEmpty ? null : _live.value[task.taskId];
+    unawaited(
+      showSubagentDetailSheet(
+        context,
+        source: SubagentDetailSource.pmTask(
+          plan: _plan,
+          task: task,
+          initialLive: initialLive,
+        ),
+        serverAddress: widget.serverAddress,
+        repository: SubagentRepository(delegationRepository: widget.repository),
+        childStream: widget.childStream,
+        planStream: widget.planStream,
+        connectEvents: widget.connectEvents,
         canEditModel: _plan.isPendingApproval && !_busy,
         availableModels: _availableModels,
-        onChangeModel: (m) {
-          Navigator.of(ctx).pop();
-          unawaited(_overrideModel(task, m));
-        },
-        onCancelTask: task.taskId.isNotEmpty && task.status == 'running'
-            ? () {
-                Navigator.of(ctx).pop();
-                unawaited(_cancelTask(task.taskId));
-              }
-            : null,
+        onChangeModel: (m) => _overrideModel(task, m),
+        onCancelled: () => unawaited(_refresh()),
       ),
     );
   }
@@ -231,6 +364,11 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
   Widget build(BuildContext context) {
     final scheme = context.scheme;
     final textTheme = Theme.of(context).textTheme;
+    final reduceMotion = reduceMotionOf(context);
+    final animDuration = reduceMotion
+        ? Duration.zero
+        : const Duration(milliseconds: 220);
+    final decisionEvent = _activeDecisionEvent();
 
     // Nhóm task theo wave
     final maxWave = _plan.tasks.fold<int>(0, (m, t) => math.max(m, t.wave));
@@ -238,15 +376,13 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
       for (var w = 0; w <= maxWave; w++)
         _plan.tasks.where((t) => t.wave == w).toList(),
     ];
-    final maxRows = waves.fold<int>(
-      1,
-      (m, list) => math.max(m, list.length),
-    );
+    final maxRows = waves.fold<int>(1, (m, list) => math.max(m, list.length));
     final totalCols = waves.length + 2; // Goal + Waves + Verify
-    final canvasW =
-        48.0 + totalCols * _pmNodeW + (totalCols - 1) * _pmColGap;
-    final canvasH =
-        math.max(360.0, 48.0 + maxRows * _pmNodeH + (maxRows - 1) * _pmRowGap);
+    final canvasW = 48.0 + totalCols * _pmNodeW + (totalCols - 1) * _pmColGap;
+    final canvasH = math.max(
+      360.0,
+      48.0 + maxRows * _pmNodeH + (maxRows - 1) * _pmRowGap,
+    );
 
     final nodeRects = <String, Rect>{};
     final goalY = (canvasH - _pmNodeH) / 2;
@@ -299,6 +435,28 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
       }
     }
 
+    final verifyColor = switch (_plan.status) {
+      'completed' => context.status.success,
+      'verifying' => scheme.primary,
+      'needs_fix' => context.status.warning,
+      'unresolved' || 'failed' => scheme.error,
+      'cancelled' || 'rejected' => scheme.outline,
+      _ => context.status.success,
+    };
+    final verifyStatusLabel = switch (_plan.status) {
+      'completed' => 'Đạt',
+      'verifying' =>
+        _plan.verifyRound > 0
+            ? 'Đang kiểm chứng (vòng ${_plan.verifyRound})'
+            : 'Đang kiểm chứng',
+      'needs_fix' => 'Cần sửa',
+      'unresolved' => 'Chưa giải quyết',
+      'failed' => 'Có lỗi',
+      'rejected' => 'Đã từ chối',
+      'cancelled' => 'Đã hủy',
+      _ => 'Chờ các task',
+    };
+
     return GlassScreenScaffold(
       titleSpacing: 0,
       titleWidget: Column(
@@ -311,22 +469,26 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
           ),
           Text(
             '${_plan.tasks.length} việc con · ${_plan.statusLabel}',
-            style: TextStyle(
-              fontSize: 11.5,
-              color: scheme.onSurfaceVariant,
-            ),
+            style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
           ),
         ],
       ),
       actions: [
+        IconButton(
+          key: const Key('pm-plan-map-event-log'),
+          tooltip: 'Nhật ký sự kiện',
+          onPressed: _openEventLog,
+          icon: const Icon(Icons.history_rounded, size: 20),
+        ),
         IconButton(
           tooltip: 'Làm mới từ máy chủ',
           onPressed: _refresh,
           icon: const Icon(Icons.refresh_rounded, size: 20),
         ),
         IconButton(
-          tooltip: 'Đặt lại góc nhìn',
-          onPressed: () => _viewCtrl.value = Matrix4.identity(),
+          key: const Key('pm-plan-map-fit'),
+          tooltip: 'Vừa màn hình',
+          onPressed: _fitToViewport,
           icon: const Icon(Icons.fit_screen_rounded, size: 20),
         ),
       ],
@@ -348,69 +510,100 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
                 ),
               ),
             ),
+          AnimatedSize(
+            duration: animDuration,
+            curve: Curves.easeOutCubic,
+            alignment: Alignment.topCenter,
+            child: AnimatedSwitcher(
+              duration: animDuration,
+              child: decisionEvent == null
+                  ? const SizedBox.shrink(key: ValueKey('pm-decision-empty'))
+                  : _DecisionRequiredCard(
+                      key: ValueKey('pm-decision-${decisionEvent.seq}'),
+                      event: decisionEvent,
+                      busy: _busy,
+                      busyLabel: _busyLabel,
+                      onCancelPlan: _reject,
+                    ),
+            ),
+          ),
           Expanded(
-            child: InteractiveViewer(
-              transformationController: _viewCtrl,
-              constrained: false,
-              boundaryMargin: const EdgeInsets.all(120),
-              minScale: 0.3,
-              maxScale: 2.0,
-              child: SizedBox(
-                width: canvasW,
-                height: canvasH,
-                child: Stack(
-                  children: [
-                    Positioned.fill(
-                      child: CustomPaint(
-                        painter: _PlanEdgePainter(
-                          edges: edges,
-                          color: scheme.outlineVariant,
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                _viewportSize = constraints.biggest;
+                final content = Size(canvasW, canvasH);
+                final contentChanged = content != _contentSize;
+                _contentSize = content;
+                if (_fitPending || (contentChanged && !_userInteracted)) {
+                  _fitPending = false;
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (mounted) _fitToViewport();
+                  });
+                }
+                return InteractiveViewer(
+                  key: const Key('pm-plan-map-viewer'),
+                  transformationController: _viewCtrl,
+                  onInteractionStart: (_) => _userInteracted = true,
+                  constrained: false,
+                  boundaryMargin: const EdgeInsets.all(double.infinity),
+                  minScale: _pmMinScale,
+                  maxScale: _pmMaxScale,
+                  child: SizedBox(
+                    width: canvasW,
+                    height: canvasH,
+                    child: Stack(
+                      children: [
+                        Positioned.fill(
+                          child: CustomPaint(
+                            painter: _PlanEdgePainter(
+                              edges: edges,
+                              color: scheme.outlineVariant,
+                            ),
+                          ),
                         ),
-                      ),
-                    ),
-                    // Root node: Mục tiêu chính
-                    Positioned.fromRect(
-                      rect: goalRect,
-                      child: _StaticMapCard(
-                        badge: 'MỤC TIÊU CHÍNH',
-                        badgeColor: scheme.primary,
-                        title: _plan.goal,
-                        subtitle:
-                            '${_plan.tasks.length} task · ${waves.length} wave',
-                        icon: Icons.flag_rounded,
-                        statusLabel: _plan.statusLabel,
-                      ),
-                    ),
-                    // Task nodes theo wave
-                    for (final task in _plan.tasks)
-                      Positioned.fromRect(
-                        rect: nodeRects[task.id]!,
-                        child: _TaskNodeCard(
-                          task: task,
-                          onTap: () => _openTaskDetail(task),
+                        // Root node: Mục tiêu chính
+                        Positioned.fromRect(
+                          rect: goalRect,
+                          child: _StaticMapCard(
+                            badge: 'MỤC TIÊU CHÍNH',
+                            badgeColor: scheme.primary,
+                            title: _plan.goal,
+                            subtitle:
+                                '${_plan.tasks.length} task · ${waves.length} wave',
+                            icon: Icons.flag_rounded,
+                            statusLabel: _plan.statusLabel,
+                          ),
                         ),
-                      ),
-                    // Verify node cuối
-                    Positioned.fromRect(
-                      rect: verifyRect,
-                      child: _StaticMapCard(
-                        badge: 'KIỂM CHỨNG PM',
-                        badgeColor: context.status.success,
-                        title: _plan.verificationSteps.isEmpty
-                            ? 'Review diff & kiểm tra kết quả'
-                            : _plan.verificationSteps.first,
-                        subtitle: _plan.verificationSteps.length > 1
-                            ? '+${_plan.verificationSteps.length - 1} bước kiểm chứng khác'
-                            : 'Tự động gọi lại PM khi xong',
-                        icon: Icons.verified_rounded,
-                        statusLabel: _plan.status == 'completed'
-                            ? 'Sẵn sàng chốt'
-                            : 'Chờ các task',
-                      ),
+                        // Task nodes theo wave
+                        for (final task in _plan.tasks)
+                          Positioned.fromRect(
+                            rect: nodeRects[task.id]!,
+                            child: _TaskNodeCard(
+                              task: task,
+                              onTap: () => _openTaskDetail(task),
+                            ),
+                          ),
+                        // Verify node cuối
+                        Positioned.fromRect(
+                          rect: verifyRect,
+                          child: _StaticMapCard(
+                            badge: 'KIỂM CHỨNG PM',
+                            badgeColor: verifyColor,
+                            title: _plan.verificationSteps.isEmpty
+                                ? 'Review diff & kiểm tra kết quả'
+                                : _plan.verificationSteps.first,
+                            subtitle: _plan.verificationSteps.length > 1
+                                ? '+${_plan.verificationSteps.length - 1} bước kiểm chứng khác'
+                                : 'Tự động gọi lại PM khi xong',
+                            icon: Icons.verified_rounded,
+                            statusLabel: verifyStatusLabel,
+                          ),
+                        ),
+                      ],
                     ),
-                  ],
-                ),
-              ),
+                  ),
+                );
+              },
             ),
           ),
           // Thanh hành động phía dưới (chỉ khi chờ duyệt hoặc đang bận)
@@ -470,6 +663,245 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
             ),
         ],
       ),
+    );
+  }
+}
+
+/// Thẻ **Cần quyết định**: chỉ hiển thị để người dùng theo dõi (model chính là bên quyết định),
+/// kèm danh sách task lỗi, đồng hồ đếm ngược bằng [ThrottledTicker], và nút Hủy plan dùng API hiện có.
+class _DecisionRequiredCard extends StatelessWidget {
+  const _DecisionRequiredCard({
+    super.key,
+    required this.event,
+    required this.busy,
+    required this.busyLabel,
+    required this.onCancelPlan,
+  });
+
+  final PmEvent event;
+  final bool busy;
+  final String busyLabel;
+  final VoidCallback onCancelPlan;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = context.scheme;
+    final status = context.status;
+    final textTheme = Theme.of(context).textTheme;
+    final payload = event.decisionRequired;
+    final deadline = payload.deadlineTime;
+
+    return Container(
+      key: const Key('pm-decision-card'),
+      width: double.infinity,
+      margin: const EdgeInsets.fromLTRB(12, 10, 12, 4),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: status.warning.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: status.warning.withValues(alpha: 0.55),
+          width: 1.1,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.gavel_rounded, size: 18, color: status.warning),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Cần quyết định',
+                  style: textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w700,
+                    color: scheme.onSurface,
+                  ),
+                ),
+              ),
+              if (deadline != null)
+                _DecisionDeadlineCountdown(
+                  key: const Key('pm-decision-countdown'),
+                  deadlineAt: deadline,
+                ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Đang chờ model chính quyết định. Người dùng chỉ xem — có thể hủy plan nếu cần.',
+            style: textTheme.bodySmall?.copyWith(
+              color: scheme.onSurfaceVariant,
+            ),
+          ),
+          if (payload.pending.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            for (final item in payload.pending)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(
+                      Icons.error_outline_rounded,
+                      size: 14,
+                      color: scheme.error,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        [
+                          if (item.planTaskId.isNotEmpty)
+                            item.planTaskId
+                          else if (item.taskId.isNotEmpty)
+                            item.taskId,
+                          pmFailureKindLabel(item.failureKind),
+                          if (item.error.trim().isNotEmpty) item.error.trim(),
+                        ].join(' · '),
+                        style: textTheme.bodySmall?.copyWith(
+                          color: scheme.onSurface,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              const Spacer(),
+              Flexible(
+                child: OutlinedButton.icon(
+                  key: const Key('pm-decision-cancel-plan'),
+                  onPressed: busy ? null : onCancelPlan,
+                  icon: busy
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: ThrottledSpinner(strokeWidth: 2),
+                        )
+                      : Icon(
+                          Icons.stop_circle_outlined,
+                          size: 16,
+                          color: scheme.error,
+                        ),
+                  label: Text(
+                    busy && busyLabel.isNotEmpty ? busyLabel : 'Hủy plan',
+                    overflow: TextOverflow.ellipsis,
+                    softWrap: false,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _DecisionDeadlineCountdown extends StatefulWidget {
+  const _DecisionDeadlineCountdown({super.key, required this.deadlineAt});
+
+  final DateTime deadlineAt;
+
+  @override
+  State<_DecisionDeadlineCountdown> createState() =>
+      _DecisionDeadlineCountdownState();
+}
+
+class _DecisionDeadlineCountdownState
+    extends State<_DecisionDeadlineCountdown> {
+  final ThrottledTicker _ticker = ThrottledTicker();
+  final ValueNotifier<int> _secondsLeft = ValueNotifier<int>(0);
+  bool _tickerOn = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _ticker.phase.addListener(_refreshSeconds);
+    _refreshSeconds();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _tickerOn = tickerEnabledOf(context);
+    _sync();
+  }
+
+  @override
+  void didUpdateWidget(covariant _DecisionDeadlineCountdown oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _refreshSeconds();
+    _sync();
+  }
+
+  void _sync() {
+    // Period lớn để mỗi nhịp 1 giây đều đổi phase và báo listener.
+    _ticker.period = const Duration(hours: 1);
+    if (_tickerOn && _secondsLeft.value > 0) {
+      _ticker.start(interval: const Duration(seconds: 1));
+    } else {
+      _ticker.stop();
+    }
+  }
+
+  void _refreshSeconds() {
+    final secs = math.max(
+      0,
+      widget.deadlineAt.difference(DateTime.now()).inSeconds,
+    );
+    if (secs != _secondsLeft.value) {
+      _secondsLeft.value = secs;
+    }
+    if (secs <= 0 && _ticker.isRunning) {
+      _ticker.stop();
+    }
+  }
+
+  @override
+  void dispose() {
+    _ticker.phase.removeListener(_refreshSeconds);
+    _ticker.dispose();
+    _secondsLeft.dispose();
+    super.dispose();
+  }
+
+  String _format(int secs) {
+    if (secs <= 0) return 'Đã hết thời gian chờ';
+    final mins = secs ~/ 60;
+    final rem = secs % 60;
+    return 'Còn ${mins.toString().padLeft(2, '0')}:${rem.toString().padLeft(2, '0')}';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final status = context.status;
+    final scheme = context.scheme;
+    final textTheme = Theme.of(context).textTheme;
+    return ValueListenableBuilder<int>(
+      valueListenable: _secondsLeft,
+      builder: (_, secs, _) {
+        final expired = secs <= 0;
+        final color = expired ? scheme.error : status.warning;
+        return Container(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+          decoration: BoxDecoration(
+            color: color.withValues(alpha: 0.16),
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Text(
+            _format(secs),
+            style: textTheme.labelSmall?.copyWith(
+              fontWeight: FontWeight.w700,
+              color: color,
+            ),
+          ),
+        );
+      },
     );
   }
 }
@@ -556,13 +988,21 @@ class _TaskNodeCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = context.scheme;
     final textTheme = Theme.of(context).textTheme;
-    final dotColor = switch (task.status) {
-      'completed' => context.status.success,
-      'running' => scheme.primary,
-      'failed' || 'interrupted' => scheme.error,
-      'cancelled' => scheme.outline,
-      _ => context.status.warning,
+    final statusStyle = switch (task.status) {
+      'completed' => (
+        color: context.status.success,
+        icon: Icons.check_circle_rounded,
+      ),
+      'running' => (color: scheme.primary, icon: Icons.circle),
+      'failed' ||
+      'interrupted' => (color: scheme.error, icon: Icons.error_rounded),
+      'blocked' => (color: context.status.warning, icon: Icons.block_rounded),
+      'superseded' => (color: scheme.tertiary, icon: Icons.autorenew_rounded),
+      'skipped' => (color: scheme.outline, icon: Icons.skip_next_rounded),
+      'cancelled' => (color: scheme.outline, icon: Icons.stop_circle_outlined),
+      _ => (color: context.status.warning, icon: Icons.circle),
     };
+    final dotColor = statusStyle.color;
 
     return Material(
       key: ValueKey('pm-plan-node-${task.id}'),
@@ -617,10 +1057,11 @@ class _TaskNodeCard extends StatelessWidget {
                       child: ThrottledSpinner(strokeWidth: 1.8),
                     )
                   else
-                    Icon(Icons.circle, size: 9, color: dotColor),
+                    Icon(statusStyle.icon, size: 12, color: dotColor),
                   const SizedBox(width: 4),
                   Text(
                     task.statusLabel,
+                    key: ValueKey('pm-plan-node-status-${task.id}'),
                     style: textTheme.labelSmall?.copyWith(
                       color: dotColor,
                       fontWeight: FontWeight.w600,
@@ -655,15 +1096,46 @@ class _TaskNodeCard extends StatelessWidget {
                           : scheme.secondaryContainer,
                       borderRadius: BorderRadius.circular(6),
                     ),
-                    child: Text(
-                      '${task.priorityRank != null ? '#${task.priorityRank} ' : ''}${task.providerLabel} · ${task.shortModelName}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: textTheme.labelSmall?.copyWith(
-                        fontWeight: FontWeight.w600,
-                      ),
+                    child: Builder(
+                      builder: (_) {
+                        final info = parseSubagentModelInfo(
+                          rawModel: task.assignedModel,
+                        );
+                        final rank = task.priorityRank != null
+                            ? '#${task.priorityRank} '
+                            : '';
+                        final effort = info.hasEffort
+                            ? ' · ${info.effortKey}'
+                            : '';
+                        return Text(
+                          '$rank${task.providerLabel} · ${info.hasModel ? info.displayModel : task.shortModelName}$effort',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: textTheme.labelSmall?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                        );
+                      },
                     ),
                   ),
+                  if (task.retriesUsed > 0)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: context.status.warning.withValues(alpha: 0.16),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(
+                        'Thử lại: ${task.retriesUsed}',
+                        style: textTheme.labelSmall?.copyWith(
+                          color: context.status.warning,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
                   if (task.scopeFiles.isNotEmpty)
                     Text(
                       '${task.scopeFiles.length} file',
@@ -705,135 +1177,4 @@ class _PlanEdgePainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _PlanEdgePainter oldDelegate) =>
       oldDelegate.edges.length != edges.length || oldDelegate.color != color;
-}
-
-class _TaskDetailSheet extends StatelessWidget {
-  const _TaskDetailSheet({
-    required this.task,
-    required this.canEditModel,
-    required this.availableModels,
-    required this.onChangeModel,
-    this.onCancelTask,
-  });
-
-  final PmPlanTask task;
-  final bool canEditModel;
-  final List<String> availableModels;
-  final ValueChanged<String> onChangeModel;
-  final VoidCallback? onCancelTask;
-
-  @override
-  Widget build(BuildContext context) {
-    final textTheme = Theme.of(context).textTheme;
-    final scheme = context.scheme;
-    final modelChoices = {
-      if (task.assignedModel.isNotEmpty) task.assignedModel,
-      ...availableModels,
-    }.toList();
-
-    return SafeArea(
-      child: DraggableScrollableSheet(
-        expand: false,
-        initialChildSize: 0.65,
-        maxChildSize: 0.92,
-        builder: (_, ctrl) => ListView(
-          controller: ctrl,
-          padding: const EdgeInsets.fromLTRB(18, 4, 18, 24),
-          children: [
-            Text(
-              '${task.id} · ${task.title}',
-              style: textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              'Vai trò: ${task.role} · Wave ${task.wave + 1} · Độ phức tạp: ${task.complexityLabel} · ${task.statusLabel}',
-              style: textTheme.bodySmall?.copyWith(
-                color: scheme.onSurfaceVariant,
-              ),
-            ),
-            const SizedBox(height: 14),
-            if (canEditModel && modelChoices.isNotEmpty) ...[
-              Text(
-                'Model thực thi (có thể đổi trước khi duyệt)',
-                style: textTheme.labelLarge,
-              ),
-              const SizedBox(height: 6),
-              DropdownButtonFormField<String>(
-                initialValue: task.assignedModel.isNotEmpty
-                    ? task.assignedModel
-                    : modelChoices.first,
-                isExpanded: true,
-                decoration: const InputDecoration(
-                  isDense: true,
-                  border: OutlineInputBorder(),
-                ),
-                items: [
-                  for (final m in modelChoices)
-                    DropdownMenuItem(value: m, child: Text(m)),
-                ],
-                onChanged: (v) {
-                  if (v != null) onChangeModel(v);
-                },
-              ),
-              const SizedBox(height: 14),
-            ] else ...[
-              Text(
-                'Model giao việc: ${task.assignedModel}',
-                style: textTheme.bodyMedium?.copyWith(
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              const SizedBox(height: 12),
-            ],
-            if (task.dependsOn.isNotEmpty) ...[
-              Text('Phụ thuộc: ${task.dependsOn.join(', ')}',
-                  style: textTheme.bodySmall),
-              const SizedBox(height: 10),
-            ],
-            if (task.scopeFiles.isNotEmpty) ...[
-              Text('Phạm vi file (${task.scopeFiles.length})',
-                  style: textTheme.labelLarge),
-              const SizedBox(height: 4),
-              for (final f in task.scopeFiles)
-                Text('• $f', style: textTheme.bodySmall),
-              const SizedBox(height: 12),
-            ],
-            Text('Yêu cầu chi tiết', style: textTheme.labelLarge),
-            const SizedBox(height: 4),
-            SelectableText(task.prompt, style: textTheme.bodySmall),
-            if (task.acceptanceCriteria.isNotEmpty) ...[
-              const SizedBox(height: 12),
-              Text('Tiêu chí nghiệm thu', style: textTheme.labelLarge),
-              const SizedBox(height: 4),
-              for (final c in task.acceptanceCriteria)
-                Text('✓ $c', style: textTheme.bodySmall),
-            ],
-            if (task.summary.isNotEmpty) ...[
-              const SizedBox(height: 12),
-              Text('Tóm tắt kết quả', style: textTheme.labelLarge),
-              const SizedBox(height: 4),
-              SelectableText(task.summary, style: textTheme.bodySmall),
-            ],
-            if (task.error.isNotEmpty) ...[
-              const SizedBox(height: 12),
-              Text(
-                'Lỗi: ${task.error}',
-                style: textTheme.bodySmall?.copyWith(color: scheme.error),
-              ),
-            ],
-            if (onCancelTask != null) ...[
-              const SizedBox(height: 16),
-              FilledButton.tonalIcon(
-                onPressed: onCancelTask,
-                icon: const Icon(Icons.stop_circle_outlined),
-                label: const Text('Hủy sub-agent này'),
-              ),
-            ],
-          ],
-        ),
-      ),
-    );
-  }
 }

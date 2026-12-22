@@ -43,17 +43,36 @@ enum AgentWorkflowPhase {
 
 enum AgentStatus {
   running('ĐANG CHẠY'),
-  waiting('ĐANG CHỜ ĐỒNG BỘ'),
+  waiting('ĐANG CHỜ'),
   completed('HOÀN TẤT'),
   interrupted('BỊ GIÁN ĐOẠN'),
-  error('CẢNH BÁO / LỖI'),
+  cancelled('ĐÃ HỦY'),
+  blocked('BỊ CHẶN'),
+  error('LỖI'),
   idle('SẴN SÀNG');
 
   const AgentStatus(this.label);
   final String label;
 
   static AgentStatus fromName(String? name) {
-    if (name == 'interrupted') return AgentStatus.interrupted;
+    switch (name) {
+      case 'interrupted':
+        return AgentStatus.interrupted;
+      case 'failed':
+      case 'error':
+        return AgentStatus.error;
+      case 'cancelled':
+        return AgentStatus.cancelled;
+      case 'blocked':
+        return AgentStatus.blocked;
+      case 'queued':
+      case 'waiting':
+      case 'planned':
+        return AgentStatus.waiting;
+      case 'skipped':
+      case 'superseded':
+        return AgentStatus.completed;
+    }
     for (final v in AgentStatus.values) {
       if (v.name == name) return v;
     }
@@ -147,7 +166,7 @@ class AgentStep {
   /// Model thực tế đã trả lời (vd. `claude-haiku-5-5`), rỗng nếu không xác định
   final String model;
 
-  /// Provider đã trả lời (`claude-cli`, `agy`, `peer:claude-cli`, `peer:agy`), rỗng nếu không rõ
+  /// Provider đã trả lời (`claude-cli`, `agy`, `codex`, `codex-cli`, `peer:...`), rỗng nếu không rõ
   final String provider;
 
   /// Số ảnh đính kèm trong tin nhắn của người dùng (chỉ có với `USER_INPUT`)
@@ -251,6 +270,15 @@ class SubagentLane {
     this.summary = '',
     this.error = '',
     this.fallbackHistory = const [],
+    this.totalInputTokens = 0,
+    this.totalOutputTokens = 0,
+    this.totalCacheTokens = 0,
+    this.contextTokens = 0,
+    this.totalSteps = 0,
+    this.reasoningEffort = '',
+    this.startedAt,
+    this.filesAddedLines = 0,
+    this.filesRemovedLines = 0,
   });
 
   final String id;
@@ -282,7 +310,7 @@ class SubagentLane {
   /// (`null` với dữ liệu cũ: dùng [spawnStepIndex]).
   final DateTime? spawnedAt;
 
-  /// Nguồn (`claude-cli` | `agy`) của thành viên chuỗi sinh ra lane; rỗng khi không thuộc chuỗi
+  /// Nguồn (`claude-cli` | `agy` | `codex`) của thành viên chuỗi sinh ra lane; rỗng khi không thuộc chuỗi
   final String memberSource;
 
   /// Sub-agent được giao việc qua API/MCP `/api/delegation/*` (không phải spawn native)
@@ -295,6 +323,27 @@ class SubagentLane {
   final String summary;
   final String error;
   final List<String> fallbackHistory;
+  final int totalInputTokens;
+  final int totalOutputTokens;
+  final int totalCacheTokens;
+  final int contextTokens;
+  final int totalSteps;
+  final String reasoningEffort;
+  final DateTime? startedAt;
+  final int filesAddedLines;
+  final int filesRemovedLines;
+
+  /// Tổng token thực thi: ưu tiên số tổng từ máy chủ (đúng cho cả Codex và subagent >25 bước),
+  /// fallback cộng từ `steps` khi làm việc với snapshot/fixture cũ.
+  int get totalTokens {
+    final serverTotal = totalInputTokens + totalOutputTokens;
+    if (serverTotal > 0) return serverTotal;
+    return steps.fold<int>(0, (sum, s) => sum + s.inputTokens + s.outputTokens);
+  }
+
+  /// Thời điểm bắt đầu tốt nhất: ưu tiên `startedAt`, sau đó `spawnedAt`, cuối cùng bước đầu tiên.
+  DateTime? get effectiveStartedAt =>
+      startedAt ?? spawnedAt ?? (steps.isNotEmpty ? steps.first.createdAt : null);
 
   /// Lane cũ của một session đã dừng: lane còn đang chạy/chờ thì chuyển sang trạng thái kết thúc,
   /// để không hiển thị subagent "đang chạy" khi conversation đã hoàn tất hoặc bị gián đoạn.
@@ -334,6 +383,15 @@ class SubagentLane {
       summary: summary,
       error: error,
       fallbackHistory: fallbackHistory,
+      totalInputTokens: totalInputTokens,
+      totalOutputTokens: totalOutputTokens,
+      totalCacheTokens: totalCacheTokens,
+      contextTokens: contextTokens,
+      totalSteps: totalSteps,
+      reasoningEffort: reasoningEffort,
+      startedAt: startedAt,
+      filesAddedLines: filesAddedLines,
+      filesRemovedLines: filesRemovedLines,
     );
   }
 
@@ -356,6 +414,15 @@ class SubagentLane {
         if (summary.isNotEmpty) 'summary': summary,
         if (error.isNotEmpty) 'error': error,
         if (fallbackHistory.isNotEmpty) 'fallbackHistory': fallbackHistory,
+        if (totalInputTokens > 0) 'totalInputTokens': totalInputTokens,
+        if (totalOutputTokens > 0) 'totalOutputTokens': totalOutputTokens,
+        if (totalCacheTokens > 0) 'totalCacheTokens': totalCacheTokens,
+        if (contextTokens > 0) 'contextTokens': contextTokens,
+        if (totalSteps > 0) 'totalSteps': totalSteps,
+        if (reasoningEffort.isNotEmpty) 'reasoningEffort': reasoningEffort,
+        if (startedAt != null) 'startedAt': startedAt!.toIso8601String(),
+        if (filesAddedLines > 0) 'filesAddedLines': filesAddedLines,
+        if (filesRemovedLines > 0) 'filesRemovedLines': filesRemovedLines,
         'targetRepo': targetRepo,
         'status': status.name,
         'currentPhase': currentPhase.name,
@@ -422,6 +489,15 @@ class SubagentLane {
               ?.map((e) => '$e')
               .toList() ??
           const [],
+      totalInputTokens: (json['totalInputTokens'] as num?)?.toInt() ?? 0,
+      totalOutputTokens: (json['totalOutputTokens'] as num?)?.toInt() ?? 0,
+      totalCacheTokens: (json['totalCacheTokens'] as num?)?.toInt() ?? 0,
+      contextTokens: (json['contextTokens'] as num?)?.toInt() ?? 0,
+      totalSteps: (json['totalSteps'] as num?)?.toInt() ?? 0,
+      reasoningEffort: '${json['reasoningEffort'] ?? ''}',
+      startedAt: DateTime.tryParse('${json['startedAt'] ?? ''}'),
+      filesAddedLines: (json['filesAddedLines'] as num?)?.toInt() ?? 0,
+      filesRemovedLines: (json['filesRemovedLines'] as num?)?.toInt() ?? 0,
     );
   }
 }
@@ -692,7 +768,7 @@ class ConversationSession {
   /// Model id (có tiền tố provider) của lượt gần nhất, dùng để tra giới hạn context
   final String contextModel;
 
-  /// Model kèm mức đã chọn cho conversation (vd. claude-cli:claude-haiku-5-5-high), rỗng nếu chưa ghi nhận
+  /// Model kèm mức đã chọn cho conversation (vd. `claude-cli:claude-haiku-5-5-high`, `codex:gpt-6-sol-high`), rỗng nếu chưa ghi nhận
   final String selectedModel;
 
   /// Conversation được ghim trong project. Trạng thái nằm trên máy chủ, mọi client thấy cùng một giá trị.
@@ -980,14 +1056,22 @@ class ModelQuotaGroup {
 
   ModelQuotaBucket? get weeklyBucket {
     for (final b in buckets) {
-      if (b.window == 'weekly' || b.bucketId.contains('weekly')) return b;
+      if (b.window == 'weekly' ||
+          b.bucketId.contains('weekly') ||
+          b.bucketId.contains('seven_day')) {
+        return b;
+      }
     }
     return buckets.isNotEmpty ? buckets.first : null;
   }
 
   ModelQuotaBucket? get fiveHourBucket {
     for (final b in buckets) {
-      if (b.window == '5h' || b.bucketId.contains('5h')) return b;
+      if (b.window == '5h' ||
+          b.bucketId.contains('5h') ||
+          b.bucketId.contains('five_hour')) {
+        return b;
+      }
     }
     return null;
   }

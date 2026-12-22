@@ -36,12 +36,14 @@ pub fn summary_db_path() -> PathBuf {
 
 mod agy_turns;
 mod catalog;
+pub mod codex_rollout;
 mod detail;
 mod git_sync;
 mod list;
 mod meta_db;
 mod plans;
 mod projects;
+pub mod quota_refresh;
 mod quotas;
 mod running;
 mod subagents;
@@ -64,6 +66,7 @@ pub use projects::*;
 pub use quotas::*;
 pub use running::*;
 use subagents::*;
+pub use subagents::{agy_subagent_detail, agy_subagent_detail_by_child};
 pub use summary::*;
 pub use system::*;
 use text::*;

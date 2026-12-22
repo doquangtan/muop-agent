@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Mướp Agents — Giám sát & trò chuyện với AI coding agent</title>
   <meta name="description" content="Mướp Agents: giám sát và trò chuyện trực tiếp với Claude Code và Antigravity (agy) đang chạy trên máy của bạn, từ desktop Linux hoặc Android trong cùng mạng LAN.">
-  <meta property="og:title" content="Mướp Agents">
-  <meta property="og:description" content="Giám sát và trò chuyện trực tiếp với AI coding agent trong mạng LAN.">
+  <meta property="og:title" content="Mướp Agents — Giám sát & trò chuyện với AI coding agent">
+  <meta property="og:description" content="Mướp Agents: giám sát và trò chuyện trực tiếp với Claude Code và Antigravity (agy) đang chạy trên máy của bạn, từ desktop Linux hoặc Android trong cùng mạng LAN.">
   <meta property="og:image" content="assets/img/dashboard.png">
   <link rel="icon" type="image/png" href="assets/img/favicon.png">
   <link rel="stylesheet" href="assets/css/style.css?v=6">
@@ -21,15 +21,11 @@
     </a>
     <button class="nav-toggle" id="navToggle" aria-label="Mở menu">☰</button>
     <div class="nav-links" id="navLinks">
-      <a href="#ung-ho">Ủng hộ</a>
-      <a href="#tinh-nang">Tính năng</a>
-      <a href="#chia-se">Chia sẻ</a>
-      <a href="#anh">Giao diện</a>
-      <a href="#kien-truc">Kiến trúc</a>
-      <a href="#tai-ve">Tải về</a>
-      <a href="#cai-dat">Cài đặt</a>
-      <a href="#zalo-bot">Zalo Bot</a>
-      <a href="#telegram-bot">Telegram Bot</a>
+      <a href="tinh-nang.html">Tính năng</a>
+      <a href="index.html#pm-mode">PM Mode</a>
+      <a href="dich-vu-proxy.html">Dịch vụ proxy</a>
+      <a href="tai-ve.html">Tải về</a>
+      <a href="cai-dat.html">Cài đặt</a>
       <a href="https://github.com/doquangtan/muop-agent" target="_blank" rel="noopener noreferrer">GitHub</a>
       <a href="api.html" class="btn btn-ghost btn-small">Tài liệu API</a>
     </div>
@@ -51,8 +47,8 @@
         Theo dõi từng bước làm việc, xem file thay đổi, duyệt kế hoạch, và thao tác SSH, Docker, git ngay trong một ứng dụng.
       </p>
       <div class="hero-cta">
-        <a class="btn btn-primary" href="#tai-ve">Tải về</a>
-        <a class="btn btn-ghost" href="#cai-dat">Hướng dẫn cài đặt</a>
+        <a class="btn btn-primary" href="tai-ve.html">Tải về</a>
+        <a class="btn btn-ghost" href="cai-dat.html">Hướng dẫn cài đặt</a>
         <a class="btn btn-ghost" href="api.html">Xem tài liệu API →</a>
       </div>
       <div class="chips">
@@ -78,9 +74,8 @@
   </div>
 </section>
 
-<!-- ============ TÍNH NĂNG ============ -->
 <!-- ============ ỦNG HỘ ============ -->
-<section class="section" id="ung-ho" style="padding-top: 0;">
+<section class="section" id="ung-ho">
   <div class="wrap">
     <div class="donate">
       <div class="donate-text">
@@ -103,600 +98,129 @@
   </div>
 </section>
 
-<section class="section" id="tinh-nang">
-  <div class="wrap">
-    <div class="section-head">
-      <span class="eyebrow">Tính năng</span>
-      <h2>Một nơi cho mọi agent trên máy của bạn</h2>
-      <p class="lead">Server chạy trên máy có agent. Ứng dụng là giao diện thuần túy, kết nối qua Socket.IO và REST.</p>
-    </div>
-
-    <div class="grid-3">
-      <div class="card">
-        <div class="ico">chat</div>
-        <h3>Chat realtime với agent</h3>
-        <p>Gửi prompt, xem từng token và từng tool call khi agent đang làm việc. Chọn model và mức suy luận cho từng conversation. Gửi kèm ảnh.</p>
-      </div>
-      <div class="card">
-        <div class="ico">map</div>
-        <h3>Agent map</h3>
-        <p>Sơ đồ cây Coordinator và các subagent của lượt hiện tại: trạng thái đang chạy hoặc đã xong, thời lượng và số token của từng nhánh.</p>
-      </div>
-      <div class="card">
-        <div class="ico">plan</div>
-        <h3>Duyệt kế hoạch &amp; câu hỏi</h3>
-        <p>Phê duyệt, từ chối hoặc góp ý kế hoạch (ExitPlanMode). Trả lời câu hỏi AskUserQuestion của Claude Code ngay trong app.</p>
-      </div>
-      <div class="card">
-        <div class="ico">diff</div>
-        <h3>File &amp; git</h3>
-        <p>Danh sách file agent đã sửa, diff, trình duyệt file trên server, lịch sử commit, chi tiết commit và push nhánh.</p>
-      </div>
-      <div class="card">
-        <div class="ico">quota</div>
-        <h3>Quota &amp; context</h3>
-        <p>Theo dõi hạn mức 5 giờ và tuần của Claude Code và agy, thời điểm reset, cùng số token context đang dùng so với giới hạn của model.</p>
-      </div>
-      <div class="card">
-        <div class="ico">retry</div>
-        <h3>Tự gửi lại khi hết hạn mức</h3>
-        <p>Gặp lỗi rate limit, server tự xếp lịch gửi lại đúng prompt sau thời điểm reset. Có thể hủy bất cứ lúc nào.</p>
-      </div>
-      <div class="card">
-        <div class="ico">ssh</div>
-        <h3>Terminal SSH</h3>
-        <p>Lưu nhiều máy (mật khẩu hoặc key), mở terminal tương tác. Phiên tồn tại độc lập với app: thoát màn hình không ngắt lệnh đang chạy.</p>
-      </div>
-      <div class="card">
-        <div class="ico">dock</div>
-        <h3>Docker qua SSH</h3>
-        <p>Liệt kê container đang chạy theo project compose, stop/restart, xem log realtime. Tự kết nối lại khi kết nối SSH rớt.</p>
-      </div>
-      <div class="card">
-        <div class="ico">lsp</div>
-        <h3>Đọc code như IDE</h3>
-        <p>Với Go, Dart và Rust: gấp mã, danh sách hàm, tô màu cú pháp theo ngữ nghĩa, hover, nhảy tới định nghĩa và tham chiếu qua language server.</p>
-      </div>
-      <div class="card">
-        <div class="ico">scr</div>
-        <h3>Màn hình máy chủ</h3>
-        <p>Xem màn hình máy đang chạy server trực tiếp trong app hoặc trên bản web, không cần player riêng.</p>
-      </div>
-      <div class="card">
-        <div class="ico">mnt</div>
-        <h3>Cầu nối giữa hai máy</h3>
-        <p>Máy B điều khiển agent trên máy A. Project của máy A được mount về máy B qua FUSE, agent ghi thẳng vào project gốc.</p>
-      </div>
-      <div class="card">
-        <div class="ico">setup</div>
-        <h3>Khởi tạo có hướng dẫn</h3>
-        <p>Wizard kiểm tra công cụ (git, ssh, curl, fuse3), cài agy và Claude Code trên máy server, chọn thư mục project và đăng nhập ngay trong app.</p>
-      </div>
-      <div class="card">
-        <div class="ico">tray</div>
-        <h3>Chạy nền</h3>
-        <p>Server chạy như dịch vụ systemd user, có icon trên khay hệ thống (GNOME, KDE). Khởi động lại server vẫn nhận lại lượt chat đang chạy.</p>
-      </div>
-    </div>
-  </div>
-</section>
-
-<!-- ============ MỚI: CHIA SẺ LỊCH SỬ ============ -->
-<section class="section" id="chia-se" style="padding-top: 0;">
+<!-- ============ MỚI: PM MODE ============ -->
+<section class="section" id="pm-mode">
   <div class="wrap">
     <div class="spotlight">
-      <span class="badge">Mới trong bản 1.1.0</span>
-      <h2>Chia sẻ lịch sử giữa các conversation</h2>
-      <p class="lead">Chia sẻ một đoạn chat sang conversation khác để agent đọc lại đúng phần lịch sử đó, không cần sao chép tay. Dùng để chuyển lỗi đã phân tích sang conversation sửa lỗi, hoặc tiếp tục phần việc đang làm dở trong conversation mới.</p>
+      <span class="badge">Mới trong bản 1.1.18</span>
+      <h2>PM Mode: một agent lập kế hoạch, nhiều agent cùng làm</h2>
+      <p class="lead">Với việc lớn, bật PM Mode để model chính đóng vai quản lý dự án (PM). PM chia việc thành các việc con, giao mỗi việc cho một model phù hợp, rồi kiểm chứng kết quả. Bạn xem sơ đồ phân rã và quyết định trước khi các việc con chạy.</p>
       <div class="grid-3" style="margin-top: 28px;">
         <div class="card">
           <div class="ico">1</div>
-          <h3>Bấm chia sẻ</h3>
-          <p>Nút chia sẻ nằm dưới tin của bạn và dưới thẻ trả lời của agent. Chia sẻ từ bước đó tới tin mới nhất trong conversation.</p>
+          <h3>Bật PM Mode</h3>
+          <p>Vào <strong>Cài đặt → Điều phối model</strong> và bật <strong>Bật điều phối đa model (PM Mode)</strong>. Sau đó chip <strong>PM</strong> xuất hiện dưới khung chat; bấm chip để bật hoặc tắt nhanh.</p>
         </div>
         <div class="card">
           <div class="ico">2</div>
-          <h3>Chọn conversation</h3>
-          <p>Gửi vào một conversation có sẵn cùng project, hoặc tạo conversation mới. Chọn model và mức suy luận, sửa lời nhắc nếu cần.</p>
+          <h3>Duyệt sơ đồ phân rã</h3>
+          <p>PM gửi kế hoạch dạng sơ đồ. Mỗi việc con có tên, model và vai trò gợi ý (frontend, backend, test). Bấm <strong>Xem sơ đồ</strong> để xem chi tiết, rồi <strong>Duyệt &amp; Chạy</strong> hoặc <strong>Từ chối</strong>.</p>
         </div>
         <div class="card">
           <div class="ico">3</div>
-          <h3>Agent đọc lại</h3>
-          <p>Agent lấy lịch sử theo từng trang (50 bước mỗi trang) qua link rồi tiếp tục công việc từ đó. Không ghi đè hay mất lịch sử của conversation gốc.</p>
+          <h3>Theo dõi và kiểm chứng</h3>
+          <p>Chip <strong>PM 2/6</strong> cho biết số sub-agent đang dùng trên tổng số cho phép. Khi các việc con xong, PM chạy các bước <strong>Kiểm chứng PM</strong> (ví dụ lệnh build và test) trước khi kết luận.</p>
         </div>
       </div>
-      <figure class="share-shot">
-        <img src="assets/img/share-dialog.png" alt="Hộp thoại Chia sẻ lịch sử: chọn conversation có sẵn hoặc mới, model và mức suy luận" width="606" height="442" loading="lazy">
-        <figcaption>Hộp thoại chia sẻ: chọn conversation đích, model và mức suy luận, rồi sửa lời nhắc trước khi gửi.</figcaption>
+
+      <figure class="shot wide" style="margin-top: 32px;">
+        <button type="button" data-zoom="assets/img/pm-mode-plan.png" aria-label="Phóng to ảnh sơ đồ phân rã PM">
+          <img src="assets/img/pm-mode-plan.png" alt="Sơ đồ phân rã PM: các việc con frontend, backend và test, mỗi việc gắn model, nút Duyệt và Từ chối" loading="lazy" width="1252" height="899">
+        </button>
+        <figcaption><b>Sơ đồ phân rã.</b> Mỗi việc con gắn model và số file dự kiến thay đổi. Ô <strong>Tự duyệt các kế hoạch sau</strong> ở dưới cùng bật chế độ tự chạy cho các kế hoạch tiếp theo.</figcaption>
       </figure>
+
+      <figure class="shot wide">
+        <button type="button" data-zoom="assets/img/pm-mode-chat.png" aria-label="Phóng to ảnh thẻ kế hoạch PM trong khung chat">
+          <img src="assets/img/pm-mode-chat.png" alt="Khung chat có thẻ Kế hoạch PM với ba việc con, nút Duyệt &amp; Chạy và Từ chối, chip PM 0/6 dưới ô nhập" loading="lazy" width="1252" height="899">
+        </button>
+        <figcaption><b>Thẻ kế hoạch trong chat.</b> Kế hoạch hiện ngay trong lượt trả lời của PM. Chip <strong>PM 0/6</strong> ở dưới ô nhập là công tắc PM Mode.</figcaption>
+      </figure>
+
+      <h3 style="margin-top: 36px;">Các mục cài đặt</h3>
+      <p>Trong <strong>Cài đặt → Điều phối model</strong>, các giới hạn sau quyết định PM được giao việc đến đâu. Giá trị mặc định nằm trong ngoặc.</p>
+      <ul class="vpn-steps" style="margin-top: 12px;">
+        <li><strong>Độ sâu tối đa (maxDepth, mặc định 1).</strong> 1 = chỉ PM giao việc. Từ 2 đến 4 thì sub-agent được phép giao tiếp xuống tầng dưới.</li>
+        <li><strong>Số sub-agent tối đa (maxSubagents, mặc định 6).</strong> Tổng số sub-agent trên toàn bộ cây của một conversation PM.</li>
+        <li><strong>Chạy đồng thời tối đa (mặc định 2).</strong> Số sub-agent chạy cùng lúc trong một cây, để tránh lỗi 429.</li>
+        <li><strong>Tự chuyển model khi lỗi / hết quota (bật).</strong> Khi model ưu tiên cao bị giới hạn tốc độ hoặc lỗi khi khởi chạy, việc đó chuyển sang model kế tiếp trong bảng.</li>
+        <li><strong>Tự động duyệt &amp; chạy kế hoạch PM (tắt).</strong> Tắt: PM gửi sơ đồ và chờ bạn bấm <strong>Duyệt &amp; Chạy</strong>. Bật: PM chạy ngay theo từng đợt.</li>
+        <li><strong>Bảng model và thứ tự ưu tiên.</strong> Thêm model Claude hoặc agy, đặt vai trò gợi ý (backend, ui...), số việc song song của riêng model đó (1 đến 5), và bật hoặc tắt từng model. Model ở trên được ưu tiên giao việc trước.</li>
+      </ul>
+      <figure class="shot wide" style="margin-top: 24px;">
+        <button type="button" data-zoom="assets/img/pm-mode-settings.png" aria-label="Phóng to ảnh cài đặt điều phối model">
+          <img src="assets/img/pm-mode-settings.png" alt="Cài đặt Điều phối model: độ sâu, số sub-agent, chạy đồng thời, tự chuyển model, tự duyệt và bảng model ưu tiên" loading="lazy" width="1252" height="899">
+        </button>
+        <figcaption><b>Cài đặt Điều phối model.</b> Bảng model ưu tiên quyết định việc nào giao cho model nào, còn giới hạn quyết định số lượng sub-agent.</figcaption>
+      </figure>
+
       <div class="hero-cta" style="margin-top: 28px;">
-        <a class="btn btn-primary" href="#tai-ve">Tải bản mới</a>
-        <a class="btn btn-ghost" href="api.html#ep-get-api-session-share">Xem API chia sẻ</a>
+        <a class="btn btn-primary" href="tai-ve.html">Tải bản mới</a>
+        <a class="btn btn-ghost" href="giao-dien.html">Xem giao diện</a>
       </div>
     </div>
   </div>
 </section>
 
-<!-- ============ ẢNH ============ -->
-<section class="section" id="anh">
+<!-- ============ MỚI: DỊCH VỤ PROXY ============ -->
+<section class="section" id="proxy">
+  <div class="wrap">
+    <div class="spotlight">
+      <span class="badge">Mới</span>
+      <h2>Dùng agent từ ngoài nhà, không cần mở cổng router</h2>
+      <p class="lead">Dịch vụ proxy cho phép máy chủ local kết nối ra ngoài, nên ứng dụng ở mạng khác vẫn chạm được máy của bạn. Đăng ký bằng tài khoản Google tại <strong>agents.muop.vn/proxy</strong>; sau khi quản trị viên cấp quyền, bạn gắn máy local và kết nối.</p>
+      <div class="hero-cta" style="margin-top: 28px;">
+        <a class="btn btn-primary" href="https://agents.muop.vn/proxy" target="_blank" rel="noopener noreferrer">Đăng ký dịch vụ proxy</a>
+        <a class="btn btn-ghost" href="dich-vu-proxy.html">Xem hướng dẫn từng bước →</a>
+      </div>
+      <p class="dl-hint" style="margin-top: 16px;">Địa chỉ đăng ký: <code>https://agents.muop.vn/proxy</code></p>
+    </div>
+  </div>
+</section>
+
+<section class="section">
   <div class="wrap">
     <div class="section-head">
-      <span class="eyebrow">Giao diện</span>
-      <h2>Xem trước ứng dụng</h2>
-      <p class="lead">Ảnh chụp từ bản Linux Desktop. Bấm vào ảnh để xem lớn hơn.</p>
+      <span class="eyebrow">Khám phá</span>
+      <h2>Các trang khác</h2>
+      <p class="lead">Tài liệu chi tiết cho từng phần của Mướp Agents.</p>
     </div>
-
-    <div class="gallery">
-      <figure class="shot wide">
-        <button type="button" data-zoom="assets/img/dashboard.png" aria-label="Phóng to ảnh chat">
-          <img src="assets/img/dashboard.png" alt="Khung chat với agent, cây thư mục project bên cạnh" loading="lazy" width="1568" height="961">
-        </button>
-        <figcaption><b>Chat và cây project.</b> Mỗi lượt là một thẻ phản hồi; các tool action gom lại thành một hàng nút. Thanh dưới cùng hiện model, mức suy luận, context đã dùng và quota.</figcaption>
-      </figure>
-
-      <figure class="shot">
-        <button type="button" data-zoom="assets/img/model-picker.png" aria-label="Phóng to ảnh chọn model">
-          <img src="assets/img/model-picker.png" alt="Menu chọn model gom theo Claude Code CLI và Antigravity" loading="lazy" width="1568" height="961">
-        </button>
-        <figcaption><b>Chọn model.</b> Danh sách model Claude lấy trực tiếp từ tài khoản đã đăng nhập; model agy lấy từ CLI.</figcaption>
-      </figure>
-
-      <figure class="shot">
-        <button type="button" data-zoom="assets/img/ssh.png" aria-label="Phóng to ảnh danh sách máy SSH">
-          <img src="assets/img/ssh.png" alt="Danh sách máy SSH đã lưu, có máy này và các máy từ xa" loading="lazy" width="1568" height="961">
-        </button>
-        <figcaption><b>Máy SSH.</b> Lưu máy bằng mật khẩu hoặc key. "Máy này" luôn có sẵn và mở shell trực tiếp.</figcaption>
-      </figure>
-
-      <figure class="shot">
-        <button type="button" data-zoom="assets/img/docker.png" aria-label="Phóng to ảnh quản lý Docker">
-          <img src="assets/img/docker.png" alt="Danh sách container Docker nhóm theo project compose" loading="lazy" width="1568" height="961">
-        </button>
-        <figcaption><b>Docker.</b> Container nhóm theo project compose, có nút xem log, khởi động lại và dừng.</figcaption>
-      </figure>
-
-      <figure class="shot">
-        <button type="button" data-zoom="assets/img/share-dialog.png" aria-label="Phóng to ảnh hộp thoại chia sẻ lịch sử">
-          <img src="assets/img/share-dialog.png" alt="Hộp thoại Chia sẻ lịch sử: chọn conversation đích, model và mức suy luận" loading="lazy" width="606" height="442">
-        </button>
-        <figcaption><b>Chia sẻ lịch sử.</b> Gửi một đoạn chat sang conversation khác; chọn conversation đích, model và mức suy luận trước khi gửi.</figcaption>
-      </figure>
-
-      <figure class="shot wide">
-        <button type="button" data-zoom="assets/img/screen.png" aria-label="Phóng to ảnh màn hình máy chủ">
-          <img src="assets/img/screen.png" alt="Màn hình máy chủ được phát trực tiếp trong app" loading="lazy" width="1568" height="961">
-        </button>
-        <figcaption><b>Màn hình máy chủ.</b> Khung hình được gửi trực tiếp tới app và bản web (khung JPEG, không cần player riêng).</figcaption>
-      </figure>
-    </div>
-  </div>
-</section>
-
-<!-- ============ KIẾN TRÚC ============ -->
-<section class="section" id="kien-truc">
-  <div class="wrap">
-    <div class="section-head">
-      <span class="eyebrow">Kiến trúc</span>
-      <h2>Client mỏng, server làm việc nặng</h2>
-      <p class="lead">Ứng dụng không đọc file hay chạy tiến trình trên máy server. Mọi dữ liệu đi qua server qua REST và Socket.IO trên cổng <code>8787</code>.</p>
-    </div>
-
-    <div class="arch">
-      <div class="arch-col">
-        <div class="arch-box">
-          <h4>Client (Flutter)</h4>
-          <p>Giao diện thuần túy cho Linux Desktop và Android. Không có mã truy cập hệ thống file.</p>
-          <ul>
-            <li>Socket.IO v4 (WebSocket)</li>
-            <li>REST cho tải lịch sử, upload, quản lý</li>
-          </ul>
-        </div>
+    <div class="grid-3">
+      <div class="card">
+        <h3><a href="tinh-nang.html">Tính năng</a></h3>
+        <p>Các khả năng chính của ứng dụng và máy chủ.</p>
       </div>
-
-      <div class="arch-link"><span class="line"></span><span class="arrow">⇄</span><span>Socket.IO<br>+ REST</span><span class="line"></span></div>
-
-      <div class="arch-col">
-        <div class="arch-box core">
-          <h4>Server (Rust · axum · socketioxide)</h4>
-          <p>Một tiến trình duy nhất, lắng nghe <code>0.0.0.0:8787</code>.</p>
-          <ul>
-            <li>Đọc transcript và SQLite của agent (chỉ đọc)</li>
-            <li>Chạy và dừng <code>claude</code> và <code>agy</code> theo từng lượt</li>
-            <li>Gửi lại lượt khi hết rate limit</li>
-            <li>Quản lý phiên SSH, Docker, LSP, hub agy</li>
-            <li>Lưu cấu hình trong SQLite WAL</li>
-          </ul>
-        </div>
+      <div class="card">
+        <h3><a href="giao-dien.html">Giao diện</a></h3>
+        <p>Ảnh chụp từ bản Linux Desktop.</p>
       </div>
-
-      <div class="arch-link"><span class="line"></span><span class="arrow">→</span><span>tiến trình<br>và socket</span><span class="line"></span></div>
-
-      <div class="arch-col">
-        <div class="arch-box">
-          <h4>Dịch vụ trên máy server</h4>
-          <ul>
-            <li><span class="tag">claude</span> Claude Code CLI</li>
-            <li><span class="tag">agy</span> Antigravity CLI</li>
-            <li><span class="tag">ssh</span> máy từ xa</li>
-            <li><span class="tag">docker</span> container</li>
-            <li><span class="tag">gopls</span> <span class="tag">dart</span> <span class="tag">rust-analyzer</span></li>
-            <li><span class="tag">:8788</span> bản web (màn hình, chat)</li>
-            <li><span class="tag">FUSE</span> mount project máy khác</li>
-          </ul>
-        </div>
+      <div class="card">
+        <h3><a href="kien-truc.html">Kiến trúc</a></h3>
+        <p>Máy chủ Rust, ứng dụng Flutter và cách hai phần trao đổi dữ liệu.</p>
       </div>
-    </div>
-  </div>
-</section>
-
-<!-- ============ BẢO MẬT ============ -->
-<section class="section" style="padding-top: 0;">
-  <div class="wrap">
-    <div class="callout">
-      <div class="mark">!</div>
-      <div>
-        <p><strong>Chỉ dùng trong mạng LAN hoặc VPN tin cậy.</strong> Server hiện chưa có xác thực: ai truy cập được cổng <code>8787</code> đều có thể đọc, ghi file và chạy lệnh qua các API tương ứng (SSH, Docker, agent, file system).
-        Không mở cổng 8787 ra internet. Mật khẩu SSH và private key đang lưu dạng chưa mã hóa trong SQLite (quyền file <code>0600</code>).</p>
+      <div class="card">
+        <h3><a href="tai-ve.html">Tải về</a></h3>
+        <p>Gói deb, pkg, APK và IPA cho từng nền tảng.</p>
       </div>
-    </div>
-  </div>
-</section>
-
-<!-- ============ TẢI VỀ ============ -->
-<section class="section" id="tai-ve">
-  <div class="wrap">
-    <div class="section-head">
-      <span class="eyebrow">Tải về</span>
-      <h2>Cài server trước, rồi cài app</h2>
-      <p class="lead">Mướp Agents gồm hai phần. <strong>Server</strong> chạy trên máy Linux hoặc Mac có agent và là bắt buộc. Trên Mac, app đã đóng gói sẵn server. <strong>App điện thoại</strong> chỉ hoạt động sau khi đã kết nối tới server.</p>
-    </div>
-
-    <div class="dl-flow">
-      <div class="dl-servers">
-      <div class="dl-card dl-server">
-        <span class="dl-step-tag dl-step-required">Bước 1 · Bắt buộc</span>
-        <div class="dl-os">Server · Linux Ubuntu / Debian (amd64)</div>
-        <h3>Cài bằng một lệnh</h3>
-        <p class="dl-meta">muop-agent-server_1.1.17-17 · 19.4 MB · muop-agent-ui_1.1.17-17 · 11.5 MB</p>
-        <p>Chạy lệnh dưới đây trong terminal (cần quyền sudo). Script tự tải đúng gói và hỏi bạn cài <strong>máy chủ</strong>, <strong>ứng dụng</strong> hoặc cả hai. Chạy lại đúng lệnh này để nâng cấp lên bản mới.</p>
-        <div class="codeblock">
-          <pre>curl -fsSL https://agents.muop.vn/install.sh | sh</pre>
-          <button class="copy" type="button">Sao chép</button>
-        </div>
-        <div class="callout" style="margin: 14px 0;">
-          <div class="mark">!</div>
-          <p><strong>Không muốn cài ứng dụng?</strong> Chỉ cần cài <strong>server</strong>, sau đó mở <code>http://&lt;ip-máy-chủ&gt;:8788</code> trên trình duyệt (máy tính hoặc điện thoại cùng mạng LAN) để dùng toàn bộ giao diện web. Cách này tiện hơn khi không muốn cài app.</p>
-        </div>
-        <div style="display: flex; gap: 10px; flex-wrap: wrap; margin: 12px 0;">
-          <a class="btn btn-primary dl-btn" href="assets/downloads/muop-agent-server_1.1.17-17_amd64.deb" download>Tải server .deb</a>
-          <a class="btn btn-ghost dl-btn" href="assets/downloads/muop-agent-ui_1.1.17-17_amd64.deb" download>Tải ứng dụng .deb</a>
-        </div>
-        <p class="dl-count"><span data-dl-platform="linux">—</span> lượt tải</p>
-        <div class="sha">SHA-256 server <code>a5186c9fa12d5403686901486c3fb255d99d94a823afacf7eaf614338974fb35</code></div>
-        <div class="sha">SHA-256 ứng dụng <code>fc5feb50eee8280824a72cafe2fadc6c7355483e505dd4665ad54281883382cf</code></div>
+      <div class="card">
+        <h3><a href="cai-dat.html">Cài đặt</a></h3>
+        <p>Cài máy chủ và kết nối ứng dụng trong mạng LAN.</p>
       </div>
-      <div class="dl-card dl-server">
-        <span class="dl-step-tag dl-step-required">Bước 1 · Bắt buộc</span>
-        <div class="dl-os">Server · macOS (Apple Silicon)</div>
-        <h3>Gói cài đặt .pkg (có sẵn server)</h3>
-        <p class="dl-meta">muop-agent-macos-1.1.17-17.pkg · 51.5 MB · v1.1.17 (17)</p>
-        <div class="codeblock">
-          <pre>curl -fsSL https://agents.muop.vn/install.sh | sh</pre>
-          <button class="copy" type="button">Sao chép</button>
-        </div>
-        <div class="callout" style="margin: 14px 0;">
-          <div class="mark">!</div>
-          <p><strong>Không muốn cài ứng dụng?</strong> Trong trình cài đặt, giữ <strong>Máy chủ</strong> và bỏ chọn <strong>Ứng dụng</strong>. Sau đó mở <code>http://&lt;ip-máy-chủ&gt;:8788</code> trên trình duyệt (máy tính hoặc điện thoại cùng mạng LAN) để dùng toàn bộ giao diện web. Cách này tiện hơn khi không muốn cài app.</p>
-        </div>
-        <p>Mở file <code>.pkg</code> và làm theo trình cài đặt. Trình cài đặt cài app <strong>Mướp Agents</strong> và <strong>server</strong> đi kèm; server tự chạy nền, không cần cài riêng. Thoát app không tắt server; muốn tắt server thì dùng icon trên thanh menu. Nếu thiếu ffmpeg hoặc FUSE-T, trình cài mở Terminal để cài (cần mật khẩu admin). Bản này chỉ chạy trên Mac chip Apple Silicon.</p>
-        <p class="dl-hint">Nếu macOS chặn lần mở đầu, bấm chuột phải vào file và chọn Mở.</p>
-        <p class="dl-count"><span data-dl-platform="macos">—</span> lượt tải</p>
-        <a class="btn btn-primary dl-btn" href="assets/downloads/muop-agent-macos-1.1.17-17.pkg" download>Tải .pkg</a>
-        <div class="sha">SHA-256 <code>09bf9709feff090d37c6768ff2a182e95f5b670fafb18faa375c6fc5c68617e2</code></div>
+      <div class="card">
+        <h3><a href="dich-vu-proxy.html">Dịch vụ proxy</a></h3>
+        <p>Đăng ký và kết nối máy local từ ngoài mạng nhà.</p>
       </div>
+      <div class="card">
+        <h3><a href="tu-xa.html">Dùng qua internet</a></h3>
+        <p>Truy cập từ xa bằng VPN mesh.</p>
       </div>
-
-      <div class="dl-link" role="note">
-        <span class="dl-line" aria-hidden="true"></span>
-        <span class="dl-arrow" aria-hidden="true">▼</span>
-        <p>Sau khi server chạy trên Linux hoặc macOS, điện thoại kết nối tới server qua mạng LAN. Trong app, nhập địa chỉ <code>http://&lt;ip-máy-server&gt;:8787</code>. Nếu tường lửa đang bật, mở cổng <code>8787</code>.</p>
+      <div class="card">
+        <h3><a href="zalo-bot.html">Zalo Bot</a></h3>
+        <p>Nhận lệnh agent qua chat riêng với Zalo Bot.</p>
       </div>
-
-      <div class="dl-clients-head">
-        <span class="dl-step-tag">Bước 2 · Cài app trên điện thoại</span>
-      </div>
-
-      <div class="dl-clients">
-      <div class="dl-card dl-client">
-        <div class="dl-os">Android</div>
-        <h3>File .apk</h3>
-        <p class="dl-meta">muop-agent-release.apk · 66.7 MB</p>
-        <p>Mở file APK trên điện thoại. Lần đầu, Android sẽ yêu cầu cho phép cài từ nguồn ngoài Google Play cho trình quản lý file bạn dùng.</p>
-        <p class="dl-hint">Khi mở lần đầu, nhập địa chỉ server (cổng 8787).</p>
-        <p class="dl-count"><span data-dl-platform="android">—</span> lượt tải</p>
-        <a class="btn btn-primary dl-btn" href="assets/downloads/muop-agent-release.apk" download>Tải .apk</a>
-        <div class="sha">SHA-256 <code>b49fecfe80efba912af19e42e0191976500d1e3d4898e5411baf78bd48b9e892</code></div>
-      </div>
-
-      <div class="dl-card dl-client">
-        <div class="dl-os">iOS · TrollStore</div>
-        <h3>File .ipa</h3>
-        <p class="dl-meta">muop-agent-trollstore.ipa · 11.9 MB</p>
-        <p>Cài bằng <strong>TrollStore</strong> trên thiết bị đã hỗ trợ. Không dùng để cài trực tiếp qua App Store hay TestFlight.</p>
-        <p class="dl-hint">Khi mở lần đầu, nhập địa chỉ server (cổng 8787).</p>
-        <p class="dl-count"><span data-dl-platform="ios">—</span> lượt tải</p>
-        <a class="btn btn-primary dl-btn" href="assets/downloads/muop-agent-trollstore.ipa" download>Tải .ipa</a>
-        <div class="sha">SHA-256 <code>82a357c725ef39cd0112e0b0af2aa70910e8c6eba49941a0a246156754ec127e</code></div>
-      </div>
-
-      </div>
-    </div>
-
-    <p class="dl-total">Tổng lượt tải: <strong data-dl-total>—</strong> <span class="dl-total-note">(cộng dồn mọi phiên bản)</span></p>
-    <p class="dl-note">Kiểm tra file trước khi cài bằng cách so sánh SHA-256 với giá trị trên trang. Lệnh: <code>sha256sum &lt;tên-file&gt;</code> (Linux) hoặc <code>shasum -a 256 &lt;tên-file&gt;</code> (macOS).</p>
-  </div>
-</section>
-
-<!-- ============ CÀI ĐẶT ============ -->
-<section class="section" id="cai-dat">
-  <div class="wrap">
-    <div class="section-head">
-      <span class="eyebrow">Cài đặt</span>
-      <h2>Bắt đầu trong vài phút</h2>
-      <p class="lead">Chạy server trên máy có agent, rồi mở app trên máy tính hoặc điện thoại cùng mạng LAN và nhập địa chỉ của server.</p>
-    </div>
-
-    <div class="steps">
-      <div class="step">
-        <div class="num">BƯỚC 1</div>
-        <h3>Chạy server (Linux)</h3>
-        <p>Cách đơn giản nhất là đóng gói file <code>.deb</code> và cài đặt. Server tự khởi động cùng phiên đăng nhập.</p>
-        <div class="codeblock">
-          <pre><span class="tok-c"># Từ thư mục gốc của repo</span>
-make deb
-sudo apt install ./build/deb/muop-agent_&lt;phiên-bản&gt;_amd64.deb</pre>
-          <button class="copy" type="button">Sao chép</button>
-        </div>
-        <p style="margin-top:12px">Hoặc chạy trực tiếp khi phát triển:</p>
-        <div class="codeblock">
-          <pre>make server          <span class="tok-c"># cargo run --release, cổng 8787</span></pre>
-          <button class="copy" type="button">Sao chép</button>
-        </div>
-      </div>
-
-      <div class="step">
-        <div class="num">BƯỚC 2</div>
-        <h3>Mở ứng dụng</h3>
-        <p>Trên Linux, chạy bản build hoặc gói cài đặt. Trên Android, cài file APK. Nhập IP của máy chạy server; wizard sẽ kiểm tra công cụ và hướng dẫn đăng nhập agent.</p>
-        <div class="codeblock">
-          <pre><span class="tok-c"># Desktop Linux (chạy từ mã nguồn)</span>
-make run
-
-<span class="tok-c"># Android: tạo file APK release</span>
-make build-apk     <span class="tok-c"># ra muop-agent-release.apk</span></pre>
-          <button class="copy" type="button">Sao chép</button>
-        </div>
-      </div>
-
-      <div class="step">
-        <div class="num">BƯỚC 3</div>
-        <h3>Kiểm tra server</h3>
-        <p>Server trả về trạng thái khi gọi endpoint kiểm tra. Đây là cách nhanh nhất để biết máy chủ đã sẵn sàng hay chưa.</p>
-        <div class="codeblock">
-          <pre>curl http://&lt;ip-server&gt;:8787/api/ping</pre>
-          <button class="copy" type="button">Sao chép</button>
-        </div>
-      </div>
-
-      <div class="step">
-        <div class="num">BƯỚC 4</div>
-        <h3>Tích hợp bằng API</h3>
-        <p>Mọi chức năng của app đều gọi qua REST và Socket.IO, nên bạn có thể viết script hoặc client riêng. Xem đầy đủ endpoint, tham số và ví dụ trong trang tài liệu.</p>
-        <div class="codeblock">
-          <pre>curl -X POST http://&lt;ip-server&gt;:8787/api/chat/send \
-  -H "Content-Type: application/json" \
-  -d '{"prompt":"Liệt kê file TODO","projectPath":"/duong/dan/project","model":"claude-cli:claude-haiku-5-5-medium"}'</pre>
-          <button class="copy" type="button">Sao chép</button>
-        </div>
-        <p style="margin-top:12px"><a href="api.html">Mở tài liệu API →</a></p>
-      </div>
-    </div>
-  </div>
-</section>
-
-<!-- ============ DÙNG QUA INTERNET ============ -->
-<section class="section" id="tu-xa" style="padding-top: 0;">
-  <div class="wrap">
-    <div class="section-head">
-      <span class="eyebrow">Dùng qua internet</span>
-      <h2>Dùng app ngoài mạng nhà hoặc văn phòng</h2>
-      <p class="lead">App kết nối tới server qua mạng LAN. Đừng mở cổng <code>8787</code> ra internet, vì server chưa có xác thực. Để dùng từ xa, đưa máy server và thiết bị chạy app vào cùng một mạng riêng ảo (VPN mesh) bằng <strong>Tailscale</strong> hoặc <strong>NetBird</strong>. Chọn một trong hai là đủ.</p>
-    </div>
-
-    <div class="steps">
-      <div class="step">
-        <div class="num">LỰA CHỌN 1</div>
-        <h3>Tailscale</h3>
-        <p>Mạng riêng ảo dựa trên WireGuard, đăng nhập bằng tài khoản. Có ứng dụng cho Linux, Android, iOS và macOS.</p>
-        <ol class="vpn-steps">
-          <li>Cài Tailscale trên máy server và trên thiết bị chạy app. Hướng dẫn chính thức: <a href="https://tailscale.com/docs/install/linux" target="_blank" rel="noopener noreferrer">tailscale.com/docs/install/linux</a></li>
-          <li>Đăng nhập cùng một tài khoản trên mọi máy: <code>sudo tailscale up</code></li>
-          <li>Trên máy server, lấy IP Tailscale: <code>tailscale ip -4</code> (dạng <code>100.x.x.x</code>)</li>
-          <li>Trong app, nhập địa chỉ <code>http://&lt;ip-tailscale&gt;:8787</code></li>
-        </ol>
-        <p class="vpn-note">Nếu UFW đang bật trên máy server, chỉ cho cổng 8787 đi qua interface VPN: <code>sudo ufw allow in on tailscale0 to any port 8787 proto tcp</code></p>
-      </div>
-
-      <div class="step">
-        <div class="num">LỰA CHỌN 2</div>
-        <h3>NetBird</h3>
-        <p>Mạng riêng ảo mã nguồn mở dựa trên WireGuard, quản lý thiết bị qua dashboard. Có client cho Linux, Android, iOS và macOS.</p>
-        <ol class="vpn-steps">
-          <li>Cài NetBird trên máy server và trên thiết bị chạy app. Hướng dẫn chính thức: <a href="https://docs.netbird.io/get-started/install/linux" target="_blank" rel="noopener noreferrer">docs.netbird.io/get-started/install/linux</a></li>
-          <li>Đăng ký từng máy vào cùng một mạng: <code>sudo netbird up</code> (máy không có trình duyệt thì dùng setup key theo <a href="https://docs.netbird.io/get-started" target="_blank" rel="noopener noreferrer">hướng dẫn bắt đầu</a>)</li>
-          <li>Trên máy server, xem IP NetBird: <code>netbird status</code></li>
-          <li>Trong app, nhập địa chỉ <code>http://&lt;ip-netbird&gt;:8787</code></li>
-        </ol>
-        <p class="vpn-note">Nếu UFW đang bật, chỉ cho cổng 8787 đi qua interface VPN: <code>sudo ufw allow in on wt0 to any port 8787 proto tcp</code> (đổi <code>wt0</code> thành tên interface NetBird trên máy bạn, xem bằng <code>ip -br link</code>)</p>
-      </div>
-    </div>
-
-    <div class="callout" style="margin-top: 24px;">
-      <div class="mark">!</div>
-      <div>
-        <p><strong>Lưu ý.</strong> Máy server phải đang chạy (dịch vụ <code>muop-agent-server</code>). Chỉ thiết bị đã vào cùng mạng VPN mới kết nối được tới server. Trang web công khai <code>agents.muop.vn</code> không cần VPN, và cũng không phải là đường kết nối của app.</p>
-      </div>
-    </div>
-  </div>
-</section>
-
-<section class="section" id="zalo-bot" style="padding-top: 0;">
-  <div class="wrap">
-    <div class="section-head">
-      <span class="eyebrow">Zalo Bot</span>
-      <h2>Nhận lệnh qua chat riêng với Zalo Bot</h2>
-      <p class="lead">Bot nhận tin nhắn riêng qua webhook rồi chuyển cho agent trên máy server. Tin trong nhóm bị bỏ qua. Chỉ người được cho phép mới có phản hồi; kết quả gửi lại cho người đó, nội dung dài được tách thành nhiều tin.</p>
-    </div>
-
-    <figure class="shot wide">
-      <button type="button" data-zoom="assets/img/zalo-bot-settings.png" aria-label="Phóng to ảnh cấu hình Zalo Bot">
-        <img src="assets/img/zalo-bot-settings.png" alt="Màn Cài đặt, tab Zalo Bot: cấu hình bot, webhook và danh sách nhóm" loading="lazy" width="1492" height="999">
-      </button>
-      <figcaption><b>Cài đặt → Zalo Bot.</b> Token, URL công khai, secret và thông tin người dùng đã được che trong ảnh. Có khối thông tin bot ở đầu và danh sách người dùng với công tắc <strong>Cho phép</strong>.</figcaption>
-    </figure>
-
-    <div class="steps" style="margin-top: 32px;">
-      <div class="step">
-        <div class="num">BƯỚC 1</div>
-        <h3>Tạo bot và lấy token</h3>
-        <p>Tạo bot trên nền tảng Zalo Bot. Tài liệu webhook của Zalo: <a href="https://docs.zaloplatforms.com/docs/BOT/webhook" target="_blank" rel="noopener noreferrer">docs.zaloplatforms.com/docs/BOT/webhook</a>. Sao chép token của bot (dạng <code>BOT_TOKEN</code>).</p>
-      </div>
-
-      <div class="step">
-        <div class="num">BƯỚC 2</div>
-        <h3>Đưa webhook ra địa chỉ https</h3>
-        <p>Zalo chỉ gọi webhook qua <code>https</code> và phải tới được máy server. Đưa đường dẫn <code>/api/zalobot/webhook</code> của cổng <code>8787</code> ra một địa chỉ https công khai bằng reverse proxy hoặc tunnel bạn đang dùng. Địa chỉ này là ô <strong>URL công khai</strong> trong app.</p>
-      </div>
-
-      <div class="step">
-        <div class="num">BƯỚC 3</div>
-        <h3>Nhập cấu hình trong app</h3>
-        <ol class="vpn-steps">
-          <li>Mở <strong>Cài đặt → Zalo Bot</strong>.</li>
-          <li>Nhập <strong>BOT_TOKEN</strong> và <strong>URL công khai (https)</strong>, chọn model và mức suy luận, rồi bấm <strong>Lưu cấu hình</strong>. Khối thông tin bot ở đầu panel sẽ hiện tên và tài khoản bot lấy từ Zalo.</li>
-          <li>Bấm <strong>Set webhook</strong>. Khi Zalo nhận được yêu cầu, dòng <em>Zalo kiểm tra endpoint: thành công</em> sẽ hiện ra.</li>
-        </ol>
-        <p class="vpn-note">Webhook token ở mục <strong>Webhook</strong> là secret riêng của máy server. Zalo gửi lại giá trị này trong header <code>X-Bot-Api-Secret-Token</code>; yêu cầu sai secret bị từ chối với 403. Có thể bấm nút xoay để tạo secret mới, rồi Set webhook lại.</p>
-      </div>
-
-      <div class="step">
-        <div class="num">BƯỚC 4</div>
-        <h3>Cho phép người dùng</h3>
-        <ol class="vpn-steps">
-          <li>Mỗi người nhắn riêng cho bot sẽ xuất hiện trong danh sách người dùng của app.</li>
-          <li>Bật công tắc <strong>Cho phép</strong> cho từng người. Quyền áp dụng cho mọi chat riêng của người đó.</li>
-          <li>Người chưa được phép không nhận được phản hồi, và tin của họ không chạy agent.</li>
-        </ol>
-      </div>
-
-      <div class="step">
-        <div class="num">BƯỚC 5</div>
-        <h3>Chọn project, cuộc trò chuyện và model</h3>
-        <ol class="vpn-steps">
-          <li><code>/dir</code> (<code>/d</code>): liệt kê project, rồi <code>/s &lt;số&gt;</code> để chọn.</li>
-          <li><code>/l</code>: liệt kê cuộc trò chuyện của project; <code>/s &lt;số&gt;</code> chọn cuộc trò chuyện.</li>
-          <li><code>/m</code> (<code>/model</code>): chọn nhóm model, rồi chọn mức suy nghĩ.</li>
-          <li><code>/new</code>: bắt đầu cuộc trò chuyện mới. <code>/next</code> và <code>/prev</code> (<code>/n</code>, <code>/p</code>) đổi trang danh sách (tối đa 10 mục mỗi tin).</li>
-          <li><code>/h</code>: xem danh sách lệnh, thư mục và cuộc trò chuyện đang chọn.</li>
-        </ol>
-      </div>
-
-      <div class="step">
-        <div class="num">BƯỚC 6</div>
-        <h3>Gửi lệnh cho agent</h3>
-        <p>Gửi tin thường, agent sẽ chạy và trả kết quả vào chính chat đó, kèm tên project và dòng <code>@model - mức</code>. Nếu đang có lượt chạy, tin mới bị từ chối; gửi lại sau khi lượt trước xong. Lệnh đổi project hay cuộc trò chuyện cũng bị chặn trong lúc bận. Hiện bot chỉ xử lý tin văn bản.</p>
-      </div>
-    </div>
-
-    <div class="callout" style="margin-top: 24px;">
-      <div class="mark">!</div>
-      <div>
-        <p><strong>Lưu ý bảo mật.</strong> Token và secret của bot được lưu dạng văn bản trong cơ sở dữ liệu của máy server (file quyền 0600). Không dán token lên ảnh chụp, chat hay issue; nếu token bị lộ, tạo token mới rồi nhập lại trong app. Chỉ nên đưa đường dẫn webhook ra internet; các route khác của server vẫn chỉ dùng trong LAN hoặc VPN.</p>
-      </div>
-    </div>
-  </div>
-</section>
-
-<section class="section" id="telegram-bot" style="padding-top: 0;">
-  <div class="wrap">
-    <div class="section-head">
-      <span class="eyebrow">Telegram Bot</span>
-      <h2>Nhận lệnh qua chat riêng với Telegram Bot</h2>
-      <p class="lead">Bot nhận tin nhắn riêng qua webhook rồi chuyển cho agent trên máy server. Nhóm bị bỏ qua. Chỉ người được cho phép mới có phản hồi, và kết quả gửi lại dạng HTML; nội dung dài hơn một tin được tách thành nhiều tin.</p>
-    </div>
-
-    <figure class="shot wide">
-      <button type="button" data-zoom="assets/img/telegram-bot-settings.png" aria-label="Phóng to ảnh cấu hình Telegram Bot">
-        <img src="assets/img/telegram-bot-settings.png" alt="Màn Cài đặt, tab Telegram Bot: thông tin bot, cấu hình, webhook và người dùng nhắn tin riêng" loading="lazy" width="1492" height="999">
-      </button>
-      <figcaption><b>Cài đặt → Telegram Bot.</b> Token, URL công khai, secret và thông tin người dùng đã được che trong ảnh.</figcaption>
-    </figure>
-
-    <div class="steps" style="margin-top: 32px;">
-      <div class="step">
-        <div class="num">BƯỚC 1</div>
-        <h3>Tạo bot bằng @BotFather</h3>
-        <p>Trong Telegram, mở <code>@BotFather</code> và gửi <code>/newbot</code>. Đặt tên hiển thị và username (phải kết thúc bằng <code>bot</code>). BotFather trả về <strong>BOT_TOKEN</strong>. Tài liệu: <a href="https://core.telegram.org/bots/api" target="_blank" rel="noopener noreferrer">core.telegram.org/bots/api</a>.</p>
-      </div>
-
-      <div class="step">
-        <div class="num">BƯỚC 2</div>
-        <h3>Đưa webhook ra địa chỉ https</h3>
-        <p>Telegram chỉ gọi webhook qua <code>https</code> và chỉ tới các cổng 443, 80, 88 hoặc 8443. Đưa đường dẫn <code>/api/telegram/webhook</code> của cổng <code>8787</code> ra một địa chỉ https công khai bằng reverse proxy hoặc tunnel bạn đang dùng. Địa chỉ này là ô <strong>URL công khai</strong> trong app.</p>
-      </div>
-
-      <div class="step">
-        <div class="num">BƯỚC 3</div>
-        <h3>Nhập cấu hình trong app</h3>
-        <ol class="vpn-steps">
-          <li>Mở <strong>Cài đặt → Telegram Bot</strong>.</li>
-          <li>Nhập <strong>BOT_TOKEN</strong> và <strong>URL công khai (https)</strong>, chọn model và mức suy luận, rồi bấm <strong>Lưu cấu hình</strong>. Khối thông tin bot sẽ hiện tên và username lấy từ Telegram.</li>
-        </ol>
-      </div>
-
-      <div class="step">
-        <div class="num">BƯỚC 4</div>
-        <h3>Đặt webhook</h3>
-        <ol class="vpn-steps">
-          <li>Bấm <strong>Set webhook</strong>. Server gọi <code>setWebhook</code> kèm secret rồi kiểm tra lại. Khi Telegram nhận được, dòng <em>Telegram kiểm tra endpoint: thành công</em> sẽ hiện ra.</li>
-          <li>Telegram gửi lại secret trong header <code>X-Telegram-Bot-Api-Secret-Token</code>. Yêu cầu sai secret bị từ chối với 403. Muốn đổi secret thì bấm nút xoay rồi đặt webhook lại.</li>
-          <li>Nếu webhook được đặt trước bản có nút bấm, hãy bấm <strong>Set webhook</strong> lại để Telegram gửi cả <code>callback_query</code>.</li>
-        </ol>
-      </div>
-
-      <div class="step">
-        <div class="num">BƯỚC 5</div>
-        <h3>Cho phép người dùng</h3>
-        <p>Mỗi người nhắn riêng cho bot sẽ xuất hiện trong mục <strong>Người dùng nhắn tin riêng</strong>. Bật công tắc <strong>Cho phép</strong> cho từng người. Người chưa được phép không nhận được phản hồi.</p>
-      </div>
-
-      <div class="step">
-        <div class="num">BƯỚC 6</div>
-        <h3>Chọn project, cuộc trò chuyện và model</h3>
-        <ol class="vpn-steps">
-          <li><code>/dir</code> (rút gọn <code>/d</code>): liệt kê và chọn project.</li>
-          <li><code>/list</code> (rút gọn <code>/l</code>): liệt kê cuộc trò chuyện của project.</li>
-          <li><code>/model</code> (rút gọn <code>/m</code>): chọn nhóm model, rồi chọn mức suy nghĩ.</li>
-          <li><code>/new</code>: bắt đầu cuộc trò chuyện mới. <code>/next</code> và <code>/prev</code> (<code>/n</code>, <code>/p</code>) đổi trang danh sách.</li>
-          <li><code>/help</code> (<code>/h</code>): xem hướng dẫn và menu nút bấm. Tin thường được gửi thẳng cho agent.</li>
-        </ol>
-      </div>
-    </div>
-
-    <div class="callout" style="margin-top: 24px;">
-      <div class="mark">!</div>
-      <div>
-        <p><strong>Lưu ý bảo mật.</strong> Token và secret của bot được lưu dạng văn bản trong cơ sở dữ liệu của máy server (file quyền 0600). Không dán token vào chat, ảnh chụp hay issue. Nếu token bị lộ, gửi <code>/revoke</code> cho @BotFather rồi nhập token mới trong app.</p>
+      <div class="card">
+        <h3><a href="telegram-bot.html">Telegram Bot</a></h3>
+        <p>Nhận lệnh agent qua chat riêng với Telegram Bot.</p>
       </div>
     </div>
   </div>
@@ -707,18 +231,21 @@ make build-apk     <span class="tok-c"># ra muop-agent-release.apk</span></pre>
 <footer class="site-footer">
   <div class="wrap footer-grid">
     <div>
-      <p class="foot-brand"><img src="assets/img/logo-96.png" alt="" width="28" height="28"><strong style="color:var(--text)">Mướp Agents</strong> · phiên bản ứng dụng 1.1.17 · server 1.0.0</p>
+      <p class="foot-brand"><img src="assets/img/logo-96.png" alt="" width="28" height="28"><strong style="color:var(--text)">Mướp Agents</strong> · phiên bản ứng dụng 1.1.18 · server 1.0.0</p>
       <p>Giao diện Flutter, server Rust. Dữ liệu đọc từ máy của bạn; không có dịch vụ đám mây trung gian.</p>
     </div>
     <div class="footer-links">
       <a href="index.html">Trang chủ</a>
+      <a href="tinh-nang.html">Tính năng</a>
+      <a href="dich-vu-proxy.html">Dịch vụ proxy</a>
+      <a href="tai-ve.html">Tải về</a>
+      <a href="cai-dat.html">Cài đặt</a>
+      <a href="tu-xa.html">Dùng qua internet</a>
+      <a href="zalo-bot.html">Zalo Bot</a>
+      <a href="telegram-bot.html">Telegram Bot</a>
+      <a href="ung-ho.html">Ủng hộ</a>
       <a href="api.html">Tài liệu API</a>
-      <a href="#tai-ve">Tải về</a>
-      <a href="#cai-dat">Cài đặt</a>
-      <a href="#tu-xa">Dùng qua internet</a>
-      <a href="#zalo-bot">Zalo Bot</a>
-      <a href="#telegram-bot">Telegram Bot</a>
-      <a href="#ung-ho">Ủng hộ</a>
+      <a href="chinh-sach-bao-mat.html">Chính sách bảo mật</a>
       <a href="https://github.com/doquangtan/muop-agent" target="_blank" rel="noopener noreferrer">GitHub</a>
     </div>
   </div>

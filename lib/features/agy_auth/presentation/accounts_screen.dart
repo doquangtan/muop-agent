@@ -15,6 +15,8 @@ import 'package:muop_agent/features/agy_auth/presentation/agy_login_panel.dart';
 import 'package:muop_agent/features/agy_auth/presentation/agy_verification_banner.dart';
 import 'package:muop_agent/features/claude_auth/domain/claude_auth_repository.dart';
 import 'package:muop_agent/features/claude_auth/presentation/claude_auth_section.dart';
+import 'package:muop_agent/features/codex_auth/domain/codex_auth_entities.dart';
+import 'package:muop_agent/features/codex_auth/presentation/codex_auth_section.dart';
 import 'package:muop_agent/features/quota/domain/quota_entities.dart';
 import 'package:muop_agent/features/quota/domain/quota_repository.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -29,11 +31,13 @@ class AccountsScreen extends ConsumerWidget {
     super.key,
     this.repository,
     this.claudeRepository,
+    this.codexRepository,
     this.quotaRepository,
   });
 
   final AgyAuthRepository? repository;
   final ClaudeAuthRepository? claudeRepository;
+  final CodexAuthRepository? codexRepository;
   final QuotaRepository? quotaRepository;
 
   @override
@@ -44,6 +48,7 @@ class AccountsScreen extends ConsumerWidget {
       serverAddress: serverAddress,
       repository: repository,
       claudeRepository: claudeRepository,
+      codexRepository: codexRepository,
       quotaRepository: quotaRepository,
     );
   }
@@ -59,6 +64,7 @@ class AccountsScreenView extends StatefulWidget {
     required this.serverAddress,
     this.repository,
     this.claudeRepository,
+    this.codexRepository,
     this.quotaRepository,
   });
 
@@ -69,6 +75,9 @@ class AccountsScreenView extends StatefulWidget {
 
   /// Repository đăng nhập Claude (mặc định của app; test có thể truyền bản giả)
   final ClaudeAuthRepository? claudeRepository;
+
+  /// Repository đăng nhập OpenAI Codex (mặc định của app; test có thể truyền bản giả)
+  final CodexAuthRepository? codexRepository;
 
   /// Repository đọc quota (mặc định của app; test có thể truyền bản giả)
   final QuotaRepository? quotaRepository;
@@ -89,6 +98,7 @@ class _AccountsScreenState extends State<AccountsScreenView> {
   QuotaReport? _agyQuota;
   int _quotaReqSeq = 0;
   final _claudeKey = GlobalKey<ClaudeAuthSectionState>();
+  final _codexKey = GlobalKey<CodexAuthSectionState>();
 
   /// Lỗi của thao tác vừa làm (đăng nhập, đăng xuất)
   String? _actionError;
@@ -108,6 +118,7 @@ class _AccountsScreenState extends State<AccountsScreenView> {
         if (!mounted) return;
         if (_state?.loggedIn == true) unawaited(_refreshAgyQuota());
         _claudeKey.currentState?.refreshQuotaIfLoggedIn();
+        _codexKey.currentState?.refreshQuotaIfLoggedIn();
       });
     }
     _reload();
@@ -329,71 +340,135 @@ class _AccountsScreenState extends State<AccountsScreenView> {
   Widget build(BuildContext context) {
     final textTheme = Theme.of(context).textTheme;
 
-    final Widget content = _loading
-        ? const Center(child: ThrottledSpinner(size: 36, strokeWidth: 4))
-        : _state == null || !_state!.ok
-        ? _ErrorView(
+    final Widget agySection = Column(
+      key: const Key('account-card-agy'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _SectionTitle(text: 'Antigravity (agy)', textTheme: textTheme),
+        const SizedBox(height: 8),
+        if (_loading)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 28),
+            child: Center(child: ThrottledSpinner(size: 32, strokeWidth: 3.5)),
+          )
+        else if (_state == null || !_state!.ok)
+          _ErrorView(
             message: _state?.error.isNotEmpty == true
                 ? _state!.error
                 : 'Không tải được trạng thái agy',
             onRetry: _reload,
             textTheme: textTheme,
           )
-        : ListView(
+        else ...[
+          AccountStatusCard(
+            loggedIn: _state!.loggedIn,
+            email: _accounts.agyEmail,
+            badge: _state!.loggedIn ? _accounts.agyPlan : '',
+            description: _state!.loggedIn && _accounts.agyEmail.isEmpty
+                ? 'Agy trên server đang dùng tài khoản Google đã đăng nhập.'
+                : _state!.loggedIn
+                ? 'Tài khoản agy trên server đang phục vụ các phiên chat.'
+                : 'Agy chưa có tài khoản. Chat với agy sẽ thất bại cho tới khi đăng nhập.',
+            quota: _state!.loggedIn ? _agyQuota : null,
+            onRefreshQuota: _state!.loggedIn ? _refreshAgyQuota : null,
+          ),
+          const SizedBox(height: 12),
+          if (_state!.needsVerification) ...[
+            AgyVerificationBanner(
+              url: _state!.verificationUrl,
+              message: _state!.verificationMessage,
+              onRecheck: _recheckVerification,
+            ),
+            const SizedBox(height: 12),
+          ],
+          if (_state!.loggedIn)
+            AccountLogoutButton(busy: _busy, onLogout: _confirmLogout)
+          else if (_state!.loginFlowActive)
+            AgyLoginPanel(
+              state: _state!,
+              busy: _busy,
+              onRestart: _startLogin,
+              onCancel: _cancelLogin,
+              onSubmitCode: _submitCode,
+              terminalHeight: 360,
+            )
+          else
+            _LoggedOutSection(busy: _busy, onStart: _startLogin),
+          if (_actionError != null) ...[
+            const SizedBox(height: 12),
+            _ErrorBanner(message: _actionError!),
+          ],
+        ],
+      ],
+    );
+
+    final Widget claudeSection = Column(
+      key: const Key('account-card-claude'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _SectionTitle(text: 'Claude Code CLI', textTheme: textTheme),
+        const SizedBox(height: 8),
+        ClaudeAuthSection(
+          key: _claudeKey,
+          serverAddress: widget.serverAddress,
+          repository: widget.claudeRepository,
+          quotaRepository: widget.quotaRepository,
+          showQuota: true,
+        ),
+      ],
+    );
+
+    final Widget codexSection = Column(
+      key: const Key('account-card-codex'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _SectionTitle(text: 'OpenAI Codex', textTheme: textTheme),
+        const SizedBox(height: 8),
+        CodexAuthSection(
+          key: _codexKey,
+          serverAddress: widget.serverAddress,
+          repository: widget.codexRepository,
+          quotaRepository: widget.quotaRepository,
+          showQuota: true,
+        ),
+      ],
+    );
+
+    final Widget content = LayoutBuilder(
+      builder: (context, constraints) {
+        final isDesktopGrid = constraints.maxWidth >= 720;
+        if (isDesktopGrid) {
+          return SingleChildScrollView(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
-            children: [
-              _SectionTitle(text: 'Antigravity (agy)', textTheme: textTheme),
-              const SizedBox(height: 8),
-              AccountStatusCard(
-                loggedIn: _state!.loggedIn,
-                email: _accounts.agyEmail,
-                badge: _state!.loggedIn ? _accounts.agyPlan : '',
-                description: _state!.loggedIn && _accounts.agyEmail.isEmpty
-                    ? 'Agy trên server đang dùng tài khoản Google đã đăng nhập.'
-                    : _state!.loggedIn
-                    ? 'Tài khoản agy trên server đang phục vụ các phiên chat.'
-                    : 'Agy chưa có tài khoản. Chat với agy sẽ thất bại cho tới khi đăng nhập.',
-                quota: _state!.loggedIn ? _agyQuota : null,
-                onRefreshQuota: _state!.loggedIn ? _refreshAgyQuota : null,
-              ),
-              const SizedBox(height: 12),
-              if (_state!.needsVerification) ...[
-                AgyVerificationBanner(
-                  url: _state!.verificationUrl,
-                  message: _state!.verificationMessage,
-                  onRecheck: _recheckVerification,
-                ),
-                const SizedBox(height: 12),
+            child: Row(
+              key: const Key('accounts-desktop-grid'),
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(child: agySection),
+                const SizedBox(width: 16),
+                Expanded(child: claudeSection),
+                const SizedBox(width: 16),
+                Expanded(child: codexSection),
               ],
-              if (_state!.loggedIn)
-                AccountLogoutButton(busy: _busy, onLogout: _confirmLogout)
-              else if (_state!.loginFlowActive)
-                AgyLoginPanel(
-                  state: _state!,
-                  busy: _busy,
-                  onRestart: _startLogin,
-                  onCancel: _cancelLogin,
-                  onSubmitCode: _submitCode,
-                  terminalHeight: 360,
-                )
-              else
-                _LoggedOutSection(busy: _busy, onStart: _startLogin),
-              if (_actionError != null) ...[
-                const SizedBox(height: 12),
-                _ErrorBanner(message: _actionError!),
-              ],
-              const SizedBox(height: 28),
-              _SectionTitle(text: 'Claude Code CLI', textTheme: textTheme),
-              const SizedBox(height: 8),
-              ClaudeAuthSection(
-                key: _claudeKey,
-                serverAddress: widget.serverAddress,
-                repository: widget.claudeRepository,
-                quotaRepository: widget.quotaRepository,
-                showQuota: true,
-              ),
-            ],
+            ),
           );
+        }
+        return ListView(
+          key: const Key('accounts-mobile-list'),
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+          children: [
+            agySection,
+            const SizedBox(height: 28),
+            claudeSection,
+            const SizedBox(height: 28),
+            codexSection,
+          ],
+        );
+      },
+    );
     if (widget.embedded) return content;
     return GlassScreenScaffold(
       title: 'Tài khoản',
@@ -404,6 +479,7 @@ class _AccountsScreenState extends State<AccountsScreenView> {
               ? null
               : () {
                   _claudeKey.currentState?.reload();
+                  _codexKey.currentState?.reload();
                   _reload();
                 },
           icon: const Icon(Icons.refresh_rounded),

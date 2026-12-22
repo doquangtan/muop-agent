@@ -85,18 +85,43 @@ class ModelGroup {
   }
 }
 
+/// Mức suy luận riêng của Codex (`codex app-server`: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`).
+const List<String> kCodexEffortLevels = [
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+];
+
+bool _isCodexModelId(String id) {
+  final raw = id.startsWith('peer:') ? id.substring('peer:'.length) : id;
+  return raw.startsWith('codex:');
+}
+
+List<String> _effectiveLevelsFor(String id, List<String> levels) {
+  if (!_isCodexModelId(id)) return levels;
+  final merged = [...kCodexEffortLevels];
+  for (final l in levels) {
+    if (!merged.contains(l)) merged.add(l);
+  }
+  return merged;
+}
+
 /// Tách một id model thành (id nhóm, mức). Mức là null nếu id không có hậu tố mức.
 ({String groupId, String? effort}) parseModelId(
   String id, {
   List<String> levels = kFallbackEffortLevels,
 }) {
+  final effectiveLevels = _effectiveLevelsFor(id, levels);
   final colon = id.indexOf(':');
   final prefix = colon >= 0 ? id.substring(0, colon + 1) : '';
   final rest = id.substring(prefix.length);
   final dash = rest.lastIndexOf('-');
   if (dash > 0) {
     final suffix = rest.substring(dash + 1);
-    if (levels.contains(suffix)) {
+    if (effectiveLevels.contains(suffix)) {
       return (groupId: '$prefix${rest.substring(0, dash)}', effort: suffix);
     }
   }
@@ -157,19 +182,20 @@ List<ModelGroup> groupModels(
   return [
     for (final groupId in order)
       () {
+        final groupLevels = _effectiveLevelsFor(groupId, effortLevels);
         final options = byGroup[groupId]!
           ..sort(
             (a, b) => _effortRank(
               a.effort,
-              effortLevels,
-            ).compareTo(_effortRank(b.effort, effortLevels)),
+              groupLevels,
+            ).compareTo(_effortRank(b.effort, groupLevels)),
           );
         final sample = options.firstWhere(
           (o) => o.label.isNotEmpty,
           orElse: () => options.first,
         );
         final label = sample.label.isNotEmpty
-            ? _stripEffortSuffixFromLabel(sample.label, effortLevels)
+            ? _stripEffortSuffixFromLabel(sample.label, groupLevels)
             : _fallbackGroupLabel(groupId);
         return ModelGroup(id: groupId, label: label, options: options);
       }(),
@@ -198,12 +224,16 @@ bool isPriorityGeminiGroup(ModelGroup group) {
 int _selectionSectionRank(ModelGroup group) {
   final peer = group.id.startsWith('peer:');
   final raw = peer ? group.id.substring('peer:'.length) : group.id;
-  final claude = raw.startsWith('claude-cli:');
-  return (peer ? 2 : 0) + (claude ? 0 : 1);
+  final providerRank = raw.startsWith('claude-cli:')
+      ? 0
+      : raw.startsWith('codex:')
+          ? 2
+          : 1;
+  return (peer ? 3 : 0) + providerRank;
 }
 
 /// Sắp xếp các nhóm model cho menu chọn model:
-/// - Giữ thứ tự 4 khối: Claude máy chính → Antigravity máy chính → Claude máy phụ → Antigravity máy phụ.
+/// - Giữ thứ tự 6 khối: Claude → Antigravity → Codex (máy chính), rồi Claude → Antigravity → Codex (máy phụ).
 /// - Trong mỗi khối Antigravity (agy), đưa các model Gemini lên trên trước các model khác,
 ///   giữ nguyên thứ tự tương đối trong từng nhóm con.
 List<ModelGroup> sortModelGroupsForSelection(List<ModelGroup> groups) {
@@ -214,8 +244,8 @@ List<ModelGroup> sortModelGroupsForSelection(List<ModelGroup> groups) {
     final secA = _selectionSectionRank(a.$2);
     final secB = _selectionSectionRank(b.$2);
     if (secA != secB) return secA.compareTo(secB);
-    // Trong khối Antigravity (rank 1 = máy chính, rank 3 = máy phụ): ưu tiên Gemini lên trên
-    if (secA == 1 || secA == 3) {
+    // Trong khối Antigravity (rank 1 = máy chính, rank 4 = máy phụ): ưu tiên Gemini lên trên
+    if (secA == 1 || secA == 4) {
       final priA = isPriorityGeminiGroup(a.$2) ? 0 : 1;
       final priB = isPriorityGeminiGroup(b.$2) ? 0 : 1;
       if (priA != priB) return priA.compareTo(priB);

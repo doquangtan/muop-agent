@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dùng qua internet — Mướp Agents</title>
+  <meta name="description" content="Dùng Mướp Agents từ ngoài mạng nhà: VPN mesh với Tailscale hoặc NetBird, hoặc dịch vụ proxy.">
+  <meta property="og:title" content="Dùng qua internet — Mướp Agents">
+  <meta property="og:description" content="Dùng Mướp Agents từ ngoài mạng nhà: VPN mesh với Tailscale hoặc NetBird, hoặc dịch vụ proxy.">
+  <meta property="og:image" content="assets/img/dashboard.png">
+  <link rel="icon" type="image/png" href="assets/img/favicon.png">
+  <link rel="stylesheet" href="assets/css/style.css?v=6">
+</head>
+<body>
+
+<header class="site-header">
+  <nav class="wrap nav">
+    <a class="brand" href="index.html">
+      <img class="brand-logo" src="assets/img/logo-96.png" alt="" width="36" height="36">
+      <span>Mướp Agents</span>
+    </a>
+    <button class="nav-toggle" id="navToggle" aria-label="Mở menu">☰</button>
+    <div class="nav-links" id="navLinks">
+      <a href="tinh-nang.html">Tính năng</a>
+      <a href="index.html#pm-mode">PM Mode</a>
+      <a href="dich-vu-proxy.html">Dịch vụ proxy</a>
+      <a href="tai-ve.html">Tải về</a>
+      <a href="cai-dat.html">Cài đặt</a>
+      <a href="https://github.com/doquangtan/muop-agent" target="_blank" rel="noopener noreferrer">GitHub</a>
+      <a href="api.html" class="btn btn-ghost btn-small">Tài liệu API</a>
+    </div>
+  </nav>
+</header>
+
+<main>
+
+<!-- ============ DÙNG QUA INTERNET ============ -->
+<section class="section" id="tu-xa">
+  <div class="wrap">
+    <div class="section-head">
+      <span class="eyebrow">Dùng qua internet</span>
+      <h2>Dùng app ngoài mạng nhà hoặc văn phòng</h2>
+      <p class="lead">App kết nối tới server qua mạng LAN. Đừng mở cổng <code>8787</code> ra internet, vì server chưa có xác thực. Để dùng từ xa, đưa máy server và thiết bị chạy app vào cùng một mạng riêng ảo (VPN mesh) bằng <strong>Tailscale</strong> hoặc <strong>NetBird</strong>. Chọn một trong hai là đủ.</p>
+    </div>
+
+    <div class="steps">
+      <div class="step">
+        <div class="num">LỰA CHỌN 1</div>
+        <h3>Tailscale</h3>
+        <p>Mạng riêng ảo dựa trên WireGuard, đăng nhập bằng tài khoản. Có ứng dụng cho Linux, Android, iOS và macOS.</p>
+        <ol class="vpn-steps">
+          <li>Cài Tailscale trên máy server và trên thiết bị chạy app. Hướng dẫn chính thức: <a href="https://tailscale.com/docs/install/linux" target="_blank" rel="noopener noreferrer">tailscale.com/docs/install/linux</a></li>
+          <li>Đăng nhập cùng một tài khoản trên mọi máy: <code>sudo tailscale up</code></li>
+          <li>Trên máy server, lấy IP Tailscale: <code>tailscale ip -4</code> (dạng <code>100.x.x.x</code>)</li>
+          <li>Trong app, nhập địa chỉ <code>http://&lt;ip-tailscale&gt;:8787</code></li>
+        </ol>
+        <p class="vpn-note">Nếu UFW đang bật trên máy server, chỉ cho cổng 8787 đi qua interface VPN: <code>sudo ufw allow in on tailscale0 to any port 8787 proto tcp</code></p>
+      </div>
+
+      <div class="step">
+        <div class="num">LỰA CHỌN 2</div>
+        <h3>NetBird</h3>
+        <p>Mạng riêng ảo mã nguồn mở dựa trên WireGuard, quản lý thiết bị qua dashboard. Có client cho Linux, Android, iOS và macOS.</p>
+        <ol class="vpn-steps">
+          <li>Cài NetBird trên máy server và trên thiết bị chạy app. Hướng dẫn chính thức: <a href="https://docs.netbird.io/get-started/install/linux" target="_blank" rel="noopener noreferrer">docs.netbird.io/get-started/install/linux</a></li>
+          <li>Đăng ký từng máy vào cùng một mạng: <code>sudo netbird up</code> (máy không có trình duyệt thì dùng setup key theo <a href="https://docs.netbird.io/get-started" target="_blank" rel="noopener noreferrer">hướng dẫn bắt đầu</a>)</li>
+          <li>Trên máy server, xem IP NetBird: <code>netbird status</code></li>
+          <li>Trong app, nhập địa chỉ <code>http://&lt;ip-netbird&gt;:8787</code></li>
+        </ol>
+        <p class="vpn-note">Nếu UFW đang bật, chỉ cho cổng 8787 đi qua interface VPN: <code>sudo ufw allow in on wt0 to any port 8787 proto tcp</code> (đổi <code>wt0</code> thành tên interface NetBird trên máy bạn, xem bằng <code>ip -br link</code>)</p>
+      </div>
+    </div>
+
+    <div class="callout" style="margin-top: 24px;">
+      <div class="mark">!</div>
+      <div>
+        <p><strong>Lưu ý.</strong> Máy server phải đang chạy (dịch vụ <code>muop-agent-server</code>). Chỉ thiết bị đã vào cùng mạng VPN mới kết nối được tới server. Trang web công khai <code>agents.muop.vn</code> không phải là đường kết nối của app. Muốn kết nối từ xa mà không cần VPN, dùng <a href="dich-vu-proxy.html">dịch vụ proxy</a>.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="section">
+  <div class="wrap">
+    <div class="callout">
+      <div class="mark">→</div>
+      <div>
+        <p><strong>Không muốn cài VPN?</strong> <a href="dich-vu-proxy.html">Dịch vụ proxy</a> cho phép máy chủ local tự mở kết nối ra ngoài tới <code>https://agents.muop.vn/proxy</code>. Bạn không cần mở cổng trên router hay cài VPN trên thiết bị.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="wrap footer-grid">
+    <div>
+      <p class="foot-brand"><img src="assets/img/logo-96.png" alt="" width="28" height="28"><strong style="color:var(--text)">Mướp Agents</strong> · phiên bản ứng dụng 1.1.18 · server 1.0.0</p>
+      <p>Giao diện Flutter, server Rust. Dữ liệu đọc từ máy của bạn; không có dịch vụ đám mây trung gian.</p>
+    </div>
+    <div class="footer-links">
+      <a href="index.html">Trang chủ</a>
+      <a href="tinh-nang.html">Tính năng</a>
+      <a href="dich-vu-proxy.html">Dịch vụ proxy</a>
+      <a href="tai-ve.html">Tải về</a>
+      <a href="cai-dat.html">Cài đặt</a>
+      <a href="tu-xa.html">Dùng qua internet</a>
+      <a href="zalo-bot.html">Zalo Bot</a>
+      <a href="telegram-bot.html">Telegram Bot</a>
+      <a href="ung-ho.html">Ủng hộ</a>
+      <a href="api.html">Tài liệu API</a>
+      <a href="chinh-sach-bao-mat.html">Chính sách bảo mật</a>
+      <a href="https://github.com/doquangtan/muop-agent" target="_blank" rel="noopener noreferrer">GitHub</a>
+    </div>
+  </div>
+</footer>
+
+<div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Ảnh phóng to">
+  <button type="button" id="lightboxClose" aria-label="Đóng">✕</button>
+  <img id="lightboxImg" alt="">
+</div>
+
+<script src="assets/js/main.js?v=3"></script>
+</body>
+</html>

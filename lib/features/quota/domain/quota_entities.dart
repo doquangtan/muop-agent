@@ -4,6 +4,7 @@ import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 /// Provider có quota: khớp với `/api/quota/<provider>` của server
 const String kQuotaProviderAgy = 'agy';
 const String kQuotaProviderClaude = 'claude';
+const String kQuotaProviderCodex = 'codex';
 
 /// Tiền tố phạm vi quota của máy phụ (ví dụ `peer:agy`): quota lấy từ tài khoản máy phụ, không lẫn với máy chính
 const String kPeerQuotaScopePrefix = 'peer:';
@@ -15,18 +16,21 @@ String quotaProviderOf(String scope) =>
     isPeerQuotaScope(scope) ? scope.substring(kPeerQuotaScopePrefix.length) : scope;
 
 /// Quy đổi id model (đang chọn ở chatbox) sang phạm vi quota.
-/// Model máy phụ (`peer:...`) trả về `peer:agy` hoặc `peer:claude`.
+/// Model máy phụ (`peer:...`) trả về `peer:agy`, `peer:claude` hoặc `peer:codex`.
 String quotaScopeFromModel(String model) {
   final peer = isPeerModel(model);
-  final base = providerOfModel(model) == 'claude-cli'
-      ? kQuotaProviderClaude
-      : kQuotaProviderAgy;
+  final raw = remoteModelId(model).trim();
+  final base = raw.startsWith('codex:')
+      ? kQuotaProviderCodex
+      : providerOfModel(model) == 'claude-cli'
+          ? kQuotaProviderClaude
+          : kQuotaProviderAgy;
   return peer ? '$kPeerQuotaScopePrefix$base' : base;
 }
 
 /// Xác định phạm vi quota (`scope`) và model tương ứng (`model`, để chọn nhóm quota trong agy)
 /// chỉ dựa theo model đang chọn ở chatbox, không phụ thuộc vào conversation hay lượt đang chạy.
-/// Nếu chọn model trên máy bridge (`peer:...`), scope là `peer:agy` hoặc `peer:claude`.
+/// Nếu chọn model trên máy bridge (`peer:...`), scope là `peer:agy`, `peer:claude` hoặc `peer:codex`.
 ({String scope, String model}) resolveQuotaTarget({
   required String selectedModel,
 }) {
@@ -86,24 +90,40 @@ class QuotaReport {
   bool get hasData => groups.any((g) => g.buckets.isNotEmpty);
 
   String get providerLabel {
-    final base = quotaProviderOf(provider) == kQuotaProviderClaude
-        ? 'Claude Code CLI'
-        : 'Antigravity (agy)';
+    final base = switch (quotaProviderOf(provider)) {
+      kQuotaProviderClaude => 'Claude Code CLI',
+      kQuotaProviderCodex => 'OpenAI Codex',
+      _ => 'Antigravity (agy)',
+    };
     return isPeerQuotaScope(provider) ? '$base (máy phụ)' : base;
   }
 }
 
-/// Quota của cả hai provider: `GET /api/quota`
+/// Quota của các provider: `GET /api/quota`
 class QuotaSnapshot {
-  const QuotaSnapshot({required this.agy, required this.claude});
+  const QuotaSnapshot({
+    required this.agy,
+    required this.claude,
+    this.codex,
+  });
 
   factory QuotaSnapshot.fromJson(Map<String, dynamic> json) => QuotaSnapshot(
         agy: _reportOf(json, kQuotaProviderAgy),
         claude: _reportOf(json, kQuotaProviderClaude),
+        codex: json['codex'] is Map
+            ? QuotaReport.fromJson(
+                kQuotaProviderCodex,
+                Map<String, dynamic>.from(json['codex'] as Map),
+              )
+            : QuotaReport.missing(
+                kQuotaProviderCodex,
+                'Không đọc được dữ liệu quota',
+              ),
       );
 
   final QuotaReport agy;
   final QuotaReport claude;
+  final QuotaReport? codex;
 
   static QuotaReport _reportOf(Map<String, dynamic> json, String provider) {
     final value = json[provider];

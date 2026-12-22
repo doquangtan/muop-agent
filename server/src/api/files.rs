@@ -141,7 +141,47 @@ pub async fn handle_file_read(Query(params): Query<HashMap<String, String>>) -> 
     };
 
     let file_path = Path::new(raw_path);
+    let name = file_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file")
+        .to_string();
+
+    // Tệp đã bị xóa khỏi working tree nhưng vẫn có diff trong Git so với HEAD
     if !file_path.exists() || !file_path.is_file() {
+        let mut deleted_diff = String::new();
+        let mut search_dir = file_path.parent();
+        while let Some(d) = search_dir {
+            if d.is_dir() {
+                if let Ok(out) = Command::new("git")
+                    .args(["diff", "HEAD", "--", raw_path])
+                    .current_dir(d)
+                    .output()
+                {
+                    if out.status.success() {
+                        deleted_diff = String::from_utf8_lossy(&out.stdout).to_string();
+                    }
+                }
+                break;
+            }
+            search_dir = d.parent();
+        }
+        if !deleted_diff.trim().is_empty() {
+            return (
+                StatusCode::OK,
+                Json(ServerFileReadResponse {
+                    ok: true,
+                    path: raw_path.to_string(),
+                    name,
+                    size: 0,
+                    is_binary: false,
+                    is_image: false,
+                    content: String::new(),
+                    git_diff: deleted_diff,
+                    error: String::new(),
+                }),
+            );
+        }
         return (
             StatusCode::NOT_FOUND,
             Json(ServerFileReadResponse {
@@ -158,11 +198,6 @@ pub async fn handle_file_read(Query(params): Query<HashMap<String, String>>) -> 
         );
     }
 
-    let name = file_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file")
-        .to_string();
     let size = fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
 
     let ext = file_path
@@ -207,6 +242,35 @@ pub async fn handle_file_read(Query(params): Query<HashMap<String, String>>) -> 
             } else {
                 String::from_utf8_lossy(slice).to_string()
             };
+            // Nếu file mới chưa được git theo dõi (untracked), tạo diff mới để tab Diff hiển thị đầy đủ
+            if git_diff.trim().is_empty() && !is_binary && !content.is_empty() {
+                if let Some(parent_dir) = file_path.parent() {
+                    let is_untracked = Command::new("git")
+                        .args(["status", "--porcelain=v1", "--", raw_path])
+                        .current_dir(parent_dir)
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .is_some_and(|o| {
+                            let s = String::from_utf8_lossy(&o.stdout);
+                            s.starts_with("??") || s.starts_with("A ")
+                        });
+                    if is_untracked {
+                        let lines: Vec<&str> = content.lines().collect();
+                        let mut synthetic = format!(
+                            "--- /dev/null\n+++ b/{}\n@@ -0,0 +1,{} @@\n",
+                            name,
+                            lines.len()
+                        );
+                        for l in lines.iter().take(2000) {
+                            synthetic.push('+');
+                            synthetic.push_str(l);
+                            synthetic.push('\n');
+                        }
+                        git_diff = synthetic;
+                    }
+                }
+            }
             (
                 StatusCode::OK,
                 Json(ServerFileReadResponse {

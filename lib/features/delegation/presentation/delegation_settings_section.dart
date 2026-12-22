@@ -2,8 +2,10 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
+import 'package:muop_agent/features/chat/domain/model_groups.dart';
 import 'package:muop_agent/features/delegation/data/delegation_repository.dart';
 import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
+import 'package:muop_agent/features/delegation/presentation/delegation_model_picker.dart';
 
 /// Tab **Điều phối model** trong Cài đặt: cấu hình bảng model ưu tiên (priority),
 /// độ sâu tối đa (`maxDepth`), số sub-agent tối đa (`maxSubagents`) và fallback tự động.
@@ -29,6 +31,7 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
   String _status = '';
   DelegationSettings _draft = const DelegationSettings();
   List<String> _availableModels = const [];
+  DelegationModelMeta _meta = const DelegationModelMeta();
 
   @override
   void initState() {
@@ -51,16 +54,18 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
     });
     final results = await Future.wait([
       widget.repository.fetchSettings(widget.serverAddress),
-      widget.repository.fetchAvailableModels(widget.serverAddress),
+      widget.repository.fetchModelMeta(widget.serverAddress),
     ]);
     if (!mounted) return;
     final settings = results[0] as DelegationSettings?;
-    final models = results[1] as List<String>;
+    final meta = results[1] as DelegationModelMeta;
+    final models = meta.models;
     if (settings == null) {
       setState(() {
         _loading = false;
         _error = 'Không tải được cấu hình điều phối từ máy chủ.';
         _availableModels = models;
+        _meta = meta;
       });
       return;
     }
@@ -68,6 +73,7 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
       _loading = false;
       _draft = settings;
       _availableModels = models;
+      _meta = meta;
     });
   }
 
@@ -124,11 +130,58 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
     });
   }
 
+  void _updateModelEffort(int index, String newModelId) {
+    final oldModel = _draft.models[index].model;
+    if (newModelId == oldModel) return;
+    final duplicate = _draft.models
+        .asMap()
+        .entries
+        .any((e) => e.key != index && e.value.model == newModelId);
+    if (duplicate) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Model với mức suy nghĩ này đã có sẵn trong bảng ưu tiên.',
+          ),
+        ),
+      );
+      return;
+    }
+    final list = List<DelegationModelRule>.of(_draft.models);
+    list[index] = list[index].copyWith(model: newModelId);
+    // Đồng bộ lại các mục Wave đang trỏ tới model cũ
+    final nextComplexity = Map<String, String>.from(_draft.complexityModels);
+    nextComplexity.updateAll((_, v) => v == oldModel ? newModelId : v);
+    setState(() {
+      _status = '';
+      _draft = _draft.copyWith(
+        models: list,
+        complexityModels: nextComplexity,
+      );
+    });
+  }
+
+  void _toggleModelComplexity(int index, String tier) {
+    final rule = _draft.models[index];
+    final next = List<String>.of(rule.complexities);
+    if (next.contains(tier)) {
+      next.remove(tier);
+    } else {
+      next.add(tier);
+    }
+    const order = ['small', 'medium', 'large'];
+    next.sort((a, b) => order.indexOf(a).compareTo(order.indexOf(b)));
+    final list = List<DelegationModelRule>.of(_draft.models);
+    list[index] = rule.copyWith(complexities: next);
+    setState(() {
+      _status = '';
+      _draft = _draft.copyWith(models: list);
+    });
+  }
+
   Future<void> _showAddModelMenu() async {
     final existing = _draft.models.map((m) => m.model).toSet();
-    final choices =
-        _availableModels.where((m) => !existing.contains(m)).toList();
-    if (choices.isEmpty) {
+    if (_availableModels.every(existing.contains)) {
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(
         const SnackBar(
           content: Text('Tất cả model khả dụng đã có trong bảng ưu tiên.'),
@@ -136,32 +189,12 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
       );
       return;
     }
-    final picked = await showModalBottomSheet<String>(
-      context: context,
-      showDragHandle: true,
-      builder: (ctx) => SafeArea(
-        child: ListView(
-          shrinkWrap: true,
-          children: [
-            const ListTile(
-              title: Text(
-                'Chọn model thêm vào bảng ưu tiên',
-                style: TextStyle(fontWeight: FontWeight.w600),
-              ),
-            ),
-            for (final m in choices)
-              ListTile(
-                leading: Icon(
-                  m.startsWith('claude-cli:')
-                      ? Icons.smart_toy_outlined
-                      : Icons.auto_awesome_outlined,
-                ),
-                title: Text(m),
-                onTap: () => Navigator.of(ctx).pop(m),
-              ),
-          ],
-        ),
-      ),
+    final picked = await showDelegationModelPicker(
+      context,
+      models: _availableModels,
+      labels: _meta.labels,
+      effortLevels: _meta.effortLevels,
+      existing: existing,
     );
     if (picked != null && mounted) {
       _addModel(picked);
@@ -180,7 +213,7 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
           children: [
             ThrottledSpinner(size: 18, strokeWidth: 2),
             SizedBox(width: 10),
-            Text('Đang tải cấu hình điều phối model…'),
+            Flexible(child: Text('Đang tải cấu hình điều phối model…')),
           ],
         ),
       );
@@ -214,15 +247,14 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
                 onChanged: _saving
                     ? null
                     : (v) => setState(() {
-                          _status = '';
-                          _draft = _draft.copyWith(enabled: v);
-                        }),
+                        _status = '';
+                        _draft = _draft.copyWith(enabled: v);
+                      }),
               ),
               const Divider(height: 20),
               _StepperRow(
                 label: 'Độ sâu tối đa (maxDepth)',
-                helper:
-                    '1 = chỉ PM chính giao việc; 2–4 = sub-agent được phép giao tiếp xuống tầng dưới.',
+                helper: '1 = chỉ PM chính giao việc; 2–4 = sub-agent được phép giao tiếp xuống tầng dưới.',
                 value: _draft.maxDepth,
                 min: 1,
                 max: 4,
@@ -234,9 +266,8 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
               ),
               const SizedBox(height: 12),
               _StepperRow(
-                label: 'Số sub-agent tối đa (maxSubagents)',
-                helper:
-                    'Tổng số sub-agent được tạo trên toàn bộ cây của một conversation PM.',
+                label: 'Số slot sub-agent (maxSubagents)',
+                helper: 'Số sub-agent được giữ slot cùng lúc trong một cây PM (đang chạy hoặc chờ chạy). Sub-agent xong, lỗi hoặc bị hủy sẽ trả slot; kế hoạch được phép nhiều task hơn số slot.',
                 value: _draft.maxSubagents,
                 min: 1,
                 max: 50,
@@ -249,8 +280,7 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
               const SizedBox(height: 12),
               _StepperRow(
                 label: 'Chạy đồng thời tối đa',
-                helper:
-                    'Giới hạn số sub-agent chạy cùng lúc trong một cây conversation (tránh 429).',
+                helper: 'Giới hạn số sub-agent chạy cùng lúc trong một cây conversation (tránh 429).',
                 value: _draft.maxConcurrentTotal,
                 min: 1,
                 max: 10,
@@ -258,6 +288,51 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
                 onChanged: (v) => setState(() {
                   _status = '';
                   _draft = _draft.copyWith(maxConcurrentTotal: v);
+                }),
+              ),
+              const SizedBox(height: 12),
+              _StepperRow(
+                key: const Key('delegation-max-task-retries'),
+                keyPrefix: 'delegation-max-task-retries',
+                label: 'Số lần thử lại task lỗi',
+                helper: 'Số lần model chính được resume (delegate_reply) một task con bị lỗi; quá số này phải thay bằng task mới hoặc bỏ qua (0–10).',
+                value: _draft.maxTaskRetries,
+                min: 0,
+                max: 10,
+                enabled: !_saving,
+                onChanged: (v) => setState(() {
+                  _status = '';
+                  _draft = _draft.copyWith(maxTaskRetries: v);
+                }),
+              ),
+              const SizedBox(height: 12),
+              _StepperRow(
+                key: const Key('delegation-decision-timeout-mins'),
+                keyPrefix: 'delegation-decision-timeout-mins',
+                label: 'Thời gian chờ quyết định (phút)',
+                helper: 'Thời gian tối đa chờ model chính quyết định khi có task lỗi (1–240 phút).',
+                value: _draft.decisionTimeoutMins,
+                min: 1,
+                max: 240,
+                enabled: !_saving,
+                onChanged: (v) => setState(() {
+                  _status = '';
+                  _draft = _draft.copyWith(decisionTimeoutMins: v);
+                }),
+              ),
+              const SizedBox(height: 12),
+              _StepperRow(
+                key: const Key('delegation-max-verify-rounds'),
+                keyPrefix: 'delegation-max-verify-rounds',
+                label: 'Số vòng kiểm chứng tối đa',
+                helper: 'Số lần model chính được yêu cầu kiểm chứng và sửa lại trước khi đóng kế hoạch (1–10).',
+                value: _draft.maxVerifyRounds,
+                min: 1,
+                max: 10,
+                enabled: !_saving,
+                onChanged: (v) => setState(() {
+                  _status = '';
+                  _draft = _draft.copyWith(maxVerifyRounds: v);
                 }),
               ),
               const Divider(height: 20),
@@ -271,9 +346,9 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
                 onChanged: _saving
                     ? null
                     : (v) => setState(() {
-                          _status = '';
-                          _draft = _draft.copyWith(autoFallbackOnError: v);
-                        }),
+                        _status = '';
+                        _draft = _draft.copyWith(autoFallbackOnError: v);
+                      }),
               ),
               const Divider(height: 20),
               SwitchListTile(
@@ -286,9 +361,9 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
                 onChanged: _saving
                     ? null
                     : (v) => setState(() {
-                          _status = '';
-                          _draft = _draft.copyWith(autoApprovePlan: v);
-                        }),
+                        _status = '';
+                        _draft = _draft.copyWith(autoApprovePlan: v);
+                      }),
               ),
             ],
           ),
@@ -327,8 +402,9 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
                         vertical: 8,
                       ),
                       decoration: BoxDecoration(
-                        color: scheme.surfaceContainerHighest
-                            .withValues(alpha: 0.45),
+                        color: scheme.surfaceContainerHighest.withValues(
+                          alpha: 0.45,
+                        ),
                         borderRadius: BorderRadius.circular(12),
                       ),
                       child: Row(
@@ -376,13 +452,146 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
                                     const SizedBox(width: 6),
                                     Expanded(
                                       child: Text(
-                                        rule.shortName,
+                                        modelDisplayOf(
+                                          rule.model,
+                                          labels: _meta.labels,
+                                          effortLevels: _meta.effortLevels,
+                                        ).name,
                                         overflow: TextOverflow.ellipsis,
                                         style: textTheme.bodyMedium?.copyWith(
                                           fontWeight: FontWeight.w600,
                                         ),
                                       ),
                                     ),
+                                    () {
+                                      final effortOpts = effortOptionsForModel(
+                                        rule.model,
+                                        availableModels: _availableModels,
+                                        labels: _meta.labels,
+                                        effortLevels: _meta.effortLevels,
+                                      );
+                                      final curDisplay = modelDisplayOf(
+                                        rule.model,
+                                        labels: _meta.labels,
+                                        effortLevels: _meta.effortLevels,
+                                      );
+                                      if (effortOpts.length > 1) {
+                                        return Padding(
+                                          padding: const EdgeInsets.only(
+                                            left: 6,
+                                          ),
+                                          child: PopupMenuButton<String>(
+                                            key: ValueKey(
+                                              'delegation-effort-${rule.model}',
+                                            ),
+                                            tooltip: 'Đổi mức suy nghĩ',
+                                            enabled: !_saving,
+                                            onSelected: (newId) =>
+                                                _updateModelEffort(
+                                                  index,
+                                                  newId,
+                                                ),
+                                            itemBuilder: (_) => [
+                                              for (final opt in effortOpts)
+                                                PopupMenuItem<String>(
+                                                  value: opt.id,
+                                                  child: Row(
+                                                    children: [
+                                                      Icon(
+                                                        opt.id == rule.model
+                                                            ? Icons
+                                                                  .check_rounded
+                                                            : Icons
+                                                                  .psychology_alt_outlined,
+                                                        size: 16,
+                                                        color:
+                                                            opt.id == rule.model
+                                                            ? scheme.primary
+                                                            : scheme
+                                                                  .onSurfaceVariant,
+                                                      ),
+                                                      const SizedBox(width: 8),
+                                                      Text(
+                                                        opt.effort == null
+                                                            ? 'Mặc định'
+                                                            : ModelGroup.effortLabel(
+                                                                opt.effort!,
+                                                              ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                ),
+                                            ],
+                                            child: Container(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    horizontal: 6,
+                                                    vertical: 2,
+                                                  ),
+                                              decoration: BoxDecoration(
+                                                border: Border.all(
+                                                  color: scheme.primary
+                                                      .withValues(alpha: 0.45),
+                                                ),
+                                                borderRadius:
+                                                    BorderRadius.circular(6),
+                                              ),
+                                              child: Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  Text(
+                                                    curDisplay.effort ??
+                                                        'Mặc định',
+                                                    style: textTheme.labelSmall
+                                                        ?.copyWith(
+                                                          color: scheme.primary,
+                                                          fontWeight:
+                                                              FontWeight.w600,
+                                                        ),
+                                                  ),
+                                                  const SizedBox(width: 2),
+                                                  Icon(
+                                                    Icons
+                                                        .arrow_drop_down_rounded,
+                                                    size: 14,
+                                                    color: scheme.primary,
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                          ),
+                                        );
+                                      }
+                                      if (curDisplay.effort
+                                          case final effort?) {
+                                        return Padding(
+                                          padding: const EdgeInsets.only(
+                                            left: 6,
+                                          ),
+                                          child: Container(
+                                            key: ValueKey(
+                                              'delegation-effort-${rule.model}',
+                                            ),
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 6,
+                                              vertical: 2,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              border: Border.all(
+                                                color: scheme.outlineVariant,
+                                              ),
+                                              borderRadius:
+                                                  BorderRadius.circular(6),
+                                            ),
+                                            child: Text(
+                                              effort,
+                                              style: textTheme.labelSmall,
+                                            ),
+                                          ),
+                                        );
+                                      }
+                                      return const SizedBox.shrink();
+                                    }(),
                                   ],
                                 ),
                                 const SizedBox(height: 6),
@@ -406,12 +615,13 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
                                           border: OutlineInputBorder(),
                                         ),
                                         onChanged: (v) {
-                                          final list = List<
-                                              DelegationModelRule>.of(
-                                            _draft.models,
+                                          final list =
+                                              List<DelegationModelRule>.of(
+                                                _draft.models,
+                                              );
+                                          list[index] = rule.copyWith(
+                                            roleHint: v,
                                           );
-                                          list[index] =
-                                              rule.copyWith(roleHint: v);
                                           _draft = _draft.copyWith(
                                             models: list,
                                           );
@@ -424,10 +634,10 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
                                           ? null
                                           : (v) {
                                               if (v == null) return;
-                                              final list = List<
-                                                  DelegationModelRule>.of(
-                                                _draft.models,
-                                              );
+                                              final list =
+                                                  List<DelegationModelRule>.of(
+                                                    _draft.models,
+                                                  );
                                               list[index] = rule.copyWith(
                                                 maxConcurrent: v,
                                               );
@@ -445,6 +655,47 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
                                           ),
                                       ],
                                     ),
+                                  ],
+                                ),
+                                const SizedBox(height: 6),
+                                Wrap(
+                                  spacing: 6,
+                                  runSpacing: 4,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  children: [
+                                    Text(
+                                      'Wave:',
+                                      style: textTheme.labelSmall?.copyWith(
+                                        color: scheme.onSurfaceVariant,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                    for (final tier in const [
+                                      ('small', 'Dễ (small)'),
+                                      ('medium', 'Vừa (medium)'),
+                                      ('large', 'Khó (large)'),
+                                    ])
+                                      FilterChip(
+                                        key: ValueKey(
+                                          'delegation-wave-${rule.model}-${tier.$1}',
+                                        ),
+                                        label: Text(
+                                          tier.$2,
+                                          style: textTheme.labelSmall,
+                                        ),
+                                        visualDensity: VisualDensity.compact,
+                                        materialTapTargetSize:
+                                            MaterialTapTargetSize.shrinkWrap,
+                                        selected: rule.complexities.contains(
+                                          tier.$1,
+                                        ),
+                                        onSelected: _saving
+                                            ? null
+                                            : (_) => _toggleModelComplexity(
+                                                index,
+                                                tier.$1,
+                                              ),
+                                      ),
                                   ],
                                 ),
                               ],
@@ -551,9 +802,8 @@ class _Card extends StatelessWidget {
                 Expanded(
                   child: Text(
                     title,
-                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.w700,
-                        ),
+                    style: Theme.of(context).textTheme.titleMedium
+                        ?.copyWith(fontWeight: FontWeight.w700),
                   ),
                 ),
                 ?trailing,
@@ -570,6 +820,8 @@ class _Card extends StatelessWidget {
 
 class _StepperRow extends StatelessWidget {
   const _StepperRow({
+    super.key,
+    this.keyPrefix,
     required this.label,
     required this.helper,
     required this.value,
@@ -579,6 +831,7 @@ class _StepperRow extends StatelessWidget {
     required this.onChanged,
   });
 
+  final String? keyPrefix;
   final String label;
   final String helper;
   final int value;
@@ -591,6 +844,7 @@ class _StepperRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final textTheme = Theme.of(context).textTheme;
     final scheme = context.scheme;
+    final prefix = keyPrefix;
     return Row(
       children: [
         Expanded(
@@ -614,6 +868,7 @@ class _StepperRow extends StatelessWidget {
           ),
         ),
         IconButton.outlined(
+          key: prefix == null ? null : Key('$prefix-dec'),
           onPressed: enabled && value > min ? () => onChanged(value - 1) : null,
           icon: const Icon(Icons.remove_rounded, size: 18),
         ),
@@ -621,11 +876,13 @@ class _StepperRow extends StatelessWidget {
           width: 40,
           child: Text(
             '$value',
+            key: prefix == null ? null : Key('$prefix-value'),
             textAlign: TextAlign.center,
             style: textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
           ),
         ),
         IconButton.outlined(
+          key: prefix == null ? null : Key('$prefix-inc'),
           onPressed: enabled && value < max ? () => onChanged(value + 1) : null,
           icon: const Icon(Icons.add_rounded, size: 18),
         ),
@@ -665,9 +922,7 @@ class _Banner extends StatelessWidget {
           Expanded(
             child: Text(
               text,
-              style: Theme.of(context)
-                  .textTheme
-                  .bodyMedium
+              style: Theme.of(context).textTheme.bodyMedium
                   ?.copyWith(color: textColor),
             ),
           ),

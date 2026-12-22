@@ -9,7 +9,7 @@ mod login;
 mod rpc;
 pub mod socket;
 
-pub use login::cli_auth_status;
+pub use login::{cli_auth_status, refresh_cli_auth_status_if_stale};
 
 /// Link đăng nhập đang chờ (kênh điều khiển, hoặc terminal dự phòng)
 pub fn pending_url() -> Option<String> {
@@ -180,7 +180,7 @@ pub fn logout() -> Result<AuthView, String> {
 fn logout_inner() -> Result<AuthView, String> {
     login_cancel();
     login::cli_logout()?;
-    let info = login::cli_auth_status().unwrap_or_default();
+    let info = login::cli_auth_status_fresh().unwrap_or_default();
     if info.logged_in {
         return Err("Claude CLI vẫn báo đang đăng nhập sau khi đăng xuất".to_string());
     }
@@ -213,7 +213,7 @@ pub fn begin_login() -> Result<AuthView, String> {
 }
 
 fn begin_login_inner() -> Result<AuthView, String> {
-    if let Ok(info) = login::cli_auth_status() {
+    if let Ok(info) = login::cli_auth_status_fresh() {
         if info.logged_in {
             return Err(
                 "Claude CLI đang đăng nhập. Hãy đăng xuất trước khi đăng nhập lại.".to_string(),

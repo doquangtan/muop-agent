@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Giao diện — Mướp Agents</title>
+  <meta name="description" content="Ảnh chụp giao diện Mướp Agents trên Linux Desktop: chat, chọn model, SSH, Docker và chia sẻ lịch sử.">
+  <meta property="og:title" content="Giao diện — Mướp Agents">
+  <meta property="og:description" content="Ảnh chụp giao diện Mướp Agents trên Linux Desktop: chat, chọn model, SSH, Docker và chia sẻ lịch sử.">
+  <meta property="og:image" content="assets/img/dashboard.png">
+  <link rel="icon" type="image/png" href="assets/img/favicon.png">
+  <link rel="stylesheet" href="assets/css/style.css?v=6">
+</head>
+<body>
+
+<header class="site-header">
+  <nav class="wrap nav">
+    <a class="brand" href="index.html">
+      <img class="brand-logo" src="assets/img/logo-96.png" alt="" width="36" height="36">
+      <span>Mướp Agents</span>
+    </a>
+    <button class="nav-toggle" id="navToggle" aria-label="Mở menu">☰</button>
+    <div class="nav-links" id="navLinks">
+      <a href="tinh-nang.html">Tính năng</a>
+      <a href="index.html#pm-mode">PM Mode</a>
+      <a href="dich-vu-proxy.html">Dịch vụ proxy</a>
+      <a href="tai-ve.html">Tải về</a>
+      <a href="cai-dat.html">Cài đặt</a>
+      <a href="https://github.com/doquangtan/muop-agent" target="_blank" rel="noopener noreferrer">GitHub</a>
+      <a href="api.html" class="btn btn-ghost btn-small">Tài liệu API</a>
+    </div>
+  </nav>
+</header>
+
+<main>
+
+<!-- ============ ẢNH ============ -->
+<section class="section" id="anh">
+  <div class="wrap">
+    <div class="section-head">
+      <span class="eyebrow">Giao diện</span>
+      <h2>Xem trước ứng dụng</h2>
+      <p class="lead">Ảnh chụp từ bản Linux Desktop. Bấm vào ảnh để xem lớn hơn.</p>
+    </div>
+
+    <div class="gallery">
+      <figure class="shot wide">
+        <button type="button" data-zoom="assets/img/dashboard.png" aria-label="Phóng to ảnh chat">
+          <img src="assets/img/dashboard.png" alt="Khung chat với agent, cây thư mục project bên cạnh" loading="lazy" width="1568" height="961">
+        </button>
+        <figcaption><b>Chat và cây project.</b> Mỗi lượt là một thẻ phản hồi; các tool action gom lại thành một hàng nút. Thanh dưới cùng hiện model, mức suy luận, context đã dùng và quota.</figcaption>
+      </figure>
+
+      <figure class="shot">
+        <button type="button" data-zoom="assets/img/model-picker.png" aria-label="Phóng to ảnh chọn model">
+          <img src="assets/img/model-picker.png" alt="Menu chọn model gom theo Claude Code CLI và Antigravity" loading="lazy" width="1568" height="961">
+        </button>
+        <figcaption><b>Chọn model.</b> Danh sách model Claude lấy trực tiếp từ tài khoản đã đăng nhập; model agy lấy từ CLI.</figcaption>
+      </figure>
+
+      <figure class="shot">
+        <button type="button" data-zoom="assets/img/ssh.png" aria-label="Phóng to ảnh danh sách máy SSH">
+          <img src="assets/img/ssh.png" alt="Danh sách máy SSH đã lưu, có máy này và các máy từ xa" loading="lazy" width="1568" height="961">
+        </button>
+        <figcaption><b>Máy SSH.</b> Lưu máy bằng mật khẩu hoặc key. "Máy này" luôn có sẵn và mở shell trực tiếp.</figcaption>
+      </figure>
+
+      <figure class="shot">
+        <button type="button" data-zoom="assets/img/docker.png" aria-label="Phóng to ảnh quản lý Docker">
+          <img src="assets/img/docker.png" alt="Danh sách container Docker nhóm theo project compose" loading="lazy" width="1568" height="961">
+        </button>
+        <figcaption><b>Docker.</b> Container nhóm theo project compose, có nút xem log, khởi động lại và dừng.</figcaption>
+      </figure>
+
+      <figure class="shot">
+        <button type="button" data-zoom="assets/img/share-dialog.png" aria-label="Phóng to ảnh hộp thoại chia sẻ lịch sử">
+          <img src="assets/img/share-dialog.png" alt="Hộp thoại Chia sẻ lịch sử: chọn conversation đích, model và mức suy luận" loading="lazy" width="606" height="442">
+        </button>
+        <figcaption><b>Chia sẻ lịch sử.</b> Gửi một đoạn chat sang conversation khác; chọn conversation đích, model và mức suy luận trước khi gửi.</figcaption>
+      </figure>
+
+      <figure class="shot wide">
+        <button type="button" data-zoom="assets/img/screen.png" aria-label="Phóng to ảnh màn hình máy chủ">
+          <img src="assets/img/screen.png" alt="Màn hình máy chủ được phát trực tiếp trong app" loading="lazy" width="1568" height="961">
+        </button>
+        <figcaption><b>Màn hình máy chủ.</b> Khung hình được gửi trực tiếp tới app và bản web (khung JPEG, không cần player riêng).</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="wrap footer-grid">
+    <div>
+      <p class="foot-brand"><img src="assets/img/logo-96.png" alt="" width="28" height="28"><strong style="color:var(--text)">Mướp Agents</strong> · phiên bản ứng dụng 1.1.18 · server 1.0.0</p>
+      <p>Giao diện Flutter, server Rust. Dữ liệu đọc từ máy của bạn; không có dịch vụ đám mây trung gian.</p>
+    </div>
+    <div class="footer-links">
+      <a href="index.html">Trang chủ</a>
+      <a href="tinh-nang.html">Tính năng</a>
+      <a href="dich-vu-proxy.html">Dịch vụ proxy</a>
+      <a href="tai-ve.html">Tải về</a>
+      <a href="cai-dat.html">Cài đặt</a>
+      <a href="tu-xa.html">Dùng qua internet</a>
+      <a href="zalo-bot.html">Zalo Bot</a>
+      <a href="telegram-bot.html">Telegram Bot</a>
+      <a href="ung-ho.html">Ủng hộ</a>
+      <a href="api.html">Tài liệu API</a>
+      <a href="chinh-sach-bao-mat.html">Chính sách bảo mật</a>
+      <a href="https://github.com/doquangtan/muop-agent" target="_blank" rel="noopener noreferrer">GitHub</a>
+    </div>
+  </div>
+</footer>
+
+<div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Ảnh phóng to">
+  <button type="button" id="lightboxClose" aria-label="Đóng">✕</button>
+  <img id="lightboxImg" alt="">
+</div>
+
+<script src="assets/js/main.js?v=3"></script>
+</body>
+</html>

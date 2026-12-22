@@ -36,6 +36,11 @@ pub(super) fn apply_live_status_at(
         .unwrap_or(false);
     let unfinished = session.status == UNFINISHED_STATUS;
     let muop_driven = muop_conversations.contains(&session.id);
+    // Lượt đã trình kế hoạch (ExitPlanMode) hoặc xin quyền và đang chờ người dùng: stream đã dừng nhưng
+    // tiến trình còn sống và yêu cầu duyệt vẫn được giữ trên stream. Đây không phải gián đoạn.
+    let awaiting_approval = active_streams
+        .get(&session.id)
+        .is_some_and(|s| s.permission_request.is_some());
 
     if running {
         session.status = "running".to_string();
@@ -44,7 +49,7 @@ pub(super) fn apply_live_status_at(
         session.interrupted_reason = None;
     } else {
         if unfinished {
-            if muop_driven {
+            if muop_driven && !awaiting_approval {
                 session.status = "interrupted".to_string();
                 session.current_phase = "interrupted".to_string();
                 session.is_interrupted = true;
@@ -160,6 +165,37 @@ mod unfinished_turn_tests {
         let out = apply_live_status_at(s, &HashMap::new(), &muop_set(&["local_output"]));
         assert_eq!(out.status, "completed");
         assert!(!out.is_interrupted);
+    }
+
+    #[test]
+    fn turn_awaiting_plan_approval_is_not_interrupted() {
+        // Stream đã dừng nhưng còn yêu cầu duyệt kế hoạch: lượt không được gắn interrupted
+        let s = parse("awaiting_plan", &[USER, WAIT_TOOL]);
+        let mut streams = live_stream("awaiting_plan");
+        let st = streams.get_mut("awaiting_plan").unwrap();
+        st.is_running = false;
+        st.active_step_type = "done".to_string();
+        st.permission_request = Some(crate::models::PermissionRequest {
+            request_id: "req-plan".to_string(),
+            tool_name: "ExitPlanMode".to_string(),
+            input: serde_json::json!({"plan": "# Kế hoạch"}),
+            created_at: String::new(),
+        });
+        let out = apply_live_status_at(s, &streams, &muop_set(&["awaiting_plan"]));
+        assert_eq!(out.status, "completed");
+        assert!(!out.is_interrupted);
+        assert!(out.interrupted_reason.is_none());
+    }
+
+    #[test]
+    fn turn_without_approval_request_still_interrupted_after_stream_stops() {
+        // Không có yêu cầu duyệt nào: stream dừng mà lượt chưa xong vẫn là gián đoạn (hành vi cũ)
+        let s = parse("stopped_no_approval", &[USER, WAIT_TOOL]);
+        let mut streams = live_stream("stopped_no_approval");
+        streams.get_mut("stopped_no_approval").unwrap().is_running = false;
+        let out = apply_live_status_at(s, &streams, &muop_set(&["stopped_no_approval"]));
+        assert_eq!(out.status, "interrupted");
+        assert!(out.is_interrupted);
     }
 
     #[test]
