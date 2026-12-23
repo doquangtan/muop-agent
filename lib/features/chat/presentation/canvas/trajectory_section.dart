@@ -5,12 +5,16 @@ part of '../chat_canvas_view.dart';
 class _TurnActionsSection extends StatefulWidget {
   const _TurnActionsSection({
     required this.actions,
+    required this.baseUrl,
+    required this.isPeer,
     required this.initiallyExpanded,
     required this.onTapStep,
     required this.onDownloadFile,
   });
 
   final List<TurnAction> actions;
+  final String baseUrl;
+  final bool isPeer;
   final bool initiallyExpanded;
   final ValueChanged<AgentStep> onTapStep;
   final ValueChanged<String> onDownloadFile;
@@ -116,11 +120,24 @@ class _TurnActionsSectionState extends State<_TurnActionsSection> {
   ) {
     switch (action.kind) {
       case TurnActionKind.tool:
-        return _buildToolActionRow(
-          context,
-          action.toolCall!,
-          colorScheme,
-          textTheme,
+        final call = action.toolCall!;
+        final row = _buildToolActionRow(context, call, colorScheme, textTheme);
+        final urls = action.step.imageUrls.isNotEmpty
+            ? action.step.imageUrls
+            : <String>[?_toolImageUrl(call)];
+        if (urls.isEmpty) return row;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            row,
+            const SizedBox(height: 6),
+            ChatImageThumbs(
+              urls: urls,
+              baseUrl: widget.baseUrl,
+              isPeer: widget.isPeer,
+              alignEnd: false,
+            ),
+          ],
         );
       case TurnActionKind.thinking:
         return Text(

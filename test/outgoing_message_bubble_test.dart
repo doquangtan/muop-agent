@@ -142,6 +142,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.textContaining('Chưa gửi được: bị từ chối'), findsOneWidget);
       expect(find.text('2 ảnh đính kèm'), findsOneWidget);
+      expect(find.byType(Image), findsNWidgets(2));
       expect(find.text('Đang gửi…'), findsNothing);
 
       await tester.tap(find.byKey(const Key('outgoing-retry')));

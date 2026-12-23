@@ -13,6 +13,9 @@
 //! - Trả lời: `response_item` role=assistant. `event_msg.agent_message` trùng với nó nên bị bỏ.
 //! - Kết quả tool: `*_output` được gắn vào bước gọi tool theo `call_id` (giữ tối đa `MAX_TOOL_RESULTS`).
 
+mod images;
+pub use images::read_image;
+
 use crate::models::{
     AgentStep, ChatTurnStreamState, CommandExecutionRecord, ConversationSession, FileTouchRecord,
     SessionStepsPageResponse, ToolCallInfo,
@@ -36,7 +39,7 @@ pub const TAIL_STEPS: usize = 150;
 
 const KIND: &str = "codex";
 /// Phiên bản cách dựng chỉ mục. Khác hằng số này thì chỉ mục cũ được dựng lại từ đầu.
-const INDEX_VERSION: u32 = 4;
+const INDEX_VERSION: u32 = 5;
 /// Số kết quả tool giữ trong trạng thái (đủ cho các lượt gần nhất)
 const MAX_TOOL_RESULTS: usize = 150;
 const TITLE_CHARS: usize = 80;
@@ -242,6 +245,7 @@ pub struct CodexState {
     interrupted_reason: String,
     /// Kết quả tool gần nhất: (call_id, tóm tắt)
     tool_results: Vec<(String, String)>,
+    images: images::Index,
     files: Vec<FileTouchRecord>,
     commands: Vec<CommandExecutionRecord>,
     /// Chỉ số bước AI gần nhất để gắn delta token từ `event_msg.token_count`
@@ -305,6 +309,12 @@ fn index_reader<R: BufRead>(st: &mut CodexState, mut reader: R, base: u64) -> Ve
         let Ok(v) = serde_json::from_slice::<Value>(text) else {
             continue;
         };
+        st.images
+            .record(&v, offset, text.len(), st.steps_count, &st.cwd);
+        // ImageView con đã được gắn vào action exec, không tạo thêm action trùng.
+        if st.images.nested_view(&v) {
+            continue;
+        }
         if let Some(step) = build_step(&v, st.steps_count, &st.model, &st.cwd) {
             rows.push((
                 st.steps_count as i64,
@@ -455,8 +465,8 @@ fn apply_event(st: &mut CodexState, p: &Value, ptype: &str) {
 fn user_message_of(p: &Value, ptype: &str) -> Option<(String, usize)> {
     match ptype {
         "user_message" => Some((
-            str_field(p, "message")?.to_string(),
-            array_len(p, "images") + array_len(p, "local_images"),
+            str_field(p, "message").unwrap_or_default().to_string(),
+            images::user_blocks(p).count(),
         )),
         "item_completed" => {
             let item = p.get("item")?;
@@ -464,20 +474,12 @@ fn user_message_of(p: &Value, ptype: &str) -> Option<(String, usize)> {
                 return None;
             }
             let blocks = item.get("content")?.as_array()?;
-            let mut text = Vec::new();
-            let mut images = 0;
-            for b in blocks {
-                match str_field(b, "type") {
-                    Some("text") => {
-                        if let Some(t) = str_field(b, "text") {
-                            text.push(t);
-                        }
-                    }
-                    Some(_) => images += 1,
-                    None => {}
-                }
-            }
-            Some((text.join("\n"), images))
+            let text = blocks
+                .iter()
+                .filter(|b| b["type"] == "text")
+                .filter_map(|b| str_field(b, "text"))
+                .collect::<Vec<_>>();
+            Some((text.join("\n"), images::user_blocks(p).count()))
         }
         _ => None,
     }
@@ -519,6 +521,29 @@ fn build_step(v: &Value, idx: usize, model: &str, cwd: &str) -> Option<AgentStep
     let p = v.get("payload")?;
     let ptype = str_field(p, "type").unwrap_or("");
     match (kind, ptype) {
+        ("event_msg", "item_completed") if p["item"]["type"] == "ImageView" => {
+            let path = images::local_path(str_field(&p["item"], "path")?, cwd)?;
+            let call = ToolCallInfo {
+                name: "view_image".to_string(),
+                summary_label: format!("Xem ảnh {}", file_name_of(&path)),
+                target_path: Some(path),
+                args: HashMap::new(),
+                repo_tag: String::new(),
+                tool_use_id: str_field(&p["item"], "id").unwrap_or_default().to_owned(),
+                result_brief: String::new(),
+            };
+            Some(make_step(
+                idx,
+                "PLANNER_RESPONSE",
+                "MODEL",
+                "Coordinator",
+                ts,
+                String::new(),
+                String::new(),
+                vec![call],
+                model,
+            ))
+        }
         ("event_msg", "user_message" | "item_completed") => {
             let (message, images) = user_message_of(p, ptype)?;
             let text = crate::chat::attachments::strip_bridge_context(&message);
@@ -537,6 +562,11 @@ fn build_step(v: &Value, idx: usize, model: &str, cwd: &str) -> Option<AgentStep
                 "",
             );
             step.image_count = images;
+            step.image_urls = images::user_blocks(p)
+                .filter_map(images::source)
+                .filter_map(|raw| images::local_path(raw, cwd))
+                .map(|path| crate::chat::attachments::agy_attachment_url(&path))
+                .collect();
             Some(step)
         }
         ("event_msg", "turn_aborted") => {
@@ -670,10 +700,6 @@ fn text_items(v: Option<&Value>) -> String {
         Some(Value::String(s)) => s.clone(),
         _ => String::new(),
     }
-}
-
-fn array_len(v: &Value, key: &str) -> usize {
-    v.get(key).and_then(Value::as_array).map_or(0, Vec::len)
 }
 
 fn short(text: &str, max: usize) -> String {
@@ -817,10 +843,17 @@ fn tool_call_of(ptype: &str, p: &Value, cwd: &str) -> Option<ToolCallInfo> {
         let input = args.get("input").and_then(Value::as_str).unwrap_or("");
         parse_patch(input, cwd).first().map(|f| f.path.clone())
     } else {
-        ["file_path", "notebook_path", "path"]
-            .iter()
-            .find_map(|k| args.get(*k).and_then(Value::as_str))
-            .map(String::from)
+        [
+            "file_path",
+            "notebook_path",
+            "path",
+            "image_path",
+            "image_url",
+        ]
+        .iter()
+        .find_map(|k| args.get(*k).and_then(Value::as_str))
+        .filter(|raw| !raw.starts_with("data:"))
+        .map(|raw| images::local_path(raw, cwd).unwrap_or_else(|| raw.to_owned()))
     };
     let summary_label = if name == "apply_patch" {
         let files = parse_patch(args.get("input").and_then(Value::as_str).unwrap_or(""), cwd);
@@ -1207,6 +1240,7 @@ fn steps_for_rows(
         let Some(mut step) = build_step(&v, *idx as usize, model, &st.cwd) else {
             continue;
         };
+        st.images.attach(&mut step, &st.session_id);
         step.model_effort.clone_from(effort);
         if let Some(&(inp, out, cache)) = st.step_tokens.get(&step.step_index) {
             step.input_tokens = inp;

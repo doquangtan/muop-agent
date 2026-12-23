@@ -189,9 +189,10 @@ Body: `{ "conversationId": "..." }`. Dừng lượt đang chạy của conversat
 
 ### `GET /api/chat/attachment`
 
-Tải ảnh đính kèm trong lịch sử, hai cách:
+Dùng URL tương đối trong `steps[].imageUrls` để tải ảnh tin người dùng hoặc ảnh từ kết quả công cụ.
 
-- agy: `?path=<file>`, chỉ đọc trong thư mục uploads.
+- `?path=<file>` đọc ảnh PNG, JPEG hoặc WebP trên máy chủ.
+- `?cid=<sessionId>&codex=<key>&i=<n>` đọc ảnh nhúng trong lịch sử Codex theo khóa và chỉ số máy chủ cung cấp.
 - Claude: `?cid=<sessionId>&uuid=<uuid dòng user>&i=<n>`, server đọc lại block base64 từ transcript.
 
 Trả nội dung ảnh. Lỗi trả JSON `{ "ok": false, "error" }` với 404 hoặc 500.
@@ -853,7 +854,7 @@ Server máy B kết nối tới server máy A để gửi lệnh tới agent đa
 | `POST /api/bridge/peer` | `{ "url": "http://IP:8787" }` (rỗng để ngắt) | Trạng thái mới. Chỉ nhận `http://`. |
 | `POST /api/bridge/send` | Như `POST /api/chat/send` của A (`prompt`, `conversationId`, `projectPath`, `model`, `images`) | Ack của A (`ChatSendResponse`). Tự gắn `remoteProject` (xem mục 19.2); A mount `projectPath` của B về A và chạy agent trên đó. |
 | `POST /api/bridge/continue` | `{ "conversationId", "prompt", "projectPath", "model", "agentName", "images" }` | Gọi model trên máy A tiếp tục thực thi conversation đang có trên B: lần đầu tự chèn ngữ cảnh tóm tắt (và link `/api/session/share`), các lượt sau nối tiếp conversation liên kết trên A; phản hồi giữ `conversationId` là id cục bộ của B. |
-| `GET /api/bridge/attachment` | Query như `/api/chat/attachment` (`path` hoặc `cid`, `uuid`, `i`) | Proxy ảnh đính kèm của lượt chạy trên máy A. |
+| `GET /api/bridge/attachment` | Query như `/api/chat/attachment` (hỗ trợ ảnh Codex và Claude) | Proxy ảnh đính kèm của lượt chạy trên máy A. |
 | `POST /api/bridge/stop` | `{ "conversationId" }` | Ack của A (`chat:stop`). |
 | `POST /api/bridge/respond` | Như `POST /api/claude/respond` của A | Proxy phản hồi của A. |
 | `GET /api/bridge/meta` | | Proxy `GET /api/meta` của A: `availableModels`, `modelLabels`, `hostname`. Lỗi kết nối: 502. |

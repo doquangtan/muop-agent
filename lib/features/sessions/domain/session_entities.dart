@@ -174,7 +174,7 @@ class AgentStep {
   /// Provider đã trả lời (`claude-cli`, `agy`, `codex`, `codex-cli`, `peer:...`), rỗng nếu không rõ
   final String provider;
 
-  /// Số ảnh đính kèm trong tin nhắn của người dùng (chỉ có với `USER_INPUT`)
+  /// Số ảnh đính kèm trong tin người dùng hoặc kết quả công cụ
   final int imageCount;
 
   /// Đường dẫn tương đối tới từng ảnh đính kèm (vd. `/api/chat/attachment?...`)

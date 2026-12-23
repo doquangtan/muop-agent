@@ -198,8 +198,10 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
                               const SizedBox(height: 4),
                             ],
                             if (userStep.imageUrls.isNotEmpty) ...[
-                              _ChatImageThumbs(
+                              ChatImageThumbs(
+                                key: ValueKey('user_images_$turnIndex'),
                                 urls: userStep.imageUrls,
+                                isPeer: widget.isPeerSession,
                                 baseUrl: widget.serverBaseUrl,
                               ),
                               const SizedBox(height: 8),
@@ -895,9 +897,10 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
       children: [
         // Ảnh agent tạo trong lượt (ví dụ ảnh chụp màn hình) hiện ở đầu thẻ, như ảnh người dùng gửi
         if (turn.responseImageUrls.isNotEmpty) ...[
-          _ChatImageThumbs(
+          ChatImageThumbs(
             key: ValueKey('ai_images_${turn.turnIndex}'),
             urls: turn.responseImageUrls,
+            isPeer: widget.isPeerSession,
             baseUrl: widget.serverBaseUrl,
             alignEnd: false,
           ),
@@ -1219,74 +1222,6 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
       color: Theme.of(context).colorScheme.onSurfaceVariant,
       icon: const Icon(Icons.ios_share_rounded),
       onPressed: () => onShare(stepIndex),
-    );
-  }
-}
-
-/// Ảnh đính kèm của một tin nhắn người dùng trong lịch sử. Bấm vào một ảnh để xem lớn.
-/// Ảnh đính kèm dạng ô vuông, bấm để xem lớn. Dùng cho ảnh người dùng gửi (căn phải)
-/// và ảnh agent tạo trong lượt phản hồi (căn trái, [alignEnd] = false).
-class _ChatImageThumbs extends StatelessWidget {
-  const _ChatImageThumbs({
-    super.key,
-    required this.urls,
-    required this.baseUrl,
-    this.alignEnd = true,
-  });
-
-  final List<String> urls;
-  final String baseUrl;
-  final bool alignEnd;
-
-  static const double _size = 120;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = context.scheme;
-    return Wrap(
-      alignment: alignEnd ? WrapAlignment.end : WrapAlignment.start,
-      spacing: 6,
-      runSpacing: 6,
-      children: [
-        for (final url in urls)
-          GestureDetector(
-            onTap: () => _showFullImage(context, url),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(10),
-              child: AuthenticatedNetworkImage(
-                url: '$baseUrl$url',
-                width: _size,
-                height: _size,
-                fit: BoxFit.cover,
-                cacheWidth: 240,
-                errorBuilder: (context, error) => Container(
-                  width: _size,
-                  height: _size,
-                  alignment: Alignment.center,
-                  color: scheme.surfaceContainerHighest,
-                  child: Icon(
-                    Icons.broken_image_outlined,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                ),
-              ),
-            ),
-          ),
-      ],
-    );
-  }
-
-  void _showFullImage(BuildContext context, String url) {
-    showDialog<void>(
-      context: context,
-      builder: (dialogContext) => Dialog(
-        child: InteractiveViewer(
-          child: AuthenticatedNetworkImage(
-            url: '$baseUrl$url',
-            fit: BoxFit.contain,
-          ),
-        ),
-      ),
     );
   }
 }

@@ -77,6 +77,8 @@ extension _CanvasExtDialogs on _ChatCanvasViewState {
                     padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
                     child: _TurnActionsSection(
                       actions: turn.actions,
+                      baseUrl: widget.serverBaseUrl,
+                      isPeer: widget.isPeerSession,
                       initiallyExpanded: true,
                       onTapStep: (step) => _showStepDetailModal(context, step),
                       onDownloadFile: widget.onDownloadFile,

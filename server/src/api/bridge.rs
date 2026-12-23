@@ -104,7 +104,7 @@ pub async fn handle_continue(
 /// Proxy ảnh đính kèm của lượt chạy trên máy A (`GET /api/chat/attachment` của máy A)
 pub async fn handle_peer_attachment(Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
     let mut query_parts: Vec<String> = Vec::new();
-    for key in ["path", "cid", "uuid", "i"] {
+    for key in ["path", "cid", "uuid", "codex", "i"] {
         if let Some(val) = q.get(key) {
             query_parts.push(format!(
                 "{key}={}",

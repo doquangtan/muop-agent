@@ -16,8 +16,9 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::Duration;
 
-/// Ảnh đính kèm của một bước người dùng, dùng để hiển thị trong bong bóng chat.
-/// - `?path=<file>`: ảnh agy đã lưu trong thư mục uploads (chỉ đọc trong thư mục đó)
+/// Ảnh của tin người dùng hoặc kết quả công cụ trong lịch sử chat.
+/// - `?path=<file>`: ảnh đã lưu trên máy chủ
+/// - `?cid=<session>&codex=<khóa>&i=<n>`: ảnh trong rollout Codex
 /// - `?cid=<session>&uuid=<dòng user>&i=<n>`: ảnh base64 trong transcript Claude
 pub async fn handle_chat_attachment(Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
     let result = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String), String> {
@@ -32,13 +33,17 @@ pub async fn handle_chat_attachment(Query(q): Query<HashMap<String, String>>) ->
                 && s.chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         };
-        if !valid(cid) || !valid(uuid) {
+        if !valid(cid) || (!q.contains_key("codex") && !valid(uuid)) {
             return Err("thiếu hoặc sai conversation/uuid".to_string());
         }
         let index: usize = q
             .get("i")
             .and_then(|i| i.parse().ok())
             .ok_or_else(|| "thiếu chỉ số ảnh".to_string())?;
+        if let Some(key) = q.get("codex") {
+            return crate::scanner::codex_rollout::read_image(cid, key, index)
+                .ok_or_else(|| "Không tìm thấy ảnh Codex".to_string());
+        }
         let file = crate::claude::code::find_session_file(cid)
             .ok_or_else(|| "không tìm thấy conversation".to_string())?;
         crate::chat::attachments::read_transcript_image(&file, uuid, index)

@@ -311,7 +311,8 @@ class OpenApiFallbackSpec {
       'Tải ảnh đính kèm trong lịch sử chat',
       params: [
         ('path', 'query', false, 'string', 'Đường dẫn ảnh upload (agy)'),
-        ('cid', 'query', false, 'string', 'Session ID (Claude)'),
+        ('cid', 'query', false, 'string', 'Session ID (Claude hoặc Codex)'),
+        ('codex', 'query', false, 'string', 'Khóa ảnh trong rollout Codex'),
         ('uuid', 'query', false, 'string', 'UUID bước user (Claude)'),
         ('i', 'query', false, 'integer', 'Chỉ số ảnh'),
       ],
@@ -1368,7 +1369,13 @@ class OpenApiFallbackSpec {
       'Bridge',
       'bridgeAttachment',
       'Proxy ảnh đính kèm của máy A',
-      params: [('path', 'query', false, 'string', 'Đường dẫn ảnh')],
+      params: [
+        ('path', 'query', false, 'string', 'Đường dẫn ảnh'),
+        ('cid', 'query', false, 'string', 'Session ID (Claude hoặc Codex)'),
+        ('uuid', 'query', false, 'string', 'UUID bước user (Claude)'),
+        ('codex', 'query', false, 'string', 'Khóa ảnh trong rollout Codex'),
+        ('i', 'query', false, 'integer', 'Chỉ số ảnh'),
+      ],
       binaryResp: true,
     );
     addOp(

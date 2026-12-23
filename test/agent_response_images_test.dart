@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
+import 'package:muop_agent/core/widgets/authenticated_network_image.dart';
 import 'package:muop_agent/features/chat/presentation/chat_canvas_view.dart';
 import 'package:muop_agent/features/projects/domain/project_entities.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
@@ -61,8 +62,13 @@ ConversationSession _session(List<AgentStep> steps) {
   );
 }
 
-Future<void> _pump(WidgetTester tester, ConversationSession session) async {
-  tester.view.physicalSize = const Size(1400, 1000);
+Future<void> _pump(
+  WidgetTester tester,
+  ConversationSession session, {
+  Size size = const Size(1400, 1000),
+  bool peer = false,
+}) async {
+  tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1.0;
   addTearDown(tester.view.reset);
   await tester.pumpWidget(
@@ -74,6 +80,7 @@ Future<void> _pump(WidgetTester tester, ConversationSession session) async {
       home: Scaffold(
         body: ChatCanvasView(
           session: session,
+          isPeerSession: peer,
           projects: const <ProjectWorkspace>[],
           selectedProject: null,
           availableAgents: const ['Coordinator'],
@@ -103,7 +110,101 @@ Future<void> _pump(WidgetTester tester, ConversationSession session) async {
   await tester.pump(const Duration(milliseconds: 300));
 }
 
+Iterable<String> _urls(WidgetTester tester, String key) => tester
+    .widgetList<AuthenticatedNetworkImage>(
+      find.descendant(
+        of: find.byKey(ValueKey(key)),
+        matching: find.byType(AuthenticatedNetworkImage),
+      ),
+    )
+    .map((widget) => widget.url);
+
 void main() {
+  testWidgets('Codex trên mobile chuyển URL qua bridge đúng một lần', (
+    tester,
+  ) async {
+    const user = '/api/chat/attachment?cid=c&codex=user-0&i=0';
+    const shot = '/api/bridge/attachment?cid=c&codex=tool-c1&i=0';
+    await _pump(
+      tester,
+      _session([
+        _step(
+          index: 0,
+          type: 'USER_INPUT',
+          content: 'Xem ảnh',
+        ).copyWith(imageUrls: [user], imageCount: 1),
+        _step(
+          index: 1,
+          type: 'PLANNER_RESPONSE',
+          content: _answer,
+          toolCalls: [_tool('exec', null)],
+        ).copyWith(imageUrls: [shot], imageCount: 1),
+      ]).copyWith(source: 'codex'),
+      size: const Size(360, 844),
+      peer: true,
+    );
+    expect(_urls(tester, 'user_images_0'), [
+      '/api/bridge/attachment?cid=c&codex=user-0&i=0',
+    ]);
+    expect(_urls(tester, 'ai_images_0'), [shot]);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Codex tách ảnh người gửi và các ảnh của cùng một Action', (
+    tester,
+  ) async {
+    const user = '/api/chat/attachment?cid=c&codex=user-0&i=0';
+    const shots = [
+      '/api/chat/attachment?cid=c&codex=tool-c1&i=0',
+      '/api/chat/attachment?cid=c&codex=tool-c1&i=1',
+    ];
+    await _pump(
+      tester,
+      _session([
+        _step(
+          index: 0,
+          type: 'USER_INPUT',
+          content: '',
+        ).copyWith(imageUrls: [user], imageCount: 1),
+        _step(
+          index: 1,
+          type: 'PLANNER_RESPONSE',
+          content: '',
+          toolCalls: [_tool('exec', '/tmp/old.png')],
+        ).copyWith(imageUrls: shots, imageCount: 2),
+        _step(index: 2, type: 'PLANNER_RESPONSE', content: _answer),
+      ]).copyWith(source: 'codex'),
+    );
+    expect(_urls(tester, 'user_images_0'), [user]);
+    expect(_urls(tester, 'ai_images_0'), shots);
+    await tester.tap(find.textContaining(RegExp(r'^\d+ actions?$')).first);
+    await tester.pumpAndSettle();
+    expect(_urls(tester, 'turn-action-1-tool-exec'), shots);
+    await tester.tap(find.byType(AuthenticatedNetworkImage).last);
+    await tester.pumpAndSettle();
+    expect(find.byType(InteractiveViewer), findsOneWidget);
+  });
+
+  testWidgets('Codex chuyển file URI trong Actions thành URL tải ảnh', (
+    tester,
+  ) async {
+    await _pump(
+      tester,
+      _session([
+        _step(index: 0, type: 'USER_INPUT', content: 'Kiểm tra'),
+        _step(
+          index: 1,
+          type: 'PLANNER_RESPONSE',
+          content: _answer,
+          toolCalls: [_tool('view_image', 'file:///tmp/file%201.png')],
+        ),
+      ]).copyWith(source: 'codex'),
+    );
+    expect(_urls(tester, 'ai_images_0'), [
+      '/api/chat/attachment?path=%2Ftmp%2Ffile+1.png',
+    ]);
+  });
+
   testWidgets('ảnh đọc bằng tool của agy hiện ở đầu thẻ AI, trên câu trả lời', (
     tester,
   ) async {

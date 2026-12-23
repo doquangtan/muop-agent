@@ -4,6 +4,7 @@ import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/chat/domain/outgoing_message.dart';
+import 'package:muop_agent/features/chat/presentation/chat_image_thumbs.dart';
 
 /// Bong bóng tin nhắn tạm (hiện khi đang gửi, đã gửi chờ event luồng tin mới, hoặc lỗi xác định).
 ///
@@ -69,6 +70,10 @@ class OutgoingMessageBubble extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.end,
         mainAxisSize: MainAxisSize.min,
         children: [
+          if (message.images.isNotEmpty) ...[
+            ChatImageThumbs.outgoing(images: message.images),
+            const SizedBox(height: 8),
+          ],
           Text(
             text,
             style: TextStyle(

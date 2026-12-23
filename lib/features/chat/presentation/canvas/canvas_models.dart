@@ -8,6 +8,31 @@ bool isImageFilePath(String path) {
   return exts.contains(path.substring(dot + 1).toLowerCase());
 }
 
+Iterable<String> _actionImageUrls(AgentStep step) sync* {
+  if (step.imageUrls.isNotEmpty) {
+    yield* step.imageUrls;
+    return;
+  }
+  for (final call in step.toolCalls) {
+    final url = _toolImageUrl(call);
+    if (url != null) yield url;
+  }
+}
+
+String? _toolImageUrl(ToolCallInfo call) {
+  final raw = call.targetPath ?? call.args['image_url'] ?? call.args['path'];
+  if (raw is! String || raw.isEmpty) return null;
+  if (raw.startsWith('/api/chat/attachment?') ||
+      raw.startsWith('/api/bridge/attachment?')) {
+    return raw;
+  }
+  final uri = Uri.tryParse(raw);
+  if (uri == null || (uri.hasScheme && uri.scheme != 'file')) return null;
+  final file = uri.scheme == 'file' ? '/${uri.pathSegments.join('/')}' : raw;
+  if (!isImageFilePath(file)) return null;
+  return '/api/chat/attachment?path=${Uri.encodeQueryComponent(file)}';
+}
+
 class _ChatTurnGroup {
   _ChatTurnGroup({
     required this.turnIndex,
@@ -24,23 +49,12 @@ class _ChatTurnGroup {
   /// Mốc bắt đầu của lượt kế tiếp (gán sau khi nhóm xong). `null` = lượt cuối.
   DateTime? nextTurnStart;
 
-  /// Ảnh của lượt AI, lấy từ danh sách tool của các bước trả lời: tham số đường dẫn của tool call
-  /// (`read_file` của agy, `Read` của Claude) khi đường dẫn là file ảnh. Theo thứ tự xuất hiện, không trùng.
-  /// Chỉ dựng URL; server kiểm tra quyền đọc file. Hiện ở đầu thẻ AI, giống ảnh người dùng gửi.
-  List<String> get responseImageUrls {
-    final urls = <String>[];
-    for (final step in agentSteps) {
-      if (step.type == 'USER_INPUT') continue;
-      for (final call in step.toolCalls) {
-        final path = call.targetPath;
-        if (path == null || !isImageFilePath(path)) continue;
-        final url =
-            '/api/chat/attachment?path=${Uri.encodeQueryComponent(path)}';
-        if (!urls.contains(url)) urls.add(url);
-      }
-    }
-    return urls;
-  }
+  /// Ảnh từ kết quả công cụ được ưu tiên vì tệp tạm có thể đã bị ghi đè.
+  /// Các bước chỉ có đường dẫn (agy, Claude, Codex cũ) vẫn dùng API đọc tệp.
+  late final List<String> responseImageUrls = <String>{
+    for (final step in agentSteps)
+      if (step.type != 'USER_INPUT') ..._actionImageUrls(step),
+  }.toList();
 
   String get finalAgentResponse {
     for (int i = agentSteps.length - 1; i >= 0; i--) {

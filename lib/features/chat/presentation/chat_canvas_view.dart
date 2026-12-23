@@ -19,7 +19,7 @@ import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
 import 'package:muop_agent/features/delegation/presentation/pm_plan_map_screen.dart';
 import 'package:muop_agent/features/chat/domain/checklist_steps.dart';
 import 'package:muop_agent/core/theme/chat_theme_painter.dart';
-import 'package:muop_agent/core/widgets/authenticated_network_image.dart';
+import 'package:muop_agent/features/chat/presentation/chat_image_thumbs.dart';
 import 'package:muop_agent/core/widgets/chat_chip.dart';
 import 'package:muop_agent/core/widgets/liquid_glass.dart';
 import 'package:muop_agent/core/widgets/markdown_table_view.dart';

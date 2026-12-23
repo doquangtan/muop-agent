@@ -140,13 +140,13 @@ pub struct AgentStep {
     /// Provider đã tạo ra bước trả lời (`claude-cli`, `agy`, hoặc `peer:claude-cli`, `peer:agy`); rỗng nếu không rõ
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub provider: String,
-    /// Số ảnh đính kèm của bước người dùng (chỉ có ý nghĩa với `USER_INPUT`)
+    /// Số ảnh đính kèm trong tin người dùng hoặc kết quả công cụ
     #[serde(default)]
     pub image_count: usize,
     /// `true` nếu bước người dùng này được gửi trong chế độ Project Manager (PM Mode)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pm_mode: bool,
-    /// URL lấy từng ảnh đính kèm (`/api/chat/attachment?...`), chỉ có với `USER_INPUT`
+    /// URL lấy từng ảnh đính kèm của bước (`/api/chat/attachment?...`)
     #[serde(default)]
     pub image_urls: Vec<String>,
 }

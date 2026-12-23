@@ -71,6 +71,9 @@ class _AuthenticatedNetworkImageState extends State<AuthenticatedNetworkImage> {
             height: widget.height,
             fit: widget.fit,
             cacheWidth: widget.cacheWidth,
+            errorBuilder: widget.errorBuilder == null
+                ? null
+                : (ctx, error, _) => widget.errorBuilder!(ctx, error),
           );
         }
         if (snapshot.hasError) {

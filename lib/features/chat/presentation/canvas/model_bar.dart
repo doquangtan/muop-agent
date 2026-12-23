@@ -328,7 +328,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
   /// Thiếu dữ liệu thì [primaryGroup] là null và [error] ghi lý do.
   static ({
     ModelQuotaGroup? primaryGroup,
-    ModelQuotaGroup? geminiGroup,
+    ModelQuotaBucket? fiveHourBucket,
     String error,
   })
   _resolveQuota(QuotaReport? report, String provider, String model) {
@@ -343,7 +343,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
         baseQuotaProvider == kQuotaProviderCodex) {
       return (
         primaryGroup: groups.firstOrNull,
-        geminiGroup: null,
+        fiveHourBucket: groups.firstOrNull?.fiveHourBucket,
         error: error,
       );
     }
@@ -363,19 +363,17 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     }
 
     final m = model.toLowerCase();
+    final ModelQuotaGroup? primary;
     if (m.contains('claude') || m.contains('gpt')) {
-      return (
-        primaryGroup: claudeGpt ?? gemini,
-        geminiGroup: gemini,
-        error: error,
-      );
-    }
-    if (m.contains('argon')) {
-      return (primaryGroup: argon ?? gemini, geminiGroup: gemini, error: error);
+      primary = claudeGpt ?? gemini;
+    } else if (m.contains('argon')) {
+      primary = argon ?? gemini;
+    } else {
+      primary = gemini ?? argon ?? claudeGpt ?? groups.firstOrNull;
     }
     return (
-      primaryGroup: gemini ?? argon ?? claudeGpt ?? groups.firstOrNull,
-      geminiGroup: gemini,
+      primaryGroup: primary,
+      fiveHourBucket: primary?.fiveHourBucket ?? gemini?.fiveHourBucket,
       error: error,
     );
   }
@@ -611,11 +609,9 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     final quotaLoading = report?.loading ?? false;
     final needsVerification = report?.needsVerification ?? false;
     final primaryGroup = resolved.primaryGroup;
-    final geminiGroup = resolved.geminiGroup;
 
     final weeklyBucket = primaryGroup?.weeklyBucket;
-    final fiveHourBucket =
-        primaryGroup?.fiveHourBucket ?? geminiGroup?.fiveHourBucket;
+    final fiveHourBucket = resolved.fiveHourBucket;
 
     final quota = InkWell(
       borderRadius: BorderRadius.circular(10),
@@ -1025,6 +1021,8 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
 
   Widget _buildCliStep(ColorScheme colorScheme, TextTheme textTheme) {
     final headerStyle = textTheme.labelSmall?.copyWith(
+      fontSize: 11,
+      height: 1.2,
       fontWeight: FontWeight.w700,
       color: colorScheme.onSurfaceVariant,
     );
@@ -1043,7 +1041,7 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
               spacing: 8,
               children: [
                 Text('Chọn CLI', style: headerStyle),
-                Text('Còn lại tuần này', style: headerStyle),
+                Text('Quota còn lại', style: headerStyle),
               ],
             ),
           ),
@@ -1068,24 +1066,85 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
       bucket.provider,
       selected ?? bucket.groups.first.id,
     );
-    final pct = resolved.primaryGroup?.weeklyBucket?.remainingPercent.clamp(
+    final weekly = resolved.primaryGroup?.weeklyBucket?.remainingPercent.clamp(
       0.0,
       100.0,
     );
-    final (label, description) = switch (pct) {
-      final value? => ('${value.round()}%', 'Quota tuần còn ${value.round()}%'),
-      null when report?.loading == true => ('…', 'Đang tải quota tuần'),
-      _ => ('—', 'Chưa có quota tuần'),
-    };
-    final track = colorScheme.surfaceContainerHighest;
-    final tone = pct == null
-        ? colorScheme.onSurfaceVariant
-        : quotaStatusColor(context, pct);
-    final highContrast = MediaQuery.highContrastOf(context);
-    final fill = Color.alphaBlend(
-      tone.withAlpha(highContrast ? 95 : 62),
-      track,
+    final fiveHour = resolved.fiveHourBucket?.remainingPercent.clamp(
+      0.0,
+      100.0,
     );
+    final track = colorScheme.surfaceContainerHighest;
+    final highContrast = MediaQuery.highContrastOf(context);
+    final duration = reduceMotionOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 180);
+
+    Widget quotaFill(double? pct) {
+      final tone = quotaStatusColor(context, pct ?? 0);
+      return Expanded(
+        child: AnimatedFractionallySizedBox(
+          alignment: Alignment.centerLeft,
+          widthFactor: (pct ?? 0) / 100,
+          duration: duration,
+          curve: Curves.easeOutCubic,
+          child: ColoredBox(
+            color: Color.alphaBlend(
+              tone.withAlpha(highContrast ? 95 : 62),
+              track,
+            ),
+          ),
+        ),
+      );
+    }
+
+    Widget quotaLabel(String window, double? pct) {
+      final period = window == '5h' ? '5 giờ' : 'tuần';
+      final (label, description) = switch (pct) {
+        final value? => (
+          '${value.round()}%',
+          'Quota $period còn ${value.round()}%',
+        ),
+        null when report?.loading == true => ('…', 'Đang tải quota $period'),
+        _ => ('—', 'Chưa có quota $period'),
+      };
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ExcludeSemantics(
+            child: Text(
+              window,
+              style: textTheme.labelSmall?.copyWith(
+                fontSize: 10,
+                height: 1.15,
+                color: colorScheme.onSurface,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
+          const SizedBox(width: 5),
+          ConstrainedBox(
+            constraints: const BoxConstraints(minWidth: 30),
+            child: Text(
+              label,
+              textAlign: TextAlign.end,
+              semanticsLabel: description,
+              style: textTheme.labelMedium?.copyWith(
+                fontSize: 11,
+                height: 1.15,
+                fontWeight: FontWeight.w800,
+                color: pct == null
+                    ? colorScheme.onSurfaceVariant
+                    : pct == 0
+                    ? colorScheme.error
+                    : colorScheme.onSurface,
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+
     final content = Row(
       children: [
         Icon(bucket.icon, size: 16, color: accent),
@@ -1096,6 +1155,7 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: textTheme.bodyMedium?.copyWith(
+              fontSize: 13,
               fontWeight: isCurrent ? FontWeight.w800 : FontWeight.w600,
               color: colorScheme.onSurface,
             ),
@@ -1106,13 +1166,11 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
           Icon(Icons.check_rounded, size: 16, color: accent),
         ],
         const SizedBox(width: 8),
-        Text(
-          label,
-          semanticsLabel: description,
-          style: textTheme.labelMedium?.copyWith(
-            fontWeight: FontWeight.w800,
-            color: pct == null || pct == 0 ? tone : colorScheme.onSurface,
-          ),
+        Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.end,
+          spacing: 4,
+          children: [quotaLabel('Tuần', weekly), quotaLabel('5h', fiveHour)],
         ),
         const SizedBox(width: 4),
         Icon(
@@ -1135,14 +1193,9 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
       child: Stack(
         children: [
           Positioned.fill(
-            child: AnimatedFractionallySizedBox(
-              alignment: Alignment.centerLeft,
-              widthFactor: (pct ?? 0) / 100,
-              duration: reduceMotionOf(context)
-                  ? Duration.zero
-                  : const Duration(milliseconds: 180),
-              curve: Curves.easeOutCubic,
-              child: ColoredBox(color: fill),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [quotaFill(weekly), quotaFill(fiveHour)],
             ),
           ),
           Material(
@@ -1150,8 +1203,8 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
             child: InkWell(
               onTap: () => setState(() => _activeCliId = bucket.id),
               child: Container(
-                constraints: const BoxConstraints(minHeight: 44),
-                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 8),
+                constraints: const BoxConstraints(minHeight: 36),
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 2),
                 child: content,
               ),
             ),

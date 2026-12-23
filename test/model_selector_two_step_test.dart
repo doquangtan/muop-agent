@@ -80,26 +80,29 @@ Future<void> pumpCanvas(
   await tester.pump(const Duration(milliseconds: 300));
 }
 
-QuotaReport report(String provider, int? weekly, {int? thirdParty}) =>
-    QuotaReport.fromJson(provider, {
-      'groups': [
-        {
-          'displayName': provider == 'agy' ? 'Gemini Models' : provider,
-          'buckets': [
-            {'window': '5h', 'remainingPercent': 99},
-            if (weekly != null)
-              {'window': 'weekly', 'remainingPercent': weekly},
-          ],
-        },
-        if (thirdParty != null)
-          {
-            'displayName': 'Claude and GPT models',
-            'buckets': [
-              {'window': 'weekly', 'remainingPercent': thirdParty},
-            ],
-          },
+QuotaReport report(
+  String provider,
+  int? weekly, {
+  int? fiveHour = 99,
+  int? thirdParty,
+}) => QuotaReport.fromJson(provider, {
+  'groups': [
+    {
+      'displayName': provider == 'agy' ? 'Gemini Models' : provider,
+      'buckets': [
+        if (fiveHour != null) {'window': '5h', 'remainingPercent': fiveHour},
+        if (weekly != null) {'window': 'weekly', 'remainingPercent': weekly},
       ],
-    });
+    },
+    if (thirdParty != null)
+      {
+        'displayName': 'Claude and GPT models',
+        'buckets': [
+          {'window': 'weekly', 'remainingPercent': thirdParty},
+        ],
+      },
+  ],
+});
 
 Finder cli(String id) => find.byKey(Key('cli-option-$id'));
 
@@ -145,7 +148,7 @@ void main() {
       );
       expect(
         find.descendant(of: cli('peer:codex'), matching: find.text('…')),
-        findsOneWidget,
+        findsNWidgets(2),
       );
       await tester.tap(cli('local:agy'));
       await tester.pumpAndSettle();
@@ -156,7 +159,7 @@ void main() {
       expect(localRequests, 1);
       expect(
         find.descendant(of: cli('peer:codex'), matching: find.text('—')),
-        findsOneWidget,
+        findsNWidgets(2),
       );
       peer.complete(http.Response('{}', 503));
       await tester.pumpAndSettle();
@@ -164,7 +167,7 @@ void main() {
   });
 
   testWidgets(
-    'Nền CLI theo quota tuần của từng máy, có khoảng cách trên mobile',
+    'Nửa trên tuần, nửa dưới 5h theo từng máy và giữ khoảng cách trên mobile',
     (tester) async {
       tester.view.physicalSize = const Size(360, 780);
       tester.view.devicePixelRatio = 1;
@@ -181,52 +184,67 @@ void main() {
           'peer:codex:gpt-5-high',
         ],
         reports: {
-          'claude': report('claude', 75),
-          'agy': report('agy', 92, thirdParty: 34),
-          'codex': report('codex', 12),
-          'peer:claude': report('claude', 0),
-          'peer:agy': report('agy', 100, thirdParty: 22),
-          'peer:codex': report('codex', null),
+          'claude': report('claude', 75, fiveHour: 10),
+          'agy': report('agy', 92, fiveHour: 83, thirdParty: 34),
+          'codex': report('codex', 12, fiveHour: 54),
+          'peer:claude': report('claude', 0, fiveHour: 0),
+          'peer:agy': report('agy', 100, fiveHour: null, thirdParty: 22),
+          'peer:codex': report('codex', null, fiveHour: 40),
         },
       );
       await tester.tap(find.byKey(const Key('model-selector-button')));
       await tester.pumpAndSettle();
-      expect(find.text('Còn lại tuần này'), findsOneWidget);
+      expect(find.text('Quota còn lại'), findsOneWidget);
       Rect? previous;
-      for (final entry in const <String, int?>{
-        'local:claude': 75,
-        'local:agy': 34,
-        'local:codex': 12,
-        'peer:claude': 0,
-        'peer:agy': 100,
-        'peer:codex': null,
+      for (final entry in const <String, List<int?>>{
+        'local:claude': [75, 10],
+        'local:agy': [34, 83],
+        'local:codex': [12, 54],
+        'peer:claude': [0, 0],
+        'peer:agy': [100, null],
+        'peer:codex': [null, 40],
       }.entries) {
         final row = cli(entry.key);
         final rect = tester.getRect(row);
+        expect(rect.height, closeTo(36, 0.01));
         if (previous != null) {
           expect(rect.top - previous.bottom, closeTo(5, 0.01));
         }
         previous = rect;
-        final pct = entry.value;
-        expect(
-          find.descendant(
+        final fills = find.descendant(
+          of: find.descendant(
             of: row,
-            matching: find.text(pct == null ? '—' : '$pct%'),
+            matching: find.byType(AnimatedFractionallySizedBox),
           ),
-          findsOneWidget,
-        );
-        final fill = find.descendant(
-          of: row,
-          matching: find.byType(AnimatedFractionallySizedBox),
-        );
-        final color = find.descendant(
-          of: fill,
           matching: find.byType(ColoredBox),
         );
-        expect(
-          tester.getSize(color).width,
-          closeTo(rect.width * (pct ?? 0) / 100, 0.01),
-        );
+        expect(fills, findsNWidgets(2));
+        for (final (i, pct) in entry.value.indexed) {
+          final window = i == 0 ? 'Tuần' : '5h';
+          final label = find.descendant(of: row, matching: find.text(window));
+          final line = find
+              .ancestor(of: label, matching: find.byType(Row))
+              .first;
+          expect(
+            find.descendant(
+              of: line,
+              matching: find.text(pct == null ? '—' : '$pct%'),
+            ),
+            findsOneWidget,
+          );
+          final fill = tester.getRect(fills.at(i));
+          expect(fill.left, closeTo(rect.left, 0.01));
+          expect(fill.top, closeTo(rect.top + i * rect.height / 2, 0.01));
+          expect(fill.height, closeTo(rect.height / 2, 0.01));
+          expect(fill.width, closeTo(rect.width * (pct ?? 0) / 100, 0.01));
+          expect(tester.getCenter(label).dy, closeTo(fill.center.dy, 2));
+        }
+        if (entry.key == 'local:claude') {
+          expect(
+            tester.widget<ColoredBox>(fills.first).color,
+            isNot(tester.widget<ColoredBox>(fills.last).color),
+          );
+        }
       }
       expect(
         find.descendant(
@@ -235,6 +253,11 @@ void main() {
         ),
         findsOneWidget,
       );
+      tester.platformDispatcher.textScaleFactorTestValue = 1.4;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await tester.pumpAndSettle();
+      expect(tester.getSize(cli('local:agy')).height, greaterThan(36));
+      expect(tester.takeException(), isNull);
       await tester.tap(cli('peer:codex'));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('model-step-peer:codex')), findsOneWidget);
