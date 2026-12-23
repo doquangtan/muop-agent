@@ -1,6 +1,6 @@
 //! Thùng rác: liệt kê, khôi phục và xóa vĩnh viễn conversation/project đã ẩn.
 //!
-//! `restore` chỉ bỏ dòng ẩn trong SQLite. `purge` XÓA FILE THẬT trên máy chủ (transcript agy/Claude,
+//! `restore` chỉ bỏ dòng ẩn trong SQLite. `purge` XÓA FILE THẬT trên máy chủ (transcript agy/Claude/Codex,
 //! thư mục project) và không hoàn tác được. Client phải xác nhận trước khi gọi.
 
 use crate::api::deletion::{drop_pending_work, is_turn_running};
@@ -290,8 +290,11 @@ fn purge_conversation(state: &AppState, cid: &str) -> Result<String, (StatusCode
             &scanner::brain_root(),
             &agy_conversations_dir(),
             &crate::claude::code::projects_dir(),
+            &scanner::codex_rollout::codex_home(),
         )
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    }
+    for m in &members {
         store::unhide_conversation(m);
     }
     // Chỉ dọn PM khi đã xóa thành công cả chuỗi. Thành viên có thể còn
@@ -363,6 +366,7 @@ fn purge_project(state: &AppState, name: &str) -> Result<String, (StatusCode, St
             &scanner::brain_root(),
             &agy_conversations_dir(),
             &crate::claude::code::projects_dir(),
+            &scanner::codex_rollout::codex_home(),
         )
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
         crate::delegation::on_parent_deleted(state, &s.id, true);

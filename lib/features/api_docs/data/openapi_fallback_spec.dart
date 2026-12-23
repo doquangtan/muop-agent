@@ -15,7 +15,8 @@ class OpenApiFallbackSpec {
       String opId,
       String summary, {
       String description = '',
-      List<(String name, String loc, bool req, String type, String desc)> params =
+      List<(String name, String loc, bool req, String type, String desc)>
+          params =
           const [],
       String? reqSchemaRef,
       Map<String, dynamic>? bodyExample,
@@ -75,18 +76,78 @@ class OpenApiFallbackSpec {
     }
 
     // --- 1. Meta & Health ---
-    addOp('/ping', 'get', 'Meta & Health', 'pingRoot', 'Kiểm tra máy chủ hoạt động');
-    addOp('/health', 'get', 'Meta & Health', 'healthCheck', 'Kiểm tra sức khỏe máy chủ');
-    addOp('/api/ping', 'get', 'Meta & Health', 'apiPing', 'Kiểm tra máy chủ (/api/ping)');
-    addOp('/api/openapi.json', 'get', 'Meta & Health', 'getOpenApiSpec', 'Tải đặc tả OpenAPI 3.0.3 (JSON)');
-    addOp('/api/meta', 'get', 'Meta & Health', 'getMeta', 'Lấy projects, models, hostname, LAN IPs');
-    addOp('/api/streams', 'get', 'Meta & Health', 'getActiveStreams', 'Danh sách các lượt chat đang chạy');
-    addOp('/api/quota', 'get', 'Meta & Health', 'getQuotaAll', 'Lấy quota agy và claude');
-    addOp('/api/quota/agy', 'get', 'Meta & Health', 'getQuotaAgy', 'Lấy quota Antigravity (agy)');
-    addOp('/api/quota/claude', 'get', 'Meta & Health', 'getQuotaClaude', 'Lấy quota Claude Code');
+    addOp(
+      '/ping',
+      'get',
+      'Meta & Health',
+      'pingRoot',
+      'Kiểm tra máy chủ hoạt động',
+    );
+    addOp(
+      '/health',
+      'get',
+      'Meta & Health',
+      'healthCheck',
+      'Kiểm tra sức khỏe máy chủ',
+    );
+    addOp(
+      '/api/ping',
+      'get',
+      'Meta & Health',
+      'apiPing',
+      'Kiểm tra máy chủ (/api/ping)',
+    );
+    addOp(
+      '/api/openapi.json',
+      'get',
+      'Meta & Health',
+      'getOpenApiSpec',
+      'Tải đặc tả OpenAPI 3.0.3 (JSON)',
+    );
+    addOp(
+      '/api/meta',
+      'get',
+      'Meta & Health',
+      'getMeta',
+      'Lấy projects, models, hostname, LAN IPs',
+    );
+    addOp(
+      '/api/streams',
+      'get',
+      'Meta & Health',
+      'getActiveStreams',
+      'Danh sách các lượt chat đang chạy',
+    );
+    addOp(
+      '/api/quota',
+      'get',
+      'Meta & Health',
+      'getQuotaAll',
+      'Lấy quota agy và claude',
+    );
+    addOp(
+      '/api/quota/agy',
+      'get',
+      'Meta & Health',
+      'getQuotaAgy',
+      'Lấy quota Antigravity (agy)',
+    );
+    addOp(
+      '/api/quota/claude',
+      'get',
+      'Meta & Health',
+      'getQuotaClaude',
+      'Lấy quota Claude Code',
+    );
 
     // --- 2. Sessions & History ---
-    addOp('/api/sessions', 'get', 'Sessions & History', 'listSessions', 'Danh sách tóm tắt các conversation');
+    addOp(
+      '/api/sessions',
+      'get',
+      'Sessions & History',
+      'listSessions',
+      'Danh sách tóm tắt các conversation',
+    );
     addOp(
       '/api/session',
       'get',
@@ -102,6 +163,23 @@ class OpenApiFallbackSpec {
       'getSessionDetail',
       'Chi tiết conversation (alias)',
       params: [('id', 'query', true, 'string', 'ID conversation')],
+    );
+    addOp(
+      '/api/conversation/sync',
+      'get',
+      'Sessions & History',
+      'getConversationSync',
+      'Đồng bộ trang cuối hoặc delta của room hội thoại theo syncId',
+      params: [
+        (
+          'syncId',
+          'query',
+          true,
+          'string',
+          'Mã phiên đồng bộ do ACK conversation:watch trả về',
+        ),
+        ('pageToken', 'query', false, 'string', 'Con trỏ trang tiếp theo'),
+      ],
     );
     addOp(
       '/api/session/steps',
@@ -142,7 +220,10 @@ class OpenApiFallbackSpec {
       'Sessions & History',
       'setConversationModel',
       'Lưu model cho conversation',
-      bodyExample: {'conversationId': 'conv-123', 'model': 'claude-cli:claude-sonnet-4-5'},
+      bodyExample: {
+        'conversationId': 'conv-123',
+        'model': 'claude-cli:claude-sonnet-4-5',
+      },
     );
     addOp(
       '/api/model/context-limit',
@@ -168,7 +249,50 @@ class OpenApiFallbackSpec {
         'conversationId': '',
         'agentName': 'Coordinator',
         'model': 'claude-cli:claude-sonnet-4-5',
+        'clientMessageId': 'cm-123',
         'images': <dynamic>[],
+      },
+    );
+    addOp(
+      '/api/chat/handoff',
+      'post',
+      'Chat & Scheduling',
+      'chatHandoff',
+      'Bàn giao lượt chat sang provider khác cùng hội thoại gốc',
+      reqSchemaRef: 'ChatSendRequest',
+      respSchemaRef: 'ChatSendResponse',
+      bodyExample: {
+        'conversationId': 'conv-123',
+        'prompt': 'Tiếp tục với provider khác',
+        'projectPath': '/path/to/project',
+        'model': 'agy:gemini-2.5-pro',
+        'agentName': 'Coordinator',
+        'clientMessageId': 'cm-124',
+        'images': <dynamic>[],
+      },
+    );
+    addOp(
+      '/api/chat/message-status',
+      'get',
+      'Chat & Scheduling',
+      'getChatMessageStatus',
+      'Tra cứu trạng thái gửi tin theo clientMessageId (accepted, pending, failed, unknown)',
+      params: [
+        ('clientMessageId', 'query', true, 'string', 'Mã tin nhắn phía client'),
+      ],
+      respSchemaRef: 'ChatSendResponse',
+    );
+    addOp(
+      '/api/chat/plan/answer',
+      'post',
+      'Chat & Scheduling',
+      'answerChatPlan',
+      'Duyệt, góp ý hoặc hủy kế hoạch ExitPlanMode trong lượt Claude',
+      bodyExample: {
+        'conversationId': 'conv-123',
+        'requestId': 'req-1',
+        'decision': 'approve',
+        'feedback': '',
       },
     );
     addOp(
@@ -316,7 +440,11 @@ class OpenApiFallbackSpec {
       'Projects & Trash',
       'createProject',
       'Tạo project mới trong workspace',
-      bodyExample: {'name': 'new-project', 'template': 'standard', 'description': ''},
+      bodyExample: {
+        'name': 'new-project',
+        'template': 'standard',
+        'description': '',
+      },
     );
     addOp(
       '/api/project/delete',
@@ -353,8 +481,20 @@ class OpenApiFallbackSpec {
       'Danh sách skill/agent/command Claude Code',
       params: [('path', 'query', false, 'string', 'Đường dẫn project')],
     );
-    addOp('/api/mcp/tools', 'get', 'Projects & Trash', 'listMcpTools', 'Danh mục MCP tools');
-    addOp('/api/trash', 'get', 'Projects & Trash', 'listTrash', 'Danh sách item trong Thùng rác');
+    addOp(
+      '/api/mcp/tools',
+      'get',
+      'Projects & Trash',
+      'listMcpTools',
+      'Danh mục MCP tools',
+    );
+    addOp(
+      '/api/trash',
+      'get',
+      'Projects & Trash',
+      'listTrash',
+      'Danh sách item trong Thùng rác',
+    );
     addOp(
       '/api/trash/restore',
       'post',
@@ -483,8 +623,22 @@ class OpenApiFallbackSpec {
     );
 
     // --- 7. Files & FS Ops ---
-    addOp('/api/fs/stat', 'get', 'Files & FS Ops', 'fsStat', 'Metadata tệp/thư mục trong workspace', params: [('path', 'query', true, 'string', 'Đường dẫn tuyệt đối')]);
-    addOp('/api/fs/list', 'get', 'Files & FS Ops', 'fsList', 'Liệt kê thư mục trong workspace', params: [('path', 'query', true, 'string', 'Đường dẫn tuyệt đối')]);
+    addOp(
+      '/api/fs/stat',
+      'get',
+      'Files & FS Ops',
+      'fsStat',
+      'Metadata tệp/thư mục trong workspace',
+      params: [('path', 'query', true, 'string', 'Đường dẫn tuyệt đối')],
+    );
+    addOp(
+      '/api/fs/list',
+      'get',
+      'Files & FS Ops',
+      'fsList',
+      'Liệt kê thư mục trong workspace',
+      params: [('path', 'query', true, 'string', 'Đường dẫn tuyệt đối')],
+    );
     addOp(
       '/api/fs/read',
       'get',
@@ -498,13 +652,68 @@ class OpenApiFallbackSpec {
       ],
       binaryResp: true,
     );
-    addOp('/api/fs/write', 'put', 'Files & FS Ops', 'fsWrite', 'Ghi nội dung tệp', params: [('path', 'query', true, 'string', 'Đường dẫn tệp')]);
-    addOp('/api/fs/patch', 'put', 'Files & FS Ops', 'fsPatch', 'Ghi từng đoạn tệp (FUSE)', params: [('path', 'query', true, 'string', 'Đường dẫn tệp'), ('truncate', 'query', false, 'integer', 'Kích thước cắt')]);
-    addOp('/api/fs/mkdir', 'post', 'Files & FS Ops', 'fsMkdir', 'Tạo thư mục mới', bodyExample: {'path': '/path/to/dir'});
-    addOp('/api/fs/delete', 'post', 'Files & FS Ops', 'fsDelete', 'Xóa tệp hoặc thư mục', bodyExample: {'path': '/path/to/target', 'recursive': false});
-    addOp('/api/fs/rename', 'post', 'Files & FS Ops', 'fsRename', 'Đổi tên hoặc di chuyển tệp/thư mục', bodyExample: {'from': '/path/a', 'to': '/path/b', 'overwrite': false});
-    addOp('/api/files/list', 'get', 'Files & FS Ops', 'filesList', 'Liệt kê thư mục (legacy)', params: [('path', 'query', false, 'string', 'Đường dẫn'), ('showHidden', 'query', false, 'boolean', 'Hiện tệp ẩn')]);
-    addOp('/api/files/read', 'get', 'Files & FS Ops', 'filesRead', 'Đọc tệp văn bản kèm gitDiff', params: [('path', 'query', true, 'string', 'Đường dẫn tệp')]);
+    addOp(
+      '/api/fs/write',
+      'put',
+      'Files & FS Ops',
+      'fsWrite',
+      'Ghi nội dung tệp',
+      params: [('path', 'query', true, 'string', 'Đường dẫn tệp')],
+    );
+    addOp(
+      '/api/fs/patch',
+      'put',
+      'Files & FS Ops',
+      'fsPatch',
+      'Ghi từng đoạn tệp (FUSE)',
+      params: [
+        ('path', 'query', true, 'string', 'Đường dẫn tệp'),
+        ('truncate', 'query', false, 'integer', 'Kích thước cắt'),
+      ],
+    );
+    addOp(
+      '/api/fs/mkdir',
+      'post',
+      'Files & FS Ops',
+      'fsMkdir',
+      'Tạo thư mục mới',
+      bodyExample: {'path': '/path/to/dir'},
+    );
+    addOp(
+      '/api/fs/delete',
+      'post',
+      'Files & FS Ops',
+      'fsDelete',
+      'Xóa tệp hoặc thư mục',
+      bodyExample: {'path': '/path/to/target', 'recursive': false},
+    );
+    addOp(
+      '/api/fs/rename',
+      'post',
+      'Files & FS Ops',
+      'fsRename',
+      'Đổi tên hoặc di chuyển tệp/thư mục',
+      bodyExample: {'from': '/path/a', 'to': '/path/b', 'overwrite': false},
+    );
+    addOp(
+      '/api/files/list',
+      'get',
+      'Files & FS Ops',
+      'filesList',
+      'Liệt kê thư mục (legacy)',
+      params: [
+        ('path', 'query', false, 'string', 'Đường dẫn'),
+        ('showHidden', 'query', false, 'boolean', 'Hiện tệp ẩn'),
+      ],
+    );
+    addOp(
+      '/api/files/read',
+      'get',
+      'Files & FS Ops',
+      'filesRead',
+      'Đọc tệp văn bản kèm gitDiff',
+      params: [('path', 'query', true, 'string', 'Đường dẫn tệp')],
+    );
     addOp(
       '/api/files/lines',
       'get',
@@ -517,25 +726,135 @@ class OpenApiFallbackSpec {
         ('limit', 'query', false, 'integer', 'Số dòng'),
       ],
     );
-    addOp('/api/files/download', 'get', 'Files & FS Ops', 'filesDownload', 'Tải xuống tệp (nhị phân)', params: [('path', 'query', true, 'string', 'Đường dẫn tệp')], binaryResp: true);
-    addOp('/api/fsmount/ensure', 'post', 'Files & FS Ops', 'fsmountEnsure', 'Đảm bảo mount FUSE tới project máy khác', bodyExample: {'urls': ['http://192.168.1.10:8787'], 'projectPath': '/path/to/proj', 'originHost': 'host-a'});
-    addOp('/api/fsmount/register', 'post', 'Files & FS Ops', 'fsmountRegister', 'Đăng ký thăm dò máy chính', bodyExample: {'urls': ['http://192.168.1.10:8787'], 'projectPath': '/path/to/proj', 'originHost': 'host-a'});
-    addOp('/api/fsmount/list', 'get', 'Files & FS Ops', 'fsmountList', 'Danh sách điểm mount FUSE đang hoạt động');
-    addOp('/api/fsmount/unmount', 'post', 'Files & FS Ops', 'fsmountUnmount', 'Gỡ một điểm mount FUSE', bodyExample: {'mountPoint': '/path/to/mount'});
+    addOp(
+      '/api/files/download',
+      'get',
+      'Files & FS Ops',
+      'filesDownload',
+      'Tải xuống tệp (nhị phân)',
+      params: [('path', 'query', true, 'string', 'Đường dẫn tệp')],
+      binaryResp: true,
+    );
+    addOp(
+      '/api/fsmount/ensure',
+      'post',
+      'Files & FS Ops',
+      'fsmountEnsure',
+      'Đảm bảo mount FUSE tới project máy khác',
+      bodyExample: {
+        'urls': ['http://192.168.1.10:8787'],
+        'projectPath': '/path/to/proj',
+        'originHost': 'host-a',
+      },
+    );
+    addOp(
+      '/api/fsmount/register',
+      'post',
+      'Files & FS Ops',
+      'fsmountRegister',
+      'Đăng ký thăm dò máy chính',
+      bodyExample: {
+        'urls': ['http://192.168.1.10:8787'],
+        'projectPath': '/path/to/proj',
+        'originHost': 'host-a',
+      },
+    );
+    addOp(
+      '/api/fsmount/list',
+      'get',
+      'Files & FS Ops',
+      'fsmountList',
+      'Danh sách điểm mount FUSE đang hoạt động',
+    );
+    addOp(
+      '/api/fsmount/unmount',
+      'post',
+      'Files & FS Ops',
+      'fsmountUnmount',
+      'Gỡ một điểm mount FUSE',
+      bodyExample: {'mountPoint': '/path/to/mount'},
+    );
 
     // --- 8. LSP & Code ---
-    addOp('/api/lsp/settings', 'get', 'LSP & Code', 'getLspSettings', 'Trạng thái Language Server (Go, Dart, Rust)');
-    addOp('/api/lsp/settings', 'post', 'LSP & Code', 'setLspSettings', 'Cấu hình đường dẫn Language Server', bodyExample: {'language': 'rust', 'path': '/usr/bin/rust-analyzer'});
-    addOp('/api/code/fold', 'get', 'LSP & Code', 'getCodeFold', 'Vùng gấp code từ LSP', params: [('path', 'query', true, 'string', 'Đường dẫn tệp')]);
-    addOp('/api/code/symbols', 'get', 'LSP & Code', 'getCodeSymbols', 'Danh sách ký hiệu/hàm trong tệp', params: [('path', 'query', true, 'string', 'Đường dẫn tệp')]);
-    addOp('/api/code/tokens', 'get', 'LSP & Code', 'getCodeTokens', 'Semantic tokens của tệp', params: [('path', 'query', true, 'string', 'Đường dẫn tệp')]);
-    addOp('/api/code/definition', 'post', 'LSP & Code', 'gotoCodeDefinition', 'Nhảy tới định nghĩa (Go to Definition)', bodyExample: {'path': '/path/to/main.rs', 'line': 10, 'character': 5});
-    addOp('/api/code/references', 'post', 'LSP & Code', 'findCodeReferences', 'Tìm tất cả tham chiếu', bodyExample: {'path': '/path/to/main.rs', 'line': 10, 'character': 5});
-    addOp('/api/code/hover', 'post', 'LSP & Code', 'getCodeHover', 'Xem thông tin Hover từ LSP', bodyExample: {'path': '/path/to/main.rs', 'line': 10, 'character': 5});
+    addOp(
+      '/api/lsp/settings',
+      'get',
+      'LSP & Code',
+      'getLspSettings',
+      'Trạng thái Language Server (Go, Dart, Rust)',
+    );
+    addOp(
+      '/api/lsp/settings',
+      'post',
+      'LSP & Code',
+      'setLspSettings',
+      'Cấu hình đường dẫn Language Server',
+      bodyExample: {'language': 'rust', 'path': '/usr/bin/rust-analyzer'},
+    );
+    addOp(
+      '/api/code/fold',
+      'get',
+      'LSP & Code',
+      'getCodeFold',
+      'Vùng gấp code từ LSP',
+      params: [('path', 'query', true, 'string', 'Đường dẫn tệp')],
+    );
+    addOp(
+      '/api/code/symbols',
+      'get',
+      'LSP & Code',
+      'getCodeSymbols',
+      'Danh sách ký hiệu/hàm trong tệp',
+      params: [('path', 'query', true, 'string', 'Đường dẫn tệp')],
+    );
+    addOp(
+      '/api/code/tokens',
+      'get',
+      'LSP & Code',
+      'getCodeTokens',
+      'Semantic tokens của tệp',
+      params: [('path', 'query', true, 'string', 'Đường dẫn tệp')],
+    );
+    addOp(
+      '/api/code/definition',
+      'post',
+      'LSP & Code',
+      'gotoCodeDefinition',
+      'Nhảy tới định nghĩa (Go to Definition)',
+      bodyExample: {'path': '/path/to/main.rs', 'line': 10, 'character': 5},
+    );
+    addOp(
+      '/api/code/references',
+      'post',
+      'LSP & Code',
+      'findCodeReferences',
+      'Tìm tất cả tham chiếu',
+      bodyExample: {'path': '/path/to/main.rs', 'line': 10, 'character': 5},
+    );
+    addOp(
+      '/api/code/hover',
+      'post',
+      'LSP & Code',
+      'getCodeHover',
+      'Xem thông tin Hover từ LSP',
+      bodyExample: {'path': '/path/to/main.rs', 'line': 10, 'character': 5},
+    );
 
     // --- 9. SSH, SFTP & Processes ---
-    addOp('/api/ssh/hosts', 'get', 'SSH, SFTP & Processes', 'listSshHosts', 'Danh sách máy SSH đã lưu (gồm Máy này)');
-    addOp('/api/ssh/sessions', 'get', 'SSH, SFTP & Processes', 'listSshSessions', 'Danh sách phiên terminal SSH đang mở');
+    addOp(
+      '/api/ssh/hosts',
+      'get',
+      'SSH, SFTP & Processes',
+      'listSshHosts',
+      'Danh sách máy SSH đã lưu (gồm Máy này)',
+    );
+    addOp(
+      '/api/ssh/sessions',
+      'get',
+      'SSH, SFTP & Processes',
+      'listSshSessions',
+      'Danh sách phiên terminal SSH đang mở',
+    );
     addOp(
       '/api/ssh/hosts/save',
       'post',
@@ -567,8 +886,7 @@ class OpenApiFallbackSpec {
       'SSH, SFTP & Processes',
       'execSshCommand',
       'Thực thi lệnh shell qua SSH (hoặc trực tiếp trên Máy này)',
-      description:
-          'Chạy lệnh một lần trên hostId (lấy từ GET /api/ssh/hosts). Hỗ trợ timeoutSecs, password (khi needsPassword: true) và savePassword.',
+      description: 'Chạy lệnh một lần trên hostId (lấy từ GET /api/ssh/hosts). Hỗ trợ timeoutSecs, password (khi needsPassword: true) và savePassword.',
       reqSchemaRef: 'SshExecRequest',
       respSchemaRef: 'SshExecResponse',
       bodyExample: {
@@ -579,96 +897,560 @@ class OpenApiFallbackSpec {
         'savePassword': false,
       },
     );
-    addOp('/api/processes', 'get', 'SSH, SFTP & Processes', 'getProcessesSnapshot', 'Danh sách tiến trình CPU/RAM của máy', params: [('hostId', 'query', false, 'integer', 'ID máy SSH')]);
-    addOp('/api/processes/kill', 'post', 'SSH, SFTP & Processes', 'killProcess', 'Dừng tiến trình (TERM/KILL)', bodyExample: {'hostId': 1, 'pid': 12345, 'force': false});
-    addOp('/api/sftp/open', 'post', 'SSH, SFTP & Processes', 'sftpOpen', 'Mở phiên SFTP tới máy SSH', bodyExample: {'hostId': 2});
-    addOp('/api/sftp/local', 'post', 'SSH, SFTP & Processes', 'sftpOpenLocal', 'Mở phiên duyệt tệp trên Máy này');
-    addOp('/api/sftp/close', 'post', 'SSH, SFTP & Processes', 'sftpClose', 'Đóng phiên SFTP', bodyExample: {'sessionId': 'sftp-1'});
-    addOp('/api/sftp/list', 'post', 'SSH, SFTP & Processes', 'sftpList', 'Liệt kê thư mục qua SFTP', bodyExample: {'sessionId': 'sftp-1', 'path': '/home/user'});
-    addOp('/api/sftp/op', 'post', 'SSH, SFTP & Processes', 'sftpOp', 'Thao tác mkdir / delete / rename qua SFTP', bodyExample: {'sessionId': 'sftp-1', 'op': 'mkdir', 'path': '/home/user/dir'});
-    addOp('/api/sftp/upload', 'post', 'SSH, SFTP & Processes', 'sftpUpload', 'Tải tệp lên máy qua SFTP', bodyExample: {'sessionId': 'sftp-1', 'path': '/tmp/a.txt', 'dataBase64': 'aGVsbG8='});
-    addOp('/api/sftp/read', 'post', 'SSH, SFTP & Processes', 'sftpRead', 'Đọc nội dung tệp văn bản qua SFTP', bodyExample: {'sessionId': 'sftp-1', 'path': '/tmp/a.txt'});
-    addOp('/api/sftp/download/prepare', 'post', 'SSH, SFTP & Processes', 'sftpPrepareDownload', 'Chuẩn bị tải xuống qua SFTP', bodyExample: {'sessionId': 'sftp-1', 'path': '/tmp/a.bin'});
-    addOp('/api/sftp/download/{id}', 'get', 'SSH, SFTP & Processes', 'sftpDownloadGet', 'Tải luồng tệp SFTP theo id', params: [('id', 'path', true, 'string', 'ID tải xuống')], binaryResp: true);
+    addOp(
+      '/api/processes',
+      'get',
+      'SSH, SFTP & Processes',
+      'getProcessesSnapshot',
+      'Danh sách tiến trình CPU/RAM của máy',
+      params: [('hostId', 'query', false, 'integer', 'ID máy SSH')],
+    );
+    addOp(
+      '/api/processes/kill',
+      'post',
+      'SSH, SFTP & Processes',
+      'killProcess',
+      'Dừng tiến trình (TERM/KILL)',
+      bodyExample: {'hostId': 1, 'pid': 12345, 'force': false},
+    );
+    addOp(
+      '/api/sftp/open',
+      'post',
+      'SSH, SFTP & Processes',
+      'sftpOpen',
+      'Mở phiên SFTP tới máy SSH',
+      bodyExample: {'hostId': 2},
+    );
+    addOp(
+      '/api/sftp/local',
+      'post',
+      'SSH, SFTP & Processes',
+      'sftpOpenLocal',
+      'Mở phiên duyệt tệp trên Máy này',
+    );
+    addOp(
+      '/api/sftp/close',
+      'post',
+      'SSH, SFTP & Processes',
+      'sftpClose',
+      'Đóng phiên SFTP',
+      bodyExample: {'sessionId': 'sftp-1'},
+    );
+    addOp(
+      '/api/sftp/list',
+      'post',
+      'SSH, SFTP & Processes',
+      'sftpList',
+      'Liệt kê thư mục qua SFTP',
+      bodyExample: {'sessionId': 'sftp-1', 'path': '/home/user'},
+    );
+    addOp(
+      '/api/sftp/op',
+      'post',
+      'SSH, SFTP & Processes',
+      'sftpOp',
+      'Thao tác mkdir / delete / rename qua SFTP',
+      bodyExample: {
+        'sessionId': 'sftp-1',
+        'op': 'mkdir',
+        'path': '/home/user/dir',
+      },
+    );
+    addOp(
+      '/api/sftp/upload',
+      'post',
+      'SSH, SFTP & Processes',
+      'sftpUpload',
+      'Tải tệp lên máy qua SFTP',
+      bodyExample: {
+        'sessionId': 'sftp-1',
+        'path': '/tmp/a.txt',
+        'dataBase64': 'aGVsbG8=',
+      },
+    );
+    addOp(
+      '/api/sftp/read',
+      'post',
+      'SSH, SFTP & Processes',
+      'sftpRead',
+      'Đọc nội dung tệp văn bản qua SFTP',
+      bodyExample: {'sessionId': 'sftp-1', 'path': '/tmp/a.txt'},
+    );
+    addOp(
+      '/api/sftp/download/prepare',
+      'post',
+      'SSH, SFTP & Processes',
+      'sftpPrepareDownload',
+      'Chuẩn bị tải xuống qua SFTP',
+      bodyExample: {'sessionId': 'sftp-1', 'path': '/tmp/a.bin'},
+    );
+    addOp(
+      '/api/sftp/download/{id}',
+      'get',
+      'SSH, SFTP & Processes',
+      'sftpDownloadGet',
+      'Tải luồng tệp SFTP theo id',
+      params: [('id', 'path', true, 'string', 'ID tải xuống')],
+      binaryResp: true,
+    );
 
     // --- 10. Docker & Screen ---
-    addOp('/api/docker/sessions', 'get', 'Docker & Screen', 'listDockerSessions', 'Danh sách phiên Docker');
-    addOp('/api/docker/sessions/open', 'post', 'Docker & Screen', 'openDockerSession', 'Mở phiên Docker cho máy SSH', bodyExample: {'hostId': 1});
-    addOp('/api/docker/sessions/scan', 'post', 'Docker & Screen', 'scanDockerSession', 'Quét lại container đang chạy', bodyExample: {'sessionId': 'docker-1'});
-    addOp('/api/docker/sessions/action', 'post', 'Docker & Screen', 'actionDockerContainers', 'Stop hoặc restart container', bodyExample: {'sessionId': 'docker-1', 'action': 'restart', 'containerIds': ['a1b2c3d4e5f6']});
-    addOp('/api/docker/sessions/close', 'post', 'Docker & Screen', 'closeDockerSession', 'Đóng phiên Docker', bodyExample: {'sessionId': 'docker-1'});
-    addOp('/api/screen/status', 'get', 'Docker & Screen', 'getScreenStatus', 'Trạng thái chia sẻ màn hình');
-    addOp('/api/screen/toggle', 'post', 'Docker & Screen', 'toggleScreenStream', 'Bật/tắt chia sẻ màn hình');
-    addOp('/api/screen/enable-control', 'post', 'Docker & Screen', 'enableScreenControl', 'Bật điều khiển chuột/phím từ xa');
-    addOp('/api/screen/frame', 'get', 'Docker & Screen', 'getScreenFrame', 'Long-poll lấy khung JPEG mới nhất', params: [('after', 'query', false, 'integer', 'Seq trước đó'), ('wait', 'query', false, 'integer', 'Chờ ms')], binaryResp: true);
-    addOp('/api/screen/stream', 'get', 'Docker & Screen', 'getScreenMjpegStream', 'Luồng MJPEG liên tục', binaryResp: true);
-    addOp('/api/screen/tiles', 'get', 'Docker & Screen', 'getScreenTiles', 'Tile vùng thay đổi màn hình');
-    addOp('/api/server/restart', 'post', 'Docker & Screen', 'restartServer', 'Khởi động lại muop-agent-server');
-    addOp('/api/server/shutdown', 'post', 'Docker & Screen', 'shutdownServer', 'Tắt muop-agent-server');
+    addOp(
+      '/api/docker/sessions',
+      'get',
+      'Docker & Screen',
+      'listDockerSessions',
+      'Danh sách phiên Docker',
+    );
+    addOp(
+      '/api/docker/sessions/open',
+      'post',
+      'Docker & Screen',
+      'openDockerSession',
+      'Mở phiên Docker cho máy SSH',
+      bodyExample: {'hostId': 1},
+    );
+    addOp(
+      '/api/docker/sessions/scan',
+      'post',
+      'Docker & Screen',
+      'scanDockerSession',
+      'Quét lại container đang chạy',
+      bodyExample: {'sessionId': 'docker-1'},
+    );
+    addOp(
+      '/api/docker/sessions/action',
+      'post',
+      'Docker & Screen',
+      'actionDockerContainers',
+      'Stop hoặc restart container',
+      bodyExample: {
+        'sessionId': 'docker-1',
+        'action': 'restart',
+        'containerIds': ['a1b2c3d4e5f6'],
+      },
+    );
+    addOp(
+      '/api/docker/sessions/close',
+      'post',
+      'Docker & Screen',
+      'closeDockerSession',
+      'Đóng phiên Docker',
+      bodyExample: {'sessionId': 'docker-1'},
+    );
+    addOp(
+      '/api/screen/status',
+      'get',
+      'Docker & Screen',
+      'getScreenStatus',
+      'Trạng thái chia sẻ màn hình',
+    );
+    addOp(
+      '/api/screen/toggle',
+      'post',
+      'Docker & Screen',
+      'toggleScreenStream',
+      'Bật/tắt chia sẻ màn hình',
+    );
+    addOp(
+      '/api/screen/enable-control',
+      'post',
+      'Docker & Screen',
+      'enableScreenControl',
+      'Bật điều khiển chuột/phím từ xa',
+    );
+    addOp(
+      '/api/screen/frame',
+      'get',
+      'Docker & Screen',
+      'getScreenFrame',
+      'Long-poll lấy khung JPEG mới nhất',
+      params: [
+        ('after', 'query', false, 'integer', 'Seq trước đó'),
+        ('wait', 'query', false, 'integer', 'Chờ ms'),
+      ],
+      binaryResp: true,
+    );
+    addOp(
+      '/api/screen/stream',
+      'get',
+      'Docker & Screen',
+      'getScreenMjpegStream',
+      'Luồng MJPEG liên tục',
+      binaryResp: true,
+    );
+    addOp(
+      '/api/screen/tiles',
+      'get',
+      'Docker & Screen',
+      'getScreenTiles',
+      'Tile vùng thay đổi màn hình',
+    );
+    addOp(
+      '/api/server/restart',
+      'post',
+      'Docker & Screen',
+      'restartServer',
+      'Khởi động lại muop-agent-server',
+    );
+    addOp(
+      '/api/server/shutdown',
+      'post',
+      'Docker & Screen',
+      'shutdownServer',
+      'Tắt muop-agent-server',
+    );
 
     // --- 11. Auth & Setup ---
-    addOp('/api/agy/auth/status', 'get', 'Auth & Setup', 'getAgyAuthStatus', 'Trạng thái đăng nhập agy');
-    addOp('/api/agy/auth/check', 'post', 'Auth & Setup', 'checkAgyAuth', 'Kiểm tra phiên đăng nhập agy');
-    addOp('/api/agy/auth/logout', 'post', 'Auth & Setup', 'logoutAgy', 'Đăng xuất tài khoản agy');
-    addOp('/api/agy/auth/login/start', 'post', 'Auth & Setup', 'startAgyLogin', 'Bắt đầu đăng nhập agy');
-    addOp('/api/agy/auth/login/submit', 'post', 'Auth & Setup', 'submitAgyLoginCode', 'Gửi mã xác thực agy', bodyExample: {'code': '4/0A...'});
-    addOp('/api/agy/auth/login/cancel', 'post', 'Auth & Setup', 'cancelAgyLogin', 'Hủy đăng nhập agy');
-    addOp('/api/agy/verification/recheck', 'post', 'Auth & Setup', 'recheckAgyVerification', 'Kiểm tra lại xác minh agy');
-    addOp('/api/claude/auth/status', 'get', 'Auth & Setup', 'getClaudeAuthStatus', 'Trạng thái đăng nhập Claude Code');
-    addOp('/api/claude/auth/logout', 'post', 'Auth & Setup', 'logoutClaude', 'Đăng xuất Claude Code');
-    addOp('/api/claude/auth/login/start', 'post', 'Auth & Setup', 'startClaudeLogin', 'Bắt đầu đăng nhập Claude Code');
-    addOp('/api/claude/auth/login/submit', 'post', 'Auth & Setup', 'submitClaudeLoginCode', 'Gửi mã xác thực Claude', bodyExample: {'code': 'code#state'});
-    addOp('/api/claude/auth/login/cancel', 'post', 'Auth & Setup', 'cancelClaudeLogin', 'Hủy đăng nhập Claude Code');
-    addOp('/api/setup/status', 'get', 'Auth & Setup', 'getSetupStatus', 'Trạng thái cài đặt công cụ & workspace');
-    addOp('/api/setup/install', 'post', 'Auth & Setup', 'installSetupTool', 'Cài đặt CLI agy hoặc claude', bodyExample: {'tool': 'claude'});
-    addOp('/api/setup/select', 'post', 'Auth & Setup', 'selectSetupClis', 'Lưu danh sách CLI đã chọn', bodyExample: {'clis': ['agy', 'claude']});
-    addOp('/api/setup/workspace', 'post', 'Auth & Setup', 'setSetupWorkspace', 'Đặt thư mục gốc workspace', bodyExample: {'path': '/path/to/workspace'});
-    addOp('/api/setup/tool-path', 'post', 'Auth & Setup', 'setSetupToolPath', 'Đặt đường dẫn binary thủ công', bodyExample: {'tool': 'agy', 'path': '/home/john/.local/bin/agy'});
-    addOp('/api/setup/complete', 'post', 'Auth & Setup', 'completeSetup', 'Đánh dấu hoàn tất wizard');
-    addOp('/api/verify/start', 'post', 'Auth & Setup', 'startVerifyJob', 'Chạy job kiểm tra dự án (MCP verify)', bodyExample: {'projectPath': '/path/to/project'});
-    addOp('/api/verify/status', 'get', 'Auth & Setup', 'getVerifyJobStatus', 'Trạng thái job verify', params: [('id', 'query', true, 'string', 'ID job')]);
-    addOp('/api/verify/cancel', 'post', 'Auth & Setup', 'cancelVerifyJob', 'Hủy job verify', bodyExample: {'id': 'verify-1'});
+    addOp(
+      '/api/agy/auth/status',
+      'get',
+      'Auth & Setup',
+      'getAgyAuthStatus',
+      'Trạng thái đăng nhập agy',
+    );
+    addOp(
+      '/api/agy/auth/check',
+      'post',
+      'Auth & Setup',
+      'checkAgyAuth',
+      'Kiểm tra phiên đăng nhập agy',
+    );
+    addOp(
+      '/api/agy/auth/logout',
+      'post',
+      'Auth & Setup',
+      'logoutAgy',
+      'Đăng xuất tài khoản agy',
+    );
+    addOp(
+      '/api/agy/auth/login/start',
+      'post',
+      'Auth & Setup',
+      'startAgyLogin',
+      'Bắt đầu đăng nhập agy',
+    );
+    addOp(
+      '/api/agy/auth/login/submit',
+      'post',
+      'Auth & Setup',
+      'submitAgyLoginCode',
+      'Gửi mã xác thực agy',
+      bodyExample: {'code': '4/0A...'},
+    );
+    addOp(
+      '/api/agy/auth/login/cancel',
+      'post',
+      'Auth & Setup',
+      'cancelAgyLogin',
+      'Hủy đăng nhập agy',
+    );
+    addOp(
+      '/api/agy/verification/recheck',
+      'post',
+      'Auth & Setup',
+      'recheckAgyVerification',
+      'Kiểm tra lại xác minh agy',
+    );
+    addOp(
+      '/api/claude/auth/status',
+      'get',
+      'Auth & Setup',
+      'getClaudeAuthStatus',
+      'Trạng thái đăng nhập Claude Code',
+    );
+    addOp(
+      '/api/claude/auth/logout',
+      'post',
+      'Auth & Setup',
+      'logoutClaude',
+      'Đăng xuất Claude Code',
+    );
+    addOp(
+      '/api/claude/auth/login/start',
+      'post',
+      'Auth & Setup',
+      'startClaudeLogin',
+      'Bắt đầu đăng nhập Claude Code',
+    );
+    addOp(
+      '/api/claude/auth/login/submit',
+      'post',
+      'Auth & Setup',
+      'submitClaudeLoginCode',
+      'Gửi mã xác thực Claude',
+      bodyExample: {'code': 'code#state'},
+    );
+    addOp(
+      '/api/claude/auth/login/cancel',
+      'post',
+      'Auth & Setup',
+      'cancelClaudeLogin',
+      'Hủy đăng nhập Claude Code',
+    );
+    addOp(
+      '/api/setup/status',
+      'get',
+      'Auth & Setup',
+      'getSetupStatus',
+      'Trạng thái cài đặt công cụ & workspace',
+    );
+    addOp(
+      '/api/setup/install',
+      'post',
+      'Auth & Setup',
+      'installSetupTool',
+      'Cài đặt CLI agy hoặc claude',
+      bodyExample: {'tool': 'claude'},
+    );
+    addOp(
+      '/api/setup/select',
+      'post',
+      'Auth & Setup',
+      'selectSetupClis',
+      'Lưu danh sách CLI đã chọn',
+      bodyExample: {
+        'clis': ['agy', 'claude'],
+      },
+    );
+    addOp(
+      '/api/setup/workspace',
+      'post',
+      'Auth & Setup',
+      'setSetupWorkspace',
+      'Đặt thư mục gốc workspace',
+      bodyExample: {'path': '/path/to/workspace'},
+    );
+    addOp(
+      '/api/setup/tool-path',
+      'post',
+      'Auth & Setup',
+      'setSetupToolPath',
+      'Đặt đường dẫn binary thủ công',
+      bodyExample: {'tool': 'agy', 'path': '/home/john/.local/bin/agy'},
+    );
+    addOp(
+      '/api/setup/complete',
+      'post',
+      'Auth & Setup',
+      'completeSetup',
+      'Đánh dấu hoàn tất wizard',
+    );
+    addOp(
+      '/api/verify/start',
+      'post',
+      'Auth & Setup',
+      'startVerifyJob',
+      'Chạy job kiểm tra dự án (MCP verify)',
+      bodyExample: {'projectPath': '/path/to/project'},
+    );
+    addOp(
+      '/api/verify/status',
+      'get',
+      'Auth & Setup',
+      'getVerifyJobStatus',
+      'Trạng thái job verify',
+      params: [('id', 'query', true, 'string', 'ID job')],
+    );
+    addOp(
+      '/api/verify/cancel',
+      'post',
+      'Auth & Setup',
+      'cancelVerifyJob',
+      'Hủy job verify',
+      bodyExample: {'id': 'verify-1'},
+    );
 
     // --- 12. Bridge ---
-    addOp('/api/bridge/status', 'get', 'Bridge', 'getBridgeStatus', 'Trạng thái cầu nối tới máy A');
-    addOp('/api/bridge/peer', 'post', 'Bridge', 'setBridgePeer', 'Đặt hoặc ngắt địa chỉ máy A', bodyExample: {'url': 'http://192.168.1.10:8787'});
-    addOp('/api/bridge/send', 'post', 'Bridge', 'bridgeSend', 'Gửi prompt tới máy A qua cầu nối', bodyExample: {'prompt': 'Chạy kiểm tra', 'projectPath': '/path/to/project', 'conversationId': '', 'agentName': 'Coordinator', 'model': 'claude-cli:claude-sonnet-4-5'});
-    addOp('/api/bridge/continue', 'post', 'Bridge', 'bridgeContinue', 'Chuyển tiếp conversation sang máy A', bodyExample: {'conversationId': 'conv-local', 'prompt': 'Làm tiếp bước 2', 'projectPath': '/path/to/project', 'model': 'claude-cli:claude-sonnet-4-5'});
-    addOp('/api/bridge/stop', 'post', 'Bridge', 'bridgeStop', 'Dừng lượt chạy trên máy A', bodyExample: {'conversationId': 'conv-123'});
-    addOp('/api/bridge/respond', 'post', 'Bridge', 'bridgeRespond', 'Proxy trả lời tương tác Claude trên máy A', bodyExample: {'conversationId': 'conv-123', 'toolUseId': 'toolu_01', 'decision': 'approve'});
-    addOp('/api/bridge/pending', 'get', 'Bridge', 'bridgePending', 'Proxy lấy tương tác chờ của máy A', params: [('conversationId', 'query', true, 'string', 'ID conversation')]);
-    addOp('/api/bridge/meta', 'get', 'Bridge', 'bridgeMeta', 'Proxy metadata model từ máy A');
-    addOp('/api/bridge/quota', 'get', 'Bridge', 'bridgeQuota', 'Proxy quota từ máy A', params: [('provider', 'query', true, 'string', 'agy hoặc claude')]);
-    addOp('/api/bridge/sessions', 'get', 'Bridge', 'bridgeSessions', 'Proxy danh sách conversation trên máy A');
-    addOp('/api/bridge/session', 'get', 'Bridge', 'bridgeSession', 'Proxy chi tiết conversation từ máy A', params: [('id', 'query', true, 'string', 'ID conversation')]);
-    addOp('/api/bridge/attachment', 'get', 'Bridge', 'bridgeAttachment', 'Proxy ảnh đính kèm của máy A', params: [('path', 'query', false, 'string', 'Đường dẫn ảnh')], binaryResp: true);
-    addOp('/api/bridge/fsmount', 'get', 'Bridge', 'bridgeFsmountList', 'Danh sách mount FUSE trên máy A');
-    addOp('/api/bridge/fsmount/mount', 'post', 'Bridge', 'bridgeFsmountMount', 'Mount workspace về máy A', bodyExample: {'urls': ['http://192.168.1.20:8787'], 'projectPath': '/path/to/proj', 'originHost': 'host-b'});
-    addOp('/api/bridge/fsmount/unmount', 'post', 'Bridge', 'bridgeFsmountUnmount', 'Gỡ mount trên máy A', bodyExample: {'mountPoint': '/path/to/mount'});
+    addOp(
+      '/api/bridge/status',
+      'get',
+      'Bridge',
+      'getBridgeStatus',
+      'Trạng thái cầu nối tới máy A',
+    );
+    addOp(
+      '/api/bridge/peer',
+      'post',
+      'Bridge',
+      'setBridgePeer',
+      'Đặt hoặc ngắt địa chỉ máy A',
+      bodyExample: {'url': 'http://192.168.1.10:8787'},
+    );
+    addOp(
+      '/api/bridge/send',
+      'post',
+      'Bridge',
+      'bridgeSend',
+      'Gửi prompt tới máy A qua cầu nối',
+      bodyExample: {
+        'prompt': 'Chạy kiểm tra',
+        'projectPath': '/path/to/project',
+        'conversationId': '',
+        'agentName': 'Coordinator',
+        'model': 'claude-cli:claude-sonnet-4-5',
+      },
+    );
+    addOp(
+      '/api/bridge/continue',
+      'post',
+      'Bridge',
+      'bridgeContinue',
+      'Chuyển tiếp conversation sang máy A',
+      bodyExample: {
+        'conversationId': 'conv-local',
+        'prompt': 'Làm tiếp bước 2',
+        'projectPath': '/path/to/project',
+        'model': 'claude-cli:claude-sonnet-4-5',
+      },
+    );
+    addOp(
+      '/api/bridge/stop',
+      'post',
+      'Bridge',
+      'bridgeStop',
+      'Dừng lượt chạy trên máy A',
+      bodyExample: {'conversationId': 'conv-123'},
+    );
+    addOp(
+      '/api/bridge/respond',
+      'post',
+      'Bridge',
+      'bridgeRespond',
+      'Proxy trả lời tương tác Claude trên máy A',
+      bodyExample: {
+        'conversationId': 'conv-123',
+        'toolUseId': 'toolu_01',
+        'decision': 'approve',
+      },
+    );
+    addOp(
+      '/api/bridge/pending',
+      'get',
+      'Bridge',
+      'bridgePending',
+      'Proxy lấy tương tác chờ của máy A',
+      params: [('conversationId', 'query', true, 'string', 'ID conversation')],
+    );
+    addOp(
+      '/api/bridge/meta',
+      'get',
+      'Bridge',
+      'bridgeMeta',
+      'Proxy metadata model từ máy A',
+    );
+    addOp(
+      '/api/bridge/quota',
+      'get',
+      'Bridge',
+      'bridgeQuota',
+      'Proxy quota từ máy A',
+      params: [('provider', 'query', true, 'string', 'agy hoặc claude')],
+    );
+    addOp(
+      '/api/bridge/sessions',
+      'get',
+      'Bridge',
+      'bridgeSessions',
+      'Proxy danh sách conversation trên máy A',
+    );
+    addOp(
+      '/api/bridge/session',
+      'get',
+      'Bridge',
+      'bridgeSession',
+      'Proxy chi tiết conversation từ máy A',
+      params: [('id', 'query', true, 'string', 'ID conversation')],
+    );
+    addOp(
+      '/api/bridge/attachment',
+      'get',
+      'Bridge',
+      'bridgeAttachment',
+      'Proxy ảnh đính kèm của máy A',
+      params: [('path', 'query', false, 'string', 'Đường dẫn ảnh')],
+      binaryResp: true,
+    );
+    addOp(
+      '/api/bridge/fsmount',
+      'get',
+      'Bridge',
+      'bridgeFsmountList',
+      'Danh sách mount FUSE trên máy A',
+    );
+    addOp(
+      '/api/bridge/fsmount/mount',
+      'post',
+      'Bridge',
+      'bridgeFsmountMount',
+      'Mount workspace về máy A',
+      bodyExample: {
+        'urls': ['http://192.168.1.20:8787'],
+        'projectPath': '/path/to/proj',
+        'originHost': 'host-b',
+      },
+    );
+    addOp(
+      '/api/bridge/fsmount/unmount',
+      'post',
+      'Bridge',
+      'bridgeFsmountUnmount',
+      'Gỡ mount trên máy A',
+      bodyExample: {'mountPoint': '/path/to/mount'},
+    );
 
     final json = <String, dynamic>{
       'openapi': '3.0.3',
       'info': {
         'title': 'Mướp Agent Server API',
         'version': '1.0.0',
-        'description':
-            'REST API (JSON camelCase, tối đa 64MB) và Socket.IO v4 realtime của Mướp Agent Monitor.',
+        'description': 'REST API (JSON camelCase, tối đa 64MB) và Socket.IO v4 realtime của Mướp Agent Monitor.',
       },
       'servers': [
         {'url': baseUrl, 'description': 'Active Server'},
       ],
       'tags': [
-        {'name': 'Meta & Health', 'description': 'Kiểm tra kết nối, metadata và quota'},
-        {'name': 'Sessions & History', 'description': 'Hội thoại và phân trang lịch sử'},
-        {'name': 'Chat & Scheduling', 'description': 'Gửi/dừng chat, hẹn giờ và tự gửi lại'},
-        {'name': 'Projects & Trash', 'description': 'Project, MCP tools và Thùng rác'},
+        {
+          'name': 'Meta & Health',
+          'description': 'Kiểm tra kết nối, metadata và quota',
+        },
+        {
+          'name': 'Sessions & History',
+          'description': 'Hội thoại và phân trang lịch sử',
+        },
+        {
+          'name': 'Chat & Scheduling',
+          'description': 'Gửi/dừng chat, hẹn giờ và tự gửi lại',
+        },
+        {
+          'name': 'Projects & Trash',
+          'description': 'Project, MCP tools và Thùng rác',
+        },
         {'name': 'Git', 'description': 'Lịch sử, trạng thái và push Git'},
-        {'name': 'Plans & Interactions', 'description': 'Duyệt kế hoạch và hỏi đáp'},
-        {'name': 'Files & FS Ops', 'description': 'Đọc/ghi tệp trong workspace và FUSE mount'},
-        {'name': 'LSP & Code', 'description': 'Go to definition, references, hover, symbols'},
-        {'name': 'SSH, SFTP & Processes', 'description': 'Quản lý máy SSH, thực thi lệnh, SFTP và tiến trình'},
-        {'name': 'Docker & Screen', 'description': 'Container Docker và luồng màn hình'},
-        {'name': 'Auth & Setup', 'description': 'Đăng nhập agy/Claude, wizard và verify'},
+        {
+          'name': 'Plans & Interactions',
+          'description': 'Duyệt kế hoạch và hỏi đáp',
+        },
+        {
+          'name': 'Files & FS Ops',
+          'description': 'Đọc/ghi tệp trong workspace và FUSE mount',
+        },
+        {
+          'name': 'LSP & Code',
+          'description': 'Go to definition, references, hover, symbols',
+        },
+        {
+          'name': 'SSH, SFTP & Processes',
+          'description': 'Quản lý máy SSH, thực thi lệnh, SFTP và tiến trình',
+        },
+        {
+          'name': 'Docker & Screen',
+          'description': 'Container Docker và luồng màn hình',
+        },
+        {
+          'name': 'Auth & Setup',
+          'description': 'Đăng nhập agy/Claude, wizard và verify',
+        },
         {'name': 'Bridge', 'description': 'Cầu nối điều khiển máy khác'},
       ],
       'paths': paths,
@@ -683,16 +1465,27 @@ class OpenApiFallbackSpec {
               'conversationId': {'type': 'string'},
               'agentName': {'type': 'string'},
               'model': {'type': 'string'},
-              'images': {'type': 'array', 'items': {'type': 'object'}},
+              'clientMessageId': {'type': 'string'},
+              'images': {
+                'type': 'array',
+                'items': {'type': 'object'},
+              },
             },
           },
           'ChatSendResponse': {
             'type': 'object',
             'properties': {
               'ok': {'type': 'boolean'},
+              'status': {
+                'type': 'string',
+                'enum': ['accepted', 'pending', 'failed', 'unknown'],
+              },
+              'clientMessageId': {'type': 'string'},
               'conversationId': {'type': 'string'},
+              'rootId': {'type': 'string'},
               'projectPath': {'type': 'string'},
               'source': {'type': 'string'},
+              'delivery': {'type': 'string'},
               'error': {'type': 'string'},
             },
           },
@@ -723,18 +1516,85 @@ class OpenApiFallbackSpec {
       },
       'x-socketio-events': {
         'clientToServer': [
-          {'event': 'request-sessions', 'payload': 'null', 'ack': 'Phát sessions:list'},
-          {'event': 'request-meta', 'payload': 'null', 'ack': 'Phát meta:update'},
-          {'event': 'chat:send', 'payload': 'ChatSendRequest', 'ack': 'ChatSendResponse'},
-          {'event': 'chat:stop', 'payload': '{ conversationId }', 'ack': '{ ok, stopped }'},
-          {'event': 'ssh:open', 'payload': '{ hostId, cols, rows }', 'ack': '{ ok, sessionId, error }'},
-          {'event': 'ssh:attach', 'payload': '{ sessionId }', 'ack': '{ ok, sessionId, hostName, buffer }'},
+          {
+            'event': 'request-sessions',
+            'payload': 'null',
+            'ack': 'Phát sessions:list',
+          },
+          {
+            'event': 'request-meta',
+            'payload': 'null',
+            'ack': 'Phát meta:update',
+          },
+          {
+            'event': 'conversation:watch',
+            'payload': '{ conversationId, viewId, cursor? }',
+            'ack':
+                '{ ok, rootId, viewId, mode, throughCursor, syncId, error? }',
+          },
+          {
+            'event': 'conversation:head',
+            'payload': '{ conversationId, rootId, viewId? }',
+            'ack': '{ ok, rootId, throughCursor, error? }',
+          },
+          {
+            'event': 'conversation:unwatch',
+            'payload': '{ viewId, conversationId }',
+            'ack': '{ ok, viewId }',
+          },
+          {
+            'event': 'chat:send',
+            'payload': 'ChatSendRequest',
+            'ack': 'ChatSendResponse',
+          },
+          {
+            'event': 'chat:stop',
+            'payload': '{ conversationId }',
+            'ack': '{ ok, stopped }',
+          },
+          {
+            'event': 'ssh:open',
+            'payload': '{ hostId, cols, rows }',
+            'ack': '{ ok, sessionId, error }',
+          },
+          {
+            'event': 'ssh:attach',
+            'payload': '{ sessionId }',
+            'ack': '{ ok, sessionId, hostName, buffer }',
+          },
         ],
         'serverToClient': [
-          {'event': 'sessions:list', 'payload': '{ sessions: [SessionSummary] }', 'when': 'Sau request-sessions'},
-          {'event': 'chat:stream', 'payload': 'ChatTurnStreamState', 'when': 'Trong lượt chat'},
-          {'event': 'session:update', 'payload': 'ConversationSession', 'when': 'Conversation thay đổi'},
-          {'event': 'ssh:data', 'payload': '{ sessionId, data }', 'when': 'Đầu ra terminal SSH'},
+          {
+            'event': 'sessions:list',
+            'payload': '{ sessions: [SessionSummary] }',
+            'when': 'Sau request-sessions',
+          },
+          {
+            'event': 'session:summary',
+            'payload': 'SessionSummary',
+            'when': 'Tóm tắt hội thoại trên sidebar thay đổi',
+          },
+          {
+            'event': 'session:removed',
+            'payload': '{ id }',
+            'when': 'Hội thoại bị xóa/ẩn',
+          },
+          {
+            'event': 'conversation:update',
+            'payload': '{ rootId, fromCursor, toCursor, upserts, removedStepIds, session? }',
+            'when':
+                'Phát vào room conversation:{rootId} khi hội thoại thay đổi',
+          },
+          {
+            'event': 'conversation:stream',
+            'payload': '{ rootId, turnId, streamSeq, stream }',
+            'when': 'Phát vào room conversation:{rootId} khi lượt đang stream',
+          },
+          {
+            'event': 'ssh:data',
+            'payload': '{ sessionId, data }',
+            'when': 'Đầu ra terminal SSH',
+          },
         ],
       },
     };

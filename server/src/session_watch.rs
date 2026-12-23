@@ -1,11 +1,10 @@
-//! Vòng theo dõi thay đổi session (mỗi 1,5 giây): phát `session:update`, `streams:update`, `projects:update`.
+//! Vòng theo dõi thay đổi session (mỗi 1,5 giây): phát delta theo room và tóm tắt sidebar.
 //!
 //! Toàn bộ phần đọc đĩa, quét DB và dựng session chạy trong `spawn_blocking`. Trước đây chạy trực tiếp trên
 //! worker của tokio nên mỗi lần đổi làm đứng các request khác (chat gửi tin, API), xem AGENTS.md mục 5.2.
 
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
-
-use serde_json::json;
 
 use crate::chat::AppState;
 use crate::scanner;
@@ -16,7 +15,7 @@ const TICK: Duration = Duration::from_millis(1500);
 /// Trạng thái giữ qua các lần kiểm tra. Đưa vào và lấy ra khỏi `spawn_blocking`
 struct WatchState {
     tracker: scanner::SessionChangeTracker,
-    last_streams: Option<String>,
+    running: HashMap<String, bool>,
 }
 
 /// Chạy vòng lặp theo dõi cho đến khi tiến trình thoát
@@ -24,7 +23,7 @@ pub async fn run(state: AppState) {
     let mut ticker = tokio::time::interval(TICK);
     let mut ws = WatchState {
         tracker: scanner::init_session_change_tracker(),
-        last_streams: None,
+        running: HashMap::new(),
     };
     loop {
         ticker.tick().await;
@@ -43,7 +42,7 @@ pub async fn run(state: AppState) {
                 tracing::warn!("Vòng theo dõi session lỗi, dựng lại trạng thái: {e}");
                 WatchState {
                     tracker: scanner::init_session_change_tracker(),
-                    last_streams: None,
+                    running: HashMap::new(),
                 }
             }
         };
@@ -53,58 +52,73 @@ pub async fn run(state: AppState) {
 /// Một lần kiểm tra: chạy đồng bộ, gọi từ `spawn_blocking`
 fn poll_once(state: &AppState, ws: &mut WatchState) {
     // Lượt đã nhận lại mà tiến trình đã kết thúc: đóng stream và làm mới session
-    for cid in crate::chat::recovery::reconcile_adopted_turns(state) {
+    let mut recovered: HashMap<_, _> = state
+        .active_streams
+        .lock()
+        .map(|streams| {
+            streams
+                .iter()
+                .filter(|(_, s)| s.active_step_type == "recovered")
+                .map(|(id, s)| (id.clone(), s.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let closed = crate::chat::recovery::reconcile_adopted_turns(state);
+    for cid in &closed {
+        if let Some(stream) = recovered.remove(cid) {
+            state.finish_recovered_stream(stream);
+        }
         // Lượt từ Zalo được nhận lại: gửi câu trả lời vào nhóm (không đi qua `finish_turn`)
-        crate::zalobot::reply::on_recovered_turn_finished(&cid);
+        crate::zalobot::reply::on_recovered_turn_finished(cid);
         // Tương tự cho lượt Telegram (bản chờ nằm trong bảng riêng)
-        crate::telegram::reply::on_recovered_turn_finished(&cid);
-        state.broadcast_session_update(&cid);
+        crate::telegram::reply::on_recovered_turn_finished(cid);
         // Lượt nhận lại đã kết thúc (không đi qua `finish_turn`): gửi tin đang xếp hàng follow-up của nó
-        crate::chat::queue::drain_follow_up(state, &cid);
-        crate::delegation::wake::kick(&cid);
+        crate::chat::queue::drain_follow_up(state, cid);
+        crate::delegation::wake::kick(cid);
     }
     let changes = scanner::detect_changed_sessions(&mut ws.tracker);
 
-    for rid in &changes.removed_ids {
-        if crate::delegation::is_delegated_child(rid) {
-            continue;
-        }
-        if let Some(io) = state.io.of("/") {
-            let _ = io.emit("session:removed", &json!({ "id": rid }));
-        }
-    }
-
-    let streams_now = state
+    // Theo dõi chuyển trạng thái thay vì sao chép toàn bộ văn bản mỗi lần có token.
+    let running: HashMap<_, _> = state
         .active_streams
         .lock()
-        .map(|g| g.clone())
+        .map(|streams| {
+            streams
+                .iter()
+                .map(|(id, s)| (id.clone(), s.is_running))
+                .collect()
+        })
         .unwrap_or_default();
-    let visible_streams: std::collections::HashMap<_, _> = streams_now
+    let mut changed = changes.changed_sessions;
+    changed.extend(closed);
+    changed.extend(
+        running
+            .iter()
+            .filter(|(id, status)| ws.running.get(*id) != Some(*status))
+            .map(|(id, _)| id.clone()),
+    );
+    changed.extend(
+        ws.running
+            .keys()
+            .filter(|id| !running.contains_key(*id))
+            .cloned(),
+    );
+    ws.running = running;
+    let mut roots: HashSet<_> = changed
         .iter()
-        .filter(|(id, _)| !crate::delegation::is_delegated_child(id))
-        .map(|(k, v)| (k.clone(), v.clone()))
+        .map(|id| crate::conversation_sync::root_id(id))
         .collect();
-    if let Ok(serialized) = serde_json::to_string(&visible_streams) {
-        if ws.last_streams.as_deref() != Some(serialized.as_str()) {
-            ws.last_streams = Some(serialized);
-            if let Some(io) = state.io.of("/") {
-                let _ = io.emit(
-                    "streams:update",
-                    &json!({ "activeStreams": crate::chat::thread::root_streams(&visible_streams) }),
-                );
-            }
+    for rid in &changes.removed_ids {
+        let root = crate::conversation_sync::root_id(rid);
+        if root != *rid {
+            roots.insert(root);
+            continue;
         }
+        roots.remove(rid);
+        crate::socket::remove_conversation(&state.io, rid);
     }
-
-    if !changes.changed_sessions.is_empty() {
-        let mut emitted = std::collections::HashSet::new();
-        for sid in &changes.changed_sessions {
-            let target =
-                crate::delegation::root_for_delegated_child(sid).unwrap_or_else(|| sid.clone());
-            if emitted.insert(target.clone()) {
-                state.broadcast_session_update(&target);
-            }
-        }
+    for root in roots {
+        state.publish_root(&root);
     }
 
     if changes.projects_changed {

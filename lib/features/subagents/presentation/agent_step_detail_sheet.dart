@@ -1,6 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'package:muop_agent/features/chat/domain/model_groups.dart';
 import 'package:muop_agent/features/server_files/presentation/server_file_browser_sheet.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 import 'package:muop_agent/features/sessions/presentation/agent_presentation.dart';
@@ -12,7 +13,7 @@ Future<void> showAgentStepDetailSheet(
   BuildContext context,
   AgentStep step, {
   void Function(String filePath, GroupedFileChange? change)?
-      onInspectFileChange,
+  onInspectFileChange,
   ValueChanged<String>? onDownloadFile,
 }) {
   final colorScheme = Theme.of(context).colorScheme;
@@ -44,6 +45,7 @@ Future<void> showAgentStepDetailSheet(
       final modelInfo = step.model.isNotEmpty
           ? parseSubagentModelInfo(
               rawModel: step.model,
+              explicitEffort: step.modelEffort,
               fallbackProvider: step.provider,
             )
           : null;
@@ -96,9 +98,13 @@ Future<void> showAgentStepDetailSheet(
                     if (modelInfo != null && modelInfo.hasModel)
                       _StepMetaChip(
                         icon: Icons.memory_rounded,
-                        label: modelInfo.providerLabel.isNotEmpty
-                            ? '${modelInfo.providerLabel} · ${modelInfo.displayModel}'
-                            : modelInfo.displayModel,
+                        label: [
+                          if (modelInfo.providerLabel.isNotEmpty)
+                            '${modelInfo.providerLabel} · ',
+                          modelInfo.displayModel,
+                          if (modelInfo.hasEffort)
+                            ' (${ModelGroup.effortLabel(modelInfo.effortKey)})',
+                        ].join(),
                       ),
                     if (totalStepTokens > 0)
                       _StepMetaChip(
@@ -169,9 +175,10 @@ Future<void> showAgentStepDetailSheet(
                                 .startsWith('/'))
                               FilledButton.tonalIcon(
                                 onPressed: () {
-                                  final p = (tc.targetPath ??
-                                          '${tc.args['Path'] ?? ''}')
-                                      .trim();
+                                  final p =
+                                      (tc.targetPath ??
+                                              '${tc.args['Path'] ?? ''}')
+                                          .trim();
                                   inspectPath(ctx, p);
                                 },
                                 style: FilledButton.styleFrom(

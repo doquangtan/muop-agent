@@ -12,10 +12,7 @@ import 'package:muop_agent/features/subagents/presentation/subagent_detail_sheet
 import 'package:muop_agent/features/subagents/presentation/subagent_detail_view.dart';
 
 class _FakeSubagentRepo extends SubagentRepository {
-  _FakeSubagentRepo({
-    this.detailToReturn,
-    this.cancelCompleter,
-  });
+  _FakeSubagentRepo({this.detailToReturn, this.cancelCompleter});
 
   SubagentDetail? detailToReturn;
   Completer<String?>? cancelCompleter;
@@ -106,7 +103,8 @@ SubagentDetail _sampleDetail({
         status: 'DONE',
         createdAt: now.add(const Duration(seconds: 5)),
         content: '',
-        thinking: 'Cần kiểm tra file server/src/infra/isolation.rs trước khi sửa.',
+        thinking:
+            'Cần kiểm tra file server/src/infra/isolation.rs trước khi sửa.',
         toolCalls: const [],
         inputTokens: 0,
         outputTokens: 0,
@@ -167,10 +165,7 @@ SubagentDetail _sampleDetail({
       planStatus: 'executing',
       wave: 0,
       estimatedComplexity: 'medium',
-      scopeFiles: [
-        'server/src/infra/isolation.rs',
-        'server/src/main.rs',
-      ],
+      scopeFiles: ['server/src/infra/isolation.rs', 'server/src/main.rs'],
       dependsOn: ['T0'],
       acceptanceCriteria: ['cargo test sạch 100%'],
       retriesUsed: 1,
@@ -180,35 +175,43 @@ SubagentDetail _sampleDetail({
 
 void main() {
   group('Subagent model & status parsing', () {
-    test('parseSubagentModelInfo tách đúng provider, model và mức suy nghĩ', () {
-      final codex = parseSubagentModelInfo(rawModel: 'codex:gpt-6.2-sol-high');
-      expect(codex.providerLabel, 'Codex');
-      expect(codex.modelName, 'GPT-6.2 Sol');
-      expect(codex.effortKey, 'high');
-      expect(codex.effortLabel, 'Cao (High)');
+    test(
+      'parseSubagentModelInfo tách đúng provider, model và mức suy nghĩ',
+      () {
+        final codex = parseSubagentModelInfo(
+          rawModel: 'codex:gpt-6.2-sol-high',
+        );
+        expect(codex.providerLabel, 'Codex');
+        expect(codex.modelName, 'GPT 6.2 Sol');
+        expect(codex.effortKey, 'high');
+        expect(codex.effortLabel, 'Cao (High)');
 
-      final claude = parseSubagentModelInfo(
-        rawModel: 'claude-cli:claude-opus-4-6-max',
-      );
-      expect(claude.providerLabel, 'Claude');
-      expect(claude.effortKey, 'max');
-      expect(claude.effortLabel, 'Tối đa (Max)');
+        final claude = parseSubagentModelInfo(
+          rawModel: 'claude-cli:claude-opus-4-6-max',
+        );
+        expect(claude.providerLabel, 'Claude');
+        expect(claude.effortKey, 'max');
+        expect(claude.effortLabel, 'Tối đa (Max)');
 
-      final explicit = parseSubagentModelInfo(
-        rawModel: 'codex:gpt-6.2-sol',
-        explicitEffort: 'xhigh',
-      );
-      expect(explicit.effortKey, 'xhigh');
-      expect(explicit.effortLabel, 'Rất cao (XHigh)');
-    });
+        final explicit = parseSubagentModelInfo(
+          rawModel: 'codex:gpt-6.2-sol',
+          explicitEffort: 'xhigh',
+        );
+        expect(explicit.effortKey, 'xhigh');
+        expect(explicit.effortLabel, 'Rất cao (XHigh)');
+      },
+    );
 
-    test('AgentStatus.fromName ánh xạ đúng failed, cancelled, blocked, queued', () {
-      expect(AgentStatus.fromName('failed'), AgentStatus.error);
-      expect(AgentStatus.fromName('cancelled'), AgentStatus.cancelled);
-      expect(AgentStatus.fromName('blocked'), AgentStatus.blocked);
-      expect(AgentStatus.fromName('queued'), AgentStatus.waiting);
-      expect(AgentStatus.fromName('planned'), AgentStatus.waiting);
-    });
+    test(
+      'AgentStatus.fromName ánh xạ đúng failed, cancelled, blocked, queued',
+      () {
+        expect(AgentStatus.fromName('failed'), AgentStatus.error);
+        expect(AgentStatus.fromName('cancelled'), AgentStatus.cancelled);
+        expect(AgentStatus.fromName('blocked'), AgentStatus.blocked);
+        expect(AgentStatus.fromName('queued'), AgentStatus.waiting);
+        expect(AgentStatus.fromName('planned'), AgentStatus.waiting);
+      },
+    );
   });
 
   group('SubagentDetailView thống nhất', () {
@@ -247,7 +250,7 @@ void main() {
 
         // Header: tiêu đề, model, mức suy nghĩ, token tổng (12.4k thay vì 0)
         expect(find.text('T1 · Công tắc cô lập server thử'), findsOneWidget);
-        expect(find.text('Codex · GPT-6.2 Sol'), findsOneWidget);
+        expect(find.text('Codex · GPT 6.2 Sol'), findsOneWidget);
         expect(find.text('Suy nghĩ: Cao (High)'), findsOneWidget);
         expect(find.text('12.4k'), findsOneWidget);
         expect(repo.fetchCalls, greaterThanOrEqualTo(1));
@@ -265,13 +268,18 @@ void main() {
         expect(find.text('server/src/main.rs'), findsOneWidget);
         await tester.tap(find.text('Diff'));
         await tester.pumpAndSettle();
-        expect(inspectedPaths, ['/work/muop-agent/server/src/infra/isolation.rs']);
+        expect(inspectedPaths, [
+          '/work/muop-agent/server/src/infra/isolation.rs',
+        ]);
 
         // Bấm tab Prompt & Cấu hình → thấy full prompt + tiêu chí nghiệm thu
         await tester.tap(find.byKey(const Key('subagent-tab-prompt')));
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('subagent-full-prompt')), findsOneWidget);
-        expect(find.textContaining('cô lập toàn bộ server thử'), findsOneWidget);
+        expect(
+          find.textContaining('cô lập toàn bộ server thử'),
+          findsOneWidget,
+        );
         expect(find.text('cargo test sạch 100%'), findsOneWidget);
       },
     );
@@ -385,10 +393,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.text('Đang hủy…'), findsNothing);
-        expect(
-          find.text('Task đã kết thúc trước khi hủy.'),
-          findsOneWidget,
-        );
+        expect(find.text('Task đã kết thúc trước khi hủy.'), findsOneWidget);
         expect(repo.fetchCalls, greaterThan(beforeFetch));
       },
     );
@@ -508,7 +513,7 @@ void main() {
 
         // Hiển thị đúng provider/model thật (Codex, KHÔNG phải hardcoded Antigravity)
         expect(find.text('Coordinator'), findsOneWidget);
-        expect(find.text('Codex · GPT-5.4'), findsOneWidget);
+        expect(find.text('Codex · GPT 5.4'), findsOneWidget);
         expect(find.text('Suy nghĩ: Cao (High)'), findsOneWidget);
         expect(find.text('5.5k'), findsOneWidget);
         expect(find.text('Đang đọc kế hoạch...'), findsOneWidget);

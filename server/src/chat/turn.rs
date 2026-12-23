@@ -114,6 +114,16 @@ impl TurnCtx {
             crate::delegation::register_child_mapping(cid, root);
         }
         super::handoff::on_conversation_known(self.request.client_message_id.as_deref(), cid);
+        // Provider báo id conversation của lượt mang mã tin nhắn này (có thể đến sau phản hồi gửi): gắn vào mã
+        if let Some(client) = self
+            .request
+            .client_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            crate::infra::store::client_message_conversation_known(client, cid);
+        }
         // Lượt từ Zalo: gắn conversation vào bản chờ trả lời (để nhận lại được sau khi restart)
         if let Some(client) = self.request.client_message_id.as_deref() {
             let base = crate::zalobot::reply::base_client_id(client);

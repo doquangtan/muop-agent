@@ -3,14 +3,16 @@ library;
 
 import 'dart:convert';
 
+import 'package:muop_agent/features/chat/domain/model_groups.dart';
+
 /// Rút gọn id model có tiền tố provider (`claude-cli:`, `codex:`, `agy:`).
 String shortPmModelName(String model) {
   final trimmed = model.trim();
+  if (isCodexModelId(trimmed)) {
+    return formatModelDisplay(trimmed);
+  }
   if (trimmed.startsWith('claude-cli:')) {
     return trimmed.substring('claude-cli:'.length);
-  }
-  if (trimmed.startsWith('codex:')) {
-    return trimmed.substring('codex:'.length);
   }
   if (trimmed.startsWith('agy:')) {
     return trimmed.substring('agy:'.length);
@@ -47,19 +49,21 @@ String pmVerdictLabel(String verdict) => switch (verdict) {
 };
 
 /// Nhãn tiếng Việt cho trạng thái task trong kế hoạch PM.
-String pmTaskStatusLabel(String status) => switch (status) {
-  'planned' => 'Chờ duyệt',
-  'queued' => 'Đang xếp hàng',
-  'running' => 'Đang chạy',
-  'completed' => 'Hoàn tất',
-  'failed' => 'Thất bại',
-  'blocked' => 'Bị chặn',
-  'superseded' => 'Đã thay thế',
-  'skipped' => 'Đã bỏ qua',
-  'cancelled' => 'Đã hủy',
-  'interrupted' => 'Gián đoạn',
-  _ => status,
-};
+String pmTaskStatusLabel(String status, {String? planStatus}) =>
+    switch (status) {
+      'planned' when planStatus == 'pending_approval' => 'Chờ duyệt',
+      'planned' => 'Chờ chạy',
+      'queued' => 'Đang xếp hàng',
+      'running' => 'Đang chạy',
+      'completed' => 'Hoàn tất',
+      'failed' => 'Thất bại',
+      'blocked' => 'Bị chặn',
+      'superseded' => 'Đã thay thế',
+      'skipped' => 'Đã bỏ qua',
+      'cancelled' => 'Đã hủy',
+      'interrupted' => 'Gián đoạn',
+      _ => status,
+    };
 
 /// Nhãn tiếng Việt ngắn cho loại sự kiện PM (`kind`).
 String pmEventKindLabel(String kind) => switch (kind) {

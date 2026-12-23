@@ -373,7 +373,10 @@ void main() {
       ),
     ]);
 
-    ChatTurnStreamState stream({required bool awaitingAnswer, bool isRunning = true}) {
+    ChatTurnStreamState stream({
+      required bool awaitingAnswer,
+      bool isRunning = true,
+    }) {
       return ChatTurnStreamState(
         conversationId: 'cid-agy-card',
         projectPath: '',
@@ -449,38 +452,36 @@ void main() {
       expect(find.text(_question), findsOneWidget);
     });
 
-    testWidgets(
-      'đã gửi đáp án (outgoing sent) thì khóa nút chờ transcript, gửi lỗi thì mở lại',
-      (tester) async {
-        OutgoingMessage msg(OutgoingStatus status) => OutgoingMessage(
-          id: 'm-1',
-          text: 'Trả lời câu hỏi:\n- Duyệt kế hoạch?: Duyệt',
-          images: const [],
-          targetKey: 'cid-agy-card',
-          projectPath: '',
-          model: '',
-          agentName: 'Coordinator',
-          baselineCount: 0,
-          createdAt: DateTime.now(),
-          status: status,
-          conversationId: 'cid-agy-card',
-        );
+    testWidgets('đang gửi đáp án thì khóa nút, gửi lỗi thì mở lại', (
+      tester,
+    ) async {
+      OutgoingMessage msg(OutgoingStatus status) => OutgoingMessage(
+        id: 'm-1',
+        text: 'Trả lời câu hỏi:\n- Duyệt kế hoạch?: Duyệt',
+        images: const [],
+        targetKey: 'cid-agy-card',
+        projectPath: '',
+        model: '',
+        agentName: 'Coordinator',
+        createdAt: DateTime.now(),
+        status: status,
+        conversationId: 'cid-agy-card',
+      );
 
-        await _pump(
-          tester,
-          claudeSession,
-          outgoingMessages: [msg(OutgoingStatus.sent)],
-        );
-        expect(find.text('Đang gửi…'), findsOneWidget);
+      await _pump(
+        tester,
+        claudeSession,
+        outgoingMessages: [msg(OutgoingStatus.sending)],
+      );
+      expect(find.widgetWithText(FilledButton, 'Đang gửi…'), findsOneWidget);
 
-        await _pump(
-          tester,
-          claudeSession,
-          outgoingMessages: [msg(OutgoingStatus.failed)],
-        );
-        expect(find.text('Gửi trả lời'), findsOneWidget);
-      },
-    );
+      await _pump(
+        tester,
+        claudeSession,
+        outgoingMessages: [msg(OutgoingStatus.failed)],
+      );
+      expect(find.text('Gửi trả lời'), findsOneWidget);
+    });
   });
 
   group('Trả lời câu hỏi nằm đúng thứ tự trong lịch sử', () {
@@ -530,7 +531,7 @@ void main() {
       expect(answerY, lessThan(afterY));
     });
 
-    test('tin trả lời đã có trong lịch sử thì không còn là tin đang chờ', () {
+    test('chỉ gỡ đáp án tạm khi socket xác nhận đúng mã tin', () {
       final message = OutgoingMessage(
         id: 'm-answer',
         text: formatAskAnswer(
@@ -544,16 +545,14 @@ void main() {
         projectPath: '',
         model: '',
         agentName: 'Coordinator',
-        baselineCount: 0,
         createdAt: DateTime(2026, 12, 4, 10),
-        status: OutgoingStatus.sent,
         conversationId: 'cid-agy-card',
       );
-      final steps = [_step(index: 0, type: 'USER_INPUT', content: answer)];
-      expect(
-        visibleOutgoing([message], steps, DateTime(2026, 12, 4, 10, 0, 5)),
-        isEmpty,
-      );
+      final sending = startOutgoing(const OutgoingDispatchState(), message);
+      final other = settleOutgoingFromSocket(sending, 'other-answer');
+      expect(other.visibleFor(message.targetKey).single.id, message.id);
+      final confirmed = settleOutgoingFromSocket(other, message.id);
+      expect(confirmed.visibleFor(message.targetKey), isEmpty);
     });
   });
 

@@ -13,6 +13,7 @@ AgentStep _step({
   String content = '',
   String status = 'DONE',
   String model = '',
+  String modelEffort = '',
 }) {
   return AgentStep(
     stepIndex: index,
@@ -31,6 +32,7 @@ AgentStep _step({
     vietnameseTitle: 'Trả lời',
     vietnameseDetail: '',
     model: model,
+    modelEffort: modelEffort,
   );
 }
 
@@ -197,6 +199,41 @@ void main() {
     expect(find.byKey(const ValueKey('response_meta_2')), findsOneWidget);
     expect(find.text(expected), findsOneWidget);
     expect(expected.endsWith('26/12/18 19:14:58'), isTrue);
+  });
+
+  testWidgets('mỗi phản hồi giữ tên và mức suy luận đã lưu', (tester) async {
+    final t0 = DateTime(2026, 12, 18, 19, 14, 46);
+    await _pumpCanvas(
+      tester,
+      _session([
+        _step(index: 0, type: 'USER_INPUT', at: t0, content: 'Lượt Codex'),
+        _step(
+          index: 1,
+          type: 'PLANNER_RESPONSE',
+          at: t0.add(const Duration(seconds: 4)),
+          content: 'Trả lời của Codex',
+          model: 'gpt-6.2-sol',
+          modelEffort: 'high',
+        ),
+        _step(
+          index: 2,
+          type: 'USER_INPUT',
+          at: t0.add(const Duration(seconds: 8)),
+          content: 'Lượt Claude',
+        ),
+        _step(
+          index: 3,
+          type: 'PLANNER_RESPONSE',
+          at: t0.add(const Duration(seconds: 12)),
+          content: 'Trả lời của Claude',
+          model: 'claude-haiku-5-5',
+          modelEffort: 'high',
+        ),
+      ]),
+    );
+    expect(find.text('GPT 6.2 Sol (High)'), findsOneWidget);
+    expect(find.text('Claude Haiku 5.5 (High)'), findsOneWidget);
+    expect(find.byTooltip('GPT 6.2 Sol (High)'), findsOneWidget);
   });
 
   testWidgets('lượt đang chạy (session running) chưa hiện thời gian', (

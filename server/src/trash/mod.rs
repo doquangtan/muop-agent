@@ -1,11 +1,12 @@
 //! Thùng rác: xóa vĩnh viễn conversation và project đã ẩn.
 //!
-//! Đây là thao tác XÓA FILE THẬT (transcript agy/Claude, thư mục project) và không hoàn tác được.
+//! Đây là thao tác XÓA FILE THẬT (transcript agy/Claude/Codex, thư mục project) và không hoàn tác được.
 //! Mọi đường dẫn đều được kiểm tra trước khi xóa: id và tên phải hợp lệ, không được là liên kết mềm.
 //! Không còn giới hạn theo thư mục project hay điểm mount: người dùng tự chịu trách nhiệm.
 
-use std::fs;
+use crate::scanner::codex_rollout;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 /// Conversation id hợp lệ: chỉ chữ/số, `-`, `_`; tối đa 128 ký tự. Chặn path traversal khi ghép đường dẫn.
 pub fn is_safe_conversation_id(id: &str) -> bool {
@@ -54,6 +55,56 @@ pub fn conversation_paths_in(
         .collect()
 }
 
+/// Tìm mọi rollout trùng UUID, kể cả bản lưu trữ và bản trùng tên phiên ở ngày khác.
+fn codex_rollout_paths(cid: &str, home: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut paths = Vec::new();
+    if !codex_rollout::is_uuid(cid) {
+        return Ok(paths);
+    }
+    for folder in ["sessions", "archived_sessions"] {
+        collect_codex_rollouts(cid, &home.join(folder), 0, false, &mut paths)?;
+    }
+    Ok(paths)
+}
+
+fn collect_codex_rollouts(
+    cid: &str,
+    dir: &Path,
+    depth: usize,
+    through_link: bool,
+    paths: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let read_error = |e| format!("Không đọc được {}: {e}", dir.display());
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(read_error(e)),
+    };
+    let through_link = through_link || meta.is_symlink();
+    let entries = fs::read_dir(dir).map_err(read_error)?;
+    for entry in entries {
+        let entry = entry.map_err(read_error)?;
+        let path = entry.path();
+        let kind = entry.file_type().map_err(read_error)?;
+        if kind.is_dir() || (kind.is_symlink() && path.is_dir()) {
+            if depth < codex_rollout::MAX_WALK_DEPTH {
+                collect_codex_rollouts(cid, &path, depth + 1, through_link, paths)?;
+            }
+        } else if path.extension().is_some_and(|ext| ext == "jsonl")
+            && codex_rollout::session_id_from_file_name(&path).as_deref() == Some(cid)
+        {
+            if through_link || !kind.is_file() {
+                return Err(format!(
+                    "{} không phải tệp rollout an toàn để xóa",
+                    path.display()
+                ));
+            }
+            paths.push(path);
+        }
+    }
+    Ok(())
+}
+
 /// Xóa một file hoặc thư mục. Liên kết mềm bị từ chối (không theo vào đích để không xóa nhầm nơi khác).
 pub fn remove_path(path: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(path)
@@ -79,11 +130,18 @@ pub fn purge_conversation_in(
     brain: &Path,
     conversations: &Path,
     claude_projects: &Path,
+    codex_home: &Path,
 ) -> Result<usize, String> {
     if !is_safe_conversation_id(cid) {
         return Err("Conversation id không hợp lệ".to_string());
     }
-    let paths = conversation_paths_in(cid, brain, conversations, claude_projects);
+    let mut paths = codex_rollout_paths(cid, codex_home)?;
+    paths.extend(conversation_paths_in(
+        cid,
+        brain,
+        conversations,
+        claude_projects,
+    ));
     for p in &paths {
         remove_path(p)?;
     }
@@ -175,7 +233,7 @@ mod tests {
         fs::write(proj.join("cid-1.jsonl"), b"{}").unwrap();
         fs::write(proj.join("cid-2.jsonl"), b"{}").unwrap();
 
-        let n = purge_conversation_in("cid-1", &brain, &conv, &claude).unwrap();
+        let n = purge_conversation_in("cid-1", &brain, &conv, &claude, t.path()).unwrap();
         assert_eq!(n, 4); // brain dir, cid-1.db, cid-1.jsonl, cid-1 subagent dir
         assert!(!brain.join("cid-1").exists());
         assert!(!conv.join("cid-1.db").exists());
@@ -188,12 +246,60 @@ mod tests {
     }
 
     #[test]
+    fn purges_codex_rollouts_from_sessions_and_archive() {
+        let t = TempDir::new("codex");
+        let cid = "01900000-0000-7000-8000-000000000001";
+        let name = format!("rollout-2026-12-23T12-00-00-{cid}.jsonl");
+        let active = t.path().join("sessions/2026/12/23").join(&name);
+        let duplicate = t.path().join("sessions/2026/12/22").join(&name);
+        let archived = t.path().join("archived_sessions").join(&name);
+        for path in [&active, &duplicate, &archived] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"{}").unwrap();
+        }
+        let unrelated = active.with_file_name(
+            "rollout-2026-12-23T12-00-00-01900000-0000-7000-8000-000000000002.jsonl",
+        );
+        fs::write(&unrelated, b"{}").unwrap();
+
+        let other = t.path().join("other");
+        let n = purge_conversation_in(cid, &other, &other, &other, t.path()).unwrap();
+        assert_eq!(n, 3);
+        assert!(!active.exists());
+        assert!(!duplicate.exists());
+        assert!(!archived.exists());
+        assert!(unrelated.exists());
+        assert_eq!(
+            purge_conversation_in(cid, &other, &other, &other, t.path()).unwrap(),
+            0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_codex_rollout_in_symlinked_directory() {
+        let t = TempDir::new("codex-symlink");
+        let cid = "01900000-0000-7000-8000-000000000001";
+        let sessions = t.path().join("sessions");
+        let outside = t.path().join("outside");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let target = outside.join(format!("rollout-2026-12-23T12-00-00-{cid}.jsonl"));
+        fs::write(&target, b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, sessions.join("2026")).unwrap();
+
+        let other = t.path().join("other");
+        assert!(purge_conversation_in(cid, &other, &other, &other, t.path()).is_err());
+        assert!(target.exists());
+    }
+
+    #[test]
     fn purge_refuses_unsafe_id_without_touching_disk() {
         let t = TempDir::new("unsafe");
         let brain = t.path().join("brain");
         fs::create_dir_all(&brain).unwrap();
         fs::write(t.path().join("keep.txt"), b"x").unwrap();
-        let r = purge_conversation_in("../", &brain, t.path(), t.path());
+        let r = purge_conversation_in("../", &brain, t.path(), t.path(), t.path());
         assert!(r.is_err());
         assert!(t.path().join("keep.txt").exists());
     }
@@ -208,7 +314,7 @@ mod tests {
         let brain = t.path().join("brain");
         fs::create_dir_all(&brain).unwrap();
         std::os::unix::fs::symlink(&target, brain.join("cid-9")).unwrap();
-        let r = purge_conversation_in("cid-9", &brain, t.path(), t.path());
+        let r = purge_conversation_in("cid-9", &brain, t.path(), t.path(), t.path());
         assert!(r.is_err());
         assert!(
             target.join("data.txt").exists(),

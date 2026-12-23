@@ -9,6 +9,13 @@ import 'package:muop_agent/features/sessions/domain/session_share.dart';
 abstract class SessionRepository {
   Stream<List<ConversationSession>> get sessionsListStream;
 
+  /// Danh sách tóm tắt cho sidebar (`sessions:list`), tách riêng khỏi kho chi tiết.
+  Stream<List<SessionSummary>> get sessionsSummaryListStream =>
+      const Stream.empty();
+
+  /// Cập nhật tóm tắt từng conversation riêng lẻ cho sidebar (`session:summary`).
+  Stream<SessionSummary> get sessionSummaryStream => const Stream.empty();
+
   Stream<ServerMeta> get metaStream;
 
   Stream<Map<String, ChatTurnStreamState>> get activeStreamsStream;
@@ -27,6 +34,18 @@ abstract class SessionRepository {
   void leaveConversation(String conversationId);
 
   Future<List<ConversationSession>?> fetchRemoteSessions(String address);
+
+  /// Danh sách tóm tắt sidebar qua HTTP `/api/sessions` (tách khỏi kho chi tiết).
+  Future<List<SessionSummary>?> fetchRemoteSessionSummaries(
+    String address,
+  ) async => null;
+
+  /// Một trang đồng bộ room hội thoại qua HTTP `GET /api/conversation/sync?syncId=...&pageToken=...`.
+  Future<ConversationSyncPage?> fetchConversationSyncPage({
+    required String address,
+    required String syncId,
+    String? pageToken,
+  }) async => null;
 
   /// Xóa (ẩn) conversation khỏi muop. Chỉ thành công khi máy chủ xác nhận.
   Future<ServerActionResult> deleteConversation({

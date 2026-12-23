@@ -1,0 +1,7 @@
+{
+  "uuid": "muop-windows@muop.vn",
+  "name": "Mướp Agents: cửa sổ",
+  "description": "Cho Mướp Agent Server liệt kê, nâng và theo dõi cửa sổ (D-Bus vn.muop.WindowBridge) để quay riêng một cửa sổ app.",
+  "shell-version": ["45", "46", "47", "48", "49", "50"],
+  "version": 1
+}

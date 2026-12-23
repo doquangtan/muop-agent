@@ -77,7 +77,10 @@ class TileStreamParser {
       final seq = (seqHi * 4294967296) + seqLo;
       final tileCount = bd.getUint16(18, Endian.big);
 
-      if ((kind != 1 && kind != 2) || width == 0 || height == 0 || tileCount == 0) {
+      if ((kind != 1 && kind != 2) ||
+          width == 0 ||
+          height == 0 ||
+          tileCount == 0) {
         _readPos += 4;
         continue;
       }
@@ -91,7 +94,11 @@ class TileStreamParser {
           incomplete = true;
           break;
         }
-        final tbd = ByteData.sublistView(_buf, cursor, cursor + _tileHeaderBytes);
+        final tbd = ByteData.sublistView(
+          _buf,
+          cursor,
+          cursor + _tileHeaderBytes,
+        );
         final x = tbd.getUint16(0, Endian.big);
         final y = tbd.getUint16(2, Endian.big);
         final tw = tbd.getUint16(4, Endian.big);

@@ -11,11 +11,7 @@ import 'package:muop_agent/features/subagents/domain/subagent_detail_models.dart
 
 /// Kết quả gọi `GET /api/subagent/detail`.
 class SubagentDetailFetchResult {
-  const SubagentDetailFetchResult({
-    required this.ok,
-    this.detail,
-    this.error,
-  });
+  const SubagentDetailFetchResult({required this.ok, this.detail, this.error});
 
   final bool ok;
   final SubagentDetail? detail;
@@ -64,9 +60,8 @@ class SubagentRepository {
 
     try {
       final baseUrl = normalizeBaseUrl(addr);
-      final uri = Uri.parse(
-        '$baseUrl/api/subagent/detail',
-      ).replace(queryParameters: query);
+      final uri = Uri.parse('$baseUrl/api/subagent/detail')
+          .replace(queryParameters: query);
       final reply = await httpRequest(
         'GET',
         uri,
@@ -118,50 +113,78 @@ class SubagentRepository {
     required String planTaskId,
     required String model,
   }) => delegationRepository.overridePlanTaskModel(
-        serverAddress,
-        planId: planId,
-        planTaskId: planTaskId,
-        model: model,
-      );
+    serverAddress,
+    planId: planId,
+    planTaskId: planTaskId,
+    model: model,
+  );
 
-  /// Lắng nghe tiến trình live của worker (`delegation:stream`).
+  static Map<String, dynamic>? _asPayloadMap(dynamic data) {
+    final value = (data is List && data.isNotEmpty) ? data.first : data;
+    if (value is Map<String, dynamic>) return value;
+    if (value is Map) return Map<String, dynamic>.from(value);
+    return null;
+  }
+
+  /// Lắng nghe tiến trình live của worker (`delegation:stream` theo room `conversation:{rootId}`).
   Stream<PmChildStream> watchChildStream({Stream<dynamic>? rawStream}) {
     final source = rawStream ?? AppDependencies.socket.on('delegation:stream');
     return source
         .map((data) {
-          if (data is! Map) return null;
-          return PmChildStream.fromJson(Map<String, dynamic>.from(data));
+          final map = _asPayloadMap(data);
+          if (map == null) return null;
+          return PmChildStream.fromJson(map);
         })
         .where((e) => e != null)
         .cast<PmChildStream>();
   }
 
-  /// Lắng nghe tiến trình live của Coordinator (`chat:stream` + `bridge:chat:stream`).
+  /// Lắng nghe tiến trình live của Coordinator (`conversation:stream` theo room `conversation:{rootId}`).
   Stream<ChatTurnStreamState> watchChatStream({Stream<dynamic>? rawStream}) {
-    if (rawStream != null) {
-      return rawStream
-          .map((data) {
-            if (data is ChatTurnStreamState) return data;
-            if (data is Map) {
-              return ChatTurnStreamState.fromJson(
-                Map<String, dynamic>.from(data),
-              );
+    final source =
+        rawStream ?? AppDependencies.socket.on('conversation:stream');
+    return source
+        .map((data) {
+          if (data is ChatTurnStreamState) return data;
+          final map = _asPayloadMap(data);
+          if (map == null) return null;
+          final inner = map['stream'];
+          if (inner is Map) {
+            final parsed = ChatTurnStreamState.fromJson(
+              Map<String, dynamic>.from(inner),
+            );
+            final rootId = '${map['rootId'] ?? ''}'.trim();
+            if (parsed.conversationId.isEmpty && rootId.isNotEmpty) {
+              return parsed.copyWith(conversationId: rootId);
             }
-            return null;
-          })
-          .where((e) => e != null)
-          .cast<ChatTurnStreamState>();
-    }
-    return AppDependencies.chat.chatStream;
+            return parsed;
+          }
+          if (map.containsKey('stream') && inner == null) {
+            final rootId = '${map['rootId'] ?? ''}'.trim();
+            return ChatTurnStreamState(
+              conversationId: rootId,
+              projectPath: '',
+              userPrompt: '',
+              streamingText: '',
+              isRunning: false,
+              activeStepType: 'done',
+              startedAt: DateTime.now(),
+            );
+          }
+          return ChatTurnStreamState.fromJson(map);
+        })
+        .where((e) => e != null)
+        .cast<ChatTurnStreamState>();
   }
 
-  /// Lắng nghe cập nhật kế hoạch PM (`pm:plan:update`).
+  /// Lắng nghe cập nhật kế hoạch PM (`pm:plan:update` theo room `conversation:{rootId}`).
   Stream<PmPlan> watchPlanUpdate({Stream<dynamic>? rawStream}) {
     final source = rawStream ?? AppDependencies.socket.on('pm:plan:update');
     return source
         .map((data) {
-          if (data is! Map) return null;
-          final raw = data['plan'];
+          final map = _asPayloadMap(data);
+          if (map == null) return null;
+          final raw = map['plan'];
           if (raw is! Map) return null;
           return PmPlan.fromJson(Map<String, dynamic>.from(raw));
         })
@@ -169,15 +192,20 @@ class SubagentRepository {
         .cast<PmPlan>();
   }
 
-  /// Lắng nghe cập nhật session (`session:update`) để đối soát bước/file mới của sub-agent.
+  /// Lắng nghe cập nhật hội thoại (`conversation:update` theo room `conversation:{rootId}`)
+  /// để đối soát bước/file mới của sub-agent mà không nghe kênh `session:update` chung.
   Stream<String> watchSessionUpdateIds({Stream<dynamic>? rawStream}) {
-    final source = rawStream ?? AppDependencies.socket.on('session:update');
+    final source =
+        rawStream ?? AppDependencies.socket.on('conversation:update');
     return source
         .map((data) {
-          if (data is! Map) return '';
-          final sess = data['session'];
-          if (sess is Map) return '${sess['id'] ?? ''}';
-          return '${data['id'] ?? data['sessionId'] ?? ''}';
+          final map = _asPayloadMap(data);
+          if (map == null) return '';
+          final rootId = '${map['rootId'] ?? ''}'.trim();
+          if (rootId.isNotEmpty) return rootId;
+          final sess = map['session'];
+          if (sess is Map) return '${sess['id'] ?? ''}'.trim();
+          return '${map['id'] ?? map['sessionId'] ?? ''}'.trim();
         })
         .where((id) => id.isNotEmpty);
   }

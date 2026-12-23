@@ -326,6 +326,7 @@ pub(crate) async fn start_turn(
         lock_active().remove(&thread_id);
         return Err(started
             .err()
+            .map(tag_rpc_error)
             .unwrap_or_else(|| "turn/start không trả về id lượt".to_string()));
     };
     with_active(&thread_id, |t| t.turn_id = Some(turn_id.clone()));
@@ -996,6 +997,43 @@ pub(crate) async fn steer(cid: &str, text: &str, images: &[PreparedImage]) -> Re
         .request("turn/steer", params, codex::REQUEST_TIMEOUT)
         .await
         .map(|_| ())
+        .map_err(tag_rpc_error)
+}
+
+/// Lỗi của lời gọi gửi tin tới app-server. Không có phản hồi (hết thời gian, tiến trình thoát trước khi trả lời)
+/// nghĩa là chưa biết app-server đã nhận tin chưa: đánh dấu để không xếp hàng hay chạy lại (tránh gửi hai lần).
+/// Phản hồi lỗi JSON-RPC là từ chối chắc chắn.
+fn tag_rpc_error(error: String) -> String {
+    if rpc_error_is_ambiguous(&error) {
+        super::start::ambiguous_error(error)
+    } else {
+        error
+    }
+}
+
+fn rpc_error_is_ambiguous(error: &str) -> bool {
+    error.contains("không trả lời") || error.contains("đã thoát trước khi trả lời")
+}
+
+#[cfg(test)]
+mod send_error_tests {
+    use super::*;
+
+    #[test]
+    fn missing_response_is_ambiguous_but_rpc_rejection_is_not() {
+        assert!(rpc_error_is_ambiguous(
+            "codex app-server không trả lời turn/start trong 60 giây"
+        ));
+        assert!(rpc_error_is_ambiguous(
+            "codex app-server đã thoát trước khi trả lời turn/steer"
+        ));
+        assert!(!rpc_error_is_ambiguous("turn/start: model không hợp lệ"));
+        assert!(tag_rpc_error("turn/steer: sai lượt".to_string()) == "turn/steer: sai lượt");
+        assert!(
+            tag_rpc_error("codex app-server không trả lời x trong 1 giây".to_string())
+                .starts_with(super::super::start::AMBIGUOUS_SEND_TAG)
+        );
+    }
 }
 
 /// Nội dung đang hiển thị: phần đã chốt, phần đang ghép, và danh sách việc nếu có

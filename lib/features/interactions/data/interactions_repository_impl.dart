@@ -9,13 +9,25 @@ import 'package:muop_agent/features/interactions/domain/interactions_repository.
 
 class InteractionsRepositoryImpl implements InteractionsRepository {
   final SocketGateway _gateway;
+  static List<dynamic>? _unwrapListPayload(dynamic data) {
+    if (data is String) {
+      final decoded = jsonDecode(data);
+      return decoded is List ? decoded : null;
+    }
+    if (data is List) {
+      if (data.length == 1 && data.first is List) {
+        return data.first as List<dynamic>;
+      }
+      return data;
+    }
+    return null;
+  }
+
   InteractionsRepositoryImpl(this._gateway) {
     _gateway.on('retry:decision:update').listen((data) {
       if (_retryDecisionController.isClosed) return;
       try {
-        final list = data is List
-            ? data
-            : (data is String ? jsonDecode(data) as List? : null);
+        final list = _unwrapListPayload(data);
         if (list == null) return;
         _retryDecisionController.add(
           list
@@ -28,9 +40,7 @@ class InteractionsRepositoryImpl implements InteractionsRepository {
     _gateway.on('schedule:update').listen((data) {
       if (_scheduleUpdateController.isClosed) return;
       try {
-        final list = data is List
-            ? data
-            : (data is String ? jsonDecode(data) as List? : null);
+        final list = _unwrapListPayload(data);
         if (list == null) return;
         _scheduleUpdateController.add(
           list
@@ -41,8 +51,9 @@ class InteractionsRepositoryImpl implements InteractionsRepository {
       } catch (_) {}
     });
     _gateway.on('schedule:result').listen((data) {
-      if (_scheduleResultController.isClosed || data is! Map) return;
-      final m = Map<String, dynamic>.from(data);
+      final raw = data is List && data.isNotEmpty ? data.first : data;
+      if (_scheduleResultController.isClosed || raw is! Map) return;
+      final m = Map<String, dynamic>.from(raw);
       _scheduleResultController.add(
         ScheduleResult(
           id: '${m['id'] ?? ''}',
@@ -55,12 +66,7 @@ class InteractionsRepositoryImpl implements InteractionsRepository {
     _gateway.on('retry:update').listen((data) {
       if (_retryUpdateController.isClosed || data == null) return;
       try {
-        List? list;
-        if (data is List) {
-          list = data;
-        } else if (data is String) {
-          list = jsonDecode(data) as List?;
-        }
+        final list = _unwrapListPayload(data);
         if (list != null) {
           final now = DateTime.now();
           final live = <String, DateTime>{};
@@ -94,7 +100,8 @@ class InteractionsRepositoryImpl implements InteractionsRepository {
 
   /// Hẹn gửi lại lượt bị giới hạn (`POST /api/chat/retry/confirm`). 409 trả về lý do từ server.
   @override
-  Future<({bool ok, String message, PendingRetry? pending})> confirmRetryDecision({
+  Future<({bool ok, String message, PendingRetry? pending})>
+  confirmRetryDecision({
     required String address,
     required String conversationId,
     required bool autoRetry,

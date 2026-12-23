@@ -25,6 +25,10 @@ case "$1" in
         fi
         # Icon tray (muop-agent-server) nằm trong hicolor của hệ thống
         gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
+        # Quay riêng một cửa sổ trên GNOME cần bật tiện ích (Wayland chỉ nạp tiện ích mới khi đăng nhập lại)
+        if [ -d /usr/share/gnome-shell/extensions/muop-windows@muop.vn ]; then
+            echo "muop-agent-server: để quay riêng một cửa sổ trên GNOME, chạy: gnome-extensions enable muop-windows@muop.vn rồi đăng xuất và đăng nhập lại."
+        fi
         ;;
 esac
 

@@ -52,6 +52,7 @@ mod system;
 mod text;
 mod transcript;
 mod transcript_index;
+pub(crate) use transcript_index::agy_sync_range;
 mod types;
 mod watch;
 
@@ -73,3 +74,13 @@ use text::*;
 use transcript::*;
 use types::*;
 pub use watch::*;
+
+/// Resolve agy child IDs without opening or parsing the child transcript.
+pub(crate) fn agy_parent(id: &str) -> Option<String> {
+    if !brain_root().join(id).is_dir() {
+        return None;
+    }
+    let cache = load_conversation_summary_meta();
+    let parent = &cache.get(id)?.parent_id;
+    (!parent.is_empty()).then(|| parent.clone())
+}

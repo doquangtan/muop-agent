@@ -154,14 +154,33 @@ Gửi một prompt tới agent. Body `ChatSendRequest`:
 | `agentName` | string | Ví dụ `Coordinator`. |
 | `model` | string | `claude-cli:<model-id>` hoặc `agy:<model>`. |
 | `images` | array | Tối đa 6 ảnh: `[{ "name", "mimeType", "dataBase64" }]`. Mỗi ảnh tối đa 20MB trước khi thu nhỏ. |
+| `clientMessageId` | string | Mã do app cấp, MỖI ý định gửi một mã (nút gửi, Enter và thử lại cùng một ý định dùng chung mã; hai tin giống hệt do người dùng chủ động gửi có hai mã khác nhau). Server đăng ký mã trước khi chạy provider: gửi lại cùng mã và cùng nội dung trả kết quả cũ, không chạy lượt thứ hai; cùng mã khác nội dung trả lỗi `clientMessageConflict`. Khóa giữ 7 ngày. |
 
-Phản hồi `ChatSendResponse`: `{ "ok", "conversationId", "projectPath", "error", "source" }`. `source` là `claude-cli` hoặc `agy`. HTTP 200 khi `ok`, 400 khi lỗi.
+Phản hồi (dùng chung cho `POST /api/chat/send`, ack của socket `chat:send` và `GET /api/chat/message-status`):
 
-Lượt chat chạy bất đồng bộ. Tiến độ phát qua `chat:stream`; khi xong, `session:update` và `fileschange` được phát.
+```json
+{ "ok": true, "clientMessageId": "…", "conversationId": "…", "rootId": "…", "projectPath": "…",
+  "source": "claude-cli", "delivery": "", "status": "accepted",
+  "error": "", "errorCode": "", "retryable": false }
+```
+
+- `status`: `accepted` (server đã nhận tin; `conversationId` có thể còn rỗng với tin đầu), `pending` / `unknown` (chưa rõ kết quả, chỉ được tra cứu bằng `GET /api/chat/message-status`, KHÔNG gửi lại), `failed` (chắc chắn chưa chạy provider, được gửi lại cùng mã).
+- `rootId`: conversation gốc dùng để vào room (mục 17.5); khác `conversationId` khi tin thuộc chuỗi bàn giao hoặc conversation con.
+- `retryable`: `true` khi `failed` và gửi lại cùng mã là hợp lệ; `false` với `clientMessageConflict` (phải dùng mã mới). `errorCode` hiện chỉ có `clientMessageConflict`, còn lại rỗng.
+- HTTP 200 khi `ok`, 400 khi `failed` (kể cả xung đột mã). Trạng thái `pending`/`unknown` không bị chuyển thành `failed`.
+- `delivery`: `steer`, `followUp` hoặc rỗng (mục 8.16 của AGENTS.md). Với `steer` không có bước người dùng riêng được đảm bảo.
+
+Lượt chat chạy bất đồng bộ. Tiến độ (`conversation:stream`) và bước thật (`conversation:update`) chỉ phát vào room `conversation:<rootId>` của socket đã `conversation:watch` (mục 17.5); `chat:stream`, `session:update`, `streams:update` và `fileschange` không còn phát chung. Phản hồi gửi KHÔNG tự tạo bong bóng lịch sử: bước người dùng thật đến qua `conversation:update` và mang `clientMessageId` (server gắn theo sổ gửi, khớp nội dung và thời điểm; không gắn khi không chắc chắn).
 
 Ảnh được server nhận diện định dạng từ nội dung (PNG/JPEG/WebP), thu nhỏ cạnh dài về 1568px, lưu vào `~/.local/share/muop-agent/uploads/`. Claude CLI nhận ảnh qua `stream-json`; agy nhận prompt có khối `[Ảnh đính kèm]` liệt kê đường dẫn file.
 
 Nếu lượt lỗi khớp mẫu rate limit, server tự xếp lịch gửi lại (xem `retry:update`).
+
+### `GET /api/chat/message-status`
+
+Tra cứu kết quả gửi theo mã, chỉ đọc, không chạy gì. Query: `clientMessageId=<mã>` và tùy chọn `wait=<ms>` (tối đa 10000): khi lượt còn `pending` hoặc đã `accepted` nhưng chưa có `conversationId`, server chờ một lần (đánh thức khi bản ghi đổi, không có vòng hỏi lặp). Dùng khi mất phản hồi gửi, khi kết nối lại, mở lại app hoặc người dùng bấm "Kiểm tra lại". Phản hồi như phản hồi gửi kèm `found` (`true` khi server có ghi nhận mã), `createdAt`, `updatedAt`. Mã không có trong sổ: `{ ok: true, found: false, status: "unknown" }` (HTTP 200). Thiếu mã: 400. Không đọc được sổ: `{ ok: false, errorCode: "statusUnavailable", status: "unknown" }`.
+
+Không có `clientMessageId` mà có `conversationId=<id>` thì trả danh sách mã đã gửi vào conversation đó: `{ ok, conversationId, messages: [{ clientMessageId, status, delivery, promptDigest (sha256 của nội dung đã cắt khoảng trắng), createdAt, updatedAt, inThisProcess }] }`.
 
 ### `POST /api/chat/stop`
 
@@ -200,7 +219,7 @@ Bỏ qua quyết định chờ xác nhận. Body: `{ "conversationId" }`. Phản
 
 ### `POST /api/chat/retry/send-now`
 
-Gửi ngay lịch tự gửi lại đang chờ, không đợi hết giờ. Body: `{ "conversationId": "..." }`. Lượt được chạy nền, kết quả đi qua `session:update` và `retry:update` như lượt thường (lịch biến mất khỏi `retry:update` ngay khi gửi). Phản hồi:
+Gửi ngay lịch tự gửi lại đang chờ, không đợi hết giờ. Body: `{ "conversationId": "..." }`. Lượt được chạy nền, kết quả đi qua `conversation:update` của room và `retry:update` như lượt thường (lịch biến mất khỏi `retry:update` ngay khi gửi). Phản hồi:
 
 - `200` `{ "ok": true, "sent": true, "conversationId" }`.
 - `409` `{ "ok": false, "sent": false, "error" }` khi không có lịch nào đang chờ (chưa có, hoặc đang đọc quota để tính giờ).
@@ -646,7 +665,7 @@ Xem log container không dùng REST mà dùng socket `docker:logs:*` (mục 17).
 
 Namespace mặc định `/`, Socket.IO v4, WebSocket và polling. Ack là giá trị trả về của callback.
 
-Ngay khi kết nối, server gửi: `retry:update`, `screen:status`, `setup:update`, `agy:auth:update`, `claude:auth:update`, `codex:auth:update`, và `quotas:update` (quota hiện tại). Client mới nên gọi `request-sessions`, `request-meta`, `request-streams` ngay sau khi kết nối (và sau khi kết nối lại).
+Ngay khi kết nối, server gửi: `retry:update`, `screen:status`, `setup:update`, `agy:auth:update`, `claude:auth:update`, `codex:auth:update`, và `quotas:update` (quota hiện tại). Client mới nên gọi `request-sessions`, `request-meta` ngay sau khi kết nối (và sau khi kết nối lại). Chi tiết một conversation KHÔNG đến qua kênh chung mà qua room (mục 17.5).
 
 ### 17.1. Client gửi (có ack)
 
@@ -654,12 +673,14 @@ Ngay khi kết nối, server gửi: `retry:update`, `screen:status`, `setup:upda
 | :--- | :--- | :--- |
 | `request-sessions` | | Server phát `sessions:list`. |
 | `request-meta` | | Server phát `meta:update`. |
-| `request-streams` | | Server phát `streams:update`. |
-| `request-screen-status` | | Server phát `screen:status`. |
+| `request-screen-status` | | Server phát `screen:status`, `screen:remote-info` và `desktop:policy`. |
+| `screen:authorize-pointer` | | Ack `{ ok, policy?, error? }`. Xin cấp phép dùng chuột từ xa theo chính sách máy chủ (chặn `viewer` và máy cục bộ; xem mục 25.3). |
 | `chat:send` | `ChatSendRequest` (như REST) | `ChatSendResponse`. |
 | `chat:stop` | `{ "conversationId" }` | `{ "ok": true, "stopped": <bool> }`. |
-| `join-conversation` | `{ "conversationId" }` | Phát `joined-conversation`; vào room `conv:<id>` để nhận `fileschange`. |
-| `leave-conversation` | `{ "conversationId" }` | Rời room. |
+| `conversation:client` | `{ "protocol": 2 }` | Ack `{ ok, protocol }`. Máy chính (bridge) báo đã hỗ trợ giao thức room: socket này không còn nhận room legacy `chat:send` (mục 17.5). |
+| `conversation:watch` | `{ "conversationId", "viewId", "cursor"? }` | Ack `{ ok, rootId, viewId, mode, throughCursor, syncId, resetRequired?, reason?, error?, errorCode? }`. Vào room `conversation:<rootId>` rồi chốt cursor; tải dữ liệu bằng `GET /api/conversation/sync` (mục 17.5). |
+| `conversation:unwatch` | `{ "conversationId", "viewId" }` | Ack `{ ok, viewId }`. Chỉ rời nếu khớp đăng ký hiện tại của socket; lệnh rời của đăng ký cũ không hủy đăng ký mới. |
+| `conversation:head` | `{ "conversationId", "viewId" }` | Ack `{ ok, rootId, throughCursor }` của đăng ký hiện tại (chỉ đọc, dùng để biết còn thiếu thay đổi không). `ok: false` khi view không khớp hoặc hội thoại không còn. |
 | `ssh:list` | | Mảng `SshSessionInfo`. |
 | `ssh:open` | `{ "hostId", "cols", "rows" }` | `{ ok, sessionId, error }`. Socket tự join room `ssh:<sessionId>` trước khi PTY chạy. |
 | `ssh:attach` | `{ "sessionId" }` | `{ ok, sessionId, hostName, buffer (base64), error, awaitingPassword, passwordWrong }`. Join room, nhận đầu ra đã đệm (256KB). `awaitingPassword: true` = phiên đang chờ mật khẩu, app phải hiện hộp thoại. |
@@ -700,12 +721,10 @@ Ngay khi kết nối, server gửi: `retry:update`, `screen:status`, `setup:upda
 | :--- | :--- | :--- |
 | `sessions:list` | Sau `request-sessions` | `{ "sessions": [SessionSummary] }`. |
 | `meta:update` | Sau `request-meta` | `MetaPayload` (mục 1). |
-| `streams:update` | Sau `request-streams`, và khi danh sách lượt đang chạy đổi | `{ "activeStreams": { <id>: ChatTurnStreamState } }`. |
-| `chat:stream` | Trong lượt chat | `ChatTurnStreamState`: `conversationId`, `projectPath`, `userPrompt`, `streamingText`, `thinkingText`, `isRunning`, `activeStepType`, `startedAt`, `error`. |
-| `session:update` | Một conversation thay đổi | `ConversationSession` đầy đủ của conversation đó. |
+| `session:summary` | Conversation thay đổi (phát chung cho sidebar) | `SessionSummary` (không có `steps`, `filesTouched`, `pendingPlans` đầy đủ; chỉ số đếm). Không bao giờ mang chi tiết bước. |
+| `conversation:stream` | Lượt đang chạy của conversation (chỉ vào room `conversation:<rootId>`) | `{ rootId, turnId, streamSeq, stream: ChatTurnStreamState }`. `streamSeq` tăng ngặt trong một server; `turnId` = `stream.startedAt`. Tối đa một gói mỗi 120 ms mỗi lượt, gói cuối chốt `isRunning: false`. |
+| `conversation:update` | Bước/trạng thái của conversation đổi (chỉ vào room `conversation:<rootId>`) | `{ rootId, fromCursor, toCursor, upserts: [AgentStep], removedStepIds, session? }`. `session` (metadata, không có `steps`) chỉ ở gói cuối của một đợt. Áp dụng khi `fromCursor` bằng cursor hiện có. |
 | `session:removed` | Conversation bị xóa khỏi đĩa | `{ "id" }`. |
-| `fileschange` | File trong conversation thay đổi (phát vào room `conv:<id>`) | Dữ liệu thay đổi file của conversation. |
-| `joined-conversation` | Sau `join-conversation` | `{ "ok": true, "conversationId" }`. |
 | `projects:update` | Danh sách project thay đổi | Mảng `ProjectWorkspace`. |
 | `quotas:update` | Số liệu quota đổi (và khi kết nối) | `QuotaSnapshot`: `{ "agy": QuotaReport, "claude": QuotaReport, "codex": QuotaReport }` (mục 1). `codex` chỉ có khi server đã có báo cáo Codex (sau `GET /api/quota*`, notification `account/rateLimits/updated`, hoặc đăng nhập/đăng xuất Codex). Watcher quota của chat chưa gộp Codex nên các lần phát đó không có `codex`. Client tải lại quota khi nhận. |
 | `codex:auth:update` | Khi kết nối và khi trạng thái đăng nhập Codex đổi (chỉ phát khi nội dung đổi) | `CodexAuthEvent` (mục 12b). Ack của `codex:auth:status`, `codex:auth:start`, `codex:auth:cancel`, `codex:auth:logout` cùng dạng. |
@@ -716,6 +735,8 @@ Ngay khi kết nối, server gửi: `retry:update`, `screen:status`, `setup:upda
 | `ai-question:answered` | Sau khi trả lời câu hỏi AI | `AIQuestion` đã trả lời. |
 | `pm:event` | Sau khi ghi sự kiện điều phối PM | `{ parentConversationId, event }` (mục 6b). |
 | `screen:status` | Khi kết nối, sau `request-screen-status`, khi trạng thái quay màn hình đổi | Trạng thái quay màn hình (có `viewerUrl` là trang xem trên web app khi đang bật). |
+| `screen:input-blocked` | Khi socket từ xa gửi sự kiện con trỏ trong `screen:input` nhưng bị chính sách chuột chặn (tối đa 1 lần/giây mỗi socket) | `{ "policy": "deny" \| "confirm", "error": "<thông báo tiếng Việt>" }` (mục 25.3). |
+| `desktop:policy` | Sau `request-screen-status` và broadcast toàn namespace `/` khi `POST /api/desktop/policy` lưu thành công | `{ "policy": "allow" \| "confirm" \| "deny", "pointerEventsLast10Min": <int> }` (mục 25.2). |
 | `setup:update` | Khi kết nối và khi tiến trình cài đổi | `SetupStatus`, kèm `job.log` 300 dòng cuối. |
 | `agy:auth:update` | Khi kết nối và khi trạng thái đăng nhập agy đổi (chỉ phát khi nội dung đổi) | `AgyAuthEvent`. |
 | `claude:auth:update` | Khi kết nối và khi trạng thái đăng nhập Claude đổi | `ClaudeAuthResponse`. |
@@ -729,7 +750,7 @@ Ngay khi kết nối, server gửi: `retry:update`, `screen:status`, `setup:upda
 ### 17.3. Lưu ý
 
 - Socket.IO tách mảng cấp cao nhất của một event thành nhiều đối số. Vì vậy `sessions:list` được bọc trong object; `projects:update` vẫn là mảng, client đọc mọi đối số để ghép lại.
-- `chat:send` ghi lại ack `ChatSendResponse`, còn `chat:stream` là luồng tiến độ. Trạng thái các lượt đang chạy lấy từ `streams:update`, không suy ra từ `chat:stream` đã nhận trước đó.
+- `chat:send` trả ack như `POST /api/chat/send` (mục 3). Tiến độ của lượt là `conversation:stream` trong room; trạng thái lượt đang chạy tại thời điểm vào room nằm trong trang cuối của `GET /api/conversation/sync` (trường `stream`), không suy ra từ gói stream đã nhận trước đó.
 - Phiên terminal SSH và Docker tồn tại độc lập với client. Thoát màn hình chỉ tách khỏi phiên; mở lại bằng `ssh:list` và `ssh:attach`.
 - Phiên SSH không được dùng (input/attach) quá 6 giờ thì tự đóng.
 - Explorer (`explore:*`): thư mục chỉ được theo dõi khi có ít nhất một socket đang xem. Hai UI xem hai thư mục khác nhau nhận sự kiện của đúng thư mục mình xem. Watcher dùng `notify` (inotify), không đệ quy.
@@ -753,7 +774,50 @@ Trạng thái đến qua `screen:status` (khi kết nối, sau `request-screen-s
 
 `viewerUrl` trỏ tới bản web (cổng `MUOP_WEB_PORT`, mặc định 8788), nơi màn hình được xem trực tiếp.
 
+#### Quay riêng một cửa sổ (`source: "window"`)
+
+Ngoài cả màn hình (`source: "monitor"`, mặc định) có thể quay đúng một cửa sổ app, kể cả khi cửa sổ bị che. `screen:status` thêm `source` và `activeWindow` (`{id, title, app}`); `width`/`height` là kích thước cửa sổ (đổi khi cửa sổ đổi cỡ, server dựng lại luồng sau khi yên 400 ms). Chuột chuẩn hoá `[0,1]` được ánh xạ theo khung cửa sổ.
+
+| Route / sự kiện | Mô tả |
+| :--- | :--- |
+| `GET /api/screen/windows` | `{ok, windows[{id,title,app,pid,x,y,w,h,focused,minimized}], activeWindow}`. Lỗi: `{ok:false, error, needsExtension}`; `needsExtension` khi máy Linux chưa chạy tiện ích GNOME `muop-windows@muop.vn` (`error` có lệnh bật). |
+| `POST /api/screen/select` | `{windowId}` quay riêng cửa sổ; `{index}` quay lại màn hình. Phản hồi `{ok, error, status}`. |
+| `POST /api/screen/start` | Thêm `windowId` (như `select`). |
+| `GET /api/screen/displays` | Chỉ macOS. `{ok, displays[{index,name,width,height,granted,active}]}`: danh sách màn hình quay được, `granted` là đã được cấp. Chọn ở menu bar của máy chủ (mục "📺 Chọn màn hình quay"). |
+| `POST /api/screen/displays` | Chỉ macOS. `{granted:[index...]}` đặt các màn được cấp (tối thiểu một). Màn đang quay không còn được cấp thì chuyển sang màn được cấp đầu tiên. Phản hồi `{ok, status}` hoặc `{ok:false, error, status}`. App Flutter không gọi route này; `select {index}` tới màn chưa được cấp bị từ chối. |
+| socket `screen:windows` (ack) | Như `GET /api/screen/windows`. Hỏi một lần khi mở bộ chọn, không polling. |
+| socket `screen:select-window` `{id}` (ack) | Như `select` với `windowId`. Vai trò `viewer` bị từ chối. |
+| MCP | `screen_windows`; `screen_select` và `screen_start` nhận `windowId`. |
+
+Cửa sổ đóng: luồng dừng, `streaming: false`, `error: "Cửa sổ đã đóng"`, `source` vẫn là `window` (để UI hiện nút quay lại); chọn `index` hoặc bật lại để quay màn hình.
+
+- **Linux (GNOME Shell)**: tiện ích `muop-windows@muop.vn` (`packaging/gnome-extension/`, cài bằng `make install-gnome-extension` hoặc gói deb; Wayland cần đăng nhập lại để nạp) xuất D-Bus `vn.muop.WindowBridge` (`ListWindows`, `Activate`, `ActivateIfNeeded`, tín hiệu `WindowClosed`, `WindowResized`, thuộc tính `Version` = 2). Khung hình từ `org.gnome.Mutter.ScreenCast.RecordWindow` (PipeWire), cắt đúng khung cửa sổ (bỏ bóng đổ); chuột và phím qua phiên `org.gnome.Mutter.RemoteDesktop` liên kết, không có hộp thoại portal. Không có RemoteDesktop thì chỉ xem.
+- **macOS**: gói cài đặt phải chứa helper Swift `muop-agent-capture` (`macos/capture/main.swift`, ScreenCaptureKit, macOS 12.3+) trong bundle `vn.muop.agent-server`, dùng chung quyền Ghi màn hình. Có thể chọn cửa sổ khi chưa bắt đầu chia sẻ màn hình. Giao thức helper và mã thoát: xem đầu `server/src/screen/window/mac.rs`.
+
 ---
+
+### 17.5. Giao thức room hội thoại (`conversation:*`, protocol 2)
+
+Mỗi ChatView một socket đăng ký một room `conversation:<rootId>`. Dữ liệu chi tiết (bước, stream, lịch, retry, quyết định, sự kiện PM) CHỈ đến socket đã vào đúng room; `session:summary` / `sessions:list` (sidebar) vẫn phát chung và không mang bước. Chat trắng (chưa có ID) không vào room nào và nhận 0 sự kiện chi tiết. Mã nguồn: `server/src/socket/mod.rs` (`register_conversation`), `server/src/conversation_sync.rs`. Kiểm chứng: `python3 -I server/scripts/test_conversation_sync.py` (server cô lập), `test/conversation_protocol_test.dart` (payload chụp từ server thật).
+
+**Luồng mở / nối lại (client):**
+
+1. Gắn listener `conversation:update`, `conversation:stream` TRƯỚC khi watch; tạm giữ gói đến trước khi xong.
+2. `conversation:watch {conversationId, viewId, cursor?}`. `conversationId` có thể là id con/thành viên; server chuẩn hóa về `rootId` (chuỗi bàn giao, subagent PM, liên kết máy phụ). Server vào room TRƯỚC khi chốt cursor, nên gói phát sinh trong lúc tải không bị mất. Không có cursor, hoặc cursor không hợp lệ: `mode: "latest"` (100 bước cuối). Cursor hợp lệ: `mode: "delta"` (mọi thay đổi sau cursor đến `throughCursor`).
+3. `GET /api/conversation/sync?syncId=<syncId>[&pageToken=<token>]`, lặp theo `nextPageToken` tới khi `hasMore: false`. Mỗi trang tối đa 100 mục (`upserts` + `removedStepIds`). Trang cuối mang `session` (metadata không có `steps`) và `stream` (trạng thái lượt tại mốc; `null` nếu không có lượt chạy). Phản hồi trang: `{ ok, rootId, mode, throughCursor, upserts, removedStepIds, hasMore, nextPageToken?, session?, stream? }`. `syncId` sống 10 phút, tối đa 128 phiên; `pageToken` là offset (bội của 100), không đoán được.
+4. Áp dụng `upserts`/`removedStepIds` theo `stepId`; chỉ tiến cursor tới `throughCursor` sau khi áp dụng trọn các trang. Xả gói `conversation:update` đã giữ: gói có `fromCursor` bằng cursor hiện có thì áp dụng, gói trùng/cũ bỏ, gói thiếu (`fromCursor` lệch) thì bù lại từ mốc liên tục cuối (watch lại với cursor đó).
+5. `conversation:head` xác nhận `throughCursor` hiện tại sau khi xả bộ đệm; còn thiếu thì lấy tiếp.
+6. Vào room xong server gửi riêng cho socket đó `retry:update`, `retry:decision:update`, `schedule:update` (đã lọc theo root, mảng có thể rỗng) để đối soát kể cả khi không có bước mới.
+
+**Cursor.** `<generation>:<rev>`: `generation` (uuid) theo root, `rev` tăng một đơn vị mỗi lần commit thay đổi. Lưu bền trong `~/.local/share/muop-agent/conversation-sync.db`, nên còn hiệu lực sau khi server restart (kể cả `kill -9`). Cursor khác thế hệ, không parse được, hoặc `rev` vượt hiện tại → ack `{ ok: true, mode: "latest", resetRequired: true, reason }` (đã lấy trang cuối; client thay toàn bộ bước bằng kết quả). Mỗi lần chỉ có một watch cho một socket: watch mới thay watch cũ; ack của watch cũ trả `ok: false` ("Đăng ký hội thoại đã hết hiệu lực") và không để lại room thừa.
+
+**`stepId`.** `<memberId>:<ordinal 20 chữ số>:<createdAt>`, ổn định khi nội dung/trạng thái/toolCalls đổi (cùng ID trong trang cuối, delta, sự kiện); `stepIndex` chỉ để hiển thị, có thể trùng hoặc lùi (agy). Bước người dùng gửi qua `POST /api/chat/send` mang `clientMessageId` khi khớp được sổ gửi.
+
+**Mã lỗi** (`errorCode`): `not_found` (không tồn tại/đã ẩn/đã xóa: client đóng đăng ký), `sync_expired` (syncId hết hạn hoặc không có: watch lại từ mốc đã áp dụng), `invalid_page` (pageToken sai), `sync_failed` (chỉ mục chưa đọc đủ, thử lại). Xóa conversation: server gỡ room và phát `session:removed {id}`.
+
+**Bridge.** B gọi `conversation:client {protocol: 2}` rồi `conversation:watch` trên A cho từng root đang có người xem; mỗi cặp (địa chỉ A, conversation) dùng chung một phiên watch có đếm tham chiếu và chỉ đóng khi người xem cuối rời. Client bridge hiện KHÔNG gọi `GET /api/conversation/sync` của A: sau ACK nó ghi cursor, rồi dựng lại bản sao bằng `GET` đầy đủ qua REST (`continuation::fetch_or_cached_peer_session`). Cursor bridge chỉ ở bộ nhớ (mất khi restart B, tối đa 512 mục).
+
+**Ngoài phạm vi đã kiểm chứng tự động:** thứ tự nhiều thành viên chuỗi bàn giao, subagent PM nhiều tầng, máy phụ thật; xem mục 8.28 của `AGENTS.md`.
 
 ## 18. Bridge (máy B điều khiển máy A)
 
@@ -785,7 +849,7 @@ Lỗi kết nối tới A trả HTTP 503 (`send`, `stop`) hoặc 502 (`respond`)
 
 ### 18.2. Sự kiện trên máy B
 
-Các sự kiện của A được chuyển tiếp với tiền tố `bridge:`: `bridge:chat:stream`, `bridge:session:update`, `bridge:streams:update`, `bridge:ai-question:answered`, `bridge:retry:update`, `bridge:quotas:update`. Không chuyển `sessions:list` và `meta:update` (payload hàng trăm KB).
+Các sự kiện của A được chuyển tiếp với tiền tố `bridge:`: `bridge:session:summary` (từ `session:summary` của A), `bridge:ai-question:answered`, `bridge:retry:update`, `bridge:quotas:update`, `bridge:fsmount:update`. `chat:stream` và `session:update` của A chỉ còn được đọc cho A bản cũ chưa có giao thức room. Chi tiết conversation của A KHÔNG đi qua kênh này: B đăng ký `conversation:watch` trên A cho từng conversation đang có người xem (mục 17.5) rồi gộp vào room của root cục bộ; conversation chưa liên kết xem qua socket `bridge:watch` (nhận `bridge:conversation:{update,stream,resync,gone}`). Không chuyển `sessions:list` và `meta:update` (payload hàng trăm KB).
 
 `bridge:status` (`{ url, connected, error }`) phát khi trạng thái kết nối đổi.
 
@@ -958,13 +1022,13 @@ Khi model được chọn khác provider với conversation đang mở (Claude �
 
 Bàn giao tạo một **chuỗi** trên bảng `conversation_threads(conversation_id, thread_id, provider, is_active, created_at)`:
 
-- **Root** (`conversation_id == thread_id`) là conversation người dùng mở khi bắt đầu. Đây là conversation duy nhất hiện trong danh sách; các thành viên khác bị ẩn khỏi `GET /api/sessions`, `sessions:list` và `session:update` của chính chúng.
+- **Root** (`conversation_id == thread_id`) là conversation người dùng mở khi bắt đầu. Đây là conversation duy nhất hiện trong danh sách; các thành viên khác bị ẩn khỏi `GET /api/sessions`, `sessions:list` và `session:summary` của chính chúng.
 - **Thành viên đang hoạt động** (`is_active`) là conversation nhận lượt gửi tiếp theo. Liên kết bàn giao gần nhất quyết định thành viên này (`updated_at`, hòa thì `src_synced_step` lớn hơn thắng).
 - Mọi lượt gửi tới conversation thuộc chuỗi (`chat/send`, `chat:send`, lịch hẹn giờ, gửi lại khi bị giới hạn) đi qua `handoff::send_routed`:
   - Cùng provider với thành viên đang hoạt động: gửi thẳng vào thành viên đó.
   - Khác provider: bàn giao từ thành viên đang hoạt động sang thành viên của provider mới (tái dùng liên kết có sẵn, chỉ kèm delta), rồi đặt thành viên mới làm đang hoạt động.
   - Response luôn trả `conversationId` là **root** và `source` là provider của root, nên giao diện không đổi conversation.
-- **Chi tiết root** (`GET /api/session`, `session:update`, `fileschange`) gộp steps của mọi thành viên theo `createdAt`. Lượt đang chạy trên thành viên được phát dưới id của root (`chat:stream`, `streams:update`, `activeStreams`), nên nút Dừng gửi id root vẫn dừng đúng lượt (`stop_chat_turn` dừng mọi thành viên của chuỗi).
+- **Chi tiết root** (`GET /api/session`, `conversation:update`, `GET /api/conversation/sync`) gộp steps của mọi thành viên theo `createdAt`. Lượt đang chạy trên thành viên được phát dưới id của root (`conversation:stream` có `rootId`; `GET /api/streams` giữ `activeStreams`), nên nút Dừng gửi id root vẫn dừng đúng lượt (`stop_chat_turn` dừng mọi thành viên của chuỗi).
 - **Dựng chuỗi cũ**: khi bảng `conversation_threads` còn trống, lúc khởi động (`chat::thread::backfill`) các cặp `local_handoffs` được gom thành chuỗi. Root là conversation tạo sớm nhất; thành viên đang hoạt động theo liên kết gần nhất.
 
 Giới hạn:
@@ -1014,3 +1078,298 @@ Quy tắc xử lý:
 - **Đồng bộ menu lệnh slash (`getMyCommands`, `setMyCommands`, `deleteMyCommands`, `getChatMenuButton`, `setChatMenuButton`)**: sau khi lưu cấu hình (`POST /api/telegram/config`, `POST /api/telegram/webhook/set`, `POST /api/telegram/bot/refresh`) và sau khi server khởi động, server chạy nền đồng bộ 8 lệnh chính (`help`, `dir`, `list`, `model`, `new`, `select`, `next`, `prev`) ở scope mặc định (bỏ qua khi chưa có `BOT_TOKEN`; xóa các scope mức bot ưu tiên cao hơn như `all_private_chats`, `all_group_chats`, `all_chat_administrators` nếu còn lệnh cũ để không đè danh sách chuẩn; đọc `getMyCommands` trước, chỉ gọi `setMyCommands` khi khác hoặc `deleteMyCommands` khi danh sách mong muốn rỗng; bảo đảm nút Menu là `commands`).
 
 Chưa làm: xử lý video, sticker và tệp không phải ảnh (chỉ ghi người dùng); chat nhóm.
+
+---
+
+## 25. Điều khiển desktop (`/api/desktop/*`)
+
+API điều khiển desktop qua AT-SPI trên Linux hoặc Accessibility trên macOS. Agent MCP và bảng Hybrid trong Flutter dùng chung API này. Nguồn: `server/src/api/desktop.rs`, `server/src/desktop/`, kiểm tra chính sách chuột thống nhất tại `server/src/api/screen.rs`, `server/src/screen/mod.rs` và `server/src/socket/mod.rs`.
+
+### 25.1. Quy tắc phân quyền, giới hạn và mã lỗi
+
+- **Mở cho ứng dụng Flutter (LAN / Bridge / Reverse Tunnel) & chặn `viewer` ghi:** `/api/desktop/*` được gắn trong `api::router()` (`server/src/api/mod.rs`) thay vì `local_admin_router()`, để ứng dụng Flutter kết nối qua LAN, Bridge hoặc Reverse Tunnel gọi trực tiếp. Middleware `guard` (`check_access` trong `server/src/api/desktop.rs`) kiểm tra `ProxyActorContext` **trước** khi đọc JSON:
+  - Mọi yêu cầu ghi (`method != GET`, gồm toàn bộ route `POST /api/desktop/*`) từ vai trò `viewer` bị chặn ngay bằng HTTP `403` `{"ok": false, "error": "Vai trò viewer không được phép điều khiển desktop."}`.
+  - Vai trò `viewer` vẫn được phép gọi các route chỉ đọc (`GET /api/desktop/status`, `GET /api/desktop/apps`, `GET /api/desktop/policy`).
+  - Riêng `POST /api/screen/input` vẫn giữ quy tắc **chỉ loopback (MCP)** và chặn kết nối từ xa lẫn Reverse Tunnel Proxy (`via_proxy == true`) với HTTP `403`.
+- **Linux và macOS:** Linux cần bus phiên D-Bus. macOS trả `session: "macos"`, `capabilities: ["axui"]` và cần cấp Trợ năng cho **Muop Agents Server** trong phiên đăng nhập. `/a11y/enable` trên macOS mở Cài đặt để người dùng cấp quyền. Tải lại `/status` để kiểm tra.
+- **Điều khiển trên macOS:** `apps`, `tree`, `find`, `act`, `text` sử dụng Accessibility. Tùy phần tử, hỗ trợ `press`, `toggle`, `increment`, `decrement` và đọc/ghi ô văn bản. Chế độ này không phát sự kiện chuột/bàn phím toàn hệ thống và không đặt focus. App có thể tự đổi focus khi thực hiện một hành động. Mã `ref` macOS có hạn 5 phút, tải lại cửa sổ hoặc cây nếu đã hết hạn.
+- **Thời hạn (timeout):** mọi route `/api/desktop/*` có hạn chung `12` giây; riêng `POST /api/desktop/dialog` có hạn `timeoutSecs + 5` giây (`timeoutSecs` hợp lệ `1..=120`, mặc định `60`). Ở tầng dưới: mỗi thao tác AT-SPI tối đa `10` giây và mỗi lời gọi D-Bus `3` giây; `launch`/`open` tối đa `15` giây; `notify` tối đa `5` giây; `media` tối đa `6` giây.
+- **Bảo vệ dữ liệu nhạy cảm & phạm vi:**
+  - Trường mật khẩu bị ẩn `text`/`value` trong `tree`/`find`/`act.after`. Linux chặn đọc và vẫn cho phép ghi. macOS chặn cả đọc và ghi.
+  - Không có endpoint chạy lệnh shell tùy ý, quản lý cửa sổ (di chuyển/đổi kích thước/đóng), hay đọc/ghi clipboard.
+  - Trên Linux, mã tham chiếu `ref` là `base64url` không đệm của `<busName>|<objectPath>` (tối đa `4096` ký tự), chỉ hợp lệ trong phiên hiện tại.
+- **Mã lỗi HTTP:**
+  - `403` `{"ok": false, "error": "Vai trò viewer không được phép điều khiển desktop."}`: vai trò `viewer` gọi route ghi (`POST /api/desktop/*`).
+  - `200` `{"ok": false, "error": "<thông báo tiếng Việt>"}`: mọi lỗi nghiệp vụ và dữ liệu (JSON thiếu/sai trường — không phản chiếu đầu vào, query sai, chưa hỗ trợ HĐH, quá hạn, `ref` sai hoặc phần tử đã đóng, hành động không hỗ trợ, chặn đọc mật khẩu, thiếu `zenity`/`gio`/`notify-send`, lỗi D-Bus).
+
+### 25.2. Danh sách route `/api/desktop/*`
+
+#### `GET /api/desktop/status`
+
+Trạng thái điều khiển desktop, danh sách công cụ/dịch vụ sẵn có, chính sách chuột và số lần dùng chuột trong 10 phút gần nhất.
+
+```json
+{
+  "ok": true,
+  "supported": true,
+  "session": "wayland",
+  "a11yEnabled": true,
+  "capabilities": ["zenity", "gio", "notify-send", "atspi"],
+  "pointerEventsLast10Min": 0,
+  "pointerPolicy": "confirm",
+  "hints": [
+    "Nếu cây rỗng, gọi desk_status với enableA11y=true rồi mở lại ứng dụng.",
+    "Trên Wayland, bounds có thể tính theo cửa sổ. Kiểm tra bounds.space."
+  ]
+}
+```
+
+- `session`: `"wayland" | "x11" | "other"` (đọc từ `XDG_SESSION_TYPE`).
+- `capabilities`: tập con của `["zenity", "gio", "notify-send", "atspi", "mpris"]` (`"mpris"` chỉ có khi đang có ít nhất một trình phát MPRIS).
+- `pointerEventsLast10Min`: đếm số lượt dùng chuột được phép trong 10 phút gần nhất (cả `POST /api/screen/input` nguồn `"mcp"` lẫn `POST /api/screen/authorize-pointer` / `screen:authorize-pointer` nguồn `"remote"`; lưu trong RAM, không công khai `reason`).
+- `pointerPolicy`: `"confirm" | "deny" | "allow"` (mặc định `"confirm"`).
+
+#### `POST /api/desktop/a11y/enable`
+
+Bật cờ trợ năng `org.a11y.Status.IsEnabled = true` trên session bus rồi đọc lại. Body: `{}` (không dùng).
+
+```json
+{ "ok": true, "a11yEnabled": true }
+```
+
+#### `GET /api/desktop/apps?onlyWithWindows=<bool>`
+
+Liệt kê ứng dụng trong registry AT-SPI và các cửa sổ (role `Frame`/`Window`) của chúng. `onlyWithWindows` mặc định `false` (truyền giá trị không phải boolean trả `{"ok": false, "error": "onlyWithWindows phải là true hoặc false"}`).
+
+```json
+{
+  "ok": true,
+  "apps": [
+    {
+      "ref": "OjEuNDJ8L29yZy9hMTF5L2F0c3BpL2FjY2Vzc2libGUvMjE0NzQ4MzY0Nw",
+      "name": "zenity",
+      "pid": 2010847,
+      "windows": [
+        {
+          "ref": "OjEuNDJ8L29yZy9hMTF5L2F0c3BpL2FjY2Vzc2libGUvMg",
+          "title": "MuopDeskTest",
+          "focused": true
+        }
+      ]
+    }
+  ]
+}
+```
+
+#### `POST /api/desktop/tree`
+
+Đọc cây giao diện AT-SPI theo BFS (lô 8 nút đồng thời). Mọi trường body đều tùy chọn:
+
+| Trường | Kiểu | Mặc định / Giới hạn | Ghi chú |
+| :--- | :--- | :--- | :--- |
+| `ref` | string | | Gốc cây (ưu tiên cao hơn `app`/`window`). |
+| `app` | string | | Tên ứng dụng (không phân biệt hoa thường) hoặc `ref`. |
+| `window` | string | | Tiêu đề cửa sổ (không phân biệt hoa thường) hoặc `ref`. Nếu `ref`/`app`/`window` đều trống thì duyệt từ gốc registry. |
+| `maxDepth` | int | `4` (kẹp `0..=8`) | `0` chỉ trả nút gốc. |
+| `maxNodes` | int | `200` (kẹp `1..=600`) | Số nút tối đa trả về. |
+| `interactiveOnly` | bool | `false` | Chỉ trả nút có interface tương tác (`Action`, `EditableText`, `Value`, `Selection`) hoặc role tương tác (nút bấm, ô nhập, menu, check box, slider, tab...). |
+
+```json
+{
+  "ok": true,
+  "truncated": false,
+  "nodes": [
+    {
+      "ref": "...",
+      "role": "push button",
+      "name": "OK",
+      "description": "",
+      "states": ["focusable", "enabled", "showing", "visible"],
+      "actions": ["press"],
+      "bounds": { "x": 240, "y": 92, "w": 84, "h": 34, "space": "window" },
+      "depth": 2,
+      "parentRef": "...",
+      "childCount": 0
+    }
+  ]
+}
+```
+
+`text` (preview tối đa `200` ký tự), `value` (số thực hữu hạn), `bounds` (`CoordType::Window`, nên `space` luôn là `"window"`) và `parentRef` được bỏ qua khi không có. `states` chỉ giữ tối đa 17 trạng thái rút gọn (`active`, `focused`, `focusable`, `enabled`, `editable`, `read-only`, `checked`, `pressed`, `expandable`, `expanded`, `collapsed`, `selected`, `showing`, `visible`, `busy`, `required`, `indeterminate`).
+
+#### `POST /api/desktop/find`
+
+Tìm nút trong cây AT-SPI theo điều kiện (chỉ khớp nút có state `Showing` hoặc tập state rỗng). Body:
+
+| Trường | Kiểu | Mặc định / Giới hạn | Ghi chú |
+| :--- | :--- | :--- | :--- |
+| `app`, `window` | string | | Phạm vi tìm (tên/tiêu đề không phân biệt hoa thường hoặc `ref`). |
+| `role` | string | | Vai trò AT-SPI (không phân biệt hoa thường; `push button` cũng khớp `button`). |
+| `name` | string | | Tên khớp chính xác (không phân biệt hoa thường). |
+| `nameContains` | string | | Tên chứa chuỗi con (không phân biệt hoa thường). |
+| `text` | string | | Văn bản của nút (interface `Text`, không phải mật khẩu) chứa chuỗi con (không phân biệt hoa thường, quét theo trang `20_000` ký tự). |
+| `limit` | int | `20` (kẹp `1..=100`) | Số kết quả tối đa. |
+
+Lưu ý: tool MCP `desk_find` yêu cầu ít nhất một điều kiện lọc (`role`, `name`, `nameContains` hoặc `text`).
+
+```json
+{ "ok": true, "nodes": [ /* mảng NodeInfo như /api/desktop/tree */ ] }
+```
+
+#### `POST /api/desktop/act`
+
+Thực hiện hành động trên một nút qua AT-SPI. Body: `{ "ref": "<ref>", "action": "<tên>", "value"?: <number | string> }`.
+
+- `focus`: gọi `Component.GrabFocus`.
+- `setValue`: gọi `Value.SetCurrentValue` với `value` là số hữu hạn trong `[minimum, maximum]`.
+- `select`: có `value` (chỉ số `0`-based hoặc tên con) thì gọi `Selection.SelectChild` trên nút; không có `value` (và nút không công bố action `"select"`) thì chọn chính nút đó trên nút cha có `Selection`.
+- Các hành động khác qua `Action.DoAction`: `press`/`click` ánh xạ sang `press` → `click` → `activate`; `toggle` ánh xạ `toggle` (hoặc `press`/`click`/`activate` với nút check/toggle); `expand`/`collapse` có dự phòng `expand or collapse`, `expand/collapse`, `toggle`; tên khác khớp chính xác tên action nút công bố. Nếu không hỗ trợ, lỗi liệt kê danh sách hành động hợp lệ của nút.
+
+```json
+{
+  "ok": true,
+  "performed": true,
+  "after": null
+}
+```
+
+`after` là `NodeInfo` đọc lại ngay sau hành động, hoặc `null` nếu hành động làm đóng cửa sổ / hủy nút. Nếu nút trước hành động là trường mật khẩu, `after` vẫn ẩn `text`/`value`.
+
+#### `POST /api/desktop/text`
+
+Đọc hoặc sửa văn bản của nút qua `Text` / `EditableText`. Body: `{ "ref": "<ref>", "op": "get" | "set" | "insert" | "append" | "clear", "text"?: "<string>", "position"?: <int> }`.
+
+- `get`: đọc tối đa `20_000` ký tự bắt đầu từ `position` (mặc định `0`, tính theo chỉ số ký tự trong `0..=character_count`). Bị từ chối trên trường mật khẩu.
+- `set`, `clear`: thay toàn bộ nội dung qua `EditableText.SetTextContents` (`set` cần `text`; `clear` ghi chuỗi rỗng).
+- `insert`, `append`: cần `text`; `insert` chèn tại `position` (mặc định cuối văn bản); `append` nối vào cuối. Nếu nút không có `EditableText`, lỗi gợi ý `desk_act focus` rồi `screen_type`.
+
+```json
+{ "ok": true, "performed": true, "text": "xin chào Mướp", "truncated": false }
+```
+
+Khi `op: "get"` bị cắt trang, phản hồi có `"truncated": true, "nextPosition": 20000`. Với `set`/`insert`/`append`/`clear`, trường `text` và `nextPosition` không xuất hiện.
+
+#### `POST /api/desktop/launch`
+
+Khởi chạy ứng dụng cài trên máy theo desktop ID hoặc `Name` (khớp chính xác, không phân biệt hoa thường) từ `XDG_DATA_HOME/applications` và `XDG_DATA_DIRS/applications` (`Type=Application`, bỏ qua `Hidden=true`). Chạy bằng `gio launch` (dự phòng `gtk-launch`), không chạy trực tiếp trường `Exec`.
+
+- Body: `{ "app": "org.gnome.Calculator", "args": ["/tmp/demo.txt"] }` (`args` tùy chọn).
+- Từ chối `app` rỗng, dài > `255` ký tự, chứa `/` hoặc ký tự điều khiển; từ chối `args` bắt đầu bằng `-` hoặc chứa ký tự điều khiển.
+- Không tìm thấy ứng dụng trả lỗi kèm tối đa 5 gợi ý `.desktop` gần nhất.
+
+```json
+{ "ok": true }
+```
+
+*(Trường `pid` không xuất hiện trên Linux vì `gio`/`gtk-launch` không trả PID của ứng dụng đích.)*
+
+#### `POST /api/desktop/open`
+
+Mở URL hoặc đường dẫn bằng ứng dụng mặc định qua `gio open` (dự phòng `xdg-open`).
+
+- Body: `{ "target": "https://example.org" }`.
+- Chỉ chấp nhận đường dẫn tuyệt đối tồn tại trên đĩa, hoặc URL `http://`, `https://` (có host hợp lệ), `file://...`, `mailto:...`; từ chối ký tự điều khiển.
+
+```json
+{ "ok": true }
+```
+
+#### `POST /api/desktop/notify`
+
+Gửi thông báo desktop (không chờ phản hồi) bằng `notify-send`.
+
+- Body: `{ "title": "Hoàn tất", "body"?: "Đã chạy xong", "urgency"?: "low" | "normal" | "critical" }` (`urgency` mặc định `"normal"`).
+- `title` không rỗng, cắt tối đa `128` ký tự; `body` cắt tối đa `2048` ký tự; không cho ký tự NUL.
+
+```json
+{ "ok": true, "id": 42 }
+```
+
+*(`id` có thể là `null` nếu `notify-send` không hỗ trợ `--print-id`.)*
+
+#### `POST /api/desktop/dialog`
+
+Hiện hộp thoại `zenity` và chờ người dùng phản hồi.
+
+- Body: `{ "kind"?: "info" | "question" | "entry" | "list", "title"?: "<string>", "text": "<string>", "default"?: "<string>", "options"?: ["..."], "timeoutSecs"?: <1..120> }`.
+- Mặc định: `kind: "question"`, `title: "Mướp Agent"`, `timeoutSecs: 60`. `kind: "list"` cần `options` không rỗng. Với `kind: "question"`, `default: "cancel"` chọn sẵn nút Hủy (`--default-cancel`). Hết giờ server gửi `SIGTERM` (rồi `SIGKILL` sau 500 ms) tới nhóm tiến trình của `zenity` và trả `button: "timeout"`.
+
+```json
+{ "ok": true, "button": "ok", "answer": "xin chào Mướp" }
+```
+
+`button` là `"ok" | "cancel" | "timeout"`. Trường `answer` chỉ có khi `button == "ok"` và `kind` là `"entry"` hoặc `"list"`.
+
+#### `POST /api/desktop/media`
+
+Điều khiển trình phát media qua MPRIS trên session D-Bus (`org.mpris.MediaPlayer2.*`).
+
+- Body: `{ "op": "list" | "status" | "play" | "pause" | "toggle" | "next" | "previous", "player"?: "<string>" }`.
+- Bỏ trống `player`: ưu tiên trình phát đang `"Playing"`, không có thì lấy trình phát đầu tiên. Truyền `player`: khớp chính xác rồi khớp chứa chuỗi con (bỏ tiền tố `org.mpris.MediaPlayer2.`, không phân biệt hoa thường).
+
+```json
+{ "ok": true, "players": ["spotify", "vlc"] }
+```
+
+```json
+{ "ok": true, "player": "spotify", "status": "Playing", "title": "Demo", "positionUs": 12000000 }
+```
+
+Với `play`/`pause`/`toggle`/`next`/`previous`: `{ "ok": true, "player": "spotify" }`.
+
+#### `GET /api/desktop/policy` và `POST /api/desktop/policy`
+
+Đọc hoặc đặt chính sách dùng chuột thống nhất cho cả AI Agent (`POST /api/screen/input`) lẫn điều khiển từ xa qua Flutter (`POST /api/screen/authorize-pointer`, `screen:authorize-pointer`, `screen:input`). Lưu trong SQLite `app_settings` khóa `desktop.pointer_policy` (cache trong RAM để không truy vấn DB cho từng lần rê chuột), **mặc định `"allow"`** (giá trị cũ `"confirm"` trong DB tự quy về `"allow"`, không còn cơ chế hộp thoại hỏi khi dùng chuột).
+
+- `GET /api/desktop/policy` → `{ "ok": true, "policy": "allow" }`
+- `POST /api/desktop/policy` với `{ "policy": "allow" | "deny" }` → `{ "ok": true, "policy": "deny" }`
+  - Sau khi lưu thành công, máy chủ broadcast sự kiện Socket.IO **`desktop:policy`** trên namespace `/` tới mọi client (được tuần tự hóa bởi khóa `UPDATE` để tránh lệch thứ tự khi nhiều máy cùng đổi):
+
+```json
+{ "policy": "deny", "pointerEventsLast10Min": 0 }
+```
+
+### 25.3. Chính sách chuột thống nhất (`POST /api/screen/input`, `POST /api/screen/authorize-pointer` và Socket.IO)
+
+Chính sách chuột gồm 2 mức (`allow` mặc định | `deny`, không mở hộp thoại hỏi xác nhận) được áp dụng **thống nhất** cho cả AI Agent (MCP) lẫn điều khiển chuột từ xa qua Flutter.
+
+#### `POST /api/screen/input` (loopback-only cho MCP)
+
+- **Phân quyền:** chỉ chấp nhận từ loopback cục bộ; nếu peer không phải loopback hoặc đi qua Reverse Tunnel Proxy (`ProxyActorContext.via_proxy == true`), trả HTTP `403` `{"ok": false, "pointer": <bool>, "error": "REST /api/screen/input chỉ cho phép gọi từ máy cục bộ (MCP)"}`.
+- **Body:** `{ "autoEnableControl"?: true, "reason"?: "<string>", "unit"?: "normalized" | "pixel", "events": [...] }`.
+  - `reason` (tùy chọn): lý do không dùng được `desk_*`; REST trim và cắt tối đa `200` ký tự Unicode (MCP cắt `500` ký tự trước khi gửi).
+- **Trường `pointer` trong mọi phản hồi (kể cả lỗi):**
+  - `true` nếu `events` chứa ít nhất một sự kiện con trỏ (`move`, `mouse_down`, `mouse_up`, `scroll`).
+  - `false` nếu chỉ có bàn phím hoặc nhả phím (`key_down`, `key_up`, `text`, `release_all`) — bỏ qua chính sách chuột và không ghi sổ.
+- **Phản hồi mẫu:**
+  - Thành công: `{ "ok": true, "pointer": true, "applied": 3, "status": { /* ScreenStatus */ } }`
+  - Bị chặn bởi chính sách `deny`: `{ "ok": false, "pointer": true, "error": "Chính sách đang chặn dùng chuột. Hãy dùng các công cụ desk_* để thao tác trực tiếp." }`
+
+#### `POST /api/screen/authorize-pointer` (Flutter qua LAN / Bridge / Reverse Tunnel)
+
+Kiểm tra chính sách dùng chuột trên máy chủ trước khi bật điều khiển chuột từ xa trong ứng dụng Flutter (`server/src/api/screen.rs`). Không mở hộp thoại hỏi.
+
+- **Phân quyền:** gắn trên `api::router()`; vai trò `viewer` bị chặn HTTP `403` `{"ok": false, "error": "Vai trò viewer không được phép điều khiển desktop."}`.
+- **Body (tùy chọn):** `{ "reason"?: "<string>" }` (trim và cắt tối đa `200` ký tự Unicode; nếu trống dùng mặc định `"Điều khiển từ xa qua ứng dụng"`).
+- **Phản hồi (`200`):**
+  - Được phép (`allow`): ghi 1 mục vào sổ con trỏ (`source = "remote"`) và trả `{ "ok": true, "policy": "allow" }`.
+  - Bị từ chối (`deny`): không ghi sổ và trả `{ "ok": false, "policy": "deny", "error": "<thông báo tiếng Việt>" }`.
+
+#### Sự kiện Socket.IO liên quan (`server/src/socket/mod.rs`)
+
+- **`desktop:policy`** (server → client): broadcast toàn namespace `/` khi `POST /api/desktop/policy` lưu thành công và gửi riêng cho socket sau `request-screen-status`. Payload: `{ "policy": "allow" | "deny", "pointerEventsLast10Min": <int> }`.
+- **`screen:authorize-pointer`** (client → server, có ack): kiểm tra chính sách dùng chuột từ xa qua socket (dùng lý do mặc định `"Điều khiển từ xa qua ứng dụng"`).
+  - Vai trò `viewer` → ack `{ "ok": false, "error": "Vai trò viewer không được phép điều khiển máy." }`.
+  - Kết nối cục bộ (`!isRemoteClient`) → ack `{ "ok": false, "error": "Chỉ hỗ trợ điều khiển từ xa khi kết nối từ thiết bị khác." }`.
+  - Kết nối từ xa hợp lệ → gọi cùng logic với `POST /api/screen/authorize-pointer` và trả ack `{ "ok": true, "policy": "allow" }` hoặc `{ "ok": false, "policy": "deny", "error": ... }`.
+- **`screen:input-blocked`** (server → từng socket): khi socket từ xa gửi `screen:input` có sự kiện con trỏ (`move`, `mouse_down`, `mouse_up`, `scroll`), server kiểm tra nhanh `check_pointer_allowed_now()`. Nếu chính sách là `deny`, server bỏ qua sự kiện và phát:
+  - `{ "policy": "deny", "error": "<thông báo tiếng Việt>" }`
+  - Giới hạn tần suất tối đa `1` lần/giây cho mỗi socket để tránh ngập sự kiện khi rê chuột. Các sự kiện bàn phím (`key_down`, `key_up`, `text`) và `release_all` vẫn đi qua không bị chính sách chuột chặn.
+
+#### Chi tiết áp dụng 2 mức chính sách (`allow` | `deny`)
+
+- **Ghi sổ con trỏ (`desktop::ledger`):** vòng đệm RAM tối đa `200` mục, chỉ ghi khi yêu cầu **được phép thực thi** (`source = "mcp"` từ `/api/screen/input` có `pointer: true`, hoặc `source = "remote"` từ `/api/screen/authorize-pointer` / `screen:authorize-pointer`). Yêu cầu bị `deny` không tăng sổ.
+- **`allow` (Cho phép dùng chuột, mặc định):** ghi sổ và cho thực thi ngay không hỏi xác nhận.
+- **`deny` (Không cho dùng chuột):** từ chối ngay với `"Chính sách đang chặn dùng chuột. Hãy dùng các công cụ desk_* để thao tác trực tiếp."` (không ghi sổ).
+
+Lớp bọc MCP (`muop-agent-server mcp`, stdio) cung cấp 11 tool `desk_*` tương ứng và trường `reason` cho 4 tool chuột (`screen_click`, `screen_move`, `screen_scroll`, `screen_input`); xem `AGENTS.md` mục 8.25.

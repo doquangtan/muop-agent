@@ -10,6 +10,9 @@ extension _CanvasExtScroll on _ChatCanvasViewState {
     if (shouldShowBtn != _showScrollToBottomNotifier.value) {
       _showScrollToBottomNotifier.value = shouldShowBtn;
     }
+    if (pos.pixels < 120 && _hasUnreadNewMessagesNotifier.value) {
+      _hasUnreadNewMessagesNotifier.value = false;
+    }
 
     _maybeLoadOlderTurns();
   }
@@ -20,7 +23,8 @@ extension _CanvasExtScroll on _ChatCanvasViewState {
   void _maybeLoadOlderTurns() {
     if (!_scrollController.hasClients ||
         _isLoadingMoreTurns ||
-        _hasOlderHistoryError) {
+        _hasOlderHistoryError ||
+        _isSyncLocked) {
       return;
     }
     final session = widget.session;
@@ -47,10 +51,12 @@ extension _CanvasExtScroll on _ChatCanvasViewState {
     if (session == null ||
         widget.isNewConversationMode ||
         session.steps.isEmpty ||
-        _isLoadingMoreTurns) {
+        _isLoadingMoreTurns ||
+        _isSyncLocked) {
       return;
     }
 
+    final actionToken = _conversationActionToken;
     final totalTurns = _countTurnGroups(session.steps);
 
     // 1. Nếu còn turn cũ trong bộ nhớ cục bộ, nạp thêm ngay lập tức không delay
@@ -74,7 +80,7 @@ extension _CanvasExtScroll on _ChatCanvasViewState {
       });
       try {
         final hasMore = await widget.onLoadOlderHistory!();
-        if (!mounted) return;
+        if (!mounted || actionToken != _conversationActionToken) return;
         final updatedTotalTurns = _countTurnGroups(
           widget.session?.steps ?? const [],
         );
@@ -91,7 +97,7 @@ extension _CanvasExtScroll on _ChatCanvasViewState {
             );
           }
           if (hasMore == null) {
-            // Lỗi mạng/timeout tạm thời: không khóa vĩnh viễn phân trang, cho phép nhấn thử lại
+            // Lỗi mạng/timeout tạm thời: chỉ kết thúc lần tải lịch sử cũ, mở lại chat nếu phần mới nhất vẫn đồng bộ
             _pendingServerTurnsExpand = false;
             _hasOlderHistoryError = true;
           } else {
@@ -106,7 +112,7 @@ extension _CanvasExtScroll on _ChatCanvasViewState {
           _scheduleOlderTurnsCheck();
         }
       } catch (_) {
-        if (mounted) {
+        if (mounted && actionToken == _conversationActionToken) {
           _applyState(() {
             _pendingServerTurnsExpand = false;
             _hasOlderHistoryError = true;
@@ -118,8 +124,12 @@ extension _CanvasExtScroll on _ChatCanvasViewState {
   }
 
   void _scrollToBottom({bool animated = true}) {
+    if (_hasUnreadNewMessagesNotifier.value) {
+      _hasUnreadNewMessagesNotifier.value = false;
+    }
     if (!_scrollController.hasClients) return;
-    if (animated) {
+    final shouldAnimate = animated && !reduceMotionOf(context);
+    if (shouldAnimate) {
       _scrollController.animateTo(
         0.0,
         duration: const Duration(milliseconds: 240),
@@ -140,12 +150,16 @@ extension _CanvasExtScroll on _ChatCanvasViewState {
     final textTheme = Theme.of(context).textTheme;
     final nextBatch = math.min(_ChatCanvasViewState._pageSize, remainingCount);
 
+    final highContrast = MediaQuery.highContrastOf(context);
+    final bannerDisabled = _isLoadingMoreTurns || _isSyncLocked;
+
     return Padding(
       padding: const EdgeInsets.only(bottom: 18, top: 6),
       child: Center(
         child: InkWell(
+          key: const Key('chat-load-more-older-banner'),
           borderRadius: BorderRadius.circular(20),
-          onTap: _isLoadingMoreTurns
+          onTap: bannerDisabled
               ? null
               : () {
                   _hasOlderHistoryError = false;
@@ -154,12 +168,19 @@ extension _CanvasExtScroll on _ChatCanvasViewState {
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
             decoration: BoxDecoration(
-              color: colorScheme.surfaceContainerHighest,
+              color: highContrast
+                  ? colorScheme.surfaceContainerHigh
+                  : colorScheme.surfaceContainerHighest,
               borderRadius: BorderRadius.circular(20),
               border: Border.all(
                 color: _hasOlderHistoryError
-                    ? colorScheme.error.withAlpha(140)
-                    : colorScheme.outlineVariant,
+                    ? (highContrast
+                          ? colorScheme.error
+                          : colorScheme.error.withAlpha(140))
+                    : (highContrast
+                          ? colorScheme.outline
+                          : colorScheme.outlineVariant),
+                width: highContrast ? 1.2 : 1.0,
               ),
             ),
             child: Row(

@@ -14,9 +14,20 @@ const Duration sshAckTimeout = Duration(seconds: 10);
 /// Lúc bình thường ack về trong 40–300ms, nên ngưỡng ngắn không gây thử lại vô ích.
 const Duration sshFirstAckTimeout = Duration(seconds: 5);
 
+/// Giao diện tối thiểu của cổng Socket.IO để controller/repository có thể test với gateway giả.
+abstract class SocketTransport {
+  String get connectedBaseUrl;
+  bool get connected;
+  Stream<bool> get statusStream;
+  Stream<void> get connectEvents;
+  Stream<dynamic> on(String event);
+  void emit(String event, [dynamic data]);
+  Future<dynamic> emitWithAck(String event, dynamic data);
+}
+
 /// Kết nối Socket.IO duy nhất tới Rust Server.
 /// Các feature đăng ký event qua [on]; gateway không biết nghiệp vụ của từng event.
-class SocketGateway {
+class SocketGateway implements SocketTransport {
   io.Socket? _socket;
   String _connectedBaseUrl = '';
   bool _connected = false;
@@ -34,12 +45,17 @@ class SocketGateway {
       StreamController<void>.broadcast();
   final Map<String, StreamController<dynamic>> _events = {};
 
+  @override
   String get connectedBaseUrl => _connectedBaseUrl;
+  @override
   bool get connected => _connected;
+  @override
   Stream<bool> get statusStream => _statusController.stream;
+  @override
   Stream<void> get connectEvents => _connectController.stream;
 
   /// Luồng dữ liệu của một event Socket.IO (đăng ký trước hoặc sau khi kết nối đều được)
+  @override
   Stream<dynamic> on(String event) {
     final existing = _events[event];
     if (existing != null) return existing.stream;
@@ -72,7 +88,8 @@ class SocketGateway {
           return;
         }
         final uri = Uri.tryParse(baseUrl);
-        final isProxy = uri != null &&
+        final isProxy =
+            uri != null &&
             ProxyAuthSession.instance.sessionForUriSync(uri) != null;
         if (!isProxy) {
           existing.connect();
@@ -101,7 +118,9 @@ class SocketGateway {
           )
         : const <String, String>{};
     // Tránh mở socket cũ nếu trong lúc await địa chỉ hoặc generation đã đổi
-    if (generation != _connectGeneration || _connectedBaseUrl != baseUrl) return;
+    if (generation != _connectGeneration || _connectedBaseUrl != baseUrl) {
+      return;
+    }
 
     final isProxySigned = extraHeaders.isNotEmpty;
     final builder = io.OptionBuilder()
@@ -117,9 +136,7 @@ class SocketGateway {
     if (isProxySigned) {
       // Tắt auto-reconnect tĩnh của socket_io_client khi đi qua Proxy để mỗi lần nối lại
       // đều ký `X-Muop-Local-Ts` + `X-Muop-Local-Nonce` + `X-Muop-Local-Sig` mới (và refresh token nếu cần).
-      builder
-          .disableReconnection()
-          .setExtraHeaders(extraHeaders);
+      builder.disableReconnection().setExtraHeaders(extraHeaders);
     } else {
       builder
           .enableReconnection()
@@ -172,14 +189,21 @@ class SocketGateway {
     Uri? uri, {
     required bool refreshFirst,
   }) {
-    if (generation != _connectGeneration || _connectedBaseUrl != baseUrl) return;
+    if (generation != _connectGeneration || _connectedBaseUrl != baseUrl) {
+      return;
+    }
     if (_proxyReconnectTimer != null) return;
 
-    final delayMs = (1000 * (1 << _proxyRetryCount.clamp(0, 3))).clamp(1000, 6000);
+    final delayMs = (1000 * (1 << _proxyRetryCount.clamp(0, 3))).clamp(
+      1000,
+      6000,
+    );
     _proxyRetryCount++;
     _proxyReconnectTimer = Timer(Duration(milliseconds: delayMs), () {
       _proxyReconnectTimer = null;
-      if (generation != _connectGeneration || _connectedBaseUrl != baseUrl) return;
+      if (generation != _connectGeneration || _connectedBaseUrl != baseUrl) {
+        return;
+      }
       unawaited(_reconnectProxyFresh(baseUrl, generation, uri, refreshFirst));
     });
   }
@@ -190,7 +214,9 @@ class SocketGateway {
     Uri? uri,
     bool refreshFirst,
   ) async {
-    if (generation != _connectGeneration || _connectedBaseUrl != baseUrl) return;
+    if (generation != _connectGeneration || _connectedBaseUrl != baseUrl) {
+      return;
+    }
     _connecting = true;
     // Làm mới Access Token (giới hạn tối đa 1 lần / 20s) nếu lần nối trước bị từ chối
     if (refreshFirst && uri != null) {
@@ -201,7 +227,9 @@ class SocketGateway {
         await ProxyAuthSession.instance.refreshAccessToken(uri);
       }
     }
-    if (generation != _connectGeneration || _connectedBaseUrl != baseUrl) return;
+    if (generation != _connectGeneration || _connectedBaseUrl != baseUrl) {
+      return;
+    }
     try {
       _socket?.dispose();
     } catch (_) {}
@@ -228,6 +256,7 @@ class SocketGateway {
   }
 
   /// Gửi event tới server (không kèm đối số nếu [data] là null)
+  @override
   void emit(String event, [dynamic data]) {
     final socket = _socket;
     if (socket == null || !socket.connected) return;
@@ -239,6 +268,7 @@ class SocketGateway {
   }
 
   /// Gửi event và chờ ack. Ném lỗi nếu chưa kết nối.
+  @override
   Future<dynamic> emitWithAck(String event, dynamic data) {
     final socket = _socket;
     if (socket == null || !socket.connected) {
@@ -248,6 +278,7 @@ class SocketGateway {
   }
 
   void disconnect() {
+    final wasConnected = _connected;
     _connectGeneration++;
     _connecting = false;
     _proxyRetryCount = 0;
@@ -259,5 +290,8 @@ class SocketGateway {
     } catch (_) {}
     _socket = null;
     _connectedBaseUrl = '';
+    if (wasConnected) {
+      _emitStatus(false);
+    }
   }
 }

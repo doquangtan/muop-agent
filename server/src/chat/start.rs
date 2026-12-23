@@ -44,15 +44,10 @@ fn enqueue_follow_up(
     req: ChatSendRequest,
     cid: &str,
     project_path: &str,
-    client_id: Option<&str>,
-    attempt: u32,
     provider: Provider,
 ) -> ChatSendResponse {
     let waiting = queue::push_follow_up(cid, req);
     eprintln!("[CHAT_QUEUE] conv='{cid}' xếp hàng follow-up (đang chờ {waiting})");
-    if let (Some(id), 0) = (client_id, attempt) {
-        crate::infra::store::set_client_message_conversation(id, cid);
-    }
     ChatSendResponse {
         ok: true,
         conversation_id: cid.to_string(),
@@ -165,6 +160,301 @@ pub(super) async fn handle_claude_control(
     false
 }
 
+/// Lỗi trả về khi cùng mã tin nhắn được dùng cho nội dung khác
+pub const ERR_CLIENT_ID_CONFLICT: &str =
+    "Mã tin nhắn này đã được dùng cho một nội dung khác. Hãy gửi tin mới với mã mới.";
+/// Lỗi khi không ghi được khóa chống gửi lặp: chưa có lượt nào chạy
+pub const ERR_CLAIM_UNAVAILABLE: &str =
+    "Không ghi được khóa chống gửi lặp nên tin chưa được gửi. Thử lại sau.";
+/// Lỗi khi không xác định được lượt đã chạy hay chưa: không tự chạy lại
+pub const ERR_OUTCOME_UNKNOWN: &str =
+    "Chưa xác định được trạng thái gửi. Hãy kiểm tra lại, không gửi lại tự động.";
+/// Tiền tố của lỗi từ một bước gửi có thể đã được provider nhận (hết thời gian, mất kết nối giữa chừng).
+/// Gặp tiền tố này thì không thử đường khác (tránh chạy hai lần) và mã tin nhắn chuyển sang `unknown`.
+pub(crate) const AMBIGUOUS_SEND_TAG: &str = "\u{1}unknown-outcome\u{1}";
+
+/// Bỏ tiền tố `AMBIGUOUS_SEND_TAG` khỏi lỗi hiển thị
+pub(crate) fn strip_ambiguous_tag(error: &str) -> &str {
+    error.strip_prefix(AMBIGUOUS_SEND_TAG).unwrap_or(error)
+}
+
+/// Lỗi từ một bước gửi có thể đã được provider nhận
+pub(crate) fn ambiguous_error(message: impl AsRef<str>) -> String {
+    format!("{AMBIGUOUS_SEND_TAG}{}", message.as_ref())
+}
+
+/// Dấu nhận biết nội dung của một lượt gửi (sha256) và dấu của riêng phần chữ (để gắn mã với bước người dùng).
+/// Gồm đích (conversation), chữ, model, agent, PM mode và ảnh; không gồm đường dẫn project (server có thể
+/// điền khi trống) và `clientMessageId`.
+pub(crate) fn send_fingerprint(
+    conversation_id: &str,
+    prompt: &str,
+    model: &str,
+    agent_name: &str,
+    pm_mode: bool,
+    images: &[ChatImage],
+) -> (String, String) {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for part in [
+        conversation_id.trim(),
+        prompt.trim(),
+        model.trim(),
+        agent_name.trim(),
+    ] {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+    hasher.update([u8::from(pm_mode)]);
+    hasher.update((images.len() as u64).to_le_bytes());
+    for image in images {
+        hasher.update(Sha256::digest(image.data_base64.as_bytes()));
+    }
+    let digest = hex::encode(Sha256::digest(prompt.trim().as_bytes()));
+    (hex::encode(hasher.finalize()), digest)
+}
+
+/// Như `send_fingerprint`, tính ngoài luồng async khi có ảnh (băm nhiều MB)
+pub(crate) async fn send_fingerprint_async(
+    conversation_id: &str,
+    prompt: &str,
+    model: &str,
+    agent_name: &str,
+    pm_mode: bool,
+    images: &[ChatImage],
+) -> (String, String) {
+    if images.is_empty() {
+        return send_fingerprint(conversation_id, prompt, model, agent_name, pm_mode, &[]);
+    }
+    let (conversation_id, prompt, model, agent_name, images) = (
+        conversation_id.to_string(),
+        prompt.to_string(),
+        model.to_string(),
+        agent_name.to_string(),
+        images.to_vec(),
+    );
+    tokio::task::spawn_blocking(move || {
+        send_fingerprint(
+            &conversation_id,
+            &prompt,
+            &model,
+            &agent_name,
+            pm_mode,
+            &images,
+        )
+    })
+    .await
+    .unwrap_or_default()
+}
+
+fn send_failure(conversation_id: &str, project_path: &str, error: &str) -> ChatSendResponse {
+    ChatSendResponse {
+        ok: false,
+        conversation_id: conversation_id.to_string(),
+        project_path: project_path.to_string(),
+        error: error.to_string(),
+        source: String::new(),
+        delivery: String::new(),
+    }
+}
+
+/// Đăng ký mã tin nhắn trước khi khởi chạy. `Ok(())`: được phép chạy. `Err(res)`: trả `res` ngay và KHÔNG chạy
+/// (trùng mã, xung đột nội dung, chưa rõ kết quả lần trước, hoặc không ghi được DB).
+pub(crate) async fn claim_send(
+    client_id: &str,
+    conversation_id: &str,
+    project_path: &str,
+    fingerprint: String,
+    prompt_digest: String,
+) -> Result<(), ChatSendResponse> {
+    use crate::infra::store::{self, ClaimRequest};
+    let id = client_id.to_string();
+    let conv = conversation_id.to_string();
+    let claim = tokio::task::spawn_blocking(move || {
+        store::claim_client_message(&ClaimRequest {
+            client_id: &id,
+            conversation_id: &conv,
+            fingerprint: &fingerprint,
+            prompt_digest: &prompt_digest,
+        })
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("lỗi nội bộ: {e}")));
+    claim_to_result(client_id, conversation_id, project_path, claim)
+}
+
+/// Đổi kết quả đăng ký thành quyết định: `Ok(())` được chạy, `Err(res)` trả `res` và không chạy. Hàm thuần.
+pub(crate) fn claim_to_result(
+    client_id: &str,
+    conversation_id: &str,
+    project_path: &str,
+    claim: Result<crate::infra::store::ClaimOutcome, String>,
+) -> Result<(), ChatSendResponse> {
+    use crate::infra::store::{self, ClaimOutcome};
+    match claim {
+        Err(e) => {
+            eprintln!("[CHAT_SEND] không đăng ký được mã tin nhắn {client_id}: {e}");
+            Err(send_failure(
+                conversation_id,
+                project_path,
+                ERR_CLAIM_UNAVAILABLE,
+            ))
+        }
+        Ok(ClaimOutcome::Fresh | ClaimOutcome::Retry) => Ok(()),
+        Ok(ClaimOutcome::Conflict(_)) => {
+            eprintln!("[CHAT_SEND] mã tin nhắn {client_id} bị dùng cho nội dung khác");
+            Err(send_failure(
+                conversation_id,
+                project_path,
+                ERR_CLIENT_ID_CONFLICT,
+            ))
+        }
+        Ok(ClaimOutcome::Existing(row)) => {
+            eprintln!(
+                "[CHAT_SEND] tin nhắn {client_id} đã được nhận trước đó ({}), không chạy lượt mới",
+                row.effective_status(store::process_boot_id())
+            );
+            Err(replay_response(conversation_id, project_path, &row))
+        }
+    }
+}
+
+/// Phản hồi cho lần gửi lại một mã đã có: trả kết quả đã lưu, không khởi chạy gì
+fn replay_response(
+    conversation_id: &str,
+    project_path: &str,
+    row: &crate::infra::store::ClientMessageRecord,
+) -> ChatSendResponse {
+    use crate::infra::store::{process_boot_id, CLIENT_MSG_ACCEPTED, CLIENT_MSG_PENDING};
+    let status = row.effective_status(process_boot_id());
+    let known = status == CLIENT_MSG_ACCEPTED || status == CLIENT_MSG_PENDING;
+    ChatSendResponse {
+        ok: known,
+        conversation_id: if row.conversation_id.is_empty() {
+            conversation_id.to_string()
+        } else {
+            row.conversation_id.clone()
+        },
+        project_path: if row.project_path.is_empty() {
+            project_path.to_string()
+        } else {
+            row.project_path.clone()
+        },
+        error: if known {
+            String::new()
+        } else {
+            ERR_OUTCOME_UNKNOWN.to_string()
+        },
+        source: row.source.clone(),
+        delivery: row.delivery.clone(),
+    }
+}
+
+/// Kết quả khởi chạy cần ghi vào mã tin nhắn
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SendSettlement {
+    Accepted,
+    Failed,
+    Unknown,
+}
+
+/// Phân loại kết quả khởi chạy. Lỗi mang `AMBIGUOUS_SEND_TAG` là chưa rõ lượt đã chạy chưa (không được chạy lại).
+pub(crate) fn classify_send(res: &ChatSendResponse) -> SendSettlement {
+    if res.error.starts_with(AMBIGUOUS_SEND_TAG) {
+        SendSettlement::Unknown
+    } else if res.ok {
+        SendSettlement::Accepted
+    } else {
+        SendSettlement::Failed
+    }
+}
+
+/// Chốt kết quả khởi chạy vào mã tin nhắn và trả phản hồi (đã bỏ tiền tố lỗi nội bộ) cho người gọi
+pub(crate) fn settle_send(client_id: &str, mut res: ChatSendResponse) -> ChatSendResponse {
+    use crate::infra::store;
+    match classify_send(&res) {
+        SendSettlement::Unknown => {
+            res.error = strip_ambiguous_tag(&res.error).to_string();
+            store::client_message_unknown(client_id, &res.error);
+        }
+        SendSettlement::Accepted => store::client_message_accepted(
+            client_id,
+            &res.conversation_id,
+            &res.source,
+            &res.delivery,
+            &res.project_path,
+        ),
+        SendSettlement::Failed => store::client_message_failed(client_id, &res.error),
+    }
+    res
+}
+
+async fn start_chat_turn_internal(
+    state: AppState,
+    req: ChatSendRequest,
+    attempt: u32,
+    delegated_root: Option<String>,
+) -> ChatSendResponse {
+    // Lượt tự gửi lại (attempt > 0) và tin không có mã không qua khử trùng
+    let client_id = req
+        .client_message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|_| attempt == 0)
+        .map(str::to_string);
+    let Some(client_id) = client_id else {
+        return launch_turn(state, req, attempt, delegated_root).await;
+    };
+    // Lượt bàn giao nội bộ (`handoff:`) đã được khử trùng theo mã gốc ở `handoff`; nội dung của nó (có phần
+    // tóm tắt ngữ cảnh) đổi theo từng lần gửi nên không so nội dung ở đây
+    let (fingerprint, prompt_digest) = if client_id.starts_with(super::handoff::CLIENT_PREFIX) {
+        let (_, digest) = send_fingerprint(&req.conversation_id, &req.prompt, "", "", false, &[]);
+        (String::new(), digest)
+    } else {
+        send_fingerprint_async(
+            &req.conversation_id,
+            &req.prompt,
+            &req.model,
+            &req.agent_name,
+            req.pm_mode,
+            &req.images,
+        )
+        .await
+    };
+    if let Err(res) = claim_send(
+        &client_id,
+        req.conversation_id.trim(),
+        req.project_path.trim(),
+        fingerprint,
+        prompt_digest,
+    )
+    .await
+    {
+        return res;
+    }
+    // Chạy trong task riêng: nếu người gọi bỏ chờ (HTTP bị ngắt, hết thời gian) thì việc khởi chạy vẫn chạy
+    // tới cùng và chốt kết quả vào mã tin nhắn, thay vì bị hủy giữa chừng và để lại trạng thái chưa rõ
+    let conversation_id = req.conversation_id.trim().to_string();
+    let project_path = req.project_path.trim().to_string();
+    let id = client_id.clone();
+    let task = tokio::spawn(async move {
+        let res = launch_turn(state, req, attempt, delegated_root).await;
+        settle_send(&id, res)
+    });
+    match task.await {
+        Ok(res) => res,
+        Err(e) => {
+            eprintln!("[CHAT_SEND] lượt gửi {client_id} bị lỗi nội bộ: {e}");
+            crate::infra::store::client_message_unknown(
+                &client_id,
+                "lỗi nội bộ khi khởi chạy lượt",
+            );
+            send_failure(&conversation_id, &project_path, ERR_OUTCOME_UNKNOWN)
+        }
+    }
+}
+
 pub async fn start_chat_turn(state: AppState, req: ChatSendRequest) -> ChatSendResponse {
     start_chat_turn_internal(state, req, 0, None).await
 }
@@ -188,7 +478,16 @@ pub async fn start_chat_turn_attempt(
     start_chat_turn_internal(state, req, attempt, None).await
 }
 
-async fn start_chat_turn_internal(
+/// Gửi tin đã được nhận từ trước (hàng follow-up): không đăng ký lại mã tin nhắn, vì mã đó đã ở trạng thái
+/// `accepted` và đăng ký lại sẽ bị coi là gửi trùng.
+pub(super) async fn start_chat_turn_queued(
+    state: AppState,
+    req: ChatSendRequest,
+) -> ChatSendResponse {
+    launch_turn(state, req, 0, None).await
+}
+
+async fn launch_turn(
     state: AppState,
     mut req: ChatSendRequest,
     attempt: u32,
@@ -423,30 +722,14 @@ async fn start_chat_turn_internal(
         user_text
     );
 
-    // Mã tin nhắn của app: gửi lại cùng mã (lần trước không nhận được phản hồi) thì không chạy lượt thứ hai.
-    // Chỉ nhận mã khi lượt đã qua kiểm tra đầu vào; lượt thử lại tự động (attempt > 0) không nhận lại.
+    // Mã tin nhắn của app đã được đăng ký (khử trùng) ở `start_chat_turn_internal` trước khi vào đây;
+    // ở đây chỉ còn dùng làm `clientUserMessageId` của Codex.
     let client_id = req
         .client_message_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    if let (Some(id), 0) = (client_id.as_deref(), attempt) {
-        if !crate::infra::store::claim_client_message(id, &clean_conv_id) {
-            let cid = crate::infra::store::client_message_conversation(id);
-            eprintln!(
-                "[CHAT_SEND] tin nhắn {id} đã được nhận trước đó (gửi lại), không chạy lượt mới"
-            );
-            return ChatSendResponse {
-                ok: true,
-                conversation_id: if cid.is_empty() { clean_conv_id } else { cid },
-                project_path: effective_cwd,
-                error: String::new(),
-                source: provider_source(provider).to_string(),
-                delivery: String::new(),
-            };
-        }
-    }
 
     // Lượt của cuộc hội thoại đang chạy: tin mới đi theo một trong hai hàng đợi (xem `chat::queue`).
     // agy qua hub: chèn vào lượt hiện tại (hàng steer). agy qua ACP: xếp hàng follow-up, vì mở tiến trình
@@ -476,9 +759,6 @@ async fn start_chat_turn_internal(
             {
                 Ok(()) => {
                     eprintln!("[CHAT_QUEUE] conv='{clean_conv_id}' chèn tin nhắn vào lượt hub đang chạy (steer)");
-                    if let (Some(id), 0) = (client_id.as_deref(), attempt) {
-                        crate::infra::store::set_client_message_conversation(id, &clean_conv_id);
-                    }
                     return ChatSendResponse {
                         ok: true,
                         conversation_id: clean_conv_id,
@@ -488,19 +768,27 @@ async fn start_chat_turn_internal(
                         delivery: queue::DELIVERY_STEER.to_string(),
                     };
                 }
+                Err(e) if e.starts_with(AMBIGUOUS_SEND_TAG) => {
+                    // Tin có thể đã tới hub: xếp hàng follow-up sẽ gửi lần hai
+                    eprintln!(
+                        "[CHAT_QUEUE] conv='{clean_conv_id}' chưa rõ tin đã vào hub chưa: {}",
+                        strip_ambiguous_tag(&e)
+                    );
+                    return ChatSendResponse {
+                        ok: false,
+                        conversation_id: clean_conv_id,
+                        project_path: effective_cwd,
+                        error: e,
+                        source: provider_source(provider).to_string(),
+                        delivery: String::new(),
+                    };
+                }
                 Err(e) => {
                     eprintln!("[CHAT_QUEUE] conv='{clean_conv_id}' không chèn được vào hub, xếp hàng: {e}");
                 }
             }
         }
-        return enqueue_follow_up(
-            request_snapshot,
-            &clean_conv_id,
-            &effective_cwd,
-            client_id.as_deref(),
-            attempt,
-            provider,
-        );
+        return enqueue_follow_up(request_snapshot, &clean_conv_id, &effective_cwd, provider);
     }
 
     // Codex: lượt đang chạy nhận tin bằng `turn/steer` (không chèn được thì xếp hàng follow-up).
@@ -519,9 +807,6 @@ async fn start_chat_turn_internal(
                     if let Some(c) = pm_commit.clone() {
                         crate::delegation::commit_pm_context(c, &clean_conv_id);
                     }
-                    if let (Some(id), 0) = (client_id.as_deref(), attempt) {
-                        crate::infra::store::set_client_message_conversation(id, &clean_conv_id);
-                    }
                     return ChatSendResponse {
                         ok: true,
                         conversation_id: clean_conv_id,
@@ -531,20 +816,27 @@ async fn start_chat_turn_internal(
                         delivery: queue::DELIVERY_STEER.to_string(),
                     };
                 }
+                Err(e) if e.starts_with(AMBIGUOUS_SEND_TAG) => {
+                    eprintln!(
+                        "[CHAT_QUEUE] conv='{clean_conv_id}' chưa rõ tin đã vào lượt Codex chưa: {}",
+                        strip_ambiguous_tag(&e)
+                    );
+                    return ChatSendResponse {
+                        ok: false,
+                        conversation_id: clean_conv_id,
+                        project_path: effective_cwd,
+                        error: e,
+                        source: provider_source(provider).to_string(),
+                        delivery: String::new(),
+                    };
+                }
                 Err(e) => {
                     eprintln!(
                         "[CHAT_QUEUE] conv='{clean_conv_id}' không chèn được vào lượt Codex, xếp hàng: {e}"
                     );
                 }
             }
-            return enqueue_follow_up(
-                request_snapshot,
-                &clean_conv_id,
-                &effective_cwd,
-                client_id.as_deref(),
-                attempt,
-                provider,
-            );
+            return enqueue_follow_up(request_snapshot, &clean_conv_id, &effective_cwd, provider);
         }
         let ctx = TurnCtx {
             state: state.clone(),
@@ -580,9 +872,6 @@ async fn start_chat_turn_internal(
                 if let Some(c) = pm_commit.clone() {
                     crate::delegation::commit_pm_context(c, &cid);
                 }
-                if let (Some(id), 0) = (client_id.as_deref(), attempt) {
-                    crate::infra::store::set_client_message_conversation(id, &cid);
-                }
                 ChatSendResponse {
                     ok: true,
                     conversation_id: cid,
@@ -592,19 +881,14 @@ async fn start_chat_turn_internal(
                     delivery: String::new(),
                 }
             }
-            Err(error) => {
-                if let (Some(id), 0) = (client_id.as_deref(), attempt) {
-                    crate::infra::store::release_client_message(id);
-                }
-                ChatSendResponse {
-                    ok: false,
-                    conversation_id: clean_conv_id,
-                    project_path: effective_cwd,
-                    error,
-                    source: provider_source(provider).to_string(),
-                    delivery: String::new(),
-                }
-            }
+            Err(error) => ChatSendResponse {
+                ok: false,
+                conversation_id: clean_conv_id,
+                project_path: effective_cwd,
+                error,
+                source: provider_source(provider).to_string(),
+                delivery: String::new(),
+            },
         };
     }
 
@@ -616,9 +900,6 @@ async fn start_chat_turn_internal(
                 // Lượt đang chạy: xếp hàng tin nhắn vào tiến trình (như extension), không báo lỗi
                 let payload = stdin_payload.clone().unwrap_or_default();
                 if let Err(error) = session.queue_payload(&payload).await {
-                    if let (Some(id), 0) = (client_id.as_deref(), attempt) {
-                        crate::infra::store::release_client_message(id);
-                    }
                     return ChatSendResponse {
                         ok: false,
                         conversation_id: clean_conv_id,
@@ -636,9 +917,6 @@ async fn start_chat_turn_internal(
                 }
                 if let Some(c) = pm_commit.clone() {
                     crate::delegation::commit_pm_context(c, &clean_conv_id);
-                }
-                if let (Some(id), 0) = (client_id.as_deref(), attempt) {
-                    crate::infra::store::set_client_message_conversation(id, &clean_conv_id);
                 }
                 return ChatSendResponse {
                     ok: true,
@@ -669,9 +947,6 @@ async fn start_chat_turn_internal(
                 ctx.emit(&clean_conv_id, String::new(), "starting", String::new());
                 let st = claude_session::fresh_state(clean_conv_id.clone(), None);
                 if let Err(error) = session.start_turn(ctx, st, &payload).await {
-                    if let (Some(id), 0) = (client_id.as_deref(), attempt) {
-                        crate::infra::store::release_client_message(id);
-                    }
                     return ChatSendResponse {
                         ok: false,
                         conversation_id: clean_conv_id,
@@ -686,9 +961,6 @@ async fn start_chat_turn_internal(
                 }
                 if let Some(c) = pm_commit.clone() {
                     crate::delegation::commit_pm_context(c, &clean_conv_id);
-                }
-                if let (Some(id), 0) = (client_id.as_deref(), attempt) {
-                    crate::infra::store::set_client_message_conversation(id, &clean_conv_id);
                 }
                 return ChatSendResponse {
                     ok: true,
@@ -707,8 +979,6 @@ async fn start_chat_turn_internal(
                         request_snapshot,
                         &clean_conv_id,
                         &effective_cwd,
-                        client_id.as_deref(),
-                        attempt,
                         provider,
                     );
                 }
@@ -754,9 +1024,6 @@ async fn start_chat_turn_internal(
                     if let Some(c) = pm_commit.clone() {
                         crate::delegation::commit_pm_context(c, &cid);
                     }
-                    if let (Some(id), 0) = (client_id.as_deref(), attempt) {
-                        crate::infra::store::set_client_message_conversation(id, &cid);
-                    }
                     let st = claude_session::fresh_state(cid.clone(), None);
                     agy_cascade::spawn_run(ctx, st, client, cid.clone(), started.cursor);
                     return ChatSendResponse {
@@ -764,6 +1031,21 @@ async fn start_chat_turn_internal(
                         conversation_id: cid,
                         project_path: effective_cwd,
                         error: String::new(),
+                        source: provider_source(provider).to_string(),
+                        delivery: String::new(),
+                    };
+                }
+                Err(e) if e.starts_with(AMBIGUOUS_SEND_TAG) => {
+                    // Tin có thể đã tới hub: chạy thêm lượt ACP sẽ làm hai lần
+                    eprintln!(
+                        "[AGY_CASCADE] chưa rõ tin đã vào hub chưa, không chuyển sang ACP: {}",
+                        strip_ambiguous_tag(&e)
+                    );
+                    return ChatSendResponse {
+                        ok: false,
+                        conversation_id: clean_conv_id,
+                        project_path: effective_cwd,
+                        error: e,
                         source: provider_source(provider).to_string(),
                         delivery: String::new(),
                     };
@@ -818,9 +1100,6 @@ async fn start_chat_turn_internal(
     {
         Ok(c) => c,
         Err(e) => {
-            if let (Some(id), 0) = (client_id.as_deref(), attempt) {
-                crate::infra::store::release_client_message(id);
-            }
             let label = match provider {
                 Provider::ClaudeCli => "Claude Code CLI",
                 Provider::Agy => "agy CLI",
@@ -989,11 +1268,6 @@ async fn start_chat_turn_internal(
     if let Some(c) = pm_commit {
         crate::delegation::commit_pm_context(c, &resolved_id);
     }
-    if let (Some(id), 0) = (client_id.as_deref(), attempt) {
-        if !resolved_id.is_empty() {
-            crate::infra::store::set_client_message_conversation(id, &resolved_id);
-        }
-    }
 
     ChatSendResponse {
         ok: true,
@@ -1019,5 +1293,130 @@ mod tool_permission_tests {
         // Duyệt kế hoạch là tương tác với người, không bao giờ tự duyệt
         assert!(!auto_allows_tool(PLAN_TOOL, true));
         assert!(!auto_allows_tool(PLAN_TOOL, false));
+    }
+}
+
+#[cfg(test)]
+mod send_dedup_tests {
+    use super::*;
+    use crate::infra::store::{
+        ClaimOutcome, ClientMessageRecord, CLIENT_MSG_ACCEPTED, CLIENT_MSG_FAILED,
+        CLIENT_MSG_PENDING, CLIENT_MSG_UNKNOWN,
+    };
+
+    fn row(status: &str, boot: &str) -> ClientMessageRecord {
+        ClientMessageRecord {
+            client_id: "m1".into(),
+            conversation_id: "c1".into(),
+            status: status.into(),
+            boot_id: boot.into(),
+            source: "claude-cli".into(),
+            delivery: "steer".into(),
+            project_path: "/p".into(),
+            ..Default::default()
+        }
+    }
+
+    fn decide(claim: Result<ClaimOutcome, String>) -> Result<(), ChatSendResponse> {
+        claim_to_result("m1", "", "/p", claim)
+    }
+
+    #[test]
+    fn fresh_and_retry_may_run() {
+        assert!(decide(Ok(ClaimOutcome::Fresh)).is_ok());
+        assert!(decide(Ok(ClaimOutcome::Retry)).is_ok());
+    }
+
+    #[test]
+    fn database_error_blocks_the_launch_with_its_own_error() {
+        let res = decide(Err("disk full".into())).unwrap_err();
+        assert!(!res.ok);
+        assert_eq!(res.error, ERR_CLAIM_UNAVAILABLE);
+    }
+
+    #[test]
+    fn conflict_is_reported_and_never_runs() {
+        let res = decide(Ok(ClaimOutcome::Conflict(row(CLIENT_MSG_ACCEPTED, "")))).unwrap_err();
+        assert!(!res.ok);
+        assert_eq!(res.error, ERR_CLIENT_ID_CONFLICT);
+    }
+
+    #[test]
+    fn duplicate_replays_the_stored_result_without_running() {
+        let boot = crate::infra::store::process_boot_id();
+        let res = decide(Ok(ClaimOutcome::Existing(row(CLIENT_MSG_ACCEPTED, boot)))).unwrap_err();
+        assert!(res.ok);
+        assert_eq!(
+            (
+                res.conversation_id.as_str(),
+                res.source.as_str(),
+                res.delivery.as_str()
+            ),
+            ("c1", "claude-cli", "steer")
+        );
+        // Lần đầu vẫn đang khởi chạy trong tiến trình này: báo đã nhận, không chạy lần hai
+        let res = decide(Ok(ClaimOutcome::Existing(row(CLIENT_MSG_PENDING, boot)))).unwrap_err();
+        assert!(res.ok && res.error.is_empty());
+    }
+
+    #[test]
+    fn unknown_outcome_is_never_replayed_as_success() {
+        let boot = crate::infra::store::process_boot_id();
+        for existing in [
+            row(CLIENT_MSG_UNKNOWN, boot),
+            // `pending` của lần chạy server trước: không ai chốt nữa
+            row(CLIENT_MSG_PENDING, "boot-khác"),
+        ] {
+            let res = decide(Ok(ClaimOutcome::Existing(existing))).unwrap_err();
+            assert!(!res.ok);
+            assert_eq!(res.error, ERR_OUTCOME_UNKNOWN);
+        }
+        // Dòng failed không bao giờ tới đây (claim chuyển nó thành Retry), nhưng nếu tới thì không thành công
+        let res = decide(Ok(ClaimOutcome::Existing(row(CLIENT_MSG_FAILED, "")))).unwrap_err();
+        assert!(!res.ok);
+    }
+
+    #[test]
+    fn settlement_follows_the_outcome() {
+        let mut res = ChatSendResponse {
+            ok: true,
+            conversation_id: String::new(),
+            project_path: String::new(),
+            error: String::new(),
+            source: String::new(),
+            delivery: String::new(),
+        };
+        // Đã nhận nhưng ID đến trễ vẫn là đã nhận
+        assert_eq!(classify_send(&res), SendSettlement::Accepted);
+        res.ok = false;
+        res.error = "không mở được project".into();
+        assert_eq!(classify_send(&res), SendSettlement::Failed);
+        res.error = ambiguous_error("hết thời gian chờ");
+        assert_eq!(classify_send(&res), SendSettlement::Unknown);
+        assert_eq!(strip_ambiguous_tag(&res.error), "hết thời gian chờ");
+    }
+
+    #[test]
+    fn fingerprint_ignores_whitespace_but_not_content_or_target() {
+        let f = |conv: &str, prompt: &str, model: &str| {
+            send_fingerprint(conv, prompt, model, "", false, &[]).0
+        };
+        assert_eq!(f("c1", "xin chào", "m"), f(" c1 ", "  xin chào\n", "m"));
+        assert_ne!(f("c1", "xin chào", "m"), f("c1", "xin chào!", "m"));
+        assert_ne!(f("c1", "xin chào", "m"), f("c2", "xin chào", "m"));
+        assert_ne!(f("c1", "xin chào", "m"), f("c1", "xin chào", "n"));
+        // Ranh giới trường không bị nhập nhằng: ("ab","c") khác ("a","bc")
+        assert_ne!(f("ab", "c", "m"), f("a", "bc", "m"));
+        let image = |data: &str| ChatImage {
+            name: "x".into(),
+            mime_type: String::new(),
+            data_base64: data.into(),
+        };
+        let only_image = |data: &str| send_fingerprint("c", "", "m", "", false, &[image(data)]).0;
+        assert_ne!(only_image("AAAA"), only_image("BBBB"));
+        assert_ne!(
+            only_image("AAAA"),
+            send_fingerprint("c", "", "m", "", false, &[]).0
+        );
     }
 }

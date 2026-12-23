@@ -61,7 +61,7 @@ SubagentModelInfo parseSubagentModelInfo({
     final lower = unwrapped.toLowerCase();
     if (lower.startsWith('claude-')) {
       providerKey = 'claude-cli';
-    } else if (lower.startsWith('gpt-') || lower.startsWith('o1') || lower.startsWith('o3') || lower.startsWith('o4')) {
+    } else if (isCodexModelId(lower)) {
       providerKey = 'codex';
     } else if (lower.startsWith('gemini-')) {
       providerKey = 'agy';
@@ -89,7 +89,11 @@ SubagentModelInfo parseSubagentModelInfo({
     rawId: trimmed,
     providerKey: providerKey,
     providerLabel: _providerDisplayLabel(providerKey),
-    modelName: _formatModelName(groupBare),
+    modelName:
+        groupBare.isNotEmpty &&
+            (providerKey == 'codex' || providerKey == 'codex-cli')
+        ? formatModelDisplay(parsed.groupId, includeEffort: false)
+        : _formatModelName(groupBare),
     effortKey: resolvedEffort,
     effortLabel: _effortDisplayLabel(resolvedEffort),
     isPeer: isPeer,
@@ -144,16 +148,6 @@ String _formatModelName(String bare) {
   }
   final parts = name.split(RegExp(r'[-_]')).where((p) => p.isNotEmpty).toList();
   if (parts.isEmpty) return bare;
-
-  // Giữ nguyên các chuỗi kiểu `gpt-6.2-sol` gọn đẹp: `GPT-6.2 Sol`
-  if (parts.first.toLowerCase() == 'gpt' && parts.length >= 2) {
-    final version = parts[1];
-    final tail = parts
-        .skip(2)
-        .map((w) => w.length == 1 ? w.toUpperCase() : w[0].toUpperCase() + w.substring(1))
-        .join(' ');
-    return tail.isEmpty ? 'GPT-$version' : 'GPT-$version $tail';
-  }
 
   final words = <String>[];
   for (final p in parts) {

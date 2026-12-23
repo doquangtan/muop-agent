@@ -33,26 +33,6 @@ extension _CanvasExtDialogs on _ChatCanvasViewState {
     }
   }
 
-  void _showPlanReview(BuildContext context, PlanArtifactInfo plan) {
-    showPlanReviewDialog(
-      context: context,
-      title: plan.fileName,
-      subtitle: plan.summary,
-      markdown: plan.content,
-      onDecision: (decision, feedback) async {
-        switch (decision) {
-          case PlanDecision.approve:
-            widget.onApprovePlan?.call(plan);
-          case PlanDecision.cancel:
-            widget.onCancelPlan?.call(plan);
-          case PlanDecision.feedback:
-            widget.onRejectPlan?.call(plan, feedback);
-        }
-        return null;
-      },
-    );
-  }
-
   void _showActionsDialog(BuildContext context, _ChatTurnGroup turn) {
     showDialog<void>(
       context: context,

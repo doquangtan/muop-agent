@@ -59,11 +59,7 @@ pub(super) fn parse_codex_models(v: &serde_json::Value) -> Vec<CodexModel> {
         if slug.is_empty() {
             continue;
         }
-        let label = m["displayName"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(slug)
-            .to_string();
+        let label = codex_display_name(slug, m["displayName"].as_str().unwrap_or_default());
         let efforts: Vec<&str> = m["supportedReasoningEfforts"]
             .as_array()
             .into_iter()
@@ -85,6 +81,33 @@ pub(super) fn parse_codex_models(v: &serde_json::Value) -> Vec<CodexModel> {
         }
     }
     out
+}
+
+pub(crate) fn codex_display_name(slug: &str, display_name: &str) -> String {
+    if slug.is_empty() {
+        return "Codex".into();
+    }
+    let advertised = display_name.trim();
+    if !slug.starts_with("gpt-") && !advertised.is_empty() && advertised != slug {
+        return advertised.to_string();
+    }
+    slug.split(['-', '_'])
+        .filter(|part| !part.is_empty())
+        .map(|part| match part {
+            "gpt" => "GPT".to_string(),
+            "oss" => "OSS".to_string(),
+            _ => {
+                let mut chars = part.chars();
+                chars
+                    .next()
+                    .into_iter()
+                    .flat_map(char::to_uppercase)
+                    .chain(chars)
+                    .collect()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Lấy model từ app-server. Chưa đăng nhập thì danh sách rỗng (không có model Codex để chọn).
@@ -430,9 +453,12 @@ mod codex_models_tests {
                 "codex:plain-model"
             ]
         );
-        assert_eq!(models[0].label, "GPT-6 Sol");
-        // Không có displayName thì nhãn là tên model
-        assert_eq!(models[2].label, "plain-model");
+        assert_eq!(models[0].label, "GPT 6 Sol");
+        assert_eq!(models[2].label, "Plain Model");
+        assert_eq!(
+            codex_display_name("gpt-6.2-sol", "gpt-6.2-sol"),
+            "GPT 6.2 Sol"
+        );
     }
 
     #[test]

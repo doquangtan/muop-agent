@@ -11,6 +11,7 @@ import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/delegation/data/delegation_repository.dart';
 import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
 import 'package:muop_agent/features/delegation/presentation/pm_event_log_sheet.dart';
+import 'package:muop_agent/features/delegation/presentation/pm_plan_layout.dart';
 import 'package:muop_agent/features/subagents/data/subagent_repository.dart';
 import 'package:muop_agent/features/subagents/domain/subagent_detail_models.dart';
 import 'package:muop_agent/features/subagents/domain/subagent_model_parser.dart';
@@ -48,10 +49,6 @@ class PmPlanMapScreen extends StatefulWidget {
   State<PmPlanMapScreen> createState() => _PmPlanMapScreenState();
 }
 
-const double _pmNodeW = 292;
-const double _pmNodeH = 152;
-const double _pmColGap = 56;
-const double _pmRowGap = 18;
 const double _pmMinScale = 0.05;
 const double _pmMaxScale = 2.0;
 
@@ -63,6 +60,7 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
   bool _autoApproveNext = false;
   String _busyLabel = '';
   String _error = '';
+  final _hovered = ValueNotifier<({String? taskId, bool goal})?>(null);
   final TransformationController _viewCtrl = TransformationController();
   Size _viewportSize = Size.zero;
   Size _contentSize = Size.zero;
@@ -94,12 +92,21 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
     unawaited(_loadModels());
   }
 
+  Map<String, dynamic>? _asSocketMap(dynamic raw) {
+    final value = (raw is List && raw.isNotEmpty) ? raw.first : raw;
+    if (value is Map<String, dynamic>) return value;
+    if (value is Map) return Map<String, dynamic>.from(value);
+    return null;
+  }
+
   void _subscribe() {
     final stream =
         widget.planStream ?? AppDependencies.socket.on('pm:plan:update');
     _planSub = stream.listen((data) {
-      if (!mounted || data is! Map) return;
-      final raw = data['plan'];
+      if (!mounted) return;
+      final map = _asSocketMap(data);
+      if (map == null) return;
+      final raw = map['plan'];
       if (raw is! Map) return;
       final parsed = PmPlan.fromJson(Map<String, dynamic>.from(raw));
       if (parsed.planId == _plan.planId) {
@@ -112,11 +119,15 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
     final stream =
         widget.childStream ?? AppDependencies.socket.on('delegation:stream');
     _childSub = stream.listen((data) {
-      if (!mounted || data is! Map) return;
-      final event = PmChildStream.fromJson(Map<String, dynamic>.from(data));
+      if (!mounted) return;
+      final map = _asSocketMap(data);
+      if (map == null) return;
+      final event = PmChildStream.fromJson(map);
       if (event == null) return;
       // Chỉ nhận tiến trình của đúng kế hoạch này (lọc theo conversation gốc)
-      final root = _plan.rootConversationId;
+      final root = _plan.rootConversationId.isNotEmpty
+          ? _plan.rootConversationId
+          : _plan.parentConversationId;
       if (root.isNotEmpty &&
           event.rootConversationId.isNotEmpty &&
           event.rootConversationId != root) {
@@ -242,6 +253,7 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
     _eventSub?.cancel();
     _reconnectSub?.cancel();
     _live.dispose();
+    _hovered.dispose();
     _viewCtrl.dispose();
     super.dispose();
   }
@@ -360,6 +372,26 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
     );
   }
 
+  Widget _mapCard({
+    required Rect rect,
+    required Widget child,
+    String? taskId,
+    bool goal = false,
+  }) {
+    final target = (taskId: taskId, goal: goal);
+    return Positioned.fromRect(
+      key: ValueKey(target),
+      rect: rect,
+      child: MouseRegion(
+        onEnter: (_) => _hovered.value = target,
+        onExit: (_) {
+          if (_hovered.value == target) _hovered.value = null;
+        },
+        child: child,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = context.scheme;
@@ -370,71 +402,7 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
         : const Duration(milliseconds: 220);
     final decisionEvent = _activeDecisionEvent();
 
-    // Nhóm task theo wave
-    final maxWave = _plan.tasks.fold<int>(0, (m, t) => math.max(m, t.wave));
-    final waves = <List<PmPlanTask>>[
-      for (var w = 0; w <= maxWave; w++)
-        _plan.tasks.where((t) => t.wave == w).toList(),
-    ];
-    final maxRows = waves.fold<int>(1, (m, list) => math.max(m, list.length));
-    final totalCols = waves.length + 2; // Goal + Waves + Verify
-    final canvasW = 48.0 + totalCols * _pmNodeW + (totalCols - 1) * _pmColGap;
-    final canvasH = math.max(
-      360.0,
-      48.0 + maxRows * _pmNodeH + (maxRows - 1) * _pmRowGap,
-    );
-
-    final nodeRects = <String, Rect>{};
-    final goalY = (canvasH - _pmNodeH) / 2;
-    final goalRect = Rect.fromLTWH(24, goalY, _pmNodeW, _pmNodeH);
-    nodeRects['__goal__'] = goalRect;
-
-    for (var w = 0; w < waves.length; w++) {
-      final list = waves[w];
-      final colX = 24.0 + (w + 1) * (_pmNodeW + _pmColGap);
-      final colH = list.length * _pmNodeH + (list.length - 1) * _pmRowGap;
-      final startY = (canvasH - colH) / 2;
-      for (var r = 0; r < list.length; r++) {
-        nodeRects[list[r].id] = Rect.fromLTWH(
-          colX,
-          startY + r * (_pmNodeH + _pmRowGap),
-          _pmNodeW,
-          _pmNodeH,
-        );
-      }
-    }
-
-    final verifyX = 24.0 + (waves.length + 1) * (_pmNodeW + _pmColGap);
-    final verifyRect = Rect.fromLTWH(verifyX, goalY, _pmNodeW, _pmNodeH);
-    nodeRects['__verify__'] = verifyRect;
-
-    // Xây cạnh nối Goal → wave 0, dependsOn → task, task lá → Verify
-    final edges = <(Offset, Offset)>[];
-    final dependedBy = <String>{};
-    for (final t in _plan.tasks) {
-      dependedBy.addAll(t.dependsOn);
-    }
-    for (final t in _plan.tasks) {
-      final toRect = nodeRects[t.id]!;
-      final to = Offset(toRect.left, toRect.center.dy);
-      if (t.dependsOn.isEmpty) {
-        edges.add((Offset(goalRect.right, goalRect.center.dy), to));
-      } else {
-        for (final dep in t.dependsOn) {
-          final fromRect = nodeRects[dep];
-          if (fromRect != null) {
-            edges.add((Offset(fromRect.right, fromRect.center.dy), to));
-          }
-        }
-      }
-      if (!dependedBy.contains(t.id)) {
-        edges.add((
-          Offset(toRect.right, toRect.center.dy),
-          Offset(verifyRect.left, verifyRect.center.dy),
-        ));
-      }
-    }
-
+    final layout = PmPlanLayout(_plan, _events);
     final verifyColor = switch (_plan.status) {
       'completed' => context.status.success,
       'verifying' => scheme.primary,
@@ -531,7 +499,7 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
             child: LayoutBuilder(
               builder: (context, constraints) {
                 _viewportSize = constraints.biggest;
-                final content = Size(canvasW, canvasH);
+                final content = layout.size;
                 final contentChanged = content != _contentSize;
                 _contentSize = content;
                 if (_fitPending || (contentChanged && !_userInteracted)) {
@@ -549,43 +517,60 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
                   minScale: _pmMinScale,
                   maxScale: _pmMaxScale,
                   child: SizedBox(
-                    width: canvasW,
-                    height: canvasH,
+                    width: layout.size.width,
+                    height: layout.size.height,
                     child: Stack(
                       children: [
                         Positioned.fill(
-                          child: CustomPaint(
-                            painter: _PlanEdgePainter(
-                              edges: edges,
-                              color: scheme.outlineVariant,
+                          child: RepaintBoundary(
+                            child: ValueListenableBuilder(
+                              valueListenable: _hovered,
+                              builder: (context, target, _) => CustomPaint(
+                                painter: PmPlanEdgePainter(
+                                  edges: layout.edges,
+                                  color: scheme.onSurfaceVariant,
+                                  replacementColor: scheme.tertiary,
+                                  background: scheme.surface,
+                                  highlight: scheme.primary,
+                                  highlighted: target == null
+                                      ? const {}
+                                      : layout.pathTo(
+                                          target.taskId,
+                                          goal: target.goal,
+                                        ),
+                                ),
+                              ),
                             ),
                           ),
                         ),
                         // Root node: Mục tiêu chính
-                        Positioned.fromRect(
-                          rect: goalRect,
+                        _mapCard(
+                          goal: true,
+                          rect: layout.goal,
                           child: _StaticMapCard(
                             badge: 'MỤC TIÊU CHÍNH',
                             badgeColor: scheme.primary,
                             title: _plan.goal,
                             subtitle:
-                                '${_plan.tasks.length} task · ${waves.length} wave',
+                                '${_plan.tasks.length} task · ${layout.waveCount} wave',
                             icon: Icons.flag_rounded,
                             statusLabel: _plan.statusLabel,
                           ),
                         ),
                         // Task nodes theo wave
                         for (final task in _plan.tasks)
-                          Positioned.fromRect(
-                            rect: nodeRects[task.id]!,
+                          _mapCard(
+                            taskId: task.id,
+                            rect: layout.nodes[task.id]!,
                             child: _TaskNodeCard(
                               task: task,
+                              planStatus: _plan.status,
                               onTap: () => _openTaskDetail(task),
                             ),
                           ),
                         // Verify node cuối
-                        Positioned.fromRect(
-                          rect: verifyRect,
+                        _mapCard(
+                          rect: layout.verify,
                           child: _StaticMapCard(
                             badge: 'KIỂM CHỨNG PM',
                             badgeColor: verifyColor,
@@ -620,45 +605,64 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
               ),
               child: SafeArea(
                 top: false,
-                child: Row(
-                  children: [
-                    if (_busy) ...[
-                      const SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: ThrottledSpinner(strokeWidth: 2),
+                child: _busy
+                    ? Row(
+                        children: [
+                          const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: ThrottledSpinner(strokeWidth: 2),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(child: Text(_busyLabel)),
+                        ],
+                      )
+                    : Wrap(
+                        alignment: WrapAlignment.spaceBetween,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        spacing: 12,
+                        runSpacing: 6,
+                        children: [
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Checkbox(
+                                value: _autoApproveNext,
+                                onChanged: (v) => setState(
+                                  () => _autoApproveNext = v ?? false,
+                                ),
+                              ),
+                              Flexible(
+                                child: Text(
+                                  'Tự duyệt các kế hoạch sau',
+                                  style: textTheme.bodySmall,
+                                ),
+                              ),
+                            ],
+                          ),
+                          Wrap(
+                            alignment: WrapAlignment.end,
+                            spacing: 10,
+                            runSpacing: 6,
+                            children: [
+                              OutlinedButton(
+                                key: const Key('pm-plan-map-reject'),
+                                onPressed: _reject,
+                                child: const Text('Từ chối'),
+                              ),
+                              FilledButton.icon(
+                                key: const Key('pm-plan-map-approve'),
+                                onPressed: _approve,
+                                icon: const Icon(
+                                  Icons.play_arrow_rounded,
+                                  size: 18,
+                                ),
+                                label: const Text('Duyệt & Chạy'),
+                              ),
+                            ],
+                          ),
+                        ],
                       ),
-                      const SizedBox(width: 8),
-                      Expanded(child: Text(_busyLabel)),
-                    ] else ...[
-                      Checkbox(
-                        value: _autoApproveNext,
-                        onChanged: (v) =>
-                            setState(() => _autoApproveNext = v ?? false),
-                      ),
-                      Flexible(
-                        child: Text(
-                          'Tự duyệt các kế hoạch sau',
-                          style: textTheme.bodySmall,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                      const Spacer(),
-                      OutlinedButton(
-                        key: const Key('pm-plan-map-reject'),
-                        onPressed: _reject,
-                        child: const Text('Từ chối'),
-                      ),
-                      const SizedBox(width: 10),
-                      FilledButton.icon(
-                        key: const Key('pm-plan-map-approve'),
-                        onPressed: _approve,
-                        icon: const Icon(Icons.play_arrow_rounded, size: 18),
-                        label: const Text('Duyệt & Chạy'),
-                      ),
-                    ],
-                  ],
-                ),
               ),
             ),
         ],
@@ -979,7 +983,13 @@ class _StaticMapCard extends StatelessWidget {
 }
 
 class _TaskNodeCard extends StatelessWidget {
-  const _TaskNodeCard({required this.task, required this.onTap});
+  const _TaskNodeCard({
+    required this.task,
+    required this.planStatus,
+    required this.onTap,
+  });
+
+  final String planStatus;
 
   final PmPlanTask task;
   final VoidCallback onTap;
@@ -1059,12 +1069,17 @@ class _TaskNodeCard extends StatelessWidget {
                   else
                     Icon(statusStyle.icon, size: 12, color: dotColor),
                   const SizedBox(width: 4),
-                  Text(
-                    task.statusLabel,
-                    key: ValueKey('pm-plan-node-status-${task.id}'),
-                    style: textTheme.labelSmall?.copyWith(
-                      color: dotColor,
-                      fontWeight: FontWeight.w600,
+                  AnimatedSize(
+                    duration: reduceMotionOf(context)
+                        ? Duration.zero
+                        : const Duration(milliseconds: 160),
+                    child: Text(
+                      pmTaskStatusLabel(task.status, planStatus: planStatus),
+                      key: ValueKey('pm-plan-node-status-${task.id}'),
+                      style: textTheme.labelSmall?.copyWith(
+                        color: dotColor,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
                 ],
@@ -1151,30 +1166,4 @@ class _TaskNodeCard extends StatelessWidget {
       ),
     );
   }
-}
-
-class _PlanEdgePainter extends CustomPainter {
-  const _PlanEdgePainter({required this.edges, required this.color});
-
-  final List<(Offset, Offset)> edges;
-  final Color color;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final paint = Paint()
-      ..color = color
-      ..strokeWidth = 1.6
-      ..style = PaintingStyle.stroke;
-    for (final (from, to) in edges) {
-      final midX = (from.dx + to.dx) / 2;
-      final path = Path()
-        ..moveTo(from.dx, from.dy)
-        ..cubicTo(midX, from.dy, midX, to.dy, to.dx, to.dy);
-      canvas.drawPath(path, paint);
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _PlanEdgePainter oldDelegate) =>
-      oldDelegate.edges.length != edges.length || oldDelegate.color != color;
 }

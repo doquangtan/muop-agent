@@ -14,10 +14,46 @@ class ChatImageAttachment {
   final Uint8List bytes;
 
   Map<String, dynamic> toJson() => {
-        'name': name,
-        'mimeType': mimeType,
-        'dataBase64': base64Encode(bytes),
-      };
+    'name': name,
+    'mimeType': mimeType,
+    'dataBase64': base64Encode(bytes),
+  };
+}
+
+/// Trạng thái xác nhận gửi hoặc tra cứu tin nhắn từ máy chủ (`POST /api/chat/send`,
+/// `POST /api/chat/handoff`, `GET /api/chat/message-status`).
+///
+/// - `accepted`: máy chủ xác nhận đã nhận tin (có thể vẫn đang chờ `conversationId`/`rootId`).
+/// - `pending`: máy chủ đang xử lý hoặc chưa có kết quả cuối, chỉ được tra cứu lại.
+/// - `failed`: lỗi xác định, tin chưa chạy hoặc bị từ chối an toàn; được phép giữ để thử lại cùng mã.
+/// - `unknown`: timeout, mất phản hồi, hoặc máy chủ chưa xác định được; chỉ được tra cứu lại.
+enum ChatSendStatus {
+  accepted,
+  pending,
+  failed,
+  unknown;
+
+  static ChatSendStatus fromWire(
+    Object? raw, {
+    required bool ok,
+    bool fallbackUnknown = false,
+  }) {
+    final value = '${raw ?? ''}'.trim();
+    switch (value) {
+      case 'accepted':
+        return ChatSendStatus.accepted;
+      case 'pending':
+        return ChatSendStatus.pending;
+      case 'failed':
+        return ChatSendStatus.failed;
+      case 'unknown':
+        return ChatSendStatus.unknown;
+    }
+    if (ok) return ChatSendStatus.accepted;
+    return fallbackUnknown ? ChatSendStatus.unknown : ChatSendStatus.failed;
+  }
+
+  String get wireValue => name;
 }
 
 class ChatSendResult {
@@ -28,6 +64,9 @@ class ChatSendResult {
     this.error = '',
     this.source = '',
     this.delivery = '',
+    this.clientMessageId = '',
+    this.rootId = '',
+    this._status,
   });
 
   final bool ok;
@@ -41,6 +80,81 @@ class ChatSendResult {
   /// Cách tin được nhận khi lượt đang chạy: `steer` (chèn vào lượt hiện tại), `followUp` (xếp hàng
   /// gửi sau khi lượt hiện tại kết thúc), hoặc rỗng khi tin bắt đầu một lượt mới
   final String delivery;
+
+  /// Mã tin do app cấp, được máy chủ trả lại để đối chiếu đúng ý định gửi (kể cả khi mất ACK)
+  final String clientMessageId;
+
+  /// ID conversation gốc dùng để vào room `conversation:{rootId}`
+  final String rootId;
+
+  final ChatSendStatus? _status;
+
+  /// Trạng thái xác nhận của tin. Khi máy chủ cũ chưa trả trường `status`, suy từ `ok`.
+  ChatSendStatus get status =>
+      _status ?? (ok ? ChatSendStatus.accepted : ChatSendStatus.failed);
+
+  /// Room đích ưu tiên `rootId`, dự phòng `conversationId`.
+  String get effectiveRoomId => rootId.isNotEmpty ? rootId : conversationId;
+
+  /// Máy chủ đã xác nhận nhận tin: xóa widget tạm ngay, kể cả khi chưa có ID room.
+  bool get isAccepted => status == ChatSendStatus.accepted;
+
+  /// Lỗi xác định: chỉ trường hợp này mới giữ widget lỗi kèm nút "Thử lại".
+  bool get isDefinitiveFailure => status == ChatSendStatus.failed;
+
+  /// Chưa rõ kết quả (`pending`/`unknown`): chỉ được tra cứu lại, không tự gửi lặp.
+  bool get needsStatusLookup =>
+      status == ChatSendStatus.pending || status == ChatSendStatus.unknown;
+
+  /// Đã nhận tin nhưng máy chủ chưa trả ID room.
+  bool get isWaitingForRoomId => isAccepted && effectiveRoomId.isEmpty;
+
+  Map<String, dynamic> toJson() => {
+    'ok': ok,
+    'status': status.wireValue,
+    'clientMessageId': clientMessageId,
+    'conversationId': conversationId,
+    'rootId': rootId,
+    'projectPath': projectPath,
+    'source': source,
+    'delivery': delivery,
+    'error': error,
+  };
+
+  factory ChatSendResult.fromJson(
+    Map<String, dynamic> map, {
+    String fallbackProjectPath = '',
+    String fallbackClientMessageId = '',
+    int httpStatus = 200,
+  }) {
+    final ok = map['ok'] == true;
+    final isHttpOk = httpStatus >= 200 && httpStatus < 300;
+    final status = ChatSendStatus.fromWire(
+      map['status'],
+      ok: isHttpOk && ok,
+      fallbackUnknown: httpStatus >= 500,
+    );
+    final rawError = '${map['error'] ?? ''}';
+    final error = rawError.isNotEmpty
+        ? rawError
+        : (status == ChatSendStatus.failed && !isHttpOk
+              ? 'HTTP $httpStatus'
+              : '');
+    final rawClientId = '${map['clientMessageId'] ?? ''}'.trim();
+    return ChatSendResult(
+      ok: ok,
+      conversationId: '${map['conversationId'] ?? ''}'.trim(),
+      rootId: '${map['rootId'] ?? ''}'.trim(),
+      clientMessageId: rawClientId.isNotEmpty
+          ? rawClientId
+          : fallbackClientMessageId.trim(),
+      projectPath: '${map['projectPath'] ?? fallbackProjectPath}',
+      error: error,
+      source: '${map['source'] ?? ''}'.trim(),
+      delivery: '${map['delivery'] ?? ''}'.trim(),
+      status: status,
+    );
+  }
 }
 
 /// Yêu cầu dùng tool đang chờ người dùng cho phép hoặc từ chối (Claude `can_use_tool`, như extension Claude Code)
@@ -213,23 +327,23 @@ class ChatTurnStreamState {
   }
 
   Map<String, dynamic> toJson() => {
-        'conversationId': conversationId,
-        'projectPath': projectPath,
-        'userPrompt': userPrompt,
-        'streamingText': streamingText,
-        'isRunning': isRunning,
-        'activeStepType': activeStepType,
-        'startedAt': startedAt.toIso8601String(),
-        'error': error,
-        'thinkingText': thinkingText,
-        'thinkingTokens': thinkingTokens,
-        'awaitingAnswer': awaitingAnswer,
-        'verificationUrl': verificationUrl,
+    'conversationId': conversationId,
+    'projectPath': projectPath,
+    'userPrompt': userPrompt,
+    'streamingText': streamingText,
+    'isRunning': isRunning,
+    'activeStepType': activeStepType,
+    'startedAt': startedAt.toIso8601String(),
+    'error': error,
+    'thinkingText': thinkingText,
+    'thinkingTokens': thinkingTokens,
+    'awaitingAnswer': awaitingAnswer,
+    'verificationUrl': verificationUrl,
     'permissionRequest': permissionRequest?.toJson(),
     'backgroundTasks': backgroundTasks.map((t) => t.toJson()).toList(),
     if (provider.isNotEmpty) 'provider': provider,
     if (model.isNotEmpty) 'model': model,
-      };
+  };
 
   factory ChatTurnStreamState.fromJson(Map<String, dynamic> json) {
     return ChatTurnStreamState(

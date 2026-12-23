@@ -134,6 +134,9 @@ pub struct AgentStep {
     /// Model thực tế đã trả lời (vd. `claude-haiku-5-5`), rỗng nếu không xác định
     #[serde(default)]
     pub model: String,
+    /// Mức suy luận của chính phản hồi này, nếu transcript ghi nhận.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_effort: String,
     /// Provider đã tạo ra bước trả lời (`claude-cli`, `agy`, hoặc `peer:claude-cli`, `peer:agy`); rỗng nếu không rõ
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub provider: String,

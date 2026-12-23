@@ -481,9 +481,10 @@ fn emit_parent_result(
     kind: Option<&str>,
     files: &[String],
 ) {
-    let _ = state.io.emit(
+    state.emit_to_conversation(
+        root_id,
         "delegation:updated",
-        &json!({
+        json!({
             "rootConversationId": root_id,
             "taskId": task_id,
             "status": status,
@@ -494,11 +495,7 @@ fn emit_parent_result(
     } else {
         plan::sync_worker_result(state, task_id, kind, files);
     }
-    let st2 = state.clone();
-    let rid2 = root_id.to_string();
-    tokio::task::spawn_blocking(move || {
-        st2.broadcast_session_update(&rid2);
-    });
+    state.broadcast_session_update(root_id);
 }
 
 /// Số ký tự cuối của văn bản đang stream được gửi cho màn sơ đồ PM (đủ để xem tiến trình, payload nhẹ)
@@ -506,17 +503,40 @@ const CHILD_STREAM_TAIL_CHARS: usize = 1500;
 
 /// Phát stream của lượt con PM qua `delegation:stream`. Không phát `chat:stream` nên conversation con
 /// không hiện ở sidebar; client gắn sự kiện vào task qua `taskId` và lọc theo `rootConversationId`.
-pub fn emit_child_stream(state: &AppState, stream: &crate::models::ChatTurnStreamState) {
-    let Some(row) = store::delegated_task_by_child(&stream.conversation_id) else {
-        return;
-    };
-    let payload = child_stream_payload(
-        &row.root_conversation_id,
-        &row.task_id,
-        stream,
-        CHILD_STREAM_TAIL_CHARS,
-    );
-    let _ = state.io.emit("delegation:stream", &payload);
+pub(crate) fn emit_child_stream(
+    state: &AppState,
+    root: &str,
+    task_id: &str,
+    stream: &crate::models::ChatTurnStreamState,
+    seq: u64,
+) {
+    let mut payload = child_stream_payload(root, task_id, stream, CHILD_STREAM_TAIL_CHARS);
+    payload["turnId"] = json!(stream.started_at);
+    payload["streamSeq"] = json!(seq);
+    if let Some(ns) = state.io.of("/") {
+        let _ = ns
+            .to(crate::socket::conversation_room(root))
+            .emit("delegation:stream", payload);
+    }
+}
+
+/// Ghi và đánh thức waiter như events::append, chỉ phát cho người xem root.
+/// Giữ parentConversationId trực tiếp để các kế hoạch lồng nhau lọc đúng nhật ký.
+fn publish_event(
+    state: &AppState,
+    parent: &str,
+    plan_id: &str,
+    kind: &str,
+    task_id: &str,
+    payload: Value,
+) {
+    if let Some(event) = events::persist(parent, plan_id, kind, task_id, payload) {
+        state.emit_to_conversation(
+            parent,
+            "pm:event",
+            json!({"parentConversationId":parent,"event":event}),
+        );
+    }
 }
 
 /// Cắt giữ tối đa `tail_chars` ký tự cuối (an toàn UTF-8).
@@ -586,7 +606,7 @@ fn emit_task_event(state: &AppState, row: &DelegatedTaskRow, kind: &str, mut pay
     if kind != "task_fallback" {
         payload["planTaskId"] = json!(plan_task_id);
     }
-    events::append(
+    publish_event(
         state,
         &row.parent_conversation_id,
         &plan_id,
@@ -780,7 +800,16 @@ async fn start_task_inner(
     let now = Utc::now().to_rfc3339();
     let task_id = format!("dt-{}", Uuid::new_v4().simple());
     let title = if req.title.trim().is_empty() {
-        format!("Task · {}", lanes::short_model_label(&chosen_model))
+        let label = if let Some(slug) = chosen_model
+            .trim_start_matches("peer:")
+            .strip_prefix("codex:")
+        {
+            let (base, _) = crate::chat::split_codex_effort(slug);
+            crate::scanner::codex_display_name(&base, "")
+        } else {
+            lanes::short_model_label(&chosen_model)
+        };
+        format!("Task · {label}")
     } else {
         req.title.trim().to_string()
     };

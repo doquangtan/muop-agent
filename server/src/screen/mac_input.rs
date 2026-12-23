@@ -119,6 +119,9 @@ struct MacState {
 pub struct MacInputController {
     state: Mutex<MacState>,
     target_display: AtomicU32,
+    /// Khung cửa sổ đang quay `(x, y, w, h)` theo toạ độ toàn cục của CoreGraphics; có thì chuột
+    /// chuẩn hoá được ánh xạ vào cửa sổ thay vì cả màn hình (helper `muop-agent-capture` báo khi cửa sổ đổi chỗ).
+    window_bounds: Mutex<Option<(f64, f64, f64, f64)>>,
 }
 
 impl MacInputController {
@@ -126,6 +129,14 @@ impl MacInputController {
         Self {
             state: Mutex::new(MacState::default()),
             target_display: AtomicU32::new(0),
+            window_bounds: Mutex::new(None),
+        }
+    }
+
+    /// Đặt (hoặc bỏ) khung cửa sổ đang quay để ánh xạ toạ độ chuột
+    pub fn set_window_bounds(&self, bounds: Option<(f64, f64, f64, f64)>) {
+        if let Ok(mut g) = self.window_bounds.lock() {
+            *g = bounds;
         }
     }
 
@@ -317,6 +328,24 @@ mod ffi {
 
 #[cfg(target_os = "macos")]
 impl MacInputController {
+    /// Toạ độ toàn cục (điểm CoreGraphics) của toạ độ chuẩn hoá, cùng cách ánh xạ với chuột HID.
+    pub fn global_point(&self, nx: f64, ny: f64) -> (f64, f64) {
+        let pt = self.point(self.target_display.load(Ordering::Relaxed), nx, ny);
+        (pt.x, pt.y)
+    }
+
+    /// Điểm CoreGraphics ứng với toạ độ chuẩn hoá: trong cửa sổ đang quay nếu có, không thì trong màn hình
+    fn point(&self, display_id: u32, nx: f64, ny: f64) -> ffi::CGPoint {
+        let bounds = self.window_bounds.lock().ok().and_then(|g| *g);
+        match bounds {
+            Some((x, y, w, h)) => ffi::CGPoint {
+                x: x + nx.clamp(0.0, 1.0) * w,
+                y: y + ny.clamp(0.0, 1.0) * h,
+            },
+            None => ffi::display_point(display_id, nx, ny),
+        }
+    }
+
     fn send_macos(&self, event: RemoteInputEvent) -> Result<(), String> {
         let display_id = self.target_display.load(Ordering::Relaxed);
         let mut st = self
@@ -327,7 +356,7 @@ impl MacInputController {
             RemoteInputEvent::Move { x, y } => {
                 st.x = x.clamp(0.0, 1.0);
                 st.y = y.clamp(0.0, 1.0);
-                let pt = ffi::display_point(display_id, st.x, st.y);
+                let pt = self.point(display_id, st.x, st.y);
                 let (ty, btn) = match st.held_button {
                     Some(MouseButton::Left) => (
                         ffi::K_CG_EVENT_LEFT_MOUSE_DRAGGED,
@@ -351,7 +380,7 @@ impl MacInputController {
                     st.y = ny.clamp(0.0, 1.0);
                 }
                 st.held_button = Some(button);
-                let pt = ffi::display_point(display_id, st.x, st.y);
+                let pt = self.point(display_id, st.x, st.y);
                 let (ty, btn) = match button {
                     MouseButton::Left => {
                         (ffi::K_CG_EVENT_LEFT_MOUSE_DOWN, ffi::K_CG_MOUSE_BUTTON_LEFT)
@@ -375,7 +404,7 @@ impl MacInputController {
                 if st.held_button == Some(button) {
                     st.held_button = None;
                 }
-                let pt = ffi::display_point(display_id, st.x, st.y);
+                let pt = self.point(display_id, st.x, st.y);
                 let (ty, btn) = match button {
                     MouseButton::Left => {
                         (ffi::K_CG_EVENT_LEFT_MOUSE_UP, ffi::K_CG_MOUSE_BUTTON_LEFT)
@@ -426,7 +455,7 @@ impl MacInputController {
             }
             RemoteInputEvent::ReleaseAll => {
                 if let Some(btn) = st.held_button.take() {
-                    let pt = ffi::display_point(display_id, st.x, st.y);
+                    let pt = self.point(display_id, st.x, st.y);
                     let (ty, b) = match btn {
                         MouseButton::Left => {
                             (ffi::K_CG_EVENT_LEFT_MOUSE_UP, ffi::K_CG_MOUSE_BUTTON_LEFT)

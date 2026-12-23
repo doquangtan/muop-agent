@@ -56,7 +56,7 @@ func symbolImage(_ name: String) -> NSImage? {
     return image
 }
 
-final class TrayController: NSObject {
+final class TrayController: NSObject, NSMenuDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     // Nhãn và icon theo tray Linux (server/src/infra/tray.rs)
     private let headerItem = NSMenuItem(title: "🦀 Mướp Agent Server (0.0.0.0:\(serverPort))", action: nil, keyEquivalent: "")
@@ -65,6 +65,9 @@ final class TrayController: NSObject {
     private let openItem = NSMenuItem(title: "🚀 Mở Ứng dụng Desktop", action: #selector(openApp), keyEquivalent: "")
     private let restartItem = NSMenuItem(title: "🔄 Khởi động lại Server", action: #selector(restartServer), keyEquivalent: "")
     private let stopItem = NSMenuItem(title: "🛑 Dừng Server", action: #selector(stopServer), keyEquivalent: "")
+    // Chọn màn hình quay: chỉ các màn được cấp ở đây mới hiện trong app Flutter (chip chuyển màn hình)
+    private let displaysItem = NSMenuItem(title: "📺 Chọn màn hình quay", action: nil, keyEquivalent: "")
+    private let displaysMenu = NSMenu()
     // Mã OTP ghép cặp (cùng nội dung với tray Linux): ẩn khi không có yêu cầu
     private let otpCodeItem = NSMenuItem(title: "", action: #selector(copyOTP), keyEquivalent: "")
     private let otpInfoItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
@@ -106,6 +109,11 @@ final class TrayController: NSObject {
         }
         copyItem.image = symbolImage("link")
         copyItem.isEnabled = false
+        displaysItem.image = symbolImage("display.2")
+        displaysItem.submenu = displaysMenu
+        displaysItem.isHidden = true
+        menu.addItem(displaysItem)
+        menu.delegate = self
         menu.addItem(.separator())
         openItem.target = self
         openItem.image = symbolImage("macwindow")
@@ -193,6 +201,51 @@ final class TrayController: NSObject {
         FileManager.default.fileExists(atPath: "/Applications/Mướp Agents.app")
     }
 
+    // MARK: - Chọn màn hình quay
+
+    /// Mở menu: hỏi máy chủ danh sách màn hình quay được rồi dựng lại mục con
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu === statusItem.menu else { return }
+        fetch("/api/screen/displays", method: "GET") { [weak self] json in
+            DispatchQueue.main.async { self?.applyDisplays(json) }
+        }
+    }
+
+    private func applyDisplays(_ json: [String: Any]?) {
+        guard let json = json, json["ok"] as? Bool == true,
+              let list = json["displays"] as? [[String: Any]], !list.isEmpty else {
+            displaysItem.isHidden = true
+            return
+        }
+        displaysMenu.removeAllItems()
+        for d in list {
+            let index = d["index"] as? Int ?? 0
+            let name = d["name"] as? String ?? "Màn hình \(index + 1)"
+            let granted = d["granted"] as? Bool ?? false
+            let item = NSMenuItem(title: name, action: #selector(toggleDisplay(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = index
+            item.state = granted ? .on : .off
+            displaysMenu.addItem(item)
+        }
+        displaysItem.isHidden = false
+    }
+
+    /// Bật/tắt một màn hình trong danh sách được cấp. Máy chủ luôn giữ ít nhất một màn.
+    @objc private func toggleDisplay(_ sender: NSMenuItem) {
+        var granted = Set<Int>()
+        for item in displaysMenu.items where item.state == .on { granted.insert(item.tag) }
+        if sender.state == .on { granted.remove(sender.tag) } else { granted.insert(sender.tag) }
+        fetch("/api/screen/displays", method: "POST", body: ["granted": granted.sorted()]) { [weak self] json in
+            DispatchQueue.main.async {
+                if let json = json, json["ok"] as? Bool != true, let error = json["error"] as? String {
+                    self?.statusItem.button?.toolTip = error
+                }
+                self?.refresh()
+            }
+        }
+    }
+
     private func refresh() {
         fetch("/api/screen/status", method: "GET") { [weak self] json in
             DispatchQueue.main.async { self?.apply(json) }
@@ -238,11 +291,15 @@ final class TrayController: NSObject {
     }
 
     /// GET/POST tới máy chủ; trả về JSON (nil nếu không trả lời)
-    private func fetch(_ path: String, method: String, _ done: @escaping ([String: Any]?) -> Void) {
+    private func fetch(_ path: String, method: String, body: [String: Any]? = nil, _ done: @escaping ([String: Any]?) -> Void) {
         guard let url = URL(string: baseURL + path) else { done(nil); return }
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.timeoutInterval = 3
+        if let body = body {
+            request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
         URLSession.shared.dataTask(with: request) { data, response, _ in
             guard let http = response as? HTTPURLResponse, http.statusCode == 200, let data = data else {
                 done(nil)

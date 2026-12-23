@@ -7,19 +7,21 @@ import 'package:muop_agent/features/bridge/domain/bridge_repository.dart';
 import 'package:muop_agent/features/interactions/domain/interaction_entities.dart';
 import 'package:muop_agent/features/quota/domain/quota_entities.dart';
 
-/// Sự kiện `bridge:*` mà màn Cầu nối dùng (xem `FORWARDED_EVENTS` ở server/src/bridge/mod.rs)
+/// Sự kiện `bridge:*` toàn cục mà màn Cầu nối và sidebar dùng.
+/// Chi tiết và stream của hội thoại máy phụ chưa liên kết đi riêng qua room `bridge-peer:<id>`
+/// (`bridge:watch` / `bridge:unwatch` + `bridge:conversation:{update,stream,resync,gone}`).
 const _watchedEvents = [
   'bridge:status',
-  'bridge:chat:stream',
-  'bridge:session:update',
+  'bridge:session:summary',
   // Icon mount trên sidebar: mount tự động do lượt chat cũng phát event này
   'bridge:fsmount:update',
 ];
 
-class BridgeRepositoryImpl implements BridgeRepository {
+class BridgeRepositoryImpl
+    implements BridgeRepository, BridgePeerWatchTransport {
   BridgeRepositoryImpl(this._socket);
 
-  final SocketGateway _socket;
+  final SocketTransport _socket;
 
   /// Máy A nhận lệnh có ack tối đa 30 giây (xem server/src/bridge), cộng thời gian mạng
   static const _sendTimeout = Duration(seconds: 60);
@@ -123,7 +125,11 @@ class BridgeRepositoryImpl implements BridgeRepository {
   @override
   Future<List<Map<String, dynamic>>> fetchPeerSessions(String address) async {
     try {
-      final (_, body) = await restRequest(address, 'GET', '/api/bridge/sessions');
+      final (_, body) = await restRequest(
+        address,
+        'GET',
+        '/api/bridge/sessions',
+      );
       final raw = body['sessions'];
       if (raw is! List) return const [];
       return [
@@ -154,7 +160,10 @@ class BridgeRepositoryImpl implements BridgeRepository {
   }
 
   @override
-  Future<QuotaReport?> fetchPeerQuota(String address, {required String provider}) async {
+  Future<QuotaReport?> fetchPeerQuota(
+    String address, {
+    required String provider,
+  }) async {
     try {
       final (code, body) = await restRequest(
         address,
@@ -193,7 +202,8 @@ class BridgeRepositoryImpl implements BridgeRepository {
   }
 
   @override
-  Future<({PendingClaudeInteraction? interaction, String error})> fetchPendingInteraction(
+  Future<({PendingClaudeInteraction? interaction, String error})>
+  fetchPendingInteraction(
     String address, {
     required String conversationId,
   }) async {
@@ -204,15 +214,14 @@ class BridgeRepositoryImpl implements BridgeRepository {
         '/api/bridge/pending?conversationId=${Uri.encodeQueryComponent(conversationId)}',
       );
       if (body['ok'] == false) {
-        return (
-          interaction: null,
-          error: '${body['error'] ?? 'HTTP $code'}',
-        );
+        return (interaction: null, error: '${body['error'] ?? 'HTTP $code'}');
       }
       final pending = body['pending'];
       if (pending is Map) {
         return (
-          interaction: PendingClaudeInteraction.fromJson(Map<String, dynamic>.from(pending)),
+          interaction: PendingClaudeInteraction.fromJson(
+            Map<String, dynamic>.from(pending),
+          ),
           error: '',
         );
       }
@@ -263,9 +272,11 @@ class BridgeRepositoryImpl implements BridgeRepository {
     final controller = StreamController<BridgeEvent>.broadcast();
     final subscriptions = <StreamSubscription<dynamic>>[];
     for (final name in _watchedEvents) {
-      subscriptions.add(_socket.on(name).listen((raw) {
-        controller.add(BridgeEvent(name: name, data: _normalize(raw)));
-      }));
+      subscriptions.add(
+        _socket.on(name).listen((raw) {
+          controller.add(BridgeEvent(name: name, data: _normalize(raw)));
+        }),
+      );
     }
     controller.onCancel = () {
       for (final sub in subscriptions) {
@@ -274,6 +285,67 @@ class BridgeRepositoryImpl implements BridgeRepository {
     };
     return controller.stream;
   }
+
+  @override
+  Future<BridgeWatchAck?> watchPeerConversation(
+    String conversationId, {
+    String? cursor,
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    final cid = conversationId.trim();
+    if (cid.isEmpty) return null;
+    try {
+      final payload = <String, dynamic>{
+        'conversationId': cid,
+        if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
+      };
+      final raw = await _socket
+          .emitWithAck('bridge:watch', payload)
+          .timeout(timeout);
+      final normalized = _normalize(raw);
+      if (normalized is Map<String, dynamic>) {
+        return BridgeWatchAck.fromJson(normalized);
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  void unwatchPeerConversation() {
+    _socket.emit('bridge:unwatch');
+  }
+
+  @override
+  Stream<Map<String, dynamic>> get peerConversationUpdateStream => _socket
+      .on('bridge:conversation:update')
+      .map(_normalize)
+      .where((v) => v is Map<String, dynamic>)
+      .cast<Map<String, dynamic>>();
+
+  @override
+  Stream<Map<String, dynamic>> get peerConversationStreamEvents => _socket
+      .on('bridge:conversation:stream')
+      .map(_normalize)
+      .where((v) => v is Map<String, dynamic>)
+      .cast<Map<String, dynamic>>();
+
+  @override
+  Stream<BridgeConversationNotice> get peerConversationResyncStream => _socket
+      .on('bridge:conversation:resync')
+      .map(_normalize)
+      .where((v) => v is Map<String, dynamic>)
+      .cast<Map<String, dynamic>>()
+      .map(BridgeConversationNotice.fromJson);
+
+  @override
+  Stream<BridgeConversationNotice> get peerConversationGoneStream => _socket
+      .on('bridge:conversation:gone')
+      .map(_normalize)
+      .where((v) => v is Map<String, dynamic>)
+      .cast<Map<String, dynamic>>()
+      .map(BridgeConversationNotice.fromJson);
 
   /// Socket.IO có thể đưa payload bọc trong danh sách đối số; lấy đối số đầu và chuẩn hoá thành Map
   Object? _normalize(Object? raw) {

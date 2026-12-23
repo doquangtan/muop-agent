@@ -84,6 +84,22 @@ pub fn update_peer_stream(local_cid: &str, stream: ChatTurnStreamState) {
     }
 }
 
+/// Máy phụ báo conversation không còn chạy: bỏ trạng thái stream đã ghi. Lượt vừa gửi (`starting`) giữ
+/// tối đa 30 giây, vì tóm tắt cũ có thể đến sau khi gửi mà trước khi máy phụ bắt đầu chạy.
+pub fn settle_peer_stream(local_cid: &str) {
+    if let Ok(mut map) = peer_streams().lock() {
+        let finished = map.get(local_cid).is_some_and(|s| {
+            s.active_step_type != "starting"
+                || DateTime::parse_from_rfc3339(&s.started_at)
+                    .map(|t| Utc::now().signed_duration_since(t).num_seconds() > 30)
+                    .unwrap_or(true)
+        });
+        if finished {
+            map.remove(local_cid);
+        }
+    }
+}
+
 pub fn clear_peer_stream(local_cid: &str) {
     if let Ok(mut map) = peer_streams().lock() {
         map.remove(local_cid);
@@ -298,6 +314,11 @@ pub async fn continue_chat(req: BridgeContinueRequest) -> Result<Value, String> 
         updated_at: now,
     };
     store::upsert_bridge_continuation(&row);
+    // Liên kết mới: những ChatView đang xem root này phải đăng ký thêm room bên máy phụ
+    let linked = local_cid.clone();
+    tokio::task::spawn_blocking(move || {
+        super::rewatch_root(&crate::conversation_sync::root_id(&linked));
+    });
     // Lưu model đang dùng (kèm tiền tố peer:) để lần sau mở lại chọn đúng model máy phụ
     store::set_conversation_model(&local_cid, &format!("peer:{remote_model}"));
 
@@ -702,7 +723,7 @@ async fn origin_verify_for(project_path: &str, peer_url: &str) -> Option<OriginV
 }
 
 /// Lấy chi tiết session máy phụ (tươi từ máy phụ khi đang kết nối, hoặc từ cache SQLite)
-async fn fetch_or_cached_peer_session(
+pub(super) async fn fetch_or_cached_peer_session(
     row: &BridgeContinuationRow,
     refresh_live: bool,
 ) -> Option<ConversationSession> {
@@ -1166,6 +1187,7 @@ mod tests {
             vietnamese_title: String::new(),
             vietnamese_detail: String::new(),
             model: model.into(),
+            model_effort: String::new(),
             provider: String::new(),
             image_count: 0,
             image_urls: Vec::new(),
@@ -1378,6 +1400,26 @@ mod tests {
 }
 
 #[cfg(test)]
+mod peer_stream_settle_tests {
+    use super::*;
+
+    #[test]
+    fn finished_peer_summary_clears_running_stream_but_not_a_fresh_start() {
+        let id = "settle-test-conversation";
+        set_peer_stream_starting(id, "/p", "hi", "claude-cli:x");
+        // Tóm tắt cũ đến ngay sau khi gửi: lượt còn ở trạng thái khởi động, giữ lại
+        settle_peer_stream(id);
+        assert!(is_peer_stream_running(id));
+        // Máy phụ đã báo chạy (stream thật), rồi báo xong: bỏ
+        let mut stream = active_peer_streams().remove(id).unwrap();
+        stream.active_step_type = "agent_response".into();
+        update_peer_stream(id, stream);
+        settle_peer_stream(id);
+        assert!(!is_peer_stream_running(id));
+    }
+}
+
+#[cfg(test)]
 mod delta_budget_tests {
     use super::*;
 
@@ -1399,6 +1441,7 @@ mod delta_budget_tests {
             vietnamese_title: String::new(),
             vietnamese_detail: String::new(),
             model: String::new(),
+            model_effort: String::new(),
             provider: String::new(),
             image_count: 0,
             image_urls: Vec::new(),

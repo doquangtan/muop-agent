@@ -36,7 +36,7 @@ pub const TAIL_STEPS: usize = 150;
 
 const KIND: &str = "codex";
 /// Phiên bản cách dựng chỉ mục. Khác hằng số này thì chỉ mục cũ được dựng lại từ đầu.
-const INDEX_VERSION: u32 = 3;
+const INDEX_VERSION: u32 = 4;
 /// Số kết quả tool giữ trong trạng thái (đủ cho các lượt gần nhất)
 const MAX_TOOL_RESULTS: usize = 150;
 const TITLE_CHARS: usize = 80;
@@ -44,7 +44,7 @@ const PREVIEW_CHARS: usize = 4000;
 /// Khoảng tối thiểu giữa hai lần quét thư mục rollout khi tra id không có trong danh mục
 const WALK_MIN_INTERVAL: Duration = Duration::from_secs(2);
 /// Độ sâu tối đa của `sessions/YYYY/MM/DD`
-const MAX_WALK_DEPTH: usize = 4;
+pub(crate) const MAX_WALK_DEPTH: usize = 4;
 
 /// Thư mục gốc của Codex: `CODEX_HOME` nếu có, không thì `~/.codex`
 pub fn codex_home() -> PathBuf {
@@ -80,7 +80,7 @@ fn catalog() -> &'static Mutex<Catalog> {
     CATALOG.get_or_init(|| Mutex::new(Catalog::default()))
 }
 
-fn is_uuid(s: &str) -> bool {
+pub(crate) fn is_uuid(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 36
         && b.iter().enumerate().all(|(i, c)| {
@@ -177,7 +177,7 @@ fn rollout_files() -> Vec<RolloutFile> {
 
 /// Đường dẫn rollout của một session. Id lạ (không phải Codex) chỉ được tra lại tối đa mỗi
 /// `WALK_MIN_INTERVAL` để các lần tra conversation Antigravity/Claude không quét thư mục liên tục.
-fn path_of(id: &str) -> Option<PathBuf> {
+pub(crate) fn path_of(id: &str) -> Option<PathBuf> {
     let (cached, walk_due) = {
         let c = catalog().lock().ok()?;
         let due = c
@@ -208,6 +208,10 @@ fn path_of(id: &str) -> Option<PathBuf> {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CodexState {
+    #[serde(default)]
+    sync_epoch: String,
+    #[serde(default)]
+    indexed_tail: String,
     index_version: u32,
     /// Số byte đã xử lý (tính tới hết dòng có xuống dòng cuối cùng)
     indexed_bytes: u64,
@@ -255,8 +259,7 @@ struct CodexMeta {
     steps_count: usize,
 }
 
-/// Một dòng chỉ mục: (step_index, offset, độ dài, model)
-type Row = (i64, i64, i64, String);
+type Row = crate::infra::store::ResponseLine;
 
 /// Tuần tự hóa đồng bộ: nhiều lần quét song song không ghi chỉ mục trùng nhau
 static SYNC_LOCK: Mutex<()> = Mutex::new(());
@@ -307,7 +310,12 @@ fn index_reader<R: BufRead>(st: &mut CodexState, mut reader: R, base: u64) -> Ve
                 st.steps_count as i64,
                 offset as i64,
                 text.len() as i64,
-                st.model.clone(),
+                step.model.clone(),
+                if step.model.is_empty() {
+                    String::new()
+                } else {
+                    st.effort.clone()
+                },
             ));
             if step.step_type != "USER_INPUT" {
                 st.last_ai_step_index = Some(step.step_index);
@@ -352,11 +360,7 @@ fn apply_record(st: &mut CodexState, v: &Value) {
             if let Some(model) = str_field(p, "model") {
                 st.model = model.to_string();
             }
-            if let Some(effort) = str_field(p, "effort") {
-                if !effort.trim().is_empty() {
-                    st.effort = effort.trim().to_string();
-                }
-            }
+            st.effort = str_field(p, "effort").unwrap_or("").trim().to_string();
         }
         "event_msg" => apply_event(st, p, ptype),
         "response_item" => {
@@ -1145,7 +1149,10 @@ fn sync(id: &str, path: &Path, fp: (u64, u64)) -> Option<()> {
     let mut st = CodexState::default();
     if let Some(saved) = load_state(id) {
         // Chỉ tiếp tục khi file chỉ được nối thêm (không ngắn hơn phần đã xử lý)
-        if saved.index_version == INDEX_VERSION && saved.indexed_bytes <= fp.1 {
+        if saved.index_version == INDEX_VERSION
+            && saved.indexed_bytes < fp.1
+            && crate::conversation_sync::can_append(path, saved.indexed_bytes, &saved.indexed_tail)
+        {
             st = saved;
             reset = false;
         }
@@ -1155,6 +1162,10 @@ fn sync(id: &str, path: &Path, fp: (u64, u64)) -> Option<()> {
     file.seek(SeekFrom::Start(st.indexed_bytes)).ok()?;
     let base = st.indexed_bytes;
     let rows = index_reader(&mut st, std::io::BufReader::new(file), base);
+    if reset {
+        st.sync_epoch = uuid::Uuid::new_v4().to_string();
+    }
+    st.indexed_tail = crate::conversation_sync::index_tail(path, st.indexed_bytes)?;
     let session = session_from_state(id, &st);
     let meta = CodexMeta {
         session,
@@ -1186,7 +1197,7 @@ fn steps_for_rows(
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     let mut steps = Vec::with_capacity(rows.len());
-    for (idx, offset, len, model) in rows {
+    for (idx, offset, len, model, effort) in rows {
         let Some(bytes) = read_at(*offset as u64, *len as usize) else {
             continue;
         };
@@ -1196,6 +1207,7 @@ fn steps_for_rows(
         let Some(mut step) = build_step(&v, *idx as usize, model, &st.cwd) else {
             continue;
         };
+        step.model_effort.clone_from(effort);
         if let Some(&(inp, out, cache)) = st.step_tokens.get(&step.step_index) {
             step.input_tokens = inp;
             step.output_tokens = out;
@@ -1481,9 +1493,35 @@ mod tests {
             Some("/work/demo/src/main.rs")
         );
         assert_eq!(steps[5].model, "model-a");
+        assert_eq!(steps[5].model_effort, "high");
+        assert_eq!(rows[5].4, "high");
+        assert!(steps[6].model_effort.is_empty());
         assert_eq!(steps[5].content, "Đã sửa xong.");
         // Model của lượt hai không lẫn vào lượt một
         assert_eq!(steps[6].step_type, "USER_INPUT");
+    }
+
+    #[test]
+    fn model_effort_is_snapshotted_for_each_response() {
+        let data = [
+            r#"{"type":"turn_context","payload":{"model":"gpt-6.2-sol","effort":"high"}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"first"}]}}"#,
+            r#"{"type":"turn_context","payload":{"model":"gpt-6.2-sol","effort":"medium"}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"second"}]}}"#,
+            r#"{"type":"turn_context","payload":{"model":"gpt-6.2-sol"}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"third"}]}}"#,
+        ].join("\n") + "\n";
+        let (st, rows) = full_state(data.as_bytes());
+        let steps = steps_for_rows(&st, &rows[1..], |off, len| {
+            Some(data.as_bytes()[off as usize..off as usize + len].to_vec())
+        });
+        assert_eq!(
+            rows.iter().map(|r| r.4.as_str()).collect::<Vec<_>>(),
+            ["high", "medium", ""]
+        );
+        assert_eq!(steps[0].model, "gpt-6.2-sol");
+        assert_eq!(steps[0].model_effort, "medium");
+        assert!(steps[1].model_effort.is_empty());
     }
 
     #[test]
@@ -1662,11 +1700,14 @@ mod tests {
     fn extracts_effort_and_meaningful_vietnamese_titles_for_codex_steps() {
         let data = fixture();
         let (st, rows) = full_state(data.as_bytes());
-        assert_eq!(st.effort, "high");
+        // Lượt cuối (model-b) không khai báo effort nên trạng thái hiện tại rỗng,
+        // còn bước của lượt đầu giữ đúng effort của chính nó.
+        assert_eq!(st.effort, "");
         let bytes = data.as_bytes();
         let steps = steps_for_rows(&st, &rows, |off, len| {
             Some(bytes[off as usize..off as usize + len].to_vec())
         });
+        assert_eq!(steps[5].model_effort, "high");
         assert!(
             steps.iter().any(|s| s.vietnamese_title == "Suy luận"),
             "reasoning step should have Vietnamese title 'Suy luận'"

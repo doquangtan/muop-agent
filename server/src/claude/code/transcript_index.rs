@@ -20,6 +20,10 @@ pub(super) const TAIL_STEPS: usize = SNAPSHOT_STEP_LIMIT;
 /// Trạng thái parser lưu trong SQLite
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct ClaudeState {
+    #[serde(default)]
+    sync_epoch: String,
+    #[serde(default)]
+    indexed_tail: String,
     /// Phiên bản cách dựng chỉ mục ([`INDEX_VERSION`]). Khác hằng số hiện tại thì dựng lại từ đầu
     /// để các dòng trước đây bị bỏ qua (ví dụ đáp án câu hỏi) được đưa vào chỉ mục.
     #[serde(default)]
@@ -58,7 +62,7 @@ pub(super) struct ClaudeMeta {
 }
 
 /// Một dòng chỉ mục: (step_index, offset, độ dài, token input, output, cache)
-type IndexRow = (i64, i64, i64, i64, i64, i64);
+type IndexRow = crate::infra::store::ClaudeLine;
 
 /// Tuần tự hóa đồng bộ: nhiều lần quét song song không ghi chỉ mục trùng nhau
 static SYNC_LOCK: Mutex<()> = Mutex::new(());
@@ -516,6 +520,15 @@ fn build_assistant_step(
         cache,
     );
     step.model = model_name;
+    if !step.model.is_empty() {
+        step.model_effort = ["effort", "perTurnEffort"]
+            .into_iter()
+            .filter_map(|key| v.get(key).and_then(Value::as_str))
+            .map(str::trim)
+            .find(|value| !value.is_empty())
+            .unwrap_or("")
+            .to_string();
+    }
     step.provider = "claude-cli".to_string();
     Some(step)
 }
@@ -539,6 +552,8 @@ fn push_step(
         tokens.0 as i64,
         tokens.1 as i64,
         tokens.2 as i64,
+        step.model.clone(),
+        step.model_effort.clone(),
     ));
     state.steps_count = idx + 1;
     let ts = parse_ts(&step.created_at);
@@ -864,11 +879,12 @@ fn read_steps(path: &Path, session_id: &str, rows: &[IndexRow]) -> Vec<AgentStep
         return Vec::new();
     };
     let mut out = Vec::with_capacity(rows.len());
-    for &(step_index, offset, len, inp, o, cache) in rows {
-        if file.seek(SeekFrom::Start(offset as u64)).is_err() {
+    let mut models_to_backfill = Vec::new();
+    for (step_index, offset, len, inp, o, cache, model, effort) in rows {
+        if file.seek(SeekFrom::Start(*offset as u64)).is_err() {
             continue;
         }
-        let mut buf = vec![0u8; len as usize];
+        let mut buf = vec![0u8; *len as usize];
         if file.read_exact(&mut buf).is_err() {
             continue;
         }
@@ -883,16 +899,35 @@ fn read_steps(path: &Path, session_id: &str, rows: &[IndexRow]) -> Vec<AgentStep
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .to_string();
-        let idx = step_index as usize;
+        let idx = *step_index as usize;
         let step = match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
             "user" => build_user_step(&v, idx, ts_str, session_id),
             "queue-operation" => build_queue_step(&v, idx, ts_str),
             "assistant" => {
-                build_assistant_step(&v, idx, ts_str, inp as u64, o as u64, cache as u64)
+                build_assistant_step(&v, idx, ts_str, *inp as u64, *o as u64, *cache as u64).map(
+                    |mut step| {
+                        if model.is_empty() && !step.model.is_empty() {
+                            models_to_backfill.push((
+                                *step_index,
+                                *offset,
+                                *len,
+                                step.model.clone(),
+                                step.model_effort.clone(),
+                            ));
+                        } else if !model.is_empty() {
+                            step.model.clone_from(model);
+                            step.model_effort.clone_from(effort);
+                        }
+                        step
+                    },
+                )
             }
             _ => None,
         };
         out.extend(step);
+    }
+    if !models_to_backfill.is_empty() {
+        crate::infra::store::claude_backfill_line_models(session_id, &models_to_backfill);
     }
     out
 }
@@ -1010,29 +1045,15 @@ pub(super) fn sync(path: &Path, is_subagent: bool) -> Option<()> {
 
     // Chỉ mục dựng bởi phiên bản khác thì coi như chưa có: dựng lại từ đầu
     let stored = load_state(&id).filter(|s| s.index_version == INDEX_VERSION);
-    if let Some(state) = &stored {
-        if state.indexed_bytes == len && state.is_subagent == is_subagent {
-            // Không có byte mới: chỉ làm mới metadata nếu dấu vết file đổi (ví dụ mtime)
-            let meta_ok = crate::infra::store::transcript_meta_get("claude", &id)
-                .is_some_and(|(stored_fp, _)| stored_fp == key);
-            if !meta_ok {
-                let (session, _) = build_session(path, state, Vec::new(), false);
-                let mut session = session;
-                session.commands_run.clear();
-                session.lanes_loaded = false;
-                let json = serde_json::to_string(&ClaudeMeta {
-                    session,
-                    steps_count: state.steps_count,
-                })
-                .ok()?;
-                crate::infra::store::claude_meta_only_write(&id, &key, &json);
-            }
-            return Some(());
-        }
-    }
-
+    // A different fingerprint at the same length can be an in-place edit.
     let (mut state, reset) = match stored {
-        Some(s) if s.indexed_bytes < len && s.is_subagent == is_subagent => (s, false),
+        Some(s)
+            if s.indexed_bytes < len
+                && crate::conversation_sync::can_append(path, s.indexed_bytes, &s.indexed_tail)
+                && s.is_subagent == is_subagent =>
+        {
+            (s, false)
+        }
         _ => (
             ClaudeState {
                 is_subagent,
@@ -1048,6 +1069,10 @@ pub(super) fn sync(path: &Path, is_subagent: bool) -> Option<()> {
         return Some(());
     }
 
+    if reset {
+        state.sync_epoch = uuid::Uuid::new_v4().to_string();
+    }
+    state.indexed_tail = crate::conversation_sync::index_tail(path, state.indexed_bytes)?;
     let (session, _) = build_session(path, &state, Vec::new(), false);
     let mut session = session;
     session.commands_run.clear();
@@ -1242,6 +1267,25 @@ mod tool_result_tests {
     use serde_json::json;
 
     #[test]
+    fn model_effort_comes_from_each_assistant_record() {
+        let mut state = ClaudeState::default();
+        let mut rows = Vec::new();
+        for (i, record) in [
+            json!({"message": {"model": "claude-haiku-5-5", "content": [{"type": "text", "text": "first"}]}, "effort": "high", "perTurnEffort": "low"}),
+            json!({"message": {"model": "claude-haiku-5-5", "content": [{"type": "text", "text": "second"}]}, "perTurnEffort": "medium"}),
+            json!({"message": {"model": "claude-haiku-5-5", "content": [{"type": "text", "text": "third"}]}}),
+        ].into_iter().enumerate() {
+            let step = build_assistant_step(&record, i, String::new(), 0, 0, 0).unwrap();
+            push_step(&mut state, &mut rows, &step, 0, 1, (0, 0, 0), None);
+        }
+        assert_eq!(rows[0].6, "claude-haiku-5-5");
+        assert_eq!(
+            rows.iter().map(|r| r.7.as_str()).collect::<Vec<_>>(),
+            ["high", "medium", ""]
+        );
+    }
+
+    #[test]
     fn brief_keeps_short_scalar_fields_of_json_results() {
         let text = r#"{"finishedAt":null,"jobId":"1796-0","logTail":"line\nline\nline","ok":true,"state":"passed","steps":[{"a":1}]}"#;
         let brief = brief_tool_result(text);
@@ -1298,6 +1342,7 @@ mod tool_result_tests {
             vietnamese_detail: String::new(),
             provider: String::new(),
             model: String::new(),
+            model_effort: String::new(),
             image_count: 0,
             image_urls: Vec::new(),
             pm_mode: false,

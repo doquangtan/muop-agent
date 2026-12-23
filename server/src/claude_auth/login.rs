@@ -127,7 +127,7 @@ pub fn pending_url() -> Option<String> {
 /// đọc được ngay, không chờ spawn CLI. Watcher nền làm mới khi đã cũ; đăng nhập/đăng xuất làm mới ngay.
 const CLI_STATUS_KEY: &str = "claude_auth_status";
 /// Sau thời gian này, watcher nền đọc lại từ CLI. Thay đổi đăng nhập bên ngoài app có độ trễ tối đa ~TTL.
-const CLI_STATUS_TTL_MS: i64 = 60_000;
+const CLI_STATUS_TTL_MS: i64 = 30_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredAuth {

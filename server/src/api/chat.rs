@@ -1,5 +1,10 @@
 use crate::chat;
 use crate::chat::AppState;
+use crate::chat::{ERR_CLAIM_UNAVAILABLE, ERR_CLIENT_ID_CONFLICT, ERR_OUTCOME_UNKNOWN};
+use crate::infra::store::{
+    self, ClientMessageRecord, CLIENT_MSG_ACCEPTED, CLIENT_MSG_FAILED, CLIENT_MSG_PENDING,
+    CLIENT_MSG_UNKNOWN,
+};
 use crate::models::*;
 use axum::{
     extract::{Query, State},
@@ -7,8 +12,9 @@ use axum::{
     response::IntoResponse,
     Json,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::time::Duration;
 
 /// Ảnh đính kèm của một bước người dùng, dùng để hiển thị trong bong bóng chat.
 /// - `?path=<file>`: ảnh agy đã lưu trong thư mục uploads (chỉ đọc trong thư mục đó)
@@ -60,19 +66,22 @@ pub async fn handle_chat_handoff(
     State(state): State<AppState>,
     Json(req): Json<crate::chat::handoff::HandoffRequest>,
 ) -> impl IntoResponse {
+    let client_id = req.client_message_id.clone().unwrap_or_default();
     let result = crate::chat::handoff::handoff(state.clone(), req).await;
     let status = if result.ok {
         StatusCode::OK
     } else {
         StatusCode::BAD_REQUEST
     };
-    (status, Json(result))
+    (status, Json(send_result_value(&client_id, &result)))
 }
 
 pub async fn handle_chat_send(
     State(state): State<AppState>,
     Json(req): Json<ChatSendRequest>,
 ) -> impl IntoResponse {
+    // Chỉ cần mã tin nhắn để dựng phản hồi: không giữ thêm bản sao nội dung và ảnh
+    let client_id = req.client_message_id.clone().unwrap_or_default();
     let result = crate::chat::handoff::send_routed(state.clone(), req).await;
     // Phát cập nhật session chạy nền: quét session nặng không được làm chậm câu trả lời gửi tin
     {
@@ -88,7 +97,270 @@ pub async fn handle_chat_send(
     } else {
         StatusCode::BAD_REQUEST
     };
-    (status, Json(result))
+    (status, Json(send_result_value(&client_id, &result)))
+}
+
+/// Mã lỗi ổn định cho các lỗi của khử trùng (client không nên so chữ tiếng Việt)
+fn send_error_code(error: &str) -> &'static str {
+    if error == ERR_CLIENT_ID_CONFLICT {
+        "clientMessageConflict"
+    } else if error == ERR_CLAIM_UNAVAILABLE {
+        "idempotencyUnavailable"
+    } else if error == ERR_OUTCOME_UNKNOWN {
+        "outcomeUnknown"
+    } else {
+        ""
+    }
+}
+
+/// Dữ liệu dựng phản hồi gửi tin / tra cứu trạng thái
+struct StatusView<'a> {
+    client_id: &'a str,
+    ok: bool,
+    conversation_id: &'a str,
+    project_path: &'a str,
+    source: &'a str,
+    delivery: &'a str,
+    error: &'a str,
+}
+
+/// Trạng thái trả cho client: `accepted` (đã nhận, có thể chưa có id), `pending` (đang khởi chạy),
+/// `failed` (chắc chắn chưa chạy, được gửi lại cùng mã), `unknown` (chưa rõ, không gửi lại tự động).
+/// `row` là bản ghi hiện tại của mã (nguồn đúng); `Err`/`None` thì suy từ kết quả của lần gọi.
+fn status_of(
+    row: &Result<Option<ClientMessageRecord>, String>,
+    ok: bool,
+    code: &str,
+) -> &'static str {
+    // Lỗi của chính lần gọi này (trùng mã khác nội dung, không ghi được khóa) không phải trạng thái của lượt
+    // đã lưu: lần gọi này chắc chắn không chạy gì
+    if matches!(code, "clientMessageConflict" | "idempotencyUnavailable") {
+        return CLIENT_MSG_FAILED_STATUS;
+    }
+    match row {
+        Ok(Some(r)) => match r.effective_status(store::process_boot_id()) {
+            CLIENT_MSG_ACCEPTED => "accepted",
+            CLIENT_MSG_PENDING => "pending",
+            CLIENT_MSG_UNKNOWN => "unknown",
+            CLIENT_MSG_FAILED => "failed",
+            _ => "unknown",
+        },
+        _ if ok => "accepted",
+        _ => CLIENT_MSG_FAILED_STATUS,
+    }
+}
+
+const CLIENT_MSG_FAILED_STATUS: &str = "failed";
+
+fn status_json(view: &StatusView<'_>, status: &str, extra: Value) -> Value {
+    let code = send_error_code(view.error);
+    let root = if view.conversation_id.is_empty() {
+        String::new()
+    } else {
+        crate::chat::thread::root_of(view.conversation_id)
+    };
+    let mut value = json!({
+        "ok": view.ok,
+        "clientMessageId": view.client_id,
+        "conversationId": view.conversation_id,
+        "rootId": root,
+        "projectPath": view.project_path,
+        "source": view.source,
+        "delivery": view.delivery,
+        "status": status,
+        "error": view.error,
+        "errorCode": code,
+        // Chỉ `failed` chắc chắn chưa chạy gì; xung đột nội dung phải dùng mã mới chứ không gửi lại
+        "retryable": status == "failed" && code != "clientMessageConflict",
+    });
+    if let (Value::Object(map), Value::Object(more)) = (&mut value, extra) {
+        map.extend(more);
+    }
+    value
+}
+
+/// Phản hồi gửi tin: `ok, clientMessageId, conversationId, rootId, projectPath, source, delivery, status,
+/// error, errorCode, retryable`. Dùng chung cho HTTP và ack socket. `accepted` xác nhận đã nhận tin (có thể
+/// chưa có id conversation); `pending`/`unknown` chỉ để tra cứu bằng `GET /api/chat/message-status`.
+pub fn send_result_json(req: &ChatSendRequest, res: &ChatSendResponse) -> Value {
+    send_result_value(req.client_message_id.as_deref().unwrap_or(""), res)
+}
+
+fn send_result_value(client_id: &str, res: &ChatSendResponse) -> Value {
+    let client_id = client_id.trim();
+    let row = if client_id.is_empty() {
+        Ok(None)
+    } else {
+        store::client_message_get(client_id)
+    };
+    let status = status_of(&row, res.ok, send_error_code(&res.error));
+    status_json(
+        &StatusView {
+            client_id,
+            ok: res.ok,
+            conversation_id: &res.conversation_id,
+            project_path: &res.project_path,
+            source: &res.source,
+            delivery: &res.delivery,
+            error: &res.error,
+        },
+        status,
+        json!({}),
+    )
+}
+
+/// Tra cứu kết quả gửi: `GET /api/chat/message-status?clientMessageId=<mã>[&wait=<ms>]`. Chỉ đọc, không khởi
+/// chạy gì. `wait` (tối đa 10 giây) chờ một lần khi lượt còn `pending` hoặc chưa có id conversation; server
+/// đánh thức khi bản ghi đổi, không có vòng hỏi lặp. Mã không có trong DB trả `status: "unknown"`, `found: false`.
+pub async fn handle_message_status(Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
+    let id = q
+        .get("clientMessageId")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if id.is_empty() {
+        // Không có mã: liệt kê các mã đã gửi vào một conversation (để gắn mã với bước người dùng)
+        if let Some(cid) = q.get("conversationId").map(|s| s.trim().to_string()) {
+            if !cid.is_empty() {
+                let list_cid = cid.clone();
+                let rows =
+                    tokio::task::spawn_blocking(move || store::client_message_links(&list_cid))
+                        .await
+                        .unwrap_or_default();
+                return (StatusCode::OK, Json(message_links_value(&cid, &rows)));
+            }
+        }
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "status": "failed", "error": "Thiếu clientMessageId"})),
+        );
+    }
+    let wait_ms: u64 = q
+        .get("wait")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+        .min(MAX_STATUS_WAIT_MS);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+    loop {
+        // Đăng ký chờ TRƯỚC khi đọc: thay đổi xảy ra giữa lúc đọc và lúc chờ vẫn đánh thức được
+        let changed = store::client_message_notify().notified();
+        let lookup_id = id.clone();
+        let row = tokio::task::spawn_blocking(move || lookup_message(&lookup_id))
+            .await
+            .unwrap_or_else(|e| Err(format!("lỗi nội bộ: {e}")));
+        let settled = !matches!(&row, Ok(Some(r)) if is_in_flight(r));
+        let now = tokio::time::Instant::now();
+        if settled || now >= deadline {
+            return (StatusCode::OK, Json(message_status_value(&id, &row)));
+        }
+        let _ = tokio::time::timeout(deadline - now, changed).await;
+    }
+}
+
+const MAX_STATUS_WAIT_MS: u64 = 10_000;
+
+/// Các mã tin nhắn đã gửi vào một conversation, theo thời gian nhận. `promptDigest` là sha256 (hex) của chữ đã
+/// cắt khoảng trắng: client khớp với bước người dùng của conversation theo nội dung và thời điểm. Chỉ là dữ
+/// liệu định danh của server; bước người dùng chưa mang `clientMessageId` trong transcript.
+fn message_links_value(conversation_id: &str, rows: &[ClientMessageRecord]) -> Value {
+    let boot = store::process_boot_id();
+    let messages: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            json!({
+                "clientMessageId": r.client_id,
+                "status": status_of(&Ok(Some(r.clone())), true, ""),
+                "delivery": r.delivery,
+                "promptDigest": r.prompt_digest,
+                "createdAt": r.created_at,
+                "updatedAt": r.updated_at,
+                "inThisProcess": r.boot_id == boot,
+            })
+        })
+        .collect();
+    json!({"ok": true, "conversationId": conversation_id, "messages": messages})
+}
+
+/// Còn đáng chờ: đang khởi chạy, hoặc đã nhận nhưng chưa có id conversation
+fn is_in_flight(row: &ClientMessageRecord) -> bool {
+    match row.effective_status(store::process_boot_id()) {
+        CLIENT_MSG_PENDING => true,
+        CLIENT_MSG_ACCEPTED => row.conversation_id.is_empty(),
+        _ => false,
+    }
+}
+
+/// Đọc bản ghi của mã. Lượt bàn giao đã chạy nhưng chưa gắn được conversation mới (`unknown`) có thể đã được
+/// lượt con `handoff:<mã>` báo id sau đó: khi đó coi là đã nhận.
+fn lookup_message(id: &str) -> Result<Option<ClientMessageRecord>, String> {
+    let row = store::client_message_get(id)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    if row.effective_status(store::process_boot_id()) != CLIENT_MSG_UNKNOWN {
+        return Ok(Some(row));
+    }
+    let alias = store::client_message_get(&format!("handoff:{id}"))?;
+    match alias {
+        Some(a) if a.status == CLIENT_MSG_ACCEPTED && !a.conversation_id.is_empty() => {
+            store::client_message_accepted(id, &a.conversation_id, &a.source, &a.delivery, "");
+            store::client_message_get(id)
+        }
+        _ => Ok(Some(row)),
+    }
+}
+
+/// Phản hồi tra cứu từ bản ghi đã đọc. Hàm thuần, có test.
+fn message_status_value(id: &str, row: &Result<Option<ClientMessageRecord>, String>) -> Value {
+    match row {
+        Err(error) => json!({
+            "ok": false,
+            "found": false,
+            "clientMessageId": id,
+            "status": "unknown",
+            "errorCode": "statusUnavailable",
+            "error": format!("Không đọc được trạng thái gửi: {error}"),
+            "retryable": false,
+        }),
+        Ok(None) => json!({
+            "ok": true,
+            "found": false,
+            "clientMessageId": id,
+            "status": "unknown",
+            "errorCode": "",
+            "error": "",
+            "retryable": false,
+        }),
+        Ok(Some(r)) => {
+            let status = status_of(row, true, "");
+            let error = if status == "unknown" && r.error.is_empty() {
+                ERR_OUTCOME_UNKNOWN
+            } else {
+                r.error.as_str()
+            };
+            let code = if status == "unknown" {
+                "outcomeUnknown"
+            } else {
+                ""
+            };
+            let mut value = status_json(
+                &StatusView {
+                    client_id: id,
+                    ok: status == "accepted" || status == "pending",
+                    conversation_id: &r.conversation_id,
+                    project_path: &r.project_path,
+                    source: &r.source,
+                    delivery: &r.delivery,
+                    error,
+                },
+                status,
+                json!({"found": true, "createdAt": r.created_at, "updatedAt": r.updated_at}),
+            );
+            if let Value::Object(map) = &mut value {
+                map.insert("errorCode".into(), json!(code));
+            }
+            value
+        }
+    }
 }
 
 /// Xác nhận hẹn gửi lại lượt bị giới hạn: `POST /api/chat/retry/confirm` `{conversationId, autoRetry}`.
@@ -534,4 +806,189 @@ pub async fn handle_chat_stop(
         "ok": true,
         "stopped": local_stopped || peer_stopped,
     }))
+}
+
+#[cfg(test)]
+mod send_status_tests {
+    use super::*;
+
+    fn record(status: &str, boot: &str, conv: &str) -> ClientMessageRecord {
+        ClientMessageRecord {
+            client_id: "m1".into(),
+            conversation_id: conv.into(),
+            status: status.into(),
+            boot_id: boot.into(),
+            error: if status == CLIENT_MSG_FAILED {
+                "lỗi project".into()
+            } else {
+                String::new()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn response(ok: bool, error: &str) -> ChatSendResponse {
+        ChatSendResponse {
+            ok,
+            conversation_id: String::new(),
+            project_path: String::new(),
+            error: error.into(),
+            source: String::new(),
+            delivery: String::new(),
+        }
+    }
+
+    #[test]
+    fn status_comes_from_the_stored_row() {
+        let boot = store::process_boot_id();
+        for (stored, want) in [
+            (CLIENT_MSG_ACCEPTED, "accepted"),
+            (CLIENT_MSG_PENDING, "pending"),
+            (CLIENT_MSG_UNKNOWN, "unknown"),
+            (CLIENT_MSG_FAILED, "failed"),
+        ] {
+            assert_eq!(
+                status_of(&Ok(Some(record(stored, boot, ""))), true, ""),
+                want
+            );
+        }
+        // `pending` do lần chạy server khác để lại không còn ai chốt
+        assert_eq!(
+            status_of(
+                &Ok(Some(record(CLIENT_MSG_PENDING, "boot-cũ", ""))),
+                true,
+                ""
+            ),
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn without_a_row_the_status_follows_the_call() {
+        assert_eq!(status_of(&Ok(None), true, ""), "accepted");
+        assert_eq!(status_of(&Ok(None), false, ""), "failed");
+        // DB đọc lỗi: không bịa trạng thái từ dòng, dựa vào kết quả của lần gọi
+        assert_eq!(status_of(&Err("x".into()), false, ""), "failed");
+    }
+
+    #[test]
+    fn conflict_and_unavailable_are_failures_of_this_call_whatever_the_row_says() {
+        let boot = store::process_boot_id();
+        let accepted = Ok(Some(record(CLIENT_MSG_ACCEPTED, boot, "c1")));
+        assert_eq!(
+            status_of(&accepted, false, "clientMessageConflict"),
+            "failed"
+        );
+        assert_eq!(
+            status_of(&accepted, false, "idempotencyUnavailable"),
+            "failed"
+        );
+        assert_eq!(
+            send_error_code(ERR_CLIENT_ID_CONFLICT),
+            "clientMessageConflict"
+        );
+        assert_eq!(
+            send_error_code(ERR_CLAIM_UNAVAILABLE),
+            "idempotencyUnavailable"
+        );
+        assert_eq!(send_error_code(ERR_OUTCOME_UNKNOWN), "outcomeUnknown");
+        assert_eq!(send_error_code("lỗi khác"), "");
+    }
+
+    #[test]
+    fn send_json_carries_the_new_fields_and_the_old_ones() {
+        let v = send_result_value("", &response(true, ""));
+        for key in [
+            "ok",
+            "clientMessageId",
+            "conversationId",
+            "rootId",
+            "projectPath",
+            "source",
+            "delivery",
+            "status",
+            "error",
+            "errorCode",
+            "retryable",
+        ] {
+            assert!(v.get(key).is_some(), "thiếu trường {key}");
+        }
+        assert_eq!(v["status"], "accepted");
+        assert_eq!(v["retryable"], false);
+        let v = send_result_value("", &response(false, "lỗi"));
+        assert_eq!(
+            (v["status"].as_str(), v["retryable"].as_bool()),
+            (Some("failed"), Some(true))
+        );
+        let v = send_result_value("", &response(false, ERR_CLIENT_ID_CONFLICT));
+        assert_eq!(v["errorCode"], "clientMessageConflict");
+        assert_eq!(
+            v["retryable"], false,
+            "xung đột phải dùng mã mới, không gửi lại"
+        );
+    }
+
+    #[test]
+    fn lookup_reports_each_state_and_the_missing_and_db_error_cases() {
+        let boot = store::process_boot_id();
+        let v = message_status_value("m1", &Ok(Some(record(CLIENT_MSG_ACCEPTED, boot, ""))));
+        assert_eq!(
+            (v["status"].as_str(), v["found"].as_bool()),
+            (Some("accepted"), Some(true))
+        );
+        let v = message_status_value("m1", &Ok(Some(record(CLIENT_MSG_PENDING, boot, ""))));
+        assert_eq!(v["status"], "pending");
+        assert_eq!(v["ok"], true);
+        let v = message_status_value("m1", &Ok(Some(record(CLIENT_MSG_UNKNOWN, boot, ""))));
+        assert_eq!(
+            (v["status"].as_str(), v["errorCode"].as_str()),
+            (Some("unknown"), Some("outcomeUnknown"))
+        );
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["retryable"], false);
+        let v = message_status_value("m1", &Ok(Some(record(CLIENT_MSG_FAILED, boot, ""))));
+        assert_eq!(
+            (v["status"].as_str(), v["retryable"].as_bool()),
+            (Some("failed"), Some(true))
+        );
+        assert_eq!(v["error"], "lỗi project");
+        let v = message_status_value("m1", &Ok(None));
+        assert_eq!(
+            (v["status"].as_str(), v["found"].as_bool()),
+            (Some("unknown"), Some(false))
+        );
+        let v = message_status_value("m1", &Err("disk".into()));
+        assert_eq!(
+            (v["ok"].as_bool(), v["errorCode"].as_str()),
+            (Some(false), Some("statusUnavailable"))
+        );
+    }
+
+    #[test]
+    fn only_unsettled_rows_are_worth_waiting_for() {
+        let boot = store::process_boot_id();
+        assert!(is_in_flight(&record(CLIENT_MSG_PENDING, boot, "")));
+        assert!(
+            is_in_flight(&record(CLIENT_MSG_ACCEPTED, boot, "")),
+            "đã nhận nhưng chưa có id"
+        );
+        assert!(!is_in_flight(&record(CLIENT_MSG_ACCEPTED, boot, "c1")));
+        assert!(!is_in_flight(&record(CLIENT_MSG_FAILED, boot, "")));
+        assert!(!is_in_flight(&record(CLIENT_MSG_UNKNOWN, boot, "")));
+        assert!(
+            !is_in_flight(&record(CLIENT_MSG_PENDING, "boot-cũ", "")),
+            "unknown: không chờ"
+        );
+    }
+
+    #[test]
+    fn links_list_exposes_digest_and_status() {
+        let boot = store::process_boot_id();
+        let mut r = record(CLIENT_MSG_ACCEPTED, boot, "c1");
+        r.prompt_digest = "abc".into();
+        let v = message_links_value("c1", &[r]);
+        assert_eq!(v["messages"][0]["promptDigest"], "abc");
+        assert_eq!(v["messages"][0]["status"], "accepted");
+        assert_eq!(v["messages"][0]["inThisProcess"], true);
+    }
 }

@@ -2,7 +2,10 @@ import 'package:flutter/services.dart';
 
 /// Đổi phím phần cứng/logic của Flutter sang tên phím chuẩn W3C (`KeyA`, `Enter`, `ControlLeft`, ...)
 /// khớp với bảng ánh xạ ở Rust server (`server/src/screen/input.rs`).
-String? remoteKeyName(PhysicalKeyboardKey physical, LogicalKeyboardKey logical) {
+String? remoteKeyName(
+  PhysicalKeyboardKey physical,
+  LogicalKeyboardKey logical,
+) {
   final byPhysical = _physicalKeyMap[physical];
   if (byPhysical != null) return byPhysical;
   return _logicalKeyMap[logical];
@@ -25,7 +28,8 @@ String? remoteKeyName(PhysicalKeyboardKey physical, LogicalKeyboardKey logical) 
     if (p + 2 > n) return null;
     final len = (bytes[p] << 8) | bytes[p + 1];
     if (len < 2 || p + len > n) return null;
-    final isSof = (code >= 0xC0 && code <= 0xC3) ||
+    final isSof =
+        (code >= 0xC0 && code <= 0xC3) ||
         (code >= 0xC5 && code <= 0xC7) ||
         (code >= 0xC9 && code <= 0xCB) ||
         (code >= 0xCD && code <= 0xCF);

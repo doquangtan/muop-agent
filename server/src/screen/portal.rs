@@ -710,7 +710,8 @@ impl PortalSession {
         }
     }
 
-    async fn move_abs(&self, proxy: &Proxy<'static>, nx: f64, ny: f64) -> Result<(), String> {
+    /// Đặt con trỏ tới `(nx, ny)` trên màn hình
+    async fn place(&self, proxy: &Proxy<'static>, nx: f64, ny: f64) -> Result<(), String> {
         let (node_id, coord_size) = self
             .active
             .lock()
@@ -817,17 +818,17 @@ impl PortalSession {
             return Err("Phiên màn hình chưa bật quyền điều khiển từ xa".into());
         };
         match event {
-            RemoteInputEvent::Move { x, y } => self.move_abs(proxy, x, y).await?,
+            RemoteInputEvent::Move { x, y } => self.place(proxy, x, y).await?,
             RemoteInputEvent::MouseDown { button, x, y } => {
                 if let (Some(nx), Some(ny)) = (x, y) {
-                    self.move_abs(proxy, nx, ny).await?;
+                    self.place(proxy, nx, ny).await?;
                 }
                 self.pointer_button(proxy, button_to_evdev(button), true)
                     .await?;
             }
             RemoteInputEvent::MouseUp { button, x, y } => {
                 if let (Some(nx), Some(ny)) = (x, y) {
-                    self.move_abs(proxy, nx, ny).await?;
+                    self.place(proxy, nx, ny).await?;
                 }
                 self.pointer_button(proxy, button_to_evdev(button), false)
                     .await?;

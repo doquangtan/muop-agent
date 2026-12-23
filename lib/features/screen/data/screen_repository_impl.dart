@@ -25,6 +25,9 @@ const _streamConnectTimeout = Duration(seconds: 8);
 /// Thời gian chờ bật quyền điều khiển (portal Linux có thể đợi người dùng xác nhận trên máy chủ)
 const _enableControlTimeout = Duration(seconds: 185);
 
+/// Thời gian chờ xin cấp phép dùng chuột (đủ chờ hộp thoại Zenity 60 giây trên máy chủ)
+const _authorizePointerTimeout = Duration(seconds: 70);
+
 /// Nghỉ trước khi thử lại khi mất kết nối; tăng dần tới mức trần
 const _retryBase = Duration(milliseconds: 600);
 const _retryMax = Duration(seconds: 6);
@@ -39,12 +42,12 @@ class ScreenRepositoryImpl implements ScreenRepository {
     bool? preferStream,
     bool ownsGateway = false,
   }) : this._internal(
-          gateway,
-          baseUrlOf ?? (() => gateway.connectedBaseUrl),
-          localIpsOf ?? readLocalIpAddresses,
-          preferStream ?? !kIsWeb,
-          ownsGateway,
-        );
+         gateway,
+         baseUrlOf ?? (() => gateway.connectedBaseUrl),
+         localIpsOf ?? readLocalIpAddresses,
+         preferStream ?? !kIsWeb,
+         ownsGateway,
+       );
 
   ScreenRepositoryImpl._internal(
     this._gateway,
@@ -66,6 +69,18 @@ class ScreenRepositoryImpl implements ScreenRepository {
         if (value is bool) {
           _isRemoteClient = value;
           if (!_remoteController.isClosed) _remoteController.add(value);
+        }
+      }),
+    );
+    _gatewaySubs.add(
+      _gateway.on('screen:input-blocked').listen((data) {
+        final raw = data is List && data.isNotEmpty ? data.first : data;
+        if (raw is! Map) return;
+        final event = PointerBlockedEvent.fromJson(
+          Map<String, dynamic>.from(raw),
+        );
+        if (!_inputBlockedController.isClosed) {
+          _inputBlockedController.add(event);
         }
       }),
     );
@@ -105,6 +120,8 @@ class ScreenRepositoryImpl implements ScreenRepository {
       StreamController<ScreenStatus>.broadcast();
   final StreamController<bool> _remoteController =
       StreamController<bool>.broadcast();
+  final StreamController<PointerBlockedEvent> _inputBlockedController =
+      StreamController<PointerBlockedEvent>.broadcast();
 
   void _emitStatus(ScreenStatus status) {
     _current = status;
@@ -127,6 +144,10 @@ class ScreenRepositoryImpl implements ScreenRepository {
   Stream<bool> get remoteClientStream => _remoteController.stream;
 
   @override
+  Stream<PointerBlockedEvent> get inputBlockedStream =>
+      _inputBlockedController.stream;
+
+  @override
   Future<List<String>> localIpAddresses() => _localIpsOf();
 
   @override
@@ -144,7 +165,9 @@ class ScreenRepositoryImpl implements ScreenRepository {
       timeout: const Duration(seconds: 8),
     );
     if (reply.status != 200) {
-      throw StateError('Không lấy được trạng thái màn hình (HTTP ${reply.status}).');
+      throw StateError(
+        'Không lấy được trạng thái màn hình (HTTP ${reply.status}).',
+      );
     }
     final decoded = jsonDecode(reply.text);
     if (decoded is! Map) {
@@ -153,6 +176,62 @@ class ScreenRepositoryImpl implements ScreenRepository {
     final status = ScreenStatus.fromJson(Map<String, dynamic>.from(decoded));
     _emitStatus(status);
     return status;
+  }
+
+  @override
+  Future<PointerAuthResult> authorizePointer({String reason = ''}) async {
+    final base = _baseUrlOf();
+    if (base.isEmpty) {
+      return PointerAuthResult.failure('Chưa kết nối tới máy chủ.');
+    }
+    try {
+      final reply = await httpRequest(
+        'POST',
+        Uri.parse('${normalizeBaseUrl(base)}/api/screen/authorize-pointer'),
+        json: reason.trim().isEmpty
+            ? const <String, dynamic>{}
+            : {'reason': reason.trim()},
+        timeout: _authorizePointerTimeout,
+      );
+      Map<String, dynamic>? body;
+      if (reply.text.trim().isNotEmpty) {
+        try {
+          final decoded = jsonDecode(reply.text);
+          if (decoded is Map) {
+            body = Map<String, dynamic>.from(decoded);
+          }
+        } catch (_) {}
+      }
+      if (body != null) {
+        final parsed = PointerAuthResult.fromJson(body);
+        if (reply.status >= 400 && parsed.ok) {
+          return PointerAuthResult.failure(
+            parsed.error.isNotEmpty
+                ? parsed.error
+                : 'Không thể cấp phép dùng chuột (HTTP ${reply.status}).',
+            policy: parsed.policy,
+          );
+        }
+        if (!parsed.ok && parsed.error.isEmpty) {
+          return PointerAuthResult.failure(
+            'Không được cấp phép dùng chuột.',
+            policy: parsed.policy,
+          );
+        }
+        return parsed;
+      }
+      return PointerAuthResult.failure(
+        'Không thể cấp phép dùng chuột (HTTP ${reply.status}).',
+      );
+    } on TimeoutException {
+      return PointerAuthResult.failure(
+        'Hết thời gian chờ xác nhận dùng chuột trên máy chủ.',
+      );
+    } catch (_) {
+      return PointerAuthResult.failure(
+        'Không kết nối được máy chủ để xin quyền dùng chuột.',
+      );
+    }
   }
 
   @override
@@ -165,7 +244,9 @@ class ScreenRepositoryImpl implements ScreenRepository {
       if (ack is Map) {
         final rawStatus = ack['status'];
         if (rawStatus is Map) {
-          _emitStatus(ScreenStatus.fromJson(Map<String, dynamic>.from(rawStatus)));
+          _emitStatus(
+            ScreenStatus.fromJson(Map<String, dynamic>.from(rawStatus)),
+          );
         }
         final ok = ack['ok'] == true;
         final err = '${ack['error'] ?? ''}'.trim();
@@ -212,7 +293,9 @@ class ScreenRepositoryImpl implements ScreenRepository {
         if (decoded is Map) {
           if (decoded['status'] is Map) {
             _emitStatus(
-              ScreenStatus.fromJson(Map<String, dynamic>.from(decoded['status'])),
+              ScreenStatus.fromJson(
+                Map<String, dynamic>.from(decoded['status']),
+              ),
             );
           }
           if (decoded['ok'] != true) {
@@ -240,6 +323,82 @@ class ScreenRepositoryImpl implements ScreenRepository {
   }
 
   @override
+  Future<ScreenWindowList> fetchWindows() async {
+    final base = _baseUrlOf();
+    if (base.isEmpty) {
+      throw StateError('Chưa kết nối tới máy chủ.');
+    }
+    try {
+      final reply = await httpRequest(
+        'GET',
+        Uri.parse('${normalizeBaseUrl(base)}/api/screen/windows'),
+        timeout: const Duration(seconds: 15),
+      );
+      if (reply.status != 200) {
+        throw StateError(
+          'Không lấy được danh sách cửa sổ (HTTP ${reply.status}).',
+        );
+      }
+      final decoded = jsonDecode(reply.text);
+      if (decoded is! Map) {
+        throw StateError('Phản hồi danh sách cửa sổ không hợp lệ.');
+      }
+      return ScreenWindowList.fromJson(Map<String, dynamic>.from(decoded));
+    } on TimeoutException {
+      throw StateError('Hết thời gian chờ danh sách cửa sổ từ máy chủ.');
+    }
+  }
+
+  @override
+  Future<ScreenStatus> selectWindow(int id) async {
+    final base = _baseUrlOf();
+    if (base.isEmpty) {
+      throw StateError('Chưa kết nối tới máy chủ.');
+    }
+    String? opError;
+    try {
+      final reply = await httpRequest(
+        'POST',
+        Uri.parse('${normalizeBaseUrl(base)}/api/screen/select'),
+        json: {'windowId': id},
+        timeout: const Duration(seconds: 30),
+      );
+      if (reply.status != 200) {
+        opError = 'Không chọn được cửa sổ (HTTP ${reply.status}).';
+      } else {
+        final decoded = jsonDecode(reply.text);
+        if (decoded is Map) {
+          if (decoded['status'] is Map) {
+            _emitStatus(
+              ScreenStatus.fromJson(
+                Map<String, dynamic>.from(decoded['status']),
+              ),
+            );
+          }
+          if (decoded['ok'] != true) {
+            final err = '${decoded['error'] ?? ''}'.trim();
+            opError = err.isEmpty ? 'Không chọn được cửa sổ.' : err;
+          }
+        }
+      }
+    } on TimeoutException {
+      opError = 'Hết thời gian chờ máy chủ chuyển sang cửa sổ.';
+    } catch (e) {
+      opError = '$e';
+    }
+    // Đối soát trạng thái thật từ máy chủ (quy tắc 00.4)
+    try {
+      final latest = await fetchStatus();
+      final switched = latest.isWindowSource && latest.activeWindow?.id == id;
+      if (opError != null && !switched) throw StateError(opError);
+      return latest;
+    } catch (e) {
+      if (opError != null) throw StateError(opError);
+      rethrow;
+    }
+  }
+
+  @override
   Future<ScreenStatus> reselectScreens() async {
     final base = _baseUrlOf();
     if (base.isEmpty) {
@@ -254,13 +413,16 @@ class ScreenRepositoryImpl implements ScreenRepository {
         timeout: _enableControlTimeout,
       );
       if (reply.status != 200) {
-        opError = 'Không mở lại được hộp thoại chọn màn hình (HTTP ${reply.status}).';
+        opError =
+            'Không mở lại được hộp thoại chọn màn hình (HTTP ${reply.status}).';
       } else {
         final decoded = jsonDecode(reply.text);
         if (decoded is Map) {
           if (decoded['status'] is Map) {
             _emitStatus(
-              ScreenStatus.fromJson(Map<String, dynamic>.from(decoded['status'])),
+              ScreenStatus.fromJson(
+                Map<String, dynamic>.from(decoded['status']),
+              ),
             );
           }
           if (decoded['ok'] != true) {
@@ -374,9 +536,7 @@ class ScreenRepositoryImpl implements ScreenRepository {
         width: w,
         height: h,
         isFull: true,
-        tiles: [
-          ScreenTile(x: 0, y: 0, width: w, height: h, jpeg: f.jpeg),
-        ],
+        tiles: [ScreenTile(x: 0, y: 0, width: w, height: h, jpeg: f.jpeg)],
       );
     });
   }
@@ -420,8 +580,8 @@ class ScreenRepositoryImpl implements ScreenRepository {
           ProxyAuthSession.instance.inspectPairingError(uri, 403, errText);
           throw StateError('HTTP 403');
         }
-        final contentType =
-            (response.headers['content-type'] ?? '').toLowerCase();
+        final contentType = (response.headers['content-type'] ?? '')
+            .toLowerCase();
         if (response.statusCode == 404 ||
             (response.statusCode == 200 &&
                 !contentType.contains('application/octet-stream'))) {
@@ -468,11 +628,7 @@ class ScreenRepositoryImpl implements ScreenRepository {
     bool isStopped() => stopped || out.isClosed;
     if (_preferStream) {
       unawaited(
-        _streamFrames(
-          out,
-          isStopped,
-          onClient: (c) => activeStreamClient = c,
-        ),
+        _streamFrames(out, isStopped, onClient: (c) => activeStreamClient = c),
       );
     } else {
       unawaited(_pollFrames(out, isStopped));
@@ -519,8 +675,8 @@ class ScreenRepositoryImpl implements ScreenRepository {
           ProxyAuthSession.instance.inspectPairingError(uri, 403, errText);
           throw StateError('HTTP 403');
         }
-        final contentType =
-            (response.headers['content-type'] ?? '').toLowerCase();
+        final contentType = (response.headers['content-type'] ?? '')
+            .toLowerCase();
         if (response.statusCode == 404 ||
             (response.statusCode == 200 &&
                 !contentType.contains('multipart/x-mixed-replace'))) {
@@ -578,7 +734,8 @@ class ScreenRepositoryImpl implements ScreenRepository {
         );
         failures = 0;
         if (reply.status == 200) {
-          final seq = int.tryParse(reply.headers['x-frame-seq'] ?? '') ?? after + 1;
+          final seq =
+              int.tryParse(reply.headers['x-frame-seq'] ?? '') ?? after + 1;
           after = seq;
           if (!stop()) out.add(ScreenFrame(seq: seq, jpeg: reply.bytes));
         } else if (reply.status != 204) {
@@ -615,5 +772,6 @@ class ScreenRepositoryImpl implements ScreenRepository {
     _gateway.disconnect();
     _controller.close();
     _remoteController.close();
+    _inputBlockedController.close();
   }
 }

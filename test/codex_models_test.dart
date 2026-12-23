@@ -36,48 +36,53 @@ void main() {
     });
 
     test('mức lạ do server gửi được giữ lại khi nằm trong danh sách mức của server', () {
-      final parsed = parseModelId(
-        'codex:gpt-7-ultra',
-        levels: const ['ultra'],
-      );
+      final parsed = parseModelId('codex:gpt-7-ultra', levels: const ['ultra']);
       expect(parsed.groupId, 'codex:gpt-7');
       expect(parsed.effort, 'ultra');
     });
   });
 
   group('Codex: gom nhóm và mức', () {
-    test('các mức của một model Codex nằm trong một nhóm, sắp từ none đến xhigh', () {
-      final groups = groupModels(
-        const [
-          'codex:gpt-6-sol-xhigh',
-          'codex:gpt-6-sol-low',
-          'codex:gpt-6-sol-none',
-          'codex:gpt-6-sol-high',
-        ],
-        const {'codex:gpt-6-sol-high': 'GPT-6 Sol (High)'},
-        effortLevels: _codexLevels,
-      );
+    test(
+      'các mức của một model Codex nằm trong một nhóm, sắp từ none đến xhigh',
+      () {
+        final groups = groupModels(
+          const [
+            'codex:gpt-6-sol-xhigh',
+            'codex:gpt-6-sol-low',
+            'codex:gpt-6-sol-none',
+            'codex:gpt-6-sol-high',
+          ],
+          const {'codex:gpt-6-sol-high': 'GPT-6 Sol (High)'},
+          effortLevels: _codexLevels,
+        );
 
-      expect(groups.length, 1);
-      final group = groups.single;
-      expect(group.id, 'codex:gpt-6-sol');
-      // Nhãn từ server bỏ phần "(High)" vì đó là mức
-      expect(group.label, 'GPT-6 Sol');
-      expect(
-        group.options.map((o) => o.effort).toList(),
-        ['none', 'low', 'high', 'xhigh'],
-      );
-      expect(group.hasEffortChoices, isTrue);
-    });
+        expect(groups.length, 1);
+        final group = groups.single;
+        expect(group.id, 'codex:gpt-6-sol');
+        // Nhãn từ server bỏ phần "(High)" vì đó là mức
+        expect(group.label, 'GPT 6 Sol');
+        expect(group.options.map((o) => o.effort).toList(), [
+          'none',
+          'low',
+          'high',
+          'xhigh',
+        ]);
+        expect(group.hasEffortChoices, isTrue);
+      },
+    );
 
-    test('không có nhãn từ server thì nhãn nhóm lấy từ id, bỏ tiền tố codex:', () {
-      final groups = groupModels(
-        const ['codex:gpt-6-sol-medium'],
-        const {},
-        effortLevels: _codexLevels,
-      );
-      expect(groups.single.label, 'Gpt 6 Sol');
-    });
+    test(
+      'không có nhãn từ server thì nhãn nhóm lấy từ id, bỏ tiền tố codex:',
+      () {
+        final groups = groupModels(
+          const ['codex:gpt-6-sol-medium'],
+          const {},
+          effortLevels: _codexLevels,
+        );
+        expect(groups.single.label, 'GPT 6 Sol');
+      },
+    );
 
     test('model Codex không có mức là nhóm không có lựa chọn mức', () {
       final groups = groupModels(
@@ -123,7 +128,10 @@ void main() {
         const {},
         effortLevels: _codexLevels,
       ).single;
-      expect(withMedium.preferredOption(currentEffort: 'none').effort, 'medium');
+      expect(
+        withMedium.preferredOption(currentEffort: 'none').effort,
+        'medium',
+      );
     });
 
     test('nhãn mức được viết hoa chữ đầu, riêng xhigh thành XHigh', () {
@@ -134,31 +142,35 @@ void main() {
   });
 
   group('Codex: thứ tự khối trong menu chọn model', () {
-    test('Claude → Antigravity → Codex của máy chính, rồi cùng thứ tự của máy phụ', () {
-      final groups = groupModels(
-        const [
-          'peer:codex:gpt-6-sol-high',
-          'codex:gpt-6-sol-high',
-          'agy:gemini-4-argon-low',
-          'peer:agy:gemini-4-argon-low',
+    test(
+      'Claude → Antigravity → Codex của máy chính, rồi cùng thứ tự của máy phụ',
+      () {
+        final groups = groupModels(
+          const [
+            'peer:codex:gpt-6-sol-high',
+            'codex:gpt-6-sol-high',
+            'agy:gemini-4-argon-low',
+            'peer:agy:gemini-4-argon-low',
+            'claude-cli:claude-sonnet-5-5',
+            'peer:claude-cli:claude-haiku-5-5',
+          ],
+          const {},
+          effortLevels: _codexLevels,
+        );
+
+        final sorted = sortModelGroupsForSelection(groups)
+            .map((g) => g.id)
+            .toList();
+
+        expect(sorted, [
           'claude-cli:claude-sonnet-5-5',
+          'agy:gemini-4-argon',
+          'codex:gpt-6-sol',
           'peer:claude-cli:claude-haiku-5-5',
-        ],
-        const {},
-        effortLevels: _codexLevels,
-      );
-
-      final sorted =
-          sortModelGroupsForSelection(groups).map((g) => g.id).toList();
-
-      expect(sorted, [
-        'claude-cli:claude-sonnet-5-5',
-        'agy:gemini-4-argon',
-        'codex:gpt-6-sol',
-        'peer:claude-cli:claude-haiku-5-5',
-        'peer:agy:gemini-4-argon',
-        'peer:codex:gpt-6-sol',
-      ]);
-    });
+          'peer:agy:gemini-4-argon',
+          'peer:codex:gpt-6-sol',
+        ]);
+      },
+    );
   });
 }

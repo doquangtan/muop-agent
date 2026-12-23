@@ -13,10 +13,14 @@ extension _CanvasExtDock on _ChatCanvasViewState {
 
   /// Hẹn gửi lại quyết định của conversation đang mở (từ thẻ trong thanh ghim)
   Future<void> _confirmRetryDecision(bool autoRetry) async {
+    if (_isSyncLocked) return;
     final confirm = widget.onConfirmRetryDecision;
     if (confirm == null) return;
+    final actionToken = _conversationActionToken;
     final result = await confirm(autoRetry);
-    if (!mounted || result.ok) return;
+    if (!mounted || result.ok || actionToken != _conversationActionToken) {
+      return;
+    }
     ScaffoldMessenger.maybeOf(context)?.showSnackBar(
       SnackBar(
         content: Text(result.message),
@@ -26,6 +30,7 @@ extension _CanvasExtDock on _ChatCanvasViewState {
   }
 
   Future<void> _dismissRetryDecision() async {
+    if (_isSyncLocked) return;
     await widget.onDismissRetryDecision?.call();
   }
 
@@ -61,35 +66,40 @@ extension _CanvasExtDock on _ChatCanvasViewState {
     final verifDuration = reduceMotion
         ? Duration.zero
         : const Duration(milliseconds: 240);
-    final Widget verificationArea = AnimatedSize(
+    final Widget verificationSwitcher = AnimatedSwitcher(
       duration: verifDuration,
-      curve: Curves.easeOutCubic,
-      alignment: Alignment.topCenter,
-      child: AnimatedSwitcher(
-        duration: verifDuration,
-        switchInCurve: Curves.easeOutCubic,
-        switchOutCurve: Curves.easeInCubic,
-        transitionBuilder: (child, anim) => FadeTransition(
-          opacity: anim,
-          child: SizeTransition(
-            sizeFactor: anim,
-            alignment: Alignment.topCenter,
-            child: child,
-          ),
-        ),
-        child: agyVerification == null
-            ? const SizedBox.shrink(key: ValueKey('no-verif'))
-            : Padding(
-                key: ValueKey('verif-${agyVerification.url}'),
-                padding: const EdgeInsets.only(bottom: 6),
-                child: AgyVerificationBanner(
-                  url: agyVerification.url,
-                  message: agyVerification.message,
-                  onRecheck: widget.onRecheckAgyVerification,
-                ),
+      switchInCurve: Curves.easeOutCubic,
+      switchOutCurve: Curves.easeInCubic,
+      transitionBuilder: (child, anim) => reduceMotion
+          ? child
+          : FadeTransition(
+              opacity: anim,
+              child: SizeTransition(
+                sizeFactor: anim,
+                alignment: Alignment.topCenter,
+                child: child,
               ),
-      ),
+            ),
+      child: agyVerification == null
+          ? const SizedBox.shrink(key: ValueKey('no-verif'))
+          : Padding(
+              key: ValueKey('verif-${agyVerification.url}'),
+              padding: const EdgeInsets.only(bottom: 6),
+              child: AgyVerificationBanner(
+                url: agyVerification.url,
+                message: agyVerification.message,
+                onRecheck: widget.onRecheckAgyVerification,
+              ),
+            ),
     );
+    final Widget verificationArea = reduceMotion
+        ? verificationSwitcher
+        : AnimatedSize(
+            duration: verifDuration,
+            curve: Curves.easeOutCubic,
+            alignment: Alignment.topCenter,
+            child: verificationSwitcher,
+          );
     final gitSync =
         widget.session?.gitSyncStatus ??
         widget.selectedProject?.gitSyncStatus ??
@@ -129,6 +139,8 @@ extension _CanvasExtDock on _ChatCanvasViewState {
 
     // Khu vực lịch gửi lại: thẻ quyết định ↔ đếm ngược ↔ trống. Đổi trạng thái có animation,
     // không đổi chỗ: thẻ quyết định biến thành đếm ngược ngay tại vị trí đó.
+    final syncLocked = _isSyncLocked;
+    final actionToken = _conversationActionToken;
     final decisionBusy = widget.decisionBusyConversationIds.contains(sid);
     final String retryPhase = showRetry
         ? 'countdown-${retry.conversationId}-${retry.attempt}'
@@ -138,60 +150,106 @@ extension _CanvasExtDock on _ChatCanvasViewState {
     final Widget retryWidget = showRetry
         ? Padding(
             padding: const EdgeInsets.only(bottom: 6),
-            child: PendingSendStrip(
-              icon: Icons.hourglass_top_rounded,
-              title: retry.sending
-                  ? 'Đang gửi lại tin nhắn'
-                  : 'Đã chạm giới hạn · tự gửi lại',
-              subtitle: [
-                'lần ${retry.attempt}/${retry.maxAttempts}',
-                if (!retry.sending) retryWaitLine(retry),
-              ].where((e) => e.isNotEmpty).join(' · '),
-              retryAt: retry.retryAt,
-              startedAt: retry.startedAt,
-              accent: context.status.warning,
-              onCancel: retryCancel,
-              onSendNow: widget.onSendRetryNow,
-              isMobile: isMobile,
-              busyLabel: retry.sending
-                  ? 'Đang gửi lại…'
-                  : widget.cancellingRetryConversationIds.contains(
-                      retry.conversationId,
-                    )
-                  ? 'Đang hủy lịch…'
-                  : null,
+            child: _lockInteractiveArea(
+              locked: syncLocked,
+              child: PendingSendStrip(
+                icon: Icons.hourglass_top_rounded,
+                title: retry.sending
+                    ? 'Đang gửi lại tin nhắn'
+                    : 'Đã chạm giới hạn · tự gửi lại',
+                subtitle: [
+                  'lần ${retry.attempt}/${retry.maxAttempts}',
+                  if (!retry.sending) retryWaitLine(retry),
+                ].where((e) => e.isNotEmpty).join(' · '),
+                retryAt: retry.retryAt,
+                startedAt: retry.startedAt,
+                accent: context.status.warning,
+                onCancel: () async {
+                  if (_isSyncLocked ||
+                      actionToken != _conversationActionToken) {
+                    return;
+                  }
+                  await retryCancel();
+                },
+                onSendNow: widget.onSendRetryNow == null
+                    ? null
+                    : () async {
+                        final lock = _syncInteractionLock();
+                        if (lock != null ||
+                            actionToken != _conversationActionToken) {
+                          return (
+                            ok: false,
+                            message:
+                                lock?.reason ??
+                                'Hội thoại đã thay đổi, vui lòng thử lại.',
+                          );
+                        }
+                        return widget.onSendRetryNow!();
+                      },
+                isMobile: isMobile,
+                busyLabel: retry.sending
+                    ? 'Đang gửi lại…'
+                    : widget.cancellingRetryConversationIds.contains(
+                        retry.conversationId,
+                      )
+                    ? 'Đang hủy lịch…'
+                    : null,
+              ),
             ),
           )
         : retryDecision != null
         ? Padding(
             padding: const EdgeInsets.only(bottom: 6),
-            child: RetryDecisionCard(
-              decision: retryDecision,
-              onConfirm: _confirmRetryDecision,
-              onDismiss: _dismissRetryDecision,
-              busy: decisionBusy,
+            child: _lockInteractiveArea(
+              locked: syncLocked,
+              child: RetryDecisionCard(
+                decision: retryDecision,
+                onConfirm: (autoRetry) async {
+                  if (_isSyncLocked ||
+                      actionToken != _conversationActionToken) {
+                    return;
+                  }
+                  await _confirmRetryDecision(autoRetry);
+                },
+                onDismiss: () async {
+                  if (_isSyncLocked ||
+                      actionToken != _conversationActionToken) {
+                    return;
+                  }
+                  await _dismissRetryDecision();
+                },
+                busy: decisionBusy,
+              ),
             ),
           )
         : const SizedBox.shrink();
-    final Widget retryArea = AnimatedSize(
-      duration: const Duration(milliseconds: 260),
-      curve: Curves.easeOutCubic,
-      alignment: Alignment.topCenter,
-      child: AnimatedSwitcher(
-        duration: const Duration(milliseconds: 260),
-        switchInCurve: Curves.easeOutCubic,
-        switchOutCurve: Curves.easeInCubic,
-        transitionBuilder: (child, anim) => FadeTransition(
-          opacity: anim,
-          child: SizeTransition(
-            sizeFactor: anim,
-            alignment: Alignment.topCenter,
-            child: child,
-          ),
-        ),
-        child: KeyedSubtree(key: ValueKey(retryPhase), child: retryWidget),
-      ),
+    final retryAnimDuration = reduceMotion
+        ? Duration.zero
+        : const Duration(milliseconds: 260);
+    final Widget retrySwitcher = AnimatedSwitcher(
+      duration: retryAnimDuration,
+      switchInCurve: Curves.easeOutCubic,
+      switchOutCurve: Curves.easeInCubic,
+      transitionBuilder: (child, anim) => reduceMotion
+          ? child
+          : FadeTransition(
+              opacity: anim,
+              child: SizeTransition(
+                sizeFactor: anim,
+                alignment: Alignment.topCenter,
+                child: child,
+              ),
+            ),
+      child: KeyedSubtree(key: ValueKey(retryPhase), child: retryWidget),
     );
+    final Widget retryArea = reduceMotion
+        ? retrySwitcher
+        : AnimatedSize(
+            duration: retryAnimDuration,
+            curve: Curves.easeOutCubic,
+            alignment: Alignment.topCenter,
+            child: retrySwitcher,
+          );
 
     final children = <Widget>[
       verificationArea,
@@ -214,18 +272,26 @@ extension _CanvasExtDock on _ChatCanvasViewState {
       for (final schedule in schedules)
         Padding(
           padding: const EdgeInsets.only(bottom: 6),
-          child: PendingSendStrip(
-            icon: Icons.schedule_send_rounded,
-            title: 'Hẹn gửi lúc ${formatScheduleTime(schedule.runAt)}',
-            subtitle: schedule.prompt.replaceAll('\n', ' '),
-            retryAt: schedule.runAt,
-            startedAt: schedule.createdAt,
-            accent: context.scheme.primary,
-            onCancel: () => _cancelSchedule(schedule),
-            isMobile: isMobile,
-            busyLabel: widget.cancellingScheduleIds.contains(schedule.id)
-                ? 'Đang hủy lịch…'
-                : null,
+          child: _lockInteractiveArea(
+            locked: syncLocked,
+            child: PendingSendStrip(
+              icon: Icons.schedule_send_rounded,
+              title: 'Hẹn gửi lúc ${formatScheduleTime(schedule.runAt)}',
+              subtitle: schedule.prompt.replaceAll('\n', ' '),
+              retryAt: schedule.runAt,
+              startedAt: schedule.createdAt,
+              accent: context.scheme.primary,
+              onCancel: () async {
+                if (_isSyncLocked || actionToken != _conversationActionToken) {
+                  return;
+                }
+                await _cancelSchedule(schedule);
+              },
+              isMobile: isMobile,
+              busyLabel: widget.cancellingScheduleIds.contains(schedule.id)
+                  ? 'Đang hủy lịch…'
+                  : null,
+            ),
           ),
         ),
       if (showInterrupted)
@@ -259,11 +325,14 @@ extension _CanvasExtDock on _ChatCanvasViewState {
   /// Bấm Dừng: đổi trạng thái ngay (không chờ máy chủ). Nếu lượt chưa dừng sau 10 giây thì mở lại nút
   /// để người dùng bấm lại (không kẹt ở "Đang dừng…").
   void _requestStopTurn() {
-    if (_stopRequested) return;
+    if (_stopRequested || _isSyncLocked) return;
+    final actionToken = _conversationActionToken;
     _applyState(() => _stopRequested = true);
     widget.onStopTurn();
     Future<void>.delayed(const Duration(seconds: 10), () {
-      if (mounted && _stopRequested) {
+      if (mounted &&
+          _stopRequested &&
+          actionToken == _conversationActionToken) {
         _applyState(() => _stopRequested = false);
       }
     });
@@ -321,6 +390,7 @@ extension _CanvasExtDock on _ChatCanvasViewState {
       ),
     );
 
+    final statusLabel = widget.outgoingStatusLabel?.trim() ?? '';
     // Không bọc thêm Align ở đây vì _DockSizeMeasurer bên ngoài cần đo đúng chiều cao thực tế của đảo nổi.
     return Padding(
       padding: EdgeInsets.fromLTRB(
@@ -331,11 +401,23 @@ extension _CanvasExtDock on _ChatCanvasViewState {
       ),
       child: SizedBox(
         width: double.infinity,
-        child: LiquidGlassPill(
-          key: const Key('chat-dock-island'),
-          cornerRadius: cornerRadius,
-          shadowBlur: 14.0,
-          child: islandBody,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (statusLabel.isNotEmpty)
+              OutgoingStatusBanner(
+                label: statusLabel,
+                checking: widget.isCheckingOutgoingStatus,
+                onRecheck: widget.onRecheckOutgoingStatus,
+              ),
+            LiquidGlassPill(
+              key: const Key('chat-dock-island'),
+              cornerRadius: cornerRadius,
+              shadowBlur: 14.0,
+              child: islandBody,
+            ),
+          ],
         ),
       ),
     );
@@ -345,16 +427,23 @@ extension _CanvasExtDock on _ChatCanvasViewState {
     BuildContext context,
     PendingClaudeInteraction interaction,
   ) {
-    return InteractionBanner(
-      icon: interaction.isPlan
-          ? Icons.assignment_outlined
-          : Icons.help_outline_rounded,
-      title: interaction.isPlan
-          ? 'Claude đã trình kế hoạch, chờ bạn duyệt'
-          : 'Claude đang chờ bạn trả lời',
-      subtitle: interaction.summary,
-      actionLabel: interaction.isPlan ? 'Xem & duyệt' : 'Trả lời',
-      onAction: () => _openClaudeInteraction(context, interaction),
+    final actionToken = _conversationActionToken;
+    return _lockInteractiveArea(
+      locked: _isSyncLocked,
+      child: InteractionBanner(
+        icon: interaction.isPlan
+            ? Icons.assignment_outlined
+            : Icons.help_outline_rounded,
+        title: interaction.isPlan
+            ? 'Claude đã trình kế hoạch, chờ bạn duyệt'
+            : 'Claude đang chờ bạn trả lời',
+        subtitle: interaction.summary,
+        actionLabel: interaction.isPlan ? 'Xem & duyệt' : 'Trả lời',
+        onAction: () {
+          if (_isSyncLocked || actionToken != _conversationActionToken) return;
+          _openClaudeInteraction(context, interaction);
+        },
+      ),
     );
   }
 
@@ -362,21 +451,39 @@ extension _CanvasExtDock on _ChatCanvasViewState {
     BuildContext context,
     PendingClaudeInteraction interaction,
   ) {
-    final respond = widget.onRespondClaudeInteraction!;
+    if (_isSyncLocked) return;
+    final respond = widget.onRespondClaudeInteraction;
+    if (respond == null) return;
+    final actionToken = _conversationActionToken;
     if (interaction.isPlan) {
       showPlanReviewDialog(
         context: context,
         title: 'Kế hoạch từ Claude',
         subtitle: 'Claude chưa thực hiện thay đổi nào cho đến khi bạn duyệt',
         markdown: interaction.plan,
-        onDecision: (decision, feedback) =>
-            respond(interaction, const [], decision.name, feedback),
+        onDecision: (decision, feedback) async {
+          final lock = _syncInteractionLock();
+          if (!mounted ||
+              lock != null ||
+              actionToken != _conversationActionToken) {
+            return lock?.reason ?? 'Hội thoại đã thay đổi, vui lòng thử lại.';
+          }
+          return respond(interaction, const [], decision.name, feedback);
+        },
       );
     } else {
       showQuestionDialog(
         context: context,
         questions: interaction.questions,
-        onSubmit: (answers) => respond(interaction, answers, '', ''),
+        onSubmit: (answers) async {
+          final lock = _syncInteractionLock();
+          if (!mounted ||
+              lock != null ||
+              actionToken != _conversationActionToken) {
+            return lock?.reason ?? 'Hội thoại đã thay đổi, vui lòng thử lại.';
+          }
+          return respond(interaction, answers, '', '');
+        },
       );
     }
   }
@@ -653,16 +760,21 @@ extension _CanvasExtDock on _ChatCanvasViewState {
                     fontWeight: FontWeight.bold,
                   ),
                 ),
-                onPressed: _isPushingGit
+                onPressed: (_isPushingGit || _isSyncLocked)
                     ? null
                     : () async {
+                        if (_isSyncLocked) return;
+                        final actionToken = _conversationActionToken;
                         _applyState(() => _isPushingGit = true);
                         try {
                           final res = await widget.onGitPush?.call(
                             gitSync.projectPath,
                             gitSync.branch,
                           );
-                          if (!context.mounted) return;
+                          if (!context.mounted ||
+                              actionToken != _conversationActionToken) {
+                            return;
+                          }
                           if (res != null && res.ok) {
                             ScaffoldMessenger.of(context).showSnackBar(
                               SnackBar(
@@ -730,13 +842,42 @@ extension _CanvasExtDock on _ChatCanvasViewState {
   }
 
   Widget _buildPlanBanner(BuildContext context, PlanArtifactInfo plan) {
-    return InteractionBanner(
-      icon: Icons.assignment_outlined,
-      title: 'Agent đã trình kế hoạch, chờ bạn duyệt',
-      subtitle: plan.fileName,
-      actionLabel: 'Xem & duyệt',
-      onAction: () => _showPlanReview(context, plan),
+    final actionToken = _conversationActionToken;
+    return _lockInteractiveArea(
+      locked: _isSyncLocked,
+      child: InteractionBanner(
+        icon: Icons.assignment_outlined,
+        title: 'Agent đã trình kế hoạch, chờ bạn duyệt',
+        subtitle: plan.fileName,
+        actionLabel: 'Xem & duyệt',
+        onAction: () {
+          if (_isSyncLocked || actionToken != _conversationActionToken) return;
+          showPlanReviewDialog(
+            context: context,
+            title: plan.fileName,
+            subtitle: plan.summary,
+            markdown: plan.content,
+            onDecision: (decision, feedback) async {
+              final lock = _syncInteractionLock();
+              if (!mounted ||
+                  lock != null ||
+                  actionToken != _conversationActionToken) {
+                return lock?.reason ??
+                    'Hội thoại đã thay đổi, vui lòng thử lại.';
+              }
+              switch (decision) {
+                case PlanDecision.approve:
+                  widget.onApprovePlan?.call(plan);
+                case PlanDecision.cancel:
+                  widget.onCancelPlan?.call(plan);
+                case PlanDecision.feedback:
+                  widget.onRejectPlan?.call(plan, feedback);
+              }
+              return null;
+            },
+          );
+        },
+      ),
     );
   }
 }
-

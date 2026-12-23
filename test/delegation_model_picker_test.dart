@@ -86,7 +86,7 @@ void main() {
     // Chuyển sang Codex -> hiện model Codex
     await tester.tap(find.byKey(const ValueKey('picker-cli-codex')));
     await tester.pumpAndSettle();
-    expect(find.text('GPT-5.4'), findsOneWidget);
+    expect(find.text('GPT 5.4'), findsOneWidget);
     expect(find.byKey(const ValueKey('picker-option-codex:gpt-5.4-high')), findsOneWidget);
   });
 

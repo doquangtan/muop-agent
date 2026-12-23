@@ -404,10 +404,28 @@ pub async fn list_screens(ffmpeg: &str) -> Result<Vec<MacScreenDevice>, String> 
         .collect())
 }
 
-/// Bật chụp màn hình 1080p RGB24 cho chỉ số màn hình `screen_index`.
+/// Chọn màn hình thực sự quay: `wanted` nếu được cấp (hoặc chưa có danh sách cấp), không thì màn đầu tiên được cấp.
+/// `granted = None` nghĩa là mọi màn hình đều được cấp.
+pub fn pick_granted(wanted: usize, granted: Option<&[usize]>, total: usize) -> usize {
+    let total = total.max(1);
+    let wanted = wanted.min(total - 1);
+    match granted {
+        None => wanted,
+        Some(list) => {
+            if list.contains(&wanted) {
+                wanted
+            } else {
+                list.iter().copied().find(|i| *i < total).unwrap_or(wanted)
+            }
+        }
+    }
+}
+
+/// Bật chụp màn hình 1080p RGB24 cho chỉ số màn hình `screen_index` (phải thuộc `granted`).
 /// Trả về `(child, stdout, out_w, out_h, chosen_index, screens)`.
 pub async fn start_screen(
     screen_index: usize,
+    granted: Option<&[usize]>,
 ) -> Result<(Child, ChildStdout, u32, u32, usize, Vec<MacScreenDevice>), String> {
     let ffmpeg = crate::infra::tools::require("ffmpeg")?;
     if !screen_access_granted() {
@@ -418,7 +436,7 @@ pub async fn start_screen(
     }
     kill_orphan_captures();
     let screens = list_screens(&ffmpeg).await?;
-    let chosen = screen_index.min(screens.len() - 1);
+    let chosen = pick_granted(screen_index, granted, screens.len());
     let dev = &screens[chosen];
     let (src_w, src_h) = (dev.width, dev.height);
     let (out_w, out_h) = output_size(src_w, src_h);
@@ -473,6 +491,15 @@ mod tests {
                 (3, 1, "Capture screen 1".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn pick_granted_keeps_wanted_when_granted_and_falls_back_otherwise() {
+        assert_eq!(pick_granted(1, None, 3), 1);
+        assert_eq!(pick_granted(1, Some(&[0, 1]), 3), 1);
+        assert_eq!(pick_granted(0, Some(&[2]), 3), 2);
+        assert_eq!(pick_granted(9, None, 2), 1);
+        assert_eq!(pick_granted(0, Some(&[]), 2), 0);
     }
 
     #[test]

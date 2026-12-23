@@ -10,6 +10,7 @@ import 'package:muop_agent/core/widgets/glass_scaffold.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/bridge/domain/peer_models.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
+import 'package:muop_agent/features/chat/domain/model_groups.dart';
 import 'package:muop_agent/features/subagents/domain/subagent_detail_models.dart';
 import 'package:muop_agent/features/subagents/domain/subagent_model_parser.dart';
 import 'package:muop_agent/features/subagents/presentation/subagent_detail_sheet.dart';
@@ -20,10 +21,17 @@ import 'package:muop_agent/features/subagents/presentation/subagent_detail_sheet
 /// và quan hệ cha-con đến từ `parentId` (agent nào đã gọi tool spawn agent đó).
 /// Màn hình tự cập nhật theo snapshot nên các nhánh xuất hiện khi subagent được spawn.
 class AgentMapScreen extends StatefulWidget {
-  const AgentMapScreen({super.key, required this.sessionReader});
+  const AgentMapScreen({
+    super.key,
+    required this.sessionReader,
+    this.sessionListenable,
+  });
 
   /// Đọc session hiện tại mỗi lần vẽ lại (session có thể thay đổi khi đang chạy)
   final ConversationSession? Function() sessionReader;
+
+  /// Nguồn thông báo thay đổi dùng chung đăng ký room với ChatView (vd. [ConversationSyncController]).
+  final Listenable? sessionListenable;
 
   @override
   State<AgentMapScreen> createState() => _AgentMapScreenState();
@@ -56,6 +64,7 @@ class _AgentMapScreenState extends State<AgentMapScreen> {
   @override
   void initState() {
     super.initState();
+    widget.sessionListenable?.addListener(_onSessionChanged);
     // Cập nhật thời gian chạy và trạng thái của các nhánh mỗi giây
     _refreshTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted) setState(() {});
@@ -63,7 +72,21 @@ class _AgentMapScreenState extends State<AgentMapScreen> {
   }
 
   @override
+  void didUpdateWidget(covariant AgentMapScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.sessionListenable != widget.sessionListenable) {
+      oldWidget.sessionListenable?.removeListener(_onSessionChanged);
+      widget.sessionListenable?.addListener(_onSessionChanged);
+    }
+  }
+
+  void _onSessionChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
   void dispose() {
+    widget.sessionListenable?.removeListener(_onSessionChanged);
     _refreshTimer?.cancel();
     _viewController.dispose();
     super.dispose();
@@ -691,7 +714,11 @@ class _AgentCardState extends State<_AgentCard> {
                 children: [
                   Row(
                     children: [
-                      _StatusDot(color: dotColor, running: running, progress: t),
+                      _StatusDot(
+                        color: dotColor,
+                        running: running,
+                        progress: t,
+                      ),
                       const SizedBox(width: 8),
                       Expanded(
                         child: Text(
@@ -1033,6 +1060,7 @@ String _formatTokens(int tokens) {
 
 /// Tên model dễ đọc, vd. `claude-cli:claude-opus-5-5` → `Opus 5.5`
 String _modelLabel(String id) {
+  if (isCodexModelId(id)) return formatModelDisplay(id);
   var name = id;
   if (name.startsWith('claude-cli:')) {
     name = name.substring('claude-cli:'.length);

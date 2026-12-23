@@ -25,8 +25,9 @@ enum _DetailTab { actions, files, prompt }
 /// Widget chi tiết sub-agent **dùng chung duy nhất** cho tất cả màn hình:
 /// `TaskPanel`, `AgentMapScreen`, `PmPlanMapScreen`, và `PmPlanBannerCard`.
 ///
-/// Tự cập nhật realtime qua Socket.IO (`delegation:stream`, `pm:plan:update`, `session:update`)
-/// và đối soát qua `GET /api/subagent/detail` khi mở, khi nối lại socket và sau mọi thao tác.
+/// Tự cập nhật realtime theo room `conversation:{rootId}` (`delegation:stream`, `pm:plan:update`,
+/// `conversation:update`, `conversation:stream`) và đối soát qua `GET /api/subagent/detail`
+/// khi mở, khi nối lại socket và sau mọi thao tác.
 class SubagentDetailView extends StatefulWidget {
   const SubagentDetailView({
     super.key,
@@ -56,7 +57,7 @@ class SubagentDetailView extends StatefulWidget {
   final ScrollController? scrollController;
   final VoidCallback? onClose;
   final void Function(String filePath, GroupedFileChange? change)?
-      onInspectFileChange;
+  onInspectFileChange;
   final ValueChanged<String>? onDownloadFile;
 
   /// Cho phép đổi model trực tiếp (dùng trong PM Mode khi kế hoạch đang chờ duyệt).
@@ -180,9 +181,10 @@ class _SubagentDetailViewState extends State<SubagentDetailView> {
           'thinking' => 'Đang suy luận…',
           'background_wait' => 'Đang chờ tác vụ nền…',
           'tool' || 'tool_call' => 'Đang gọi công cụ…',
-          _ => _detail.currentActionText.isNotEmpty
-              ? _detail.currentActionText
-              : 'Đang phản hồi…',
+          _ =>
+            _detail.currentActionText.isNotEmpty
+                ? _detail.currentActionText
+                : 'Đang phản hồi…',
         };
         _detail = _detail.copyWith(
           status: AgentStatus.running,
@@ -217,9 +219,12 @@ class _SubagentDetailViewState extends State<SubagentDetailView> {
           clearLive: true,
           error: err.isNotEmpty ? err : _detail.error,
           steps: session?.steps ?? _detail.steps,
-          totalSteps: session != null ? session.steps.length : _detail.totalSteps,
+          totalSteps: session != null
+              ? session.steps.length
+              : _detail.totalSteps,
           filesTouched: session?.filesTouched ?? _detail.filesTouched,
-          totalInputTokens: session?.totalInputTokens ?? _detail.totalInputTokens,
+          totalInputTokens:
+              session?.totalInputTokens ?? _detail.totalInputTokens,
           totalOutputTokens:
               session?.totalOutputTokens ?? _detail.totalOutputTokens,
           totalCacheTokens:
@@ -263,10 +268,7 @@ class _SubagentDetailViewState extends State<SubagentDetailView> {
           updatedAt: DateTime.now(),
         );
       } else {
-        _detail = _detail.copyWith(
-          clearLive: true,
-          updatedAt: DateTime.now(),
-        );
+        _detail = _detail.copyWith(clearLive: true, updatedAt: DateTime.now());
       }
     });
     _syncClock();
@@ -285,9 +287,11 @@ class _SubagentDetailViewState extends State<SubagentDetailView> {
     final targetPlanTaskId = widget.source.planTaskId.isNotEmpty
         ? widget.source.planTaskId
         : (_detail.pmContext?.planTaskId ?? '');
-    final matching = plan.tasks.where((t) =>
-        (targetPlanTaskId.isNotEmpty && t.id == targetPlanTaskId) ||
-        (_detail.taskId.isNotEmpty && t.taskId == _detail.taskId));
+    final matching = plan.tasks.where(
+      (t) =>
+          (targetPlanTaskId.isNotEmpty && t.id == targetPlanTaskId) ||
+          (_detail.taskId.isNotEmpty && t.taskId == _detail.taskId),
+    );
     if (matching.isEmpty) return;
     final task = matching.first;
     setState(() {
@@ -446,7 +450,9 @@ class _SubagentDetailViewState extends State<SubagentDetailView> {
         // Giữ live stream mới hơn nếu server chưa kịp phản ánh delta cuối cùng
         final preservedLive =
             fetched.live ??
-            (_detail.live != null && _detail.live!.isRunning && fetched.isRunning
+            (_detail.live != null &&
+                    _detail.live!.isRunning &&
+                    fetched.isRunning
                 ? _detail.live
                 : null);
         _detail = preservedLive != null
@@ -573,8 +579,9 @@ class _SubagentDetailViewState extends State<SubagentDetailView> {
     final scheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
     final reduceMotion = reduceMotionOf(context);
-    final animDur =
-        reduceMotion ? Duration.zero : const Duration(milliseconds: 200);
+    final animDur = reduceMotion
+        ? Duration.zero
+        : const Duration(milliseconds: 200);
 
     final workSteps = [
       for (final s in _detail.steps)
@@ -609,10 +616,7 @@ class _SubagentDetailViewState extends State<SubagentDetailView> {
               Row(
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
-                  _StatusIndicatorIcon(
-                    detail: _detail,
-                    color: statusColor,
-                  ),
+                  _StatusIndicatorIcon(detail: _detail, color: statusColor),
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
@@ -765,8 +769,9 @@ class _SubagentDetailViewState extends State<SubagentDetailView> {
                 valueListenable: _now,
                 builder: (_, now, _) {
                   final elapsed = _detail.elapsedAt(now);
-                  final durationText =
-                      elapsed != null ? formatSubagentDuration(elapsed) : '—';
+                  final durationText = elapsed != null
+                      ? formatSubagentDuration(elapsed)
+                      : '—';
                   final tokenSub = _detail.totalTokens > 0
                       ? 'In ${formatCompactTokens(_detail.totalInputTokens)} · Out ${formatCompactTokens(_detail.totalOutputTokens)}'
                       : (_detail.contextTokens > 0
@@ -1296,7 +1301,11 @@ class _SubagentDetailViewState extends State<SubagentDetailView> {
 
   /// Loại bỏ phần model lặp trong chuỗi role kiểu `"backend · gpt-6.2-sol-high"` để không hiện trùng với chip Model.
   static String _cleanRole(String raw) {
-    final parts = raw.split('·').map((s) => s.trim()).where((s) => s.isNotEmpty).toList();
+    final parts = raw
+        .split('·')
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList();
     if (parts.isEmpty) return raw;
     return parts.first;
   }
@@ -1366,8 +1375,8 @@ class _StatusIndicatorIcon extends StatelessWidget {
           : Icon(
               switch (detail.status) {
                 AgentStatus.completed => Icons.check_circle_rounded,
-                AgentStatus.error || AgentStatus.interrupted =>
-                  Icons.error_outline_rounded,
+                AgentStatus.error ||
+                AgentStatus.interrupted => Icons.error_outline_rounded,
                 AgentStatus.cancelled => Icons.stop_circle_outlined,
                 AgentStatus.blocked => Icons.block_rounded,
                 _ => Icons.hub_rounded,
@@ -1547,10 +1556,7 @@ class _MetricTile extends StatelessWidget {
               sublabel,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 10,
-                color: scheme.onSurfaceVariant,
-              ),
+              style: TextStyle(fontSize: 10, color: scheme.onSurfaceVariant),
             ),
           ],
         ),
@@ -1641,11 +1647,7 @@ class _SegmentButton extends StatelessWidget {
 }
 
 class _InlineErrorBanner extends StatelessWidget {
-  const _InlineErrorBanner({
-    super.key,
-    required this.message,
-    this.onDismiss,
-  });
+  const _InlineErrorBanner({super.key, required this.message, this.onDismiss});
 
   final String message;
   final VoidCallback? onDismiss;
@@ -1672,9 +1674,8 @@ class _InlineErrorBanner extends StatelessWidget {
           Expanded(
             child: SelectableText(
               message,
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: scheme.onErrorContainer,
-              ),
+              style: Theme.of(context).textTheme.bodySmall
+                  ?.copyWith(color: scheme.onErrorContainer),
             ),
           ),
           if (onDismiss != null)

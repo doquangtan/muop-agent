@@ -1,5 +1,7 @@
 import 'dart:typed_data';
 
+import 'package:muop_agent/features/desktop/domain/desktop_entities.dart';
+
 /// Thông tin một màn hình có sẵn trong phiên stream trên server
 class ScreenDisplayInfo {
   const ScreenDisplayInfo({
@@ -26,6 +28,76 @@ class ScreenDisplayInfo {
       );
 }
 
+/// Một cửa sổ app có thể quay riêng (`GET /api/screen/windows`)
+class ScreenWindowInfo {
+  const ScreenWindowInfo({
+    required this.id,
+    required this.title,
+    required this.app,
+    this.width = 0,
+    this.height = 0,
+    this.focused = false,
+    this.minimized = false,
+  });
+
+  final int id;
+  final String title;
+
+  /// Tên app (WM class trên Linux, tên ứng dụng trên macOS)
+  final String app;
+  final int width;
+  final int height;
+  final bool focused;
+  final bool minimized;
+
+  /// Tiêu đề hiển thị; cửa sổ không có tiêu đề thì dùng tên app
+  String get label => title.trim().isNotEmpty ? title.trim() : app;
+
+  factory ScreenWindowInfo.fromJson(Map<String, dynamic> json) =>
+      ScreenWindowInfo(
+        id: (json['id'] as num?)?.toInt() ?? 0,
+        title: '${json['title'] ?? ''}',
+        app: '${json['app'] ?? ''}',
+        width: (json['w'] as num?)?.toInt() ?? 0,
+        height: (json['h'] as num?)?.toInt() ?? 0,
+        focused: json['focused'] == true,
+        minimized: json['minimized'] == true,
+      );
+}
+
+/// Kết quả hỏi danh sách cửa sổ: `needsExtension` khi máy chủ Linux chưa chạy tiện ích GNOME
+class ScreenWindowList {
+  const ScreenWindowList({
+    required this.ok,
+    this.windows = const [],
+    this.error = '',
+    this.needsExtension = false,
+  });
+
+  final bool ok;
+  final List<ScreenWindowInfo> windows;
+  final String error;
+  final bool needsExtension;
+
+  factory ScreenWindowList.fromJson(Map<String, dynamic> json) {
+    final raw = json['windows'];
+    return ScreenWindowList(
+      ok: json['ok'] == true,
+      error: '${json['error'] ?? ''}',
+      needsExtension: json['needsExtension'] == true,
+      windows: raw is List
+          ? raw
+                .whereType<Map<dynamic, dynamic>>()
+                .map(
+                  (m) =>
+                      ScreenWindowInfo.fromJson(Map<String, dynamic>.from(m)),
+                )
+                .toList(growable: false)
+          : const <ScreenWindowInfo>[],
+    );
+  }
+}
+
 /// Trạng thái quay màn hình trên server (`screen:status`)
 class ScreenStatus {
   const ScreenStatus({
@@ -39,6 +111,8 @@ class ScreenStatus {
     this.controlError = '',
     this.activeScreen = 0,
     this.screens = const [],
+    this.source = 'monitor',
+    this.activeWindow,
   });
 
   /// Luồng đang chạy
@@ -71,6 +145,14 @@ class ScreenStatus {
   /// Danh sách các màn hình trong phiên stream hiện tại
   final List<ScreenDisplayInfo> screens;
 
+  /// Nguồn đang quay: `monitor` (cả màn hình) hoặc `window` (một cửa sổ)
+  final String source;
+
+  /// Cửa sổ đang quay (hoặc vừa quay xong) khi `source == 'window'`
+  final ScreenWindowInfo? activeWindow;
+
+  bool get isWindowSource => source == 'window';
+
   double get aspectRatio {
     if (width > 0 && height > 0) return width / height;
     return 16 / 9;
@@ -100,6 +182,12 @@ class ScreenStatus {
       controlError: '${json['controlError'] ?? ''}',
       activeScreen: (json['activeScreen'] as num?)?.toInt() ?? 0,
       screens: screens,
+      source: json['source'] == 'window' ? 'window' : 'monitor',
+      activeWindow: json['activeWindow'] is Map
+          ? ScreenWindowInfo.fromJson(
+              Map<String, dynamic>.from(json['activeWindow'] as Map),
+            )
+          : null,
     );
   }
 }
@@ -166,43 +254,38 @@ class RemoteInputEvent {
 
   /// Di chuyển con trỏ tới vị trí chuẩn hoá `(x, y)` trong `[0.0, 1.0]`
   factory RemoteInputEvent.move(double x, double y) => RemoteInputEvent._({
-        'type': 'move',
-        'x': x.clamp(0.0, 1.0),
-        'y': y.clamp(0.0, 1.0),
-      });
+    'type': 'move',
+    'x': x.clamp(0.0, 1.0),
+    'y': y.clamp(0.0, 1.0),
+  });
 
   /// Nhấn nút chuột (kèm toạ độ chuẩn hoá để đặt con trỏ chính xác trước khi nhấn)
   factory RemoteInputEvent.mouseDown(
     RemoteMouseButton button, {
     double? x,
     double? y,
-  }) =>
-      RemoteInputEvent._({
-        'type': 'mouse_down',
-        'button': button.wireName,
-        if (x != null) 'x': x.clamp(0.0, 1.0),
-        if (y != null) 'y': y.clamp(0.0, 1.0),
-      });
+  }) => RemoteInputEvent._({
+    'type': 'mouse_down',
+    'button': button.wireName,
+    if (x != null) 'x': x.clamp(0.0, 1.0),
+    if (y != null) 'y': y.clamp(0.0, 1.0),
+  });
 
   /// Thả nút chuột
   factory RemoteInputEvent.mouseUp(
     RemoteMouseButton button, {
     double? x,
     double? y,
-  }) =>
-      RemoteInputEvent._({
-        'type': 'mouse_up',
-        'button': button.wireName,
-        if (x != null) 'x': x.clamp(0.0, 1.0),
-        if (y != null) 'y': y.clamp(0.0, 1.0),
-      });
+  }) => RemoteInputEvent._({
+    'type': 'mouse_up',
+    'button': button.wireName,
+    if (x != null) 'x': x.clamp(0.0, 1.0),
+    if (y != null) 'y': y.clamp(0.0, 1.0),
+  });
 
   /// Cuộn chuột theo số nấc (dương = xuống / phải, âm = lên / trái)
-  factory RemoteInputEvent.scroll(double dx, double dy) => RemoteInputEvent._({
-        'type': 'scroll',
-        'dx': dx,
-        'dy': dy,
-      });
+  factory RemoteInputEvent.scroll(double dx, double dy) =>
+      RemoteInputEvent._({'type': 'scroll', 'dx': dx, 'dy': dy});
 
   /// Nhấn phím theo mã chuẩn W3C (`KeyA`, `Enter`, `ControlLeft`, ...)
   factory RemoteInputEvent.keyDown(String key, {String? text}) =>
@@ -213,19 +296,53 @@ class RemoteInputEvent {
       });
 
   /// Thả phím theo mã chuẩn W3C
-  factory RemoteInputEvent.keyUp(String key) => RemoteInputEvent._({
-        'type': 'key_up',
-        'key': key,
-      });
+  factory RemoteInputEvent.keyUp(String key) =>
+      RemoteInputEvent._({'type': 'key_up', 'key': key});
 
   /// Gửi chuỗi văn bản UTF-8 (bàn phím điện thoại, gõ tiếng Việt, dán văn bản)
-  factory RemoteInputEvent.text(String text) => RemoteInputEvent._({
-        'type': 'text',
-        'text': text,
-      });
+  factory RemoteInputEvent.text(String text) =>
+      RemoteInputEvent._({'type': 'text', 'text': text});
 
   /// Nhả toàn bộ phím và nút chuột đang giữ
-  factory RemoteInputEvent.releaseAll() => const RemoteInputEvent._({
-        'type': 'release_all',
-      });
+  factory RemoteInputEvent.releaseAll() =>
+      const RemoteInputEvent._({'type': 'release_all'});
+}
+
+/// Kết quả xin cấp phép dùng chuột trên máy chủ (`POST /api/screen/authorize-pointer`).
+class PointerAuthResult {
+  const PointerAuthResult({
+    required this.ok,
+    this.policy = PointerPolicy.allow,
+    this.error = '',
+  });
+
+  final bool ok;
+  final PointerPolicy policy;
+  final String error;
+
+  factory PointerAuthResult.fromJson(Map<String, dynamic> json) =>
+      PointerAuthResult(
+        ok: json['ok'] == true,
+        policy: PointerPolicy.fromApi(json['policy']?.toString()),
+        error: '${json['error'] ?? ''}'.trim(),
+      );
+
+  factory PointerAuthResult.failure(
+    String error, {
+    PointerPolicy policy = PointerPolicy.deny,
+  }) => PointerAuthResult(ok: false, policy: policy, error: error);
+}
+
+/// Sự kiện máy chủ chặn thao tác chuột từ xa do chính sách con trỏ (`screen:input-blocked`).
+class PointerBlockedEvent {
+  const PointerBlockedEvent({required this.policy, this.error = ''});
+
+  final PointerPolicy policy;
+  final String error;
+
+  factory PointerBlockedEvent.fromJson(Map<String, dynamic> json) =>
+      PointerBlockedEvent(
+        policy: PointerPolicy.fromApi(json['policy']?.toString()),
+        error: '${json['error'] ?? ''}'.trim(),
+      );
 }

@@ -8,36 +8,12 @@ import 'package:muop_agent/features/chat/domain/chat_entities.dart';
 import 'package:muop_agent/features/chat/domain/chat_repository.dart';
 
 class ChatRepositoryImpl implements ChatRepository {
-  final SocketGateway _gateway;
-  ChatRepositoryImpl(this._gateway) {
-    _gateway.on('chat:stream').listen(_onStream);
-    // Lượt chạy trên máy phụ (qua cầu nối) đi vào cùng luồng, khóa theo conversation id
-    _gateway.on('bridge:chat:stream').listen(_onStream);
-  }
-
-  void _onStream(dynamic data) {
-    if (_chatStreamController.isClosed || data == null) return;
-    try {
-      Map<String, dynamic>? map;
-      if (data is Map<String, dynamic>) {
-        map = data;
-      } else if (data is Map) {
-        map = Map<String, dynamic>.from(data);
-      } else if (data is String) {
-        map = jsonDecode(data) as Map<String, dynamic>;
-      }
-      if (map != null) {
-        final streamState = ChatTurnStreamState.fromJson(map);
-        _chatStreamController.add(streamState);
-      }
-    } catch (_) {}
-  }
-
-  final StreamController<ChatTurnStreamState> _chatStreamController =
-      StreamController<ChatTurnStreamState>.broadcast();
+  // Giữ tham số gateway để tương thích DI; không còn đăng ký listener chung
+  // `chat:stream` / `bridge:chat:stream` vì ChatView dùng `conversation:stream` theo room.
+  ChatRepositoryImpl(SocketGateway _);
 
   @override
-  Stream<ChatTurnStreamState> get chatStream => _chatStreamController.stream;
+  Stream<ChatTurnStreamState> get chatStream => const Stream.empty();
 
   /// Gửi tin nhắn trò chuyện với Agent tới Rust Server
   @override
@@ -70,27 +46,27 @@ class ChatRepositoryImpl implements ChatRepository {
         },
         timeout: sendTimeout,
       );
-      final map = jsonDecode(reply.text) as Map<String, dynamic>;
-      if (reply.status == 200 && map['ok'] == true) {
-        return ChatSendResult(
-          ok: true,
-          conversationId: '${map['conversationId'] ?? ''}',
-          projectPath: '${map['projectPath'] ?? projectPath}',
-          source: '${map['source'] ?? ''}',
-          delivery: '${map['delivery'] ?? ''}',
-        );
-      }
+      return _parseSendReply(
+        reply,
+        fallbackProjectPath: projectPath,
+        fallbackClientMessageId: clientMessageId ?? '',
+      );
+    } on TimeoutException {
       return ChatSendResult(
         ok: false,
         conversationId: '',
         projectPath: projectPath,
-        error: '${map['error'] ?? 'HTTP ${reply.status}'}',
+        clientMessageId: clientMessageId ?? '',
+        status: ChatSendStatus.unknown,
+        error: 'Hết thời gian chờ phản hồi từ máy chủ',
       );
     } catch (e) {
       return ChatSendResult(
         ok: false,
         conversationId: '',
         projectPath: projectPath,
+        clientMessageId: clientMessageId ?? '',
+        status: ChatSendStatus.unknown,
         error: '$e',
       );
     }
@@ -126,27 +102,76 @@ class ChatRepositoryImpl implements ChatRepository {
         },
         timeout: const Duration(seconds: 90),
       );
-      final map = jsonDecode(reply.text) as Map<String, dynamic>;
-      if (reply.status == 200 && map['ok'] == true) {
-        return ChatSendResult(
-          ok: true,
-          conversationId: '${map['conversationId'] ?? ''}',
-          projectPath: '${map['projectPath'] ?? projectPath}',
-          source: '${map['source'] ?? ''}',
-          delivery: '${map['delivery'] ?? ''}',
-        );
-      }
+      return _parseSendReply(
+        reply,
+        fallbackProjectPath: projectPath,
+        fallbackClientMessageId: clientMessageId ?? '',
+      );
+    } on TimeoutException {
       return ChatSendResult(
         ok: false,
         conversationId: '',
         projectPath: projectPath,
-        error: '${map['error'] ?? 'HTTP ${reply.status}'}',
+        clientMessageId: clientMessageId ?? '',
+        status: ChatSendStatus.unknown,
+        error: 'Hết thời gian chờ phản hồi từ máy chủ',
       );
     } catch (e) {
       return ChatSendResult(
         ok: false,
         conversationId: '',
         projectPath: projectPath,
+        clientMessageId: clientMessageId ?? '',
+        status: ChatSendStatus.unknown,
+        error: '$e',
+      );
+    }
+  }
+
+  /// Tra cứu trạng thái gửi tin theo `clientMessageId` qua
+  /// `GET /api/chat/message-status?clientMessageId=...`.
+  @override
+  Future<ChatSendResult> fetchMessageStatus({
+    required String address,
+    required String clientMessageId,
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    final cleanId = clientMessageId.trim();
+    if (cleanId.isEmpty) {
+      return const ChatSendResult(
+        ok: false,
+        conversationId: '',
+        projectPath: '',
+        status: ChatSendStatus.failed,
+        error: 'Thiếu clientMessageId',
+      );
+    }
+    final baseUrl = normalizeBaseUrl(address);
+    try {
+      final uri = Uri.parse('$baseUrl/api/chat/message-status')
+          .replace(queryParameters: {'clientMessageId': cleanId});
+      final reply = await httpRequest('GET', uri, timeout: timeout);
+      return _parseSendReply(
+        reply,
+        fallbackProjectPath: '',
+        fallbackClientMessageId: cleanId,
+      );
+    } on TimeoutException {
+      return ChatSendResult(
+        ok: false,
+        conversationId: '',
+        projectPath: '',
+        clientMessageId: cleanId,
+        status: ChatSendStatus.unknown,
+        error: 'Hết thời gian chờ kiểm tra trạng thái gửi',
+      );
+    } catch (e) {
+      return ChatSendResult(
+        ok: false,
+        conversationId: '',
+        projectPath: '',
+        clientMessageId: cleanId,
+        status: ChatSendStatus.unknown,
         error: '$e',
       );
     }
@@ -235,6 +260,35 @@ class ChatRepositoryImpl implements ChatRepository {
       return false;
     }
   }
+}
+
+/// Đọc phản hồi từ `POST /api/chat/send`, `POST /api/chat/handoff`, hoặc `GET /api/chat/message-status`.
+///
+/// Khi thân không phải JSON hợp lệ hoặc lỗi máy chủ 5xx mà thiếu `status`, luôn coi là `unknown`
+/// để tránh client tự coi là lỗi chắc chắn và gửi lặp.
+ChatSendResult _parseSendReply(
+  HttpReply reply, {
+  required String fallbackProjectPath,
+  required String fallbackClientMessageId,
+}) {
+  final body = _decodeJsonOrNull(reply.text);
+  if (body is Map) {
+    return ChatSendResult.fromJson(
+      Map<String, dynamic>.from(body),
+      fallbackProjectPath: fallbackProjectPath,
+      fallbackClientMessageId: fallbackClientMessageId,
+      httpStatus: reply.status,
+    );
+  }
+  final isUncertain = reply.status >= 500 || reply.status == 200;
+  return ChatSendResult(
+    ok: false,
+    conversationId: '',
+    projectPath: fallbackProjectPath,
+    clientMessageId: fallbackClientMessageId,
+    status: isUncertain ? ChatSendStatus.unknown : ChatSendStatus.failed,
+    error: 'HTTP ${reply.status}',
+  );
 }
 
 /// Đọc JSON của phản hồi; thân không phải JSON (ví dụ lỗi 500 dạng chữ) trả `null` thay vì ném lỗi,

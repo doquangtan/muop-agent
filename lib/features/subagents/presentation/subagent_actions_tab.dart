@@ -260,7 +260,7 @@ class _EmptyActionsState extends StatelessWidget {
     final message = filteredEmpty
         ? 'Không có hành động nào khớp bộ lọc đang chọn.'
         : isPlanned
-        ? 'Task đang chờ duyệt, chưa có bước thực thi nào.'
+        ? 'Công việc chưa bắt đầu nên chưa có bước thực thi nào.'
         : isRunning
         ? 'Sub-agent đang khởi động và suy luận bước đầu tiên…'
         : 'Chưa ghi nhận hành động nào từ sub-agent này.';

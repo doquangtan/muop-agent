@@ -10,11 +10,13 @@ import 'package:muop_agent/core/config/server_config.dart';
 import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
+import 'package:muop_agent/features/desktop/presentation/desktop_policy_section.dart';
 import 'package:muop_agent/features/proxy_auth/data/proxy_auth_api.dart';
 
 /// Tab **Proxy & Bảo mật**: CHỈ dành cho máy chủ local hiện tại kết nối lên Reverse Tunnel Proxy
 /// và cấp mã 6 số OTP + quản lý thiết bị từ xa đã ghép cặp.
 /// (Đăng nhập App từ xa để điều khiển máy local qua Proxy nằm ở tab **Máy chủ**).
+/// Chính sách chuột của desktop (Cho phép / Không cho dùng chuột) cũng chỉ chỉnh ở đây, khi kết nối localhost.
 class ProxyAccessSection extends StatefulWidget {
   const ProxyAccessSection({
     super.key,
@@ -312,6 +314,8 @@ class _ProxyAccessSectionState extends State<ProxyAccessSection>
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
+        DesktopPolicySection(serverAddress: widget.serverAddress),
+        const SizedBox(height: 12),
         if (_busy)
           Padding(
             padding: const EdgeInsets.only(bottom: 12),

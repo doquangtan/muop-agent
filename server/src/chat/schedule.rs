@@ -67,15 +67,18 @@ pub fn schedule(state: &AppState, req: ScheduleSendRequest) -> Result<ScheduledS
         return Err("Không lưu được lịch hẹn giờ".to_string());
     }
     spawn_wait(state.clone(), dto.id.clone(), run_at);
-    emit_update(state);
+    emit_update(state, &dto.conversation_id);
     Ok(dto)
 }
 
 /// Hủy lịch đã hẹn. `false` nếu lịch không còn (đã gửi hoặc đã hủy).
 pub fn cancel(state: &AppState, id: &str) -> bool {
+    let Some(dto) = store::get_scheduled_send(id.trim()) else {
+        return false;
+    };
     let removed = store::delete_scheduled_send(id.trim());
     if removed {
-        emit_update(state);
+        emit_update(state, &dto.conversation_id);
     }
     removed
 }
@@ -133,7 +136,7 @@ fn turn_running(state: &AppState, conversation_id: &str) -> bool {
 }
 
 async fn fire(state: AppState, dto: ScheduledSendDto) {
-    emit_update(&state);
+    emit_update(&state, &dto.conversation_id);
     let req = ChatSendRequest {
         prompt: dto.prompt.clone(),
         project_path: dto.project_path.clone(),
@@ -147,17 +150,16 @@ async fn fire(state: AppState, dto: ScheduledSendDto) {
     };
     let res = super::handoff::send_routed(state.clone(), req).await;
     state.broadcast_session_update(&res.conversation_id);
-    if let Some(ns) = state.io.of("/") {
-        let _ = ns.emit(
-            "schedule:result",
-            &json!({
-                "id": dto.id,
-                "conversationId": dto.conversation_id,
-                "ok": res.ok,
-                "error": res.error,
-            }),
-        );
-    }
+    state.emit_to_conversation(
+        &dto.conversation_id,
+        "schedule:result",
+        json!({
+            "id": dto.id,
+            "conversationId": dto.conversation_id,
+            "ok": res.ok,
+            "error": res.error,
+        }),
+    );
 }
 
 /// Danh sách lịch còn chờ, dùng cho `schedule:update`
@@ -165,12 +167,8 @@ pub fn list() -> Vec<ScheduledSendDto> {
     store::list_scheduled_sends()
 }
 
-pub fn emit_update(state: &AppState) {
-    if let Ok(val) = serde_json::to_value(list()) {
-        if let Some(ns) = state.io.of("/") {
-            let _ = ns.emit("schedule:update", &val);
-        }
-    }
+fn emit_update(state: &AppState, cid: &str) {
+    state.emit_interaction_update(cid, "schedule:update", list);
 }
 
 #[cfg(test)]

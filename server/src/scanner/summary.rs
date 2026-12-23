@@ -29,7 +29,8 @@ pub fn summarize_sessions(
                     .any(|st| st.is_running && st.conversation_id == s.id),
             is_interrupted: s.is_interrupted,
             files_count: s.files_touched.len(),
-            pending_plans: s.pending_plans.clone(),
+            // PlanArtifactInfo chứa cả nội dung tài liệu, chỉ gửi trong room.
+            pending_plans: Vec::new(),
         })
         .collect()
 }

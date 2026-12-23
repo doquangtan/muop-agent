@@ -59,7 +59,14 @@ fn put_stream(
     value: ChatTurnStreamState,
 ) {
     match out.get(&key) {
-        Some(existing) if existing.is_running && !value.is_running => {}
+        // HashMap iteration order is random. When two providers have a
+        // retained stream, consistently pick the newest in the same state.
+        Some(existing)
+            if (
+                existing.is_running,
+                &existing.started_at,
+                &existing.provider,
+            ) >= (value.is_running, &value.started_at, &value.provider) => {}
         _ => {
             out.insert(key, value);
         }

@@ -1,3 +1,4 @@
+import 'package:muop_agent/features/desktop/domain/desktop_entities.dart';
 import 'package:muop_agent/features/screen/domain/screen_entities.dart';
 
 /// Interface (domain) của luồng màn hình và điều khiển từ xa. Presentation chỉ phụ thuộc interface này.
@@ -35,6 +36,12 @@ abstract class ScreenRepository {
   /// Chuyển màn hình đang stream sang chỉ số [index] và đối soát trạng thái thật từ máy chủ
   Future<ScreenStatus> selectScreen(int index);
 
+  /// Danh sách cửa sổ có thể quay riêng (`GET /api/screen/windows`)
+  Future<ScreenWindowList> fetchWindows();
+
+  /// Chuyển sang quay riêng cửa sổ [id] và đối soát trạng thái thật từ máy chủ
+  Future<ScreenStatus> selectWindow(int id);
+
   /// Mở lại hộp thoại chọn nguồn màn hình (Linux) để chọn lại / thêm nhiều màn hình
   Future<ScreenStatus> reselectScreens();
 
@@ -43,6 +50,13 @@ abstract class ScreenRepository {
 
   /// Đối soát trạng thái màn hình trực tiếp từ REST (`GET /api/screen/status`)
   Future<ScreenStatus> fetchStatus();
+
+  /// Xin cấp phép dùng chuột trên máy chủ (`POST /api/screen/authorize-pointer`, chờ hộp thoại tối đa 60s)
+  Future<PointerAuthResult> authorizePointer({String reason = ''}) async =>
+      const PointerAuthResult(ok: true, policy: PointerPolicy.allow);
+
+  /// Luồng báo sự kiện chuột bị chặn theo chính sách trên máy chủ (`screen:input-blocked`)
+  Stream<PointerBlockedEvent> get inputBlockedStream => const Stream.empty();
 
   /// Địa chỉ trang xem cho app: giữ cổng server báo, nhưng lấy host từ địa chỉ server đang kết nối.
   String viewerUrl(String serverViewerUrl);

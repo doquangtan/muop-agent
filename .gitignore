@@ -33,6 +33,7 @@ target/
 
 # Bộ test PM mode cô lập: binary debug riêng và bytecode Python (thư mục tạm của harness nằm ở /tmp)
 server/target-pmtest/
+server/target-t7/
 server/scripts/pm_isolated/__pycache__/
 
 # Symbol & Map

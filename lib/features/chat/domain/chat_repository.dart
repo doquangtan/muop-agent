@@ -30,6 +30,17 @@ abstract class ChatRepository {
     String? clientMessageId,
   });
 
+  /// Tra cứu trạng thái gửi tin theo `clientMessageId` qua
+  /// `GET /api/chat/message-status?clientMessageId=...`.
+  ///
+  /// Trả về cùng kiểu [ChatSendResult] với `POST /api/chat/send`: `accepted`, `pending`,
+  /// `failed` hoặc `unknown`. Lỗi mạng/timeout luôn trả `unknown` để tránh gửi lặp.
+  Future<ChatSendResult> fetchMessageStatus({
+    required String address,
+    required String clientMessageId,
+    Duration timeout = const Duration(seconds: 10),
+  });
+
   Future<bool> stopRemoteChatTurn({
     required String address,
     required String conversationId,

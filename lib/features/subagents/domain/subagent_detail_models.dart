@@ -260,7 +260,10 @@ class SubagentDetail {
 
   /// Trạng thái tiếng Việt hiển thị trên pill.
   String get statusLabel {
-    if (isPlanned) return 'CHỜ DUYỆT';
+    if (isPlanned) {
+      return pmTaskStatusLabel('planned', planStatus: pmContext?.planStatus)
+          .toUpperCase();
+    }
     return status.label;
   }
 

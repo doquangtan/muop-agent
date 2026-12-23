@@ -6,6 +6,7 @@ pub mod claude_auth;
 pub mod codex;
 pub mod delegation;
 pub mod deletion;
+pub mod desktop;
 pub mod docker;
 pub mod files;
 pub mod fsmount;
@@ -39,6 +40,39 @@ use axum::{
     Router,
 };
 
+/// Giữ phản hồi của /api/ai-questions/answer. Câu trả lời là dữ liệu riêng
+/// của room, không gửi qua handler cũ đang phát cho toàn namespace.
+async fn answer_in_conversation(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    body: axum::body::Bytes,
+) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    use axum::{http::StatusCode, Json};
+    use serde_json::json;
+
+    let Ok(req) = serde_json::from_slice::<crate::models::AIQuestionResponse>(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "JSON không hợp lệ"})),
+        );
+    };
+    let answered = state.ai_questions.lock().ok().and_then(|mut map| {
+        map.iter_mut().find_map(|(cid, items)| {
+            let question = items.iter_mut().find(|q| q.id == req.question_id)?;
+            question.answer = Some(req.answer.clone());
+            question.answered_at = Some(chrono::Utc::now().to_rfc3339());
+            question.is_pending = false;
+            Some((cid.clone(), question.clone()))
+        })
+    });
+    if let Some((cid, question)) = answered {
+        state.emit_to_conversation(&cid, "ai-question:answered", json!(question));
+    }
+    (
+        StatusCode::OK,
+        Json(json!({"ok": true, "questionId": req.question_id, "answer": req.answer})),
+    )
+}
+
 /// Toàn bộ route REST của server (state được gắn ở main)
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -50,12 +84,22 @@ pub fn router() -> Router<AppState> {
             post(permissions::handle_request),
         )
         .route("/api/permissions/open", post(permissions::handle_open))
+        .nest("/api/desktop", desktop::router())
+        .route(
+            "/api/screen/authorize-pointer",
+            post(screen::handle_screen_authorize_pointer),
+        )
         .route("/api/screen/status", get(screen::handle_screen_status))
         .route("/api/screen/screens", get(screen::handle_screen_list))
+        .route("/api/screen/windows", get(screen::handle_screen_windows))
         .route("/api/screen/start", post(screen::handle_screen_start))
         .route("/api/screen/select", post(screen::handle_screen_select))
         .route("/api/screen/stop", post(screen::handle_screen_stop))
         .route("/api/screen/toggle", post(screen::handle_screen_toggle))
+        .route(
+            "/api/screen/displays",
+            get(screen::handle_screen_displays).post(screen::handle_screen_displays_set),
+        )
         .route(
             "/api/screen/enable-control",
             post(screen::handle_screen_enable_control),
@@ -95,6 +139,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/codex/auth/logout", post(codex::handle_codex_logout))
         .route("/api/session", get(sessions::handle_session_detail))
         .route("/api/session/detail", get(sessions::handle_session_detail))
+        .route(
+            "/api/conversation/sync",
+            get(crate::conversation_sync::handle_sync),
+        )
         .route("/api/session/steps", get(sessions::handle_session_steps))
         .route("/api/session/share", get(sessions::handle_session_share))
         .route("/ping", get(meta::handle_ping))
@@ -104,6 +152,7 @@ pub fn router() -> Router<AppState> {
         .route("/openapi.json", get(openapi::handle_openapi_json))
         .route("/api/swagger.json", get(openapi::handle_openapi_json))
         .route("/api/chat/send", post(chat::handle_chat_send))
+        .route("/api/chat/message-status", get(chat::handle_message_status))
         .route("/api/chat/handoff", post(chat::handle_chat_handoff))
         .route("/api/chat/stop", post(chat::handle_chat_stop))
         .route("/api/chat/permission", post(chat::handle_chat_permission))
@@ -448,10 +497,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/claude/pending", get(claude::handle_claude_pending))
         .route("/api/claude/respond", post(claude::handle_claude_respond))
         .route("/api/ai-questions", get(claude::handle_ai_questions))
-        .route(
-            "/api/ai-questions/answer",
-            post(claude::handle_ai_question_answer),
-        )
+        .route("/api/ai-questions/answer", post(answer_in_conversation))
         .route("/api/bridge/status", get(bridge::handle_status))
         .route("/api/bridge/peer", post(bridge::handle_set_peer))
         .route("/api/bridge/send", post(bridge::handle_send))

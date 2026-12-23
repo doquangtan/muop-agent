@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
@@ -466,8 +468,10 @@ void main() {
     await tester.pumpAndSettle();
 
     final fieldFinder = find.byKey(const Key('composer-text-field'));
+    final frameFinder = find.byKey(const Key('composer-field-frame'));
     expect(fieldFinder, findsOneWidget);
-    // Icon nằm trong ô nhập (quy ước giao diện chat), kể cả trên mobile
+    expect(frameFinder, findsOneWidget);
+    // Icon nằm trong khung ô nhập (quy ước giao diện chat), kể cả trên mobile
     for (final icon in [
       Icons.terminal_rounded,
       Icons.tune_rounded,
@@ -476,9 +480,9 @@ void main() {
       Icons.arrow_upward_rounded,
     ]) {
       expect(
-        find.descendant(of: fieldFinder, matching: find.byIcon(icon)),
+        find.descendant(of: frameFinder, matching: find.byIcon(icon)),
         findsOneWidget,
-        reason: '$icon phải nằm trong TextField',
+        reason: '$icon phải nằm trong khung ô nhập',
       );
     }
     // Ô chữ còn đủ chỗ để gõ (360pt, icon 28pt)
@@ -643,6 +647,202 @@ void main() {
       // Không nằm ngoài màn hình (mép phải 360pt)
       expect(tester.getTopRight(fiveHour).dx, lessThanOrEqualTo(360));
       expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'đang tải lịch sử cũ: khóa thao tác chat, mở lại ngay khi lỗi tải lịch sử kết thúc',
+    (tester) async {
+      tester.view.physicalSize = const Size(1200, 820);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final steps = [
+        for (int i = 10; i < 30; i++) ...[
+          _step(index: i * 2, type: 'USER_INPUT', content: 'Câu hỏi $i'),
+          _step(
+            index: i * 2 + 1,
+            type: 'PLANNER_RESPONSE',
+            content: 'Phản hồi dài cho lượt $i\nDòng thứ hai của lượt $i',
+          ),
+        ],
+      ];
+      final completer = Completer<bool?>();
+      final sent = <String>[];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildAppTheme(
+            seedColor: const Color(0xFF4C8DFF),
+            brightness: Brightness.dark,
+          ),
+          home: Scaffold(
+            body: ChatCanvasView(
+              session: _session(steps),
+              projects: const <ProjectWorkspace>[],
+              selectedProject: null,
+              availableAgents: const ['Coordinator'],
+              availableModels: const ['claude-cli:claude-haiku-5-5'],
+              quotaScope: 'claude',
+              quotaReports: const {},
+              selectedAgent: 'Coordinator',
+              selectedModel: 'claude-cli:claude-haiku-5-5',
+              isNewConversationMode: false,
+              isSending: false,
+              activeStream: null,
+              onSelectProject: (_) {},
+              onSelectAgent: (_) {},
+              onSelectModel: (_) {},
+              onStartNewConversation: () {},
+              onSendMessage: (text, _) => sent.add(text),
+              onStopTurn: () {},
+              onOpenFileBrowser: () {},
+              onOpenChangesTab: () {},
+              onInspectFileChange: (_, _) {},
+              onDownloadFile: (_) {},
+              onOpenDownloadedFile: (_) {},
+              onLoadOlderHistory: () => completer.future,
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 250));
+
+      // Cuộn lên đỉnh để kích hoạt tải lịch sử cũ từ server
+      for (int i = 0; i < 16; i++) {
+        await tester.dragFrom(const Offset(600, 200), const Offset(0, 450));
+        await tester.pump(const Duration(milliseconds: 80));
+        if (find.text('Đang tải lịch sử cũ…').evaluate().isNotEmpty) break;
+      }
+
+      // Trong lúc đang tải lịch sử cũ: khóa khung nhập + nút gửi nhưng không cản cuộn
+      expect(find.byKey(const Key('composer-blocked')), findsOneWidget);
+      expect(find.text('Đang tải lịch sử cũ…'), findsOneWidget);
+      expect(find.byKey(const Key('composer-blocked-spinner')), findsOneWidget);
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const Key('composer-text-field')))
+            .enabled,
+        isFalse,
+      );
+      expect(
+        tester
+            .widget<IconButton>(find.byKey(const Key('composer-send-button')))
+            .onPressed,
+        isNull,
+      );
+
+      // Lỗi tải lịch sử cũ (trả về null): chỉ kết thúc lần tải đó và mở lại chat
+      completer.complete(null);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(find.byKey(const Key('composer-blocked')), findsNothing);
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const Key('composer-text-field')))
+            .enabled,
+        isTrue,
+      );
+      expect(sent, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'đang đọc phía trên (>= 120px) khi có tin mới: giữ điểm đọc và hiện pill Có tin mới',
+    (tester) async {
+      tester.view.physicalSize = const Size(1200, 820);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      var steps = [
+        for (int i = 0; i < 16; i++) ...[
+          _step(index: i * 2, type: 'USER_INPUT', content: 'Câu hỏi $i'),
+          _step(
+            index: i * 2 + 1,
+            type: 'PLANNER_RESPONSE',
+            content: 'Phản hồi lượt $i\nNội dung chi tiết dòng 2 của lượt $i',
+          ),
+        ],
+      ];
+      late StateSetter outerSetState;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildAppTheme(
+            seedColor: const Color(0xFF4C8DFF),
+            brightness: Brightness.dark,
+          ),
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (context, setState) {
+                outerSetState = setState;
+                return ChatCanvasView(
+                  session: _session(steps),
+                  projects: const <ProjectWorkspace>[],
+                  selectedProject: null,
+                  availableAgents: const ['Coordinator'],
+                  availableModels: const ['claude-cli:claude-haiku-5-5'],
+                  quotaScope: 'claude',
+                  quotaReports: const {},
+                  selectedAgent: 'Coordinator',
+                  selectedModel: 'claude-cli:claude-haiku-5-5',
+                  isNewConversationMode: false,
+                  isSending: false,
+                  activeStream: null,
+                  onSelectProject: (_) {},
+                  onSelectAgent: (_) {},
+                  onSelectModel: (_) {},
+                  onStartNewConversation: () {},
+                  onSendMessage: (_, _) {},
+                  onStopTurn: () {},
+                  onOpenFileBrowser: () {},
+                  onOpenChangesTab: () {},
+                  onInspectFileChange: (_, _) {},
+                  onDownloadFile: (_) {},
+                  onOpenDownloadedFile: (_) {},
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Cuộn lên phía trên (> 120px) để đọc các lượt cũ hơn
+      await tester.dragFrom(const Offset(600, 260), const Offset(0, 500));
+      await tester.pumpAndSettle();
+
+      final scrollView = tester.widget<ListView>(find.byType(ListView));
+      final pixelsBefore = scrollView.controller!.position.pixels;
+      expect(pixelsBefore, greaterThanOrEqualTo(120));
+
+      // Tin mới đến ở cuối hội thoại
+      outerSetState(() {
+        steps = [
+          ...steps,
+          _step(index: 32, type: 'USER_INPUT', content: 'Câu hỏi mới nhất'),
+          _step(
+            index: 33,
+            type: 'PLANNER_RESPONSE',
+            content: 'Phản hồi mới nhất vừa đến',
+          ),
+        ];
+      });
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      // Không tự kéo xuống đáy (vẫn giữ >= 120px) và hiện pill "Có tin mới"
+      expect(scrollView.controller!.position.pixels, greaterThanOrEqualTo(120));
+      final pill = find.byKey(const Key('chat-new-messages-pill'));
+      expect(pill, findsOneWidget);
+      expect(find.text('Có tin mới'), findsOneWidget);
+
+      // Bấm pill "Có tin mới" để cuộn xuống đáy và ẩn pill
+      await tester.tap(pill);
+      await tester.pumpAndSettle();
+      expect(scrollView.controller!.position.pixels, lessThan(1.0));
+      expect(find.byKey(const Key('chat-new-messages-pill')), findsNothing);
     },
   );
 }

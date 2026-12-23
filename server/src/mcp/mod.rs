@@ -6,6 +6,7 @@
 //!
 //! Lưu ý: chế độ này không được ghi gì ra stdout ngoài khung JSON-RPC, nên không khởi tạo tracing.
 
+mod desktop;
 pub mod install;
 
 use std::io::{BufRead, Write};
@@ -98,23 +99,33 @@ impl ToolBackend for RestBackend {
                     .get("screenIndex")
                     .and_then(Value::as_u64)
                     .map(|n| n as usize);
+                let window_id = args.get("windowId").and_then(Value::as_u64);
                 self.http
                     .post(format!("{}/api/screen/start", self.base))
                     .json(&json!({
                         "withControl": with_control,
                         "reselect": reselect,
                         "screenIndex": screen_index,
+                        "windowId": window_id,
                     }))
                     .send()
             }
+            "screen_windows" => self
+                .http
+                .get(format!("{}/api/screen/windows", self.base))
+                .send(),
             "screen_select" => {
-                let index = args
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| "Thiếu tham số số nguyên 'index'".to_string())?;
+                let index = args.get("index").and_then(Value::as_u64);
+                let window_id = args.get("windowId").and_then(Value::as_u64);
+                if index.is_none() && window_id.is_none() {
+                    return Err(
+                        "Cần 'index' (màn hình) hoặc 'windowId' (cửa sổ từ screen_windows)"
+                            .to_string(),
+                    );
+                }
                 self.http
                     .post(format!("{}/api/screen/select", self.base))
-                    .json(&json!({ "index": index }))
+                    .json(&json!({ "index": index, "windowId": window_id }))
                     .send()
             }
             "screen_stop" => self
@@ -186,6 +197,7 @@ impl ToolBackend for RestBackend {
                 let body = build_click_payload(args)?;
                 self.http
                     .post(format!("{}/api/screen/input", self.base))
+                    .timeout(Duration::from_secs(65))
                     .json(&body)
                     .send()
             }
@@ -193,6 +205,7 @@ impl ToolBackend for RestBackend {
                 let body = build_move_payload(args)?;
                 self.http
                     .post(format!("{}/api/screen/input", self.base))
+                    .timeout(Duration::from_secs(65))
                     .json(&body)
                     .send()
             }
@@ -200,6 +213,7 @@ impl ToolBackend for RestBackend {
                 let body = build_scroll_payload(args)?;
                 self.http
                     .post(format!("{}/api/screen/input", self.base))
+                    .timeout(Duration::from_secs(65))
                     .json(&body)
                     .send()
             }
@@ -221,6 +235,7 @@ impl ToolBackend for RestBackend {
                 let body = build_raw_input_payload(args)?;
                 self.http
                     .post(format!("{}/api/screen/input", self.base))
+                    .timeout(Duration::from_secs(65))
                     .json(&body)
                     .send()
             }
@@ -331,6 +346,7 @@ impl ToolBackend for RestBackend {
                 .post(format!("{}/api/delegation/plan/verify-report", self.base))
                 .json(args)
                 .send(),
+            name if desktop::is_desktop_tool(name) => return self.call_desktop(name, args),
             other => return Err(format!("Không có tool {other}")),
         }
         .map_err(|e| format!("Không gọi được muop-agent trên máy này: {e}"))?;
@@ -375,6 +391,24 @@ fn arg_button(args: &Value) -> Result<&'static str, String> {
     }
 }
 
+/// Lý do dùng chuột (không bắt buộc): chuỗi đã cắt khoảng trắng, tối đa 500 ký tự, để máy chủ ghi sổ.
+fn with_reason(mut payload: Value, args: &Value) -> Value {
+    let reason: String = args
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .chars()
+        .take(500)
+        .collect();
+    if !reason.is_empty() {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("reason".to_string(), json!(reason));
+        }
+    }
+    payload
+}
+
 fn req_f64(args: &Value, key: &str) -> Result<f64, String> {
     args.get(key)
         .and_then(Value::as_f64)
@@ -400,11 +434,16 @@ pub fn build_click_payload(args: &Value) -> Result<Value, String> {
         events
             .push(json!({ "type": "mouse_up", "button": button, "x": x, "y": y, "delayMs": gap }));
     }
-    Ok(json!({
-        "autoEnableControl": arg_auto_control(args),
-        "unit": unit,
-        "events": events,
-    }))
+    let ax_only = args.get("axOnly").and_then(Value::as_bool).unwrap_or(false);
+    Ok(with_reason(
+        json!({
+            "autoEnableControl": arg_auto_control(args),
+            "unit": unit,
+            "events": events,
+            "axOnly": ax_only,
+        }),
+        args,
+    ))
 }
 
 pub fn build_move_payload(args: &Value) -> Result<Value, String> {
@@ -440,11 +479,14 @@ pub fn build_move_payload(args: &Value) -> Result<Value, String> {
         (None, None) => vec![json!({ "type": "move", "x": x, "y": y })],
         _ => return Err("Phải truyền cả fromX và fromY khi kéo chuột".to_string()),
     };
-    Ok(json!({
-        "autoEnableControl": arg_auto_control(args),
-        "unit": unit,
-        "events": events,
-    }))
+    Ok(with_reason(
+        json!({
+            "autoEnableControl": arg_auto_control(args),
+            "unit": unit,
+            "events": events,
+        }),
+        args,
+    ))
 }
 
 pub fn build_scroll_payload(args: &Value) -> Result<Value, String> {
@@ -472,11 +514,14 @@ pub fn build_scroll_payload(args: &Value) -> Result<Value, String> {
         }
     }
     events.push(json!({ "type": "scroll", "dx": dx, "dy": dy }));
-    Ok(json!({
-        "autoEnableControl": arg_auto_control(args),
-        "unit": unit,
-        "events": events,
-    }))
+    Ok(with_reason(
+        json!({
+            "autoEnableControl": arg_auto_control(args),
+            "unit": unit,
+            "events": events,
+        }),
+        args,
+    ))
 }
 
 pub fn build_type_payload(args: &Value) -> Result<Value, String> {
@@ -551,11 +596,37 @@ pub fn build_raw_input_payload(args: &Value) -> Result<Value, String> {
         .and_then(Value::as_array)
         .filter(|a| !a.is_empty())
         .ok_or_else(|| "Thiếu hoặc rỗng mảng 'events'".to_string())?;
-    Ok(json!({
-        "autoEnableControl": arg_auto_control(args),
-        "unit": arg_unit(args)?,
-        "events": events,
-    }))
+    Ok(with_reason(
+        json!({
+            "autoEnableControl": arg_auto_control(args),
+            "unit": arg_unit(args)?,
+            "events": events,
+        }),
+        args,
+    ))
+}
+
+/// Hướng dẫn gửi cho model khi khởi tạo MCP: ưu tiên thao tác KHÔNG chiếm chuột của người dùng.
+/// Đoạn riêng cho macOS được ghép theo nền tảng đang chạy.
+fn mcp_instructions() -> String {
+    let mut text = String::from(
+        "Điều khiển máy chủ muop-agent. Khi cần thao tác trên giao diện, thử theo thứ tự này:\n\
+         1. desk_apps → desk_tree / desk_find → desk_act / desk_text: đọc và bấm nút qua trợ năng, KHÔNG chiếm con trỏ. Đây là cách ưu tiên.\n\
+         2. screen_type / screen_key: chỉ gửi phím, KHÔNG chiếm con trỏ. Phím đi vào app đang focus nên phải xác nhận đúng app trước.\n\
+         3. screen_click / screen_move / screen_scroll / screen_input: phương án cuối, chiếm con trỏ của người dùng. Luôn điền reason.\n\
+         Chỉ xem màn hình: screen_capture (không điều khiển). Để chỉ quay một cửa sổ: screen_windows rồi screen_select {windowId}.\n\
+         Mở một cuộc trò chuyện, nút hay mục danh sách: desk_find (role + name) rồi desk_act press. KHÔNG dùng screen_click cho việc này khi desk_act press làm được; báo người dùng nếu không làm được.\n\
+         Cuộn nội dung: desk_find role=AXScrollBar rồi desk_act increment/decrement (macOS), không chiếm chuột.\n\
+         Đọc cây: maxNodes 30–80 mỗi bước; nếu desk_tree báo quá dài thì thu hẹp window/ref thay vì tăng maxNodes.\n\
+         App Electron (Zalo, Chrome, Slack...) thường không đưa nội dung vào cây trợ năng: nếu desk_find không thấy chữ cần đọc thì dùng screen_capture.",
+    );
+    if cfg!(target_os = "macos") {
+        text.push_str(
+            "\nTrên macOS: một lần click trái vào nút có AXPress được bấm qua trợ năng, không đưa con trỏ tới đó. \
+             desk_notify, desk_dialog và desk_media không có trên macOS.",
+        );
+    }
+    text
 }
 
 /// Định nghĩa tool gửi cho client qua `tools/list`
@@ -618,22 +689,37 @@ pub fn tool_definitions() -> Value {
                     "screenIndex": {
                         "type": "integer",
                         "description": "Chỉ số màn hình muốn stream ngay khi bật (0, 1, ...)."
+                    },
+                    "windowId": {
+                        "type": "integer",
+                        "description": "Quay riêng một cửa sổ (id từ screen_windows) thay vì cả màn hình."
                     }
                 }
             }
         },
         {
+            "name": "screen_windows",
+            "description": "Liệt kê cửa sổ app có thể quay riêng (id, tiêu đề, app, kích thước). Linux cần tiện ích GNOME muop-windows@muop.vn; macOS cần quyền Ghi màn hình. Dùng id với screen_select/screen_start (windowId) để chỉ thấy đúng cửa sổ đó, kể cả khi bị che.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
             "name": "screen_select",
-            "description": "Chuyển màn hình đang stream và điều khiển sang chỉ số index (0, 1, ...) trong danh sách screens từ screen_status.",
+            "description": "Chuyển nguồn đang stream và điều khiển: màn hình theo index (0, 1, ...) trong screens của screen_status, hoặc riêng một cửa sổ theo windowId từ screen_windows. Chọn index để quay lại toàn màn hình.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "index": {
                         "type": "integer",
                         "description": "Chỉ số màn hình cần chuyển tới (0-based)."
+                    },
+                    "windowId": {
+                        "type": "integer",
+                        "description": "Id cửa sổ cần quay riêng (từ screen_windows)."
                     }
-                },
-                "required": ["index"]
+                }
             }
         },
         {
@@ -659,7 +745,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "screen_click",
-            "description": "Di chuyển chuột và click trên chính máy hiện tại (không bị chặn loopback như trên app). Hỗ trợ tọa độ chuẩn hóa [0.0..1.0] hoặc pixel theo kích thước từ screen_capture.",
+            "description": "Di chuyển chuột và click trên chính máy hiện tại (không bị chặn loopback như trên app). Hỗ trợ tọa độ chuẩn hóa [0.0..1.0] hoặc pixel theo kích thước từ screen_capture. CHỈ dùng khi desk_find/desk_act không làm được; lệnh này chiếm con trỏ chuột của người dùng. Đây là PHƯƠNG ÁN CUỐI, sau desk_* và screen_type/screen_key.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -668,14 +754,16 @@ pub fn tool_definitions() -> Value {
                     "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Nút chuột (mặc định left)." },
                     "clicks": { "type": "integer", "description": "Số lần bấm: 1=click, 2=double-click (mặc định 1)." },
                     "unit": { "type": "string", "enum": ["normalized", "pixel"], "description": "Hệ tọa độ (mặc định normalized)." },
-                    "autoEnableControl": { "type": "boolean", "description": "Tự bật quyền điều khiển nếu chưa bật (mặc định true)." }
+                    "reason": { "type": "string", "description": "Nên điền: vì sao không dùng được desk_* (ví dụ: ứng dụng không hỗ trợ AT-SPI, nút canvas không có ref). Máy chủ ghi lại để kiểm tra." },
+                    "autoEnableControl": { "type": "boolean", "description": "Tự bật quyền điều khiển nếu chưa bật (mặc định true)." },
+                    "axOnly": { "type": "boolean", "description": "true (khuyến nghị để mở chat/nút trên macOS): chỉ bấm qua trợ năng tại điểm đó, KHÔNG đưa con trỏ thật tới. Nếu không có nút bấm được thì báo lỗi, không chiếm chuột. Chỉ áp dụng cho một click trái." }
                 },
                 "required": ["x", "y"]
             }
         },
         {
             "name": "screen_move",
-            "description": "Di chuyển con trỏ chuột tới (x, y), hoặc kéo-thả (drag) từ (fromX, fromY) tới (x, y) trên chính máy hiện tại.",
+            "description": "Di chuyển con trỏ chuột tới (x, y), hoặc kéo-thả (drag) từ (fromX, fromY) tới (x, y) trên chính máy hiện tại. CHỈ dùng khi desk_find/desk_act không làm được; lệnh này chiếm con trỏ chuột của người dùng. Đây là PHƯƠNG ÁN CUỐI, sau desk_* và screen_type/screen_key.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -685,6 +773,7 @@ pub fn tool_definitions() -> Value {
                     "fromY": { "type": "number", "description": "Tọa độ Y bắt đầu kéo (tuỳ chọn, truyền cùng fromX)." },
                     "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Nút chuột giữ khi kéo (mặc định left)." },
                     "unit": { "type": "string", "enum": ["normalized", "pixel"] },
+                    "reason": { "type": "string", "description": "Nên điền: vì sao không dùng được desk_* (ví dụ: ứng dụng không hỗ trợ AT-SPI, nút canvas không có ref). Máy chủ ghi lại để kiểm tra." },
                     "autoEnableControl": { "type": "boolean" }
                 },
                 "required": ["x", "y"]
@@ -692,7 +781,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "screen_scroll",
-            "description": "Cuộn chuột trên chính máy hiện tại (dy > 0 cuộn xuống, dy < 0 cuộn lên; dx > 0 cuộn phải).",
+            "description": "Cuộn chuột trên chính máy hiện tại (dy > 0 cuộn xuống, dy < 0 cuộn lên; dx > 0 cuộn phải). CHỈ dùng khi desk_find/desk_act không làm được; lệnh này chiếm con trỏ chuột của người dùng. Đây là PHƯƠNG ÁN CUỐI, sau desk_* và screen_type/screen_key.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -701,6 +790,7 @@ pub fn tool_definitions() -> Value {
                     "x": { "type": "number", "description": "Tọa độ X đưa chuột tới trước khi cuộn (tuỳ chọn)." },
                     "y": { "type": "number", "description": "Tọa độ Y đưa chuột tới trước khi cuộn (tuỳ chọn)." },
                     "unit": { "type": "string", "enum": ["normalized", "pixel"] },
+                    "reason": { "type": "string", "description": "Nên điền: vì sao không dùng được desk_* (ví dụ: ứng dụng không hỗ trợ AT-SPI, nút canvas không có ref). Máy chủ ghi lại để kiểm tra." },
                     "autoEnableControl": { "type": "boolean" }
                 }
             }
@@ -736,7 +826,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "screen_input",
-            "description": "Gửi hàng loạt sự kiện điều khiển thô (move, mouse_down, mouse_up, scroll, key_down, key_up, text, release_all) kèm delayMs tuỳ chọn giữa các bước trên chính máy hiện tại.",
+            "description": "Gửi hàng loạt sự kiện điều khiển thô (move, mouse_down, mouse_up, scroll, key_down, key_up, text, release_all) kèm delayMs tuỳ chọn giữa các bước trên chính máy hiện tại. CHỈ dùng khi desk_find/desk_act không làm được; lệnh này chiếm con trỏ chuột của người dùng. Đây là PHƯƠNG ÁN CUỐI, sau desk_* và screen_type/screen_key.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -746,6 +836,7 @@ pub fn tool_definitions() -> Value {
                         "description": "Danh sách sự kiện RemoteInputEvent, mỗi phần tử có thể kèm delayMs."
                     },
                     "unit": { "type": "string", "enum": ["normalized", "pixel"] },
+                    "reason": { "type": "string", "description": "Nên điền: vì sao không dùng được desk_* (ví dụ: ứng dụng không hỗ trợ AT-SPI, nút canvas không có ref). Máy chủ ghi lại để kiểm tra." },
                     "autoEnableControl": { "type": "boolean" }
                 },
                 "required": ["events"]
@@ -755,6 +846,8 @@ pub fn tool_definitions() -> Value {
         Value::Array(v) => v,
         _ => Vec::new(),
     };
+    let mut desk_tools = desktop::tool_definitions();
+    tools.append(&mut desk_tools);
     let mut delegation_tools = match json!([
         {
             "name": "delegate_list_models",
@@ -1082,7 +1175,8 @@ pub fn handle_message(msg: &Value, backend: &dyn ToolBackend) -> Option<Value> {
                 json!({
                     "protocolVersion": client_version,
                     "capabilities": { "tools": {} },
-                    "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") }
+                    "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
+                    "instructions": mcp_instructions()
                 }),
             )
         }
@@ -1174,6 +1268,70 @@ mod tests {
     }
 
     #[test]
+    fn screen_click_payload_carries_ax_only_flag() {
+        let on = build_click_payload(&json!({"x": 250, "y": 296, "unit": "pixel", "axOnly": true}))
+            .unwrap();
+        assert_eq!(on["axOnly"], true);
+        let off = build_click_payload(&json!({"x": 250, "y": 296, "unit": "pixel"})).unwrap();
+        assert_eq!(off["axOnly"], false);
+        let schema = tool_by_name("screen_click");
+        assert_eq!(
+            schema["inputSchema"]["properties"]["axOnly"]["type"],
+            "boolean"
+        );
+    }
+
+    #[test]
+    fn desk_tools_are_filtered_per_platform() {
+        use crate::mcp::desktop::{tool_available, tool_definitions_for};
+        let names = |macos: bool| -> Vec<String> {
+            tool_definitions_for(macos)
+                .iter()
+                .filter_map(|t| t["name"].as_str().map(str::to_string))
+                .collect()
+        };
+        let linux = names(false);
+        let mac = names(true);
+        for name in ["desk_notify", "desk_dialog", "desk_media"] {
+            assert!(linux.iter().any(|n| n == name), "Linux thiếu {name}");
+            assert!(
+                !mac.iter().any(|n| n == name),
+                "macOS không được đăng ký {name}"
+            );
+            assert!(!tool_available(name, true));
+            assert!(tool_available(name, false));
+        }
+        for name in [
+            "desk_status",
+            "desk_apps",
+            "desk_tree",
+            "desk_find",
+            "desk_act",
+            "desk_text",
+            "desk_launch",
+            "desk_open",
+        ] {
+            assert!(mac.iter().any(|n| n == name), "macOS thiếu {name}");
+        }
+        assert_eq!(linux.iter().filter(|n| n.starts_with("desk_")).count(), 11);
+        assert_eq!(mac.iter().filter(|n| n.starts_with("desk_")).count(), 8);
+    }
+
+    #[test]
+    fn initialize_sends_non_mouse_first_instructions() {
+        let b = fake();
+        let r = handle_message(
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            &b,
+        )
+        .unwrap();
+        let text = r["result"]["instructions"].as_str().unwrap_or_default();
+        assert!(text.contains("desk_apps"));
+        assert!(text.contains("KHÔNG chiếm con trỏ"));
+        assert!(text.find("desk_apps") < text.find("screen_click"));
+    }
+
+    #[test]
     fn tools_list_exposes_verify_and_screen_tools() {
         let b = fake();
         let r = handle_message(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}), &b).unwrap();
@@ -1191,6 +1349,7 @@ mod tests {
                 "verify_cancel",
                 "screen_status",
                 "screen_start",
+                "screen_windows",
                 "screen_select",
                 "screen_stop",
                 "screen_capture",
@@ -1200,6 +1359,17 @@ mod tests {
                 "screen_type",
                 "screen_key",
                 "screen_input",
+                "desk_status",
+                "desk_apps",
+                "desk_tree",
+                "desk_find",
+                "desk_act",
+                "desk_text",
+                "desk_launch",
+                "desk_open",
+                "desk_notify",
+                "desk_dialog",
+                "desk_media",
                 "delegate_list_models",
                 "delegate_start",
                 "delegate_status",
@@ -1374,6 +1544,7 @@ mod tests {
                 "mcp__muop-agent__verify_cancel",
                 "mcp__muop-agent__screen_status",
                 "mcp__muop-agent__screen_start",
+                "mcp__muop-agent__screen_windows",
                 "mcp__muop-agent__screen_select",
                 "mcp__muop-agent__screen_stop",
                 "mcp__muop-agent__screen_capture",
@@ -1383,6 +1554,17 @@ mod tests {
                 "mcp__muop-agent__screen_type",
                 "mcp__muop-agent__screen_key",
                 "mcp__muop-agent__screen_input",
+                "mcp__muop-agent__desk_status",
+                "mcp__muop-agent__desk_apps",
+                "mcp__muop-agent__desk_tree",
+                "mcp__muop-agent__desk_find",
+                "mcp__muop-agent__desk_act",
+                "mcp__muop-agent__desk_text",
+                "mcp__muop-agent__desk_launch",
+                "mcp__muop-agent__desk_open",
+                "mcp__muop-agent__desk_notify",
+                "mcp__muop-agent__desk_dialog",
+                "mcp__muop-agent__desk_media",
                 "mcp__muop-agent__delegate_list_models",
                 "mcp__muop-agent__delegate_start",
                 "mcp__muop-agent__delegate_status",
@@ -1466,6 +1648,402 @@ mod tests {
         assert_eq!(content[0]["mimeType"], "image/jpeg");
         assert_eq!(content[1]["type"], "text");
         assert!(!content[1]["text"].as_str().unwrap().contains("_mcpImage"));
+    }
+
+    fn tool_by_name(name: &str) -> Value {
+        tool_definitions()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("thiếu tool {name}"))
+    }
+
+    #[test]
+    fn desk_tools_have_valid_schemas_and_priority_descriptions() {
+        let required: [(&str, &[&str]); 11] = [
+            ("desk_status", &[]),
+            ("desk_apps", &[]),
+            ("desk_tree", &[]),
+            ("desk_find", &[]),
+            ("desk_act", &["ref", "action"]),
+            ("desk_text", &["ref", "op"]),
+            ("desk_launch", &["app"]),
+            ("desk_open", &["target"]),
+            ("desk_notify", &["title"]),
+            ("desk_dialog", &["text"]),
+            ("desk_media", &["op"]),
+        ];
+        for (name, req) in required {
+            let tool = tool_by_name(name);
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["type"], "object", "{name}");
+            let props = schema["properties"].as_object().unwrap();
+            let got: Vec<&str> = schema["required"]
+                .as_array()
+                .map(|a| a.iter().map(|v| v.as_str().unwrap()).collect())
+                .unwrap_or_default();
+            assert_eq!(got, req, "{name}");
+            assert!(req.iter().all(|k| props.contains_key(*k)), "{name}");
+            let desc = tool["description"].as_str().unwrap();
+            assert!(desc.contains("Ưu tiên desk_*"), "{name}: {desc}");
+            assert!(desc.contains("desk_"), "{name}");
+        }
+        let find = tool_by_name("desk_find")["description"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(find.contains("desk_apps → desk_tree/desk_find → desk_act/desk_text"));
+        assert!(find.contains("enableA11y=true"));
+        assert_eq!(
+            tool_by_name("desk_tree")["inputSchema"]["properties"]["maxDepth"]["maximum"],
+            8
+        );
+        assert_eq!(
+            tool_by_name("desk_tree")["inputSchema"]["properties"]["maxNodes"]["maximum"],
+            150
+        );
+        assert_eq!(
+            tool_by_name("desk_apps")["inputSchema"]["properties"]["onlyWithWindows"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            tool_by_name("desk_notify")["inputSchema"]["properties"]["urgency"]["enum"],
+            json!(["low", "normal", "critical"])
+        );
+        let dialog_props = &tool_by_name("desk_dialog")["inputSchema"]["properties"];
+        assert_eq!(
+            dialog_props["kind"]["enum"],
+            json!(["info", "question", "entry", "list"])
+        );
+        assert_eq!(dialog_props["default"]["type"], "string");
+        assert_eq!(dialog_props["options"]["type"], "array");
+        assert_eq!(dialog_props["options"]["items"]["type"], "string");
+        assert_eq!(dialog_props["timeoutSecs"]["maximum"], 120);
+        assert_eq!(
+            tool_by_name("desk_media")["inputSchema"]["properties"]["op"]["enum"],
+            json!(["list", "status", "play", "pause", "toggle", "next", "previous"])
+        );
+    }
+
+    #[test]
+    fn mouse_tools_are_last_resort_and_accept_reason() {
+        for name in [
+            "screen_click",
+            "screen_move",
+            "screen_scroll",
+            "screen_input",
+        ] {
+            let tool = tool_by_name(name);
+            let desc = tool["description"].as_str().unwrap();
+            assert!(desc.contains("PHƯƠNG ÁN CUỐI"), "{name}");
+            assert!(
+                desc.contains("CHỈ dùng khi desk_find/desk_act không làm được; lệnh này chiếm con trỏ chuột của người dùng"),
+                "{name}"
+            );
+            assert_eq!(
+                tool["inputSchema"]["properties"]["reason"]["type"], "string",
+                "{name}"
+            );
+            let req = tool["inputSchema"]["required"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                !req.iter().any(|v| v == "reason"),
+                "{name}: reason không bắt buộc"
+            );
+        }
+    }
+
+    #[test]
+    fn mouse_payloads_carry_reason_only_when_given() {
+        let with = |args: Value| {
+            [
+                build_click_payload(&args).unwrap(),
+                build_move_payload(&args).unwrap(),
+                build_scroll_payload(&args).unwrap(),
+                build_raw_input_payload(&args).unwrap(),
+            ]
+        };
+        let base = json!({ "x": 0.5, "y": 0.5, "events": [{ "type": "move", "x": 1, "y": 1 }] });
+        for p in with(base.clone()) {
+            assert!(p.get("reason").is_none());
+        }
+        let mut given = base.clone();
+        given["reason"] = json!("  Canvas không có AT-SPI  ");
+        for p in with(given) {
+            assert_eq!(p["reason"], "Canvas không có AT-SPI");
+        }
+        let mut blank = base.clone();
+        blank["reason"] = json!("   ");
+        for p in with(blank) {
+            assert!(p.get("reason").is_none());
+        }
+        let mut long = base;
+        long["reason"] = json!("a".repeat(900));
+        assert_eq!(
+            build_click_payload(&long).unwrap()["reason"]
+                .as_str()
+                .unwrap()
+                .len(),
+            500
+        );
+    }
+
+    #[test]
+    fn desk_payload_builders_reject_bad_input() {
+        use super::desktop::{build_apps_only_with_windows, build_payload};
+        assert_eq!(build_apps_only_with_windows(&json!({})), Ok(false));
+        assert_eq!(
+            build_apps_only_with_windows(&json!({ "onlyWithWindows": true })),
+            Ok(true)
+        );
+        assert!(build_apps_only_with_windows(&json!({ "onlyWithWindows": "yes" })).is_err());
+
+        let bad: [(&str, Value); 29] = [
+            ("desk_tree", json!({ "maxDepth": 9 })),
+            ("desk_tree", json!({ "maxDepth": -1 })),
+            ("desk_tree", json!({ "maxNodes": 601 })),
+            ("desk_tree", json!({ "maxNodes": 0 })),
+            ("desk_tree", json!({ "interactiveOnly": "yes" })),
+            ("desk_tree", json!("chuỗi")),
+            ("desk_find", json!({})),
+            ("desk_find", json!({ "role": "button", "limit": 101 })),
+            ("desk_find", json!({ "name": "   " })),
+            ("desk_act", json!({ "action": "click" })),
+            ("desk_act", json!({ "ref": "n1" })),
+            ("desk_act", json!({ "ref": 5, "action": "click" })),
+            ("desk_text", json!({ "ref": "n1", "op": "other" })),
+            ("desk_text", json!({ "ref": "n1", "op": "set" })),
+            (
+                "desk_text",
+                json!({ "ref": "n1", "op": "set", "text": "x", "position": 2 }),
+            ),
+            (
+                "desk_text",
+                json!({ "ref": "n1", "op": "get", "position": -1 }),
+            ),
+            ("desk_launch", json!({})),
+            ("desk_launch", json!({ "app": "x", "args": [1] })),
+            ("desk_open", json!({ "target": "" })),
+            ("desk_open", json!({ "uri": "/tmp/a.txt" })),
+            ("desk_notify", json!({ "body": "thiếu tiêu đề" })),
+            ("desk_notify", json!({ "title": "X", "urgency": "high" })),
+            ("desk_dialog", json!({ "message": "?" })),
+            ("desk_dialog", json!({ "text": "?", "timeoutSecs": 121 })),
+            ("desk_dialog", json!({ "text": "?", "kind": "confirm" })),
+            ("desk_dialog", json!({ "text": "?", "kind": "list" })),
+            (
+                "desk_dialog",
+                json!({ "text": "?", "kind": "list", "options": [] }),
+            ),
+            ("desk_media", json!({ "op": "stop" })),
+            ("desk_media", json!({ "action": "status" })),
+        ];
+        for (tool, args) in bad {
+            let err = build_payload(tool, &args).unwrap_err();
+            assert!(!err.is_empty(), "{tool} {args}");
+        }
+        let good: [(&str, Value); 13] = [
+            (
+                "desk_tree",
+                json!({ "app": "gedit", "maxDepth": 8, "maxNodes": 150 }),
+            ),
+            ("desk_find", json!({ "nameContains": "Lưu", "limit": 100 })),
+            (
+                "desk_act",
+                json!({ "ref": "n1", "action": "click", "value": 3 }),
+            ),
+            (
+                "desk_text",
+                json!({ "ref": "n1", "op": "get", "position": 20000 }),
+            ),
+            (
+                "desk_text",
+                json!({ "ref": "n1", "op": "insert", "text": "xin chào", "position": 4 }),
+            ),
+            (
+                "desk_launch",
+                json!({ "app": "firefox", "args": ["https://example.com"] }),
+            ),
+            ("desk_open", json!({ "target": "/tmp/a.txt" })),
+            (
+                "desk_notify",
+                json!({ "title": "Xong", "body": "Hoàn tất", "urgency": "low" }),
+            ),
+            (
+                "desk_dialog",
+                json!({ "text": "Tiếp tục?", "timeoutSecs": 120 }),
+            ),
+            (
+                "desk_dialog",
+                json!({ "kind": "entry", "title": "Tên", "text": "Nhập tên", "default": "Mướp" }),
+            ),
+            (
+                "desk_dialog",
+                json!({ "kind": "list", "text": "Chọn một mục", "options": ["A", "B"] }),
+            ),
+            ("desk_media", json!({ "op": "list" })),
+            ("desk_media", json!({ "op": "status", "player": "spotify" })),
+        ];
+        for (tool, args) in good {
+            assert_eq!(build_payload(tool, &args).unwrap(), args, "{tool}");
+        }
+    }
+
+    #[test]
+    fn only_desk_dialog_uses_a_long_http_timeout() {
+        use super::desktop::{http_timeout, TOOL_NAMES};
+        for name in TOOL_NAMES {
+            match name {
+                "desk_dialog" => {
+                    let t = http_timeout(name).unwrap();
+                    assert!(t >= Duration::from_secs(125));
+                    assert!(t > HTTP_TIMEOUT);
+                }
+                _ => assert_eq!(http_timeout(name), None, "{name}"),
+            }
+        }
+        assert_eq!(http_timeout("screen_click"), None);
+    }
+
+    #[tokio::test]
+    async fn desk_mcp_backend_maps_calls_to_the_rest_contract() {
+        use axum::{body::to_bytes, extract::Request, Json, Router};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = Router::new().fallback(|req: Request| async move {
+            let (parts, body) = req.into_parts();
+            let bytes = to_bytes(body, 64 * 1024).await.unwrap();
+            let body = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+            Json(json!({
+                "ok": true, "method": parts.method.as_str(), "path": parts.uri.path(),
+                "query": parts.uri.query(), "body": body,
+            }))
+        });
+        let _server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        tokio::task::spawn_blocking(move || {
+            let backend = RestBackend {
+                base,
+                ..RestBackend::new()
+            };
+            let status = backend.call("desk_status", &json!({})).unwrap();
+            assert_eq!(
+                (status["method"].as_str(), status["path"].as_str()),
+                (Some("GET"), Some("/api/desktop/status"))
+            );
+            assert!(status.get("a11yEnable").is_none());
+            let enabled = backend
+                .call("desk_status", &json!({ "enableA11y": true }))
+                .unwrap();
+            assert_eq!(enabled["path"], "/api/desktop/status");
+            assert_eq!(enabled["a11yEnable"]["path"], "/api/desktop/a11y/enable");
+            assert_eq!(enabled["a11yEnable"]["method"], "POST");
+            let apps = backend.call("desk_apps", &json!({})).unwrap();
+            assert_eq!(
+                (
+                    apps["method"].as_str(),
+                    apps["path"].as_str(),
+                    apps["query"].as_str(),
+                ),
+                (Some("GET"), Some("/api/desktop/apps"), None)
+            );
+            let apps_filtered = backend
+                .call("desk_apps", &json!({ "onlyWithWindows": true }))
+                .unwrap();
+            assert_eq!(
+                (
+                    apps_filtered["method"].as_str(),
+                    apps_filtered["path"].as_str(),
+                    apps_filtered["query"].as_str(),
+                ),
+                (
+                    Some("GET"),
+                    Some("/api/desktop/apps"),
+                    Some("onlyWithWindows=true")
+                )
+            );
+            for (tool, path, args) in [
+                (
+                    "desk_tree",
+                    "/api/desktop/tree",
+                    json!({ "app": "gedit", "maxDepth": 3 }),
+                ),
+                (
+                    "desk_find",
+                    "/api/desktop/find",
+                    json!({ "role": "button" }),
+                ),
+                (
+                    "desk_act",
+                    "/api/desktop/act",
+                    json!({ "ref": "n", "action": "click" }),
+                ),
+                (
+                    "desk_text",
+                    "/api/desktop/text",
+                    json!({ "ref": "n", "op": "get" }),
+                ),
+                (
+                    "desk_launch",
+                    "/api/desktop/launch",
+                    json!({ "app": "gedit" }),
+                ),
+                (
+                    "desk_open",
+                    "/api/desktop/open",
+                    json!({ "target": "/tmp" }),
+                ),
+                (
+                    "desk_notify",
+                    "/api/desktop/notify",
+                    json!({ "title": "t", "urgency": "normal" }),
+                ),
+                (
+                    "desk_dialog",
+                    "/api/desktop/dialog",
+                    json!({ "kind": "question", "text": "m" }),
+                ),
+                (
+                    "desk_media",
+                    "/api/desktop/media",
+                    json!({ "op": "next" }),
+                ),
+            ] {
+                let r = backend.call(tool, &args).unwrap();
+                assert_eq!(r["method"], "POST", "{tool}");
+                assert_eq!(r["path"], path, "{tool}");
+                assert_eq!(r["body"], args, "{tool}");
+            }
+            assert!(backend.call("desk_act", &json!({ "ref": "n" })).is_err());
+            for (tool, args) in [
+                (
+                    "screen_click",
+                    json!({ "x": 0.1, "y": 0.2, "reason": "canvas" }),
+                ),
+                (
+                    "screen_move",
+                    json!({ "x": 0.3, "y": 0.4, "reason": "kéo thả" }),
+                ),
+                ("screen_scroll", json!({ "dy": 3, "reason": "cuộn canvas" })),
+                (
+                    "screen_input",
+                    json!({ "events": [{ "type": "move", "x": 0.1, "y": 0.2 }], "reason": "chuỗi thô" }),
+                ),
+            ] {
+                let r = backend.call(tool, &args).unwrap();
+                assert_eq!(r["path"], "/api/screen/input", "{tool}");
+                assert_eq!(r["body"]["reason"], args["reason"], "{tool}");
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

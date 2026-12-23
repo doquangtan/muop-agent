@@ -1,3 +1,5 @@
+import 'package:muop_agent/features/chat/domain/chat_entities.dart';
+
 /// Trạng thái cầu nối của server đang kết nối tới máy A (`GET /api/bridge/status`)
 class BridgeStatus {
   const BridgeStatus({
@@ -28,13 +30,13 @@ class BridgeStatus {
   bool get configured => url.isNotEmpty;
 
   factory BridgeStatus.fromJson(Map<String, dynamic> json) => BridgeStatus(
-        url: (json['url'] ?? '') as String,
-        connected: json['connected'] == true,
-        error: (json['error'] ?? '') as String,
-        ok: json['ok'] != false,
-        registered: json['registered'] == true,
-        registerError: (json['registerError'] ?? '') as String,
-      );
+    url: (json['url'] ?? '') as String,
+    connected: json['connected'] == true,
+    error: (json['error'] ?? '') as String,
+    ok: json['ok'] != false,
+    registered: json['registered'] == true,
+    registerError: (json['registerError'] ?? '') as String,
+  );
 
   factory BridgeStatus.failure(String error) =>
       BridgeStatus(url: '', connected: false, error: error, ok: false);
@@ -46,25 +48,70 @@ class BridgeSendResult {
     required this.ok,
     required this.error,
     this.conversationId = '',
+    this.rootId = '',
+    this.clientMessageId = '',
     this.source = '',
+    this.delivery = '',
+    this.status,
   });
 
   final bool ok;
   final String error;
   final String conversationId;
+  final String rootId;
+  final String clientMessageId;
 
-  /// `claude-cli` hoặc `agy`, do máy A trả về
+  /// `claude-cli`, `agy` hoặc `codex`, do máy A trả về
   final String source;
+  final String delivery;
+  final ChatSendStatus? status;
 
-  factory BridgeSendResult.fromJson(Map<String, dynamic> json) => BridgeSendResult(
-        ok: json['ok'] == true,
-        error: (json['error'] ?? '') as String,
-        conversationId: (json['conversationId'] ?? '') as String,
-        source: (json['source'] ?? '') as String,
-      );
+  ChatSendStatus get effectiveStatus =>
+      status ?? (ok ? ChatSendStatus.accepted : ChatSendStatus.failed);
 
-  factory BridgeSendResult.failure(String error) =>
-      BridgeSendResult(ok: false, error: error);
+  ChatSendResult toChatSendResult({
+    required String projectPath,
+    String fallbackConversationId = '',
+    String fallbackClientMessageId = '',
+  }) {
+    final cid = conversationId.isNotEmpty
+        ? conversationId
+        : fallbackConversationId;
+    final rid = rootId.isNotEmpty ? rootId : cid;
+    final cmid = clientMessageId.isNotEmpty
+        ? clientMessageId
+        : fallbackClientMessageId;
+    return ChatSendResult(
+      ok: ok,
+      conversationId: cid,
+      rootId: rid,
+      clientMessageId: cmid,
+      projectPath: projectPath,
+      source: source,
+      delivery: delivery,
+      status: effectiveStatus,
+      error: error,
+    );
+  }
+
+  factory BridgeSendResult.fromJson(Map<String, dynamic> json) {
+    final ok = json['ok'] == true;
+    return BridgeSendResult(
+      ok: ok,
+      error: '${json['error'] ?? ''}',
+      conversationId: '${json['conversationId'] ?? ''}'.trim(),
+      rootId: '${json['rootId'] ?? ''}'.trim(),
+      clientMessageId: '${json['clientMessageId'] ?? ''}'.trim(),
+      source: '${json['source'] ?? ''}'.trim(),
+      delivery: '${json['delivery'] ?? ''}'.trim(),
+      status: ChatSendStatus.fromWire(json['status'], ok: ok),
+    );
+  }
+
+  factory BridgeSendResult.failure(
+    String error, {
+    ChatSendStatus status = ChatSendStatus.failed,
+  }) => BridgeSendResult(ok: false, error: error, status: status);
 }
 
 /// Thông tin máy A lấy qua cầu nối (`GET /api/bridge/meta` → `/api/meta` của A):
@@ -125,20 +172,70 @@ class PeerMeta {
     );
   }
 
-  factory PeerMeta.failure(String error) =>
-      PeerMeta(ok: false, hostname: '', models: const [], labels: const {}, error: error);
+  factory PeerMeta.failure(String error) => PeerMeta(
+    ok: false,
+    hostname: '',
+    models: const [],
+    labels: const {},
+    error: error,
+  );
 }
 
-/// Một sự kiện Socket.IO do server chuyển tiếp từ máy A (tên đã bỏ tiền tố `bridge:`)
+/// Một sự kiện Socket.IO do server chuyển tiếp từ máy A (tên có tiền tố `bridge:`)
 class BridgeEvent {
   const BridgeEvent({required this.name, required this.data});
 
-  /// Ví dụ `chat:stream`, `session:update`, `status`
+  /// Ví dụ `bridge:status`, `bridge:session:summary`, `bridge:fsmount:update`
   final String name;
   final Object? data;
 }
 
-/// Tiến trình một lượt đang chạy trên máy A (sự kiện `bridge:chat:stream`)
+/// Phản hồi ACK của sự kiện `bridge:watch` khi xem conversation máy phụ chưa liên kết.
+class BridgeWatchAck {
+  const BridgeWatchAck({
+    required this.ok,
+    this.conversationId = '',
+    this.error = '',
+    this.errorCode = '',
+    this.throughCursor = '',
+  });
+
+  final bool ok;
+  final String conversationId;
+  final String error;
+  final String errorCode;
+  final String throughCursor;
+
+  factory BridgeWatchAck.fromJson(Map<String, dynamic> json) => BridgeWatchAck(
+    ok: json['ok'] == true,
+    conversationId: '${json['conversationId'] ?? ''}'.trim(),
+    error: '${json['error'] ?? ''}',
+    errorCode: '${json['errorCode'] ?? json['code'] ?? ''}',
+    throughCursor: '${json['throughCursor'] ?? ''}'.trim(),
+  );
+}
+
+/// Thông báo trong room `bridge-peer:<id>` (`bridge:conversation:resync`, `bridge:conversation:gone`).
+class BridgeConversationNotice {
+  const BridgeConversationNotice({
+    required this.peerConversationId,
+    this.reason = '',
+  });
+
+  final String peerConversationId;
+  final String reason;
+
+  factory BridgeConversationNotice.fromJson(
+    Map<String, dynamic> json,
+  ) => BridgeConversationNotice(
+    peerConversationId:
+        '${json['peerConversationId'] ?? json['conversationId'] ?? json['rootId'] ?? ''}'
+            .trim(),
+    reason: '${json['reason'] ?? json['error'] ?? ''}',
+  );
+}
+
+/// Tiến trình một lượt đang chạy trên máy A (đọc từ `bridge:conversation:stream`)
 class BridgeStreamUpdate {
   const BridgeStreamUpdate({
     required this.conversationId,
@@ -156,7 +253,8 @@ class BridgeStreamUpdate {
   final bool isRunning;
   final String activeStepType;
 
-  factory BridgeStreamUpdate.fromJson(Map<String, dynamic> json) => BridgeStreamUpdate(
+  factory BridgeStreamUpdate.fromJson(Map<String, dynamic> json) =>
+      BridgeStreamUpdate(
         conversationId: '${json['conversationId'] ?? ''}',
         projectPath: '${json['projectPath'] ?? ''}',
         userPrompt: '${json['userPrompt'] ?? ''}',
@@ -166,7 +264,7 @@ class BridgeStreamUpdate {
       );
 }
 
-/// Tóm tắt một conversation trên máy A (sự kiện `bridge:session:update`)
+/// Tóm tắt một conversation trên máy A (sự kiện `bridge:session:summary`)
 class BridgeSessionSummary {
   const BridgeSessionSummary({
     required this.id,
@@ -178,7 +276,8 @@ class BridgeSessionSummary {
   final String title;
   final String status;
 
-  factory BridgeSessionSummary.fromJson(Map<String, dynamic> json) => BridgeSessionSummary(
+  factory BridgeSessionSummary.fromJson(Map<String, dynamic> json) =>
+      BridgeSessionSummary(
         id: '${json['id'] ?? ''}',
         title: '${json['title'] ?? ''}',
         status: '${json['status'] ?? ''}',

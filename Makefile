@@ -3,7 +3,7 @@
 FLUTTER ?= $(shell if [ -x $(HOME)/flutter/bin/flutter ]; then echo $(HOME)/flutter/bin/flutter; elif command -v flutter >/dev/null 2>&1; then command -v flutter; else echo flutter; fi)
 CARGO ?= $(HOME)/.cargo/bin/cargo
 
-.PHONY: mac-import-signing install-desktop-entry run server build-server build-server-mac build build-linux build-apk build-all analyze restart-linux clean start-daemon stop-daemon restart-daemon status-daemon deb deb-server appimage build-web test-pm build-pm-test-server test-pm-isolated
+.PHONY: mac-import-signing install-desktop-entry run server build-server build-server-mac build build-linux build-apk build-all analyze restart-linux clean start-daemon stop-daemon restart-daemon status-daemon deb deb-server appimage build-web test-pm build-pm-test-server test-pm-isolated install-gnome-extension
 
 ## Chạy ứng dụng giao diện Flutter trên Linux Desktop
 run:
@@ -53,6 +53,11 @@ build-pm-test-server:
 test-pm-isolated: build-pm-test-server
 	MUOP_TEST_SERVER_BIN=$(CURDIR)/server/target-pmtest/debug/muop-agent-server python3 -I server/scripts/pm_isolated/run_all.py
 
+## Test live AT-SPI và MCP trên phiên desktop hiện tại, dùng binary debug có sẵn
+.PHONY: test-desktop
+test-desktop:
+	python3 -I server/scripts/test_desktop_mcp.py
+
 ## Build server cho macOS NGAY TRÊN máy Mac (rsync source qua SSH, cần Rust trên Mac).
 ## Không ảnh hưởng luồng Linux. Đặt MAC_HOST=user@ip (và MAC_SSH_KEY nếu dùng key riêng).
 MAC_BUILD_DIR ?= muop-install
@@ -87,7 +92,7 @@ MAC_SCP = scp -o BatchMode=yes -o ConnectTimeout=8 $(if $(MAC_SSH_KEY),-i $(MAC_
 APP_VERSION := $(shell sed -n 's/^version: *//p' pubspec.yaml | tr '+' '-')
 build-macos-app: build-server-mac mac-import-signing
 	rsync -az --exclude='.git/' --exclude='build/' --exclude='.dart_tool/' --exclude='server/target/' --exclude='macos/Pods/' --exclude='*.ipa' --exclude='*.pkg' -e "$(MAC_SSH)" ./ $(MAC_HOST):$(MAC_APP_DIR)/
-	$(MAC_SSH) $(MAC_HOST) 'export PATH="/opt/homebrew/bin:$$HOME/flutter/bin:$$PATH"; cd $(MAC_APP_DIR) && flutter pub get && flutter build macos --release && flutter build web --release && APP=build/macos/Build/Products/Release/muop_agent.app && SIGN="-"; if [ -f "$$HOME/muop-install/signing/pw" ] && security unlock-keychain -p "$$(cat $$HOME/muop-install/signing/pw)" "$$HOME/Library/Keychains/muop-signing.keychain-db" 2>/dev/null; then security list-keychains -d user -s "$$HOME/Library/Keychains/muop-signing.keychain-db" "$$HOME/Library/Keychains/login.keychain-db"; SIGN="Muop Agents Local Signing"; fi && codesign --force --deep --sign "$$SIGN" --entitlements macos/Runner/Release.entitlements "$$APP" && echo "signed: $$SIGN" && (cd macos/menubar && swiftc -O -framework AppKit -o "$$HOME/$(MAC_BUILD_DIR)/muop-agent-tray" main.swift) && MUOP_SIGN_ID="$$SIGN" sh packaging/macos/build-pkg.sh "$$APP" "$$HOME/$(MAC_BUILD_DIR)/server/target/release/muop-agent-server" "$$HOME/$(MAC_BUILD_DIR)/muop-agent-tray" "$(APP_VERSION)" "$(MAC_APP_DIR)/build/macos-pkg/muop-agent-macos-$(APP_VERSION).pkg" "$(MAC_APP_DIR)/build/web" && echo "PKG_BUILT_OK"'
+	$(MAC_SSH) $(MAC_HOST) 'export PATH="/opt/homebrew/bin:$$HOME/flutter/bin:$$PATH"; cd $(MAC_APP_DIR) && flutter pub get && flutter build macos --release && flutter build web --release && APP=build/macos/Build/Products/Release/muop_agent.app && SIGN="-"; if [ -f "$$HOME/muop-install/signing/pw" ] && security unlock-keychain -p "$$(cat $$HOME/muop-install/signing/pw)" "$$HOME/Library/Keychains/muop-signing.keychain-db" 2>/dev/null; then security list-keychains -d user -s "$$HOME/Library/Keychains/muop-signing.keychain-db" "$$HOME/Library/Keychains/login.keychain-db"; SIGN="Muop Agents Local Signing"; fi && codesign --force --deep --sign "$$SIGN" --entitlements macos/Runner/Release.entitlements "$$APP" && echo "signed: $$SIGN" && (cd macos/menubar && swiftc -O -framework AppKit -o "$$HOME/$(MAC_BUILD_DIR)/muop-agent-tray" main.swift) && (cd macos/capture && swiftc -O -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework Accelerate -framework AppKit -o "$$HOME/$(MAC_BUILD_DIR)/muop-agent-capture" main.swift) && MUOP_SIGN_ID="$$SIGN" sh packaging/macos/build-pkg.sh "$$APP" "$$HOME/$(MAC_BUILD_DIR)/server/target/release/muop-agent-server" "$$HOME/$(MAC_BUILD_DIR)/muop-agent-tray" "$(APP_VERSION)" "$(MAC_APP_DIR)/build/macos-pkg/muop-agent-macos-$(APP_VERSION).pkg" "$(MAC_APP_DIR)/build/web" "$$HOME/$(MAC_BUILD_DIR)/muop-agent-capture" && echo "PKG_BUILT_OK"'
 	$(MAC_SCP) $(MAC_HOST):$(MAC_APP_DIR)/build/macos-pkg/muop-agent-macos-$(APP_VERSION).pkg ./
 	@echo "✅ Gói cài đặt: ./muop-agent-macos-$(APP_VERSION).pkg (cài bằng: make install-macos-pkg MAC_HOST=...)"
 
@@ -193,3 +198,12 @@ analyze:
 clean:
 	$(FLUTTER) clean
 	cd server && $(CARGO) clean
+
+# Tiện ích GNOME Shell "muop-windows" (quay riêng một cửa sổ): chép vào thư mục người dùng và bật.
+# Wayland chỉ nạp tiện ích mới sau khi đăng xuất/đăng nhập lại.
+GNOME_EXT_UUID := muop-windows@muop.vn
+install-gnome-extension:
+	mkdir -p $(HOME)/.local/share/gnome-shell/extensions/$(GNOME_EXT_UUID)
+	cp packaging/gnome-extension/$(GNOME_EXT_UUID)/metadata.json packaging/gnome-extension/$(GNOME_EXT_UUID)/extension.js $(HOME)/.local/share/gnome-shell/extensions/$(GNOME_EXT_UUID)/
+	-gnome-extensions enable $(GNOME_EXT_UUID)
+	@echo "Đã cài $(GNOME_EXT_UUID). Đăng xuất rồi đăng nhập lại để GNOME Shell nạp tiện ích."

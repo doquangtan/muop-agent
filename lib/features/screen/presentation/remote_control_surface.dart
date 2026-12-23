@@ -37,6 +37,7 @@ class RemoteControlSurface extends StatefulWidget {
     this.showFpsBadge = true,
     this.touchPanZoomMode = false,
     this.rightClickNextTap = false,
+    this.forwardHover = false,
     this.onConsumeRightClick,
     this.onFocusChanged,
   });
@@ -50,6 +51,10 @@ class RemoteControlSurface extends StatefulWidget {
   final bool showFpsBadge;
   final bool touchPanZoomMode;
   final bool rightClickNextTap;
+
+  /// Gửi vị trí khi chỉ rê chuột (không bấm). Mặc định tắt: mỗi `Move` làm con trỏ THẬT của máy chủ
+  /// nhảy theo, nên chỉ gửi khi có thao tác (bấm, kéo, cuộn).
+  final bool forwardHover;
   final VoidCallback? onConsumeRightClick;
   final ValueChanged<bool>? onFocusChanged;
 
@@ -67,6 +72,9 @@ class _RemoteControlSurfaceState extends State<RemoteControlSurface> {
   Timer? _longPressTimer;
 
   int _lastMoveMs = 0;
+
+  /// Vị trí cuối đã gửi (chuẩn hoá), để cuộn chỉ đặt lại con trỏ khi cần
+  (double, double)? _lastSent;
   bool _hasFocus = false;
   bool _hasImage = false;
   bool _ctrlDown = false;
@@ -133,7 +141,19 @@ class _RemoteControlSurfaceState extends State<RemoteControlSurface> {
     final now = DateTime.now().millisecondsSinceEpoch;
     if (!force && now - _lastMoveMs < _moveThrottleMs) return;
     _lastMoveMs = now;
+    _lastSent = (nx, ny);
     widget.onInput(RemoteInputEvent.move(nx, ny));
+  }
+
+  /// Cuộn không mang toạ độ: đặt con trỏ máy chủ vào đúng chỗ trước, chỉ khi vị trí khác lần gửi gần nhất
+  void _ensurePointerAt(double nx, double ny) {
+    final last = _lastSent;
+    if (last != null &&
+        (last.$1 - nx).abs() < 0.002 &&
+        (last.$2 - ny).abs() < 0.002) {
+      return;
+    }
+    _sendMoveThrottled(nx, ny, force: true);
   }
 
   RemoteMouseButton _buttonFromMask(int buttons) {
@@ -156,6 +176,7 @@ class _RemoteControlSurfaceState extends State<RemoteControlSurface> {
     final btn = _buttonFromMask(event.buttons);
     _mouseButtons[event.pointer] = btn;
     _lastMoveMs = DateTime.now().millisecondsSinceEpoch;
+    _lastSent = (nx, ny);
     widget.onInput(RemoteInputEvent.mouseDown(btn, x: nx, y: ny));
   }
 
@@ -203,16 +224,19 @@ class _RemoteControlSurfaceState extends State<RemoteControlSurface> {
   void _onPointerHover(PointerHoverEvent event, Size size) {
     if (!widget.controlActive) return;
     if (event.kind == PointerDeviceKind.touch) return;
+    if (!widget.forwardHover) return;
     final (nx, ny) = _normalize(event.localPosition, size);
     _sendMoveThrottled(nx, ny);
   }
 
-  void _onPointerSignal(PointerSignalEvent event) {
+  void _onPointerSignal(PointerSignalEvent event, Size size) {
     if (!widget.controlActive) return;
     if (event is PointerScrollEvent) {
       final dx = event.scrollDelta.dx / 40.0;
       final dy = event.scrollDelta.dy / 40.0;
       if (dx != 0 || dy != 0) {
+        final (nx, ny) = _normalize(event.localPosition, size);
+        _ensurePointerAt(nx, ny);
         widget.onInput(RemoteInputEvent.scroll(dx, dy));
       }
     }
@@ -257,6 +281,8 @@ class _RemoteControlSurfaceState extends State<RemoteControlSurface> {
         final dx = -delta.dx / 24.0;
         final dy = -delta.dy / 24.0;
         if (dx.abs() >= 0.08 || dy.abs() >= 0.08) {
+          final (nx, ny) = _normalize(event.localPosition, size);
+          _ensurePointerAt(nx, ny);
           widget.onInput(RemoteInputEvent.scroll(dx, dy));
         }
       }
@@ -315,7 +341,8 @@ class _RemoteControlSurfaceState extends State<RemoteControlSurface> {
 
     if (event is KeyDownEvent || event is KeyRepeatEvent) {
       final ch = event.character;
-      final isUnicodeText = ch != null &&
+      final isUnicodeText =
+          ch != null &&
           ch.isNotEmpty &&
           ch.codeUnitAt(0) > 0x7E &&
           !_ctrlDown &&
@@ -353,10 +380,9 @@ class _RemoteControlSurfaceState extends State<RemoteControlSurface> {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
     final reduceMotion = reduceMotionOf(context);
-    final safeAspect =
-        widget.aspectRatio.isFinite && widget.aspectRatio > 0.1
-            ? widget.aspectRatio
-            : 16 / 9;
+    final safeAspect = widget.aspectRatio.isFinite && widget.aspectRatio > 0.1
+        ? widget.aspectRatio
+        : 16 / 9;
 
     final Widget content;
     if (!_hasImage) {
@@ -387,8 +413,9 @@ class _RemoteControlSurfaceState extends State<RemoteControlSurface> {
                 RepaintBoundary(
                   child: CustomPaint(
                     key: const Key('remote-tile-custom-paint'),
-                    painter:
-                        TileCanvasPainter(controller: widget.canvasController),
+                    painter: TileCanvasPainter(
+                      controller: widget.canvasController,
+                    ),
                     size: Size.infinite,
                   ),
                 ),
@@ -404,7 +431,7 @@ class _RemoteControlSurfaceState extends State<RemoteControlSurface> {
                         onPointerUp: (e) => _onPointerUp(e, size),
                         onPointerCancel: (e) => _onPointerCancel(e, size),
                         onPointerHover: (e) => _onPointerHover(e, size),
-                        onPointerSignal: _onPointerSignal,
+                        onPointerSignal: (e) => _onPointerSignal(e, size),
                         child: AnimatedContainer(
                           duration: reduceMotion
                               ? Duration.zero
@@ -426,7 +453,9 @@ class _RemoteControlSurfaceState extends State<RemoteControlSurface> {
                     top: 8,
                     right: 8,
                     child: IgnorePointer(
-                      child: ScreenFpsBadge(controller: widget.canvasController),
+                      child: ScreenFpsBadge(
+                        controller: widget.canvasController,
+                      ),
                     ),
                   ),
               ],
@@ -473,10 +502,10 @@ class ScreenFpsBadge extends StatelessWidget {
         final dotColor = fps >= 20
             ? context.status.success
             : (fps >= 10
-                ? context.status.warning
-                : (idle
-                    ? context.status.success.withAlpha(170)
-                    : colorScheme.onSurfaceVariant));
+                  ? context.status.warning
+                  : (idle
+                        ? context.status.success.withAlpha(170)
+                        : colorScheme.onSurfaceVariant));
         final res = controller.height > 0 ? '${controller.height}p · ' : '';
         final fpsLabel = idle ? 'Tĩnh' : '$fps FPS';
         return Container(
@@ -485,7 +514,9 @@ class ScreenFpsBadge extends StatelessWidget {
           decoration: BoxDecoration(
             color: colorScheme.surfaceContainerLowest.withAlpha(205),
             borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: colorScheme.outlineVariant.withAlpha(140)),
+            border: Border.all(
+              color: colorScheme.outlineVariant.withAlpha(140),
+            ),
           ),
           child: Row(
             mainAxisSize: MainAxisSize.min,

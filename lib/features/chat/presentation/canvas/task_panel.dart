@@ -16,11 +16,13 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
     final stream = widget.activeStream;
     final lastDownloaded = widget.lastDownloadedFilePath;
 
-    final currentFilesCount = session?.filesTouched.length ?? 0;
+    final currentFilesSignature = _filesTouchedSignature(
+      session?.filesTouched ?? const <FileTouchRecord>[],
+    );
     final currentSessId = session?.id;
-    if (_lastGroupedFilesRecordCount != currentFilesCount ||
+    if (_lastGroupedFilesSignature != currentFilesSignature ||
         _lastGroupedFilesSessionId != currentSessId) {
-      _lastGroupedFilesRecordCount = currentFilesCount;
+      _lastGroupedFilesSignature = currentFilesSignature;
       _lastGroupedFilesSessionId = currentSessId;
       _cachedGroupedSessionFiles =
           (!widget.isNewConversationMode && session != null)
@@ -38,8 +40,7 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
 
     final groupedSessionFiles = _cachedGroupedSessionFiles;
     final gitStatus = widget.gitStatus;
-    final useGitChanges =
-        gitStatus != null && gitStatus.ok && gitStatus.isRepo;
+    final useGitChanges = gitStatus != null && gitStatus.ok && gitStatus.isRepo;
     final changedFilesCount = useGitChanges
         ? gitStatus.changes.length
         : groupedSessionFiles.length;
@@ -802,38 +803,48 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
                 ),
                 Padding(
                   padding: const EdgeInsets.only(right: 12),
-                  child: SizedBox(
-                    width: 32,
-                    height: 32,
-                    child: Stack(
-                      alignment: Alignment.center,
-                      children: [
-                        IgnorePointer(
-                          child: ThrottledSpinner(
-                            key: const Key('task-stop-spinner'),
-                            size: 30,
-                            strokeWidth: 2,
-                            color: colorScheme.error,
+                  child: Opacity(
+                    opacity: _isSyncLocked ? 0.45 : 1.0,
+                    child: SizedBox(
+                      width: 32,
+                      height: 32,
+                      child: Stack(
+                        alignment: Alignment.center,
+                        children: [
+                          IgnorePointer(
+                            child: ThrottledSpinner(
+                              key: const Key('task-stop-spinner'),
+                              size: 30,
+                              strokeWidth: 2,
+                              color: colorScheme.error,
+                            ),
                           ),
-                        ),
-                        IconButton(
-                          key: const Key('composer-stop-button'),
-                          tooltip: _stopRequested ? 'Đang dừng…' : 'Dừng',
-                          onPressed: _stopRequested ? null : _requestStopTurn,
-                          style: IconButton.styleFrom(
-                            foregroundColor: colorScheme.error,
-                            disabledForegroundColor:
-                                colorScheme.error.withAlpha(140),
-                            backgroundColor: colorScheme.error.withAlpha(28),
-                            minimumSize: const Size(26, 26),
-                            maximumSize: const Size(26, 26),
-                            padding: EdgeInsets.zero,
-                            shape: const CircleBorder(),
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          IconButton(
+                            key: const Key('composer-stop-button'),
+                            tooltip: _stopRequested
+                                ? 'Đang dừng…'
+                                : _isSyncLocked
+                                ? (_syncInteractionLock()?.reason ??
+                                      'Đang đồng bộ…')
+                                : 'Dừng',
+                            onPressed: (_stopRequested || _isSyncLocked)
+                                ? null
+                                : _requestStopTurn,
+                            style: IconButton.styleFrom(
+                              foregroundColor: colorScheme.error,
+                              disabledForegroundColor: colorScheme.error
+                                  .withAlpha(140),
+                              backgroundColor: colorScheme.error.withAlpha(28),
+                              minimumSize: const Size(26, 26),
+                              maximumSize: const Size(26, 26),
+                              padding: EdgeInsets.zero,
+                              shape: const CircleBorder(),
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            icon: const Icon(Icons.stop_rounded, size: 15),
                           ),
-                          icon: const Icon(Icons.stop_rounded, size: 15),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
                 ),
@@ -891,7 +902,9 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
                                         vertical: 1,
                                       ),
                                       decoration: BoxDecoration(
-                                        color: colorScheme.primary.withAlpha(24),
+                                        color: colorScheme.primary.withAlpha(
+                                          24,
+                                        ),
                                         borderRadius: BorderRadius.circular(4),
                                       ),
                                       child: Text(
@@ -912,8 +925,9 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
                                         vertical: 1,
                                       ),
                                       decoration: BoxDecoration(
-                                        color: colorScheme.tertiary
-                                            .withAlpha(26),
+                                        color: colorScheme.tertiary.withAlpha(
+                                          26,
+                                        ),
                                         borderRadius: BorderRadius.circular(4),
                                       ),
                                       child: Text(

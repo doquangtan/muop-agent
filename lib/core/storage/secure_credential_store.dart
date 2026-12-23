@@ -20,7 +20,13 @@ class SecureCredentialStore {
   @visibleForTesting
   static Map<String, dynamic>? memoryOverride;
 
-  static bool get isUsingMemoryStore => memoryOverride != null;
+  static final Map<String, dynamic> _testFallbackMemory = <String, dynamic>{};
+
+  static bool get _isFlutterTest =>
+      !kIsWeb && Platform.environment.containsKey('FLUTTER_TEST');
+
+  static bool get isUsingMemoryStore =>
+      memoryOverride != null || _isFlutterTest;
 
   static Future<SecretKey> _loadOrCreateVaultKey() async {
     final dir = await LocalConfigStore.resolveConfigDir();
@@ -53,6 +59,9 @@ class SecureCredentialStore {
     if (memoryOverride != null) {
       return Map<String, dynamic>.from(memoryOverride!);
     }
+    if (_isFlutterTest) {
+      return Map<String, dynamic>.from(_testFallbackMemory);
+    }
     if (kIsWeb) return <String, dynamic>{};
     try {
       final dir = await LocalConfigStore.resolveConfigDir();
@@ -77,6 +86,12 @@ class SecureCredentialStore {
   static Future<void> writeVault(Map<String, dynamic> data) async {
     if (memoryOverride != null) {
       memoryOverride = Map<String, dynamic>.from(data);
+      return;
+    }
+    if (_isFlutterTest) {
+      _testFallbackMemory
+        ..clear()
+        ..addAll(data);
       return;
     }
     if (kIsWeb) return;

@@ -101,12 +101,17 @@ mkdir -p \
     "$SERVER_STAGE/usr/bin" \
     "$SERVER_STAGE/usr/lib/systemd/user" \
     "$SERVER_STAGE/usr/share/icons/hicolor/256x256/apps" \
-    "$SERVER_STAGE/usr/share/muop-agent/web"
+    "$SERVER_STAGE/usr/share/muop-agent/web" \
+    "$SERVER_STAGE/usr/share/gnome-shell/extensions/muop-windows@muop.vn"
 install -m 0755 "$SERVER_BIN" "$SERVER_STAGE/usr/bin/muop-agent-server"
 # Bản web: máy chủ phục vụ ở cổng 8788, đọc qua MUOP_WEB_DIR (xem packaging/muop-agent-server.service)
 cp -a "$ROOT/build/web/." "$SERVER_STAGE/usr/share/muop-agent/web/"
 install -m 0644 "$ROOT/packaging/muop-agent-server.service" \
     "$SERVER_STAGE/usr/lib/systemd/user/muop-agent-server.service"
+# Tiện ích GNOME Shell cho "quay riêng một cửa sổ" (người dùng bật bằng gnome-extensions enable, rồi đăng nhập lại)
+install -m 0644 "$ROOT/packaging/gnome-extension/muop-windows@muop.vn/metadata.json" \
+    "$ROOT/packaging/gnome-extension/muop-windows@muop.vn/extension.js" \
+    "$SERVER_STAGE/usr/share/gnome-shell/extensions/muop-windows@muop.vn/"
 # Icon của tray (server): tên trùng icon_name trong server/src/infra/tray.rs. Tray không có theme riêng,
 # nên icon phải nằm trong hicolor của hệ thống để GNOME/AppIndicator tìm thấy.
 python3 -I -c "from PIL import Image; Image.open('$ROOT/assets/logo.png').convert('RGBA').resize((256,256), Image.LANCZOS).save('$SERVER_STAGE/usr/share/icons/hicolor/256x256/apps/muop-agent-server.png')" \

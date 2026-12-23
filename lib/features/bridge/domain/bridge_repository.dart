@@ -40,10 +40,16 @@ abstract class BridgeRepository {
   Future<List<Map<String, dynamic>>> fetchPeerSessions(String address);
 
   /// Chi tiết một conversation trên máy A (đầy đủ steps). Null nếu không lấy được.
-  Future<Map<String, dynamic>?> fetchPeerSession(String address, {required String id});
+  Future<Map<String, dynamic>?> fetchPeerSession(
+    String address, {
+    required String id,
+  });
 
   /// Quota của máy phụ (`agy` hoặc `claude`). Null khi không kết nối được máy phụ.
-  Future<QuotaReport?> fetchPeerQuota(String address, {required String provider});
+  Future<QuotaReport?> fetchPeerQuota(
+    String address, {
+    required String provider,
+  });
 
   Future<BridgeSendResult> stopTurn(
     String address, {
@@ -51,10 +57,8 @@ abstract class BridgeRepository {
   });
 
   /// Tương tác Claude đang chờ phản hồi trên máy A. `interaction` null = không có việc chờ.
-  Future<({PendingClaudeInteraction? interaction, String error})> fetchPendingInteraction(
-    String address, {
-    required String conversationId,
-  });
+  Future<({PendingClaudeInteraction? interaction, String error})>
+  fetchPendingInteraction(String address, {required String conversationId});
 
   /// Trả lời câu hỏi hoặc duyệt/góp ý kế hoạch của Claude trên máy A.
   /// Trả về null nếu thành công, ngược lại là thông báo lỗi.
@@ -71,4 +75,30 @@ abstract class BridgeRepository {
 
   /// Sự kiện do server chuyển tiếp từ máy A (`bridge:*`), theo server đang kết nối
   Stream<BridgeEvent> watchEvents();
+}
+
+/// Kênh đăng ký room `bridge-peer:<id>` cho conversation máy phụ chưa liên kết.
+/// Tách thành interface riêng để không phá các lớp fake chỉ kiểm thử [BridgeRepository] cơ bản.
+abstract class BridgePeerWatchTransport {
+  /// Gửi `bridge:watch` có ACK để vào room `bridge-peer:<conversationId>`.
+  Future<BridgeWatchAck?> watchPeerConversation(
+    String conversationId, {
+    String? cursor,
+    Duration timeout = const Duration(seconds: 10),
+  });
+
+  /// Gửi `bridge:unwatch` để rời room `bridge-peer:*` hiện tại trên socket.
+  void unwatchPeerConversation();
+
+  /// Gói delta `bridge:conversation:update` trong room đã watch.
+  Stream<Map<String, dynamic>> get peerConversationUpdateStream;
+
+  /// Gói stream `bridge:conversation:stream` trong room đã watch.
+  Stream<Map<String, dynamic>> get peerConversationStreamEvents;
+
+  /// Thông báo `bridge:conversation:resync` khi máy phụ có thay đổi cần đối soát lại.
+  Stream<BridgeConversationNotice> get peerConversationResyncStream;
+
+  /// Thông báo `bridge:conversation:gone` khi hội thoại máy phụ không còn tồn tại / mất quyền.
+  Stream<BridgeConversationNotice> get peerConversationGoneStream;
 }

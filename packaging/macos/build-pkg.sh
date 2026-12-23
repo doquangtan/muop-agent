@@ -6,12 +6,14 @@
 # Trình cài (distribution.xml.in) bắt buộc chọn ít nhất một; thành phần đã cài nhưng bỏ chọn sẽ bị gỡ.
 # Máy chủ nằm trong app bundle riêng (bundle id vn.muop.agent-server) để macOS hiện đúng mục trong
 # Privacy & Security → Screen Recording. Chạy trên máy Mac (sau khi đã build app và máy chủ). Dùng:
-#   sh packaging/macos/build-pkg.sh <app.app> <muop-agent-server> <muop-agent-tray> <version> <out.pkg> [web-dir]
+#   sh packaging/macos/build-pkg.sh <app.app> <muop-agent-server> <muop-agent-tray> <version> <out.pkg> <web-dir> <muop-agent-capture>
 # web-dir (tuỳ chọn): thư mục build/web của Flutter; thuộc thành phần máy chủ.
+# muop-agent-capture: helper quay riêng một cửa sổ (ScreenCaptureKit, macos/capture); nằm cạnh máy chủ
+# trong bundle nên dùng chung quyền Ghi màn hình của vn.muop.agent-server. Truyền "" để bỏ qua web-dir.
 set -eu
 
-if [ "$#" -lt 5 ] || [ "$#" -gt 6 ]; then
-  echo "Cách dùng: $0 <app.app> <muop-agent-server> <muop-agent-tray> <version> <out.pkg> [web-dir]" >&2
+if [ "$#" -ne 7 ]; then
+  echo "Cách dùng: $0 <app.app> <muop-agent-server> <muop-agent-tray> <version> <out.pkg> <web-dir> <muop-agent-capture>" >&2
   exit 2
 fi
 APP="$1"
@@ -19,13 +21,18 @@ SERVER="$2"
 TRAY="$3"
 VERSION="$4"
 OUT="$5"
-WEB="${6:-}"
+WEB="$6"
+CAPTURE="$7"
 HERE=$(cd "$(dirname "$0")" && pwd)
 SERVER_BUNDLE_NAME="Muop Agents Server.app"
 # Tên file app hiển thị trong Finder/Applications là tên bundle (không phải CFBundleDisplayName)
 APP_BUNDLE_NAME="Mướp Agents.app"
 WEB_DEST="Library/Application Support/MuopAgent/web"
 
+if [ ! -x "$CAPTURE" ]; then
+  echo "Thiếu helper quay cửa sổ: $CAPTURE" >&2
+  exit 2
+fi
 if [ -n "$WEB" ] && [ ! -f "$WEB/index.html" ]; then
   echo "Thiếu bản web: $WEB/index.html" >&2
   exit 2
@@ -46,6 +53,8 @@ mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources" "$SERVER_ROOT/Lib
 cp "$SERVER" "$BUNDLE/Contents/MacOS/muop-agent-server"
 cp "$TRAY" "$BUNDLE/Contents/MacOS/muop-agent-tray"
 chmod 755 "$BUNDLE/Contents/MacOS/muop-agent-server" "$BUNDLE/Contents/MacOS/muop-agent-tray"
+cp "$CAPTURE" "$BUNDLE/Contents/MacOS/muop-agent-capture"
+chmod 755 "$BUNDLE/Contents/MacOS/muop-agent-capture"
 # Icon cho bundle máy chủ (mục Screen Recording). Lấy từ app Flutter đã build, nên cần APP tồn tại.
 cp "$APP/Contents/Resources/AppIcon.icns" "$BUNDLE/Contents/Resources/AppIcon.icns"
 # Logo cho biểu tượng menu bar (helper muop-agent-tray đọc ../Resources/tray-icon.png)
@@ -73,6 +82,7 @@ PLIST
 # TCC qua các lần build. Không có thì ký ad-hoc (quyền sẽ phải cấp lại mỗi bản).
 SIGN_ID="${MUOP_SIGN_ID:--}"
 codesign --force --sign "$SIGN_ID" "$BUNDLE/Contents/MacOS/muop-agent-tray"
+codesign --force --sign "$SIGN_ID" --identifier vn.muop.agent-server.capture "$BUNDLE/Contents/MacOS/muop-agent-capture"
 codesign --force --sign "$SIGN_ID" --identifier vn.muop.agent-server "$BUNDLE/Contents/MacOS/muop-agent-server"
 codesign --force --sign "$SIGN_ID" "$BUNDLE"
 

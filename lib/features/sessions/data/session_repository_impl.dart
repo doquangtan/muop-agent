@@ -12,24 +12,47 @@ import 'package:muop_agent/features/sessions/domain/session_repository.dart';
 import 'package:muop_agent/features/sessions/domain/session_share.dart';
 
 class SessionRepositoryImpl implements SessionRepository {
-  final SocketGateway _gateway;
+  final SocketTransport _gateway;
   SessionRepositoryImpl(this._gateway) {
     _gateway.on('sessions:list').listen((data) {
-      if (_sessionsListController.isClosed) return;
+      if (_sessionsListController.isClosed &&
+          _sessionsSummaryListController.isClosed) {
+        return;
+      }
       try {
         final map = asJsonMap(data);
         if (map == null) return;
         final list = <ConversationSession>[];
+        final summaries = <SessionSummary>[];
         if (map['sessions'] is List) {
           for (final item in map['sessions'] as List) {
             if (item is Map) {
-              list.add(
-                ConversationSession.fromJson(Map<String, dynamic>.from(item)),
-              );
+              final itemMap = Map<String, dynamic>.from(item);
+              summaries.add(SessionSummary.fromJson(itemMap));
+              if (!_sessionsListController.isClosed) {
+                list.add(ConversationSession.fromJson(itemMap));
+              }
             }
           }
         }
-        _sessionsListController.add(list);
+        if (!_sessionsSummaryListController.isClosed) {
+          _sessionsSummaryListController.add(summaries);
+        }
+        if (!_sessionsListController.isClosed) {
+          _sessionsListController.add(list);
+        }
+      } catch (_) {}
+    });
+    _gateway.on('session:summary').listen((data) {
+      if (_sessionSummaryController.isClosed || data == null) return;
+      try {
+        final map = asJsonMap(data);
+        if (map == null) return;
+        final raw = map['summary'] is Map
+            ? Map<String, dynamic>.from(map['summary'] as Map)
+            : map;
+        if ('${raw['id'] ?? ''}'.isEmpty) return;
+        _sessionSummaryController.add(SessionSummary.fromJson(raw));
       } catch (_) {}
     });
     _gateway.on('meta:update').listen((data) {
@@ -37,14 +60,6 @@ class SessionRepositoryImpl implements SessionRepository {
       try {
         final map = asJsonMap(data);
         if (map != null) _metaController.add(ServerMeta.fromJson(map));
-      } catch (_) {}
-    });
-    _gateway.on('streams:update').listen((data) {
-      if (_activeStreamsController.isClosed) return;
-      try {
-        final map = asJsonMap(data);
-        if (map == null) return;
-        _activeStreamsController.add(parseActiveStreams(map['activeStreams']));
       } catch (_) {}
     });
     _gateway.on('session:removed').listen((data) {
@@ -55,43 +70,11 @@ class SessionRepositoryImpl implements SessionRepository {
         if (id is String && id.isNotEmpty) _sessionRemovedController.add(id);
       } catch (_) {}
     });
-    _gateway.on('session:update').listen((data) {
-      if (_sessionUpdateController.isClosed || data == null) return;
-      try {
-        Map<String, dynamic>? map;
-        if (data is Map<String, dynamic>) {
-          map = data;
-        } else if (data is Map) {
-          map = Map<String, dynamic>.from(data);
-        } else if (data is String) {
-          map = jsonDecode(data) as Map<String, dynamic>;
-        }
-        if (map != null) {
-          final session = ConversationSession.fromJson(map);
-          _sessionUpdateController.add(session);
-        }
-      } catch (_) {}
-    });
     // Payload là quota của mọi provider, nhưng màn hình tự gọi REST theo provider của nó:
     // event chỉ báo "có thay đổi", không mang dữ liệu.
     _gateway.on('quotas:update').listen((data) {
       if (_quotasChangedController.isClosed || data == null) return;
       _quotasChangedController.add(null);
-    });
-    _gateway.on('fileschange').listen((data) {
-      if (_filesChangeController.isClosed || data == null) return;
-      try {
-        Map<String, dynamic> sessionMap;
-        if (data is Map<String, dynamic>) {
-          sessionMap = data;
-        } else if (data is String) {
-          sessionMap = jsonDecode(data) as Map<String, dynamic>;
-        } else {
-          sessionMap = Map<String, dynamic>.from(data as Map);
-        }
-        final session = ConversationSession.fromJson(sessionMap);
-        _filesChangeController.add(session);
-      } catch (_) {}
     });
     _gateway.connectEvents.listen((_) => _requestSyncOn());
   }
@@ -99,69 +82,67 @@ class SessionRepositoryImpl implements SessionRepository {
   final StreamController<List<ConversationSession>> _sessionsListController =
       StreamController<List<ConversationSession>>.broadcast();
 
+  final StreamController<List<SessionSummary>> _sessionsSummaryListController =
+      StreamController<List<SessionSummary>>.broadcast();
+
+  final StreamController<SessionSummary> _sessionSummaryController =
+      StreamController<SessionSummary>.broadcast();
+
   final StreamController<ServerMeta> _metaController =
       StreamController<ServerMeta>.broadcast();
-
-  final StreamController<Map<String, ChatTurnStreamState>>
-  _activeStreamsController =
-      StreamController<Map<String, ChatTurnStreamState>>.broadcast();
 
   final StreamController<String> _sessionRemovedController =
       StreamController<String>.broadcast();
 
-  final StreamController<ConversationSession> _sessionUpdateController =
-      StreamController<ConversationSession>.broadcast();
-
   final StreamController<void> _quotasChangedController =
       StreamController<void>.broadcast();
-
-  final StreamController<ConversationSession> _filesChangeController =
-      StreamController<ConversationSession>.broadcast();
 
   /// Tóm tắt toàn bộ conversation (`sessions:list`), không kèm steps
   @override
   Stream<List<ConversationSession>> get sessionsListStream =>
       _sessionsListController.stream;
 
+  /// Danh sách tóm tắt sidebar (`sessions:list`) dưới dạng [SessionSummary]
+  @override
+  Stream<List<SessionSummary>> get sessionsSummaryListStream =>
+      _sessionsSummaryListController.stream;
+
+  /// Cập nhật tóm tắt từng conversation riêng lẻ (`session:summary`) cho sidebar
+  @override
+  Stream<SessionSummary> get sessionSummaryStream =>
+      _sessionSummaryController.stream;
+
   /// Metadata server: project, model, máy chủ (`meta:update`)
   @override
   Stream<ServerMeta> get metaStream => _metaController.stream;
 
-  /// Các lượt chat đang chạy (`streams:update`), là danh sách đầy đủ tại thời điểm phát
+  /// Kênh `streams:update` cũ đã bỏ; ChatView dùng `conversation:stream` theo room.
   @override
   Stream<Map<String, ChatTurnStreamState>> get activeStreamsStream =>
-      _activeStreamsController.stream;
+      const Stream.empty();
 
   /// Id conversation vừa bị xoá khỏi đĩa (`session:removed`)
   @override
   Stream<String> get sessionRemovedStream => _sessionRemovedController.stream;
 
+  /// Kênh `session:update` cũ đã bỏ; ChatView dùng `conversation:update`, sidebar dùng `session:summary`.
   @override
-  Stream<ConversationSession> get sessionUpdateStream =>
-      _sessionUpdateController.stream;
+  Stream<ConversationSession> get sessionUpdateStream => const Stream.empty();
 
   @override
   Stream<void> get quotasChangedStream => _quotasChangedController.stream;
 
+  /// Kênh `fileschange` cũ đã bỏ; `filesTouched` nằm trong `conversation:update` của room.
   @override
-  Stream<ConversationSession> get filesChangeStream =>
-      _filesChangeController.stream;
+  Stream<ConversationSession> get filesChangeStream => const Stream.empty();
 
-  /// Join vào room conversation để nhận file changes updates từ server
+  /// Đã thay bằng `conversation:watch` trong [ConversationSyncController].
   @override
-  void joinConversation(String conversationId) {
-    if (_gateway.connected) {
-      _gateway.emit('join-conversation', {'conversationId': conversationId});
-    }
-  }
+  void joinConversation(String conversationId) {}
 
-  /// Leave khỏi room conversation cũ
+  /// Đã thay bằng `conversation:unwatch` trong [ConversationSyncController].
   @override
-  void leaveConversation(String conversationId) {
-    if (_gateway.connected) {
-      _gateway.emit('leave-conversation', {'conversationId': conversationId});
-    }
-  }
+  void leaveConversation(String conversationId) {}
 
   /// Danh sách conversation qua HTTP `/api/sessions` (dùng khi socket chưa kết nối)
   @override
@@ -173,6 +154,79 @@ class SessionRepositoryImpl implements SessionRepository {
         if (item is Map)
           ConversationSession.fromJson(Map<String, dynamic>.from(item)),
     ];
+  }
+
+  /// Danh sách tóm tắt sidebar qua HTTP `/api/sessions` dưới dạng [SessionSummary]
+  @override
+  Future<List<SessionSummary>?> fetchRemoteSessionSummaries(
+    String address,
+  ) async {
+    final map = await restGetJson(address, '/api/sessions');
+    if (map == null || map['sessions'] is! List) return null;
+    return [
+      for (final item in map['sessions'] as List)
+        if (item is Map)
+          SessionSummary.fromJson(Map<String, dynamic>.from(item)),
+    ];
+  }
+
+  /// Lấy một trang đồng bộ hội thoại theo `syncId` qua HTTP `GET /api/conversation/sync`.
+  @override
+  Future<ConversationSyncPage?> fetchConversationSyncPage({
+    required String address,
+    required String syncId,
+    String? pageToken,
+  }) async {
+    final baseUrl = normalizeBaseUrl(address);
+    final uri = Uri.parse('$baseUrl/api/conversation/sync').replace(
+      queryParameters: {
+        'syncId': syncId,
+        if (pageToken != null && pageToken.isNotEmpty) 'pageToken': pageToken,
+      },
+    );
+    try {
+      final reply = await httpRequest(
+        'GET',
+        uri,
+        timeout: const Duration(seconds: 15),
+      );
+      Map<String, dynamic>? map;
+      if (reply.text.isNotEmpty) {
+        final decoded = jsonDecode(reply.text);
+        if (decoded is Map) {
+          map = Map<String, dynamic>.from(decoded);
+        }
+      }
+      if (map != null) {
+        final page = ConversationSyncPage.fromJson(
+          map,
+          httpStatus: reply.status,
+        );
+        if (reply.status >= 200 && reply.status < 300) {
+          return page;
+        }
+        return ConversationSyncPage(
+          ok: false,
+          rootId: page.rootId,
+          mode: page.mode,
+          throughCursor: page.throughCursor,
+          error: page.error.isNotEmpty
+              ? page.error
+              : 'Lỗi đồng bộ hội thoại (HTTP ${reply.status})',
+          errorCode: page.errorCode,
+          resetRequired: page.resetRequired,
+          reason: page.reason,
+          httpStatus: reply.status,
+        );
+      }
+      return ConversationSyncPage(
+        ok: false,
+        error: 'Lỗi đồng bộ hội thoại (HTTP ${reply.status})',
+        httpStatus: reply.status,
+      );
+    } catch (_) {
+      return null;
+    }
   }
 
   /// Metadata server qua HTTP `/api/meta`
@@ -257,8 +311,7 @@ class SessionRepositoryImpl implements SessionRepository {
           'id': sessionId.trim(),
           if (beforeStepIndex != null && beforeStepIndex > 0)
             'beforeStep': beforeStepIndex.toString(),
-          if (beforeAt != null)
-            'beforeAt': beforeAt.toUtc().toIso8601String(),
+          if (beforeAt != null) 'beforeAt': beforeAt.toUtc().toIso8601String(),
           'limit': limit.toString(),
         },
       );
@@ -313,6 +366,5 @@ class SessionRepositoryImpl implements SessionRepository {
   void _requestSyncOn() {
     _gateway.emit('request-sessions');
     _gateway.emit('request-meta');
-    _gateway.emit('request-streams');
   }
 }

@@ -35,9 +35,7 @@ extension _CanvasExtPmPlans on _ChatCanvasViewState {
     );
     return [
       for (final plan in _pmPlans)
-        if (plan.status != 'rejected' &&
-            _pmPlanInTurn(plan, span))
-          plan,
+        if (plan.status != 'rejected' && _pmPlanInTurn(plan, span)) plan,
     ];
   }
 
@@ -78,16 +76,20 @@ extension _CanvasExtPmPlans on _ChatCanvasViewState {
       }
     }
     if (sid.isNotEmpty) {
+      final syncLocked = _isSyncLocked;
       for (final plan in _pmPlansOfTurn(turn)) {
         if (!plan.isActive) continue;
         banners.add(
           Padding(
             key: ValueKey('pm-plan-banner-${plan.planId}'),
             padding: const EdgeInsets.only(bottom: 6),
-            child: PmPlanBannerCard(
-              serverAddress: widget.serverBaseUrl,
-              conversationId: sid,
-              onChanged: _refreshPmPlans,
+            child: _lockInteractiveArea(
+              locked: syncLocked,
+              child: PmPlanBannerCard(
+                serverAddress: widget.serverBaseUrl,
+                conversationId: sid,
+                onChanged: _refreshPmPlans,
+              ),
             ),
           ),
         );
@@ -130,10 +132,7 @@ extension _CanvasExtPmPlans on _ChatCanvasViewState {
               ? Colors.white.withValues(alpha: 0.06)
               : Colors.black.withValues(alpha: 0.04),
           borderRadius: BorderRadius.circular(12),
-          border: Border.all(
-            color: accent.withAlpha(150),
-            width: 0.8,
-          ),
+          border: Border.all(color: accent.withAlpha(150), width: 0.8),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,

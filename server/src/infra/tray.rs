@@ -171,6 +171,14 @@ impl Tray for MuopAgentTray {
                 ..Default::default()
             }
             .into(),
+            StandardItem {
+                label: "🖥 Chọn màn hình quay…".to_string(),
+                icon_name: "video-display".to_string(),
+                enabled: true,
+                activate: Box::new(|this: &mut Self| this.screen.reselect_from_tray()),
+                ..Default::default()
+            }
+            .into(),
             CheckmarkItem {
                 label: screen_label(&self.screen.status()),
                 checked: self.screen.is_active(),

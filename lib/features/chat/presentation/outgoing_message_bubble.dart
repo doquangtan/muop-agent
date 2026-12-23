@@ -5,9 +5,11 @@ import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/chat/domain/outgoing_message.dart';
 
-/// Bong bóng tin nhắn vừa gửi (hiện ngay trên khung chat).
+/// Bong bóng tin nhắn tạm (chỉ hiện khi đang gửi hoặc lỗi xác định).
 ///
-/// Trạng thái: đang gửi (animation), đã gửi (giữ nguyên, không có chữ trạng thái), lỗi (thử lại / huỷ).
+/// Khi máy chủ xác nhận `accepted` (kể cả `steer` và `followUp`), widget này bị gỡ ngay khỏi danh
+/// sách chat thay vì chuyển sang trạng thái "Đã gửi". Trạng thái `pending`/`unknown` dùng
+/// [OutgoingStatusBanner] ở thanh trạng thái ngoài danh sách chat.
 class OutgoingMessageBubble extends StatelessWidget {
   const OutgoingMessageBubble({
     super.key,
@@ -32,6 +34,7 @@ class OutgoingMessageBubble extends StatelessWidget {
     final text = message.text.isNotEmpty
         ? message.text
         : 'Ảnh đính kèm (${message.imageCount})';
+    final showImageBadge = message.text.isNotEmpty && message.imageCount > 0;
 
     final bubble = Container(
       key: const Key('outgoing-user-bubble'),
@@ -56,18 +59,46 @@ class OutgoingMessageBubble extends StatelessWidget {
         horizontal: isMobile ? 14 : 18,
         vertical: isMobile ? 10 : 12,
       ),
-      child: Text(
-        text,
-        style: TextStyle(
-          fontSize: isMobile ? 13.5 : 14,
-          height: 1.45,
-          color: chatTheme.userBubbleText,
-          fontWeight: FontWeight.w500,
-        ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.end,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            text,
+            style: TextStyle(
+              fontSize: isMobile ? 13.5 : 14,
+              height: 1.45,
+              color: chatTheme.userBubbleText,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+          if (showImageBadge) ...[
+            const SizedBox(height: 6),
+            Row(
+              key: const Key('outgoing-image-count'),
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.image_outlined,
+                  size: 13,
+                  color: chatTheme.userBubbleText.withValues(alpha: 0.8),
+                ),
+                const SizedBox(width: 4),
+                Text(
+                  '${message.imageCount} ảnh đính kèm',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: chatTheme.userBubbleText.withValues(alpha: 0.8),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ],
       ),
     );
 
-    // Đang gửi thì mờ nhẹ; chuyển sang đã gửi/lỗi có animation (trừ khi bật giảm chuyển động)
+    // Đang gửi thì mờ nhẹ; chuyển sang lỗi có animation (trừ khi bật giảm chuyển động).
     final body = AnimatedOpacity(
       duration: reduceMotion
           ? Duration.zero
@@ -112,8 +143,7 @@ class OutgoingMessageBubble extends StatelessWidget {
                       ),
                     ],
                   )
-                : failed
-                ? _StatusRow(
+                : _StatusRow(
                     key: const ValueKey('failed'),
                     children: [
                       Icon(
@@ -144,38 +174,85 @@ class OutgoingMessageBubble extends StatelessWidget {
                         child: const Text('Huỷ'),
                       ),
                     ],
-                  )
-                : message.delivery.isNotEmpty
-                ? _StatusRow(
-                    key: ValueKey('delivery-${message.delivery}'),
-                    children: [
-                      Icon(
-                        message.delivery == 'steer'
-                            ? Icons.subdirectory_arrow_left_rounded
-                            : Icons.schedule_rounded,
-                        size: 15,
-                        color: scheme.onSurfaceVariant,
-                      ),
-                      const SizedBox(width: 6),
-                      Flexible(
-                        child: Text(
-                          message.delivery == 'steer'
-                              ? 'Đã chèn vào lượt đang chạy'
-                              : 'Đã xếp hàng, sẽ gửi khi lượt hiện tại xong',
-                          key: const Key('outgoing-delivery-label'),
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: scheme.onSurfaceVariant,
-                          ),
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                    ],
-                  )
-                : const SizedBox.shrink(key: ValueKey('sent')),
+                  ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// Thanh trạng thái tại chỗ cho các trường hợp tách khỏi danh sách bong bóng chat:
+/// đang chờ ID tin đầu (`accepted` chưa có room), `pending`, hoặc `unknown` sau timeout/mất ACK.
+class OutgoingStatusBanner extends StatelessWidget {
+  const OutgoingStatusBanner({
+    super.key,
+    required this.label,
+    this.checking = false,
+    this.onRecheck,
+  });
+
+  final String label;
+  final bool checking;
+  final VoidCallback? onRecheck;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = context.scheme;
+    final reduceMotion = reduceMotionOf(context);
+    return AnimatedSize(
+      duration: reduceMotion
+          ? Duration.zero
+          : const Duration(milliseconds: 200),
+      curve: Curves.easeOutCubic,
+      child: Container(
+        key: const Key('outgoing-status-banner'),
+        margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        decoration: BoxDecoration(
+          color: scheme.surfaceContainerHigh,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: scheme.outlineVariant, width: 0.8),
+        ),
+        child: Row(
+          children: [
+            AnimatedSwitcher(
+              duration: reduceMotion
+                  ? Duration.zero
+                  : const Duration(milliseconds: 180),
+              child: checking
+                  ? ThrottledSpinner(
+                      key: const ValueKey('checking'),
+                      size: 14,
+                      strokeWidth: 2,
+                      color: scheme.primary,
+                    )
+                  : Icon(
+                      Icons.info_outline_rounded,
+                      key: const ValueKey('idle'),
+                      size: 16,
+                      color: scheme.onSurfaceVariant,
+                    ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                label,
+                style: TextStyle(fontSize: 12.5, color: scheme.onSurface),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            if (onRecheck != null) ...[
+              const SizedBox(width: 8),
+              TextButton(
+                key: const Key('outgoing-recheck'),
+                onPressed: checking ? null : onRecheck,
+                child: const Text('Kiểm tra lại'),
+              ),
+            ],
+          ],
+        ),
       ),
     );
   }

@@ -1055,6 +1055,7 @@ mod lane_scope_tests {
             vietnamese_title: String::new(),
             vietnamese_detail: String::new(),
             model: String::new(),
+            model_effort: String::new(),
             provider: String::new(),
             image_count: 0,
             image_urls: Vec::new(),

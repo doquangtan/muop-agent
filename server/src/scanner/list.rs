@@ -7,15 +7,14 @@ pub fn scan_all_sessions_unfiltered(
     max_sessions: usize,
 ) -> Vec<ConversationSession> {
     let brain_dir = brain_root();
-    if !brain_dir.exists() {
-        return Vec::new();
-    }
 
     let mut child_subagent_ids: HashSet<String> = HashSet::new();
 
     let mut entries: Vec<(String, DateTime<Utc>)> = Vec::new();
 
-    if let Ok(read_dir) = fs::read_dir(&brain_dir) {
+    let read_dir = fs::read_dir(&brain_dir);
+    let brain_available = read_dir.is_ok();
+    if let Ok(read_dir) = read_dir {
         for entry in read_dir.flatten() {
             let path = entry.path();
             if path.is_dir() {
@@ -59,8 +58,10 @@ pub fn scan_all_sessions_unfiltered(
         }
     }
     // Xóa metadata của conversation đã bị xóa khỏi đĩa
-    let on_disk: HashSet<String> = entries.iter().map(|(id, _)| id.clone()).collect();
-    crate::infra::store::transcript_meta_prune("agy", &on_disk);
+    if brain_available {
+        let on_disk: HashSet<String> = entries.iter().map(|(id, _)| id.clone()).collect();
+        crate::infra::store::transcript_meta_prune("agy", &on_disk);
+    }
 
     entries.sort_by(|a, b| b.1.cmp(&a.1));
 
@@ -282,6 +283,7 @@ pub fn scan_all_sessions_unfiltered(
                         vietnamese_title: "Tiến trình Agent bị gián đoạn".to_string(),
                         vietnamese_detail: "Tiến trình xử lý của Agent đã bị ngắt do server restart hoặc dừng đột ngột. Bạn có thể tiếp tục bằng cách gửi tin nhắn tiếp theo.".to_string(),
                         model: String::new(),
+                        model_effort: String::new(),
                         provider: String::new(),
                         image_count: 0,
                         image_urls: Vec::new(),

@@ -420,23 +420,26 @@ class DelegationRepository {
       connectEvents ?? AppDependencies.socket.connectEvents;
 }
 
-/// Giải mã payload socket `pm:event` (`{parentConversationId, event}`).
+/// Giải mã payload socket `pm:event` (`{parentConversationId, rootId?, event}`).
 /// Nếu [parentConversationId] được truyền và không khớp thì trả `null`.
 PmEvent? parsePmEventSocketPayload(
   dynamic data, {
   String? parentConversationId,
 }) {
-  if (data is! Map) return null;
-  final outerParent = '${data['parentConversationId'] ?? ''}'.trim();
-  final rawEvent = data['event'];
+  final value = (data is List && data.isNotEmpty) ? data.first : data;
+  if (value is! Map) return null;
+  final outerParent = '${value['parentConversationId'] ?? ''}'.trim();
+  final outerRoot = '${value['rootId'] ?? value['rootConversationId'] ?? ''}'
+      .trim();
+  final rawEvent = value['event'];
   final Map<String, dynamic>? eventMap = rawEvent is Map
       ? Map<String, dynamic>.from(rawEvent)
-      : (data.containsKey('kind') ? Map<String, dynamic>.from(data) : null);
+      : (value.containsKey('kind') ? Map<String, dynamic>.from(value) : null);
   if (eventMap == null) return null;
   final parsed = PmEvent.fromJson(eventMap);
   final filter = (parentConversationId ?? '').trim();
   if (filter.isNotEmpty) {
-    final matchesOuter = outerParent == filter;
+    final matchesOuter = outerParent == filter || outerRoot == filter;
     final matchesInner = parsed.parentConversationId == filter;
     if (!matchesOuter && !matchesInner) return null;
   }

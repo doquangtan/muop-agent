@@ -95,13 +95,24 @@ const List<String> kCodexEffortLevels = [
   'xhigh',
 ];
 
-bool _isCodexModelId(String id) {
-  final raw = id.startsWith('peer:') ? id.substring('peer:'.length) : id;
-  return raw.startsWith('codex:');
+String _localModelId(String id) =>
+    id.startsWith('peer:') ? id.substring('peer:'.length) : id;
+
+String _bareModelId(String id) {
+  final raw = _localModelId(id);
+  final colon = raw.indexOf(':');
+  return colon < 0 ? raw : raw.substring(colon + 1);
+}
+
+bool isCodexModelId(String id) {
+  final raw = _localModelId(id).toLowerCase();
+  return raw.startsWith('codex:') ||
+      raw.startsWith('codex-cli:') ||
+      RegExp(r'^(gpt[-_ ]|o[1-9](?:[-_ ]|$))').hasMatch(raw);
 }
 
 List<String> _effectiveLevelsFor(String id, List<String> levels) {
-  if (!_isCodexModelId(id)) return levels;
+  if (!isCodexModelId(id)) return levels;
   final merged = [...kCodexEffortLevels];
   for (final l in levels) {
     if (!merged.contains(l)) merged.add(l);
@@ -139,19 +150,103 @@ String _stripEffortSuffixFromLabel(String label, List<String> levels) {
   return (isEffort ? label.substring(0, match.start) : label).trim();
 }
 
-/// Tên nhóm khi không có nhãn từ server: bỏ tiền tố provider, viết hoa từng từ
-String _fallbackGroupLabel(String groupId) {
-  final colon = groupId.indexOf(':');
-  final bare = colon >= 0 ? groupId.substring(colon + 1) : groupId;
-  return bare
-      .split(RegExp(r'[-_]'))
-      .where((w) => w.isNotEmpty)
+String _modelWord(String word) => switch (word.toLowerCase()) {
+  'gpt' => 'GPT',
+  'oss' => 'OSS',
+  _ => word[0].toUpperCase() + word.substring(1),
+};
+
+/// Base model name. The wire id is kept separately for selection and sends.
+String _groupLabel(String groupId, String advertised, List<String> levels) {
+  final bare = _bareModelId(groupId);
+  final label = _stripEffortSuffixFromLabel(advertised, levels);
+  if (bare.isEmpty) {
+    return switch (_localModelId(groupId)) {
+      'codex:' || 'codex-cli:' => 'Codex',
+      'claude-cli:' => 'Claude Code',
+      'agy:' => 'Antigravity',
+      _ => label,
+    };
+  }
+  if (label.isNotEmpty &&
+      (!isCodexModelId(groupId) ||
+          (!RegExp(r'^gpt[-_ ]', caseSensitive: false).hasMatch(bare) &&
+              label.toLowerCase() != bare.toLowerCase()))) {
+    return label;
+  }
+  if (bare == 'agy') return 'Antigravity';
+  if (bare == 'claude-cli') return 'Claude Code';
+  if (bare == 'codex' || bare == 'codex-cli') return 'Codex';
+
+  final words = bare.split(RegExp(r'[-_\s]+')).where((w) => w.isNotEmpty);
+  if (bare.startsWith('claude-')) {
+    final parts = words.skip(1);
+    final version = parts.where((part) => RegExp(r'^\d{1,2}$').hasMatch(part));
+    final family = parts.where((part) => RegExp(r'^[A-Za-z]').hasMatch(part));
+    return [
+      'Claude',
+      if (family.isNotEmpty) _modelWord(family.first),
+      if (version.isNotEmpty) version.join('.'),
+    ].join(' ');
+  }
+  return words
       .map(
-        (w) => w.length == 1
-            ? w.toUpperCase()
-            : w[0].toUpperCase() + w.substring(1),
+        isCodexModelId(groupId)
+            ? _modelWord
+            : (word) => word[0].toUpperCase() + word.substring(1),
       )
       .join(' ');
+}
+
+/// Human-readable model and effort, using the saved effort ahead of any suffix.
+String formatModelDisplay(
+  String id, {
+  Map<String, String> labels = const {},
+  List<String> effortLevels = kFallbackEffortLevels,
+  String explicitEffort = '',
+  bool includeEffort = true,
+}) {
+  final raw = id.trim();
+  if (raw.isEmpty) return '';
+  final baseId = _localModelId(raw);
+  final levels = _effectiveLevelsFor(raw, effortLevels);
+  final parsed = parseModelId(raw, levels: levels);
+  final effort = explicitEffort.trim().isNotEmpty
+      ? explicitEffort.trim().toLowerCase()
+      : parsed.effort;
+  final peer = raw.startsWith('peer:');
+  final qualified = baseId.contains(':')
+      ? [baseId]
+      : [
+          baseId,
+          if (isCodexModelId(baseId)) 'codex:$baseId',
+          if (baseId.startsWith('claude-')) 'claude-cli:$baseId',
+          'agy:$baseId',
+        ];
+  if (effort != null && parsed.effort == null) {
+    qualified.insertAll(0, [for (final key in qualified) '$key-$effort']);
+  }
+  final label =
+      [
+            raw,
+            parsed.groupId,
+            if (peer)
+              for (final key in qualified) 'peer:$key',
+            ...qualified,
+          ]
+          .map((key) => labels[key] ?? '')
+          .firstWhere((v) => v.trim().isNotEmpty, orElse: () => '');
+  final name = _groupLabel(parsed.groupId, label, levels);
+  final advertisedEffort = RegExp(r'\(([^()]*)\)\s*$')
+      .firstMatch(label)
+      ?.group(1)
+      ?.trim()
+      .toLowerCase();
+  final shownEffort =
+      effort ?? (levels.contains(advertisedEffort) ? advertisedEffort : null);
+  return includeEffort && shownEffort != null && name.isNotEmpty
+      ? '$name (${ModelGroup.effortLabel(shownEffort)})'
+      : name;
 }
 
 /// Gom danh sách model thành nhóm, giữ thứ tự xuất hiện lần đầu.
@@ -194,9 +289,7 @@ List<ModelGroup> groupModels(
           (o) => o.label.isNotEmpty,
           orElse: () => options.first,
         );
-        final label = sample.label.isNotEmpty
-            ? _stripEffortSuffixFromLabel(sample.label, groupLevels)
-            : _fallbackGroupLabel(groupId);
+        final label = _groupLabel(groupId, sample.label, groupLevels);
         return ModelGroup(id: groupId, label: label, options: options);
       }(),
   ];
@@ -227,8 +320,8 @@ int _selectionSectionRank(ModelGroup group) {
   final providerRank = raw.startsWith('claude-cli:')
       ? 0
       : raw.startsWith('codex:')
-          ? 2
-          : 1;
+      ? 2
+      : 1;
   return (peer ? 3 : 0) + providerRank;
 }
 

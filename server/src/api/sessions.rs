@@ -103,21 +103,39 @@ pub async fn handle_session_steps(
         .cloned();
 
     let sid = session_id.to_string();
+    let before_id = params
+        .get("beforeStepId")
+        .or_else(|| params.get("before_step_id"))
+        .cloned();
     let page = tokio::task::spawn_blocking(move || {
-        crate::chat::thread::steps_page(&sid, before_at.as_deref(), before_step, limit)
+        let root = crate::conversation_sync::root_id(&sid);
+        if root.is_empty() || crate::infra::store::hidden_conversation_ids().contains(&sid) {
+            return None;
+        }
+        match crate::conversation_sync::history(
+            &root,
+            before_id.as_deref(),
+            before_at.as_deref(),
+            before_step,
+            limit,
+        ) {
+            Ok(Some(page)) => Some(page),
+            Ok(None) if before_id.is_none() => {
+                crate::chat::thread::steps_page(&sid, before_at.as_deref(), before_step, limit)
+                    .and_then(|p| serde_json::to_value(p).ok())
+            }
+            _ => None,
+        }
     })
     .await
     .ok()
     .flatten();
     if let Some(page) = page {
-        (
-            StatusCode::OK,
-            Json(serde_json::to_value(&page).unwrap_or_default()),
-        )
+        (StatusCode::OK, Json(page))
     } else {
         (
             StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Session not found"})),
+            Json(serde_json::json!({"error": "Không tải được lịch sử hội thoại."})),
         )
     }
 }

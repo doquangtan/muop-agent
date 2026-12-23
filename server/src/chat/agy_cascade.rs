@@ -158,7 +158,7 @@ fn start_blocking(client: &HubClient, req: Request) -> Result<Started, String> {
             .and_then(|r| r.questions.get(&cid_in).cloned());
         if let Some(q) = pending {
             let cursor = total_steps(client, &cid_in)?;
-            answer_blocking(client, &cid_in, &q, &req.text)?;
+            answer_blocking(client, &cid_in, &q, &req.text).map_err(tag_send_error)?;
             if let Ok(mut r) = registry().lock() {
                 r.questions.remove(&cid_in);
             }
@@ -189,15 +189,17 @@ fn start_blocking(client: &HubClient, req: Request) -> Result<Started, String> {
     let message_text = req
         .text
         .replace(crate::delegation::PENDING_NEW_CONV_ID, &cid);
-    client.call(
-        "SendUserCascadeMessage",
-        &json!({
-            "cascadeId": cid,
-            "items": [{ "text": message_text }],
-            "cascadeConfig": send_cascade_config(&enum_name),
-        }),
-        RPC_TIMEOUT,
-    )?;
+    client
+        .call(
+            "SendUserCascadeMessage",
+            &json!({
+                "cascadeId": cid,
+                "items": [{ "text": message_text }],
+                "cascadeConfig": send_cascade_config(&enum_name),
+            }),
+            RPC_TIMEOUT,
+        )
+        .map_err(tag_send_error)?;
     Ok(Started {
         cascade_id: cid,
         cursor,
@@ -1704,14 +1706,58 @@ fn steer_blocking(client: &HubClient, cid: &str, text: &str, model_id: &str) -> 
     let Some(enum_name) = model_enum(client, model_id)? else {
         return Err(format!("hub agy không có model {model_id}"));
     };
-    client.call(
-        "SendUserCascadeMessage",
-        &json!({
-            "cascadeId": cid,
-            "items": [{ "text": text }],
-            "cascadeConfig": send_cascade_config(&enum_name),
-        }),
-        RPC_TIMEOUT,
-    )?;
+    client
+        .call(
+            "SendUserCascadeMessage",
+            &json!({
+                "cascadeId": cid,
+                "items": [{ "text": text }],
+                "cascadeConfig": send_cascade_config(&enum_name),
+            }),
+            RPC_TIMEOUT,
+        )
+        .map_err(tag_send_error)?;
     Ok(())
+}
+
+/// Lỗi của lời gọi gửi tin tới hub. Chỉ chắc chắn tin CHƯA tới hub khi không kết nối được, hoặc hub trả lỗi
+/// HTTP (đã từ chối). Các lỗi khác (ghi dở, hết thời gian chờ, mất kết nối trước phản hồi) có thể xảy ra sau
+/// khi hub đã nhận tin: đánh dấu để không thử đường khác (tránh gửi hai lần).
+fn tag_send_error(error: String) -> String {
+    if hub_send_error_is_definite(&error) {
+        error
+    } else {
+        super::start::ambiguous_error(error)
+    }
+}
+
+fn hub_send_error_is_definite(error: &str) -> bool {
+    error.starts_with("không kết nối được hub agy") || error.starts_with("hub agy trả lỗi")
+}
+
+#[cfg(test)]
+mod send_error_tests {
+    use super::*;
+
+    #[test]
+    fn only_refused_or_rejected_sends_are_definite() {
+        assert!(hub_send_error_is_definite(
+            "không kết nối được hub agy: refused"
+        ));
+        assert!(hub_send_error_is_definite(
+            "hub agy trả lỗi 400: plan model not specified"
+        ));
+        assert!(!hub_send_error_is_definite(
+            "hub agy không trả lời SendUserCascadeMessage: timed out"
+        ));
+        assert!(!hub_send_error_is_definite(
+            "không gửi được yêu cầu tới hub agy: broken pipe"
+        ));
+        let tagged = tag_send_error("hub agy không trả lời X: timed out".to_string());
+        assert!(tagged.starts_with(super::super::start::AMBIGUOUS_SEND_TAG));
+        assert_eq!(
+            tag_send_error("hub agy trả lỗi 500: x".to_string()),
+            "hub agy trả lỗi 500: x"
+        );
+    }
 }

@@ -20,6 +20,8 @@ import 'package:muop_agent/features/sftp/data/local_sftp.dart';
 import 'package:muop_agent/features/sftp/data/sftp_repository_impl.dart';
 import 'package:muop_agent/features/sftp/data/sftp_transfers.dart';
 import 'package:muop_agent/features/sftp/domain/sftp_repository.dart';
+import 'package:muop_agent/features/desktop/data/desktop_repository_impl.dart';
+import 'package:muop_agent/features/desktop/domain/desktop_repository.dart';
 import 'package:muop_agent/features/docker/data/docker_repository_impl.dart';
 import 'package:muop_agent/features/docker/domain/docker_repository.dart';
 import 'package:muop_agent/features/processes/data/process_repository_impl.dart';
@@ -42,6 +44,7 @@ import 'package:muop_agent/features/screen/data/screen_repository_impl.dart';
 import 'package:muop_agent/features/screen/domain/screen_repository.dart';
 import 'package:muop_agent/features/server_files/data/server_files_repository_impl.dart';
 import 'package:muop_agent/features/server_files/domain/server_files_repository.dart';
+import 'package:muop_agent/features/sessions/data/conversation_sync_controller.dart';
 import 'package:muop_agent/features/sessions/data/session_repository_impl.dart';
 import 'package:muop_agent/features/sessions/domain/session_repository.dart';
 import 'package:muop_agent/features/setup/data/setup_repository_impl.dart';
@@ -89,9 +92,21 @@ class AppDependencies {
   static final FsmountRepository fsmount = FsmountRepositoryImpl(socket);
   static final QuotaRepository quota = QuotaRepositoryImpl();
   static final ScreenRepository screen = ScreenRepositoryImpl(socket);
+  static final DesktopRepository desktop = DesktopRepositoryImpl(socket);
   static final AgyAuthRepository agyAuth = AgyAuthRepositoryImpl(socket);
   static final ClaudeAuthRepository claudeAuth = ClaudeAuthRepositoryImpl(
     socket,
   );
   static final SetupRepository setup = SetupRepositoryImpl(socket);
+
+  /// Tạo [ConversationSyncController] dùng chung cổng [socket] và [sessions] cho ChatView.
+  static ConversationSyncController createConversationSyncController(
+    String serverAddress,
+  ) {
+    return ConversationSyncController(
+      gateway: socket,
+      serverAddress: serverAddress,
+      sessionRepository: sessions,
+    );
+  }
 }

@@ -1,44 +1,109 @@
+import 'dart:typed_data';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
+import 'package:muop_agent/features/chat/domain/chat_entities.dart';
 import 'package:muop_agent/features/chat/domain/outgoing_message.dart';
 import 'package:muop_agent/features/chat/presentation/outgoing_message_bubble.dart';
 
-/// Tin đang gửi: có animation đang gửi, không có nút. Lỗi: có Thử lại / Huỷ và gọi đúng callback.
-/// Đã gửi: giữ nguyên bong bóng, không có chữ trạng thái.
+ChatImageAttachment _img(String name) => ChatImageAttachment(
+  name: name,
+  mimeType: 'image/png',
+  bytes: Uint8List.fromList([1, 2, 3]),
+);
+
+OutgoingMessage _msg(
+  OutgoingStatus status, {
+  String id = 'm1',
+  String text = 'Xin chào',
+  String error = '',
+  List<ChatImageAttachment> images = const [],
+}) => OutgoingMessage(
+  id: id,
+  text: text,
+  images: images,
+  targetKey: 'c1',
+  projectPath: '/p',
+  model: 'agy:x',
+  agentName: 'Coordinator',
+  createdAt: DateTime(2026, 12, 23, 10),
+  status: status,
+  error: error,
+);
+
+Widget _host(Widget child) => MaterialApp(
+  theme: buildAppTheme(
+    brightness: Brightness.dark,
+    seedColor: const Color(0xFF4C8DFF),
+  ),
+  home: Scaffold(body: SingleChildScrollView(child: child)),
+);
+
+/// Khung thử tối giản mô phỏng đúng luồng tích hợp của ChatView với [OutgoingDispatchState].
+class _OutgoingHarness extends StatefulWidget {
+  const _OutgoingHarness({required this.controller});
+  final _HarnessController controller;
+
+  @override
+  State<_OutgoingHarness> createState() => _OutgoingHarnessState();
+}
+
+class _HarnessController {
+  late void Function(OutgoingMessage) onStart;
+  late void Function(ChatSendResult) onResult;
+  late void Function(String) onSocketStep;
+}
+
+class _OutgoingHarnessState extends State<_OutgoingHarness> {
+  OutgoingDispatchState _state = const OutgoingDispatchState();
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.onStart = (m) =>
+        setState(() => _state = startOutgoing(_state, m));
+    widget.controller.onResult = (r) =>
+        setState(() => _state = settleOutgoingByResult(_state, r));
+    widget.controller.onSocketStep = (id) =>
+        setState(() => _state = settleOutgoingFromSocket(_state, id));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final visible = _state.visibleFor('c1');
+    final unconfirmed = _state.unconfirmedFor('c1');
+    return Column(
+      children: [
+        for (final m in visible)
+          OutgoingMessageBubble(
+            key: ValueKey('outgoing_${m.id}'),
+            message: m,
+            isMobile: false,
+            onRetry: () => setState(() => _state = retryOutgoing(_state, m.id)),
+            onCancel: () =>
+                setState(() => _state = cancelOutgoing(_state, m.id)),
+          ),
+        for (final u in unconfirmed)
+          OutgoingStatusBanner(
+            key: ValueKey('banner_${u.id}'),
+            label: u.statusLabel,
+            checking: u.status == ChatSendStatus.pending,
+            onRecheck: () {},
+          ),
+      ],
+    );
+  }
+}
+
 void main() {
-  OutgoingMessage msg(OutgoingStatus status, {String error = ''}) =>
-      OutgoingMessage(
-        id: 'm1',
-        text: 'Xin chào',
-        images: const [],
-        targetKey: 'c1',
-        projectPath: '/p',
-        model: 'agy:x',
-        agentName: 'Coordinator',
-        baselineCount: 0,
-        createdAt: DateTime(2026, 12, 2, 10),
-        status: status,
-        error: error,
-      );
-
-  Widget host(Widget child) => MaterialApp(
-    theme: buildAppTheme(
-      brightness: Brightness.dark,
-      seedColor: const Color(0xFF4C8DFF),
-    ),
-    home: Scaffold(
-      body: SingleChildScrollView(child: child),
-    ),
-  );
-
   testWidgets('đang gửi: hiện Đang gửi, không có nút thử lại / huỷ', (
     tester,
   ) async {
     await tester.pumpWidget(
-      host(
+      _host(
         OutgoingMessageBubble(
-          message: msg(OutgoingStatus.sending),
+          message: _msg(OutgoingStatus.sending),
           isMobile: false,
           onRetry: () {},
           onCancel: () {},
@@ -52,101 +117,236 @@ void main() {
     expect(find.text('Xin chào'), findsOneWidget);
   });
 
-  testWidgets('lỗi: hiện lý do, Thử lại và Huỷ gọi đúng callback', (
+  testWidgets(
+    'lỗi: hiện lý do, số ảnh đính kèm, Thử lại và Huỷ gọi đúng callback',
+    (tester) async {
+      var retried = 0;
+      var cancelled = 0;
+      await tester.pumpWidget(
+        _host(
+          OutgoingMessageBubble(
+            message: _msg(
+              OutgoingStatus.failed,
+              error: 'bị từ chối',
+              images: [_img('a.png'), _img('b.png')],
+            ),
+            isMobile: false,
+            onRetry: () => retried++,
+            onCancel: () => cancelled++,
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.textContaining('Chưa gửi được: bị từ chối'), findsOneWidget);
+      expect(find.text('2 ảnh đính kèm'), findsOneWidget);
+      expect(find.text('Đang gửi…'), findsNothing);
+
+      await tester.tap(find.byKey(const Key('outgoing-retry')));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('outgoing-cancel')));
+      await tester.pump();
+      expect(retried, 1);
+      expect(cancelled, 1);
+    },
+  );
+
+  testWidgets(
+    'gửi thành công xóa widget ngay ở khung hình kế tiếp trước socket',
+    (tester) async {
+      final ctrl = _HarnessController();
+      await tester.pumpWidget(_host(_OutgoingHarness(controller: ctrl)));
+
+      ctrl.onStart(_msg(OutgoingStatus.sending, id: 'm-ok', text: 'Tin 1'));
+      await tester.pump();
+      expect(find.byType(OutgoingMessageBubble), findsOneWidget);
+      expect(find.text('Đang gửi…'), findsOneWidget);
+
+      // Server xác nhận accepted trước khi socket trả bước thật
+      ctrl.onResult(
+        const ChatSendResult(
+          ok: true,
+          status: ChatSendStatus.accepted,
+          clientMessageId: 'm-ok',
+          conversationId: 'c1',
+          rootId: 'c1',
+          projectPath: '/p',
+          delivery: 'steer',
+        ),
+      );
+      await tester.pump();
+      expect(find.byType(OutgoingMessageBubble), findsNothing);
+      expect(find.byType(OutgoingStatusBanner), findsNothing);
+      expect(find.text('Đã gửi'), findsNothing);
+      expect(find.text('Đã chèn vào lượt đang chạy'), findsNothing);
+    },
+  );
+
+  testWidgets('lỗi giữ nội dung & ảnh để retry, thành công xóa ngay', (
     tester,
   ) async {
-    var retried = 0;
-    var cancelled = 0;
-    await tester.pumpWidget(
-      host(
-        OutgoingMessageBubble(
-          message: msg(OutgoingStatus.failed, error: 'mất mạng'),
-          isMobile: false,
-          onRetry: () => retried++,
-          onCancel: () => cancelled++,
-        ),
+    final ctrl = _HarnessController();
+    await tester.pumpWidget(_host(_OutgoingHarness(controller: ctrl)));
+
+    ctrl.onStart(
+      _msg(
+        OutgoingStatus.sending,
+        id: 'm-retry',
+        text: 'Tin có ảnh',
+        images: [_img('1.png')],
       ),
     );
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(find.textContaining('Chưa gửi được: mất mạng'), findsOneWidget);
-    expect(find.text('Đang gửi…'), findsNothing);
+    await tester.pump();
+
+    ctrl.onResult(
+      const ChatSendResult(
+        ok: false,
+        status: ChatSendStatus.failed,
+        clientMessageId: 'm-retry',
+        conversationId: 'c1',
+        projectPath: '/p',
+        error: 'lỗi trước khi chạy',
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.text('Tin có ảnh'), findsOneWidget);
+    expect(find.text('1 ảnh đính kèm'), findsOneWidget);
+    expect(find.byKey(const Key('outgoing-retry')), findsOneWidget);
 
     await tester.tap(find.byKey(const Key('outgoing-retry')));
     await tester.pump();
-    await tester.tap(find.byKey(const Key('outgoing-cancel')));
-    await tester.pump();
-    expect(retried, 1);
-    expect(cancelled, 1);
-  });
+    expect(find.text('Đang gửi…'), findsOneWidget);
 
-  testWidgets('đã gửi: giữ nguyên bong bóng, không có trạng thái hay nút', (
-    tester,
-  ) async {
-    await tester.pumpWidget(
-      host(
-        OutgoingMessageBubble(
-          message: msg(OutgoingStatus.sent),
-          isMobile: true,
-          onRetry: () {},
-          onCancel: () {},
-        ),
+    ctrl.onResult(
+      const ChatSendResult(
+        ok: true,
+        status: ChatSendStatus.accepted,
+        clientMessageId: 'm-retry',
+        conversationId: 'c1',
+        rootId: 'c1',
+        projectPath: '/p',
       ),
     );
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(find.text('Xin chào'), findsOneWidget);
-    expect(find.text('Đang gửi…'), findsNothing);
-    expect(find.byKey(const Key('outgoing-retry')), findsNothing);
-    expect(find.byKey(const Key('outgoing-delivery-label')), findsNothing);
+    await tester.pump();
+    expect(find.byType(OutgoingMessageBubble), findsNothing);
   });
 
-  OutgoingMessage sentWith(String delivery) => OutgoingMessage(
-    id: 'm2',
-    text: 'Bổ sung',
-    images: const [],
-    targetKey: 'c1',
-    projectPath: '/p',
-    model: 'agy:x',
-    agentName: 'Coordinator',
-    baselineCount: 0,
-    createdAt: DateTime(2026, 12, 2, 10),
-    status: OutgoingStatus.sent,
-    delivery: delivery,
+  testWidgets('socket đến trước ACK: xóa ngay, ACK trễ không dựng lại widget', (
+    tester,
+  ) async {
+    final ctrl = _HarnessController();
+    await tester.pumpWidget(_host(_OutgoingHarness(controller: ctrl)));
+
+    ctrl.onStart(_msg(OutgoingStatus.sending, id: 'm-race', text: 'Race'));
+    await tester.pump();
+    expect(find.byType(OutgoingMessageBubble), findsOneWidget);
+
+    ctrl.onSocketStep('m-race');
+    await tester.pump();
+    expect(find.byType(OutgoingMessageBubble), findsNothing);
+
+    ctrl.onResult(
+      const ChatSendResult(
+        ok: false,
+        status: ChatSendStatus.failed,
+        clientMessageId: 'm-race',
+        conversationId: 'c1',
+        projectPath: '/p',
+        error: 'ACK trễ',
+      ),
+    );
+    await tester.pump();
+    expect(find.byType(OutgoingMessageBubble), findsNothing);
+  });
+
+  testWidgets(
+    'timeout tách sang OutgoingStatusBanner, không giữ bong bóng chat',
+    (tester) async {
+      final ctrl = _HarnessController();
+      await tester.pumpWidget(_host(_OutgoingHarness(controller: ctrl)));
+
+      ctrl.onStart(_msg(OutgoingStatus.sending, id: 'm-timeout', text: 'Chờ'));
+      await tester.pump();
+      expect(find.byType(OutgoingMessageBubble), findsOneWidget);
+
+      ctrl.onResult(
+        const ChatSendResult(
+          ok: false,
+          status: ChatSendStatus.unknown,
+          clientMessageId: 'm-timeout',
+          conversationId: '',
+          projectPath: '/p',
+          error: 'timeout',
+        ),
+      );
+      await tester.pump();
+      expect(find.byType(OutgoingMessageBubble), findsNothing);
+      expect(find.byKey(const Key('outgoing-status-banner')), findsOneWidget);
+      expect(
+        find.textContaining('Chưa xác định được trạng thái gửi'),
+        findsOneWidget,
+      );
+      expect(find.byKey(const Key('outgoing-recheck')), findsOneWidget);
+    },
   );
 
-  testWidgets('đã chèn (steer): báo chèn vào lượt đang chạy', (tester) async {
-    await tester.pumpWidget(
-      host(
-        OutgoingMessageBubble(
-          message: sentWith('steer'),
-          isMobile: false,
-          onRetry: () {},
-          onCancel: () {},
-        ),
-      ),
-    );
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(find.text('Đã chèn vào lượt đang chạy'), findsOneWidget);
-    expect(find.textContaining('xếp hàng'), findsNothing);
-  });
-
-  testWidgets('đã xếp hàng (followUp): báo sẽ gửi khi lượt hiện tại xong', (
+  testWidgets('hai tin cùng nội dung hiển thị và xóa độc lập theo ID', (
     tester,
   ) async {
+    final ctrl = _HarnessController();
+    await tester.pumpWidget(_host(_OutgoingHarness(controller: ctrl)));
+
+    ctrl.onStart(_msg(OutgoingStatus.sending, id: 'd1', text: 'Trùng'));
+    ctrl.onStart(_msg(OutgoingStatus.sending, id: 'd2', text: 'Trùng'));
+    await tester.pump();
+    expect(find.byType(OutgoingMessageBubble), findsNWidgets(2));
+
+    ctrl.onResult(
+      const ChatSendResult(
+        ok: true,
+        status: ChatSendStatus.accepted,
+        clientMessageId: 'd1',
+        conversationId: 'c1',
+        rootId: 'c1',
+        projectPath: '/p',
+      ),
+    );
+    await tester.pump();
+    expect(find.byType(OutgoingMessageBubble), findsOneWidget);
+    expect(find.byKey(const ValueKey('outgoing_d1')), findsNothing);
+    expect(find.byKey(const ValueKey('outgoing_d2')), findsOneWidget);
+  });
+
+  testWidgets('OutgoingStatusBanner khóa nút Kiểm tra lại khi đang checking', (
+    tester,
+  ) async {
+    var tapped = 0;
     await tester.pumpWidget(
-      host(
-        OutgoingMessageBubble(
-          message: sentWith('followUp'),
-          isMobile: false,
-          onRetry: () {},
-          onCancel: () {},
+      _host(
+        OutgoingStatusBanner(
+          label: 'Đang kiểm tra trạng thái gửi…',
+          checking: true,
+          onRecheck: () => tapped++,
         ),
       ),
     );
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(
-      find.text('Đã xếp hàng, sẽ gửi khi lượt hiện tại xong'),
-      findsOneWidget,
+    await tester.pump();
+    final button = tester.widget<TextButton>(
+      find.byKey(const Key('outgoing-recheck')),
     );
-    expect(find.text('Đã chèn vào lượt đang chạy'), findsNothing);
+    expect(button.onPressed, isNull);
+    expect(tapped, 0);
+
+    await tester.pumpWidget(
+      _host(
+        OutgoingStatusBanner(
+          label: 'Chưa xác định được trạng thái gửi',
+          checking: false,
+          onRecheck: () => tapped++,
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('outgoing-recheck')));
+    expect(tapped, 1);
   });
 }

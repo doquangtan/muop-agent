@@ -575,7 +575,7 @@ async fn finish_compute(
     if !registered {
         return None;
     }
-    emit_update(state);
+    emit_update(state, &cid);
     Some((retry_at, dto))
 }
 
@@ -667,11 +667,11 @@ async fn fire(state: AppState, conversation_id: String, generation: u64) {
     if let Ok(mut map) = retries().lock() {
         map.insert(conversation_id.clone(), Slot::Firing(pending));
     }
-    emit_update(&state);
+    emit_update(&state, &conversation_id);
 
     let res = super::handoff::send_routed_attempt(state.clone(), request, attempt).await;
     clear_firing(&conversation_id, generation);
-    emit_update(&state);
+    emit_update(&state, &conversation_id);
     state.broadcast_session_update(&res.conversation_id);
     if !res.ok && is_rate_limit_error(&res.error) {
         // Lịch kế tiếp vẫn dùng nội dung gốc; nội dung cấu hình được áp dụng lại khi xếp lịch
@@ -697,7 +697,7 @@ fn ask_user(
         created_at: Utc::now().to_rfc3339(),
     };
     if store::set_retry_decision(&dto, &request) {
-        emit_decision_update(state);
+        emit_decision_update(state, &dto.conversation_id);
     }
 }
 
@@ -715,7 +715,7 @@ pub async fn confirm(
     if !store::delete_retry_decision(cid) {
         return Err("Lượt này đã được xử lý".to_string());
     }
-    emit_decision_update(state);
+    emit_decision_update(state, cid);
     if auto_retry {
         let mut cfg = store::conversation_retry_config(cid).unwrap_or_else(|| RetryConfigDto {
             conversation_id: cid.to_string(),
@@ -758,7 +758,7 @@ pub async fn confirm(
 pub fn dismiss(state: &AppState, conversation_id: &str) -> bool {
     let removed = store::delete_retry_decision(conversation_id.trim());
     if removed {
-        emit_decision_update(state);
+        emit_decision_update(state, conversation_id.trim());
     }
     removed
 }
@@ -768,12 +768,8 @@ pub fn decisions() -> Vec<RetryDecisionDto> {
     store::list_retry_decisions()
 }
 
-pub fn emit_decision_update(state: &AppState) {
-    if let Ok(val) = serde_json::to_value(decisions()) {
-        if let Some(ns) = state.io.of("/") {
-            let _ = ns.emit("retry:decision:update", &val);
-        }
-    }
+fn emit_decision_update(state: &AppState, cid: &str) {
+    state.emit_interaction_update(cid, "retry:decision:update", decisions);
 }
 
 /// Gửi ngay lịch đang chờ của conversation, không đợi hết giờ. Lượt chạy nền; kết quả đi qua
@@ -830,7 +826,7 @@ pub fn apply_config(state: &AppState, cfg: &RetryConfigDto) {
         })
         .unwrap_or(false);
     if changed {
-        emit_update(state);
+        emit_update(state, cid);
     }
 }
 
@@ -851,10 +847,10 @@ pub fn cancel(state: &AppState, conversation_id: &str) -> bool {
         .unwrap_or(false);
     if removed {
         forget_waiting(cid);
-        emit_update(state);
+        emit_update(state, cid);
     }
     if store::delete_retry_decision(cid) {
-        emit_decision_update(state);
+        emit_decision_update(state, cid);
     }
     removed
 }
@@ -905,12 +901,8 @@ pub fn decision_for(conversation_id: &str) -> Option<RetryDecisionDto> {
         .find(|d| d.conversation_id == conversation_id)
 }
 
-pub fn emit_update(state: &AppState) {
-    if let Ok(val) = serde_json::to_value(list()) {
-        if let Some(ns) = state.io.of("/") {
-            let _ = ns.emit("retry:update", &val);
-        }
-    }
+fn emit_update(state: &AppState, cid: &str) {
+    state.emit_interaction_update(cid, "retry:update", list);
 }
 
 /// Khi khởi động: nạp lại các lịch đang chờ đã lưu. Lịch đã quá giờ thì gửi ngay.
@@ -934,7 +926,6 @@ pub fn resume_all(state: &AppState) {
             wait_then_fire(st, conversation_id, generation, retry_at).await;
         });
     }
-    emit_update(state);
 }
 
 #[cfg(test)]

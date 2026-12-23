@@ -40,7 +40,7 @@ type PlanEvent = (&'static str, String, Value);
 
 fn publish(state: Option<&AppState>, plan: &PmPlanDto, (kind, task_id, payload): PlanEvent) {
     if let Some(state) = state {
-        events::append(
+        super::publish_event(
             state,
             &plan.parent_conversation_id,
             &plan.plan_id,
@@ -168,9 +168,10 @@ pub fn compute_waves(tasks: &[PmPlanTaskDto]) -> Result<Vec<usize>, String> {
 }
 
 pub fn emit_plan_update(state: &AppState, plan: &PmPlanDto) {
-    let _ = state.io.emit(
+    state.emit_to_conversation(
+        &plan.root_conversation_id,
         "pm:plan:update",
-        &json!({
+        json!({
             "rootConversationId": plan.root_conversation_id,
             "plan": plan,
         }),

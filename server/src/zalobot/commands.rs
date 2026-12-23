@@ -419,7 +419,12 @@ pub fn resolve_model_choice(arg: &str, stored: &[ModelEntry]) -> Result<ModelEnt
 
 /// Tách mức suy nghĩ khỏi id model: `claude-cli:claude-sonnet-5-5-low` → (`claude-cli:claude-sonnet-5-5`, `low`)
 pub fn split_effort(model: &str) -> (&str, Option<&'static str>) {
-    for level in EFFORT_LEVELS {
+    let codex_only = ["none", "minimal"];
+    let codex = model.trim_start_matches("peer:").starts_with("codex:");
+    for level in EFFORT_LEVELS
+        .into_iter()
+        .chain(codex_only.into_iter().filter(|_| codex))
+    {
         if let Some(base) = model.strip_suffix(&format!("-{level}")) {
             return (base, Some(level));
         }
@@ -432,7 +437,9 @@ fn strip_effort_label(label: &str) -> &str {
     if let Some(open) = label.rfind(" (") {
         if let Some(inside) = label[open + 2..].strip_suffix(')') {
             let inside = inside.to_lowercase();
-            if EFFORT_LEVELS.contains(&inside.as_str()) {
+            if EFFORT_LEVELS.contains(&inside.as_str())
+                || matches!(inside.as_str(), "none" | "minimal")
+            {
                 return label[..open].trim();
             }
         }
@@ -462,9 +469,14 @@ pub fn model_footer(model: &str, labels: &HashMap<String, String>) -> String {
 /// Tên model và mức suy nghĩ để hiển thị: `(Gemini 4 Hydrogen, High)`
 pub fn model_parts(model: &str, labels: &HashMap<String, String>) -> (String, String) {
     let (base, effort) = split_effort(model);
-    let name = match labels.get(model).filter(|l| !l.trim().is_empty()) {
-        Some(label) => strip_effort_label(label).to_string(),
-        None => base.rsplit(':').next().unwrap_or(base).to_string(),
+    let label = labels.get(model).filter(|l| !l.trim().is_empty());
+    let name = if let Some(slug) = base.trim_start_matches("peer:").strip_prefix("codex:") {
+        crate::scanner::codex_display_name(slug, label.map_or("", |l| strip_effort_label(l)))
+    } else {
+        match label {
+            Some(label) => strip_effort_label(label).to_string(),
+            None => base.rsplit(':').next().unwrap_or(base).to_string(),
+        }
     };
     let mood = match effort {
         Some(level) => effort_display(level),

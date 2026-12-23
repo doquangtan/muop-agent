@@ -1,6 +1,7 @@
 //! Điều khiển quay màn hình và tắt server qua REST: menu bar của app macOS dùng; tray Linux gọi trực tiếp `ScreenManager`.
 
 use crate::chat::AppState;
+use crate::local_auth::verify::ProxyActorContext;
 use crate::screen::input::{canonical_ip, is_supported_key, normalize_key_name, RemoteInputEvent};
 use crate::screen::tiles::NextPackets;
 use crate::screen::{ScreenStatus, TimedInputEvent};
@@ -9,7 +10,7 @@ use axum::{
     extract::{ConnectInfo, Query, State},
     http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    Json,
+    Extension, Json,
 };
 use base64::{engine::general_purpose::STANDARD as B64_STANDARD, Engine as _};
 use futures_util::stream;
@@ -232,10 +233,100 @@ pub async fn handle_screen_toggle(State(st): State<AppState>) -> Json<ScreenStat
     Json(st.screen.status())
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacDisplaysBody {
+    granted: Vec<usize>,
+}
+
+/// GET /api/screen/displays (macOS): mọi màn hình quay được, kèm màn nào được cấp trong tray và màn đang quay
+pub async fn handle_screen_displays(State(st): State<AppState>) -> Json<serde_json::Value> {
+    let status = st.screen.status();
+    let granted = st.screen.mac_granted_snapshot();
+    let active = status.streaming.then_some(status.active_screen);
+    match st.screen.mac_displays().await {
+        Ok(list) => {
+            let displays: Vec<serde_json::Value> = list
+                .iter()
+                .enumerate()
+                .map(|(i, d)| {
+                    json!({
+                        "index": i,
+                        "name": d.name,
+                        "width": d.width,
+                        "height": d.height,
+                        "granted": granted.as_ref().map_or(true, |g| g.contains(&i)),
+                        "active": active == Some(i),
+                    })
+                })
+                .collect();
+            Json(json!({ "ok": true, "displays": displays }))
+        }
+        Err(error) => Json(json!({ "ok": false, "error": error, "displays": [] })),
+    }
+}
+
+/// POST /api/screen/displays (macOS): đặt danh sách màn hình được cấp `{granted: [index...]}`
+pub async fn handle_screen_displays_set(
+    State(st): State<AppState>,
+    Json(body): Json<MacDisplaysBody>,
+) -> Json<serde_json::Value> {
+    tracing::info!(
+        "📺 REST POST /api/screen/displays (granted={:?})",
+        body.granted
+    );
+    match st.screen.mac_set_granted(body.granted).await {
+        Ok(status) => Json(json!({ "ok": true, "status": status })),
+        Err(error) => Json(json!({ "ok": false, "error": error, "status": st.screen.status() })),
+    }
+}
+
 /// Yêu cầu bật quyền điều khiển chuột và bàn phím từ xa cho luồng màn hình.
 pub async fn handle_screen_enable_control(State(st): State<AppState>) -> Json<ScreenStatus> {
     tracing::info!("📺 REST POST /api/screen/enable-control");
     Json(st.screen.enable_control().await)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthorizePointerBody {
+    #[serde(default, deserialize_with = "deserialize_reason")]
+    reason: String,
+}
+
+pub async fn handle_screen_authorize_pointer(
+    State(state): State<AppState>,
+    actor: Option<Extension<ProxyActorContext>>,
+    body: Option<Json<AuthorizePointerBody>>,
+) -> Response {
+    if actor.is_some_and(|Extension(ctx)| ctx.role == "viewer") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok": false, "error": super::desktop::VIEWER_ERROR})),
+        )
+            .into_response();
+    }
+    let reason = body.map(|b| b.0.reason).unwrap_or_default();
+    Json(authorize_remote_pointer(&state, &reason).await).into_response()
+}
+
+pub(crate) async fn authorize_remote_pointer(state: &AppState, reason: &str) -> serde_json::Value {
+    let reason = if reason.is_empty() {
+        "Điều khiển từ xa qua ứng dụng"
+    } else {
+        reason
+    };
+    match state
+        .screen
+        .authorize_pointer_access("remote", reason, 1)
+        .await
+    {
+        Ok(policy) => json!({"ok": true, "policy": policy}),
+        Err(error) => {
+            let policy = crate::desktop::policy::current().await.unwrap_or_default();
+            json!({"ok": false, "policy": policy, "error": error})
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -255,12 +346,20 @@ pub struct ScreenStartBody {
     pub reselect: bool,
     #[serde(default)]
     pub screen_index: Option<usize>,
+    /// Quay riêng một cửa sổ (id từ `GET /api/screen/windows`) thay vì cả màn hình
+    #[serde(default)]
+    pub window_id: Option<u64>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreenSelectBody {
-    pub index: usize,
+    /// Chỉ số màn hình; bỏ trống khi chọn cửa sổ
+    #[serde(default)]
+    pub index: Option<usize>,
+    /// Id cửa sổ cần quay riêng
+    #[serde(default)]
+    pub window_id: Option<u64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -296,10 +395,26 @@ pub struct ScreenInputItem {
 pub struct ScreenInputBody {
     #[serde(default = "default_true")]
     pub auto_enable_control: bool,
+    /// Chỉ bấm qua trợ năng (AXPress) tại điểm click, không đưa con trỏ thật tới đó; lỗi nếu không bấm được.
+    #[serde(default)]
+    pub ax_only: bool,
+    #[serde(default, deserialize_with = "deserialize_reason")]
+    pub reason: String,
     #[serde(default)]
     pub unit: CoordUnit,
     #[serde(default)]
     pub events: Vec<ScreenInputItem>,
+}
+
+fn deserialize_reason<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    let reason = Option::<String>::deserialize(de)?.unwrap_or_default();
+    Ok(reason.trim().chars().take(200).collect())
+}
+
+impl ScreenInputBody {
+    fn has_pointer(&self) -> bool {
+        self.events.iter().any(|item| item.event.is_pointer())
+    }
 }
 
 fn to_norm(val: f64, span: u32, unit: CoordUnit) -> Result<f64, String> {
@@ -375,6 +490,9 @@ pub async fn handle_screen_start(
         req.reselect,
         req.screen_index
     );
+    if let Some(window_id) = req.window_id {
+        return select_window_response(&st, window_id).await;
+    }
     let status = st
         .screen
         .ensure_started_opts(req.with_control, req.reselect, req.screen_index)
@@ -397,7 +515,17 @@ pub async fn handle_screen_select(
     State(st): State<AppState>,
     Json(body): Json<ScreenSelectBody>,
 ) -> Json<serde_json::Value> {
-    match st.screen.select_screen(body.index).await {
+    if let Some(window_id) = body.window_id {
+        return select_window_response(&st, window_id).await;
+    }
+    let Some(index) = body.index else {
+        return Json(json!({
+            "ok": false,
+            "error": "Thiếu tham số index hoặc windowId",
+            "status": st.screen.status(),
+        }));
+    };
+    match st.screen.select_screen(index).await {
         Ok(status) => Json(json!({
             "ok": true,
             "status": status,
@@ -406,6 +534,35 @@ pub async fn handle_screen_select(
             "ok": false,
             "error": error,
             "status": st.screen.status(),
+        })),
+    }
+}
+
+async fn select_window_response(st: &AppState, window_id: u64) -> Json<serde_json::Value> {
+    tracing::info!("📺 Chọn quay riêng cửa sổ {window_id}");
+    match st.screen.select_window(window_id).await {
+        Ok(status) => Json(json!({ "ok": true, "error": "", "status": status })),
+        Err(error) => Json(json!({
+            "ok": false,
+            "error": error,
+            "status": st.screen.status(),
+        })),
+    }
+}
+
+/// GET /api/screen/windows: cửa sổ có thể quay riêng (`needsExtension` khi thiếu tiện ích GNOME)
+pub async fn handle_screen_windows(State(st): State<AppState>) -> Json<serde_json::Value> {
+    match st.screen.list_windows().await {
+        Ok(windows) => Json(json!({
+            "ok": true,
+            "windows": windows,
+            "activeWindow": st.screen.status().active_window,
+        })),
+        Err(e) => Json(json!({
+            "ok": false,
+            "error": e.message,
+            "needsExtension": e.needs_extension,
+            "windows": [],
         })),
     }
 }
@@ -465,13 +622,18 @@ pub async fn handle_screen_capture(
 pub async fn handle_screen_input(
     State(st): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    actor: Option<Extension<ProxyActorContext>>,
     Json(body): Json<ScreenInputBody>,
 ) -> Response {
-    if !canonical_ip(addr.ip()).is_loopback() {
+    let pointer = body.has_pointer();
+    let ax_only = body.ax_only;
+    // Kết nối nội bộ của Reverse Tunnel cũng có địa chỉ loopback.
+    if actor.is_some_and(|Extension(ctx)| ctx.via_proxy) || !canonical_ip(addr.ip()).is_loopback() {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({
                 "ok": false,
+                "pointer": pointer,
                 "error": "REST /api/screen/input chỉ cho phép gọi từ máy cục bộ (MCP)",
             })),
         )
@@ -480,7 +642,20 @@ pub async fn handle_screen_input(
     if body.events.is_empty() {
         return Json(json!({
             "ok": false,
+            "pointer": pointer,
             "error": "Danh sách events không được rỗng",
+        }))
+        .into_response();
+    }
+    if let Err(error) = st
+        .screen
+        .authorize_mcp_input(pointer, &body.reason, body.events.len())
+        .await
+    {
+        return Json(json!({
+            "ok": false,
+            "pointer": pointer,
+            "error": error,
         }))
         .into_response();
     }
@@ -488,6 +663,7 @@ pub async fn handle_screen_input(
         if let Err(error) = st.screen.ensure_control_ready().await {
             return Json(json!({
                 "ok": false,
+                "pointer": pointer,
                 "error": error,
                 "status": st.screen.status(),
             }))
@@ -500,6 +676,7 @@ pub async fn handle_screen_input(
         Err(error) => {
             return Json(json!({
                 "ok": false,
+                "pointer": pointer,
                 "error": error,
             }))
             .into_response();
@@ -508,17 +685,19 @@ pub async fn handle_screen_input(
     let count = events.len();
     match st
         .screen
-        .execute_input_batch("mcp-local", false, events)
+        .execute_input_batch("mcp-local", false, events, ax_only)
         .await
     {
         Ok(status) => Json(json!({
             "ok": true,
+            "pointer": pointer,
             "applied": count,
             "status": status,
         }))
         .into_response(),
         Err(error) => Json(json!({
             "ok": false,
+            "pointer": pointer,
             "error": error,
             "status": st.screen.status(),
         }))
@@ -564,6 +743,68 @@ pub async fn handle_server_restart(State(st): State<AppState>) -> Json<serde_jso
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn tunnel_viewer_cannot_authorize_pointer_or_use_mcp_loopback() {
+        use axum::http::Request;
+        use tower::Service;
+        let (_, io) = socketioxide::SocketIo::new_layer();
+        let mut app = crate::api::router().with_state::<()>(AppState::new(io));
+        for path in ["authorize-pointer", "input"] {
+            let req = Request::post(format!("/api/screen/{path}"))
+                .extension(ConnectInfo("127.0.0.1:42".parse::<SocketAddr>().unwrap()))
+                .extension(ProxyActorContext {
+                    role: "viewer".into(),
+                    via_proxy: true,
+                    device_id: "test".into(),
+                })
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            assert_eq!(app.call(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+        }
+    }
+
+    #[test]
+    fn reason_is_optional_and_limited_to_200_unicode_characters() {
+        for (body, expected) in [
+            (json!({"legacy": 1}), String::new()),
+            (json!({"reason": null}), String::new()),
+            (json!({"reason": "   "}), String::new()),
+            (json!({"reason": "  Đồ thị  "}), "Đồ thị".to_owned()),
+            (json!({"reason": "ướ".repeat(100)}), "ướ".repeat(100)),
+            (json!({"reason": "🖱".repeat(201)}), "🖱".repeat(200)),
+        ] {
+            let auth: AuthorizePointerBody = serde_json::from_value(body.clone()).unwrap();
+            assert_eq!(auth.reason, expected);
+            let request: ScreenInputBody = serde_json::from_value(body).unwrap();
+            assert_eq!(request.reason, expected);
+        }
+    }
+
+    #[test]
+    fn detects_each_pointer_event_in_a_mixed_batch() {
+        let mut body: ScreenInputBody = serde_json::from_value(json!({
+            "events": [
+                {"type": "key_down", "key": "a"},
+                {"type": "key_up", "key": "a"},
+                {"type": "text", "text": "Mướp"},
+                {"type": "release_all"}
+            ]
+        }))
+        .unwrap();
+        assert!(!body.has_pointer());
+        for event in [
+            json!({"type": "move", "x": 0.1, "y": 0.2}),
+            json!({"type": "mouse_down", "button": "left"}),
+            json!({"type": "mouse_up", "button": "left"}),
+            json!({"type": "scroll", "dy": 1.0}),
+        ] {
+            body.events.push(serde_json::from_value(event).unwrap());
+            assert!(body.has_pointer());
+            body.events.pop();
+        }
+    }
 
     #[test]
     fn encodes_multipart_jpeg_frame_with_length_and_seq() {

@@ -115,6 +115,8 @@ fn open() -> Option<Connection> {
              input_tokens INTEGER NOT NULL,
              output_tokens INTEGER NOT NULL,
              cache_tokens INTEGER NOT NULL,
+             model TEXT NOT NULL DEFAULT '',
+             model_effort TEXT NOT NULL DEFAULT '',
              PRIMARY KEY (conversation_id, step_index)
          );
          CREATE TABLE IF NOT EXISTS agy_transcript_lines (
@@ -131,6 +133,7 @@ fn open() -> Option<Connection> {
              byte_offset INTEGER NOT NULL,
              byte_len INTEGER NOT NULL,
              model TEXT NOT NULL DEFAULT '',
+             model_effort TEXT NOT NULL DEFAULT '',
              PRIMARY KEY (conversation_id, step_index)
          );
          CREATE TABLE IF NOT EXISTS conversation_context (
@@ -412,7 +415,39 @@ fn open() -> Option<Connection> {
 
 /// Nâng cấp bảng đã tồn tại từ phiên bản cũ: `CREATE TABLE IF NOT EXISTS` không thêm cột mới vào bảng có sẵn.
 /// Thiếu bước này thì mọi truy vấn dùng cột mới đều lỗi âm thầm (đã gặp với bảng `hidden_*`).
+/// Cột thêm sau khi bảng `chat_client_messages` ra đời. Dòng cũ (không có `status`) là lượt đã được nhận.
+const CLIENT_MESSAGE_EXTRA_COLUMNS: &[(&str, &str)] = &[
+    ("fingerprint", "TEXT NOT NULL DEFAULT ''"),
+    ("prompt_digest", "TEXT NOT NULL DEFAULT ''"),
+    ("status", "TEXT NOT NULL DEFAULT 'accepted'"),
+    ("error", "TEXT NOT NULL DEFAULT ''"),
+    ("source", "TEXT NOT NULL DEFAULT ''"),
+    ("delivery", "TEXT NOT NULL DEFAULT ''"),
+    ("project_path", "TEXT NOT NULL DEFAULT ''"),
+    ("boot_id", "TEXT NOT NULL DEFAULT ''"),
+    ("updated_at", "TEXT NOT NULL DEFAULT ''"),
+];
+
 fn migrate_schema(conn: &Connection) {
+    add_missing_columns(conn, "chat_client_messages", CLIENT_MESSAGE_EXTRA_COLUMNS);
+    let _ = conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_chat_client_messages_conversation
+         ON chat_client_messages (conversation_id)",
+        [],
+    );
+    add_missing_columns(
+        conn,
+        "claude_transcript_lines",
+        &[
+            ("model", "TEXT NOT NULL DEFAULT ''"),
+            ("model_effort", "TEXT NOT NULL DEFAULT ''"),
+        ],
+    );
+    add_missing_columns(
+        conn,
+        "codex_transcript_lines",
+        &[("model_effort", "TEXT NOT NULL DEFAULT ''")],
+    );
     add_missing_columns(
         conn,
         "delegated_tasks",
@@ -928,14 +963,16 @@ pub fn agy_tail_rows(conversation_id: &str, n: usize) -> Vec<(i64, i64, i64)> {
     .unwrap_or_default()
 }
 
-/// Ghi kết quả đồng bộ một transcript Claude trong một transaction: metadata, trạng thái, và các dòng chỉ mục
-/// mới. Mỗi dòng là (step_index, offset, độ dài, token input, output, cache). `reset`: xóa chỉ mục cũ trước.
+/// (step index, offset, length, input tokens, output tokens, cache tokens, model, effort).
+pub type ClaudeLine = (i64, i64, i64, i64, i64, i64, String, String);
+
+/// Ghi metadata, trạng thái và chỉ mục Claude trong cùng transaction.
 pub fn claude_sync_write(
     conversation_id: &str,
     fingerprint: &str,
     meta_json: &str,
     state_json: &str,
-    rows: &[(i64, i64, i64, i64, i64, i64)],
+    rows: &[ClaudeLine],
     reset: bool,
 ) -> bool {
     with_db(|c| {
@@ -948,12 +985,12 @@ pub fn claude_sync_write(
             )
             .ok()?;
         }
-        for (step_index, offset, len, input, output, cache) in rows {
+        for (step_index, offset, len, input, output, cache, model, effort) in rows {
             tx.execute(
                 "INSERT OR REPLACE INTO claude_transcript_lines
-                     (conversation_id, step_index, byte_offset, byte_len, input_tokens, output_tokens, cache_tokens)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![conversation_id, step_index, offset, len, input, output, cache],
+                     (conversation_id, step_index, byte_offset, byte_len, input_tokens, output_tokens, cache_tokens, model, model_effort)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![conversation_id, step_index, offset, len, input, output, cache, model, effort],
             )
             .ok()?;
         }
@@ -989,13 +1026,13 @@ pub fn claude_line_rows(
     conversation_id: &str,
     before: Option<i64>,
     limit: usize,
-) -> Vec<(i64, i64, i64, i64, i64, i64)> {
+) -> Vec<ClaudeLine> {
     with_db(|c| {
         let mut stmt = c
             .prepare(
-                "SELECT step_index, byte_offset, byte_len, input_tokens, output_tokens, cache_tokens
+                "SELECT step_index, byte_offset, byte_len, input_tokens, output_tokens, cache_tokens, model, model_effort
                  FROM (
-                     SELECT step_index, byte_offset, byte_len, input_tokens, output_tokens, cache_tokens
+                     SELECT step_index, byte_offset, byte_len, input_tokens, output_tokens, cache_tokens, model, model_effort
                      FROM claude_transcript_lines
                      WHERE conversation_id = ?1 AND step_index < ?2
                      ORDER BY step_index DESC LIMIT ?3
@@ -1013,6 +1050,8 @@ pub fn claude_line_rows(
                         r.get::<_, i64>(3)?,
                         r.get::<_, i64>(4)?,
                         r.get::<_, i64>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
                     ))
                 },
             )
@@ -1024,14 +1063,33 @@ pub fn claude_line_rows(
     .unwrap_or_default()
 }
 
-/// Ghi kết quả đồng bộ một rollout Codex trong một transaction: metadata, trạng thái và các dòng chỉ mục mới.
-/// Mỗi dòng là (step_index, offset, độ dài, model). `reset`: xóa chỉ mục cũ trước.
+/// (step index, offset, length, model, effort).
+pub type ResponseLine = (i64, i64, i64, String, String);
+
+/// Hoàn thiện model cho trang lịch sử Claude cũ khi đọc, không phải quét lại toàn bộ transcript.
+pub fn claude_backfill_line_models(conversation_id: &str, rows: &[ResponseLine]) {
+    with_db(|conn| {
+        let tx = conn.unchecked_transaction().ok()?;
+        for (index, offset, len, model, effort) in rows {
+            tx.execute(
+                "UPDATE claude_transcript_lines SET model = ?1, model_effort = ?2
+                 WHERE conversation_id = ?3 AND step_index = ?4 AND byte_offset = ?5
+                   AND byte_len = ?6 AND model = ''",
+                params![model, effort, conversation_id, index, offset, len],
+            )
+            .ok()?;
+        }
+        tx.commit().ok()
+    });
+}
+
+/// Ghi metadata, trạng thái và chỉ mục Codex trong cùng transaction.
 pub fn codex_sync_write(
     conversation_id: &str,
     fingerprint: &str,
     meta_json: &str,
     state_json: &str,
-    rows: &[(i64, i64, i64, String)],
+    rows: &[ResponseLine],
     reset: bool,
 ) -> bool {
     with_db(|c| {
@@ -1044,12 +1102,12 @@ pub fn codex_sync_write(
             )
             .ok()?;
         }
-        for (step_index, offset, len, model) in rows {
+        for (step_index, offset, len, model, effort) in rows {
             tx.execute(
                 "INSERT OR REPLACE INTO codex_transcript_lines
-                     (conversation_id, step_index, byte_offset, byte_len, model)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![conversation_id, step_index, offset, len, model],
+                     (conversation_id, step_index, byte_offset, byte_len, model, model_effort)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![conversation_id, step_index, offset, len, model, effort],
             )
             .ok()?;
         }
@@ -1080,12 +1138,12 @@ pub fn codex_line_rows(
     conversation_id: &str,
     before: Option<i64>,
     limit: usize,
-) -> Vec<(i64, i64, i64, String)> {
+) -> Vec<ResponseLine> {
     with_db(|c| {
         let mut stmt = c
             .prepare(
-                "SELECT step_index, byte_offset, byte_len, model FROM (
-                     SELECT step_index, byte_offset, byte_len, model FROM codex_transcript_lines
+                "SELECT step_index, byte_offset, byte_len, model, model_effort FROM (
+                     SELECT step_index, byte_offset, byte_len, model, model_effort FROM codex_transcript_lines
                      WHERE conversation_id = ?1 AND step_index < ?2
                      ORDER BY step_index DESC LIMIT ?3
                  ) ORDER BY step_index ASC",
@@ -1100,6 +1158,7 @@ pub fn codex_line_rows(
                         r.get::<_, i64>(1)?,
                         r.get::<_, i64>(2)?,
                         r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
                     ))
                 },
             )
@@ -2034,88 +2093,335 @@ fn retry_decision_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RetryDecis
 /// Mã tin nhắn của app được giữ tối đa thời gian này (đủ cho mọi lần thử lại)
 const CLIENT_MESSAGE_KEEP_DAYS: i64 = 7;
 
-/// Đăng ký mã tin nhắn của app trước khi khởi chạy lượt. `true` nếu là lần đầu; `false` nếu mã đã được nhận
-/// (gửi trùng). Không ghi được DB thì cho gửi (không chặn người dùng).
-pub fn claim_client_message(client_id: &str, conversation_id: &str) -> bool {
-    with_db(|c| {
-        claim_client_message_on(
-            c,
-            client_id,
-            conversation_id,
-            &chrono::Utc::now().to_rfc3339(),
-        )
-        .ok()
+/// Đã đăng ký mã, đang khởi chạy lượt (chưa biết kết quả)
+pub const CLIENT_MSG_PENDING: &str = "pending";
+/// Lượt đã được provider hoặc hàng đợi nhận (có thể chưa có id conversation)
+pub const CLIENT_MSG_ACCEPTED: &str = "accepted";
+/// Chắc chắn chưa khởi chạy gì: gửi lại cùng mã được phép chạy
+pub const CLIENT_MSG_FAILED: &str = "failed";
+/// Không xác định được kết quả (mất ACK, server restart giữa chừng): KHÔNG khởi chạy lại
+pub const CLIENT_MSG_UNKNOWN: &str = "unknown";
+
+/// Mã của lần chạy tiến trình này. Dòng `pending` của lần chạy khác không còn ai hoàn tất nên coi là `unknown`.
+pub fn process_boot_id() -> &'static str {
+    static BOOT: OnceLock<String> = OnceLock::new();
+    BOOT.get_or_init(|| uuid::Uuid::new_v4().to_string())
+}
+
+/// Đánh thức người chờ kết quả gửi tin (`GET /api/chat/message-status?wait`) khi bản ghi đổi
+pub fn client_message_notify() -> &'static tokio::sync::Notify {
+    static NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+    NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Một bản ghi trong `chat_client_messages`
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClientMessageRecord {
+    pub client_id: String,
+    pub conversation_id: String,
+    /// Dấu nhận biết nội dung (sha256). Rỗng: không so khớp (dòng cũ hoặc lượt nội bộ)
+    pub fingerprint: String,
+    /// sha256 của nội dung chữ đã cắt khoảng trắng: để gắn mã với bước người dùng của scanner
+    pub prompt_digest: String,
+    pub status: String,
+    pub error: String,
+    pub source: String,
+    pub delivery: String,
+    pub project_path: String,
+    pub boot_id: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl ClientMessageRecord {
+    /// Trạng thái hiệu lực: `pending` của lần chạy server khác (đã restart) không còn ai hoàn tất → `unknown`
+    pub fn effective_status(&self, boot_id: &str) -> &str {
+        if self.status == CLIENT_MSG_PENDING && self.boot_id != boot_id {
+            CLIENT_MSG_UNKNOWN
+        } else {
+            &self.status
+        }
+    }
+}
+
+/// Kết quả đăng ký mã tin nhắn
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimOutcome {
+    /// Mã mới: được phép khởi chạy
+    Fresh,
+    /// Mã đã có nhưng lần trước thất bại chắc chắn: đã chuyển lại `pending`, được phép khởi chạy
+    Retry,
+    /// Mã đã có (đang chạy, đã nhận, hoặc không xác định): KHÔNG khởi chạy lại
+    Existing(ClientMessageRecord),
+    /// Cùng mã nhưng nội dung khác
+    Conflict(ClientMessageRecord),
+}
+
+/// Đầu vào của `claim_client_message`
+pub struct ClaimRequest<'a> {
+    pub client_id: &'a str,
+    pub conversation_id: &'a str,
+    /// Rỗng: không kiểm tra nội dung (lượt nội bộ như `handoff:`)
+    pub fingerprint: &'a str,
+    pub prompt_digest: &'a str,
+}
+
+const CLIENT_MESSAGE_COLUMNS: &str =
+    "client_id, conversation_id, fingerprint, prompt_digest, status, error, \
+     source, delivery, project_path, boot_id, created_at, updated_at";
+
+fn client_message_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClientMessageRecord> {
+    Ok(ClientMessageRecord {
+        client_id: r.get(0)?,
+        conversation_id: r.get(1)?,
+        fingerprint: r.get(2)?,
+        prompt_digest: r.get(3)?,
+        status: r.get(4)?,
+        error: r.get(5)?,
+        source: r.get(6)?,
+        delivery: r.get(7)?,
+        project_path: r.get(8)?,
+        boot_id: r.get(9)?,
+        created_at: r.get(10)?,
+        updated_at: r.get(11)?,
     })
-    .unwrap_or(true)
+}
+
+/// Chạy một thao tác DB và giữ lại lỗi (khác `with_db`: phân biệt "DB lỗi" với "không có dòng")
+fn with_db_result<T>(f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, String> {
+    let cell = DB.get_or_init(|| open().map(Mutex::new));
+    let Some(mutex) = cell.as_ref() else {
+        return Err("không mở được cơ sở dữ liệu".to_string());
+    };
+    let guard = mutex
+        .lock()
+        .map_err(|_| "khóa cơ sở dữ liệu bị hỏng".to_string())?;
+    f(&guard).map_err(|e| e.to_string())
+}
+
+/// Đăng ký mã tin nhắn của app TRƯỚC khi khởi chạy lượt, nguyên tử trong một transaction.
+/// `Err`: không ghi được DB, nghĩa là chưa có gì chạy và không được chạy (khác với trùng mã).
+pub fn claim_client_message(req: &ClaimRequest<'_>) -> Result<ClaimOutcome, String> {
+    let outcome = with_db_result(|c| {
+        claim_client_message_on(c, req, process_boot_id(), &chrono::Utc::now().to_rfc3339())
+    })?;
+    client_message_notify().notify_waiters();
+    Ok(outcome)
 }
 
 /// Phần thuần của `claim_client_message` (có kiểm thử với kết nối trong bộ nhớ)
 pub(crate) fn claim_client_message_on(
     c: &Connection,
-    client_id: &str,
-    conversation_id: &str,
+    req: &ClaimRequest<'_>,
+    boot_id: &str,
     now_rfc3339: &str,
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<ClaimOutcome> {
     let cutoff = chrono::DateTime::parse_from_rfc3339(now_rfc3339)
         .map(|t| t - chrono::Duration::days(CLIENT_MESSAGE_KEEP_DAYS))
         .map(|t| t.to_rfc3339())
         .unwrap_or_default();
-    c.execute(
+    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute(
         "DELETE FROM chat_client_messages WHERE created_at < ?1",
         params![cutoff],
     )?;
-    let n = c.execute(
-        "INSERT OR IGNORE INTO chat_client_messages (client_id, conversation_id, created_at)
-         VALUES (?1, ?2, ?3)",
-        params![client_id, conversation_id, now_rfc3339],
-    )?;
-    Ok(n == 1)
+    let existing = tx
+        .query_row(
+            &format!(
+                "SELECT {CLIENT_MESSAGE_COLUMNS} FROM chat_client_messages WHERE client_id = ?1"
+            ),
+            params![req.client_id],
+            client_message_from_row,
+        )
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })?;
+    let outcome = match existing {
+        None => {
+            tx.execute(
+                "INSERT INTO chat_client_messages
+                    (client_id, conversation_id, created_at, fingerprint, prompt_digest, status, error,
+                     source, delivery, project_path, boot_id, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'pending', '', '', '', '', ?6, ?3)",
+                params![
+                    req.client_id,
+                    req.conversation_id,
+                    now_rfc3339,
+                    req.fingerprint,
+                    req.prompt_digest,
+                    boot_id
+                ],
+            )?;
+            ClaimOutcome::Fresh
+        }
+        Some(row)
+            if !req.fingerprint.is_empty()
+                && !row.fingerprint.is_empty()
+                && row.fingerprint != req.fingerprint =>
+        {
+            ClaimOutcome::Conflict(row)
+        }
+        Some(row) if row.status == CLIENT_MSG_FAILED => {
+            tx.execute(
+                "UPDATE chat_client_messages
+                 SET status = 'pending', error = '', boot_id = ?2, updated_at = ?3,
+                     fingerprint = CASE WHEN fingerprint = '' THEN ?4 ELSE fingerprint END,
+                     prompt_digest = CASE WHEN prompt_digest = '' THEN ?5 ELSE prompt_digest END
+                 WHERE client_id = ?1",
+                params![
+                    req.client_id,
+                    boot_id,
+                    now_rfc3339,
+                    req.fingerprint,
+                    req.prompt_digest
+                ],
+            )?;
+            ClaimOutcome::Retry
+        }
+        Some(row) => ClaimOutcome::Existing(row),
+    };
+    tx.commit()?;
+    Ok(outcome)
 }
 
-/// Mã tin nhắn đã được đăng ký (lượt đã nhận, kể cả khi conversation chưa có id)
-pub fn client_message_claimed(client_id: &str) -> bool {
-    with_db(|c| {
-        c.query_row(
-            "SELECT 1 FROM chat_client_messages WHERE client_id = ?1",
+/// Mã tin nhắn hiện tại (lỗi DB trả `Err`, chưa có mã trả `Ok(None)`)
+pub fn client_message_get(client_id: &str) -> Result<Option<ClientMessageRecord>, String> {
+    with_db_result(|c| {
+        match c.query_row(
+            &format!(
+                "SELECT {CLIENT_MESSAGE_COLUMNS} FROM chat_client_messages WHERE client_id = ?1"
+            ),
             params![client_id],
-            |_| Ok(()),
-        )
-        .ok()
+            client_message_from_row,
+        ) {
+            Ok(row) => Ok(Some(row)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e),
+        }
     })
-    .is_some()
 }
 
-/// Gán conversation cho mã đã đăng ký (lượt mới chưa có conversation lúc đăng ký)
-pub fn set_client_message_conversation(client_id: &str, conversation_id: &str) {
-    with_db(|c| {
+/// Mã tin nhắn đã được đăng ký và chưa thất bại chắc chắn (lượt đã nhận hoặc chưa rõ kết quả)
+pub fn client_message_claimed(client_id: &str) -> bool {
+    matches!(
+        client_message_get(client_id),
+        Ok(Some(row)) if row.status != CLIENT_MSG_FAILED
+    )
+}
+
+/// Lượt đã được nhận (khởi chạy xong hoặc đã vào hàng đợi). Chỉ điền các trường có giá trị (trường rỗng giữ
+/// nguyên giá trị cũ), và không đổi dòng đã `failed`.
+pub fn client_message_accepted(
+    client_id: &str,
+    conversation_id: &str,
+    source: &str,
+    delivery: &str,
+    project_path: &str,
+) {
+    let now = chrono::Utc::now().to_rfc3339();
+    let result = with_db_result(|c| {
         c.execute(
-            "UPDATE chat_client_messages SET conversation_id = ?2 WHERE client_id = ?1",
-            params![client_id, conversation_id],
+            "UPDATE chat_client_messages
+             SET status = 'accepted', error = '', updated_at = ?6,
+                 conversation_id = CASE WHEN ?2 <> '' THEN ?2 ELSE conversation_id END,
+                 source = CASE WHEN ?3 <> '' THEN ?3 ELSE source END,
+                 delivery = CASE WHEN ?4 <> '' THEN ?4 ELSE delivery END,
+                 project_path = CASE WHEN ?5 <> '' THEN ?5 ELSE project_path END
+             WHERE client_id = ?1 AND status IN ('pending', 'unknown', 'accepted')",
+            params![
+                client_id,
+                conversation_id,
+                source,
+                delivery,
+                project_path,
+                now
+            ],
         )
-        .ok()
     });
+    if let Err(e) = result {
+        eprintln!("[CHAT_SEND] không ghi được trạng thái đã nhận của {client_id}: {e}");
+    }
+    client_message_notify().notify_waiters();
 }
 
-/// Bỏ đăng ký mã (khi lượt không khởi chạy được, để lần thử lại vẫn chạy)
-pub fn release_client_message(client_id: &str) {
-    with_db(|c| {
+/// Provider vừa báo id conversation của lượt mang mã này (có thể đến sau khi phản hồi gửi đã trả về).
+/// Chỉ điền id còn thiếu. Dòng `unknown` chuyển thành `accepted` vì lượt đã đăng ký thật; dòng `pending` giữ
+/// nguyên trạng thái (kết quả khởi chạy do `client_message_accepted` / `client_message_failed` chốt).
+pub fn client_message_conversation_known(client_id: &str, conversation_id: &str) {
+    if client_id.is_empty() || conversation_id.is_empty() {
+        return;
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    let result = with_db_result(|c| {
+        client_message_conversation_known_on(c, client_id, conversation_id, &now)
+    });
+    if let Err(e) = result {
+        eprintln!("[CHAT_SEND] không gắn được conversation cho mã {client_id}: {e}");
+    }
+    client_message_notify().notify_waiters();
+}
+
+pub(crate) fn client_message_conversation_known_on(
+    c: &Connection,
+    client_id: &str,
+    conversation_id: &str,
+    now_rfc3339: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE chat_client_messages
+         SET conversation_id = CASE WHEN conversation_id = '' OR status = 'unknown'
+                                    THEN ?2 ELSE conversation_id END,
+             status = CASE WHEN status = 'unknown' THEN 'accepted' ELSE status END,
+             error = CASE WHEN status = 'unknown' THEN '' ELSE error END,
+             updated_at = ?3
+         WHERE client_id = ?1 AND status IN ('pending', 'unknown', 'accepted')
+           AND (conversation_id = '' OR status = 'unknown')",
+        params![client_id, conversation_id, now_rfc3339],
+    )
+}
+
+/// Lượt chắc chắn chưa khởi chạy: gửi lại cùng mã được phép chạy. Không đổi dòng đã nhận.
+pub fn client_message_failed(client_id: &str, error: &str) {
+    set_pending_client_message_status(client_id, CLIENT_MSG_FAILED, error);
+}
+
+/// Không xác định được lượt đã chạy hay chưa: giữ mã, không cho khởi chạy lại. Không đổi dòng đã nhận.
+pub fn client_message_unknown(client_id: &str, reason: &str) {
+    set_pending_client_message_status(client_id, CLIENT_MSG_UNKNOWN, reason);
+}
+
+fn set_pending_client_message_status(client_id: &str, status: &str, error: &str) {
+    let now = chrono::Utc::now().to_rfc3339();
+    let result = with_db_result(|c| {
         c.execute(
-            "DELETE FROM chat_client_messages WHERE client_id = ?1",
-            params![client_id],
+            "UPDATE chat_client_messages SET status = ?2, error = ?3, updated_at = ?4
+             WHERE client_id = ?1 AND status = 'pending'",
+            params![client_id, status, error, now],
         )
-        .ok()
     });
+    if let Err(e) = result {
+        eprintln!("[CHAT_SEND] không ghi được trạng thái {status} của {client_id}: {e}");
+    }
+    client_message_notify().notify_waiters();
 }
 
-/// Conversation đã gắn với mã tin nhắn (rỗng nếu chưa biết)
-pub fn client_message_conversation(client_id: &str) -> String {
+/// Các mã tin nhắn đã gửi vào một conversation, theo thời gian nhận. Dùng gắn `clientMessageId` với bước
+/// người dùng (khớp `prompt_digest` với nội dung bước và `created_at` với thời điểm bước).
+pub fn client_message_links(conversation_id: &str) -> Vec<ClientMessageRecord> {
     with_db(|c| {
-        c.query_row(
-            "SELECT conversation_id FROM chat_client_messages WHERE client_id = ?1",
-            params![client_id],
-            |r| r.get::<_, String>(0),
-        )
-        .ok()
+        let mut stmt = c
+            .prepare(&format!(
+                "SELECT {CLIENT_MESSAGE_COLUMNS} FROM chat_client_messages
+                 WHERE conversation_id = ?1 AND client_id NOT LIKE 'handoff:%'
+                 ORDER BY created_at"
+            ))
+            .ok()?;
+        let rows = stmt
+            .query_map(params![conversation_id], client_message_from_row)
+            .ok()?;
+        Some(rows.flatten().collect::<Vec<_>>())
     })
     .unwrap_or_default()
 }
@@ -2134,27 +2440,245 @@ mod client_message_tests {
              );",
         )
         .unwrap();
+        add_missing_columns(&c, "chat_client_messages", CLIENT_MESSAGE_EXTRA_COLUMNS);
         c
+    }
+
+    fn req<'a>(id: &'a str, fp: &'a str) -> ClaimRequest<'a> {
+        ClaimRequest {
+            client_id: id,
+            conversation_id: "",
+            fingerprint: fp,
+            prompt_digest: "d",
+        }
+    }
+
+    const NOW: &str = "2026-12-02T10:00:00+00:00";
+
+    fn status_of(c: &Connection, id: &str) -> String {
+        c.query_row(
+            "SELECT status FROM chat_client_messages WHERE client_id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .unwrap()
     }
 
     #[test]
     fn same_client_id_is_claimed_once() {
         let c = mem();
-        let now = "2026-12-02T10:00:00+00:00";
-        assert!(claim_client_message_on(&c, "m1", "", now).unwrap());
-        assert!(!claim_client_message_on(&c, "m1", "", now).unwrap());
-        assert!(claim_client_message_on(&c, "m2", "", now).unwrap());
+        assert_eq!(
+            claim_client_message_on(&c, &req("m1", "f"), "b1", NOW).unwrap(),
+            ClaimOutcome::Fresh
+        );
+        assert!(matches!(
+            claim_client_message_on(&c, &req("m1", "f"), "b1", NOW).unwrap(),
+            ClaimOutcome::Existing(r) if r.status == CLIENT_MSG_PENDING
+        ));
+        assert_eq!(
+            claim_client_message_on(&c, &req("m2", "f"), "b1", NOW).unwrap(),
+            ClaimOutcome::Fresh
+        );
+    }
+
+    #[test]
+    fn same_key_different_payload_is_a_conflict_and_changes_nothing() {
+        let c = mem();
+        claim_client_message_on(&c, &req("m1", "payload-a"), "b1", NOW).unwrap();
+        assert!(matches!(
+            claim_client_message_on(&c, &req("m1", "payload-b"), "b1", NOW).unwrap(),
+            ClaimOutcome::Conflict(r) if r.fingerprint == "payload-a"
+        ));
+        // Dòng giữ nguyên: lần gửi đúng nội dung vẫn là trùng, không phải mã mới
+        assert!(matches!(
+            claim_client_message_on(&c, &req("m1", "payload-a"), "b1", NOW).unwrap(),
+            ClaimOutcome::Existing(_)
+        ));
+    }
+
+    #[test]
+    fn empty_fingerprint_skips_the_payload_check() {
+        let c = mem();
+        claim_client_message_on(&c, &req("m1", "payload-a"), "b1", NOW).unwrap();
+        assert!(matches!(
+            claim_client_message_on(&c, &req("m1", ""), "b1", NOW).unwrap(),
+            ClaimOutcome::Existing(_)
+        ));
+    }
+
+    #[test]
+    fn failed_claim_can_be_retried_but_unknown_and_accepted_cannot() {
+        let c = mem();
+        claim_client_message_on(&c, &req("m1", "f"), "b1", NOW).unwrap();
+        c.execute(
+            "UPDATE chat_client_messages SET status = 'failed', error = 'lỗi' WHERE client_id = 'm1'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            claim_client_message_on(&c, &req("m1", "f"), "b2", NOW).unwrap(),
+            ClaimOutcome::Retry
+        );
+        assert_eq!(status_of(&c, "m1"), CLIENT_MSG_PENDING);
+        for status in ["unknown", "accepted", "pending"] {
+            c.execute(
+                "UPDATE chat_client_messages SET status = ?1 WHERE client_id = 'm1'",
+                params![status],
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    claim_client_message_on(&c, &req("m1", "f"), "b2", NOW).unwrap(),
+                    ClaimOutcome::Existing(_)
+                ),
+                "trạng thái {status} không được chạy lại"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_from_another_boot_reads_as_unknown() {
+        let c = mem();
+        claim_client_message_on(&c, &req("m1", "f"), "boot-cũ", NOW).unwrap();
+        let ClaimOutcome::Existing(row) =
+            claim_client_message_on(&c, &req("m1", "f"), "boot-mới", NOW).unwrap()
+        else {
+            panic!("phải là trùng mã");
+        };
+        assert_eq!(row.effective_status("boot-cũ"), CLIENT_MSG_PENDING);
+        assert_eq!(row.effective_status("boot-mới"), CLIENT_MSG_UNKNOWN);
+    }
+
+    #[test]
+    fn database_error_is_reported_not_treated_as_duplicate() {
+        // Không có bảng: lỗi DB phải là Err, không được giả làm Fresh hay Existing
+        let c = Connection::open_in_memory().unwrap();
+        assert!(claim_client_message_on(&c, &req("m1", "f"), "b1", NOW).is_err());
     }
 
     #[test]
     fn old_claims_are_pruned() {
         let c = mem();
         let old = "2026-11-01T10:00:00+00:00";
-        let now = "2026-12-02T10:00:00+00:00";
-        assert!(claim_client_message_on(&c, "old", "", old).unwrap());
+        assert_eq!(
+            claim_client_message_on(&c, &req("old", "f"), "b1", old).unwrap(),
+            ClaimOutcome::Fresh
+        );
         // Sau khi quá hạn giữ, cùng mã được nhận lại như lượt mới
-        assert!(claim_client_message_on(&c, "new", "", now).unwrap());
-        assert!(claim_client_message_on(&c, "old", "", now).unwrap());
+        assert_eq!(
+            claim_client_message_on(&c, &req("new", "f"), "b1", NOW).unwrap(),
+            ClaimOutcome::Fresh
+        );
+        assert_eq!(
+            claim_client_message_on(&c, &req("old", "f"), "b1", NOW).unwrap(),
+            ClaimOutcome::Fresh
+        );
+    }
+
+    #[test]
+    fn concurrent_claims_of_one_key_let_exactly_one_run() {
+        use std::sync::{Arc, Mutex as StdMutex};
+        // Cùng cách dùng như `with_db`: một kết nối chia sẻ sau Mutex
+        let shared = Arc::new(StdMutex::new(mem()));
+        let handles: Vec<_> = (0..24)
+            .map(|_| {
+                let shared = Arc::clone(&shared);
+                std::thread::spawn(move || {
+                    let c = shared.lock().unwrap();
+                    claim_client_message_on(&c, &req("race", "f"), "b1", NOW).unwrap()
+                })
+            })
+            .collect();
+        let outcomes: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let runs = outcomes
+            .iter()
+            .filter(|o| matches!(o, ClaimOutcome::Fresh | ClaimOutcome::Retry))
+            .count();
+        assert_eq!(runs, 1, "chỉ một lần gửi được chạy");
+        assert!(outcomes
+            .iter()
+            .all(|o| matches!(o, ClaimOutcome::Fresh | ClaimOutcome::Existing(_))));
+    }
+
+    #[test]
+    fn concurrent_retries_of_a_failed_key_let_exactly_one_run() {
+        use std::sync::{Arc, Mutex as StdMutex};
+        let c = mem();
+        claim_client_message_on(&c, &req("race", "f"), "b1", NOW).unwrap();
+        c.execute(
+            "UPDATE chat_client_messages SET status = 'failed' WHERE client_id = 'race'",
+            [],
+        )
+        .unwrap();
+        let shared = Arc::new(StdMutex::new(c));
+        let handles: Vec<_> = (0..24)
+            .map(|_| {
+                let shared = Arc::clone(&shared);
+                std::thread::spawn(move || {
+                    let c = shared.lock().unwrap();
+                    claim_client_message_on(&c, &req("race", "f"), "b2", NOW).unwrap()
+                })
+            })
+            .collect();
+        let runs = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|o| matches!(o, ClaimOutcome::Retry))
+            .count();
+        assert_eq!(runs, 1);
+    }
+
+    #[test]
+    fn late_conversation_id_fills_in_and_promotes_unknown_only() {
+        let c = mem();
+        claim_client_message_on(&c, &req("m1", "f"), "b1", NOW).unwrap();
+        let set = |status: &str, conv: &str| {
+            c.execute(
+                "UPDATE chat_client_messages SET status = ?1, conversation_id = ?2 WHERE client_id = 'm1'",
+                params![status, conv],
+            )
+            .unwrap();
+        };
+        let known = |conv: &str| {
+            client_message_conversation_known_on(&c, "m1", conv, NOW).unwrap();
+            c.query_row(
+                "SELECT status, conversation_id FROM chat_client_messages WHERE client_id = 'm1'",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .unwrap()
+        };
+        set("pending", "");
+        assert_eq!(known("c1"), ("pending".into(), "c1".into()));
+        assert_eq!(
+            known("c2"),
+            ("pending".into(), "c1".into()),
+            "không ghi đè id đã có"
+        );
+        set("unknown", "");
+        assert_eq!(known("c3"), ("accepted".into(), "c3".into()));
+        set("failed", "");
+        assert_eq!(
+            known("c4"),
+            ("failed".into(), "".into()),
+            "dòng thất bại không đổi"
+        );
+    }
+
+    #[test]
+    fn legacy_rows_default_to_accepted() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE chat_client_messages (
+                 client_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, created_at TEXT NOT NULL);
+             INSERT INTO chat_client_messages VALUES ('cũ', 'c1', '2026-12-01T10:00:00+00:00');",
+        )
+        .unwrap();
+        add_missing_columns(&c, "chat_client_messages", CLIENT_MESSAGE_EXTRA_COLUMNS);
+        assert!(matches!(
+            claim_client_message_on(&c, &req("cũ", "f"), "b1", NOW).unwrap(),
+            ClaimOutcome::Existing(r) if r.status == CLIENT_MSG_ACCEPTED && r.conversation_id == "c1"
+        ));
     }
 }
 

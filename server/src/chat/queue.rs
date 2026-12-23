@@ -58,7 +58,8 @@ pub(crate) fn follow_up_count(cid: &str) -> usize {
 
 /// Gửi tin đầu tiên trong hàng follow-up khi lượt vừa kết thúc.
 ///
-/// Gửi qua đúng đường gửi của người dùng (`start_chat_turn`). Nếu lượt mới được bắt đầu, hoặc tin lại bị
+/// Gửi qua đúng đường gửi của người dùng nhưng KHÔNG đăng ký lại mã tin nhắn (`start_chat_turn_queued`): mã đã ở
+/// trạng thái `accepted` từ lúc tin vào hàng, đăng ký lại sẽ bị coi là gửi trùng và tin không bao giờ chạy. Nếu lượt mới được bắt đầu, hoặc tin lại bị
 /// xếp hàng vì lượt khác vẫn đang chạy (`ok`), dừng ở đó: lượt kế tiếp sẽ tự gọi lại hàm này khi kết thúc.
 /// Nếu không gửi được (ví dụ project đã bị xóa), ghi log và thử tin kế tiếp.
 pub(crate) fn drain_follow_up(state: &AppState, cid: &str) {
@@ -69,7 +70,7 @@ pub(crate) fn drain_follow_up(state: &AppState, cid: &str) {
     let cid = cid.to_string();
     let job = async move {
         while let Some(req) = pop_follow_up(&cid) {
-            let res = super::start_chat_turn(st.clone(), req).await;
+            let res = super::start::start_chat_turn_queued(st.clone(), req).await;
             if res.ok {
                 st.broadcast_session_update(&res.conversation_id);
                 break;

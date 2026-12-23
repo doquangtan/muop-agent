@@ -152,7 +152,9 @@ class TileCanvasController extends ChangeNotifier {
               return img == null ? null : (x: t.x, y: t.y, image: img);
             }),
           );
-          final nextBase = decoded.whereType<DecodedTile>().toList(growable: false);
+          final nextBase = decoded.whereType<DecodedTile>().toList(
+            growable: false,
+          );
           if (nextBase.isEmpty) continue;
           if (_disposed) {
             for (final t in nextBase) {

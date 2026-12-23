@@ -25,7 +25,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 /// Tiền tố mã tin nhắn của lượt bàn giao (để nhận ra lượt khi conversation đích được biết)
-const CLIENT_PREFIX: &str = "handoff:";
+pub(super) const CLIENT_PREFIX: &str = "handoff:";
 /// Thời gian chờ conversation đích xuất hiện (agy có thể mất vài giây để tạo cuộc hội thoại mới)
 const TARGET_WAIT: Duration = Duration::from_secs(60);
 /// Nhãn nguồn trong prompt bàn giao: cùng máy, nên ghi rõ là máy này
@@ -132,7 +132,8 @@ pub async fn send_routed_attempt(
             model: req.model,
             agent_name: req.agent_name,
             images: req.images,
-            client_message_id: req.client_message_id,
+            // Lượt tự gửi lại (attempt > 0) không đăng ký lại mã tin nhắn của lượt gốc
+            client_message_id: req.client_message_id.filter(|_| attempt == 0),
         },
     )
     .await
@@ -141,6 +142,47 @@ pub async fn send_routed_attempt(
 /// Gửi lượt sang model của provider khác (hoặc vào thành viên đang hoạt động của chuỗi).
 /// Trả về conversation hiển thị của chuỗi (root) để giao diện không đổi conversation.
 pub async fn handoff(state: AppState, req: HandoffRequest) -> ChatSendResponse {
+    let Some(client_id) = req
+        .client_message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return handoff_inner(state, req).await;
+    };
+    // Khử trùng theo mã gốc của app (một lần cho cả chuỗi bàn giao); lượt con bên trong dùng mã `handoff:<mã>`
+    let ui_cid = req.conversation_id.trim().to_string();
+    let project = req.project_path.trim().to_string();
+    let (fingerprint, digest) = chat::send_fingerprint_async(
+        &req.conversation_id,
+        &req.prompt,
+        &req.model,
+        &req.agent_name,
+        false,
+        &req.images,
+    )
+    .await;
+    if let Err(res) = chat::claim_send(&client_id, &ui_cid, &project, fingerprint, digest).await {
+        return res;
+    }
+    // Chạy trong task riêng để người gọi bỏ chờ thì lượt vẫn chốt kết quả vào mã tin nhắn
+    let id = client_id.clone();
+    let task = tokio::spawn(async move {
+        let res = handoff_inner(state, req).await;
+        chat::settle_send(&id, res)
+    });
+    match task.await {
+        Ok(res) => res,
+        Err(e) => {
+            eprintln!("[HANDOFF] lượt {client_id} bị lỗi nội bộ: {e}");
+            store::client_message_unknown(&client_id, "lỗi nội bộ khi bàn giao");
+            error(&ui_cid, &project, chat::ERR_OUTCOME_UNKNOWN)
+        }
+    }
+}
+
+async fn handoff_inner(state: AppState, req: HandoffRequest) -> ChatSendResponse {
     let ui_cid = req.conversation_id.trim().to_string();
     let model = req.model.trim().to_string();
     if ui_cid.is_empty() {
@@ -221,7 +263,13 @@ pub async fn handoff(state: AppState, req: HandoffRequest) -> ChatSendResponse {
                 model,
                 images: req.images.clone(),
                 remote_project: None,
-                client_message_id: req.client_message_id.clone(),
+                // Mã gốc đã được khử trùng ở `handoff`; lượt con dùng mã riêng để không đăng ký lại cùng mã
+                client_message_id: req
+                    .client_message_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|id| format!("{CLIENT_PREFIX}{id}")),
                 pm_mode: false,
             },
         )
@@ -354,10 +402,13 @@ pub async fn handoff(state: AppState, req: HandoffRequest) -> ChatSendResponse {
         target_known
     };
     if target.is_empty() {
+        // Lượt đã chạy: không được gửi lại với mã này, nên đánh dấu chưa rõ thay vì thất bại
         return error(
             &ui_cid,
             &project_path,
-            "Lượt bàn giao đã chạy nhưng chưa nhận được conversation mới. Thử lại sau ít giây.",
+            chat::ambiguous_error(
+                "Lượt bàn giao đã chạy nhưng chưa nhận được conversation mới. Kiểm tra lại sau ít giây, đừng gửi lại.",
+            ),
         );
     }
 

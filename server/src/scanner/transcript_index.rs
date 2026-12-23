@@ -27,6 +27,10 @@ static SYNC_LOCK: Mutex<()> = Mutex::new(());
 /// Trạng thái parser lưu trong SQLite. Đủ để cập nhật tiếp từ `indexed_bytes` mà không đọc lại file.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct ParserState {
+    #[serde(default)]
+    sync_epoch: String,
+    #[serde(default)]
+    indexed_tail: String,
     /// Số byte đã xử lý (luôn trỏ tới đầu một dòng)
     pub(super) indexed_bytes: u64,
     pub(super) total_step_count: usize,
@@ -336,26 +340,18 @@ pub(super) fn sync(id: &str, file_modified: DateTime<Utc>) -> Option<TranscriptM
             .iter()
             .all(|sp| !sp.created_at.is_empty())
     });
-    if let Some(state) = &stored {
-        if state.indexed_bytes == len {
-            // Không có byte mới: metadata đã lưu vẫn đúng, chỉ làm mới nếu dấu vết file đổi
-            if let Some((stored_fp, json)) = crate::infra::store::transcript_meta_get(KIND, id) {
-                if stored_fp == fingerprint {
-                    if let Ok(meta) = serde_json::from_str::<TranscriptMeta>(&json) {
-                        return Some(meta);
-                    }
-                }
-            }
-            let meta = meta_from_state(state, file_modified);
-            if let Ok(json) = serde_json::to_string(&meta) {
-                crate::infra::store::transcript_meta_set(KIND, id, &fingerprint, &json);
-            }
-            return Some(meta);
-        }
-    }
-
+    // A different fingerprint at the same length can be an in-place edit.
     let (mut state, reset) = match stored {
-        Some(s) if s.indexed_bytes < len => (s, false),
+        Some(s)
+            if s.indexed_bytes < len
+                && crate::conversation_sync::can_append(
+                    &path,
+                    s.indexed_bytes,
+                    &s.indexed_tail,
+                ) =>
+        {
+            (s, false)
+        }
         _ => (ParserState::default(), true),
     };
 
@@ -407,6 +403,10 @@ pub(super) fn sync(id: &str, file_modified: DateTime<Utc>) -> Option<TranscriptM
         rows.push((seq as i64, step_index as i64, line_offset as i64, n as i64));
     }
     state.indexed_bytes = offset;
+    if reset {
+        state.sync_epoch = uuid::Uuid::new_v4().to_string();
+    }
+    state.indexed_tail = crate::conversation_sync::index_tail(&path, state.indexed_bytes)?;
 
     let meta = meta_from_state(&state, file_modified);
     let (Ok(state_json), Ok(meta_json)) =
@@ -559,6 +559,44 @@ pub(super) fn tail_steps(id: &str, n: usize, file_modified: DateTime<Utc>) -> Ve
         return Vec::new();
     }
     let rows = crate::infra::store::agy_tail_rows(id, n);
+    read_rows(id, rows, file_modified)
+}
+
+/// Read by *record ordinal*, including a small overlap for tool/answer pairs.
+/// step_index is supplied by agy and can go backwards within a single file.
+pub(crate) fn agy_sync_range(id: &str, start: usize, end: usize) -> Option<Vec<AgentStep>> {
+    let path = transcript_path(id);
+    let modified = fs::metadata(&path).ok()?.modified().ok()?.into();
+    let db = Connection::open_with_flags(
+        crate::infra::paths::db_path(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .ok()?;
+    let lo = start.saturating_sub(16);
+    let mut query = db
+        .prepare(
+            "SELECT step_index,byte_offset,byte_len FROM agy_transcript_lines
+         WHERE conversation_id=?1 AND seq>=?2 AND seq<?3 ORDER BY seq",
+        )
+        .ok()?;
+    let rows = query
+        .query_map(rusqlite::params![id, lo, end.saturating_add(16)], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .ok()?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .ok()?;
+    let count = rows.len();
+    let mut steps = read_rows(id, rows, modified);
+    if steps.len() != count || count < end - lo {
+        return None;
+    }
+    attach_agy_tool_results(&mut steps);
+    attach_agy_ask_answers(&mut steps);
+    Some(steps.drain(start - lo..end - lo).collect())
+}
+
+fn read_rows(id: &str, rows: Vec<(i64, i64, i64)>, file_modified: DateTime<Utc>) -> Vec<AgentStep> {
     if rows.is_empty() {
         return Vec::new();
     }
@@ -667,6 +705,7 @@ mod agy_tool_result_tests {
             vietnamese_title: String::new(),
             vietnamese_detail: String::new(),
             model: String::new(),
+            model_effort: String::new(),
             provider: String::new(),
             image_count: 0,
             image_urls: Vec::new(),

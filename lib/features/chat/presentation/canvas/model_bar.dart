@@ -70,34 +70,12 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     return 'agy';
   }
 
-  String _formatModelLabel(String modelId) {
-    // Nhãn do server gửi (model Claude/Codex suy ra từ id/model/list, model agy lấy từ `agy models`)
-    final fromServer = widget.modelLabels[modelId];
-    if (fromServer != null && fromServer.isNotEmpty) return fromServer;
-    // Thiếu nhãn: bỏ hậu tố mức rồi bỏ tiền tố provider
-    final base = remoteModelId(
-      parseModelId(
-        modelId,
-        levels: resolveEffortLevels(widget.effortLevels),
-      ).groupId,
-    );
-    if (base.startsWith('agy:')) return base.substring('agy:'.length);
-    if (base.startsWith('claude-cli:')) {
-      return base.substring('claude-cli:'.length);
-    }
-    if (base.startsWith('codex:')) return base.substring('codex:'.length);
-    return base;
-  }
-
-  /// Nhãn cho việc gom nhóm: Claude và Codex dùng nhãn đã chuẩn hóa/server, Antigravity dùng nhãn của server
-  Map<String, String> _labelMapFor(Iterable<String> models) {
-    return {
-      for (final m in models)
-        m: _providerKeyOfModel(m) == 'agy'
-            ? (widget.modelLabels[m] ?? '')
-            : _formatModelLabel(m),
-    };
-  }
+  String _formatModelLabel(String modelId) => formatModelDisplay(
+    modelId,
+    labels: widget.modelLabels,
+    effortLevels: resolveEffortLevels(widget.effortLevels),
+    includeEffort: false,
+  );
 
   /// Nhóm model đang chọn (theo id đầy đủ), null nếu không nằm trong danh sách đã lọc
   ModelGroup? _groupOfSelected(List<ModelGroup> groups) {
@@ -122,12 +100,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
         isPeer: true,
         provider: 'claude',
       ),
-      (
-        id: 'peer:agy',
-        label: 'Agy - $peerHost',
-        isPeer: true,
-        provider: 'agy',
-      ),
+      (id: 'peer:agy', label: 'Agy - $peerHost', isPeer: true, provider: 'agy'),
       (
         id: 'peer:codex',
         label: 'Codex - $peerHost',
@@ -169,7 +142,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
   ) {
     final rawGroups = groupModels(
       _getFilteredModelsForSession(),
-      _labelMapFor(_getFilteredModelsForSession()),
+      widget.modelLabels,
       effortLevels: resolveEffortLevels(widget.effortLevels),
     );
     // Gom theo khối và ưu tiên các model Gemini lên đầu trong khối Antigravity (agy)
@@ -191,115 +164,135 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     final groupLabel =
         current?.label ?? _formatModelLabel(widget.selectedModel);
 
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        PopupMenuButton<String>(
-          tooltip: currentCli == null
-              ? 'Chọn model: Claude Code CLI, Antigravity (agy) hoặc Codex'
-              : 'Chọn model (${currentCli.label} · $groupLabel)',
-          constraints: const BoxConstraints(minWidth: 220, maxWidth: 320),
-          onSelected: (groupId) {
-            final group = groups.firstWhere((g) => g.id == groupId);
-            widget.onSelectModel(
-              group.preferredOption(currentEffort: effort).id,
-            );
-          },
-          itemBuilder: (ctx) => [
-            _TwoStepModelMenuEntry(
-              buckets: buckets,
-              selectedGroupId: current?.id,
-              currentCliId: currentCli?.id,
-            ),
-          ],
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              // Mobile: bỏ icon để cụm model nhỏ gọn, nhường chỗ cho quota
-              if (!isMobile) ...[
-                Icon(
-                  Icons.memory_rounded,
-                  size: 13.5,
-                  color: isPeerModel(widget.selectedModel)
-                      ? colorScheme.tertiary
-                      : colorScheme.primary,
-                ),
-                const SizedBox(width: 5),
-              ],
-              ConstrainedBox(
-                constraints: BoxConstraints(maxWidth: isMobile ? 112 : 200),
-                child: Text(
-                  groupLabel,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: textTheme.labelSmall?.copyWith(
-                    fontSize: isMobile ? 11 : null,
-                    fontWeight: isMobile ? FontWeight.w700 : FontWeight.w800,
+    final locked = _isComposerLocked;
+    return Opacity(
+      opacity: locked ? 0.55 : 1.0,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          PopupMenuButton<String>(
+            key: const Key('model-selector-button'),
+            enabled: !locked,
+            tooltip: currentCli == null
+                ? 'Chọn model: Claude Code CLI, Antigravity (agy) hoặc Codex'
+                : 'Chọn model (${currentCli.label} · $groupLabel)',
+            constraints: const BoxConstraints(minWidth: 220, maxWidth: 320),
+            onOpened: () => _openedMenuToken = _conversationActionToken,
+            onSelected: (groupId) {
+              if (_isComposerLocked ||
+                  _openedMenuToken != _conversationActionToken) {
+                return;
+              }
+              final group = groups.firstWhere((g) => g.id == groupId);
+              widget.onSelectModel(
+                group.preferredOption(currentEffort: effort).id,
+              );
+            },
+            itemBuilder: (ctx) => [
+              _TwoStepModelMenuEntry(
+                buckets: buckets,
+                selectedGroupId: current?.id,
+                currentCliId: currentCli?.id,
+              ),
+            ],
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                // Mobile: bỏ icon để cụm model nhỏ gọn, nhường chỗ cho quota
+                if (!isMobile) ...[
+                  Icon(
+                    Icons.memory_rounded,
+                    size: 13.5,
                     color: isPeerModel(widget.selectedModel)
                         ? colorScheme.tertiary
-                        : colorScheme.onSurface,
+                        : colorScheme.primary,
                   ),
-                ),
-              ),
-              Icon(
-                Icons.arrow_drop_down_rounded,
-                size: 15,
-                color: colorScheme.onSurfaceVariant,
-              ),
-            ],
-          ),
-        ),
-        if (current != null && current.hasEffortChoices) ...[
-          const SizedBox(width: 4),
-          PopupMenuButton<String>(
-            tooltip:
-                'Mức suy luận (mặc định: ${ModelGroup.effortLabel(kDefaultModelEffort)})',
-            onSelected: widget.onSelectModel,
-            itemBuilder: (ctx) => [
-              for (final option in current.options)
-                PopupMenuItem<String>(
-                  value: option.id,
-                  child: Text(
-                    ModelGroup.effortLabel(option.effort ?? ''),
-                    style: TextStyle(
-                      fontWeight: option.id == widget.selectedModel
-                          ? FontWeight.w800
-                          : FontWeight.w500,
-                    ),
-                  ),
-                ),
-            ],
-            child: Container(
-              padding: EdgeInsets.symmetric(
-                horizontal: isMobile ? 5 : 7,
-                vertical: isMobile ? 1 : 2,
-              ),
-              decoration: BoxDecoration(
-                color: colorScheme.primary.withAlpha(24),
-                borderRadius: BorderRadius.circular(6),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    ModelGroup.effortLabel(effort ?? kDefaultModelEffort),
-                    style: textTheme.labelSmall?.copyWith(
-                      fontSize: isMobile ? 10.5 : null,
-                      fontWeight: FontWeight.w800,
-                      color: colorScheme.primary,
-                    ),
-                  ),
-                  Icon(
-                    Icons.arrow_drop_down_rounded,
-                    size: 15,
-                    color: colorScheme.primary,
-                  ),
+                  const SizedBox(width: 5),
                 ],
-              ),
+                ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: isMobile ? 112 : 200),
+                  child: Text(
+                    groupLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: textTheme.labelSmall?.copyWith(
+                      fontSize: isMobile ? 11 : null,
+                      fontWeight: isMobile ? FontWeight.w700 : FontWeight.w800,
+                      color: isPeerModel(widget.selectedModel)
+                          ? colorScheme.tertiary
+                          : colorScheme.onSurface,
+                    ),
+                  ),
+                ),
+                Icon(
+                  Icons.arrow_drop_down_rounded,
+                  size: 15,
+                  color: colorScheme.onSurfaceVariant,
+                ),
+              ],
             ),
           ),
+          if (current != null && current.hasEffortChoices) ...[
+            const SizedBox(width: 4),
+            PopupMenuButton<String>(
+              key: const Key('model-effort-selector-button'),
+              enabled: !locked,
+              tooltip:
+                  'Mức suy luận (mặc định: ${ModelGroup.effortLabel(kDefaultModelEffort)})',
+              onOpened: () => _openedMenuToken = _conversationActionToken,
+              onSelected: (modelId) {
+                if (_isComposerLocked ||
+                    _openedMenuToken != _conversationActionToken) {
+                  return;
+                }
+                widget.onSelectModel(modelId);
+              },
+              itemBuilder: (ctx) => [
+                for (final option in current.options)
+                  PopupMenuItem<String>(
+                    value: option.id,
+                    child: Text(
+                      ModelGroup.effortLabel(option.effort ?? ''),
+                      style: TextStyle(
+                        fontWeight: option.id == widget.selectedModel
+                            ? FontWeight.w800
+                            : FontWeight.w500,
+                      ),
+                    ),
+                  ),
+              ],
+              child: Container(
+                padding: EdgeInsets.symmetric(
+                  horizontal: isMobile ? 5 : 7,
+                  vertical: isMobile ? 1 : 2,
+                ),
+                decoration: BoxDecoration(
+                  color: colorScheme.primary.withAlpha(24),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      ModelGroup.effortLabel(effort ?? kDefaultModelEffort),
+                      style: textTheme.labelSmall?.copyWith(
+                        fontSize: isMobile ? 10.5 : null,
+                        fontWeight: FontWeight.w800,
+                        color: colorScheme.primary,
+                      ),
+                    ),
+                    Icon(
+                      Icons.arrow_drop_down_rounded,
+                      size: 15,
+                      color: colorScheme.primary,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
         ],
-      ],
+      ),
     );
   }
 
@@ -364,10 +357,11 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
       }
     }
 
-    final m = (widget.selectedModel.isNotEmpty && widget.selectedModel != 'default'
-            ? widget.selectedModel
-            : widget.quotaModel)
-        .toLowerCase();
+    final m =
+        (widget.selectedModel.isNotEmpty && widget.selectedModel != 'default'
+                ? widget.selectedModel
+                : widget.quotaModel)
+            .toLowerCase();
     if (m.contains('claude') || m.contains('gpt')) {
       return (
         primaryGroup: claudeGpt ?? gemini,
@@ -503,7 +497,9 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
         conversationId != null &&
         fetch != null &&
         save != null &&
-        !widget.isPeerSession;
+        !widget.isPeerSession &&
+        !_isSyncLocked &&
+        (widget.blockedReason?.trim().isEmpty ?? true);
     final hasPending =
         widget.pendingRetry != null &&
         widget.pendingRetry!.conversationId == conversationId;
@@ -541,8 +537,15 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     Future<({bool ok, String message})> Function(ConversationRetryConfig config)
     save,
   ) async {
+    if (_isSyncLocked) return;
+    final actionToken = _conversationActionToken;
     final loaded = await fetch(conversationId);
-    if (!context.mounted) return;
+    if (!context.mounted ||
+        !mounted ||
+        actionToken != _conversationActionToken ||
+        _isSyncLocked) {
+      return;
+    }
     final pending = widget.pendingRetry?.conversationId == conversationId
         ? widget.pendingRetry
         : null;
@@ -550,10 +553,45 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
       context: context,
       initial:
           loaded ?? ConversationRetryConfig(conversationId: conversationId),
-      onSave: save,
+      onSave: (config) async {
+        final lock = _syncInteractionLock();
+        if (!mounted ||
+            actionToken != _conversationActionToken ||
+            lock != null) {
+          return (
+            ok: false,
+            message: lock?.reason ?? 'Hội thoại đã thay đổi, vui lòng thử lại.',
+          );
+        }
+        return save(config);
+      },
       pending: pending,
-      onCancelPending: widget.onCancelRetry,
-      onSendPending: widget.onSendRetryNow,
+      onCancelPending: widget.onCancelRetry == null
+          ? null
+          : () async {
+              if (!mounted ||
+                  actionToken != _conversationActionToken ||
+                  _isSyncLocked) {
+                return;
+              }
+              await widget.onCancelRetry!();
+            },
+      onSendPending: widget.onSendRetryNow == null
+          ? null
+          : () async {
+              final lock = _syncInteractionLock();
+              if (!mounted ||
+                  actionToken != _conversationActionToken ||
+                  lock != null) {
+                return (
+                  ok: false,
+                  message:
+                      lock?.reason ??
+                      'Hội thoại đã thay đổi, vui lòng thử lại.',
+                );
+              }
+              return widget.onSendRetryNow!();
+            },
     );
   }
 
@@ -867,8 +905,7 @@ class _TwoStepModelMenuEntry extends PopupMenuEntry<String> {
 
   @override
   bool represents(String? value) =>
-      value != null &&
-      buckets.any((b) => b.groups.any((g) => g.id == value));
+      value != null && buckets.any((b) => b.groups.any((g) => g.id == value));
 
   @override
   State<_TwoStepModelMenuEntry> createState() => _TwoStepModelMenuEntryState();
@@ -1009,11 +1046,7 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
             Icon(Icons.arrow_back_rounded, size: 16, color: accent),
             const SizedBox(width: 8),
           ] else ...[
-            Icon(
-              bucket.icon,
-              size: 15,
-              color: accent,
-            ),
+            Icon(bucket.icon, size: 15, color: accent),
             const SizedBox(width: 8),
           ],
           Expanded(

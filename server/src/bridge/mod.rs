@@ -1,8 +1,11 @@
 //! Bridge: server máy B kết nối tới server máy A (Socket.IO) để
 //! - gửi lệnh tới agent đang chạy trên A (`chat:send`, `chat:stop`),
 //! - trả lời câu hỏi / duyệt plan của agent trên A (REST của A),
-//! - nhận các sự kiện của A (`chat:stream`, `session:update`...) và chuyển tiếp cho client của B
-//!   dưới tên `bridge:<sự kiện>`.
+//! - nhận tóm tắt conversation của A (`session:summary`) và các sự kiện toàn cục khác, chuyển tiếp cho
+//!   client của B dưới tên `bridge:<sự kiện>`,
+//! - đăng ký room `conversation:<root>` trên A (`conversation:watch`, một kết nối mỗi conversation) cho
+//!   những conversation đang có người xem trên B, rồi gộp thay đổi và stream vào room của root cục bộ.
+//!   Mất kết nối thì đăng ký lại từ mốc đã áp dụng để bù phần thiếu.
 //!
 //! Đọc file của A thì B gọi thẳng REST `/api/files/*`, `/api/git/*` của A; bridge không proxy phần đó.
 //! Địa chỉ máy A lưu trong `app_settings` (khoá `bridge_peer_url`).
@@ -18,12 +21,14 @@ pub use continuation::{
     BridgeContinueRequest, PeerDelta,
 };
 
+use crate::chat::AppState;
 use crate::infra::store;
 use crate::scanner;
 use client::SessionEnd;
 use serde::Serialize;
 use serde_json::{json, Value};
 use socketioxide::SocketIo;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -34,12 +39,14 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const RECONNECT_MIN: Duration = Duration::from_secs(1);
 const RECONNECT_MAX: Duration = Duration::from_secs(30);
 
-/// Sự kiện của máy A được chuyển tiếp cho client của B. Bỏ `sessions:list`, `meta:update`
+/// Sự kiện toàn cục của máy A mà B nhận. Chi tiết conversation (`conversation:update`,
+/// `conversation:stream`) chỉ đến qua phiên watch của từng room, không qua kênh này. `chat:stream` và
+/// `session:update` chỉ còn để đọc máy A bản cũ chưa có giao thức room. Bỏ `sessions:list`, `meta:update`
 /// vì payload rất lớn (hàng trăm KB) và B có thể tự yêu cầu khi cần.
 const FORWARDED_EVENTS: &[&str] = &[
+    "session:summary",
     "chat:stream",
     "session:update",
-    "streams:update",
     "ai-question:answered",
     "retry:update",
     "quotas:update",
@@ -72,6 +79,8 @@ pub struct PeerStatus {
 
 struct Bridge {
     io: SocketIo,
+    state: AppState,
+    rt: tokio::runtime::Handle,
     /// Địa chỉ máy A hiện tại; rỗng nghĩa là không kết nối
     url_tx: watch::Sender<String>,
     cmd_tx: mpsc::UnboundedSender<Command>,
@@ -86,13 +95,15 @@ fn bridge() -> Option<&'static Bridge> {
 }
 
 /// Khởi động bridge: nạp địa chỉ máy A đã lưu và chạy vòng kết nối nền.
-pub fn start(io: SocketIo) {
+pub fn start(io: SocketIo, state: AppState) {
     let saved = store::get_app_setting(SETTING_KEY).unwrap_or_default();
     let (url_tx, url_rx) = watch::channel(saved.clone());
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (events, _) = broadcast::channel(512);
     let bridge = Bridge {
         io,
+        state,
+        rt: tokio::runtime::Handle::current(),
         url_tx,
         cmd_tx,
         events,
@@ -167,95 +178,126 @@ fn update_status(b: &Bridge, change: impl FnOnce(&mut PeerStatus)) {
     }
 }
 
-/// Thời gian chờ trước khi quyết định chuyển tiếp `session:update` của một conversation máy phụ chưa
-/// liên kết. Lượt tiếp tục vừa bắt đầu: máy phụ phát event trước khi máy chính nhận ack và lưu liên kết
+/// Thời gian chờ trước khi quyết định chuyển tiếp tóm tắt của một conversation máy phụ chưa liên kết.
+/// Lượt tiếp tục vừa bắt đầu: máy phụ phát event trước khi máy chính nhận ack và lưu liên kết
 /// (đã đo: chênh ~50 ms). Nếu chuyển tiếp ngay, client hiện thêm một conversation trùng với conversation
 /// cục bộ cho tới khi tải lại.
 const LINK_GRACE: Duration = Duration::from_secs(5);
 
-/// Chuyển tiếp `session:update` của conversation máy phụ chưa liên kết sau `LINK_GRACE`. Nếu trong lúc
-/// chờ đã có liên kết thì dựng lại conversation cục bộ thay vì chuyển tiếp conversation máy phụ thô.
-async fn forward_unlinked_session_later(data: Value) {
+fn io_emit(event: &str, data: &Value) {
+    if let Some(ns) = bridge().and_then(|b| b.io.of("/")) {
+        let _ = ns.emit(event.to_owned(), data);
+    }
+}
+
+fn room_emit(room: String, event: &str, data: &Value) {
+    if let Some(ns) = bridge().and_then(|b| b.io.of("/")) {
+        let _ = ns.to(room).emit(event.to_owned(), data);
+    }
+}
+
+/// Room trên B của những socket đang xem trực tiếp một conversation của máy phụ (chưa liên kết)
+pub(crate) fn native_room(peer_cid: &str) -> String {
+    format!("bridge-peer:{peer_cid}")
+}
+
+/// Chuyển tiếp tóm tắt của conversation máy phụ chưa liên kết sau `LINK_GRACE`. Nếu trong lúc chờ đã có
+/// liên kết thì làm mới conversation cục bộ thay vì chuyển tiếp conversation máy phụ thô.
+async fn forward_unlinked_summary_later(data: Value) {
     tokio::time::sleep(LINK_GRACE).await;
     let linked = data
         .get("id")
         .and_then(Value::as_str)
         .and_then(store::find_local_by_peer_conversation);
     if let Some(row) = linked {
-        emit_merged_local_session(row.local_conversation_id, false).await;
+        schedule_refresh(row.local_conversation_id);
         return;
     }
     // Conversation máy phụ chạy cho một project của máy này: chuyển về project đó; còn lại bỏ
     let Some(mapped) = map_peer_session(&data) else {
         return;
     };
-    if let Some(ns) = bridge_ref().io.of("/") {
-        let _ = ns.emit("bridge:session:update", &mapped);
+    io_emit("bridge:session:summary", &mapped);
+}
+
+fn on_peer_summary(data: Value) {
+    let Some(peer_cid) = data.get("id").and_then(Value::as_str) else {
+        return;
+    };
+    if let Some(row) = store::find_local_by_peer_conversation(peer_cid) {
+        let running = data
+            .get("isRunning")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !running {
+            continuation::settle_peer_stream(&row.local_conversation_id);
+        }
+        schedule_refresh(row.local_conversation_id);
+        return;
     }
+    // Chưa liên kết: có thể là lượt tiếp tục vừa bắt đầu, và event đến trước khi
+    // `continue_chat` nhận ack và lưu liên kết. Chờ rồi kiểm tra lại.
+    tokio::spawn(forward_unlinked_summary_later(data));
+}
+
+/// Máy A bản cũ (chưa có giao thức room) vẫn phát `chat:stream` vào socket này: đưa vào room của root cục bộ.
+fn on_legacy_stream(data: &Value) {
+    if let Some(remapped) = continuation::remap_peer_stream_event(data) {
+        emit_local_stream(&remapped, remapped["startedAt"].clone(), json!(0));
+        if remapped.get("isRunning") == Some(&json!(false)) {
+            if let Some(local) = remapped["conversationId"].as_str() {
+                schedule_refresh(local.to_owned());
+            }
+        }
+    }
+}
+
+/// Máy A bản cũ phát `session:update` đầy đủ: cập nhật bản sao và công bố conversation cục bộ đã gộp.
+fn on_legacy_session(data: Value) {
+    let Some(peer_cid) = data.get("id").and_then(Value::as_str).map(str::to_owned) else {
+        return;
+    };
+    if let Some(row) = store::find_local_by_peer_conversation(&peer_cid) {
+        let cached = map_peer_session(&data).unwrap_or_else(|| data.clone());
+        if let Ok(json) = serde_json::to_string(&cached) {
+            let updated_at = cached
+                .get("updatedAt")
+                .and_then(Value::as_str)
+                .unwrap_or(&row.updated_at)
+                .to_string();
+            store::update_bridge_continuation_cache(&peer_cid, &json, &updated_at);
+        }
+        publish_local(row.local_conversation_id);
+        return;
+    }
+    tokio::spawn(async move {
+        tokio::time::sleep(LINK_GRACE).await;
+        if store::find_local_by_peer_conversation(&peer_cid).is_some() {
+            return;
+        }
+        let Some(mapped) = map_peer_session(&data) else {
+            return;
+        };
+        if let Ok(session) = serde_json::from_value::<crate::models::ConversationSession>(mapped) {
+            if let Some(summary) = scanner::summarize_sessions(&[session], &HashMap::new()).first()
+            {
+                if let Ok(value) = serde_json::to_value(summary) {
+                    io_emit("bridge:session:summary", &value);
+                }
+            }
+        }
+    });
 }
 
 async fn forward_events(mut rx: broadcast::Receiver<PeerEvent>) {
     loop {
         match rx.recv().await {
-            Ok(ev) if FORWARDED_EVENTS.contains(&ev.name.as_str()) => {
-                if ev.name == "chat:stream" {
-                    if let Some(remapped) = continuation::remap_peer_stream_event(&ev.data) {
-                        if let Some(ns) = bridge_ref().io.of("/") {
-                            let _ = ns.emit("bridge:chat:stream", &remapped);
-                        }
-                        if remapped.get("isRunning") == Some(&json!(false)) {
-                            if let Some(local_cid) = remapped
-                                .get("conversationId")
-                                .and_then(Value::as_str)
-                                .map(str::to_string)
-                            {
-                                tokio::spawn(emit_merged_local_session(local_cid, true));
-                            }
-                        }
-                        continue;
-                    }
-                }
-                if ev.name == "session:update" {
-                    if let Some(peer_cid) = ev.data.get("id").and_then(Value::as_str) {
-                        if let Some(row) = store::find_local_by_peer_conversation(peer_cid) {
-                            let cached_val =
-                                map_peer_session(&ev.data).unwrap_or_else(|| ev.data.clone());
-                            if let Ok(json_str) = serde_json::to_string(&cached_val) {
-                                let updated_at = cached_val
-                                    .get("updatedAt")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or(&row.updated_at)
-                                    .to_string();
-                                store::update_bridge_continuation_cache(
-                                    peer_cid,
-                                    &json_str,
-                                    &updated_at,
-                                );
-                            }
-                            let local_cid = row.local_conversation_id;
-                            tokio::spawn(emit_merged_local_session(local_cid, false));
-                            continue;
-                        }
-                        // Chưa liên kết: có thể là lượt tiếp tục vừa bắt đầu, và event đến trước khi
-                        // `continue_chat` nhận ack và lưu liên kết. Chờ rồi kiểm tra lại.
-                        tokio::spawn(forward_unlinked_session_later(ev.data.clone()));
-                        continue;
-                    }
-                }
-                // Conversation máy phụ chạy cho một project của máy này: chuyển về project đó; còn lại bỏ
-                let data = if ev.name == "session:update" {
-                    match map_peer_session(&ev.data) {
-                        Some(mapped) => mapped,
-                        None => continue,
-                    }
-                } else {
-                    ev.data.clone()
-                };
-                if let Some(ns) = bridge_ref().io.of("/") {
-                    let event = format!("bridge:{}", ev.name);
-                    let _ = ns.emit(event, &data);
-                }
-            }
+            Ok(ev) if FORWARDED_EVENTS.contains(&ev.name.as_str()) => match ev.name.as_str() {
+                "session:summary" => on_peer_summary(ev.data),
+                "chat:stream" => on_legacy_stream(&ev.data),
+                "session:update" => on_legacy_session(ev.data),
+                name => io_emit(&format!("bridge:{name}"), &ev.data),
+            },
             Ok(_) => {}
             Err(broadcast::error::RecvError::Lagged(n)) => {
                 tracing::warn!("bridge: bỏ {n} sự kiện do chậm");
@@ -265,27 +307,325 @@ async fn forward_events(mut rx: broadcast::Receiver<PeerEvent>) {
     }
 }
 
-/// Dựng lại session cục bộ đã gộp kết quả máy phụ và phát `session:update` cho client của B
-async fn emit_merged_local_session(local_cid: String, refresh_live: bool) {
-    let streams = active_peer_streams();
-    let local = tokio::task::spawn_blocking({
-        let cid = local_cid.clone();
-        move || scanner::get_single_session_with_streams(&cid, &streams)
-    })
-    .await
-    .ok()
-    .flatten();
-    let Some(local) = local else {
+/// Phát stream của lượt chạy trên máy phụ vào room của root cục bộ. `stream.conversationId` đã được
+/// đổi về id cục bộ; frame mang id root để client chỉ nhận khi đang xem đúng root.
+fn emit_local_stream(stream: &Value, turn_id: Value, seq: Value) {
+    let Some(local) = stream["conversationId"].as_str() else {
         return;
     };
-    let merged = if refresh_live {
-        enrich_local_session_live(local).await
-    } else {
-        enrich_local_session_cached(local)
+    let root = crate::conversation_sync::root_id(local);
+    if root.is_empty() {
+        return;
+    }
+    let mut stream = stream.clone();
+    stream["conversationId"] = json!(root);
+    let frame = json!({"rootId": root, "turnId": turn_id, "streamSeq": seq, "stream": stream});
+    room_emit(
+        crate::socket::conversation_room(&root),
+        "conversation:stream",
+        &frame,
+    );
+}
+
+/// Công bố conversation cục bộ đã gộp (room của root + tóm tắt cho sidebar) bằng bản sao đang có.
+fn publish_local(local_cid: String) {
+    let st = bridge_ref().state.clone();
+    bridge_ref().rt.spawn_blocking(move || {
+        let root = crate::conversation_sync::root_id(&local_cid);
+        st.publish_root(&root);
+    });
+}
+
+static REFRESHING: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+
+/// Lấy lại bản sao các conversation máy phụ của `local_cid` rồi công bố. Nhiều yêu cầu đến dồn dập (mỗi
+/// token) gộp thành một vòng chạy nối tiếp: yêu cầu đến khi đang chạy chỉ đánh dấu cần chạy lại.
+fn schedule_refresh(local_cid: String) {
+    let Some(b) = bridge() else { return };
+    {
+        let mut map = REFRESHING
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(dirty) = map.get_mut(&local_cid) {
+            *dirty = true;
+            return;
+        }
+        map.insert(local_cid.clone(), false);
+    }
+    b.rt.spawn(async move {
+        loop {
+            refresh_local(&local_cid).await;
+            let mut map = REFRESHING
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match map.get_mut(&local_cid) {
+                Some(dirty) if *dirty => *dirty = false,
+                _ => {
+                    map.remove(&local_cid);
+                    return;
+                }
+            }
+        }
+    });
+}
+
+async fn refresh_local(local_cid: &str) {
+    let rows = tokio::task::spawn_blocking({
+        let id = local_cid.to_owned();
+        move || store::list_bridge_continuations_for_local(&id)
+    })
+    .await
+    .unwrap_or_default();
+    for row in &rows {
+        let _ = continuation::fetch_or_cached_peer_session(row, true).await;
+    }
+    let st = bridge_ref().state.clone();
+    let id = local_cid.to_owned();
+    let _ = tokio::task::spawn_blocking(move || {
+        let root = crate::conversation_sync::root_id(&id);
+        st.publish_root(&root);
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Đăng ký room bên máy phụ
+
+/// (địa chỉ máy phụ, id conversation trên máy phụ): id có thể trùng giữa hai máy nên luôn đi kèm địa chỉ
+type Target = (String, String);
+
+struct WatchEntry {
+    refs: usize,
+    stop: watch::Sender<bool>,
+}
+
+#[derive(Default)]
+struct Registry {
+    /// Người xem trên B: khóa (socket) → (root cục bộ hoặc id máy phụ, các phiên watch cần giữ)
+    views: HashMap<String, (String, HashSet<Target>)>,
+    entries: HashMap<Target, WatchEntry>,
+}
+
+static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+static CURSORS: OnceLock<Mutex<HashMap<Target, String>>> = OnceLock::new();
+
+fn registry() -> std::sync::MutexGuard<'static, Registry> {
+    REGISTRY
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Mốc đã áp dụng gần nhất của một room máy phụ (chỉ trong bộ nhớ). Có mốc thì lần đăng ký sau nhận phần
+/// thay đổi thay vì tải lại.
+pub(crate) fn watch_cursor(url: &str, peer_cid: &str) -> Option<String> {
+    CURSORS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(url.to_owned(), peer_cid.to_owned()))
+        .cloned()
+}
+
+pub(crate) fn set_watch_cursor(url: &str, peer_cid: &str, cursor: &str) {
+    let mut map = CURSORS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 512 {
+        map.clear();
+    }
+    map.insert((url.to_owned(), peer_cid.to_owned()), cursor.to_owned());
+}
+
+fn acquire(b: &'static Bridge, reg: &mut Registry, target: &Target) {
+    if let Some(entry) = reg.entries.get_mut(target) {
+        entry.refs += 1;
+        return;
+    }
+    let (stop, stop_rx) = watch::channel(false);
+    reg.entries
+        .insert(target.clone(), WatchEntry { refs: 1, stop });
+    b.rt.spawn(client::run_watch(
+        target.0.clone(),
+        target.1.clone(),
+        stop_rx,
+        b.url_tx.subscribe(),
+    ));
+}
+
+fn release(reg: &mut Registry, target: &Target) {
+    let Some(entry) = reg.entries.get_mut(target) else {
+        return;
     };
-    if let Ok(val) = serde_json::to_value(&merged) {
-        if let Some(ns) = bridge_ref().io.of("/") {
-            let _ = ns.emit("session:update", &val);
+    entry.refs = entry.refs.saturating_sub(1);
+    if entry.refs == 0 {
+        let _ = entry.stop.send(true);
+        reg.entries.remove(target);
+    }
+}
+
+fn apply_view(key: &str, owner: Option<&str>, targets: HashSet<Target>) {
+    let Some(b) = bridge() else { return };
+    let mut reg = registry();
+    let old = reg
+        .views
+        .remove(key)
+        .map(|(_, targets)| targets)
+        .unwrap_or_default();
+    for target in targets.difference(&old) {
+        acquire(b, &mut reg, target);
+    }
+    for target in old.difference(&targets) {
+        release(&mut reg, target);
+    }
+    if let Some(owner) = owner {
+        reg.views
+            .insert(key.to_owned(), (owner.to_owned(), targets));
+    }
+}
+
+/// Các room máy phụ cần giữ cho một root cục bộ: conversation máy phụ đã liên kết với root, cùng địa chỉ
+/// máy phụ đang cấu hình.
+fn peer_targets(root: &str) -> HashSet<Target> {
+    let url = status().url;
+    if url.is_empty() {
+        return HashSet::new();
+    }
+    store::list_all_bridge_continuations()
+        .into_iter()
+        .filter(|r| {
+            r.peer_url == url && crate::conversation_sync::root_id(&r.local_conversation_id) == root
+        })
+        .map(|r| (url.clone(), r.peer_conversation_id))
+        .collect()
+}
+
+/// Một ChatView (khóa = socket) vừa vào room của `root`: đăng ký các room tương ứng bên máy phụ. Hàm đồng
+/// bộ (đọc SQLite), gọi từ luồng blocking.
+pub fn view_attach(key: &str, root: &str) {
+    if bridge().is_none() {
+        return;
+    }
+    apply_view(key, Some(root), peer_targets(root));
+}
+
+/// ChatView rời root: bỏ đăng ký của chat. Room máy phụ chỉ đóng khi người xem cuối rời đi.
+pub fn view_detach_chat(key: &str) {
+    if bridge().is_some() {
+        apply_view(key, None, HashSet::new());
+    }
+}
+
+/// Socket ngắt kết nối: bỏ cả đăng ký chat lẫn đăng ký xem trực tiếp máy phụ.
+pub fn view_detach(key: &str) {
+    view_detach_chat(key);
+    native_detach(key);
+}
+
+/// Socket xem trực tiếp một conversation của máy phụ chưa liên kết (`bridge:watch`). Trả tên room trên B
+/// nhận `bridge:conversation:{update,stream,resync,gone}`.
+pub fn native_attach(key: &str, peer_cid: &str) -> Result<String, String> {
+    bridge().ok_or("bridge chưa khởi động")?;
+    let url = status().url;
+    let id = peer_cid.trim();
+    if url.is_empty() {
+        return Err("chưa cấu hình địa chỉ máy A".into());
+    }
+    if id.is_empty() || id.len() > 512 || id.contains(['/', '\\', '\0']) || id.contains("..") {
+        return Err("conversationId không hợp lệ".into());
+    }
+    let mut targets = HashSet::new();
+    targets.insert((url, id.to_owned()));
+    apply_view(&format!("native:{key}"), Some(id), targets);
+    Ok(native_room(id))
+}
+
+pub fn native_detach(key: &str) {
+    if bridge().is_some() {
+        apply_view(&format!("native:{key}"), None, HashSet::new());
+    }
+}
+
+/// Tính lại các room cần giữ của mọi người xem root `root` (liên kết mới vừa tạo).
+pub fn rewatch_root(root: &str) {
+    let keys: Vec<String> = registry()
+        .views
+        .iter()
+        .filter(|(key, (owner, _))| !key.starts_with("native:") && owner == root)
+        .map(|(key, _)| key.clone())
+        .collect();
+    if keys.is_empty() {
+        return;
+    }
+    let targets = peer_targets(root);
+    for key in keys {
+        apply_view(&key, Some(root), targets.clone());
+    }
+}
+
+/// Đổi địa chỉ máy phụ: các phiên watch cũ tự dừng, tính lại theo địa chỉ mới.
+pub fn rewatch_all() {
+    let views: Vec<(String, String)> = registry()
+        .views
+        .iter()
+        .filter(|(key, _)| !key.starts_with("native:"))
+        .map(|(key, (owner, _))| (key.clone(), owner.clone()))
+        .collect();
+    for (key, root) in views {
+        apply_view(&key, Some(&root), peer_targets(&root));
+    }
+}
+
+/// Phiên watch đã đồng bộ xong sau ACK. `changed` = false khi mốc cũ vẫn còn hiệu lực và không có thay đổi.
+pub(crate) fn on_watch_synced(peer_cid: &str, changed: bool) {
+    if !changed {
+        return;
+    }
+    room_emit(
+        native_room(peer_cid),
+        "bridge:conversation:resync",
+        &json!({"peerConversationId": peer_cid}),
+    );
+    if let Some(row) = store::find_local_by_peer_conversation(peer_cid) {
+        schedule_refresh(row.local_conversation_id);
+    }
+}
+
+pub(crate) fn on_watch_gone(peer_cid: &str) {
+    room_emit(
+        native_room(peer_cid),
+        "bridge:conversation:gone",
+        &json!({"peerConversationId": peer_cid}),
+    );
+}
+
+pub(crate) fn on_peer_update(peer_cid: &str, event: &Value) {
+    room_emit(native_room(peer_cid), "bridge:conversation:update", event);
+    if let Some(row) = store::find_local_by_peer_conversation(peer_cid) {
+        schedule_refresh(row.local_conversation_id);
+    }
+}
+
+pub(crate) fn on_peer_stream(peer_cid: &str, frame: &Value) {
+    room_emit(native_room(peer_cid), "bridge:conversation:stream", frame);
+    let Some(mut stream) = frame.get("stream").cloned() else {
+        return;
+    };
+    stream["conversationId"] = json!(peer_cid);
+    let Some(remapped) = continuation::remap_peer_stream_event(&stream) else {
+        return;
+    };
+    emit_local_stream(
+        &remapped,
+        frame["turnId"].clone(),
+        frame["streamSeq"].clone(),
+    );
+    if remapped.get("isRunning") == Some(&json!(false)) {
+        if let Some(local) = remapped["conversationId"].as_str() {
+            schedule_refresh(local.to_owned());
         }
     }
 }
@@ -357,6 +697,8 @@ pub fn set_peer(raw: &str) -> Result<PeerStatus, String> {
         s.connected = false;
         s.error.clear();
     });
+    // Phiên watch gắn với địa chỉ cũ tự dừng; đăng ký lại theo địa chỉ mới cho những người đang xem.
+    rewatch_all();
     Ok(status())
 }
 

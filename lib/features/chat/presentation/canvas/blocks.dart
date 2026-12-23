@@ -22,12 +22,23 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
 
       case _ChatBlockKind.outgoingBubble:
         final message = block.outgoing!;
+        final actionToken = _conversationActionToken;
         return OutgoingMessageBubble(
           key: ValueKey('outgoing_${message.id}'),
           message: message,
           isMobile: isMobile,
-          onRetry: () => widget.onRetryOutgoing?.call(message),
-          onCancel: () => widget.onCancelOutgoing?.call(message),
+          onRetry: () {
+            if (_isComposerLocked || actionToken != _conversationActionToken) {
+              return;
+            }
+            widget.onRetryOutgoing?.call(message);
+          },
+          onCancel: () {
+            if (_isSyncLocked || actionToken != _conversationActionToken) {
+              return;
+            }
+            widget.onCancelOutgoing?.call(message);
+          },
         );
 
       case _ChatBlockKind.userPromptBubble:
@@ -362,36 +373,41 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
                   ),
                   const Spacer(),
                   if (isRunnableShellBlock(block.language, block.text)) ...[
-                    InkWell(
-                      borderRadius: BorderRadius.circular(4),
-                      onTap: () => showRunCommandDialog(
-                        context,
-                        serverAddress: widget.serverBaseUrl,
-                        command: block.text,
-                      ),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 2,
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.play_arrow_rounded,
-                              size: 14,
-                              color: colorScheme.primary,
-                            ),
-                            const SizedBox(width: 3),
-                            Text(
-                              'Run',
-                              style: TextStyle(
-                                fontSize: 11,
-                                color: colorScheme.primary,
-                                fontWeight: FontWeight.w700,
+                    Opacity(
+                      opacity: _isSyncLocked ? 0.45 : 1.0,
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(4),
+                        onTap: _isSyncLocked
+                            ? null
+                            : () => showRunCommandDialog(
+                                context,
+                                serverAddress: widget.serverBaseUrl,
+                                command: block.text,
                               ),
-                            ),
-                          ],
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.play_arrow_rounded,
+                                size: 14,
+                                color: colorScheme.primary,
+                              ),
+                              const SizedBox(width: 3),
+                              Text(
+                                'Run',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: colorScheme.primary,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
@@ -842,9 +858,20 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
     final hiddenLines = canCollapse
         ? allLines.length - _ChatCanvasViewState._collapsedTailLines
         : 0;
-    final responseModel = turn.agentSteps.reversed
-        .map((s) => s.model)
-        .firstWhere((m) => m.isNotEmpty, orElse: () => '');
+    AgentStep? responseStep;
+    for (final step in turn.agentSteps.reversed) {
+      if (step.model.isNotEmpty) {
+        responseStep = step;
+        break;
+      }
+    }
+    final responseModel =
+        responseStep?.model ??
+        (liveText.isNotEmpty ? liveStream?.model ?? '' : '');
+    final responseModelLabel = _formatResponseModel(
+      responseModel,
+      responseStep?.modelEffort ?? '',
+    );
     // Thời gian phản hồi chỉ hiện khi lượt đã xong. Không suy ra từ status bước: agy giữ bước
     // GENERIC ở RUNNING vĩnh viễn trong transcript (lệnh nền, bước đã xong nhưng không ghi DONE),
     // nên dùng trạng thái thật của lượt (lượt cuối đang stream hoặc session đang chạy).
@@ -958,48 +985,86 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
             widget.activeStream?.permissionRequest?.isPlan == true &&
             widget.onAnswerPlan != null) ...[
           const SizedBox(height: 10),
-          PlanPermissionCard(
-            key: ValueKey(
-              'plan_${widget.activeStream!.permissionRequest!.requestId}',
-            ),
-            request: widget.activeStream!.permissionRequest!,
-            onDecision: (decision, feedback) => widget.onAnswerPlan!(
-              widget.activeStream!.permissionRequest!.requestId,
-              decision,
-              feedback,
-            ),
-          ),
+          () {
+            final request = widget.activeStream!.permissionRequest!;
+            final actionToken = _conversationActionToken;
+            return _lockInteractiveArea(
+              locked: _isSyncLocked,
+              child: PlanPermissionCard(
+                key: ValueKey('plan_${request.requestId}'),
+                request: request,
+                onDecision: (decision, feedback) async {
+                  final lock = _syncInteractionLock();
+                  if (!mounted ||
+                      lock != null ||
+                      actionToken != _conversationActionToken) {
+                    return lock?.reason ??
+                        'Hội thoại đã thay đổi, vui lòng thử lại.';
+                  }
+                  return widget.onAnswerPlan!(
+                    request.requestId,
+                    decision,
+                    feedback,
+                  );
+                },
+              ),
+            );
+          }(),
         ] else if (isLastTurn &&
             widget.activeStream?.permissionRequest != null &&
             widget.onAnswerPermission != null) ...[
           const SizedBox(height: 10),
-          PermissionRequestCard(
-            key: ValueKey(
-              'perm_${widget.activeStream!.permissionRequest!.requestId}',
-            ),
-            request: widget.activeStream!.permissionRequest!,
-            onAnswer: (allow) => widget.onAnswerPermission!(
-              widget.activeStream!.permissionRequest!.requestId,
-              allow,
-            ),
-          ),
+          () {
+            final request = widget.activeStream!.permissionRequest!;
+            final actionToken = _conversationActionToken;
+            return _lockInteractiveArea(
+              locked: _isSyncLocked,
+              child: PermissionRequestCard(
+                key: ValueKey('perm_${request.requestId}'),
+                request: request,
+                onAnswer: (allow) async {
+                  final lock = _syncInteractionLock();
+                  if (!mounted ||
+                      lock != null ||
+                      actionToken != _conversationActionToken) {
+                    return lock?.reason ??
+                        'Hội thoại đã thay đổi, vui lòng thử lại.';
+                  }
+                  return widget.onAnswerPermission!(request.requestId, allow);
+                },
+              ),
+            );
+          }(),
         ],
         if (isLastTurn && turn.pendingAskQuestions.isNotEmpty) ...[
           const SizedBox(height: 10),
-          _AskQuestionCard(
-            key: ValueKey(
-              'ask_${turn.turnIndex}_${turn.pendingAskQuestions.map((q) => q.question).join('|')}',
-            ),
-            questions: turn.pendingAskQuestions,
-            busy:
-                widget.isSending ||
-                visibleOutgoing(
-                  widget.outgoingMessages,
-                  widget.session?.steps ?? const <AgentStep>[],
-                  DateTime.now(),
-                ).any((m) => m.status != OutgoingStatus.failed),
-            onSubmit: (text) => widget.onSendMessage(text, const []),
-          ),
+          () {
+            final actionToken = _conversationActionToken;
+            return _lockInteractiveArea(
+              locked: _isComposerLocked,
+              child: _AskQuestionCard(
+                key: ValueKey(
+                  'ask_${turn.turnIndex}_${turn.pendingAskQuestions.map((q) => q.question).join('|')}',
+                ),
+                questions: turn.pendingAskQuestions,
+                busy:
+                    widget.isSending ||
+                    visibleOutgoing(
+                      widget.outgoingMessages,
+                      widget.session?.steps ?? const <AgentStep>[],
+                      DateTime.now(),
+                      turnRunning: _isConversationTurnRunning,
+                    ).any((m) => m.status != OutgoingStatus.failed),
+                onSubmit: (text) {
+                  if (_isComposerLocked ||
+                      actionToken != _conversationActionToken) {
+                    return;
+                  }
+                  widget.onSendMessage(text, const []);
+                },
+              ),
+            );
+          }(),
         ],
         if (liveStream != null) ...[
           const SizedBox(height: 8),
@@ -1078,7 +1143,9 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
               Padding(
                 padding: const EdgeInsets.only(top: 4, left: 4),
                 child: Tooltip(
-                  message: responseModel,
+                  message: isCodexModelId(responseModel)
+                      ? responseModelLabel
+                      : responseModel,
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -1091,7 +1158,7 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
                         const SizedBox(width: 4),
                       ],
                       Text(
-                        _formatResponseModel(responseModel),
+                        responseModelLabel,
                         style: textTheme.labelSmall?.copyWith(
                           color: isPeerModel(responseModel)
                               ? colorScheme.tertiary

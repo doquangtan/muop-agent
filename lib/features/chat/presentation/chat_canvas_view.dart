@@ -13,6 +13,7 @@ import 'package:muop_agent/features/agy_auth/data/agy_verification_api.dart';
 import 'package:muop_agent/features/agy_auth/presentation/agy_verification_banner.dart';
 import 'package:muop_agent/features/agent_map/domain/turn_lanes.dart';
 import 'package:muop_agent/features/chat/domain/ask_questions.dart';
+import 'package:muop_agent/features/chat/presentation/mcp_tool_groups_section.dart';
 import 'package:muop_agent/features/delegation/data/delegation_repository.dart';
 import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
 import 'package:muop_agent/features/delegation/presentation/pm_plan_map_screen.dart';
@@ -90,6 +91,10 @@ class ChatCanvasView extends StatefulWidget {
     this.outgoingMessages = const [],
     this.onRetryOutgoing,
     this.onCancelOutgoing,
+    this.outgoingStatusLabel,
+    this.isCheckingOutgoingStatus = false,
+    this.onRecheckOutgoingStatus,
+    this.draftId,
     required this.session,
     required this.projects,
     required this.selectedProject,
@@ -97,6 +102,8 @@ class ChatCanvasView extends StatefulWidget {
     required this.availableModels,
     this.modelLabels = const {},
     this.blockedReason,
+    this.syncBlockedReason,
+    this.onRetrySync,
     this.effortLevels = const [],
     this.modelContextLimits = const {},
     required this.quotaScope,
@@ -166,10 +173,18 @@ class ChatCanvasView extends StatefulWidget {
 
   final ConversationSession? session;
 
-  /// Tin nhắn vừa gửi từ app (đang gửi / đã gửi chưa khớp lịch sử / lỗi)
+  /// Tin nhắn vừa gửi từ app (chỉ `sending` và `failed`; `accepted` bị gỡ ngay lập tức)
   final List<OutgoingMessage> outgoingMessages;
   final ValueChanged<OutgoingMessage>? onRetryOutgoing;
   final ValueChanged<OutgoingMessage>? onCancelOutgoing;
+
+  /// Nhãn trạng thái gửi chưa rõ (`pending`/`unknown` hoặc chờ ID tin đầu), tách ngoài danh sách chat.
+  final String? outgoingStatusLabel;
+  final bool isCheckingOutgoingStatus;
+  final VoidCallback? onRecheckOutgoingStatus;
+
+  /// Mã bản nháp riêng cho mỗi phiên chat mới (dùng làm khóa giữ nháp/ảnh độc lập).
+  final String? draftId;
   final List<ProjectWorkspace> projects;
   final ProjectWorkspace? selectedProject;
   final List<String> availableAgents;
@@ -180,6 +195,14 @@ class ChatCanvasView extends StatefulWidget {
 
   /// Lý do khóa khung chat (ví dụ máy phụ mất kết nối). Null = được phép gửi.
   final String? blockedReason;
+
+  /// Lý do khóa toàn bộ thao tác chat theo trạng thái đồng bộ/kết nối/tải hội thoại
+  /// (vd. "Đang tải hội thoại…", "Mất kết nối", "Đang đồng bộ tin mới…", "Đang xác nhận tin đầu…").
+  /// Null = đồng bộ sẵn sàng.
+  final String? syncBlockedReason;
+
+  /// Thử lại đồng bộ khi [syncBlockedReason] hoặc [detailFailed] báo lỗi / mất kết nối.
+  final VoidCallback? onRetrySync;
 
   /// Mức suy nghĩ (effort) mà CLI của server hỗ trợ; rỗng thì dùng mức dự phòng
   final List<String> effortLevels;
@@ -380,6 +403,13 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
   final ValueNotifier<bool> _showScrollToBottomNotifier = ValueNotifier<bool>(
     false,
   );
+  final ValueNotifier<bool> _hasUnreadNewMessagesNotifier = ValueNotifier<bool>(
+    false,
+  );
+  late final Listenable _scrollBottomIndicatorListenable = Listenable.merge([
+    _showScrollToBottomNotifier,
+    _hasUnreadNewMessagesNotifier,
+  ]);
   final ValueNotifier<double> _dockHeightNotifier = ValueNotifier<double>(
     110.0,
   );
@@ -393,6 +423,13 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
   bool _isTaskRunningExpanded = false;
   String? _dismissedGitAheadHash;
   bool _isPushingGit = false;
+
+  /// Số thứ tự ngữ cảnh hội thoại: tăng mỗi khi đổi conversation / chế độ mới / máy chủ,
+  /// dùng để vô hiệu hóa mọi callback bất đồng bộ hoặc menu đã mở từ hội thoại cũ.
+  int _conversationActionToken = 0;
+
+  /// Số thứ tự ngữ cảnh tại thời điểm mở PopupMenuButton gần nhất.
+  int _openedMenuToken = 0;
 
   /// Người dùng vừa bấm Dừng: nút đổi thành "Đang dừng…" ngay, và tự mở lại sau một lúc nếu lượt chưa dừng
   bool _stopRequested = false;
@@ -409,24 +446,25 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
   /// Cache đo layout thu gọn 5 dòng của prompt người dùng để không phải chạy TextPainter lại khi cuộn
   final Map<int, _CollapsedPromptLayout> _promptLayoutCache = {};
 
-  /// Cache tính toán turns & flat blocks để không bị lag giật mỗi khi gõ phím hoặc rebuild
+  /// Cache tầng 1 (lịch sử theo từng lượt & file) tách riêng khỏi stream token đang chạy.
   String? _lastSessionId;
-  // Chữ ký nội dung steps: số lượng không đủ vì snapshot cắt còn 100 step nên
-  // lượt trả lời mới có thể làm số lượng giữ nguyên. Dùng thêm step cuối và updatedAt.
-  int _lastStepsSignature = -1;
+  bool _lastIsNewConversationMode = false;
+  int _lastHistorySignature = -1;
+  final Map<String, ({int version, _ChatTurnGroup group})> _turnGroupCache = {};
+
+  /// Cache tầng 2 (danh sách phẳng đưa vào ListView): cập nhật ngay khi outgoing/stream layout/phân trang đổi.
   int _lastOutgoingHash = 0;
-  int _lastFilesTouchedCount = -1;
+  int _lastStreamLayoutSignature = -1;
   int _lastLoadedTurnCount = -1;
   bool _lastIsLoadingMoreTurns = false;
   bool _lastHasLoadedAllServerHistory = false;
   bool _lastHasOlderHistoryError = false;
-  int _lastExpandedResponseTurnsHash = 0;
-  int _lastExpandedPromptTurnsHash = 0;
   List<_ChatTurnGroup> _cachedAllTurns = const [];
   List<_ChatFlatBlock> _cachedFlatBlocks = const [];
 
-  /// Cache danh sách files thay đổi để tránh groupRecords lặp lại trên mỗi frame render
-  int _lastGroupedFilesRecordCount = -1;
+  /// Cache danh sách files thay đổi theo chữ ký đầy đủ để tránh groupRecords lặp lại
+  /// nhưng vẫn cập nhật ngay khi tệp ở giữa đổi số dòng hoặc hành động.
+  int _lastGroupedFilesSignature = -1;
   String? _lastGroupedFilesSessionId;
   List<GroupedFileChange> _cachedGroupedSessionFiles = const [];
   int _cachedTotalAdded = 0;
@@ -462,7 +500,11 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
     final oldId = oldWidget.session?.id;
     final newId = widget.session?.id;
     if (oldId != newId ||
-        oldWidget.isNewConversationMode != widget.isNewConversationMode) {
+        oldWidget.isNewConversationMode != widget.isNewConversationMode ||
+        oldWidget.draftId != widget.draftId ||
+        oldWidget.serverBaseUrl != widget.serverBaseUrl) {
+      _conversationActionToken++;
+      _stopRequested = false;
       _switchDraft(oldWidget);
       _loadedTurnCount = _pageSize;
       _isLoadingMoreTurns = false;
@@ -470,15 +512,20 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
       _hasOlderHistoryError = false;
       _pendingServerTurnsExpand = false;
       _showScrollToBottomNotifier.value = false;
+      _hasUnreadNewMessagesNotifier.value = false;
       _expandedResponseTurns.clear();
       _expandedPromptTurns.clear();
       _promptLayoutCache.clear();
+      _turnGroupCache.clear();
       _lastSessionId = null;
-      _lastStepsSignature = -1;
+      _lastHistorySignature = -1;
       _lastOutgoingHash = 0;
-      _lastFilesTouchedCount = -1;
+      _lastStreamLayoutSignature = -1;
       _lastLoadedTurnCount = -1;
+      _lastGroupedFilesSignature = -1;
+      _lastGroupedFilesSessionId = null;
       WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
         _scrollToBottom(animated: false);
         _maybeLoadOlderTurns();
       });
@@ -494,11 +541,11 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
           _scrollToBottom(animated: false);
           _maybeLoadOlderTurns();
         });
-      } else if (newStepsCount > oldStepsCount) {
+      } else if (oldSteps.isNotEmpty && newSteps.isNotEmpty) {
+        final oldFirstKey = stepKey(oldSteps.first);
         final prependedOlder =
-            newSteps.isNotEmpty &&
-            oldSteps.isNotEmpty &&
-            newSteps.first.stepIndex < oldSteps.first.stepIndex;
+            stepKey(newSteps.first) != oldFirstKey &&
+            newSteps.any((s) => stepKey(s) == oldFirstKey);
         if (prependedOlder && _pendingServerTurnsExpand) {
           _pendingServerTurnsExpand = false;
           final newTotalTurns = _countTurnGroups(newSteps);
@@ -508,30 +555,45 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
           );
           _scheduleOlderTurnsCheck();
         }
-        // Có bước mới ở cuối (khóa bước cuối đổi). Không so `stepIndex`: agy có thể ghi chỉ số lùi/trùng
+        // Có bước mới ở cuối (khóa bước cuối đổi). Không so `stepIndex` và không phụ thuộc
+        // `newStepsCount > oldStepsCount` vì agy có thể lặp/lùi chỉ số hoặc trượt cửa sổ bước.
         final appendedNewer =
-            newSteps.isNotEmpty &&
-            oldSteps.isNotEmpty &&
-            stepKey(newSteps.last) != stepKey(oldSteps.last);
-        // Chỉ tự động cuộn xuống đáy khi có bước mới ở cuối và người dùng đang ở gần đáy (pixels < 120)
-        if (!_isLoadingMoreTurns &&
-            appendedNewer &&
-            _scrollController.hasClients &&
-            _scrollController.position.pixels < 120) {
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (_scrollController.hasClients) {
-              _scrollToBottom(animated: true);
+            stepKey(newSteps.last) != stepKey(oldSteps.last) &&
+            !oldSteps.any((s) => stepKey(s) == stepKey(newSteps.last));
+        if (appendedNewer && _scrollController.hasClients) {
+          final pixels = _scrollController.position.pixels;
+          if (!_isLoadingMoreTurns && pixels < 120) {
+            // Chỉ bám đáy khi cách đáy dưới 120 px và không đang tải lịch sử cũ.
+            final animate = !reduceMotionOf(context);
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted && _scrollController.hasClients) {
+                _scrollToBottom(animated: animate);
+              }
+            });
+          } else if (pixels >= 120) {
+            // Người dùng đang đọc phía trên: giữ nguyên điểm đọc và báo có tin mới.
+            if (!_hasUnreadNewMessagesNotifier.value) {
+              _hasUnreadNewMessagesNotifier.value = true;
             }
-          });
+          }
         }
+      }
+      // Khi khóa đồng bộ vừa gỡ xong, kiểm tra lại nếu banner lịch sử cũ vẫn đang trong khung nhìn
+      if ((oldWidget.syncBlockedReason != null ||
+              oldWidget.isDetailLoading ||
+              oldWidget.detailFailed) &&
+          !_isSyncLocked) {
+        _scheduleOlderTurnsCheck();
       }
     }
   }
 
-  /// Khóa nháp: conversation đã có id, hoặc `new:` + đường dẫn project khi đang soạn conversation mới
+  /// Khóa nháp: conversation đã có id, hoặc `draft:<draftId>` / `new:<projectPath>` cho chat mới
   String _draftKey(ChatCanvasView w) {
     final id = w.session?.id;
-    if (id != null && id.isNotEmpty) return id;
+    if (!w.isNewConversationMode && id != null && id.isNotEmpty) return id;
+    final draft = w.draftId?.trim() ?? '';
+    if (draft.isNotEmpty) return 'draft:$draft';
     return 'new:${w.selectedProject?.path ?? ''}';
   }
 
@@ -566,6 +628,7 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
     _promptController.dispose();
     _inputFocusNode.dispose();
     _showScrollToBottomNotifier.dispose();
+    _hasUnreadNewMessagesNotifier.dispose();
     _dockHeightNotifier.dispose();
     _topOverlayHeightNotifier.dispose();
     super.dispose();
@@ -582,6 +645,11 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
             (session != null && session.status == AgentStatus.running));
   }
 
+  /// Lượt của conversation đang hiện còn chạy (stream đang chạy hoặc máy chủ báo trạng thái running).
+  bool get _isConversationTurnRunning =>
+      (widget.activeStream?.isRunning ?? false) ||
+      widget.session?.status == AgentStatus.running;
+
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
@@ -590,98 +658,63 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
     final isTurnRunning = _isTurnRunning(widget);
 
     final currentSessionId = session?.id;
-    final firstStepForSig = (session != null && session.steps.isNotEmpty)
-        ? session.steps.first
-        : null;
-    final lastStepForSig = (session != null && session.steps.isNotEmpty)
-        ? session.steps.last
-        : null;
-    final currentStepsSignature = Object.hash(
-      session?.steps.length ?? 0,
-      firstStepForSig?.stepIndex,
-      lastStepForSig == null ? null : stepKey(lastStepForSig),
-      lastStepForSig?.status,
-      lastStepForSig?.content.length,
-      lastStepForSig?.thinking.length,
-      lastStepForSig?.toolCalls.length,
-      lastStepForSig?.toolCalls
-          .where((t) => isChecklistTool(t.name))
-          .lastOrNull
-          ?.args['steps'],
-      lastStepForSig?.toolCalls
-          .where((t) => isChecklistTool(t.name))
-          .lastOrNull
-          ?.args['todos'],
-      lastStepForSig?.toolCalls
-          .where((t) => isChecklistTool(t.name))
-          .lastOrNull
-          ?.args['status'],
-      lastStepForSig?.toolCalls
-          .where((t) => isChecklistTool(t.name))
-          .lastOrNull
-          ?.resultBrief,
-      session?.updatedAt.millisecondsSinceEpoch,
-      session?.status,
-      widget.activeStream?.isRunning,
-      // Nội dung stream đổi liên tục trong khi agy chưa ghi bước mới vào transcript:
-      // các trường này phải nằm trong chữ ký thì khối chat mới được dựng lại
-      widget.activeStream?.streamingText.length,
-      widget.activeStream?.thinkingText.length,
-      widget.activeStream?.activeStepType,
-      // Cờ chờ đáp án đổi thì thẻ câu hỏi phải được dựng lại dù transcript chưa đổi
-      widget.activeStream?.awaitingAnswer,
-      widget.activeStream?.backgroundTasks.length,
-      // Kế hoạch PM tải về sau (không đổi transcript) vẫn phải làm dựng lại khối chat
-      Object.hashAll(
-        _pmPlans.map((p) => Object.hash(p.planId, p.status, p.tasks.length)),
-      ),
+    final steps = session?.steps ?? const <AgentStep>[];
+    final filesTouched = session?.filesTouched ?? const <FileTouchRecord>[];
+    // Tầng 1: chữ ký đầy đủ cho toàn bộ bước (kể cả bước giữa và nội dung cùng độ dài) và tệp chạm tới.
+    // Tách hẳn stream đang chạy để mỗi đợt token không dựng lại toàn bộ lịch sử.
+    final currentHistorySignature = Object.hash(
+      _stepsListSignature(steps),
+      _filesTouchedSignature(filesTouched),
     );
-    // Tin đang gửi/lỗi là dữ liệu của khung chat: đổi trạng thái thì khối chat phải dựng lại
-    final currentOutgoingHash = Object.hashAll(
-      widget.outgoingMessages.map(
-        (m) =>
-            Object.hash(m.id, m.status, m.error, m.targetKey, m.conversationId),
-      ),
+    final bool shouldRecomputeTurns =
+        _lastSessionId != currentSessionId ||
+        _lastIsNewConversationMode != widget.isNewConversationMode ||
+        _lastHistorySignature != currentHistorySignature;
+
+    if (shouldRecomputeTurns) {
+      _lastSessionId = currentSessionId;
+      _lastIsNewConversationMode = widget.isNewConversationMode;
+      _lastHistorySignature = currentHistorySignature;
+      _cachedAllTurns = (!widget.isNewConversationMode && session != null)
+          ? _buildTurnGroups(steps, filesTouched)
+          : const <_ChatTurnGroup>[];
+    }
+
+    // Tầng 2: danh sách khối phẳng (cập nhật ngay khi danh sách outgoing đổi, bật/tắt stream đứng riêng,
+    // phân trang lịch sử cũ hoặc khi tầng 1 vừa tính lại).
+    final currentOutgoingHash = _outgoingMessagesSignature(
+      widget.outgoingMessages,
     );
-    final currentFilesTouchedCount = session?.filesTouched.length ?? 0;
-    final currentResponseTurnsHash = _expandedResponseTurns.fold<int>(
-      0,
-      (prev, e) => prev ^ e,
-    );
-    final currentPromptTurnsHash = _expandedPromptTurns.fold<int>(
-      0,
-      (prev, e) => prev ^ e,
+    final stream = widget.activeStream;
+    final streamRunning = stream != null && stream.isRunning;
+    final liveAttached =
+        streamRunning &&
+        _cachedAllTurns.isNotEmpty &&
+        session?.status == AgentStatus.running;
+    final currentStreamLayoutSignature = Object.hash(
+      stream?.conversationId,
+      streamRunning,
+      stream?.error.isNotEmpty ?? false,
+      liveAttached,
+      widget.onLoadOlderHistory != null,
     );
 
-    final bool shouldRecomputeBlocks =
-        widget.isNewConversationMode ||
-        session == null ||
-        _lastSessionId != currentSessionId ||
-        _lastStepsSignature != currentStepsSignature ||
+    final bool shouldRecomputeFlatBlocks =
+        shouldRecomputeTurns ||
         _lastOutgoingHash != currentOutgoingHash ||
-        _lastFilesTouchedCount != currentFilesTouchedCount ||
+        _lastStreamLayoutSignature != currentStreamLayoutSignature ||
         _lastLoadedTurnCount != _loadedTurnCount ||
         _lastIsLoadingMoreTurns != _isLoadingMoreTurns ||
         _lastHasLoadedAllServerHistory != _hasLoadedAllServerHistory ||
-        _lastHasOlderHistoryError != _hasOlderHistoryError ||
-        _lastExpandedResponseTurnsHash != currentResponseTurnsHash ||
-        _lastExpandedPromptTurnsHash != currentPromptTurnsHash;
+        _lastHasOlderHistoryError != _hasOlderHistoryError;
 
-    if (shouldRecomputeBlocks) {
-      _lastSessionId = currentSessionId;
-      _lastStepsSignature = currentStepsSignature;
+    if (shouldRecomputeFlatBlocks) {
       _lastOutgoingHash = currentOutgoingHash;
-      _lastFilesTouchedCount = currentFilesTouchedCount;
+      _lastStreamLayoutSignature = currentStreamLayoutSignature;
       _lastLoadedTurnCount = _loadedTurnCount;
       _lastIsLoadingMoreTurns = _isLoadingMoreTurns;
       _lastHasLoadedAllServerHistory = _hasLoadedAllServerHistory;
       _lastHasOlderHistoryError = _hasOlderHistoryError;
-      _lastExpandedResponseTurnsHash = currentResponseTurnsHash;
-      _lastExpandedPromptTurnsHash = currentPromptTurnsHash;
-
-      _cachedAllTurns = (!widget.isNewConversationMode && session != null)
-          ? _buildTurnGroups(session.steps, session.filesTouched)
-          : const <_ChatTurnGroup>[];
 
       final int startIdx = math.max(
         0,
@@ -788,35 +821,102 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
           children: [
             topOverlay,
             if (flatBlocks.isNotEmpty)
-              ValueListenableBuilder<bool>(
-                valueListenable: _showScrollToBottomNotifier,
-                builder: (context, showBtn, _) {
-                  if (!showBtn) return const SizedBox.shrink();
+              ListenableBuilder(
+                listenable: _scrollBottomIndicatorListenable,
+                builder: (context, _) {
+                  final showBtn = _showScrollToBottomNotifier.value;
+                  final hasUnread = _hasUnreadNewMessagesNotifier.value;
+                  if (!showBtn && !hasUnread) return const SizedBox.shrink();
+                  final reduceMotion = reduceMotionOf(context);
+                  final highContrast = MediaQuery.highContrastOf(context);
+                  final indicator = Tooltip(
+                    message: hasUnread
+                        ? 'Có tin nhắn mới — cuộn xuống đáy'
+                        : 'Cuộn xuống đoạn chat mới nhất',
+                    child: hasUnread
+                        ? Material(
+                            key: const Key('chat-new-messages-pill'),
+                            color: highContrast
+                                ? colorScheme.primary
+                                : colorScheme.primaryContainer,
+                            shape: StadiumBorder(
+                              side: BorderSide(
+                                color: colorScheme.primary.withValues(
+                                  alpha: highContrast ? 1.0 : 0.45,
+                                ),
+                                width: highContrast ? 1.2 : 0.85,
+                              ),
+                            ),
+                            elevation: 4,
+                            clipBehavior: Clip.antiAlias,
+                            child: InkWell(
+                              onTap: () =>
+                                  _scrollToBottom(animated: !reduceMotion),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 8,
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      Icons.keyboard_arrow_down_rounded,
+                                      size: 18,
+                                      color: highContrast
+                                          ? colorScheme.onPrimary
+                                          : colorScheme.onPrimaryContainer,
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      'Có tin mới',
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .labelMedium
+                                          ?.copyWith(
+                                            fontWeight: FontWeight.w700,
+                                            color: highContrast
+                                                ? colorScheme.onPrimary
+                                                : colorScheme
+                                                      .onPrimaryContainer,
+                                          ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          )
+                        : LiquidGlassPill(
+                            cornerRadius: 21,
+                            shadowBlur: 10,
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(21),
+                              onTap: () =>
+                                  _scrollToBottom(animated: !reduceMotion),
+                              child: SizedBox(
+                                width: 42,
+                                height: 42,
+                                child: Icon(
+                                  Icons.keyboard_arrow_down_rounded,
+                                  size: 24,
+                                  color: colorScheme.onSurface,
+                                ),
+                              ),
+                            ),
+                          ),
+                  );
                   return ValueListenableBuilder<double>(
                     valueListenable: _dockHeightNotifier,
                     builder: (context, dockHeight, _) => Positioned(
                       right: isMobile ? 14 : 24,
                       bottom: dockHeight + 12,
-                      child: Tooltip(
-                        message: 'Cuộn xuống đoạn chat mới nhất',
-                        child: LiquidGlassPill(
-                          cornerRadius: 21,
-                          shadowBlur: 10,
-                          child: InkWell(
-                            borderRadius: BorderRadius.circular(21),
-                            onTap: () => _scrollToBottom(animated: true),
-                            child: SizedBox(
-                              width: 42,
-                              height: 42,
-                              child: Icon(
-                                Icons.keyboard_arrow_down_rounded,
-                                size: 24,
-                                color: colorScheme.onSurface,
-                              ),
+                      child: reduceMotion
+                          ? indicator
+                          : AnimatedSize(
+                              duration: const Duration(milliseconds: 200),
+                              curve: Curves.easeOutCubic,
+                              child: indicator,
                             ),
-                          ),
-                        ),
-                      ),
                     ),
                   );
                 },

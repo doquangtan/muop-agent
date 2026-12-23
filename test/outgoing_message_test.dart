@@ -1,14 +1,16 @@
-import 'package:flutter_test/flutter_test.dart';
+import 'dart:typed_data';
 
+import 'package:flutter_test/flutter_test.dart';
+import 'package:muop_agent/features/chat/domain/chat_entities.dart';
 import 'package:muop_agent/features/chat/domain/outgoing_message.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 
-AgentStep _user(int index, String content) => AgentStep(
+AgentStep _userStep(int index, String content) => AgentStep(
   stepIndex: index,
   source: 'USER_EXPLICIT',
   type: 'USER_INPUT',
   status: 'DONE',
-  createdAt: DateTime(2026, 12, 2, 10, 0, index),
+  createdAt: DateTime(2026, 12, 23, 10, 0, index),
   content: content,
   thinking: '',
   toolCalls: const [],
@@ -21,113 +23,276 @@ AgentStep _user(int index, String content) => AgentStep(
   vietnameseDetail: '',
 );
 
+ChatImageAttachment _img(String name) => ChatImageAttachment(
+  name: name,
+  mimeType: 'image/png',
+  bytes: Uint8List.fromList([1, 2, 3, 4]),
+);
+
 OutgoingMessage _msg(
   String text, {
+  String? id,
+  String targetKey = 'room-1',
   OutgoingStatus status = OutgoingStatus.sending,
-  int baseline = 0,
-  DateTime? createdAt,
+  List<ChatImageAttachment> images = const [],
+  String draftId = '',
 }) => OutgoingMessage(
-  id: newOutgoingId(),
+  id: id ?? newOutgoingId(),
   text: text,
-  images: const [],
-  targetKey: 'c1',
+  images: images,
+  targetKey: targetKey,
   projectPath: '/p',
   model: 'agy:x',
   agentName: 'Coordinator',
-  baselineCount: baseline,
-  createdAt: createdAt ?? DateTime(2026, 12, 2, 10, 0),
+  createdAt: DateTime(2026, 12, 23, 10, 0),
   status: status,
+  draftId: draftId,
+);
+
+ChatSendResult _res(
+  String clientMessageId, {
+  required ChatSendStatus status,
+  String conversationId = '',
+  String rootId = '',
+  String delivery = '',
+  String error = '',
+}) => ChatSendResult(
+  ok: status == ChatSendStatus.accepted,
+  status: status,
+  clientMessageId: clientMessageId,
+  conversationId: conversationId,
+  rootId: rootId,
+  projectPath: '/p',
+  delivery: delivery,
+  error: error,
 );
 
 void main() {
-  test('normalizeOutgoingText bỏ khoảng trắng thừa', () {
-    expect(normalizeOutgoingText('  a   b\n c  '), 'a b c');
-  });
-
-  test('countMatchingUserSteps chỉ đếm bước người dùng khớp nội dung', () {
-    final steps = [
-      _user(0, 'chào'),
-      _user(1, ' chào '),
-      _user(2, 'khác'),
-      AgentStep(
-        stepIndex: 3,
-        source: 'MODEL',
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        createdAt: DateTime(2026, 12, 2),
-        content: 'chào',
-        thinking: '',
-        toolCalls: const [],
-        inputTokens: 0,
-        outputTokens: 0,
-        cacheReadTokens: 0,
-        agentName: 'Coordinator',
-        phase: AgentWorkflowPhase.contractDiscovery,
-        vietnameseTitle: '',
-        vietnameseDetail: '',
-      ),
-    ];
-    expect(countMatchingUserSteps('chào', steps), 2);
-    expect(countMatchingUserSteps('không có', steps), 0);
-  });
-
-  test('tin đang gửi và tin lỗi luôn hiển thị', () {
-    final now = DateTime(2026, 12, 2, 10, 1);
-    final msgs = [
-      _msg('a'),
-      _msg('b', status: OutgoingStatus.failed),
-    ];
-    expect(visibleOutgoing(msgs, const [], now).length, 2);
-  });
-
-  test('lượt gửi tới máy phụ: bước người dùng đã làm sạch vẫn khớp tin đang gửi', () {
-    // Máy phụ trả bước USER_INPUT đã bỏ khối ngữ cảnh bridge (server làm sạch), nên phải khớp đúng nội dung người dùng gõ
-    final now = DateTime(2026, 12, 2, 10, 1);
-    final pending = _msg('Đọc notes.txt', status: OutgoingStatus.sent);
-    expect(visibleOutgoing([pending], [_user(7, 'Đọc notes.txt')], now), isEmpty);
-    expect(visibleOutgoing([pending], [_user(7, 'Đọc khác')], now), [pending]);
-  });
-
-  test('tin đã gửi ẩn khi máy chủ đã có bước khớp (không trùng)', () {
-    final now = DateTime(2026, 12, 2, 10, 1);
-    final sent = _msg('chào', status: OutgoingStatus.sent);
-    // Lịch sử chưa có: vẫn hiện
-    expect(visibleOutgoing([sent], const [], now), [sent]);
-    // Lịch sử có một bước khớp sau lúc gửi (baseline 0): ẩn
-    expect(visibleOutgoing([sent], [_user(0, 'chào')], now), isEmpty);
-  });
-
-  test('tin trùng nội dung: chỉ ẩn khi số bước khớp vượt mốc lúc gửi', () {
-    final now = DateTime(2026, 12, 2, 10, 1);
-    // Trước khi gửi đã có một bước "chào" trên máy chủ (baseline 1)
-    final sent = _msg('chào', status: OutgoingStatus.sent, baseline: 1);
-    expect(visibleOutgoing([sent], [_user(0, 'chào')], now), [sent]);
-    expect(
-      visibleOutgoing([sent], [_user(0, 'chào'), _user(1, 'chào')], now),
-      isEmpty,
-    );
-  });
-
-  test('tin chỉ có ảnh khớp với câu mặc định của máy chủ', () {
-    final now = DateTime(2026, 12, 2, 10, 1);
-    final sent = _msg('', status: OutgoingStatus.sent);
-    expect(
-      visibleOutgoing([sent], [_user(0, kDefaultImagePrompt)], now),
-      isEmpty,
-    );
-  });
-
-  test('tin đã gửi quá hạn giữ thì không hiện nữa', () {
-    final sent = _msg(
-      'cũ',
-      status: OutgoingStatus.sent,
-      createdAt: DateTime(2026, 12, 2, 9, 0),
-    );
-    final now = DateTime(2026, 12, 2, 10, 0);
-    expect(visibleOutgoing([sent], const [], now), isEmpty);
-  });
-
   test('mỗi tin có mã riêng', () {
     expect(newOutgoingId(), isNot(newOutgoingId()));
+  });
+
+  test('startOutgoing chặn bấm đúp cùng clientMessageId', () {
+    final m = _msg('chào', id: 'm1');
+    var state = const OutgoingDispatchState();
+    state = startOutgoing(state, m);
+    state = startOutgoing(state, m);
+
+    expect(state.visibleFor('room-1'), hasLength(1));
+    expect(state.inFlightIds, {'m1'});
+    expect(state.isBlockedFromSubmit('m1'), isTrue);
+  });
+
+  test('accepted xóa ngay widget tạm trước socket (kể cả steer/followUp và chưa có ID room)', () {
+    for (final delivery in const ['', 'steer', 'followUp']) {
+      final m = _msg('xin chào', id: 'id-$delivery', targetKey: 'draft-1');
+      var state = startOutgoing(const OutgoingDispatchState(), m);
+      expect(state.visibleFor('draft-1'), hasLength(1));
+
+      state = settleOutgoingByResult(
+        state,
+        _res(
+          m.id,
+          status: ChatSendStatus.accepted,
+          delivery: delivery,
+          conversationId: '',
+          rootId: '',
+        ),
+      );
+      expect(state.visibleFor('draft-1'), isEmpty);
+      expect(state.unconfirmedById, isEmpty);
+      expect(state.settledIds.contains(m.id), isTrue);
+      expect(state.inFlightIds, isEmpty);
+    }
+  });
+
+  test('failed giữ đúng nội dung và ảnh, retry dùng lại cùng ID và xóa ngay khi thành công', () {
+    final image = _img('a.png');
+    final m = _msg('xem ảnh', id: 'm-fail', images: [image]);
+    var state = startOutgoing(const OutgoingDispatchState(), m);
+
+    state = settleOutgoingByResult(
+      state,
+      _res('m-fail', status: ChatSendStatus.failed, error: 'từ chối'),
+    );
+    final failedList = state.visibleFor('room-1');
+    expect(failedList, hasLength(1));
+    expect(failedList.first.status, OutgoingStatus.failed);
+    expect(failedList.first.id, 'm-fail');
+    expect(failedList.first.text, 'xem ảnh');
+    expect(failedList.first.images, [image]);
+    expect(failedList.first.error, 'từ chối');
+    expect(state.unconfirmedById, isEmpty);
+    expect(state.isBlockedFromSubmit('m-fail'), isFalse);
+
+    state = retryOutgoing(state, 'm-fail');
+    expect(state.visibleFor('room-1').first.status, OutgoingStatus.sending);
+    expect(state.visibleFor('room-1').first.id, 'm-fail');
+    expect(state.inFlightIds, {'m-fail'});
+
+    state = settleOutgoingByResult(
+      state,
+      _res(
+        'm-fail',
+        status: ChatSendStatus.accepted,
+        conversationId: 'c1',
+        rootId: 'c1',
+      ),
+    );
+    expect(state.visibleFor('room-1'), isEmpty);
+    expect(state.settledIds, {'m-fail'});
+  });
+
+  test('pending và unknown tách khỏi danh sách chat sang unconfirmedById, không cho retry trực tiếp', () {
+    final image = _img('b.png');
+    final m = _msg('gửi ảnh', id: 'm-timeout', images: [image]);
+    var state = startOutgoing(const OutgoingDispatchState(), m);
+
+    state = settleOutgoingByResult(
+      state,
+      _res('m-timeout', status: ChatSendStatus.unknown, error: 'timeout'),
+      now: DateTime(2026, 12, 23, 10, 1),
+    );
+    expect(state.visibleFor('room-1'), isEmpty);
+    expect(state.hasPendingCheckFor('room-1'), isTrue);
+    expect(state.unconfirmedById['m-timeout']?.status, ChatSendStatus.unknown);
+    expect(
+      state.unconfirmedById['m-timeout']?.statusLabel,
+      contains('Chưa xác định được trạng thái gửi'),
+    );
+
+    // Không cho retry trực tiếp khi chưa xác nhận thất bại
+    final afterRetryAttempt = retryOutgoing(state, 'm-timeout');
+    expect(afterRetryAttempt.visibleFor('room-1'), isEmpty);
+    expect(afterRetryAttempt.inFlightIds, isEmpty);
+
+    // Chuyển sang pending khi đang kiểm tra lại
+    state = settleOutgoingByResult(
+      state,
+      _res('m-timeout', status: ChatSendStatus.pending),
+      now: DateTime(2026, 12, 23, 10, 2),
+    );
+    expect(state.visibleFor('room-1'), isEmpty);
+    expect(
+      state.unconfirmedById['m-timeout']?.statusLabel,
+      'Đang kiểm tra trạng thái gửi…',
+    );
+
+    // Khi máy chủ xác nhận failed: khôi phục bong bóng lỗi kèm nội dung và ảnh
+    state = settleOutgoingByResult(
+      state,
+      _res('m-timeout', status: ChatSendStatus.failed, error: 'chưa chạy'),
+    );
+    expect(state.unconfirmedById, isEmpty);
+    final restored = state.visibleFor('room-1');
+    expect(restored, hasLength(1));
+    expect(restored.first.id, 'm-timeout');
+    expect(restored.first.text, 'gửi ảnh');
+    expect(restored.first.images, [image]);
+    expect(restored.first.status, OutgoingStatus.failed);
+  });
+
+  test(
+    'socket đến trước ACK: gỡ widget ngay và ACK trễ không dựng lại widget',
+    () {
+      final m = _msg('chào', id: 'm-early');
+      var state = startOutgoing(const OutgoingDispatchState(), m);
+
+      state = settleOutgoingFromSocket(state, 'm-early');
+      expect(state.visibleFor('room-1'), isEmpty);
+      expect(state.unconfirmedById, isEmpty);
+      expect(state.inFlightIds, isEmpty);
+      expect(state.settledIds, {'m-early'});
+
+      // ACK trễ dù là failed, pending, unknown hay accepted đều không dựng lại widget
+      for (final lateStatus in ChatSendStatus.values) {
+        state = settleOutgoingByResult(
+          state,
+          _res('m-early', status: lateStatus, error: 'ACK trễ'),
+        );
+        expect(state.visibleFor('room-1'), isEmpty);
+        expect(state.unconfirmedById, isEmpty);
+      }
+
+      // Không cho startOutgoing lại cùng ID đã chốt
+      state = startOutgoing(state, m);
+      expect(state.visibleFor('room-1'), isEmpty);
+    },
+  );
+
+  test('hai tin cùng nội dung được xử lý hoàn toàn độc lập theo ID', () {
+    final m1 = _msg('cùng nội dung', id: 'm-dup-1');
+    final m2 = _msg('cùng nội dung', id: 'm-dup-2');
+    var state = const OutgoingDispatchState();
+    state = startOutgoing(state, m1);
+    state = startOutgoing(state, m2);
+    expect(state.visibleFor('room-1').map((e) => e.id), ['m-dup-1', 'm-dup-2']);
+
+    // Tin 1 accepted: chỉ tin 1 bị xóa, tin 2 vẫn sending
+    state = settleOutgoingByResult(
+      state,
+      _res(
+        'm-dup-1',
+        status: ChatSendStatus.accepted,
+        conversationId: 'room-1',
+      ),
+    );
+    expect(state.visibleFor('room-1').map((e) => e.id), ['m-dup-2']);
+
+    // Tin 2 failed: chỉ tin 2 giữ để retry
+    state = settleOutgoingByResult(
+      state,
+      _res('m-dup-2', status: ChatSendStatus.failed, error: 'lỗi tạm'),
+    );
+    expect(state.visibleFor('room-1').single.id, 'm-dup-2');
+    expect(state.visibleFor('room-1').single.status, OutgoingStatus.failed);
+  });
+
+  test('cancelOutgoing chỉ huỷ tin failed; removeUnconfirmedOutgoing xóa bản ghi đối soát', () {
+    final sending = _msg('a', id: 's1');
+    final failed = _msg('b', id: 'f1');
+    final unknown = _msg('c', id: 'u1');
+    var state = const OutgoingDispatchState();
+    state = startOutgoing(state, sending);
+    state = startOutgoing(state, failed);
+    state = startOutgoing(state, unknown);
+    state = settleOutgoingByResult(
+      state,
+      _res('f1', status: ChatSendStatus.failed, error: 'err'),
+    );
+    state = settleOutgoingByResult(
+      state,
+      _res('u1', status: ChatSendStatus.unknown, error: 'timeout'),
+    );
+
+    state = cancelOutgoing(state, 's1');
+    expect(state.findVisibleById('s1'), isNotNull);
+
+    state = cancelOutgoing(state, 'f1');
+    expect(state.findVisibleById('f1'), isNull);
+
+    state = removeUnconfirmedOutgoing(state, 'u1');
+    expect(state.unconfirmedById, isEmpty);
+  });
+
+  test('visibleOutgoing không so nội dung steps hay baselineCount, chỉ lọc sending/failed và settledIds', () {
+    final now = DateTime(2026, 12, 23, 10, 1);
+    final m1 = _msg('chào', id: 'm1', status: OutgoingStatus.sending);
+    final m2 = _msg('chào', id: 'm2', status: OutgoingStatus.failed);
+    // Dù steps đã có bước USER_INPUT trùng nội dung, vẫn không ẩn dựa vào nội dung
+    expect(
+      visibleOutgoing([m1, m2], [_userStep(0, 'chào')], now).map((m) => m.id),
+      ['m1', 'm2'],
+    );
+    // Chỉ ẩn khi đúng ID đã nằm trong settledClientMessageIds
+    expect(
+      visibleOutgoing(
+        [m1, m2],
+        const [],
+        now,
+        settledClientMessageIds: {'m1'},
+      ).map((m) => m.id),
+      ['m2'],
+    );
   });
 }

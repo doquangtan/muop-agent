@@ -1,8 +1,8 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
-/// Chu kỳ lấy usage từ CLI khi không có lượt chat nào kích hoạt. Chỉ watcher nền (`scanner::quota_refresh`) đọc hằng này.
-pub(super) const USAGE_REFRESH_EVERY: Duration = Duration::from_secs(300);
+/// Chu kỳ lấy usage từ CLI (lấy limit qua API, nhóm 60 giây). Chỉ watcher nền (`scanner::quota_refresh`) đọc hằng này.
+pub(super) const USAGE_REFRESH_EVERY: Duration = Duration::from_secs(60);
 /// Sau lỗi khi lấy usage từ CLI (không chạy được, định dạng lạ...), chờ trước khi thử lại
 pub(super) const USAGE_ERROR_BACKOFF: Duration = Duration::from_secs(60);
 /// Khoá `app_settings` lưu trạng thái usage (cửa sổ đã biết, backoff, lỗi gần nhất) để sống qua khởi động lại

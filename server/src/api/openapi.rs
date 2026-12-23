@@ -272,6 +272,23 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
     );
     add_path(
         &mut paths,
+        "/api/conversation/sync",
+        "get",
+        op(
+            "Sessions & History",
+            "getConversationSync",
+            "Đọc một trang của đợt đồng bộ đã chốt bởi conversation:watch",
+            "Dùng `syncId` từ ACK của socket `conversation:watch`. Chế độ `latest` trả trang cuối, `delta` trả các thay đổi sau cursor đến hết `throughCursor`. Lặp theo `nextPageToken` đến khi `hasMore` = false; trang cuối kèm `session` (metadata, không steps) và `stream` tại mốc đã chốt. `syncId` hết hạn thì trả errorCode `sync_expired`: đăng ký lại bằng cursor đã áp dụng.",
+            vec![
+                q_param("syncId", "string", true, "Mã đợt đồng bộ từ ACK của conversation:watch"),
+                q_param("pageToken", "string", false, "Mã trang tiếp theo (nextPageToken của trang trước)"),
+            ],
+            None,
+            json_ok_schema(schema_ref("ConversationSyncPage")),
+        ),
+    );
+    add_path(
+        &mut paths,
         "/api/session/share",
         "get",
         op(
@@ -412,7 +429,7 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
         "Chat & Scheduling",
         "chatSend",
         "Gửi prompt tới AI Agent (agy hoặc claude-cli)",
-        "Khởi chạy một lượt xử lý bất đồng bộ; tiến độ stream qua Socket.IO `chat:stream`. Để conversationId rỗng sẽ tạo hội thoại mới.",
+        "Khởi chạy một lượt xử lý bất đồng bộ. Tiến độ stream và bước thật đến qua room `conversation:<rootId>` (socket `conversation:watch`), không qua kênh chung. Để conversationId rỗng sẽ tạo hội thoại mới. Gửi kèm `clientMessageId` (mỗi ý định gửi một mã): gửi lại cùng mã không tạo lượt trùng. Phản hồi có `status`: `accepted` (đã nhận, có thể chưa có conversationId), `pending`/`unknown` (chỉ tra cứu bằng GET /api/chat/message-status), `failed` (chắc chắn chưa chạy, gửi lại cùng mã được).",
         vec![],
         Some(json_body(
             schema_ref("ChatSendRequest"),
@@ -427,6 +444,23 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
         )),
         json_ok_schema(schema_ref("ChatSendResponse")),
     ));
+    add_path(
+        &mut paths,
+        "/api/chat/message-status",
+        "get",
+        op(
+            "Chat & Scheduling",
+            "getChatMessageStatus",
+            "Tra cứu kết quả gửi của một clientMessageId",
+            "Chỉ đọc, không khởi chạy lượt. Dùng khi mất phản hồi, reconnect hoặc mở lại app. `wait` (ms, tối đa 10000) chờ một lần đến khi trạng thái hết ở dạng đang xử lý. Không polling.",
+            vec![
+                q_param("clientMessageId", "string", true, "Mã tin nhắn do app tạo"),
+                q_param("wait", "integer", false, "Thời gian chờ tối đa (ms)"),
+            ],
+            None,
+            json_ok_schema(schema_ref("ChatSendResponse")),
+        ),
+    );
     add_path(
         &mut paths,
         "/api/chat/stop",
@@ -1897,6 +1931,51 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
     );
     add_path(
         &mut paths,
+        "/api/screen/windows",
+        "get",
+        op(
+            "Docker & Screen",
+            "getScreenWindows",
+            "Cửa sổ app có thể quay riêng",
+            "Trả {ok, windows[{id,title,app,pid,x,y,w,h,focused,minimized}], activeWindow}. Linux cần tiện ích GNOME muop-windows@muop.vn (thiếu thì ok=false, needsExtension=true); macOS cần quyền Ghi màn hình. Chọn bằng POST /api/screen/select {windowId} hoặc POST /api/screen/start {windowId}.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("ScreenStatus")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/screen/displays",
+        "get",
+        op(
+            "Docker & Screen",
+            "getScreenDisplays",
+            "Màn hình macOS được cấp để quay",
+            "Chỉ macOS. Trả {ok, displays[{index,name,width,height,granted,active}]}. Đây là danh sách chọn ở menu bar của máy chủ; app Flutter chỉ chuyển giữa các màn đã cấp. Linux trả ok=false.",
+            vec![],
+            None,
+            json_ok_schema(json!({"type": "object"})),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/screen/displays",
+        "post",
+        op(
+            "Docker & Screen",
+            "setScreenDisplays",
+            "Đặt danh sách màn hình macOS được cấp",
+            "Chỉ macOS. Body {granted:[index...]}, tối thiểu một màn. Nếu màn đang quay không còn được cấp thì chuyển sang màn được cấp đầu tiên. Trả {ok, status} hoặc {ok:false, error, status}.",
+            vec![],
+            Some(json_body(
+                json!({"type": "object", "properties": {"granted": {"type": "array", "items": {"type": "integer"}}}}),
+                json!({"granted": [0, 1]}),
+            )),
+            json_ok_schema(schema_ref("ScreenStatus")),
+        ),
+    );
+    add_path(
+        &mut paths,
         "/api/screen/toggle",
         "post",
         op(
@@ -2651,11 +2730,14 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
             "clientToServer": [
                 { "event": "request-sessions", "payload": null, "ack": "Phát sessions:list" },
                 { "event": "request-meta", "payload": null, "ack": "Phát meta:update" },
-                { "event": "request-streams", "payload": null, "ack": "Phát streams:update" },
                 { "event": "chat:send", "payload": "ChatSendRequest", "ack": "ChatSendResponse" },
                 { "event": "chat:stop", "payload": "{ conversationId }", "ack": "{ ok, stopped }" },
-                { "event": "join-conversation", "payload": "{ conversationId }", "ack": "Phát joined-conversation, vào room conv:<id>" },
-                { "event": "leave-conversation", "payload": "{ conversationId }", "ack": "Rời room" },
+                { "event": "conversation:watch", "payload": "{ conversationId, viewId, cursor? }", "ack": "{ ok, rootId, viewId, mode, throughCursor, syncId, error?, errorCode? }; vào room conversation:<rootId> trước khi chốt cursor, rồi tải trang bằng GET /api/conversation/sync. Mỗi socket một ChatView: đăng ký mới thay đăng ký cũ" },
+                { "event": "conversation:unwatch", "payload": "{ conversationId, viewId }", "ack": "{ ok, viewId }; chỉ rời đúng đăng ký của viewId" },
+                { "event": "conversation:head", "payload": "{ conversationId, viewId }", "ack": "{ ok, rootId, throughCursor }; đối soát mốc hiện tại sau khi áp dụng bộ đệm" },
+                { "event": "conversation:client", "payload": "{ protocol: 2 }", "ack": "{ ok, protocol }; máy chính (bridge) báo hỗ trợ giao thức room, không nhận room legacy của chat:send" },
+                { "event": "bridge:watch", "payload": "{ conversationId }", "ack": "{ ok, conversationId, error? }; xem trực tiếp conversation máy phụ chưa liên kết, nhận bridge:conversation:* trong room riêng" },
+                { "event": "bridge:unwatch", "payload": null, "ack": "{ ok }" },
                 { "event": "ssh:open", "payload": "{ hostId, cols, rows }", "ack": "{ ok, sessionId, error }" },
                 { "event": "ssh:attach", "payload": "{ sessionId }", "ack": "{ ok, sessionId, hostName, buffer }" },
                 { "event": "docker:logs:open", "payload": "{ sessionId, containerId, tail }", "ack": "{ ok, streamId, error }" },
@@ -2664,10 +2746,15 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
             "serverToClient": [
                 { "event": "sessions:list", "payload": "{ sessions: [SessionSummary] }" },
                 { "event": "meta:update", "payload": "MetaPayload" },
-                { "event": "streams:update", "payload": "{ activeStreams }" },
-                { "event": "chat:stream", "payload": "ChatTurnStreamState" },
-                { "event": "session:update", "payload": "ConversationSession" },
+                { "event": "session:summary", "payload": "SessionSummary (một conversation; kênh chung của sidebar, không có steps)" },
                 { "event": "session:removed", "payload": "{ id }" },
+                { "event": "conversation:update", "payload": "{ rootId, fromCursor, toCursor, upserts: [AgentStep], removedStepIds: [string], session? } chỉ phát vào room conversation:<rootId>" },
+                { "event": "conversation:stream", "payload": "{ rootId, turnId, streamSeq, stream: ChatTurnStreamState } chỉ phát vào room conversation:<rootId>; bỏ gói có streamSeq cũ hơn trong cùng turnId" },
+                { "event": "bridge:session:summary", "payload": "SessionSummary của conversation máy phụ chưa liên kết (đã đổi về project của máy này)" },
+                { "event": "bridge:conversation:update", "payload": "Gói conversation:update của máy phụ, chỉ cho socket đã bridge:watch" },
+                { "event": "bridge:conversation:stream", "payload": "Gói conversation:stream của máy phụ, chỉ cho socket đã bridge:watch" },
+                { "event": "bridge:conversation:resync", "payload": "{ peerConversationId } dữ liệu có thể đã đổi trong lúc mất kết nối: tải lại GET /api/bridge/session" },
+                { "event": "bridge:conversation:gone", "payload": "{ peerConversationId }" },
                 { "event": "quotas:update", "payload": "QuotaSnapshot" },
                 { "event": "codex:auth:update", "payload": "CodexAuthEvent" },
                 { "event": "schedule:update", "payload": "[ScheduledSendDto]" },
@@ -3127,7 +3214,29 @@ fn build_schemas() -> Value {
                 "thinking": { "type": "string" },
                 "agentName": { "type": "string" },
                 "inputTokens": { "type": "integer" },
-                "outputTokens": { "type": "integer" }
+                "outputTokens": { "type": "integer" },
+                "stepId": { "type": "string", "description": "ID ổn định theo thành viên và bản ghi nguồn, giữ nguyên khi nội dung đổi (có trong dữ liệu của /api/conversation/sync và conversation:update)" },
+                "clientMessageId": { "type": "string", "description": "Mã tin nhắn của app, chỉ có trên bước người dùng đã khớp bản ghi gửi" }
+            }
+        }),
+    );
+    put(
+        "ConversationSyncPage",
+        json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "rootId": { "type": "string" },
+                "mode": { "type": "string", "enum": ["latest", "delta"] },
+                "throughCursor": { "type": "string" },
+                "upserts": { "type": "array", "items": schema_ref("AgentStep") },
+                "removedStepIds": { "type": "array", "items": { "type": "string" } },
+                "session": { "type": "object", "description": "ConversationSession không có steps (chỉ trang cuối)" },
+                "stream": { "type": "object", "nullable": true, "description": "ChatTurnStreamState tại mốc đã chốt" },
+                "hasMore": { "type": "boolean" },
+                "nextPageToken": { "type": "string" },
+                "error": { "type": "string" },
+                "errorCode": { "type": "string", "enum": ["not_found", "sync_expired", "invalid_page", "sync_failed"] }
             }
         }),
     );
@@ -3224,7 +3333,9 @@ fn build_schemas() -> Value {
                 "agentName": { "type": "string" },
                 "model": { "type": "string" },
                 "images": { "type": "array", "items": schema_ref("ChatImageAttachment") },
-                "remoteProject": schema_ref("RemoteProject")
+                "remoteProject": schema_ref("RemoteProject"),
+                "clientMessageId": { "type": "string", "description": "Mã do app tạo cho mỗi ý định gửi; gửi lại cùng mã không tạo lượt trùng, cùng mã khác nội dung trả clientMessageConflict" },
+                "pmMode": { "type": "boolean" }
             }
         }),
     );
@@ -3234,10 +3345,17 @@ fn build_schemas() -> Value {
             "type": "object",
             "properties": {
                 "ok": { "type": "boolean" },
+                "clientMessageId": { "type": "string" },
                 "conversationId": { "type": "string" },
+                "rootId": { "type": "string", "description": "Root hiển thị của conversation (room conversation:<rootId>)" },
                 "projectPath": { "type": "string" },
                 "source": { "type": "string" },
-                "error": { "type": "string" }
+                "delivery": { "type": "string", "enum": ["", "steer", "followUp"] },
+                "status": { "type": "string", "enum": ["accepted", "pending", "failed", "unknown"] },
+                "error": { "type": "string" },
+                "errorCode": { "type": "string" },
+                "retryable": { "type": "boolean" },
+                "found": { "type": "boolean", "description": "Chỉ có ở message-status: mã đã được server ghi nhận" }
             }
         }),
     );
@@ -3516,7 +3634,16 @@ fn build_schemas() -> Value {
                 "error": { "type": "string" },
                 "height": { "type": "integer" },
                 "fps": { "type": "integer" },
-                "viewerUrl": { "type": "string" }
+                "viewerUrl": { "type": "string" },
+                "source": { "type": "string", "enum": ["monitor", "window"] },
+                "activeWindow": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "integer" },
+                        "title": { "type": "string" },
+                        "app": { "type": "string" }
+                    }
+                }
             }
         }),
     );

@@ -10,7 +10,9 @@ mod claude;
 mod claude_auth;
 mod codex;
 mod codex_auth;
+mod conversation_sync;
 mod delegation;
+mod desktop;
 mod docker;
 mod explore;
 mod files;
@@ -40,7 +42,6 @@ mod zalobot;
 use crate::chat::AppState;
 use crate::infra::isolation::{self, Step};
 use axum::http::header;
-use serde_json::json;
 use socketioxide::SocketIo;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -174,7 +175,7 @@ async fn serve() {
 
     // Bridge tới máy A (nếu đã cấu hình): gửi lệnh và chuyển tiếp sự kiện của A
     if steps.contains(&Step::Bridge) {
-        bridge::start(io.clone());
+        bridge::start(io.clone(), app_state.clone());
     }
 
     // Lượt chat còn chạy từ trước khi server khởi động lại: đưa lại vào trạng thái stream
@@ -196,10 +197,10 @@ async fn serve() {
     if steps.contains(&Step::QuotaRefresh) {
         let quota_state = app_state.clone();
         tokio::spawn(async move {
-            let mut ticker = interval(Duration::from_secs(15));
+            let mut ticker = interval(scanner::quota_refresh::TICK_EVERY);
             loop {
                 ticker.tick().await;
-                // Ghi quota Claude/Codex khi đến hạn (chạy nền trên luồng riêng, không chặn nhịp này)
+                // Làm mới trạng thái tài khoản (30 giây) và limit (60 giây) của Claude/Codex khi đến hạn (chạy nền trên luồng riêng, không chặn nhịp này)
                 scanner::quota_refresh::tick(&quota_state);
                 // Khử trùng theo khóa: nếu lần trước còn chạy thì bỏ qua lần này. Đọc DB nên nhanh.
                 let st = quota_state.clone();

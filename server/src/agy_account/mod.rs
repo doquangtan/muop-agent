@@ -20,8 +20,9 @@ use std::time::{Duration, Instant};
 
 /// Chu kỳ kiểm tra của watcher
 const TICK: Duration = Duration::from_secs(5);
-/// Lấy lại thông tin sau khoảng này (khi vẫn đăng nhập)
-const REFRESH_EVERY: Duration = Duration::from_secs(300);
+/// Lấy lại quota qua hub sau khoảng này (khi vẫn đăng nhập). Nhóm lấy limit qua API: 60 giây.
+/// Hub đo quota theo lúc nó khởi động, nên mỗi lần làm mới cũng dựng lại hub tài khoản (xem `refresh`).
+const LIMIT_REFRESH_EVERY: Duration = Duration::from_secs(60);
 /// Sau lỗi thì chờ trước khi thử lại (ngắn để màn Tài khoản có dữ liệu sớm sau khi đăng nhập)
 const RETRY_AFTER: Duration = Duration::from_secs(15);
 /// Sau khi hub không khởi động được, chờ bấy lâu mới thử lại (watcher không bị chặn liên tục)
@@ -200,7 +201,7 @@ fn watch() {
             continue;
         }
         let forced = FORCE.swap(false, Ordering::SeqCst);
-        let fresh = last_ok.is_some_and(|t| t.elapsed() < REFRESH_EVERY);
+        let fresh = last_ok.is_some_and(|t| t.elapsed() < LIMIT_REFRESH_EVERY);
         let retry_ok = last_try.is_none_or(|t| t.elapsed() >= RETRY_AFTER);
         if !(forced || (!fresh && retry_ok)) {
             continue;
@@ -277,7 +278,7 @@ pub fn request_refresh() {
 /// - email: RPC `GetUserStatus`;
 /// - quota: RPC `RetrieveUserQuotaSummary` (có cả nhóm Gemini và Claude/GPT);
 /// - xác minh tài khoản: RPC `GetAuthStatus` (`authResult.verificationRequired`).
-/// Hub được dựng lại nếu đã sống quá `REFRESH_EVERY`, vì số quota của hub là số lúc nó khởi động.
+/// Hub được dựng lại nếu đã sống quá `LIMIT_REFRESH_EVERY`, vì số quota của hub là số lúc nó khởi động.
 fn refresh() -> Result<(), String> {
     if crate::infra::isolation::is_isolated() {
         return Err("Làm mới quota agy qua hub bị tắt trong chế độ cô lập.".into());
@@ -286,7 +287,7 @@ fn refresh() -> Result<(), String> {
     if !state.logged_in {
         return Err("agy chưa đăng nhập".into());
     }
-    let client = hub::account_fresh_client(REFRESH_EVERY)?;
+    let client = hub::account_fresh_client(LIMIT_REFRESH_EVERY)?;
     if let Some(info) = hub_verification(&client)? {
         // Tài khoản cần xác minh: ghi email và gói để màn Tài khoản hiện ngay, quota để trống
         let msg = info.display_message();

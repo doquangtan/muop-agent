@@ -14,13 +14,18 @@ import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/bridge/domain/bridge_entities.dart';
 import 'package:muop_agent/features/bridge/domain/bridge_repository.dart';
+import 'package:muop_agent/features/desktop/domain/desktop_entities.dart';
+import 'package:muop_agent/features/desktop/domain/desktop_repository.dart';
 import 'package:muop_agent/features/screen/data/screen_repository_impl.dart';
 import 'package:muop_agent/features/screen/domain/remote_host_check.dart';
 import 'package:muop_agent/features/screen/domain/screen_entities.dart';
 import 'package:muop_agent/features/screen/domain/screen_repository.dart';
+import 'package:muop_agent/features/screen/presentation/desktop_hybrid_panel.dart';
 import 'package:muop_agent/features/screen/presentation/remote_control_surface.dart';
 import 'package:muop_agent/features/screen/presentation/remote_keyboard_bar.dart';
+import 'package:muop_agent/features/screen/presentation/screen_window_picker_sheet.dart';
 import 'package:muop_agent/features/screen/presentation/tile_canvas_controller.dart';
+import 'package:muop_agent/features/settings/presentation/settings_screen.dart';
 
 /// Màn hình máy chủ đang được quay, hỗ trợ chuyển nhanh sang màn hình của máy cầu nối (Bridge)
 /// và điều khiển chuột/bàn phím từ xa khi kết nối sang thiết bị khác không phải IP máy hiện tại.
@@ -29,6 +34,7 @@ class ScreenStreamScreen extends ConsumerWidget {
     super.key,
     this.repository,
     this.bridgeRepository,
+    this.desktopRepository,
     this.peerRepositoryFactory,
   });
 
@@ -37,6 +43,9 @@ class ScreenStreamScreen extends ConsumerWidget {
 
   /// Cho phép test truyền bridge repository giả; mặc định dùng [AppDependencies.bridge]
   final BridgeRepository? bridgeRepository;
+
+  /// Cho phép test truyền desktop repository giả; mặc định dùng [AppDependencies.desktop]
+  final DesktopRepository? desktopRepository;
 
   /// Tạo repository kết nối trực tiếp tới máy cầu nối; mặc định [ScreenRepositoryImpl.connectDirect]
   final ScreenRepository Function(String peerUrl)? peerRepositoryFactory;
@@ -49,6 +58,7 @@ class ScreenStreamScreen extends ConsumerWidget {
       serverAddress: address,
       mainRepository: repository ?? AppDependencies.screen,
       bridgeRepository: bridgeRepository ?? AppDependencies.bridge,
+      desktopRepository: desktopRepository ?? AppDependencies.desktop,
       peerRepositoryFactory:
           peerRepositoryFactory ?? ScreenRepositoryImpl.connectDirect,
     );
@@ -61,12 +71,14 @@ class _ScreenStreamView extends StatefulWidget {
     required this.serverAddress,
     required this.mainRepository,
     required this.bridgeRepository,
+    required this.desktopRepository,
     required this.peerRepositoryFactory,
   });
 
   final String serverAddress;
   final ScreenRepository mainRepository;
   final BridgeRepository bridgeRepository;
+  final DesktopRepository desktopRepository;
   final ScreenRepository Function(String peerUrl) peerRepositoryFactory;
 
   @override
@@ -92,6 +104,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
   StreamSubscription<ScreenStatus>? _statusSub;
   StreamSubscription<ScreenTileUpdate>? _frameSub;
   StreamSubscription<bool>? _remoteSub;
+  StreamSubscription<PointerBlockedEvent>? _inputBlockedSub;
 
   /// Controller giữ ảnh nền 1080p + lưới ô bẩn; sống suốt vòng đời màn hình nên bật/tắt Remote Control
   /// hay Phóng to/Thu nhỏ không bao giờ bị đen màn hình.
@@ -103,6 +116,11 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
   /// Đang xem toàn màn hình (khung chiếm cả màn hình, có zoom)
   bool _zoomed = false;
 
+  /// Thanh công cụ nổi ở chế độ toàn màn hình: vị trí kéo (so với góc trên phải) và trạng thái thu nhỏ
+  Offset _fsBarOffset = Offset.zero;
+  bool _fsBarCollapsed = false;
+  final GlobalKey _fsBarKey = GlobalKey(debugLabel: 'FullscreenToolbar');
+
   /// Danh sách IP cục bộ của máy chạy app + xác nhận từ máy đang xem
   List<String> _localIps = const [];
   bool _localIpsLoaded = false;
@@ -112,12 +130,24 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
   bool _controlling = false;
   bool _showKeyboardBar = false;
   bool _rightClickNextTap = false;
+
+  /// Gửi vị trí khi chỉ rê chuột. Mặc định tắt vì mỗi lần gửi làm con trỏ THẬT của máy chủ nhảy theo
+  bool _forwardHover = false;
   bool _touchPanZoomMode = false;
   bool _surfaceFocused = false;
 
   /// Trạng thái đang xin cấp quyền điều khiển trên máy đích
   bool _enablingControl = false;
   String _enableControlError = '';
+
+  /// Trạng thái xin cấp phép dùng chuột (`POST /api/screen/authorize-pointer`) & bị chặn chuột
+  bool _authorizingPointer = false;
+  int _pointerAuthToken = 0;
+  String _pointerDeniedError = '';
+  PointerPolicy? _pointerDeniedPolicy;
+
+  /// Bật/tắt ngăn điều khiển Hybrid không chiếm chuột (`desk_*` AT-SPI)
+  bool _hybridMode = false;
 
   /// Trạng thái đang chuyển màn hình / mở lại hộp thoại chọn màn hình / hủy chờ
   bool _switchingScreen = false;
@@ -126,12 +156,14 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
   String _switchingScreenLabel = '';
   String _screenSelectError = '';
 
-  final FocusNode _surfaceFocusNode = FocusNode(debugLabel: 'RemoteScreenSurface');
+  final FocusNode _surfaceFocusNode = FocusNode(
+    debugLabel: 'RemoteScreenSurface',
+  );
 
   String get _targetAddress =>
       _viewingBridge && (_bridgeStatus?.url.isNotEmpty ?? false)
-          ? _bridgeStatus!.url
-          : widget.serverAddress;
+      ? _bridgeStatus!.url
+      : widget.serverAddress;
 
   bool get _hasBridgePeer =>
       _bridgeStatus != null &&
@@ -197,8 +229,9 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
   }
 
   Future<void> _fetchBridgeHostname() async {
-    final meta =
-        await widget.bridgeRepository.fetchPeerMeta(widget.serverAddress);
+    final meta = await widget.bridgeRepository.fetchPeerMeta(
+      widget.serverAddress,
+    );
     if (!mounted) return;
     final name = meta.hostname.trim();
     if (name.isNotEmpty && name != _bridgeHostname) {
@@ -209,6 +242,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
   void _attachActiveRepo(ScreenRepository repo) {
     _statusSub?.cancel();
     _remoteSub?.cancel();
+    _inputBlockedSub?.cancel();
     _activeRepo = repo;
     _status = repo.current;
     _lastActiveScreen = _status.activeScreen;
@@ -237,6 +271,20 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
         }
       });
     });
+    _inputBlockedSub = repo.inputBlockedStream.listen((event) {
+      if (!mounted || _activeRepo != repo) return;
+      final message = event.error.isNotEmpty
+          ? event.error
+          : 'Máy chủ đang tắt quyền dùng chuột. Hãy dùng chế độ Không chiếm chuột hoặc bật lại trong Cài đặt.';
+      setState(() {
+        _pointerAuthToken++;
+        _authorizingPointer = false;
+        _stopControlInternal(notifyServer: true);
+        _pointerDeniedPolicy = event.policy;
+        _pointerDeniedError = message;
+      });
+      _surfaceFocusNode.unfocus();
+    });
     _syncPlayback();
   }
 
@@ -252,10 +300,12 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
 
     final token = ++_switchToken;
     // Quy tắc 00.1 & 00.6: nhả phím/chuột đang giữ, phản hồi bận ngay, dọn khung cũ
+    _pointerAuthToken++;
     _stopControlInternal(notifyServer: true);
     _stopFrames();
     _statusSub?.cancel();
     _remoteSub?.cancel();
+    _inputBlockedSub?.cancel();
     _ownedPeerRepo?.dispose();
     _ownedPeerRepo = null;
 
@@ -265,6 +315,9 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
       _targetError = '';
       _enablingControl = false;
       _enableControlError = '';
+      _authorizingPointer = false;
+      _pointerDeniedError = '';
+      _pointerDeniedPolicy = null;
       _switchingScreen = false;
       _switchingScreenLabel = '';
       _screenSelectError = '';
@@ -333,6 +386,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
     _statusSub?.cancel();
     _frameSub?.cancel();
     _remoteSub?.cancel();
+    _inputBlockedSub?.cancel();
     _ownedPeerRepo?.dispose();
     _ownedPeerRepo = null;
     _canvasController.dispose();
@@ -363,29 +417,95 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
     _controlling = false;
     _showKeyboardBar = false;
     _rightClickNextTap = false;
+    _forwardHover = false;
     _touchPanZoomMode = false;
     if (wasControlling && notifyServer) {
       _activeRepo.sendInput(RemoteInputEvent.releaseAll());
     }
   }
 
-  void _setControlling(bool enabled) {
-    if (enabled && (!_live || !_isRemoteTarget || !_status.controlAvailable)) {
+  Future<void> _setControlling(bool enabled) async {
+    if (!enabled) {
+      _pointerAuthToken++;
+      setState(() {
+        _authorizingPointer = false;
+        _stopControlInternal(notifyServer: true);
+      });
+      _surfaceFocusNode.unfocus();
       return;
     }
-    setState(() {
-      if (enabled) {
-        _controlling = true;
-        _touchPanZoomMode = false;
-      } else {
-        _stopControlInternal(notifyServer: true);
-      }
-    });
-    if (enabled) {
-      _surfaceFocusNode.requestFocus();
-    } else {
-      _surfaceFocusNode.unfocus();
+
+    if (_hybridMode ||
+        !_live ||
+        !_isRemoteTarget ||
+        !_status.controlAvailable ||
+        _controlling ||
+        _authorizingPointer) {
+      return;
     }
+
+    final token = ++_pointerAuthToken;
+    final targetRepo = _activeRepo;
+    // Quy tắc 00.1 & 00.6: phản hồi bận ngay khi bấm, khóa nút chống bấm đúp
+    setState(() {
+      _authorizingPointer = true;
+      _pointerDeniedError = '';
+      _pointerDeniedPolicy = null;
+    });
+
+    try {
+      final auth = await targetRepo.authorizePointer(
+        reason: 'Điều khiển màn hình từ ứng dụng',
+      );
+      if (!mounted || _activeRepo != targetRepo || token != _pointerAuthToken) {
+        return;
+      }
+      if (auth.ok && _live && _isRemoteTarget && _status.controlAvailable) {
+        setState(() {
+          _authorizingPointer = false;
+          _controlling = true;
+          _touchPanZoomMode = false;
+          _pointerDeniedError = '';
+          _pointerDeniedPolicy = null;
+        });
+        _surfaceFocusNode.requestFocus();
+      } else {
+        final fallback = auth.policy == PointerPolicy.deny
+            ? 'Máy chủ đang tắt quyền dùng chuột. Hãy dùng chế độ Không chiếm chuột hoặc bật lại trong Cài đặt.'
+            : 'Chưa được phép dùng chuột trên máy chủ.';
+        setState(() {
+          _authorizingPointer = false;
+          _controlling = false;
+          _pointerDeniedPolicy = auth.policy;
+          _pointerDeniedError = auth.error.isNotEmpty ? auth.error : fallback;
+        });
+      }
+    } catch (e) {
+      if (!mounted || _activeRepo != targetRepo || token != _pointerAuthToken) {
+        return;
+      }
+      setState(() {
+        _authorizingPointer = false;
+        _controlling = false;
+        _pointerDeniedError =
+            'Không xin được phép dùng chuột: ${'$e'.replaceFirst('Bad state: ', '')}';
+      });
+    }
+  }
+
+  void _openSettings() {
+    Navigator.of(context)
+        .push(MaterialPageRoute<void>(builder: (_) => const SettingsScreen()));
+  }
+
+  void _switchToHybridMode() {
+    _pointerAuthToken++;
+    setState(() {
+      _authorizingPointer = false;
+      _stopControlInternal(notifyServer: true);
+      _hybridMode = true;
+    });
+    _surfaceFocusNode.unfocus();
   }
 
   Future<void> _requestEnableControl() async {
@@ -459,9 +579,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
       busyLabel: 'Đang chuyển sang màn hình #${index + 1}…',
       action: (repo) async {
         final latest = await repo.selectScreen(index);
-        if (mounted &&
-            _activeRepo == repo &&
-            _lastTileSeq == seqBeforeSwitch) {
+        if (mounted && _activeRepo == repo && _lastTileSeq == seqBeforeSwitch) {
           // Chưa có khung mới từ màn hình vừa chuyển tới (ví dụ màn hình tĩnh) -> xoá khung cũ
           _canvasController.clear();
           _frameAspectRatio = latest.aspectRatio;
@@ -472,12 +590,45 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
     );
   }
 
-  Future<void> _reselectScreens() => _runScreenOp(
-        busyLabel: 'Đang mở chọn màn hình trên máy chủ…',
-        action: (repo) => repo.reselectScreens(),
-      );
+  /// Mở bảng chọn cửa sổ rồi quay riêng cửa sổ đó (máy chủ xác nhận thì mới đổi trạng thái)
+  Future<void> _pickWindow() async {
+    if (_switchingScreen || _stoppingScreen || _status.starting) return;
+    final repo = _activeRepo;
+    final picked = await showScreenWindowPicker(
+      context,
+      repository: repo,
+      activeWindowId: _status.isWindowSource ? _status.activeWindow?.id : null,
+    );
+    if (picked == null || !mounted || _activeRepo != repo) return;
+    final seqBeforeSwitch = _lastTileSeq;
+    await _runScreenOp(
+      busyLabel: 'Đang chuyển sang cửa sổ "${picked.label}"…',
+      action: (r) async {
+        final latest = await r.selectWindow(picked.id);
+        if (mounted && _activeRepo == r && _lastTileSeq == seqBeforeSwitch) {
+          _canvasController.clear();
+          _frameAspectRatio = latest.aspectRatio;
+        }
+        return latest;
+      },
+    );
+  }
 
-  /// Hủy ngay cả khi `_reselectScreens` / hộp thoại xác nhận trước đó vẫn đang chờ
+  /// Rời chế độ cửa sổ, quay lại toàn màn hình
+  Future<void> _backToMonitor() => _runScreenOp(
+    busyLabel: 'Đang quay lại toàn màn hình…',
+    action: (repo) async {
+      final latest = await repo.selectScreen(0);
+      if (mounted && _activeRepo == repo) {
+        _canvasController.clear();
+        _frameAspectRatio = latest.aspectRatio;
+      }
+      _lastActiveScreen = latest.activeScreen;
+      return latest;
+    },
+  );
+
+  /// Hủy ngay cả khi hộp thoại xác nhận trước đó vẫn đang chờ
   Future<void> _stopScreen() async {
     if (_stoppingScreen) return;
     final epoch = ++_screenOpEpoch;
@@ -519,12 +670,15 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
     if (!_live) {
       if (_zoomed) _applyOrientation(false);
       _zoomed = false;
+      _pointerAuthToken++;
+      _authorizingPointer = false;
       _stopControlInternal(notifyServer: true);
       _stopFrames();
       if (mounted) setState(() {});
       return;
     }
-    if (_lastActiveScreen != null && _status.activeScreen != _lastActiveScreen) {
+    if (_lastActiveScreen != null &&
+        _status.activeScreen != _lastActiveScreen) {
       _lastActiveScreen = _status.activeScreen;
       // Chỉ xoá khi kích thước khung đang giữ không khớp màn hình mới (tránh nhấp nháy nếu khung mới đã về trước status)
       if (_canvasController.hasImage &&
@@ -606,7 +760,9 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
       ]);
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     } else {
-      SystemChrome.setPreferredOrientations(const [DeviceOrientation.portraitUp]);
+      SystemChrome.setPreferredOrientations(const [
+        DeviceOrientation.portraitUp,
+      ]);
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     }
   }
@@ -621,6 +777,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
       fill: fill,
       showFpsBadge: !fill,
       touchPanZoomMode: _touchPanZoomMode,
+      forwardHover: _forwardHover,
       rightClickNextTap: _rightClickNextTap,
       onConsumeRightClick: () {
         if (mounted && _rightClickNextTap) {
@@ -635,126 +792,429 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
     );
   }
 
-  /// Thẻ chọn màn hình đang stream (hỗ trợ nhiều màn hình & chọn lại nguồn trên Linux)
-  Widget _buildMonitorSelector(ColorScheme colorScheme, TextTheme textTheme) {
-    final reduceMotion = reduceMotionOf(context);
-    final duration =
-        reduceMotion ? Duration.zero : const Duration(milliseconds: 180);
-    final screens = _status.screens;
-    final activeIdx = _status.activeScreen;
-    final currentLabel = screens.isNotEmpty
-        ? screens
-              .firstWhere(
-                (s) => s.index == activeIdx,
-                orElse: () => screens.first,
-              )
-              .name
-        : '${_status.width}×${_status.height}';
-
+  /// Cửa sổ đang quay đã đóng hoặc luồng dừng: cho chọn lại cửa sổ hoặc quay lại toàn màn hình
+  Widget _buildWindowEnded(ColorScheme colorScheme, TextTheme textTheme) {
+    final name = _status.activeWindow?.label ?? '';
     return Container(
-      key: const Key('screen-display-selector'),
+      key: const Key('screen-window-ended'),
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: colorScheme.surfaceContainerHigh,
         borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: colorScheme.error.withAlpha(140)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            _status.error.isNotEmpty
+                ? '${_status.error}${name.isNotEmpty ? ': $name' : ''}'
+                : 'Đã dừng quay cửa sổ${name.isNotEmpty ? ': $name' : ''}',
+            style: textTheme.bodyMedium?.copyWith(color: colorScheme.error),
+          ),
+          const SizedBox(height: 8),
+          if (_switchingScreen)
+            Row(
+              children: [
+                const ThrottledSpinner(size: 14, strokeWidth: 2),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _switchingScreenLabel,
+                    style: textTheme.bodySmall?.copyWith(
+                      color: colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              ],
+            )
+          else
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilledButton.icon(
+                  key: const Key('screen-window-ended-pick'),
+                  onPressed: _pickWindow,
+                  icon: const Icon(Icons.web_asset_rounded, size: 16),
+                  label: const Text('Chọn cửa sổ khác'),
+                ),
+                OutlinedButton.icon(
+                  key: const Key('screen-window-ended-back'),
+                  onPressed: _backToMonitor,
+                  icon: const Icon(Icons.monitor_rounded, size: 16),
+                  label: const Text('Quay lại toàn màn hình'),
+                ),
+              ],
+            ),
+          if (_screenSelectError.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Text(
+              _screenSelectError,
+              style: textTheme.bodySmall?.copyWith(color: colorScheme.error),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  /// Nhãn nguồn đang quay trên banner: cửa sổ, một màn hình hoặc nhiều màn hình
+  String _sourceLabel() {
+    if (_status.isWindowSource) {
+      return 'Cửa sổ: ${_status.activeWindow?.label ?? ''}';
+    }
+    final screens = _status.screens;
+    if (screens.length > 1) return 'Màn hình (${screens.length})';
+    if (screens.isNotEmpty) {
+      final active = screens.firstWhere(
+        (s) => s.index == _status.activeScreen,
+        orElse: () => screens.first,
+      );
+      return 'Màn hình: ${active.name}';
+    }
+    return 'Màn hình: ${_status.width}×${_status.height}';
+  }
+
+  /// Nút biểu tượng gọn trên banner: chỉ icon, chữ nằm ở tooltip. `active` tô nền để biết đang bật.
+  Widget _bannerIcon({
+    required Key key,
+    required String tooltip,
+    required IconData icon,
+    required VoidCallback? onPressed,
+    bool active = false,
+    bool busy = false,
+    Color? activeBackground,
+    Color? activeForeground,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+    return IconButton(
+      key: key,
+      tooltip: tooltip,
+      visualDensity: VisualDensity.compact,
+      constraints: const BoxConstraints.tightFor(width: 36, height: 36),
+      padding: EdgeInsets.zero,
+      style: active
+          ? IconButton.styleFrom(
+              backgroundColor: activeBackground ?? scheme.primaryContainer,
+              foregroundColor: activeForeground ?? scheme.onPrimaryContainer,
+            )
+          : null,
+      onPressed: onPressed,
+      icon: busy
+          ? const ThrottledSpinner(size: 18, strokeWidth: 2)
+          : Icon(icon, size: 20),
+    );
+  }
+
+  Widget _bannerDivider(ColorScheme colorScheme) => Container(
+    width: 1,
+    height: 20,
+    margin: const EdgeInsets.symmetric(horizontal: 2),
+    color: colorScheme.outlineVariant,
+  );
+
+  /// Nút điều khiển chuột/bàn phím trên banner (chỉ khi máy đích cho phép điều khiển)
+  List<Widget> _controlBannerItems(ColorScheme colorScheme) {
+    if (_hybridMode || !_isRemoteTarget || !_status.controlAvailable) {
+      return const [];
+    }
+    return [
+      _bannerIcon(
+        key: const Key('remote-control-toggle-btn'),
+        tooltip: _authorizingPointer
+            ? 'Đang kiểm tra chính sách chuột...'
+            : (_controlActive
+                  ? 'Đang điều khiển (Bấm để tắt)'
+                  : 'Điều khiển chuột & bàn phím'),
+        icon: _controlActive ? Icons.mouse_rounded : Icons.mouse_outlined,
+        active: _controlActive,
+        busy: _authorizingPointer,
+        onPressed: _authorizingPointer
+            ? null
+            : () => unawaited(_setControlling(!_controlActive)),
+      ),
+      if (_controlActive) ...[
+        _bannerIcon(
+          key: const Key('remote-keyboard-toggle-btn'),
+          tooltip: _showKeyboardBar ? 'Ẩn bàn phím' : 'Bàn phím',
+          icon: Icons.keyboard_rounded,
+          active: _showKeyboardBar,
+          activeBackground: colorScheme.secondaryContainer,
+          activeForeground: colorScheme.onSecondaryContainer,
+          onPressed: () => setState(() => _showKeyboardBar = !_showKeyboardBar),
+        ),
+        _bannerIcon(
+          key: const Key('remote-right-click-chip'),
+          tooltip: _rightClickNextTap
+              ? 'Đang chờ chạm chuột phải (bấm để huỷ)'
+              : 'Chạm kế tiếp là chuột phải',
+          icon: Icons.ads_click_rounded,
+          active: _rightClickNextTap,
+          activeBackground: colorScheme.tertiaryContainer,
+          activeForeground: colorScheme.onTertiaryContainer,
+          onPressed: () =>
+              setState(() => _rightClickNextTap = !_rightClickNextTap),
+        ),
+        _bannerIcon(
+          key: const Key('remote-hover-toggle'),
+          tooltip: _forwardHover
+              ? 'Rê chuột: đang bật (con trỏ máy chủ nhảy theo khi rê). Bấm để tắt'
+              : 'Rê chuột: đang tắt (chỉ gửi vị trí khi bấm, kéo hoặc cuộn). Bấm để bật',
+          icon: _forwardHover ? Icons.near_me_rounded : Icons.near_me_outlined,
+          active: _forwardHover,
+          activeBackground: colorScheme.errorContainer,
+          activeForeground: colorScheme.onErrorContainer,
+          onPressed: () => setState(() => _forwardHover = !_forwardHover),
+        ),
+      ],
+    ];
+  }
+
+  /// Banner dưới header: mọi nút điều khiển nằm ở đây (chỉ icon) để khung live chiếm phần còn lại
+  Widget _buildBanner(ColorScheme colorScheme, TextTheme textTheme) {
+    final screens = _status.screens;
+    final windowMode = _status.isWindowSource;
+    final url = _activeRepo.viewerUrl(_status.viewerUrl);
+    final control = _controlBannerItems(colorScheme);
+    return Container(
+      key: _live ? const Key('screen-display-selector') : null,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: colorScheme.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(14),
         border: Border.all(
           color: _screenSelectError.isNotEmpty
               ? colorScheme.error.withAlpha(140)
               : colorScheme.outlineVariant,
         ),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+      child: Row(
         children: [
-          Row(
+          if (_live) ...[
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  windowMode ? Icons.web_asset_rounded : Icons.monitor_rounded,
+                  size: 18,
+                  color: colorScheme.primary,
+                ),
+                const SizedBox(width: 6),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 200),
+                  child: Text(
+                    _sourceLabel(),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: textTheme.labelLarge?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 4),
+              ],
+            ),
+          ],
+          Expanded(
+            child: Wrap(
+              spacing: 4,
+              runSpacing: 4,
+              alignment: WrapAlignment.end,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                if (_live && !windowMode && screens.length > 1)
+                  for (final s in screens)
+                    Tooltip(
+                      message: s.name,
+                      child: ChoiceChip(
+                        key: Key('screen-select-${s.index}'),
+                        visualDensity: VisualDensity.compact,
+                        showCheckmark: false,
+                        labelPadding: const EdgeInsets.symmetric(horizontal: 2),
+                        selected: s.index == _status.activeScreen,
+                        label: Text('${s.index + 1}'),
+                        onSelected: _switchingScreen
+                            ? null
+                            : (_) => _selectScreen(s.index),
+                      ),
+                    ),
+                if (_live || (!windowMode && _targetError.isEmpty))
+                  _bannerIcon(
+                    key: const Key('screen-window-picker'),
+                    tooltip: windowMode
+                        ? 'Đổi cửa sổ'
+                        : 'Chọn cửa sổ để quay riêng',
+                    icon: Icons.web_asset_rounded,
+                    onPressed:
+                        (_switchingScreen ||
+                            _stoppingScreen ||
+                            _status.starting)
+                        ? null
+                        : _pickWindow,
+                  ),
+                if (_live) ...[
+                  if (windowMode)
+                    _bannerIcon(
+                      key: const Key('screen-window-back'),
+                      tooltip: 'Quay lại toàn màn hình',
+                      icon: Icons.monitor_rounded,
+                      onPressed: _switchingScreen ? null : _backToMonitor,
+                    ),
+                  if (control.isNotEmpty) _bannerDivider(colorScheme),
+                  ...control,
+                ],
+                if (_targetError.isEmpty) ...[
+                  if (_live) _bannerDivider(colorScheme),
+                  _bannerIcon(
+                    key: const Key('screen-hybrid-toggle-chip'),
+                    tooltip: _hybridMode
+                        ? 'Đóng bảng không chiếm chuột'
+                        : 'Không chiếm chuột: bấm nút và nhập chữ qua trợ năng',
+                    icon: _hybridMode
+                        ? Icons.account_tree_rounded
+                        : Icons.account_tree_outlined,
+                    active: _hybridMode,
+                    activeBackground: colorScheme.secondaryContainer,
+                    activeForeground: colorScheme.onSecondaryContainer,
+                    onPressed: _hybridMode
+                        ? () => setState(() => _hybridMode = false)
+                        : _switchToHybridMode,
+                  ),
+                ],
+                if (_live) ...[
+                  _bannerIcon(
+                    key: const Key('screen-zoom-btn'),
+                    tooltip: 'Phóng to',
+                    icon: Icons.fullscreen_rounded,
+                    onPressed: () => _setZoomed(true),
+                  ),
+                  if (url.isNotEmpty)
+                    PopupMenuButton<String>(
+                      key: const Key('screen-more-menu'),
+                      tooltip: 'Trang xem trên trình duyệt',
+                      padding: EdgeInsets.zero,
+                      child: const SizedBox(
+                        width: 36,
+                        height: 36,
+                        child: Center(
+                          child: Icon(Icons.more_horiz_rounded, size: 20),
+                        ),
+                      ),
+                      onSelected: (v) {
+                        if (v == 'open') {
+                          unawaited(_openViewer(url));
+                        } else {
+                          unawaited(_copyUrl(url));
+                        }
+                      },
+                      itemBuilder: (context) => const [
+                        PopupMenuItem(
+                          value: 'open',
+                          child: Text('Mở trang xem trong trình duyệt'),
+                        ),
+                        PopupMenuItem(
+                          value: 'copy',
+                          child: Text('Sao chép địa chỉ xem'),
+                        ),
+                      ],
+                    ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Dòng trạng thái dưới banner: đang chuyển nguồn, lỗi chọn nguồn, hướng dẫn điều khiển, chuột bị chặn
+  Widget _buildBannerStatus(ColorScheme colorScheme, TextTheme textTheme) {
+    final duration = reduceMotionOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 180);
+    final children = <Widget>[];
+    final showsWindowEnded =
+        !_live && _status.isWindowSource && !_status.starting;
+    if (_switchingScreen && !showsWindowEnded) {
+      children.add(
+        Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: Row(
             children: [
-              Icon(
-                Icons.monitor_rounded,
-                size: 18,
-                color: colorScheme.primary,
-              ),
+              const ThrottledSpinner(size: 14, strokeWidth: 2),
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  screens.length > 1
-                      ? 'Màn hình (${screens.length})'
-                      : 'Màn hình: $currentLabel',
-                  style: textTheme.labelLarge?.copyWith(
-                    fontWeight: FontWeight.w600,
+                  _switchingScreenLabel,
+                  style: textTheme.bodySmall?.copyWith(
+                    color: colorScheme.onSurfaceVariant,
                   ),
-                ),
-              ),
-              OutlinedButton.icon(
-                key: const Key('screen-reselect-btn'),
-                onPressed: _switchingScreen ? null : _reselectScreens,
-                style: OutlinedButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 6,
-                  ),
-                ),
-                icon: const Icon(Icons.desktop_windows_rounded, size: 15),
-                label: Text(
-                  screens.length > 1 ? 'Chọn lại' : 'Chọn nhiều màn hình',
-                  style: const TextStyle(fontSize: 12),
                 ),
               ),
             ],
           ),
-          if (screens.length > 1) ...[
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                for (final s in screens)
-                  ChoiceChip(
-                    key: Key('screen-select-${s.index}'),
-                    selected: s.index == activeIdx,
-                    label: Text(s.name),
-                    onSelected: _switchingScreen
-                        ? null
-                        : (_) => _selectScreen(s.index),
-                  ),
-              ],
-            ),
-          ],
-          AnimatedSize(
-            duration: duration,
-            curve: Curves.easeOutCubic,
-            child: _switchingScreen
-                ? Padding(
-                    padding: const EdgeInsets.only(top: 8),
-                    child: Row(
-                      children: [
-                        const ThrottledSpinner(size: 14, strokeWidth: 2),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            _switchingScreenLabel,
-                            style: textTheme.bodySmall?.copyWith(
-                              color: colorScheme.onSurfaceVariant,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  )
-                : (_screenSelectError.isNotEmpty
-                    ? Padding(
-                        padding: const EdgeInsets.only(top: 8),
-                        child: Text(
-                          _screenSelectError,
-                          style: textTheme.bodySmall?.copyWith(
-                            color: colorScheme.error,
-                          ),
-                        ),
-                      )
-                    : const SizedBox.shrink()),
+        ),
+      );
+    } else if (_live && _screenSelectError.isNotEmpty) {
+      children.add(
+        Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: Text(
+            _screenSelectError,
+            style: textTheme.bodySmall?.copyWith(color: colorScheme.error),
           ),
-        ],
+        ),
+      );
+    }
+    if (_live) {
+      children.add(_buildRemoteControlStatus(colorScheme, textTheme));
+    }
+    return AnimatedSize(
+      duration: duration,
+      curve: Curves.easeOutCubic,
+      alignment: Alignment.topCenter,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: children,
       ),
+    );
+  }
+
+  /// Bảng Hybrid không chiếm chuột (mở rộng ngay dưới banner khi bật)
+  Widget _buildHybridPanel(ColorScheme colorScheme, TextTheme textTheme) {
+    final duration = reduceMotionOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 200);
+    return AnimatedSize(
+      duration: duration,
+      curve: Curves.easeOutCubic,
+      alignment: Alignment.topCenter,
+      child: _hybridMode && _targetError.isEmpty
+          ? Padding(
+              key: const Key('screen-hybrid-toggle-bar'),
+              padding: const EdgeInsets.only(top: 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 6, left: 4),
+                    child: Text(
+                      'Đang mở bảng điều khiển ngữ nghĩa (${_viewingBridge ? _bridgeDisplayName : _mainDisplayName})',
+                      style: textTheme.bodySmall?.copyWith(
+                        color: colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                  DesktopHybridPanel(
+                    key: ValueKey('hybrid-$_targetAddress'),
+                    serverAddress: _targetAddress,
+                    repository: widget.desktopRepository,
+                  ),
+                ],
+              ),
+            )
+          : const SizedBox.shrink(),
     );
   }
 
@@ -803,7 +1263,8 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
     );
   }
 
-  /// Khung toàn màn hình: kéo hai ngón để phóng to/thu nhỏ hoặc bật điều khiển chuột & bàn phím
+  /// Khung toàn màn hình: kéo hai ngón để phóng to/thu nhỏ hoặc bật điều khiển chuột & bàn phím.
+  /// Thanh công cụ nổi kéo được tới mọi vị trí và thu nhỏ thành một nút.
   Widget _buildZoomed(ColorScheme colorScheme, TextTheme textTheme) {
     final reduceMotion = reduceMotionOf(context);
     final allowViewerPan = !_controlActive || _touchPanZoomMode;
@@ -814,33 +1275,78 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
         child: Column(
           children: [
             Expanded(
-              child: Stack(
-                children: [
-                  Positioned.fill(
-                    child: InteractiveViewer(
-                      minScale: 1,
-                      maxScale: 5,
-                      panEnabled: allowViewerPan,
-                      scaleEnabled: allowViewerPan,
-                      child: _buildSurface(fill: true),
-                    ),
-                  ),
-                  Positioned(
-                    top: 8,
-                    right: 8,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        IgnorePointer(
-                          child: ScreenFpsBadge(controller: _canvasController),
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final area = constraints.biggest;
+                  return Stack(
+                    children: [
+                      Positioned.fill(
+                        child: InteractiveViewer(
+                          minScale: 1,
+                          maxScale: 5,
+                          panEnabled: allowViewerPan,
+                          scaleEnabled: allowViewerPan,
+                          child: _buildSurface(fill: true),
                         ),
-                        const SizedBox(width: 6),
-                        _buildFloatingFullscreenBar(colorScheme),
-                      ],
-                    ),
-                  ),
-                ],
+                      ),
+                      // Vị trí thật trong Stack (không dùng Transform: vùng bấm phải đi theo thanh khi kéo)
+                      Positioned(
+                        top: 8 + _fsBarOffset.dy,
+                        right: 8 - _fsBarOffset.dx,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (!_fsBarCollapsed) ...[
+                              IgnorePointer(
+                                child: ScreenFpsBadge(
+                                  controller: _canvasController,
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                            ],
+                            KeyedSubtree(
+                              key: _fsBarKey,
+                              child: AnimatedSize(
+                                duration: reduceMotion
+                                    ? Duration.zero
+                                    : const Duration(milliseconds: 160),
+                                curve: Curves.easeOutCubic,
+                                alignment: Alignment.topRight,
+                                child: AnimatedSwitcher(
+                                  duration: reduceMotion
+                                      ? Duration.zero
+                                      : const Duration(milliseconds: 160),
+                                  child: _fsBarCollapsed
+                                      ? _buildCollapsedFullscreenHandle(
+                                          colorScheme,
+                                          area,
+                                        )
+                                      : _buildFloatingFullscreenBar(
+                                          colorScheme,
+                                          area,
+                                        ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  );
+                },
               ),
+            ),
+            AnimatedSize(
+              duration: reduceMotion
+                  ? Duration.zero
+                  : const Duration(milliseconds: 180),
+              curve: Curves.easeOutCubic,
+              child: _pointerDeniedError.isNotEmpty
+                  ? Padding(
+                      padding: const EdgeInsets.fromLTRB(8, 4, 8, 4),
+                      child: _buildPointerDeniedBanner(colorScheme, textTheme),
+                    )
+                  : const SizedBox.shrink(),
             ),
             AnimatedSize(
               duration: reduceMotion
@@ -864,8 +1370,50 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
     );
   }
 
-  Widget _buildFloatingFullscreenBar(ColorScheme colorScheme) {
+  /// Kéo thanh công cụ nổi, giữ nó nằm trong khung xem (offset tính từ góc trên phải)
+  void _dragFullscreenBar(DragUpdateDetails details, Size area) {
+    final box = _fsBarKey.currentContext?.findRenderObject() as RenderBox?;
+    final size = box != null && box.hasSize ? box.size : const Size(48, 48);
+    final minDx = (-(area.width - size.width - 16)).clamp(-area.width, 0.0);
+    final maxDy = (area.height - size.height - 16).clamp(0.0, area.height);
+    final next = _fsBarOffset + details.delta;
+    setState(() {
+      _fsBarOffset = Offset(
+        next.dx.clamp(minDx, 0.0).toDouble(),
+        next.dy.clamp(0.0, maxDy).toDouble(),
+      );
+    });
+  }
+
+  /// Thanh công cụ đã thu nhỏ: một nút tròn, kéo được, bấm để mở lại
+  Widget _buildCollapsedFullscreenHandle(ColorScheme colorScheme, Size area) {
+    return GestureDetector(
+      key: const ValueKey('fullscreen-bar-collapsed'),
+      onPanUpdate: (d) => _dragFullscreenBar(d, area),
+      child: Tooltip(
+        message: 'Mở thanh công cụ (kéo để di chuyển)',
+        child: Material(
+          color: colorScheme.surfaceContainerHigh.withAlpha(235),
+          shape: CircleBorder(
+            side: BorderSide(color: colorScheme.outlineVariant),
+          ),
+          child: InkWell(
+            key: const Key('fullscreen-bar-handle'),
+            customBorder: const CircleBorder(),
+            onTap: () => setState(() => _fsBarCollapsed = false),
+            child: const Padding(
+              padding: EdgeInsets.all(10),
+              child: Icon(Icons.tune_rounded, size: 22),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFloatingFullscreenBar(ColorScheme colorScheme, Size area) {
     return Container(
+      key: const ValueKey('fullscreen-bar-expanded'),
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
       decoration: BoxDecoration(
         color: colorScheme.surfaceContainerHigh.withAlpha(235),
@@ -875,6 +1423,22 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
+          GestureDetector(
+            key: const Key('fullscreen-bar-drag'),
+            behavior: HitTestBehavior.opaque,
+            onPanUpdate: (d) => _dragFullscreenBar(d, area),
+            child: Tooltip(
+              message: 'Kéo để di chuyển thanh công cụ',
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+                child: Icon(
+                  Icons.drag_indicator_rounded,
+                  size: 20,
+                  color: colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+          ),
           if (_status.screens.length > 1)
             PopupMenuButton<int>(
               key: const Key('fullscreen-select-screen'),
@@ -919,12 +1483,14 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
                 size: 20,
               ),
             ),
-          if (_isRemoteTarget && _status.controlAvailable) ...[
+          if (!_hybridMode && _isRemoteTarget && _status.controlAvailable) ...[
             IconButton(
               key: const Key('fullscreen-toggle-control'),
-              tooltip: _controlActive
-                  ? 'Tắt điều khiển từ xa'
-                  : 'Bật điều khiển chuột & bàn phím',
+              tooltip: _authorizingPointer
+                  ? 'Đang kiểm tra chính sách chuột...'
+                  : (_controlActive
+                        ? 'Tắt điều khiển từ xa'
+                        : 'Bật điều khiển chuột & bàn phím'),
               visualDensity: VisualDensity.compact,
               style: _controlActive
                   ? IconButton.styleFrom(
@@ -932,11 +1498,17 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
                       foregroundColor: colorScheme.onPrimaryContainer,
                     )
                   : null,
-              onPressed: () => _setControlling(!_controlActive),
-              icon: Icon(
-                _controlActive ? Icons.mouse_rounded : Icons.mouse_outlined,
-                size: 20,
-              ),
+              onPressed: _authorizingPointer
+                  ? null
+                  : () => unawaited(_setControlling(!_controlActive)),
+              icon: _authorizingPointer
+                  ? const ThrottledSpinner(size: 18, strokeWidth: 2)
+                  : Icon(
+                      _controlActive
+                          ? Icons.mouse_rounded
+                          : Icons.mouse_outlined,
+                      size: 20,
+                    ),
             ),
             if (_controlActive) ...[
               IconButton(
@@ -970,6 +1542,26 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
                 icon: const Icon(Icons.ads_click_rounded, size: 20),
               ),
               IconButton(
+                key: const Key('fullscreen-toggle-hover'),
+                tooltip: _forwardHover
+                    ? 'Rê chuột: đang bật (con trỏ máy chủ nhảy theo). Bấm để tắt'
+                    : 'Rê chuột: đang tắt (chỉ gửi khi bấm, kéo, cuộn). Bấm để bật',
+                visualDensity: VisualDensity.compact,
+                style: _forwardHover
+                    ? IconButton.styleFrom(
+                        backgroundColor: colorScheme.errorContainer,
+                        foregroundColor: colorScheme.onErrorContainer,
+                      )
+                    : null,
+                onPressed: () => setState(() => _forwardHover = !_forwardHover),
+                icon: Icon(
+                  _forwardHover
+                      ? Icons.near_me_rounded
+                      : Icons.near_me_outlined,
+                  size: 20,
+                ),
+              ),
+              IconButton(
                 key: const Key('fullscreen-toggle-pan-zoom'),
                 tooltip: _touchPanZoomMode
                     ? 'Đang ở chế độ Kéo/Zoom — bấm để quay lại điều khiển'
@@ -988,6 +1580,14 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
             ],
           ],
           IconButton(
+            key: const Key('fullscreen-collapse-bar'),
+            tooltip: 'Thu nhỏ thanh công cụ',
+            visualDensity: VisualDensity.compact,
+            onPressed: () => setState(() => _fsBarCollapsed = true),
+            icon: const Icon(Icons.unfold_less_rounded, size: 20),
+          ),
+          IconButton(
+            key: const Key('fullscreen-exit'),
             tooltip: 'Thu nhỏ',
             visualDensity: VisualDensity.compact,
             onPressed: () => _setZoomed(false),
@@ -998,19 +1598,107 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
     );
   }
 
-  /// Thanh / thẻ điều khiển từ xa tại chỗ (tự chuyển trạng thái có animation)
-  Widget _buildRemoteControlSection(
+  Widget _buildPointerDeniedBanner(
+    ColorScheme colorScheme,
+    TextTheme textTheme,
+  ) {
+    final policyLabel = _pointerDeniedPolicy?.label;
+    return Container(
+      key: const Key('remote-pointer-denied-banner'),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: colorScheme.errorContainer.withAlpha(85),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: colorScheme.error.withAlpha(140)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(Icons.block_rounded, size: 18, color: colorScheme.error),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (policyLabel != null)
+                      Text(
+                        'Chính sách chuột: $policyLabel',
+                        style: textTheme.labelMedium?.copyWith(
+                          color: colorScheme.error,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    Text(
+                      _pointerDeniedError,
+                      style: textTheme.bodySmall?.copyWith(
+                        color: colorScheme.onSurface,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                tooltip: 'Đóng thông báo',
+                visualDensity: VisualDensity.compact,
+                onPressed: () => setState(() {
+                  _pointerDeniedError = '';
+                  _pointerDeniedPolicy = null;
+                }),
+                icon: const Icon(Icons.close_rounded, size: 16),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              FilledButton.tonalIcon(
+                key: const Key('remote-switch-to-hybrid-btn'),
+                onPressed: () {
+                  if (_zoomed) _setZoomed(false);
+                  _switchToHybridMode();
+                },
+                style: FilledButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                ),
+                icon: const Icon(Icons.account_tree_rounded, size: 16),
+                label: const Text('Dùng chế độ không chiếm chuột'),
+              ),
+              OutlinedButton.icon(
+                key: const Key('remote-open-settings-btn'),
+                onPressed: _openSettings,
+                style: OutlinedButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                ),
+                icon: const Icon(Icons.settings_outlined, size: 16),
+                label: const Text('Mở Cài đặt'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Trạng thái điều khiển từ xa dưới banner (tự chuyển trạng thái có animation)
+  Widget _buildRemoteControlStatus(
     ColorScheme colorScheme,
     TextTheme textTheme,
   ) {
     final reduceMotion = reduceMotionOf(context);
-    final duration =
-        reduceMotion ? Duration.zero : const Duration(milliseconds: 200);
+    final duration = reduceMotion
+        ? Duration.zero
+        : const Duration(milliseconds: 200);
 
     Widget child;
     if (!_isRemoteTarget) {
       child = Container(
         key: const ValueKey('remote-local-notice'),
+        margin: const EdgeInsets.only(top: 8),
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
         decoration: BoxDecoration(
           color: colorScheme.surfaceContainerHigh,
@@ -1039,110 +1727,64 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
         ),
       );
     } else if (_status.controlAvailable) {
-      child = Container(
-        key: const ValueKey('remote-control-ready'),
-        padding: const EdgeInsets.all(12),
-        decoration: BoxDecoration(
-          color: _controlActive
-              ? colorScheme.primaryContainer.withAlpha(65)
-              : colorScheme.surfaceContainerHigh,
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(
-            color: _controlActive
-                ? colorScheme.primary.withAlpha(150)
-                : colorScheme.outlineVariant,
-          ),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                if (_controlActive)
-                  FilledButton.icon(
-                    key: const Key('remote-control-toggle-btn'),
-                    onPressed: () => _setControlling(false),
-                    icon: const Icon(Icons.mouse_rounded, size: 18),
-                    label: const Text('Đang điều khiển (Bấm để tắt)'),
-                  )
-                else
-                  FilledButton.tonalIcon(
-                    key: const Key('remote-control-toggle-btn'),
-                    onPressed: () => _setControlling(true),
-                    icon: const Icon(Icons.mouse_outlined, size: 18),
-                    label: const Text('Điều khiển chuột & bàn phím'),
-                  ),
-                if (_controlActive) ...[
-                  OutlinedButton.icon(
-                    key: const Key('remote-keyboard-toggle-btn'),
-                    onPressed: () =>
-                        setState(() => _showKeyboardBar = !_showKeyboardBar),
-                    icon: const Icon(Icons.keyboard_rounded, size: 18),
-                    label: Text(_showKeyboardBar ? 'Ẩn bàn phím' : 'Bàn phím'),
-                  ),
-                  FilterChip(
-                    key: const Key('remote-right-click-chip'),
-                    selected: _rightClickNextTap,
-                    label: const Text('Chuột phải'),
-                    avatar: const Icon(Icons.ads_click_rounded, size: 16),
-                    onSelected: (v) => setState(() => _rightClickNextTap = v),
-                  ),
-                ],
-              ],
-            ),
-            if (_controlActive) ...[
-              const SizedBox(height: 8),
-              Row(
+      final hasContent = _controlActive || _pointerDeniedError.isNotEmpty;
+      child = hasContent
+          ? Container(
+              key: const ValueKey('remote-control-ready'),
+              margin: const EdgeInsets.only(top: 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Container(
-                    width: 8,
-                    height: 8,
-                    decoration: BoxDecoration(
-                      color: context.status.success,
-                      shape: BoxShape.circle,
+                  if (_controlActive)
+                    Row(
+                      children: [
+                        Container(
+                          width: 8,
+                          height: 8,
+                          decoration: BoxDecoration(
+                            color: context.status.success,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            _surfaceFocused
+                                ? 'Chuột và bàn phím đang gửi trực tiếp tới ${_viewingBridge ? _bridgeDisplayName : "máy chủ từ xa"}.'
+                                : 'Bấm vào khung màn hình để gửi phím trực tiếp, hoặc dùng nút Bàn phím.',
+                            style: textTheme.bodySmall?.copyWith(
+                              color: colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      _surfaceFocused
-                          ? 'Chuột và bàn phím đang gửi trực tiếp tới ${_viewingBridge ? _bridgeDisplayName : "máy chủ từ xa"}.'
-                          : 'Bấm vào khung màn hình để gửi phím trực tiếp, hoặc dùng thanh Bàn phím.',
-                      style: textTheme.bodySmall?.copyWith(
-                        color: colorScheme.onSurfaceVariant,
-                      ),
-                    ),
+                  AnimatedSize(
+                    duration: duration,
+                    curve: Curves.easeOutCubic,
+                    child: _pointerDeniedError.isNotEmpty
+                        ? Padding(
+                            padding: const EdgeInsets.only(top: 8),
+                            child: _buildPointerDeniedBanner(
+                              colorScheme,
+                              textTheme,
+                            ),
+                          )
+                        : const SizedBox.shrink(),
                   ),
                 ],
               ),
-            ],
-            AnimatedSize(
-              duration: duration,
-              curve: Curves.easeOutCubic,
-              child: _controlActive && _showKeyboardBar
-                  ? Padding(
-                      padding: const EdgeInsets.only(top: 10),
-                      child: RemoteKeyboardBar(
-                        onInput: _sendInput,
-                        onClose: () => setState(() => _showKeyboardBar = false),
-                      ),
-                    )
-                  : const SizedBox.shrink(),
-            ),
-          ],
-        ),
-      );
+            )
+          : const SizedBox.shrink(key: ValueKey('remote-control-idle'));
     } else {
       final reason = _enableControlError.isNotEmpty
           ? _enableControlError
           : (_status.controlError.isNotEmpty
-              ? _status.controlError
-              : 'Máy chủ chưa bật quyền điều khiển chuột và bàn phím từ xa.');
+                ? _status.controlError
+                : 'Máy chủ chưa bật quyền điều khiển chuột và bàn phím từ xa.');
       child = Container(
         key: const ValueKey('remote-control-permission'),
+        margin: const EdgeInsets.only(top: 8),
         padding: const EdgeInsets.all(12),
         decoration: BoxDecoration(
           color: colorScheme.surfaceContainerHigh,
@@ -1202,10 +1844,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
     return AnimatedSize(
       duration: duration,
       curve: Curves.easeOutCubic,
-      child: AnimatedSwitcher(
-        duration: duration,
-        child: child,
-      ),
+      child: AnimatedSwitcher(duration: duration, child: child),
     );
   }
 
@@ -1260,15 +1899,63 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
     );
   }
 
-  Widget _buildPanel(
+  /// Khung live chiếm toàn bộ phần còn lại dưới banner; thanh bàn phím ngay dưới khung
+  Widget _buildLiveArea(ColorScheme colorScheme, TextTheme textTheme) {
+    final duration = reduceMotionOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 180);
+    return Padding(
+      key: const Key('screen-live-area'),
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+      child: Column(
+        children: [
+          Expanded(
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(12),
+              child: ColoredBox(
+                color: colorScheme.scrim,
+                child: Stack(
+                  children: [
+                    Positioned.fill(child: _buildSurface(fill: true)),
+                    Positioned(
+                      top: 8,
+                      right: 8,
+                      child: IgnorePointer(
+                        child: ScreenFpsBadge(controller: _canvasController),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          AnimatedSize(
+            duration: duration,
+            curve: Curves.easeOutCubic,
+            child: _controlActive && _showKeyboardBar
+                ? Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: RemoteKeyboardBar(
+                      onInput: _sendInput,
+                      onClose: () => setState(() => _showKeyboardBar = false),
+                    ),
+                  )
+                : const SizedBox.shrink(),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Nội dung khi chưa phát trực tiếp: chờ, lỗi, chưa bật, cửa sổ đã đóng
+  Widget _buildStateList(
     ColorScheme colorScheme,
     TextTheme textTheme,
-    String url,
     IconData icon,
     String message,
   ) {
-    final list = ListView(
-      padding: EdgeInsets.fromLTRB(16, _hasBridgePeer ? 8 : 16, 16, 16),
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
       children: [
         if (_loadingTarget) ...[
           const SizedBox(height: 24),
@@ -1282,18 +1969,8 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
             ),
           ),
         ] else ...[
-          if (_live) ...[
-            _buildMonitorSelector(colorScheme, textTheme),
-            const SizedBox(height: 12),
-            _buildSurface(fill: false),
-            const SizedBox(height: 12),
-            _buildRemoteControlSection(colorScheme, textTheme),
-            const SizedBox(height: 12),
-            FilledButton.icon(
-              onPressed: () => _setZoomed(true),
-              icon: const Icon(Icons.fullscreen_rounded),
-              label: const Text('Phóng to'),
-            ),
+          if (!_live && !_status.starting && _status.isWindowSource) ...[
+            _buildWindowEnded(colorScheme, textTheme),
             const SizedBox(height: 12),
           ],
           if (!_live && _status.starting && _targetError.isEmpty) ...[
@@ -1347,38 +2024,18 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
                         : const Icon(Icons.cancel_outlined, size: 18),
                     label: Text(_stoppingScreen ? 'Đang hủy chờ…' : 'Hủy chờ'),
                   ),
-                  FilledButton.tonalIcon(
-                    key: const Key('screen-reopen-select-btn'),
-                    onPressed: (_stoppingScreen || _switchingScreen)
-                        ? null
-                        : _reselectScreens,
-                    icon: _switchingScreen
-                        ? const ThrottledSpinner(size: 16, strokeWidth: 2)
-                        : const Icon(Icons.desktop_windows_rounded, size: 18),
-                    label: Text(
-                      _switchingScreen
-                          ? 'Đang mở chọn màn hình…'
-                          : 'Chọn lại màn hình',
-                    ),
-                  ),
                 ],
               ),
             ),
           ] else if (!_live) ...[
             const SizedBox(height: 14),
             Center(
-              child: FilledButton.icon(
-                key: const Key('screen-start-btn'),
-                onPressed: (_stoppingScreen || _switchingScreen)
-                    ? null
-                    : _reselectScreens,
-                icon: _switchingScreen
-                    ? const ThrottledSpinner(size: 16, strokeWidth: 2)
-                    : const Icon(Icons.desktop_windows_rounded, size: 18),
-                label: Text(
-                  _switchingScreen
-                      ? 'Đang mở chọn màn hình trên máy chủ…'
-                      : 'Bắt đầu chia sẻ / Chọn màn hình',
+              child: Text(
+                key: const Key('screen-start-hint'),
+                'Chọn một cửa sổ để quay riêng. Để quay toàn màn hình, dùng menu trên máy chủ.',
+                textAlign: TextAlign.center,
+                style: textTheme.bodyMedium?.copyWith(
+                  color: colorScheme.onSurfaceVariant,
                 ),
               ),
             ),
@@ -1391,42 +2048,56 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
               style: textTheme.bodySmall?.copyWith(color: colorScheme.error),
             ),
           ],
-          if (_live && url.isNotEmpty) ...[
-            const SizedBox(height: 16),
-            SelectableText(
-              url,
-              textAlign: TextAlign.center,
-              style: textTheme.bodySmall?.copyWith(
-                fontFamily: 'monospace',
-                color: colorScheme.onSurfaceVariant,
-              ),
-            ),
-            const SizedBox(height: 12),
-            OutlinedButton.icon(
-              onPressed: () => _openViewer(url),
-              icon: const Icon(Icons.open_in_new_rounded),
-              label: const Text('Mở trang xem trong trình duyệt'),
-            ),
-            const SizedBox(height: 8),
-            OutlinedButton.icon(
-              onPressed: () => _copyUrl(url),
-              icon: const Icon(Icons.copy_rounded),
-              label: const Text('Sao chép địa chỉ xem'),
-            ),
-          ],
         ],
       ],
     );
-    if (!_hasBridgePeer) return list;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-          child: _buildMachineSwitcher(colorScheme, textTheme),
-        ),
-        Expanded(child: list),
-      ],
+  }
+
+  Widget _buildPanel(
+    ColorScheme colorScheme,
+    TextTheme textTheme,
+    String url,
+    IconData icon,
+    String message,
+  ) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        // Vùng nút (banner + bảng Hybrid) tối đa 60% chiều cao, cuộn được; phần còn lại là khung live
+        final maxTop = constraints.maxHeight.isFinite
+            ? constraints.maxHeight * 0.6
+            : 420.0;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: maxTop),
+              child: SingleChildScrollView(
+                key: const Key('screen-toolbar-scroll'),
+                padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (_hasBridgePeer) ...[
+                      _buildMachineSwitcher(colorScheme, textTheme),
+                      const SizedBox(height: 8),
+                    ],
+                    if (!_loadingTarget) ...[
+                      _buildBanner(colorScheme, textTheme),
+                      _buildBannerStatus(colorScheme, textTheme),
+                      _buildHybridPanel(colorScheme, textTheme),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            Expanded(
+              child: !_loadingTarget && _targetError.isEmpty && _live
+                  ? _buildLiveArea(colorScheme, textTheme)
+                  : _buildStateList(colorScheme, textTheme, icon, message),
+            ),
+          ],
+        );
+      },
     );
   }
 }

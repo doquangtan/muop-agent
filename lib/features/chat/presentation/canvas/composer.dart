@@ -17,51 +17,148 @@ class _ComposerPasteAction extends Action<PasteTextIntent> {
   }
 }
 
+/// Phân loại lý do khóa khung chat và thao tác hội thoại.
+enum _ChatLockKind {
+  /// Đang tải hội thoại, đồng bộ tin mới, xác nhận tin đầu hoặc tải thêm lịch sử cũ.
+  syncLoading,
+
+  /// Mất kết nối hoặc lỗi đồng bộ / tải chi tiết (tắt spinner, cho phép "Thử lại").
+  syncError,
+
+  /// Máy phụ (bridge peer) mất kết nối.
+  peerBlocked,
+
+  /// Lịch tự gửi lại (retry) hoặc tin hẹn giờ đang đếm ngược.
+  countdown,
+}
+
+class _ChatLock {
+  const _ChatLock({
+    required this.kind,
+    required this.reason,
+    this.canRetry = false,
+  });
+
+  final _ChatLockKind kind;
+  final String reason;
+  final bool canRetry;
+}
+
 extension _CanvasExtComposer on _ChatCanvasViewState {
-  /// Lý do khóa khung chat: peer mất kết nối, lịch gửi lại (retry) đang đếm ngược,
+  static bool _isLoadingSyncReason(String reason) {
+    final lower = reason.trim().toLowerCase();
+    return lower.startsWith('đang ');
+  }
+
+  /// Khóa đồng bộ/tải dữ liệu: chặn MỌI thao tác làm thay đổi hội thoại (kể cả dừng, lịch,
+  /// retry, quyền, câu hỏi, duyệt plan và menu đã mở), nhưng vẫn cho đọc, cuộn, đổi chat,
+  /// thoát và bấm "Thử lại" đồng bộ.
+  _ChatLock? _syncInteractionLock() {
+    final sync = widget.syncBlockedReason?.trim();
+    if (sync != null && sync.isNotEmpty) {
+      final loading = _isLoadingSyncReason(sync);
+      return _ChatLock(
+        kind: loading ? _ChatLockKind.syncLoading : _ChatLockKind.syncError,
+        reason: sync,
+        canRetry: !loading && widget.onRetrySync != null,
+      );
+    }
+    if (!widget.isNewConversationMode && widget.isDetailLoading) {
+      return const _ChatLock(
+        kind: _ChatLockKind.syncLoading,
+        reason: 'Đang tải hội thoại…',
+      );
+    }
+    if (!widget.isNewConversationMode && widget.detailFailed) {
+      return _ChatLock(
+        kind: _ChatLockKind.syncError,
+        reason: 'Không tải được hội thoại.',
+        canRetry: widget.onRetrySync != null,
+      );
+    }
+    if (_isLoadingMoreTurns) {
+      return const _ChatLock(
+        kind: _ChatLockKind.syncLoading,
+        reason: 'Đang tải lịch sử cũ…',
+      );
+    }
+    return null;
+  }
+
+  bool get _isSyncLocked => _syncInteractionLock() != null;
+
+  /// Lý do khóa khung chat: đồng bộ/tải, peer mất kết nối, lịch gửi lại (retry) đang đếm ngược,
   /// hoặc conversation đang có tin hẹn giờ chờ gửi. Null nếu được nhắn bình thường.
   /// Hủy (hoặc gửi ngay, hoặc tin đã gửi) thì khung mở lại.
-  String? _composerBlockReason() {
-    final peer = widget.blockedReason;
-    if (peer != null) return peer;
+  _ChatLock? _composerLock() {
+    final syncLock = _syncInteractionLock();
+    if (syncLock != null) return syncLock;
+    final peer = widget.blockedReason?.trim();
+    if (peer != null && peer.isNotEmpty) {
+      return _ChatLock(kind: _ChatLockKind.peerBlocked, reason: peer);
+    }
     final sid = widget.session?.id;
     if (sid == null || sid.isEmpty) return null;
     final retry = widget.pendingRetry;
     if (retry != null && retry.conversationId == sid) {
-      if (retry.sending) return 'Đang gửi lại tin nhắn, vui lòng chờ.';
-      return 'Đang chờ tự gửi lại lúc ${formatScheduleTime(retry.retryAt)}. '
-          'Hủy hoặc gửi ngay để nhắn tiếp.';
+      final reason = retry.sending
+          ? 'Đang gửi lại tin nhắn, vui lòng chờ.'
+          : 'Đang chờ tự gửi lại lúc ${formatScheduleTime(retry.retryAt)}. '
+                'Hủy hoặc gửi ngay để nhắn tiếp.';
+      return _ChatLock(kind: _ChatLockKind.countdown, reason: reason);
     }
     final pending = widget.pendingSchedules
         .where((s) => s.conversationId == sid)
         .toList();
     if (pending.isEmpty) return null;
     final first = pending.reduce((a, b) => a.runAt.isBefore(b.runAt) ? a : b);
-    return 'Đang hẹn giờ gửi lúc ${formatScheduleTime(first.runAt)}. '
-        'Hủy hẹn giờ để nhắn tiếp.';
+    return _ChatLock(
+      kind: _ChatLockKind.countdown,
+      reason:
+          'Đang hẹn giờ gửi lúc ${formatScheduleTime(first.runAt)}. '
+          'Hủy hẹn giờ để nhắn tiếp.',
+    );
   }
 
-  /// Khung chat đang bị khóa vì đếm ngược (không phải peer mất kết nối)
-  bool get _composerLockedByCountdown =>
-      widget.blockedReason == null && _composerBlockReason() != null;
+  String? _composerBlockReason() => _composerLock()?.reason;
+
+  bool get _isComposerLocked => _composerLock() != null;
+
+  /// Khóa một khu vực tương tác trong luồng chat (thẻ quyền, kế hoạch, câu hỏi, lịch...)
+  /// mà vẫn cho phép cử chỉ cuộn đi qua nhờ [IgnorePointer]. Chặn cả focus/phím tắt.
+  Widget _lockInteractiveArea({required bool locked, required Widget child}) {
+    if (!locked) return child;
+    return IgnorePointer(
+      ignoring: true,
+      child: Focus(
+        canRequestFocus: false,
+        descendantsAreFocusable: false,
+        descendantsAreTraversable: false,
+        child: Opacity(opacity: 0.55, child: child),
+      ),
+    );
+  }
 
   void _handleSend() {
     final text = _promptController.text.trim();
     final images = _pendingImages;
     final blocked = _composerBlockReason();
     if (blocked != null) {
-      // Khung chat bị khóa: giữ nguyên nội dung đang soạn, chỉ báo lý do
+      // Khung chat bị khóa: giữ nguyên nội dung và ảnh đang soạn, chỉ báo lý do
       _showComposerNotice(blocked);
       return;
     }
     if ((text.isEmpty && images.isEmpty) || widget.isSending) return;
+    final actionToken = _conversationActionToken;
     _promptController.clear();
     _applyState(() {
       _pendingImages = const [];
     });
     widget.onSendMessage(text, images);
     Future.delayed(const Duration(milliseconds: 100), () {
-      _scrollToBottom(animated: true);
+      if (mounted && actionToken == _conversationActionToken) {
+        _scrollToBottom(animated: true);
+      }
     });
   }
 
@@ -81,6 +178,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
 
   /// Mở bảng chọn giờ. 0 giây thì gửi ngay như nút gửi thường; có giờ thì đặt lịch và xóa ô nhập.
   Future<void> _openScheduleSheet() async {
+    final actionToken = _conversationActionToken;
     final text = _promptController.text.trim();
     final reason = _scheduleBlockReason(text);
     if (reason != null) {
@@ -88,16 +186,30 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
       return;
     }
     final seconds = await showScheduleSendSheet(context: context);
-    if (!mounted || seconds == null) return;
+    if (!mounted ||
+        seconds == null ||
+        actionToken != _conversationActionToken) {
+      return;
+    }
+    // Kiểm tra lại ngay trước khi gửi lệnh sau khi đóng hộp chọn giờ
     if (seconds == 0) {
+      if (_isComposerLocked) {
+        _showComposerNotice(_composerBlockReason()!);
+        return;
+      }
       _handleSend();
+      return;
+    }
+    final recheckReason = _scheduleBlockReason(text);
+    if (recheckReason != null) {
+      _showComposerNotice(recheckReason);
       return;
     }
     final schedule = widget.onScheduleSend;
     if (schedule == null) return;
     // Giữ nguyên nội dung cho tới khi máy chủ xác nhận; trong lúc chờ thanh ghim hiện "đang đặt lịch"
     final result = await schedule(text, seconds);
-    if (!mounted) return;
+    if (!mounted || actionToken != _conversationActionToken) return;
     if (result.ok) {
       // Chỉ xóa nếu người dùng chưa gõ thêm gì trong lúc chờ
       if (_promptController.text.trim() == text) _promptController.clear();
@@ -107,11 +219,13 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
   }
 
   Future<void> _cancelSchedule(ScheduledSend schedule) async {
+    if (_isSyncLocked) return;
     final cancel = widget.onCancelSchedule;
     if (cancel == null) return;
+    final actionToken = _conversationActionToken;
     final ok = await cancel(schedule.id);
-    // Hủy xong mới trả nội dung lại ô nhập (nếu đang trống). Lỗi do dashboard báo.
-    if (!mounted || !ok) return;
+    // Hủy xong mới trả nội dung lại ô nhập (nếu đang trống và chưa đổi conversation). Lỗi do dashboard báo.
+    if (!mounted || !ok || actionToken != _conversationActionToken) return;
     if (_promptController.text.trim().isEmpty) {
       _promptController.text = schedule.prompt;
     }
@@ -124,6 +238,9 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
 
   /// Chọn ảnh từ máy (desktop: hộp thoại file; iOS: Thư viện Ảnh; Android: trình chọn file/ảnh của hệ thống)
   Future<void> _pickComposerImages() async {
+    if (widget.isSending || _isComposerLocked) return;
+    final actionToken = _conversationActionToken;
+    final startDraftKey = _draftKey(widget);
     final remaining = _kMaxComposerImages - _pendingImages.length;
     if (remaining <= 0) {
       _showComposerNotice('Tối đa $_kMaxComposerImages ảnh cho mỗi tin nhắn');
@@ -142,7 +259,13 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
       if (mounted) _showComposerNotice('Không mở được hộp thoại chọn ảnh: $e');
       return;
     }
-    if (!mounted || files.isEmpty) return;
+    if (!mounted ||
+        files.isEmpty ||
+        actionToken != _conversationActionToken ||
+        _draftKey(widget) != startDraftKey ||
+        _isComposerLocked) {
+      return;
+    }
 
     final picked = <ChatImageAttachment>[];
     String? problem;
@@ -170,7 +293,12 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
         ChatImageAttachment(name: file.name, mimeType: mime, bytes: bytes),
       );
     }
-    if (!mounted) return;
+    if (!mounted ||
+        actionToken != _conversationActionToken ||
+        _draftKey(widget) != startDraftKey ||
+        _isComposerLocked) {
+      return;
+    }
     if (picked.isNotEmpty) {
       _applyState(() => _pendingImages = [..._pendingImages, ...picked]);
     }
@@ -232,32 +360,36 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                     ),
                   ),
                 ),
-                Positioned(
-                  top: -6,
-                  right: -6,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTap: () => _applyState(() {
-                      _pendingImages = [..._pendingImages]..removeAt(index);
-                    }),
-                    child: Container(
-                      padding: const EdgeInsets.all(3),
-                      decoration: BoxDecoration(
-                        color: colorScheme.surface,
-                        shape: BoxShape.circle,
-                        border: Border.all(
-                          color: colorScheme.outlineVariant,
-                          width: 0.8,
+                if (!_isComposerLocked)
+                  Positioned(
+                    top: -6,
+                    right: -6,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () {
+                        if (_isComposerLocked) return;
+                        _applyState(() {
+                          _pendingImages = [..._pendingImages]..removeAt(index);
+                        });
+                      },
+                      child: Container(
+                        padding: const EdgeInsets.all(3),
+                        decoration: BoxDecoration(
+                          color: colorScheme.surface,
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: colorScheme.outlineVariant,
+                            width: 0.8,
+                          ),
                         ),
-                      ),
-                      child: Icon(
-                        Icons.close_rounded,
-                        size: 13,
-                        color: colorScheme.onSurface,
+                        child: Icon(
+                          Icons.close_rounded,
+                          size: 13,
+                          color: colorScheme.onSurface,
+                        ),
                       ),
                     ),
                   ),
-                ),
               ],
             );
           },
@@ -269,6 +401,18 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
   KeyEventResult _handleComposerKeyEvent(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
     final key = event.logicalKey;
+    final isPasteShortcut =
+        (key == LogicalKeyboardKey.keyV &&
+            (HardwareKeyboard.instance.isControlPressed ||
+                HardwareKeyboard.instance.isMetaPressed)) ||
+        (key == LogicalKeyboardKey.insert &&
+            HardwareKeyboard.instance.isShiftPressed);
+    if (_isComposerLocked &&
+        (key == LogicalKeyboardKey.enter ||
+            key == LogicalKeyboardKey.numpadEnter ||
+            isPasteShortcut)) {
+      return KeyEventResult.handled;
+    }
     if (key != LogicalKeyboardKey.enter &&
         key != LogicalKeyboardKey.numpadEnter) {
       return KeyEventResult.ignored;
@@ -284,20 +428,34 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
   /// Ctrl+V / Cmd+V (và menu dán trên mobile). Clipboard có ảnh (ảnh copy hoặc
   /// ảnh chụp màn hình) thì đính kèm ảnh; không có thì dán text vào vị trí con trỏ.
   Future<void> _handleComposerPaste() async {
-    if (_composerBlockReason() != null) return;
+    if (_isComposerLocked) return;
+    final actionToken = _conversationActionToken;
+    final startDraftKey = _draftKey(widget);
     ChatImageAttachment? image;
     try {
       image = await clipboardImageReader();
     } catch (_) {
       image = null;
     }
-    if (!mounted) return;
+    if (!mounted ||
+        _isComposerLocked ||
+        actionToken != _conversationActionToken ||
+        _draftKey(widget) != startDraftKey) {
+      return;
+    }
     if (image != null) {
       _attachPastedImage(image);
       return;
     }
     final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
-    if (!mounted || text == null || text.isEmpty) return;
+    if (!mounted ||
+        text == null ||
+        text.isEmpty ||
+        _isComposerLocked ||
+        actionToken != _conversationActionToken ||
+        _draftKey(widget) != startDraftKey) {
+      return;
+    }
     _insertTextAtSelection(text);
   }
 
@@ -344,7 +502,140 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     );
   }
 
-  /// [3] KHUNG NHẬP CHAT GỌN KIỂU TELEGRAM LIQUID GLASS — Toàn bộ icon nằm trong TextField
+  Widget _buildSendButton(ColorScheme colorScheme, bool isTurnRunning) {
+    // Đang chạy: giữ nút gửi (gửi chèn) kèm vòng quay trắng rõ nét bên trong nút
+    return SizedBox(
+      width: 32,
+      height: 32,
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          IconButton.filled(
+            key: const Key('composer-send-button'),
+            tooltip: isTurnRunning
+                ? 'Gửi chèn vào lượt đang chạy (Enter)'
+                : 'Gửi tin nhắn (Enter)',
+            onPressed: _composerBlockReason() != null ? null : _handleSend,
+            style: IconButton.styleFrom(
+              backgroundColor: colorScheme.primary,
+              foregroundColor: colorScheme.onPrimary,
+              minimumSize: const Size(32, 32),
+              maximumSize: const Size(32, 32),
+              shape: const CircleBorder(),
+              padding: EdgeInsets.zero,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            icon: Icon(
+              Icons.arrow_upward_rounded,
+              size: isTurnRunning ? 15 : 17,
+            ),
+          ),
+          if (isTurnRunning)
+            IgnorePointer(
+              child: ThrottledSpinner(
+                key: const Key('composer-send-spinner'),
+                size: 28,
+                strokeWidth: 2,
+                color: colorScheme.onPrimary,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAttachButton(ColorScheme colorScheme, {double size = 32}) {
+    return _compactFieldIconButton(
+      tooltip: _pendingImages.isEmpty
+          ? 'Đính kèm ảnh'
+          : 'Đính kèm ảnh (${_pendingImages.length})',
+      onPressed: widget.isSending || _composerBlockReason() != null
+          ? null
+          : _pickComposerImages,
+      icon: Badge(
+        isLabelVisible: _pendingImages.isNotEmpty,
+        label: Text('${_pendingImages.length}'),
+        child: Icon(
+          Icons.attach_file_rounded,
+          size: 18,
+          color: _pendingImages.isNotEmpty
+              ? colorScheme.primary
+              : colorScheme.onSurfaceVariant,
+        ),
+      ),
+      size: size,
+    );
+  }
+
+  Widget _buildScheduleButton(ColorScheme colorScheme, {double size = 32}) {
+    return _compactFieldIconButton(
+      tooltip: 'Hẹn giờ gửi',
+      onPressed: _composerBlockReason() != null ? null : _openScheduleSheet,
+      icon: Icon(
+        Icons.schedule_send_rounded,
+        size: 18,
+        color: colorScheme.onSurfaceVariant,
+      ),
+      size: size,
+    );
+  }
+
+  List<Widget> _buildLeadingControls(
+    BuildContext context,
+    ColorScheme colorScheme, {
+    required bool isMobile,
+    required bool compactControls,
+    required bool composerLocked,
+    required bool isTurnRunning,
+    required String activeProjectName,
+  }) {
+    return [
+      // Nút Slash commands & Skills
+      _compactFieldIconButton(
+        tooltip: 'Lệnh / & Kỹ năng',
+        onPressed: _composerBlockReason() != null
+            ? null
+            : () => _showSlashCommandsPicker(context),
+        icon: Icon(
+          Icons.terminal_rounded,
+          size: 18,
+          color: colorScheme.onSurfaceVariant,
+        ),
+        size: isMobile ? 30 : 32,
+      ),
+      // Quyền dùng tool (hỏi / toàn quyền) của provider đang chọn, ngay trong khung chat
+      if (permissionProviderOf(widget.selectedModel) case final provider?)
+        // Đổi quyền dùng tool không làm giữa lượt (đổi cấu hình sẽ dựng lại tiến trình)
+        _lockInteractiveArea(
+          locked: composerLocked || isTurnRunning,
+          child: PermissionModeChip(
+            serverAddress: widget.serverBaseUrl,
+            provider: provider,
+            repository: AppDependencies.permissionMode,
+          ),
+        ),
+      if (widget.session != null && widget.session!.id.isNotEmpty)
+        _lockInteractiveArea(
+          locked: composerLocked || isTurnRunning,
+          child: PmModeChip(
+            serverAddress: widget.serverBaseUrl,
+            conversationId: widget.session!.id,
+          ),
+        ),
+      // Màn hẹp / chia đôi: menu gọn project/agent; màn rộng: hai pill đầy đủ
+      if (compactControls)
+        _buildCompactContextMenuButton(context, colorScheme, activeProjectName)
+      else ...[
+        _buildProjectSelectorPill(context, colorScheme, activeProjectName),
+        const SizedBox(width: 4),
+        _buildAgentSelectorPill(context, colorScheme),
+      ],
+    ];
+  }
+
+  /// [3] KHUNG NHẬP CHAT GỌN KIỂU TELEGRAM LIQUID GLASS — Toàn bộ icon nằm trong TextField.
+  /// Trên màn mobile / hẹp: đưa toàn bộ nút điều khiển lên hàng trên bên trong khung text field;
+  /// hàng dưới chỉ giữ ô nhập, nút đính kèm và nút gửi.
   Widget _buildAntigravityComposer(
     BuildContext context,
     bool isMobile,
@@ -353,73 +644,74 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final reduceMotion = reduceMotionOf(context);
+    final highContrast = MediaQuery.highContrastOf(context);
+    final lock = _composerLock();
+    final animDuration = reduceMotion
+        ? Duration.zero
+        : const Duration(milliseconds: 220);
     final activeProjectName =
         widget.selectedProject?.name ??
         widget.session?.projectName ??
         'Chưa chọn project';
 
+    final unfocusedBorderColor = highContrast
+        ? colorScheme.outline
+        : colorScheme.onSurface.withValues(alpha: isDark ? 0.12 : 0.08);
+    final focusedBorderColor = highContrast
+        ? colorScheme.primary
+        : colorScheme.primary.withValues(alpha: 0.55);
+    final fieldFillColor = highContrast
+        ? colorScheme.surfaceContainerHigh
+        : colorScheme.onSurface.withValues(alpha: isDark ? 0.06 : 0.045);
     final fieldBorder = OutlineInputBorder(
       borderRadius: BorderRadius.circular(22),
       borderSide: BorderSide(
-        color: colorScheme.onSurface.withValues(alpha: isDark ? 0.12 : 0.08),
-        width: 0.7,
+        color: unfocusedBorderColor,
+        width: highContrast ? 1.1 : 0.7,
       ),
     );
     final focusedBorder = OutlineInputBorder(
       borderRadius: BorderRadius.circular(22),
       borderSide: BorderSide(
-        color: colorScheme.primary.withValues(alpha: 0.55),
-        width: 1.0,
+        color: focusedBorderColor,
+        width: highContrast ? 1.5 : 1.0,
       ),
+    );
+
+    final Widget lockBannerSwitcher = AnimatedSwitcher(
+      duration: animDuration,
+      switchInCurve: Curves.easeOutCubic,
+      switchOutCurve: Curves.easeInCubic,
+      transitionBuilder: (child, anim) =>
+          reduceMotion ? child : FadeTransition(opacity: anim, child: child),
+      child: lock == null
+          ? const SizedBox.shrink(key: ValueKey('unlocked'))
+          : _buildComposerLockBanner(
+              context,
+              lock: lock,
+              colorScheme: colorScheme,
+              textTheme: textTheme,
+              isDark: isDark,
+              highContrast: highContrast,
+            ),
     );
 
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // Banner khóa khung chat xuất hiện/biến mất có animation, không giật
-        AnimatedSize(
-          duration: const Duration(milliseconds: 240),
-          curve: Curves.easeOutCubic,
-          alignment: Alignment.topCenter,
-          child: AnimatedSwitcher(
-            duration: const Duration(milliseconds: 240),
-            transitionBuilder: (child, anim) =>
-                FadeTransition(opacity: anim, child: child),
-            child: switch (_composerBlockReason()) {
-              final reason? => Padding(
-                key: ValueKey('lock-$reason'),
-                padding: const EdgeInsets.fromLTRB(10, 4, 10, 4),
-                child: Row(
-                  children: [
-                    Icon(
-                      _composerLockedByCountdown
-                          ? Icons.schedule_send_rounded
-                          : Icons.cloud_off_rounded,
-                      size: 16,
-                      color: _composerLockedByCountdown
-                          ? colorScheme.primary
-                          : colorScheme.error,
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        reason,
-                        key: const Key('composer-blocked'),
-                        style: textTheme.bodySmall?.copyWith(
-                          color: _composerLockedByCountdown
-                              ? colorScheme.onSurfaceVariant
-                              : colorScheme.error,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              null => const SizedBox.shrink(key: ValueKey('unlocked')),
-            },
+        // Banner khóa khung chat xuất hiện/biến mất tại chỗ có animation (tôn trọng reduceMotion & tương phản cao).
+        // Khi reduceMotion bật, bỏ AnimatedSize để tránh RenderAnimatedSize tự đánh dấu layout với Duration.zero.
+        if (reduceMotion)
+          lockBannerSwitcher
+        else
+          AnimatedSize(
+            duration: animDuration,
+            curve: Curves.easeOutCubic,
+            alignment: Alignment.topCenter,
+            child: lockBannerSwitcher,
           ),
-        ),
         if (_pendingImages.isNotEmpty)
           Padding(
             padding: const EdgeInsets.only(bottom: 6),
@@ -450,14 +742,141 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                   final peerLabel = widget.peerHost.trim().isEmpty
                       ? 'máy phụ'
                       : widget.peerHost.trim();
+                  final hintText = continuingViaBridge
+                      ? 'Tiếp tục với model trên $peerLabel...'
+                      : isTurnRunning
+                      ? 'Nhắn thêm để chèn vào lượt đang chạy…'
+                      : compactControls
+                      ? 'Nhắn cho $activeProjectName...'
+                      : 'Ask anything in $activeProjectName, or type / for workflows...';
+                  final hintStyle = textTheme.bodyMedium?.copyWith(
+                    fontSize: 13.5,
+                    color: colorScheme.onSurfaceVariant.withAlpha(155),
+                  );
+                  final leadingControls = _buildLeadingControls(
+                    context,
+                    colorScheme,
+                    isMobile: isMobile,
+                    compactControls: compactControls,
+                    composerLocked: composerLocked,
+                    isTurnRunning: isTurnRunning,
+                    activeProjectName: activeProjectName,
+                  );
+
+                  if (compactControls) {
+                    return ListenableBuilder(
+                      listenable: _inputFocusNode,
+                      builder: (context, child) {
+                        final hasFocus = _inputFocusNode.hasFocus;
+                        return AnimatedContainer(
+                          key: const Key('composer-field-frame'),
+                          duration: reduceMotionOf(context)
+                              ? Duration.zero
+                              : const Duration(milliseconds: 140),
+                          decoration: BoxDecoration(
+                            color: fieldFillColor,
+                            borderRadius: BorderRadius.circular(22),
+                            border: Border.all(
+                              color: hasFocus
+                                  ? focusedBorderColor
+                                  : unfocusedBorderColor,
+                              width: hasFocus ? 1.0 : 0.7,
+                            ),
+                          ),
+                          child: child,
+                        );
+                      },
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          // Hàng trên: toàn bộ control buttons bên trong khung text field
+                          Padding(
+                            key: const Key('composer-compact-controls-row'),
+                            padding: const EdgeInsets.fromLTRB(6, 4, 6, 0),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.center,
+                              children: [
+                                Expanded(
+                                  child: SingleChildScrollView(
+                                    scrollDirection: Axis.horizontal,
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.center,
+                                      children: leadingControls,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                _buildScheduleButton(
+                                  colorScheme,
+                                  size: isMobile ? 30 : 32,
+                                ),
+                              ],
+                            ),
+                          ),
+                          // Hàng dưới: ô nhập + chỉ nút đính kèm và nút gửi
+                          Padding(
+                            key: const Key('composer-compact-input-row'),
+                            padding: const EdgeInsets.fromLTRB(12, 2, 6, 6),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.end,
+                              children: [
+                                Expanded(
+                                  child: TextField(
+                                    key: const Key('composer-text-field'),
+                                    controller: _promptController,
+                                    focusNode: _inputFocusNode,
+                                    enabled: !composerLocked,
+                                    readOnly: composerLocked,
+                                    minLines: 1,
+                                    maxLines: 5,
+                                    keyboardType: TextInputType.multiline,
+                                    autocorrect: false,
+                                    enableSuggestions: true,
+                                    textInputAction: TextInputAction.newline,
+                                    style: textTheme.bodyMedium?.copyWith(
+                                      height: 1.38,
+                                      fontSize: 14,
+                                      color: colorScheme.onSurface,
+                                    ),
+                                    decoration: InputDecoration(
+                                      hintText: hintText,
+                                      hintStyle: hintStyle,
+                                      filled: false,
+                                      isDense: true,
+                                      contentPadding:
+                                          const EdgeInsets.symmetric(
+                                            horizontal: 2,
+                                            vertical: 6,
+                                          ),
+                                      border: InputBorder.none,
+                                      enabledBorder: InputBorder.none,
+                                      disabledBorder: InputBorder.none,
+                                      focusedBorder: InputBorder.none,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                _buildAttachButton(colorScheme, size: 32),
+                                const SizedBox(width: 3),
+                                _buildSendButton(colorScheme, isTurnRunning),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }
+
                   return TextField(
                     key: const Key('composer-text-field'),
                     controller: _promptController,
                     focusNode: _inputFocusNode,
-                    // Đang chạy: ô nhập vẫn gõ được, nút gửi gửi chèn vào lượt đang chạy.
-                    // Nút dừng nằm ở thanh dưới header (dock.dart), không nằm trong khung nhập.
-                    // Chỉ tắt field khi có lý do chặn thật (không tắt khi đang chạy).
-                    enabled: _composerBlockReason() == null || isTurnRunning,
+                    // Đang chạy không bị khóa: ô nhập vẫn gõ được (gửi chèn).
+                    // Khi có bất kỳ lý do khóa nào (đồng bộ, tải, mất kết nối, đếm ngược, peer): khóa hẳn.
+                    enabled: !composerLocked,
                     readOnly: composerLocked,
                     minLines: 1,
                     maxLines: 5,
@@ -471,21 +890,10 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                       color: colorScheme.onSurface,
                     ),
                     decoration: InputDecoration(
-                      hintText: continuingViaBridge
-                          ? 'Tiếp tục với model trên $peerLabel...'
-                          : isTurnRunning
-                          ? 'Nhắn thêm để chèn vào lượt đang chạy…'
-                          : compactControls
-                          ? 'Nhắn cho $activeProjectName...'
-                          : 'Ask anything in $activeProjectName, or type / for workflows...',
-                      hintStyle: textTheme.bodyMedium?.copyWith(
-                        fontSize: 13.5,
-                        color: colorScheme.onSurfaceVariant.withAlpha(155),
-                      ),
+                      hintText: hintText,
+                      hintStyle: hintStyle,
                       filled: true,
-                      fillColor: colorScheme.onSurface.withValues(
-                        alpha: isDark ? 0.06 : 0.045,
-                      ),
+                      fillColor: fieldFillColor,
                       isDense: true,
                       contentPadding: const EdgeInsets.symmetric(
                         horizontal: 8,
@@ -508,58 +916,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                         padding: const EdgeInsets.only(left: 4, right: 4),
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
-                          children: [
-                            // Nút Slash commands & Skills
-                            _compactFieldIconButton(
-                              tooltip: 'Lệnh / & Kỹ năng',
-                              onPressed: _composerBlockReason() != null
-                                  ? null
-                                  : () => _showSlashCommandsPicker(context),
-                              icon: Icon(
-                                Icons.terminal_rounded,
-                                size: 18,
-                                color: colorScheme.onSurfaceVariant,
-                              ),
-                              size: isMobile ? 28 : 32,
-                            ),
-                            // Quyền dùng tool (hỏi / toàn quyền) của provider đang chọn, ngay trong khung chat
-                            if (permissionProviderOf(widget.selectedModel)
-                                case final provider?)
-                              // Đổi quyền dùng tool không làm giữa lượt (đổi cấu hình sẽ dựng lại tiến trình)
-                              IgnorePointer(
-                                ignoring: composerLocked || isTurnRunning,
-                                child: PermissionModeChip(
-                                  serverAddress: widget.serverBaseUrl,
-                                  provider: provider,
-                                  repository: AppDependencies.permissionMode,
-                                ),
-                              ),
-                            if (widget.session != null &&
-                                widget.session!.id.isNotEmpty)
-                              IgnorePointer(
-                                ignoring: composerLocked || isTurnRunning,
-                                child: PmModeChip(
-                                  serverAddress: widget.serverBaseUrl,
-                                  conversationId: widget.session!.id,
-                                ),
-                              ),
-                            // Màn hẹp / chia đôi: menu gọn project/agent; màn rộng: hai pill đầy đủ
-                            if (compactControls)
-                              _buildCompactContextMenuButton(
-                                context,
-                                colorScheme,
-                                activeProjectName,
-                              )
-                            else ...[
-                              _buildProjectSelectorPill(
-                                context,
-                                colorScheme,
-                                activeProjectName,
-                              ),
-                              const SizedBox(width: 4),
-                              _buildAgentSelectorPill(context, colorScheme),
-                            ],
-                          ],
+                          children: leadingControls,
                         ),
                       ),
                       suffixIcon: Padding(
@@ -567,84 +924,10 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            _compactFieldIconButton(
-                              tooltip: 'Hẹn giờ gửi',
-                              onPressed: _composerBlockReason() != null
-                                  ? null
-                                  : _openScheduleSheet,
-                              icon: Icon(
-                                Icons.schedule_send_rounded,
-                                size: 18,
-                                color: colorScheme.onSurfaceVariant,
-                              ),
-                              size: isMobile ? 28 : 32,
-                            ),
-                            // Nút đính kèm ảnh nằm trong TextField
-                            _compactFieldIconButton(
-                              tooltip: _pendingImages.isEmpty
-                                  ? 'Đính kèm ảnh'
-                                  : 'Đính kèm ảnh (${_pendingImages.length})',
-                              onPressed:
-                                  widget.isSending ||
-                                      _composerBlockReason() != null
-                                  ? null
-                                  : _pickComposerImages,
-                              icon: Badge(
-                                isLabelVisible: _pendingImages.isNotEmpty,
-                                label: Text('${_pendingImages.length}'),
-                                child: Icon(
-                                  Icons.attach_file_rounded,
-                                  size: 18,
-                                  color: _pendingImages.isNotEmpty
-                                      ? colorScheme.primary
-                                      : colorScheme.onSurfaceVariant,
-                                ),
-                              ),
-                              size: isMobile ? 28 : 32,
-                            ),
+                            _buildScheduleButton(colorScheme, size: 32),
+                            _buildAttachButton(colorScheme, size: 32),
                             const SizedBox(width: 3),
-                            // Đang chạy: giữ nút gửi (gửi chèn) kèm vòng quay trắng rõ nét bên trong nút
-                            SizedBox(
-                              width: 32,
-                              height: 32,
-                              child: Stack(
-                                alignment: Alignment.center,
-                                children: [
-                                  IconButton.filled(
-                                    key: const Key('composer-send-button'),
-                                    tooltip: isTurnRunning
-                                        ? 'Gửi chèn vào lượt đang chạy (Enter)'
-                                        : 'Gửi tin nhắn (Enter)',
-                                    onPressed: _composerBlockReason() != null
-                                        ? null
-                                        : _handleSend,
-                                    style: IconButton.styleFrom(
-                                      backgroundColor: colorScheme.primary,
-                                      foregroundColor: colorScheme.onPrimary,
-                                      minimumSize: const Size(32, 32),
-                                      maximumSize: const Size(32, 32),
-                                      shape: const CircleBorder(),
-                                      padding: EdgeInsets.zero,
-                                      tapTargetSize:
-                                          MaterialTapTargetSize.shrinkWrap,
-                                    ),
-                                    icon: Icon(
-                                      Icons.arrow_upward_rounded,
-                                      size: isTurnRunning ? 15 : 17,
-                                    ),
-                                  ),
-                                  if (isTurnRunning)
-                                    IgnorePointer(
-                                      child: ThrottledSpinner(
-                                        key: const Key('composer-send-spinner'),
-                                        size: 28,
-                                        strokeWidth: 2,
-                                        color: colorScheme.onPrimary,
-                                      ),
-                                    ),
-                                ],
-                              ),
-                            ),
+                            _buildSendButton(colorScheme, isTurnRunning),
                           ],
                         ),
                       ),
@@ -659,75 +942,197 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     );
   }
 
+  Widget _buildComposerLockBanner(
+    BuildContext context, {
+    required _ChatLock lock,
+    required ColorScheme colorScheme,
+    required TextTheme textTheme,
+    required bool isDark,
+    required bool highContrast,
+  }) {
+    final isLoading = lock.kind == _ChatLockKind.syncLoading;
+    final isError =
+        lock.kind == _ChatLockKind.syncError ||
+        lock.kind == _ChatLockKind.peerBlocked;
+    final accent = isError ? colorScheme.error : colorScheme.primary;
+    final textColor = isError
+        ? colorScheme.error
+        : isLoading
+        ? colorScheme.onSurface
+        : colorScheme.onSurfaceVariant;
+    final bgColor = highContrast
+        ? colorScheme.surfaceContainerHigh
+        : accent.withValues(alpha: isDark ? 0.14 : 0.08);
+    final borderColor = highContrast
+        ? accent
+        : accent.withValues(alpha: isDark ? 0.34 : 0.22);
+
+    final Widget leading = switch (lock.kind) {
+      _ChatLockKind.syncLoading => SizedBox(
+        width: 15,
+        height: 15,
+        child: ThrottledSpinner(
+          key: const Key('composer-blocked-spinner'),
+          size: 14,
+          strokeWidth: 2,
+          color: accent,
+        ),
+      ),
+      _ChatLockKind.syncError => Icon(
+        lock.reason.toLowerCase().contains('mất kết nối')
+            ? Icons.cloud_off_rounded
+            : Icons.sync_problem_rounded,
+        size: 16,
+        color: accent,
+      ),
+      _ChatLockKind.peerBlocked => Icon(
+        Icons.cloud_off_rounded,
+        size: 16,
+        color: accent,
+      ),
+      _ChatLockKind.countdown => Icon(
+        Icons.schedule_send_rounded,
+        size: 16,
+        color: accent,
+      ),
+    };
+
+    return Padding(
+      key: ValueKey('lock-${lock.kind.name}-${lock.reason}-${lock.canRetry}'),
+      padding: const EdgeInsets.fromLTRB(4, 2, 4, 6),
+      child: Container(
+        key: const Key('composer-blocked-banner'),
+        padding: const EdgeInsets.fromLTRB(10, 6, 8, 6),
+        decoration: BoxDecoration(
+          color: bgColor,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: borderColor,
+            width: highContrast ? 1.2 : 0.85,
+          ),
+        ),
+        child: Row(
+          children: [
+            leading,
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                lock.reason,
+                key: const Key('composer-blocked'),
+                style: textTheme.bodySmall?.copyWith(
+                  color: textColor,
+                  fontWeight: isLoading || isError
+                      ? FontWeight.w600
+                      : FontWeight.w500,
+                ),
+              ),
+            ),
+            if (lock.canRetry && widget.onRetrySync != null) ...[
+              const SizedBox(width: 6),
+              TextButton.icon(
+                key: const Key('composer-sync-retry-button'),
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  foregroundColor: accent,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
+                  minimumSize: const Size(0, 28),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: widget.onRetrySync,
+                icon: const Icon(Icons.refresh_rounded, size: 15),
+                label: const Text(
+                  'Thử lại',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildProjectSelectorPill(
     BuildContext context,
     ColorScheme colorScheme,
     String activeProjectName,
   ) {
-    return PopupMenuButton<dynamic>(
-      enabled: _composerBlockReason() == null,
-      tooltip: 'Chọn Project Workspace',
-      onSelected: (val) {
-        if (val is ProjectWorkspace) {
-          widget.onSelectProject(val);
-        } else if (val == '__create_project__') {
-          widget.onOpenCreateProject?.call();
-        }
-      },
-      itemBuilder: (ctx) => [
-        if (widget.onOpenCreateProject != null)
-          PopupMenuItem<String>(
-            value: '__create_project__',
-            child: Row(
-              children: [
-                Icon(
-                  Icons.create_new_folder_outlined,
-                  size: 16,
-                  color: colorScheme.primary,
-                ),
-                const SizedBox(width: 8),
-                Text(
-                  '+ Tạo Project mới',
-                  style: TextStyle(
-                    fontWeight: FontWeight.w700,
+    final locked = _isComposerLocked;
+    return Opacity(
+      opacity: locked ? 0.55 : 1.0,
+      child: PopupMenuButton<dynamic>(
+        enabled: !locked,
+        tooltip: 'Chọn Project Workspace',
+        onOpened: () => _openedMenuToken = _conversationActionToken,
+        onSelected: (val) {
+          if (_isComposerLocked ||
+              _openedMenuToken != _conversationActionToken) {
+            return;
+          }
+          if (val is ProjectWorkspace) {
+            widget.onSelectProject(val);
+          } else if (val == '__create_project__') {
+            widget.onOpenCreateProject?.call();
+          }
+        },
+        itemBuilder: (ctx) => [
+          if (widget.onOpenCreateProject != null)
+            PopupMenuItem<String>(
+              value: '__create_project__',
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.create_new_folder_outlined,
+                    size: 16,
                     color: colorScheme.primary,
                   ),
-                ),
-              ],
-            ),
-          ),
-        for (final p in widget.projects)
-          PopupMenuItem<ProjectWorkspace>(
-            value: p,
-            child: Row(
-              children: [
-                Icon(
-                  Icons.folder_outlined,
-                  size: 16,
-                  color: p.name == activeProjectName
-                      ? colorScheme.primary
-                      : colorScheme.onSurfaceVariant,
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    p.name,
+                  const SizedBox(width: 8),
+                  Text(
+                    '+ Tạo Project mới',
                     style: TextStyle(
-                      fontWeight: p.name == activeProjectName
-                          ? FontWeight.w700
-                          : FontWeight.w500,
+                      fontWeight: FontWeight.w700,
+                      color: colorScheme.primary,
                     ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
-      ],
-      child: _ComposerPill(
-        icon: Icons.folder_outlined,
-        label: activeProjectName,
-        hasDropdown: true,
-        colorScheme: colorScheme,
+          for (final p in widget.projects)
+            PopupMenuItem<ProjectWorkspace>(
+              value: p,
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.folder_outlined,
+                    size: 16,
+                    color: p.name == activeProjectName
+                        ? colorScheme.primary
+                        : colorScheme.onSurfaceVariant,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      p.name,
+                      style: TextStyle(
+                        fontWeight: p.name == activeProjectName
+                            ? FontWeight.w700
+                            : FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+        ],
+        child: _ComposerPill(
+          icon: Icons.folder_outlined,
+          label: activeProjectName,
+          hasDropdown: true,
+          colorScheme: colorScheme,
+        ),
       ),
     );
   }
@@ -743,29 +1148,40 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
               widget.selectedProject!.availableAgents.isNotEmpty)
         ? widget.selectedProject!.availableAgents
         : widget.availableAgents;
-    return PopupMenuButton<String>(
-      enabled: _composerBlockReason() == null,
-      tooltip: 'Chọn Agent',
-      onSelected: widget.onSelectAgent,
-      itemBuilder: (ctx) => [
-        for (final a in effectiveAgents)
-          PopupMenuItem<String>(
-            value: a,
-            child: Text(
-              a,
-              style: TextStyle(
-                fontWeight: a == widget.selectedAgent
-                    ? FontWeight.w700
-                    : FontWeight.w500,
+    final locked = _isComposerLocked;
+    return Opacity(
+      opacity: locked ? 0.55 : 1.0,
+      child: PopupMenuButton<String>(
+        enabled: !locked,
+        tooltip: 'Chọn Agent',
+        onOpened: () => _openedMenuToken = _conversationActionToken,
+        onSelected: (agent) {
+          if (_isComposerLocked ||
+              _openedMenuToken != _conversationActionToken) {
+            return;
+          }
+          widget.onSelectAgent(agent);
+        },
+        itemBuilder: (ctx) => [
+          for (final a in effectiveAgents)
+            PopupMenuItem<String>(
+              value: a,
+              child: Text(
+                a,
+                style: TextStyle(
+                  fontWeight: a == widget.selectedAgent
+                      ? FontWeight.w700
+                      : FontWeight.w500,
+                ),
               ),
             ),
-          ),
-      ],
-      child: _ComposerPill(
-        icon: Icons.smart_toy_outlined,
-        label: widget.selectedAgent,
-        hasDropdown: true,
-        colorScheme: colorScheme,
+        ],
+        child: _ComposerPill(
+          icon: Icons.smart_toy_outlined,
+          label: widget.selectedAgent,
+          hasDropdown: true,
+          colorScheme: colorScheme,
+        ),
       ),
     );
   }
@@ -782,110 +1198,122 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
               widget.selectedProject!.availableAgents.isNotEmpty)
         ? widget.selectedProject!.availableAgents
         : widget.availableAgents;
-    return PopupMenuButton<Object>(
-      enabled: _composerBlockReason() == null,
-      tooltip: 'Project ($activeProjectName) • Agent (${widget.selectedAgent})',
-      borderRadius: BorderRadius.circular(16),
-      child: SizedBox(
-        width: 32,
-        height: 32,
-        child: Center(
-          child: Icon(
-            Icons.tune_rounded,
-            size: 18,
-            color: colorScheme.onSurfaceVariant,
-          ),
-        ),
-      ),
-      onSelected: (val) {
-        if (val is ProjectWorkspace) {
-          widget.onSelectProject(val);
-        } else if (val == '__create_project__') {
-          widget.onOpenCreateProject?.call();
-        } else if (val is String && val.startsWith('__agent__:')) {
-          widget.onSelectAgent(val.substring('__agent__:'.length));
-        }
-      },
-      itemBuilder: (ctx) => [
-        PopupMenuItem<Object>(
-          enabled: false,
-          height: 28,
-          child: Text(
-            'PROJECT ($activeProjectName)',
-            style: TextStyle(
-              fontSize: 10.5,
-              fontWeight: FontWeight.w800,
-              color: colorScheme.primary,
+    final locked = _isComposerLocked;
+    return Opacity(
+      opacity: locked ? 0.55 : 1.0,
+      child: PopupMenuButton<Object>(
+        enabled: !locked,
+        tooltip:
+            'Project ($activeProjectName) • Agent (${widget.selectedAgent})',
+        borderRadius: BorderRadius.circular(16),
+        onOpened: () => _openedMenuToken = _conversationActionToken,
+        child: SizedBox(
+          width: 32,
+          height: 32,
+          child: Center(
+            child: Icon(
+              Icons.tune_rounded,
+              size: 18,
+              color: colorScheme.onSurfaceVariant,
             ),
           ),
         ),
-        if (widget.onOpenCreateProject != null)
+        onSelected: (val) {
+          if (_isComposerLocked ||
+              _openedMenuToken != _conversationActionToken) {
+            return;
+          }
+          if (val is ProjectWorkspace) {
+            widget.onSelectProject(val);
+          } else if (val == '__create_project__') {
+            widget.onOpenCreateProject?.call();
+          } else if (val is String && val.startsWith('__agent__:')) {
+            widget.onSelectAgent(val.substring('__agent__:'.length));
+          }
+        },
+        itemBuilder: (ctx) => [
           PopupMenuItem<Object>(
-            value: '__create_project__',
+            enabled: false,
+            height: 28,
             child: Text(
-              '+ Tạo Project mới',
+              'PROJECT ($activeProjectName)',
               style: TextStyle(
-                fontWeight: FontWeight.w700,
+                fontSize: 10.5,
+                fontWeight: FontWeight.w800,
                 color: colorScheme.primary,
               ),
             ),
           ),
-        for (final p in widget.projects)
-          PopupMenuItem<Object>(
-            value: p,
-            child: Row(
-              children: [
-                Icon(
-                  p.name == activeProjectName
-                      ? Icons.check_rounded
-                      : Icons.folder_outlined,
-                  size: 15,
-                  color: p.name == activeProjectName
-                      ? colorScheme.primary
-                      : colorScheme.onSurfaceVariant,
+          if (widget.onOpenCreateProject != null)
+            PopupMenuItem<Object>(
+              value: '__create_project__',
+              child: Text(
+                '+ Tạo Project mới',
+                style: TextStyle(
+                  fontWeight: FontWeight.w700,
+                  color: colorScheme.primary,
                 ),
-                const SizedBox(width: 8),
-                Expanded(child: Text(p.name)),
-              ],
+              ),
             ),
-          ),
-        const PopupMenuDivider(),
-        PopupMenuItem<Object>(
-          enabled: false,
-          height: 28,
-          child: Text(
-            'AGENT (${widget.selectedAgent})',
-            style: TextStyle(
-              fontSize: 10.5,
-              fontWeight: FontWeight.w800,
-              color: colorScheme.primary,
+          for (final p in widget.projects)
+            PopupMenuItem<Object>(
+              value: p,
+              child: Row(
+                children: [
+                  Icon(
+                    p.name == activeProjectName
+                        ? Icons.check_rounded
+                        : Icons.folder_outlined,
+                    size: 15,
+                    color: p.name == activeProjectName
+                        ? colorScheme.primary
+                        : colorScheme.onSurfaceVariant,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(child: Text(p.name)),
+                ],
+              ),
             ),
-          ),
-        ),
-        for (final a in effectiveAgents)
+          const PopupMenuDivider(),
           PopupMenuItem<Object>(
-            value: '__agent__:$a',
-            child: Row(
-              children: [
-                Icon(
-                  a == widget.selectedAgent
-                      ? Icons.check_rounded
-                      : Icons.smart_toy_outlined,
-                  size: 15,
-                  color: a == widget.selectedAgent
-                      ? colorScheme.primary
-                      : colorScheme.onSurfaceVariant,
-                ),
-                const SizedBox(width: 8),
-                Expanded(child: Text(a)),
-              ],
+            enabled: false,
+            height: 28,
+            child: Text(
+              'AGENT (${widget.selectedAgent})',
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w800,
+                color: colorScheme.primary,
+              ),
             ),
           ),
-      ],
+          for (final a in effectiveAgents)
+            PopupMenuItem<Object>(
+              value: '__agent__:$a',
+              child: Row(
+                children: [
+                  Icon(
+                    a == widget.selectedAgent
+                        ? Icons.check_rounded
+                        : Icons.smart_toy_outlined,
+                    size: 15,
+                    color: a == widget.selectedAgent
+                        ? colorScheme.primary
+                        : colorScheme.onSurfaceVariant,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(child: Text(a)),
+                ],
+              ),
+            ),
+        ],
+      ),
     );
   }
 
   Future<void> _showSlashCommandsPicker(BuildContext context) async {
+    if (_isComposerLocked) return;
+    final actionToken = _conversationActionToken;
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
 
@@ -899,7 +1327,12 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
       final items =
           await widget.onFetchClaudeExtensions?.call(projectPath) ??
           const <CustomAgentSpec>[];
-      if (!context.mounted) return;
+      if (!context.mounted ||
+          !mounted ||
+          _isComposerLocked ||
+          actionToken != _conversationActionToken) {
+        return;
+      }
       projectSkills = items.where((s) => s.kind == 'skill').toList();
       claudeAgents = items.where((s) => s.kind == 'agent').toList();
       claudeCommands = items.where((s) => s.kind == 'command').toList();
@@ -918,7 +1351,12 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     // Tool MCP của máy chủ: dùng được cho cả Claude và agy qua cùng một cú pháp `/mcp__<server>__<tool>`
     final mcpTools =
         await widget.onFetchMcpTools?.call() ?? const <CustomAgentSpec>[];
-    if (!context.mounted) return;
+    if (!context.mounted ||
+        !mounted ||
+        _isComposerLocked ||
+        actionToken != _conversationActionToken) {
+      return;
+    }
 
     final coreCommands = const [
       (
@@ -1080,14 +1518,11 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                         ),
                         children: [
                           if (filteredMcp.isNotEmpty)
-                            ..._buildSlashGroup(
+                            ..._buildMcpServerGroups(
                               ctx,
-                              title: 'Công cụ MCP (muop-agent)',
-                              icon: Icons.hub_rounded,
-                              color: colorScheme.primary,
-                              itemIcon: Icons.extension_rounded,
                               items: filteredMcp,
-                              tokenOf: (s) => '/${s.name}',
+                              searching: searchQuery.trim().isNotEmpty,
+                              actionToken: actionToken,
                             ),
                           if (filteredSkills.isNotEmpty)
                             ..._buildSlashGroup(
@@ -1098,6 +1533,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                               itemIcon: Icons.auto_awesome_rounded,
                               items: filteredSkills,
                               tokenOf: (s) => '/${s.name}',
+                              actionToken: actionToken,
                             ),
                           if (filteredAgents.isNotEmpty)
                             ..._buildSlashGroup(
@@ -1108,6 +1544,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                               itemIcon: Icons.smart_toy_outlined,
                               items: filteredAgents,
                               tokenOf: (s) => '@agent-${s.name}',
+                              actionToken: actionToken,
                             ),
                           if (filteredCommands.isNotEmpty)
                             ..._buildSlashGroup(
@@ -1118,6 +1555,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                               itemIcon: Icons.code_rounded,
                               items: filteredCommands,
                               tokenOf: (s) => '/${s.name}',
+                              actionToken: actionToken,
                             ),
                           if (filteredCore.isNotEmpty) ...[
                             Padding(
@@ -1145,7 +1583,10 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                                 borderRadius: BorderRadius.circular(10),
                                 onTap: () {
                                   Navigator.of(ctx).pop();
-                                  _insertSlashCommand('${c.cmd} ');
+                                  _insertSlashCommand(
+                                    '${c.cmd} ',
+                                    actionToken: actionToken,
+                                  );
                                 },
                                 child: Container(
                                   margin: const EdgeInsets.only(bottom: 6),
@@ -1268,6 +1709,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     required IconData itemIcon,
     required List<CustomAgentSpec> items,
     required String Function(CustomAgentSpec spec) tokenOf,
+    required int actionToken,
   }) {
     final colorScheme = Theme.of(sheetCtx).colorScheme;
     final textTheme = Theme.of(sheetCtx).textTheme;
@@ -1305,74 +1747,119 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
         ),
       ),
       for (final s in items)
-        InkWell(
-          borderRadius: BorderRadius.circular(10),
-          onTap: () {
-            Navigator.of(sheetCtx).pop();
-            _insertSlashCommand('${tokenOf(s)} ');
-          },
-          child: Container(
-            margin: const EdgeInsets.only(bottom: 6),
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              color: colorScheme.surfaceContainerHigh,
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(
-                color: colorScheme.outlineVariant.withAlpha(60),
-              ),
-            ),
-            child: Row(
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(6),
-                  decoration: BoxDecoration(
-                    color: color.withAlpha(25),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Icon(itemIcon, size: 16, color: color),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        tokenOf(s),
-                        style: textTheme.labelLarge?.copyWith(
-                          fontWeight: FontWeight.w700,
-                          color: color,
-                        ),
-                      ),
-                      if (s.description.isNotEmpty) ...[
-                        const SizedBox(height: 2),
-                        Text(
-                          s.description,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: textTheme.bodySmall?.copyWith(
-                            color: colorScheme.onSurfaceVariant,
-                            fontSize: 11,
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Icon(
-                  Icons.add_rounded,
-                  size: 16,
-                  color: colorScheme.onSurfaceVariant.withAlpha(140),
-                ),
-              ],
-            ),
-          ),
+        _buildSlashItemTile(
+          sheetCtx,
+          spec: s,
+          token: tokenOf(s),
+          color: color,
+          itemIcon: itemIcon,
+          colorScheme: colorScheme,
+          textTheme: textTheme,
+          actionToken: actionToken,
         ),
       const SizedBox(height: 8),
     ];
   }
 
-  void _insertSlashCommand(String cmd) {
+  Widget _buildSlashItemTile(
+    BuildContext sheetCtx, {
+    required CustomAgentSpec spec,
+    required String token,
+    required Color color,
+    required IconData itemIcon,
+    required ColorScheme colorScheme,
+    required TextTheme textTheme,
+    required int actionToken,
+  }) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(10),
+      onTap: () {
+        Navigator.of(sheetCtx).pop();
+        _insertSlashCommand('$token ', actionToken: actionToken);
+      },
+      child: Container(
+        margin: const EdgeInsets.only(bottom: 6),
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: colorScheme.surfaceContainerHigh,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: colorScheme.outlineVariant.withAlpha(60)),
+        ),
+        child: Row(
+          children: [
+            Container(
+              padding: const EdgeInsets.all(6),
+              decoration: BoxDecoration(
+                color: color.withAlpha(25),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Icon(itemIcon, size: 16, color: color),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    token,
+                    style: textTheme.labelLarge?.copyWith(
+                      fontWeight: FontWeight.w700,
+                      color: color,
+                    ),
+                  ),
+                  if (spec.description.isNotEmpty) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      spec.description,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: textTheme.bodySmall?.copyWith(
+                        color: colorScheme.onSurfaceVariant,
+                        fontSize: 11,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(width: 6),
+            Icon(
+              Icons.add_rounded,
+              size: 16,
+              color: colorScheme.onSurfaceVariant.withAlpha(140),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Gom tool MCP theo máy chủ trong bảng `/` (widget [McpToolGroupsSection]).
+  List<Widget> _buildMcpServerGroups(
+    BuildContext sheetCtx, {
+    required List<CustomAgentSpec> items,
+    required bool searching,
+    required int actionToken,
+  }) {
+    return [
+      McpToolGroupsSection(
+        items: items,
+        searching: searching,
+        onSelect: (spec) {
+          Navigator.of(sheetCtx).pop();
+          _insertSlashCommand('/${spec.name} ', actionToken: actionToken);
+        },
+      ),
+      const SizedBox(height: 8),
+    ];
+  }
+
+  void _insertSlashCommand(String cmd, {int? actionToken}) {
+    if (!mounted ||
+        _isComposerLocked ||
+        (actionToken != null && actionToken != _conversationActionToken)) {
+      return;
+    }
     final text = _promptController.text;
     if (text.startsWith('/')) {
       final firstSpace = text.indexOf(' ');

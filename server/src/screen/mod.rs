@@ -21,7 +21,9 @@ pub mod mac_input;
 pub mod mac_permissions;
 pub mod portal;
 pub mod tiles;
+pub mod window;
 
+use crate::desktop::{ledger, policy, policy::PointerPolicy};
 use serde::Serialize;
 use socketioxide::SocketIo;
 use std::collections::HashSet;
@@ -77,6 +79,10 @@ pub struct ScreenStatus {
     pub active_screen: usize,
     /// Danh sách các màn hình trong phiên hiện tại
     pub screens: Vec<ScreenInfo>,
+    /// Nguồn đang quay: `monitor` (cả màn hình) hoặc `window` (một cửa sổ)
+    pub source: String,
+    /// Cửa sổ đang quay khi `source == "window"`
+    pub active_window: Option<window::ActiveWindow>,
 }
 
 /// Một khung JPEG đầy đủ lấy từ `TileHub` cho REST / MCP
@@ -101,10 +107,29 @@ pub struct TimedInputEvent {
 /// Giới hạn chờ tối đa giữa hai bước trong một lô input
 const MAX_INPUT_STEP_DELAY_MS: u64 = 5_000;
 
+const POINTER_DENIED: &str =
+    "Chính sách đang chặn dùng chuột. Hãy dùng các công cụ desk_* để thao tác trực tiếp.";
+
+impl input::RemoteInputEvent {
+    pub fn is_pointer(&self) -> bool {
+        match self {
+            Self::Move { .. }
+            | Self::MouseDown { .. }
+            | Self::MouseUp { .. }
+            | Self::Scroll { .. } => true,
+            Self::KeyDown { .. } | Self::KeyUp { .. } | Self::Text { .. } | Self::ReleaseAll => {
+                false
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 enum InputBackend {
     Linux(Arc<portal::PortalSession>),
     Mac(Arc<mac_input::MacInputController>),
+    /// Quay riêng một cửa sổ trên Linux (phiên Mutter RemoteDesktop)
+    Window(Arc<window::linux::MutterSession>),
 }
 
 type CachedScreenRgb = (u16, u16, Arc<Vec<u8>>);
@@ -123,6 +148,8 @@ struct Running {
     cached_screens: Vec<Option<CachedScreenRgb>>,
     mac_screens: Vec<mac::MacScreenDevice>,
     active_screen: usize,
+    /// Có giá trị khi đang quay riêng một cửa sổ
+    window: Option<window::manager::WindowRun>,
 }
 
 pub struct ScreenManager {
@@ -135,6 +162,8 @@ pub struct ScreenManager {
     input: RwLock<Option<InputBackend>>,
     controllers: Mutex<HashSet<String>>,
     preferred_screen: Mutex<usize>,
+    /// macOS: các màn hình được cấp trong tray (chỉ số trong danh sách avfoundation). `None` = tất cả.
+    mac_granted: Mutex<Option<Vec<usize>>>,
     generation: AtomicU64,
     /// Bộ đếm hủy thao tác khởi tạo / hộp thoại portal đang chờ xác nhận (không bị khóa bởi `running`)
     start_gen: AtomicU64,
@@ -158,12 +187,14 @@ impl ScreenManager {
                 width: 1920,
                 height: capture::TARGET_HEIGHT,
                 fps: capture::MAX_FPS,
+                source: "monitor".into(),
                 ..Default::default()
             }),
             running: AsyncMutex::new(None),
             input: RwLock::new(None),
             controllers: Mutex::new(HashSet::new()),
             preferred_screen: Mutex::new(0),
+            mac_granted: Mutex::new(None),
             generation: AtomicU64::new(0),
             start_gen: AtomicU64::new(0),
             cancel_tx,
@@ -246,6 +277,84 @@ impl ScreenManager {
     #[cfg(not(target_os = "macos"))]
     fn start_mac_permissions(self: &Arc<Self>) {}
 
+    /// macOS: danh sách các màn hình được cấp (`None` = tất cả)
+    pub fn mac_granted_snapshot(&self) -> Option<Vec<usize>> {
+        self.mac_granted.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// macOS: toàn bộ màn hình quay được (lấy từ đang quay nếu có, không thì hỏi ffmpeg)
+    pub async fn mac_displays(self: &Arc<Self>) -> Result<Vec<mac::MacScreenDevice>, String> {
+        let running = self
+            .running
+            .lock()
+            .await
+            .as_ref()
+            .map(|r| r.mac_screens.clone())
+            .filter(|l| !l.is_empty());
+        if let Some(list) = running {
+            return Ok(list);
+        }
+        let ffmpeg = crate::infra::tools::require("ffmpeg")?;
+        mac::list_screens(&ffmpeg).await
+    }
+
+    /// macOS: cấp cho chip Flutter và phím tắt các màn hình trong `granted` (ít nhất một màn).
+    /// Nếu màn đang quay không còn được cấp thì chuyển sang màn được cấp đầu tiên.
+    pub async fn mac_set_granted(
+        self: &Arc<Self>,
+        mut granted: Vec<usize>,
+    ) -> Result<ScreenStatus, String> {
+        if !crate::infra::platform::IS_MACOS {
+            return Err("Chỉ macOS mới chọn màn hình trong menu bar".into());
+        }
+        let displays = self.mac_displays().await?;
+        granted.sort_unstable();
+        granted.dedup();
+        if granted.is_empty() {
+            return Err("Phải cấp ít nhất một màn hình".into());
+        }
+        if let Some(bad) = granted.iter().find(|i| **i >= displays.len()) {
+            return Err(format!(
+                "Chỉ số màn hình {bad} không hợp lệ (hiện có {} màn hình)",
+                displays.len()
+            ));
+        }
+        if let Ok(mut g) = self.mac_granted.lock() {
+            *g = Some(granted.clone());
+        }
+        let active = self.running.lock().await.as_ref().map(|r| r.active_screen);
+        if let Some(active) = active {
+            if !granted.contains(&active) {
+                self.select_screen(granted[0]).await?;
+                return Ok(self.status());
+            }
+            let screens = self
+                .running
+                .lock()
+                .await
+                .as_ref()
+                .map(|r| r.mac_screens.clone())
+                .unwrap_or_default();
+            let infos = mac_screen_infos(&screens, active, Some(&granted));
+            self.update_status(|s| s.screens = infos);
+        }
+        Ok(self.status())
+    }
+
+    /// Mở lại hộp thoại chọn màn hình trên máy chủ. Chỉ gọi từ tray (Linux): đây là nơi duy nhất
+    /// người dùng chọn màn hình, app Flutter không còn nút chọn lại.
+    pub fn reselect_from_tray(self: &Arc<Self>) {
+        tracing::info!("📺 Yêu cầu chọn lại màn hình từ tray");
+        let this = self.clone();
+        let Some(rt) = self.rt.clone() else {
+            tracing::error!("Không có runtime Tokio để mở chọn màn hình");
+            return;
+        };
+        rt.spawn(async move {
+            this.ensure_started_opts(true, true, None).await;
+        });
+    }
+
     /// Bật nếu đang tắt, tắt nếu đang bật. Gọi được từ bất kỳ thread nào.
     pub fn toggle(self: &Arc<Self>) {
         let turn_on = !self.is_active();
@@ -282,6 +391,7 @@ impl ScreenManager {
 
     /// Bật quay màn hình theo nền tảng: macOS dùng ffmpeg (`mac.rs`), Linux dùng portal RemoteDesktop + ScreenCast.
     pub async fn start(self: &Arc<Self>) {
+        self.reset_source_to_monitor();
         if crate::infra::platform::IS_MACOS {
             self.start_mac().await;
         } else {
@@ -289,8 +399,22 @@ impl ScreenManager {
         }
     }
 
+    /// Bỏ trạng thái "quay cửa sổ" còn sót (cửa sổ đã đóng) trước khi quay màn hình
+    fn reset_source_to_monitor(&self) {
+        if self.status().source != "monitor" {
+            self.update_status(|s| {
+                s.source = "monitor".into();
+                s.active_window = None;
+            });
+        }
+    }
+
     /// Yêu cầu bật quyền điều khiển từ xa (khi luồng đang chạy nhưng chưa có quyền, hoặc mở lại cài đặt macOS).
     pub async fn enable_control(self: &Arc<Self>) -> ScreenStatus {
+        // Quay cửa sổ: quyền điều khiển đi cùng phiên quay, bật lại sẽ làm mất cửa sổ đang chọn
+        if self.status().source == "window" {
+            return self.status();
+        }
         if crate::infra::platform::IS_MACOS {
             let granted = mac_input::accessibility_granted();
             if !granted {
@@ -381,6 +505,18 @@ impl ScreenManager {
             return self.status();
         }
         let current = self.status();
+        if current.source == "window" && screen_index.is_some() {
+            // Chọn lại một màn hình: rời chế độ cửa sổ
+            if let Some(idx) = screen_index {
+                return match self.select_screen(idx).await {
+                    Ok(st) => st,
+                    Err(e) => {
+                        self.update_status(|s| s.error = e.clone());
+                        self.status()
+                    }
+                };
+            }
+        }
         if current.streaming && (!with_control || current.control_available) {
             if let Some(idx) = screen_index {
                 if idx != current.active_screen && idx < current.screens.len() {
@@ -399,6 +535,11 @@ impl ScreenManager {
     pub async fn select_screen(self: &Arc<Self>, index: usize) -> Result<ScreenStatus, String> {
         if let Ok(mut pref) = self.preferred_screen.lock() {
             *pref = index;
+        }
+        if self.status().source == "window" {
+            // Đang quay một cửa sổ: dừng rồi mở lại như lần đầu
+            self.stop().await;
+            self.reset_source_to_monitor();
         }
         if !self.is_active() {
             let st = self.start_initial(true).await;
@@ -430,6 +571,12 @@ impl ScreenManager {
                     r.mac_screens.len()
                 ));
             }
+            let granted = self.mac_granted_snapshot();
+            if granted.as_ref().is_some_and(|g| !g.contains(&index)) {
+                return Err(format!(
+                    "Màn hình {index} chưa được cấp. Chọn màn hình quay trong menu bar (📺 Chọn màn hình quay)."
+                ));
+            }
             if index == r.active_screen {
                 return Ok(self.status());
             }
@@ -442,7 +589,7 @@ impl ScreenManager {
             self.tiles.clear();
 
             let (mut child, stdout, frame_w, frame_h, chosen, screens) =
-                mac::start_screen(index).await?;
+                mac::start_screen(index, granted.as_deref()).await?;
             let manager = self.clone();
             let frames = self.frames.clone();
             let tiles = self.tiles.clone();
@@ -464,7 +611,7 @@ impl ScreenManager {
                     ctrl.set_display_id(target_display);
                 }
             }
-            let screen_infos = mac_screen_infos(&screens, chosen);
+            let screen_infos = mac_screen_infos(&screens, chosen, granted.as_deref());
             r.child = child;
             r.reader = reader;
             r.mac_screens = screens;
@@ -669,15 +816,82 @@ impl ScreenManager {
         })
     }
 
+    /// Áp dụng chính sách dùng chuột từ REST và chỉ ghi sổ khi yêu cầu được phép thực thi.
+    pub async fn authorize_mcp_input(
+        &self,
+        has_pointer: bool,
+        reason: &str,
+        event_count: usize,
+    ) -> Result<(), String> {
+        if !has_pointer {
+            return Ok(());
+        }
+
+        self.authorize_pointer_access("mcp", reason, event_count)
+            .await
+            .map(|_| ())
+    }
+
+    /// Áp dụng chính sách dùng chuột (`allow` / `deny`, không mở hộp thoại hỏi).
+    pub async fn authorize_pointer_access(
+        &self,
+        source: &str,
+        reason: &str,
+        _event_count: usize,
+    ) -> Result<PointerPolicy, String> {
+        let policy = policy::current().await?;
+        match policy {
+            PointerPolicy::Allow => {
+                ledger::record_pointer(reason, source);
+                Ok(policy)
+            }
+            PointerPolicy::Deny => Err(POINTER_DENIED.into()),
+        }
+    }
+
+    /// Kiểm tra nhanh chính sách dùng chuột cho sự kiện `screen:input` (không mở hộp thoại).
+    pub async fn check_pointer_allowed_now(&self) -> Result<(), (PointerPolicy, String)> {
+        let policy = policy::current()
+            .await
+            .map_err(|e| (PointerPolicy::Deny, e))?;
+        self.check_pointer_policy(policy)
+            .map_err(|msg| (policy, msg.into()))
+    }
+
+    fn check_pointer_policy(&self, policy: PointerPolicy) -> Result<(), &'static str> {
+        match policy {
+            PointerPolicy::Allow => Ok(()),
+            PointerPolicy::Deny => Err(POINTER_DENIED),
+        }
+    }
+
     /// Thực thi tuần tự một lô sự kiện điều khiển trên máy hiện tại; nếu lỗi giữa chừng thì tự nhả phím/chuột.
     pub async fn execute_input_batch(
         self: &Arc<Self>,
         controller_id: &str,
         auto_enable_control: bool,
         events: Vec<TimedInputEvent>,
+        ax_only: bool,
     ) -> Result<ScreenStatus, String> {
         if auto_enable_control {
             self.ensure_control_ready().await?;
+        }
+        if ax_only {
+            return self.ax_only_click(&events).await;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some((nx, ny)) = Self::mac_single_click(&events) {
+            let backend = self.input.read().ok().and_then(|g| g.clone());
+            if let Some(InputBackend::Mac(ctrl)) = backend {
+                let (x, y) = ctrl.global_point(nx, ny);
+                // Nút AX bấm được không cần đưa con trỏ thật tới đó; lỗi thì rơi về chuột HID.
+                if crate::desktop::accessibility::press_at(x, y)
+                    .await
+                    .unwrap_or(false)
+                {
+                    return Ok(self.status());
+                }
+            }
         }
         for step in events {
             if let Err(e) = self.send_input(controller_id, step.event).await {
@@ -696,7 +910,68 @@ impl ScreenManager {
         Ok(self.status())
     }
 
-    /// Gửi một sự kiện chuột / bàn phím tới màn hình máy chủ.
+    /// Nhận diện đúng một lần click chuột trái (move, mouse_down, mouse_up cùng toạ độ).
+    /// Trả toạ độ chuẩn hoá của lần click; drag, click đôi và nút khác không khớp.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn mac_single_click(events: &[TimedInputEvent]) -> Option<(f64, f64)> {
+        use input::{MouseButton, RemoteInputEvent as E};
+        let [a, b, c] = events else { return None };
+        let (
+            E::Move { x: mx, y: my },
+            E::MouseDown {
+                button: MouseButton::Left,
+                x: Some(dx),
+                y: Some(dy),
+            },
+            E::MouseUp {
+                button: MouseButton::Left,
+                x: Some(ux),
+                y: Some(uy),
+            },
+        ) = (&a.event, &b.event, &c.event)
+        else {
+            return None;
+        };
+        let same = |p: f64, q: f64| (p - q).abs() < 1e-9;
+        (same(*mx, *dx) && same(*mx, *ux) && same(*my, *dy) && same(*my, *uy)).then_some((*mx, *my))
+    }
+
+    /// Click chỉ qua trợ năng (AXPress tại điểm click), không đưa con trỏ thật tới đó.
+    /// Không có nút bấm được tại điểm đó thì trả lỗi, không rơi về chuột.
+    async fn ax_only_click(
+        self: &Arc<Self>,
+        events: &[TimedInputEvent],
+    ) -> Result<ScreenStatus, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let Some((nx, ny)) = Self::mac_single_click(events) else {
+                return Err(
+                    "axOnly chỉ áp dụng cho một lần click trái (không kéo, không click đôi)."
+                        .into(),
+                );
+            };
+            let backend = self.input.read().ok().and_then(|g| g.clone());
+            let Some(InputBackend::Mac(ctrl)) = backend else {
+                return Err("Điều khiển từ xa chưa sẵn sàng trên máy chủ".into());
+            };
+            let (x, y) = ctrl.global_point(nx, ny);
+            return match crate::desktop::accessibility::press_at(x, y).await {
+                Ok(true) => Ok(self.status()),
+                Ok(false) => Err(
+                    "Không có nút bấm được qua trợ năng tại điểm này. Không đưa con trỏ tới để tránh chiếm chuột."
+                        .into(),
+                ),
+                Err(error) => Err(error),
+            };
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = events;
+            Err("axOnly chỉ dùng được trên macOS.".into())
+        }
+    }
+
+    /// Dùng chung với socket Flutter. Chính sách MCP chỉ áp dụng một lần trước lô REST.
     pub async fn send_input(
         &self,
         socket_id: &str,
@@ -718,6 +993,7 @@ impl ScreenManager {
         match backend {
             InputBackend::Linux(portal) => portal.send_input(event).await,
             InputBackend::Mac(mac_ctrl) => mac_ctrl.send_input(event),
+            InputBackend::Window(session) => session.send_input(event).await,
         }
     }
 
@@ -740,6 +1016,11 @@ impl ScreenManager {
                 InputBackend::Mac(mac_ctrl) => {
                     mac_ctrl.send_input(input::RemoteInputEvent::ReleaseAll)
                 }
+                InputBackend::Window(session) => {
+                    session
+                        .send_input(input::RemoteInputEvent::ReleaseAll)
+                        .await
+                }
             };
         }
     }
@@ -757,8 +1038,9 @@ impl ScreenManager {
             s.control_error.clear();
         });
         let preferred = self.preferred_screen.lock().map(|g| *g).unwrap_or(0);
+        let granted = self.mac_granted_snapshot();
         let (mut child, stdout, frame_w, frame_h, chosen, mac_screens) =
-            match mac::start_screen(preferred).await {
+            match mac::start_screen(preferred, granted.as_deref()).await {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::warn!("Không bật được quay màn hình trên macOS: {e}");
@@ -813,7 +1095,7 @@ impl ScreenManager {
             self.set_input(None);
         }
 
-        let screen_infos = mac_screen_infos(&mac_screens, chosen);
+        let screen_infos = mac_screen_infos(&mac_screens, chosen, granted.as_deref());
         let url = viewer_url();
         *guard = Some(Running {
             generation,
@@ -825,6 +1107,7 @@ impl ScreenManager {
             cached_screens: Vec::new(),
             mac_screens,
             active_screen: chosen,
+            window: None,
         });
         self.update_status(|s| {
             s.starting = false;
@@ -1039,6 +1322,7 @@ impl ScreenManager {
             cached_screens,
             mac_screens: Vec::new(),
             active_screen: chosen,
+            window: None,
         });
         drop(guard);
         self.update_status(|s| {
@@ -1100,6 +1384,8 @@ impl ScreenManager {
             s.control_available = false;
             s.control_error.clear();
             s.screens.clear();
+            s.source = "monitor".into();
+            s.active_window = None;
         });
         let running = self.running.lock().await.take();
         self.frames.clear();
@@ -1111,7 +1397,7 @@ impl ScreenManager {
     }
 
     /// Pipeline kết thúc do lỗi hoặc nguồn bị đóng (không phải do người dùng tắt)
-    async fn capture_ended(&self, generation: u64) {
+    async fn capture_ended(self: &Arc<Self>, generation: u64) {
         let mut guard = self.running.lock().await;
         let matches = guard.as_ref().is_some_and(|r| r.generation == generation);
         if !matches {
@@ -1123,6 +1409,14 @@ impl ScreenManager {
         }
         self.frames.clear();
         self.tiles.clear();
+        if guard.as_ref().is_some_and(|r| r.window.is_some()) {
+            // Quay cửa sổ: phân biệt đổi cỡ / cửa sổ đóng / lỗi
+            if let Some(r) = guard.take() {
+                drop(guard);
+                self.window_capture_ended(r).await;
+            }
+            return;
+        }
         if let Some(r) = guard.take() {
             if let Some(portal) = r.portal {
                 portal.close().await;
@@ -1163,10 +1457,16 @@ fn portal_screen_infos(streams: &[portal::PortalStreamInfo], active: usize) -> V
         .collect()
 }
 
-fn mac_screen_infos(screens: &[mac::MacScreenDevice], active: usize) -> Vec<ScreenInfo> {
+/// Danh sách màn hình gửi cho client: chỉ những màn được cấp trong tray (giữ nguyên chỉ số thật)
+fn mac_screen_infos(
+    screens: &[mac::MacScreenDevice],
+    active: usize,
+    granted: Option<&[usize]>,
+) -> Vec<ScreenInfo> {
     screens
         .iter()
         .enumerate()
+        .filter(|(i, _)| granted.map_or(true, |g| g.contains(i)))
         .map(|(i, s)| ScreenInfo {
             index: i,
             name: format!("{} ({}×{})", s.name, s.width, s.height),
@@ -1189,11 +1489,11 @@ async fn wait_first_frame(child: &mut Child, frames: &frames::FrameHub) -> Resul
             return Ok(());
         }
         if let Ok(Some(_)) = child.try_wait() {
-            return Err("ffmpeg dừng ngay sau khi bật".into());
+            return Err("Tiến trình quay dừng ngay sau khi bật".into());
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(format!(
-                "Không nhận được khung hình từ ffmpeg sau {} giây",
+                "Không nhận được khung hình đầu tiên sau {} giây",
                 mac::FIRST_FRAME_TIMEOUT.as_secs()
             ));
         }
@@ -1206,6 +1506,9 @@ async fn end_running(mut r: Running) {
     r.reader.abort();
     if let Some(portal) = r.portal {
         portal.close().await;
+    }
+    if let Some(window) = r.window.take() {
+        window.close().await;
     }
 }
 
@@ -1268,8 +1571,131 @@ fn save_remote_restore_token(token: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mac_single_click_only_matches_one_left_click_at_one_point() {
+        use input::{MouseButton, RemoteInputEvent as E};
+        let ev = |event| TimedInputEvent { event, delay_ms: 0 };
+        let click = |x: f64, y: f64| {
+            vec![
+                ev(E::Move { x, y }),
+                ev(E::MouseDown {
+                    button: MouseButton::Left,
+                    x: Some(x),
+                    y: Some(y),
+                }),
+                ev(E::MouseUp {
+                    button: MouseButton::Left,
+                    x: Some(x),
+                    y: Some(y),
+                }),
+            ]
+        };
+        assert_eq!(
+            ScreenManager::mac_single_click(&click(0.25, 0.5)),
+            Some((0.25, 0.5))
+        );
+        // Kéo thả: toạ độ thả khác toạ độ nhấn
+        let mut drag = click(0.25, 0.5);
+        drag[2] = ev(E::MouseUp {
+            button: MouseButton::Left,
+            x: Some(0.9),
+            y: Some(0.5),
+        });
+        assert_eq!(ScreenManager::mac_single_click(&drag), None);
+        // Nút phải không dùng đường AX
+        let mut right = click(0.25, 0.5);
+        right[1] = ev(E::MouseDown {
+            button: MouseButton::Right,
+            x: Some(0.25),
+            y: Some(0.5),
+        });
+        assert_eq!(ScreenManager::mac_single_click(&right), None);
+        // Click đôi (6 bước) và lô không phải click
+        let mut double = click(0.1, 0.1);
+        double.extend(click(0.1, 0.1));
+        assert_eq!(ScreenManager::mac_single_click(&double), None);
+        assert_eq!(
+            ScreenManager::mac_single_click(&[ev(E::Scroll { dx: 0.0, dy: 1.0 })]),
+            None
+        );
+    }
+
     use super::*;
     use socketioxide::SocketIo;
+
+    #[tokio::test]
+    async fn pointer_decision_matrix() {
+        let (_, io) = SocketIo::new_svc();
+        let manager = ScreenManager::new(io);
+        assert_eq!(manager.check_pointer_policy(PointerPolicy::Allow), Ok(()));
+        assert_eq!(
+            manager.check_pointer_policy(PointerPolicy::Deny),
+            Err(POINTER_DENIED)
+        );
+        assert!(manager.authorize_mcp_input(false, "", 1).await.is_ok());
+    }
+
+    #[tokio::test]
+    #[ignore = "Cần HOME và DB thử nghiệm riêng với MUOP_ISOLATED=1"]
+    async fn isolated_pointer_authorization() {
+        use crate::{chat::AppState, infra::isolation};
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
+        use serde_json::{json, Value};
+        use tower::Service;
+        assert!(isolation::is_isolated());
+        isolation::validate().unwrap();
+        assert!(crate::desktop::supported());
+        let (_, io) = SocketIo::new_layer();
+        let state = AppState::new(io);
+        let screen = &state.screen;
+        let app = crate::api::router().with_state::<()>(state.clone());
+        let post = |path: &'static str, data: Option<Value>| {
+            let mut app = app.clone();
+            async move {
+                let req = Request::post(path);
+                let req = match data {
+                    Some(value) => req
+                        .header("content-type", "application/json")
+                        .body(Body::from(value.to_string())),
+                    None => req.body(Body::empty()),
+                }
+                .unwrap();
+                let response = app.call(req).await.unwrap();
+                assert_eq!(response.status(), 200);
+                let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+                serde_json::from_slice::<Value>(&bytes).unwrap()
+            }
+        };
+        let authorize = "/api/screen/authorize-pointer";
+        let settings = "/api/desktop/policy";
+        let window = Duration::from_secs(600);
+        for policy in ["allow", "deny"] {
+            let saved = post(settings, Some(json!({"policy":policy}))).await;
+            assert_eq!(saved, json!({"ok":true,"policy":policy}));
+            let before = ledger::recent_count(window);
+            let response = post(authorize, None).await;
+            let allowed = policy == "allow";
+            assert_eq!(response["ok"], allowed);
+            assert_eq!(response["policy"], policy);
+            assert_eq!(screen.check_pointer_allowed_now().await.is_ok(), allowed);
+            if allowed {
+                assert_eq!(ledger::recent_entries(1)[0].source, "remote");
+            } else {
+                assert!(response["error"].is_string());
+            }
+            assert_eq!(
+                screen.authorize_mcp_input(true, "test", 1).await.is_ok(),
+                allowed
+            );
+            assert_eq!(
+                ledger::recent_count(window),
+                before + if allowed { 2 } else { 0 }
+            );
+        }
+    }
 
     #[tokio::test]
     async fn stop_immediately_clears_starting_and_unblocks_waiters() {
@@ -1288,6 +1714,38 @@ mod tests {
         assert!(!manager.status().starting);
         assert!(!manager.status().streaming);
         assert_ne!(*rx.borrow_and_update(), gen);
+    }
+
+    #[tokio::test]
+    async fn failed_window_select_returns_to_monitor_source_with_error() {
+        let (_svc, io) = SocketIo::new_svc();
+        let manager = ScreenManager::new(io);
+        // Id không tồn tại: dù chưa có extension/helper hay không thấy cửa sổ đều phải lỗi
+        let err = manager.select_window(u64::MAX).await.unwrap_err();
+        let st = manager.status();
+        assert!(!err.is_empty());
+        assert_eq!(st.source, "monitor");
+        assert!(st.active_window.is_none());
+        assert!(!st.starting && !st.streaming);
+        assert_eq!(st.error, err);
+    }
+
+    #[tokio::test]
+    async fn stop_resets_window_source() {
+        let (_svc, io) = SocketIo::new_svc();
+        let manager = ScreenManager::new(io);
+        manager.update_status(|s| {
+            s.source = "window".into();
+            s.active_window = Some(window::ActiveWindow {
+                id: 1,
+                title: "t".into(),
+                app: "a".into(),
+            });
+        });
+        manager.stop().await;
+        let st = manager.status();
+        assert_eq!(st.source, "monitor");
+        assert!(st.active_window.is_none());
     }
 
     #[test]

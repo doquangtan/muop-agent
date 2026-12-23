@@ -4,6 +4,8 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/config/server_config.dart';
 import 'package:muop_agent/core/di/app_dependencies.dart';
+import 'package:muop_agent/core/network/socket_gateway.dart';
+import 'package:muop_agent/core/storage/local_config_store.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/theme/chat_theme_painter.dart';
 import 'package:muop_agent/features/dashboard/presentation/widgets/chat_theme_picker_sheet.dart';
@@ -28,7 +30,6 @@ import 'package:muop_agent/features/chat/domain/chat_repository.dart';
 import 'package:muop_agent/features/chat/domain/model_groups.dart';
 import 'package:muop_agent/features/chat/domain/outgoing_message.dart';
 import 'package:muop_agent/features/chat/domain/pending_new_conversation.dart';
-import 'package:muop_agent/features/sessions/domain/selection_detail.dart';
 import 'package:muop_agent/features/chat/presentation/chat_canvas_view.dart';
 import 'package:muop_agent/features/interactions/presentation/interaction_dialogs.dart';
 import 'package:muop_agent/features/connection/domain/connection_repository.dart';
@@ -51,8 +52,8 @@ import 'package:muop_agent/features/sftp/presentation/download_progress.dart';
 import 'package:muop_agent/features/server_files/domain/server_file_entities.dart';
 import 'package:muop_agent/features/server_files/domain/server_files_repository.dart';
 import 'package:muop_agent/features/server_files/presentation/server_file_browser_sheet.dart';
+import 'package:muop_agent/features/sessions/data/conversation_sync_controller.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
-import 'package:muop_agent/features/sessions/domain/step_merge.dart';
 import 'package:muop_agent/features/sessions/domain/session_repository.dart';
 import 'package:muop_agent/features/sessions/domain/session_share.dart';
 import 'package:muop_agent/features/sessions/presentation/share_history_sheet.dart';
@@ -102,6 +103,20 @@ class DashboardScreenView extends ConsumerStatefulWidget {
     required this.onToggleTheme,
     required this.seedColor,
     required this.onSeedColorChanged,
+    this.socketTransport,
+    this.sessionRepository,
+    this.chatRepository,
+    this.connectionRepository,
+    this.interactionsRepository,
+    this.projectsRepository,
+    this.serverFilesRepository,
+    this.bridgeRepository,
+    this.fsmountRepository,
+    this.syncController,
+    this.peerWatchController,
+    this.enableSetupCheck = true,
+    this.enableInitialQuotaFetch = true,
+    this.enableInitialPeerRefresh = true,
   });
 
   final String serverAddress;
@@ -109,12 +124,30 @@ class DashboardScreenView extends ConsumerStatefulWidget {
   final VoidCallback onToggleTheme;
   final Color seedColor;
   final ValueChanged<Color> onSeedColorChanged;
+  final SocketTransport? socketTransport;
+  final SessionRepository? sessionRepository;
+  final ChatRepository? chatRepository;
+  final ConnectionRepository? connectionRepository;
+  final InteractionsRepository? interactionsRepository;
+  final ProjectsRepository? projectsRepository;
+  final ServerFilesRepository? serverFilesRepository;
+  final BridgeRepository? bridgeRepository;
+  final FsmountRepository? fsmountRepository;
+  final ConversationSyncController? syncController;
+  final BridgePeerWatchController? peerWatchController;
+  final bool enableSetupCheck;
+  final bool enableInitialQuotaFetch;
+  final bool enableInitialPeerRefresh;
 
   @override
   ConsumerState<DashboardScreenView> createState() => _DashboardScreenState();
 }
 
-class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
+class _DashboardScreenState extends ConsumerState<DashboardScreenView>
+    with WidgetsBindingObserver {
+  static const String _pendingNewStorageFile = 'pending_new_conversations.json';
+  static const Duration _pendingNewMaxAge = Duration(days: 7);
+
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
 
   /// Trang SSH / Docker / log đang mở trong vùng chính (desktop), xếp chồng lên màn hình chính
@@ -125,12 +158,19 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   final PanelHeaderNotifier _panelHeaderNotifier = PanelHeaderNotifier();
   final ValueNotifier<ExploreTarget> _exploreTargetNotifier =
       ValueNotifier<ExploreTarget>(const ExploreTarget(projectRoot: ''));
-  final ChatRepository _chatRepo = AppDependencies.chat;
-  final ConnectionRepository _connectionRepo = AppDependencies.connection;
-  final InteractionsRepository _interactionsRepo = AppDependencies.interactions;
-  final ProjectsRepository _projectsRepo = AppDependencies.projects;
-  final ServerFilesRepository _serverFilesRepo = AppDependencies.serverFiles;
-  final SessionRepository _sessionsRepo = AppDependencies.sessions;
+  late final SocketTransport _socketTransport;
+  late final ChatRepository _chatRepo;
+  late final ConnectionRepository _connectionRepo;
+  late final InteractionsRepository _interactionsRepo;
+  late final ProjectsRepository _projectsRepo;
+  late final ServerFilesRepository _serverFilesRepo;
+  late final SessionRepository _sessionsRepo;
+  late final BridgeRepository _bridgeRepo;
+  late final FsmountRepository _fsmountRepo;
+  late final ConversationSyncController _syncController;
+  late final bool _ownsSyncController;
+  late final BridgePeerWatchController _peerWatchController;
+  late final bool _ownsPeerWatchController;
   final TextEditingController _searchController = TextEditingController();
 
   String get _serverAddress => widget.serverAddress;
@@ -141,6 +181,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   String _serverWorkspaceRoot = '';
   String _serverHomeDir = '';
 
+  /// Danh sách tóm tắt sidebar (không chứa steps chi tiết của hội thoại local).
   List<ConversationSession> _sessions = [];
   List<ProjectWorkspace> _projects = [];
   List<String> _availableModels = defaultModels;
@@ -150,11 +191,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   Map<String, String> _localLabels = {};
 
   // Máy phụ qua cầu nối (xem features/bridge). Model máy phụ có tiền tố `peer:`.
-  final BridgeRepository _bridgeRepo = AppDependencies.bridge;
   StreamSubscription<BridgeEvent>? _bridgeEventSub;
   bool _peerConnected = false;
   // Mount thủ công project (xem features/fsmount): mount trên máy này và trên máy phụ
-  final FsmountRepository _fsmountRepo = AppDependencies.fsmount;
   StreamSubscription<void>? _fsmountSub;
   List<MountEntry> _localMounts = const [];
   List<MountEntry> _peerMounts = const [];
@@ -167,6 +206,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   Map<String, String> _peerLabels = const {};
   // Conversation chạy trên máy phụ: không nằm trong danh sách của máy đang kết nối
   final Set<String> _peerSessionIds = {};
+  // Stream đang chạy của phiên máy phụ thuần (đồng bộ từ room `bridge-peer:<id>`)
+  final Map<String, ChatTurnStreamState> _peerActiveStreams = {};
+  ConversationSyncPhase? _lastObservedPeerSyncPhase;
+  String? _lastObservedPeerConvId;
 
   /// Mức suy nghĩ (effort) do CLI của server hỗ trợ; rỗng cho tới khi có meta
   List<String> _effortLevels = const [];
@@ -180,8 +223,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   int _quotaRequestSeq = 0;
   // Phạm vi đã yêu cầu lần gần nhất (null: chưa yêu cầu)
   String? _quotaFetchedScope;
-  Map<String, ChatTurnStreamState> _activeStreams = {};
-  // Provider (claude-cli / agy) của các cuộc chat vừa gửi, dùng khi session chưa có trong snapshot
+  // Provider (claude-cli / agy / codex) của các cuộc chat vừa gửi, dùng khi session chưa có trong sidebar
   final Map<String, String> _sourceByConversation = {};
 
   ProjectWorkspace? _activeChatProject;
@@ -191,14 +233,24 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   final Map<String, String> _modelBySession = {};
   bool _isNewConversationMode = false;
   bool _isSendingPrompt = false;
+  bool _sendDispatchBusy = false;
 
-  /// Lượt gửi đang chờ máy chủ gắn conversation id (chỉ khi gửi vào conversation chưa có id).
-  /// Stream đầu tiên khớp lượt này mới được chuyển khung chat sang conversation đó.
-  PendingNewConversation? _pendingNewConversation;
+  /// Mã bản nháp riêng cho mỗi lần mở chat mới (thay khóa chung `pending_optimistic`).
+  String _currentDraftId = newDraftId();
 
-  /// Tin nhắn vừa gửi từ app, theo khóa đích (id conversation, hoặc `pending_optimistic` khi chưa có).
-  /// Hiện ngay trên khung chat; máy chủ xác nhận thì giữ nguyên, lỗi thì có thử lại/huỷ.
-  Map<String, List<OutgoingMessage>> _outgoing = {};
+  /// Các tin đầu của phiên chat mới đang chờ ID hoặc tra cứu trạng thái, khóa theo `draftId`.
+  final Map<String, PendingNewConversation> _pendingNewByDraft = {};
+
+  /// Trạng thái bong bóng gửi tạm (`sending` / `failed`), bản ghi đối soát (`pending` / `unknown`),
+  /// và khóa chống gửi lặp độc lập theo `clientMessageId`.
+  OutgoingDispatchState _outgoingState = const OutgoingDispatchState();
+
+  /// Các `clientMessageId` đang gọi `GET /api/chat/message-status` để chặn gọi trùng.
+  final Set<String> _checkingStatusIds = {};
+
+  /// Theo dõi chuyển pha của [_syncController] để đối soát tương tác/git khi vừa vào trạng thái synced.
+  ConversationSyncPhase? _lastObservedSyncPhase;
+  String? _lastObservedSyncRootId;
 
   /// Rail hội thoại được ghim (mở rộng hẳn) trên desktop; mặc định hiện sidebar
   bool _showDesktopSidebar = true;
@@ -221,24 +273,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   final Set<String> _pinningSessionIds = {};
   final Set<String> _pinningProjectNames = {};
 
-  StreamSubscription<List<ConversationSession>>? _sessionsListSub;
+  StreamSubscription<List<SessionSummary>>? _sessionsSummaryListSub;
+  StreamSubscription<SessionSummary>? _sessionSummarySub;
   StreamSubscription<ServerMeta>? _metaSub;
-  StreamSubscription<Map<String, ChatTurnStreamState>>? _activeStreamsSub;
   StreamSubscription<String>? _sessionRemovedSub;
-  StreamSubscription<ChatTurnStreamState>? _chatStreamSub;
-
-  /// Các cập nhật stream chờ gộp: mỗi conversation chỉ giữ bản mới nhất
-  final Map<String, ChatTurnStreamState> _pendingStreamStates = {};
-  Timer? _streamFlushTimer;
-
-  /// Gộp cập nhật streaming tối đa 10 lần/giây. Mỗi lần setState dựng lại cả dashboard,
-  /// nên gửi theo từng chunk làm GPU/CPU tăng theo số chunk thay vì theo số hiển thị.
-  static const Duration _streamFlushEvery = Duration(milliseconds: 100);
   StreamSubscription<bool>? _socketStatusSub;
-  StreamSubscription<ConversationSession>? _sessionUpdateSub;
   StreamSubscription<List<ProjectWorkspace>>? _projectsSub;
   StreamSubscription<void>? _quotasSub;
-  StreamSubscription<ConversationSession>? _filesChangeSub;
   StreamSubscription<List<PendingRetry>>? _retrySub;
   StreamSubscription<List<ScheduledSend>>? _scheduleSub;
   StreamSubscription<List<RetryDecision>>? _retryDecisionSub;
@@ -254,9 +295,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
 
   /// Conversation đang gửi yêu cầu hẹn gửi lại / bỏ qua quyết định
   final Set<String> _decisionBusyConversations = {};
-  // Conversation đang tải chi tiết (lịch sử bước) và conversation tải lỗi
-  final Set<String> _detailLoadingIds = {};
-  final Set<String> _detailFailedIds = {};
 
   /// Trạng thái Git changes thật của dự án đang mở (dùng cho Banner Task & Tab Changes)
   ServerGitStatus? _activeGitStatus;
@@ -275,51 +313,138 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
 
   List<AIQuestion> _pendingAIQuestions = [];
   PendingClaudeInteraction? _pendingClaudeInteraction;
-  String? _currentConversationRoom;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _socketTransport = widget.socketTransport ?? AppDependencies.socket;
+    _chatRepo = widget.chatRepository ?? AppDependencies.chat;
+    _connectionRepo = widget.connectionRepository ?? AppDependencies.connection;
+    _interactionsRepo =
+        widget.interactionsRepository ?? AppDependencies.interactions;
+    _projectsRepo = widget.projectsRepository ?? AppDependencies.projects;
+    _serverFilesRepo =
+        widget.serverFilesRepository ?? AppDependencies.serverFiles;
+    _sessionsRepo = widget.sessionRepository ?? AppDependencies.sessions;
+    _bridgeRepo = widget.bridgeRepository ?? AppDependencies.bridge;
+    _fsmountRepo = widget.fsmountRepository ?? AppDependencies.fsmount;
+    _ownsSyncController = widget.syncController == null;
+    _syncController =
+        widget.syncController ??
+        ConversationSyncController(
+          gateway: _socketTransport,
+          serverAddress: widget.serverAddress,
+          sessionRepository: _sessionsRepo,
+        );
+    _ownsPeerWatchController = widget.peerWatchController == null;
+    _peerWatchController =
+        widget.peerWatchController ??
+        BridgePeerWatchController(
+          gateway: _socketTransport,
+          watchTransport: _bridgeRepo is BridgePeerWatchTransport
+              ? _bridgeRepo as BridgePeerWatchTransport
+              : null,
+          serverAddress: widget.serverAddress,
+          fetchPeerSession: ({required address, required id}) =>
+              _bridgeRepo.fetchPeerSession(address, id: id),
+          initialPeerConnected: _peerConnected,
+        );
+    _isSocketLive = _syncController.state.isSocketLive;
+    _syncController.addListener(_onSyncStateChanged);
+    _peerWatchController.addListener(_onPeerWatchStateChanged);
     _bindRealtimeSocketStreams();
     _bindPeerStreams();
     // Sau khung hình đầu: tải dữ liệu và mở màn kiểm tra cài đặt không chạy trong pha build
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
+        unawaited(_restorePendingNewConversations());
         unawaited(_initEnvironmentAndLoad());
-        unawaited(_refreshPeer());
+        if (widget.enableInitialPeerRefresh) {
+          unawaited(_refreshPeer());
+        }
       }
     });
   }
 
   @override
+  void didUpdateWidget(covariant DashboardScreenView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.serverAddress != widget.serverAddress) {
+      _syncController.updateServerAddress(widget.serverAddress);
+      _peerWatchController.updateServerAddress(widget.serverAddress);
+      _peerActiveStreams.clear();
+      _pendingNewByDraft.clear();
+      _outgoingState = const OutgoingDispatchState();
+      _checkingStatusIds.clear();
+      _currentDraftId = newDraftId();
+      unawaited(_restorePendingNewConversations());
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed || !mounted) return;
+    final sid = _selectedSessionId;
+    if (!_isNewConversationMode && sid != null && sid.isNotEmpty) {
+      if (_peerSessionIds.contains(sid)) {
+        unawaited(_peerWatchController.onAppResume());
+      } else {
+        unawaited(_syncController.onAppResume());
+      }
+    }
+    unawaited(_reconcileAllUnconfirmedMessages());
+  }
+
+  @override
   void dispose() {
-    _sessionsListSub?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    _syncController.removeListener(_onSyncStateChanged);
+    if (_ownsSyncController) {
+      _syncController.dispose();
+    }
+    _peerWatchController.removeListener(_onPeerWatchStateChanged);
+    if (_ownsPeerWatchController) {
+      _peerWatchController.dispose();
+    }
+    _sessionsSummaryListSub?.cancel();
+    _sessionSummarySub?.cancel();
     _metaSub?.cancel();
-    _activeStreamsSub?.cancel();
     _sessionRemovedSub?.cancel();
-    _chatStreamSub?.cancel();
-    _streamFlushTimer?.cancel();
     _socketStatusSub?.cancel();
-    _sessionUpdateSub?.cancel();
     _projectsSub?.cancel();
     _quotasSub?.cancel();
     _retrySub?.cancel();
     _scheduleSub?.cancel();
     _retryDecisionSub?.cancel();
     _scheduleResultSub?.cancel();
-    _filesChangeSub?.cancel();
     _bridgeEventSub?.cancel();
     _fsmountSub?.cancel();
-    if (_currentConversationRoom != null) {
-      _sessionsRepo.leaveConversation(_currentConversationRoom!);
-    }
+    _searchController.dispose();
     _panelHeaderNotifier.dispose();
     _exploreTargetNotifier.dispose();
     super.dispose();
   }
 
-  /// Tương tác đang chờ của phiên đang chọn (câu hỏi AI, câu hỏi/kế hoạch Claude). Không hỏi định kỳ:
-  /// gọi khi phiên đổi, khi tải danh sách, và khi server báo `session:update` cho phiên này.
+  /// Kiểm tra xem hội thoại [conversationId] có đang mở và sẵn sàng nhận thao tác ghi không.
+  /// Dùng chung cho mọi callback thay đổi dữ liệu (gửi, dừng, hẹn giờ, hủy lịch, quyền, plan, câu hỏi).
+  bool _canMutateConversation(String? conversationId) {
+    final cid = conversationId?.trim() ?? '';
+    if (!_isSocketLive || _isNewConversationMode || cid.isEmpty) return false;
+    if (_selectedSessionId != cid) return false;
+    if (_peerSessionIds.contains(cid)) {
+      final peerSync = _peerWatchController.state;
+      return _peerConnected &&
+          _peerWatchController.canInteract &&
+          (peerSync.rootId == cid || peerSync.requestedConversationId == cid);
+    }
+    final sync = _syncController.state;
+    return sync.canInteract &&
+        (sync.rootId == cid || sync.requestedConversationId == cid);
+  }
+
+  /// Tương tác đang chờ của phiên đang chọn (câu hỏi AI, câu hỏi/kế hoạch Claude, lịch retry/hẹn giờ).
+  /// Không hỏi định kỳ: gọi khi vào pha synced của [ConversationSyncController] hoặc sau thao tác ghi.
   void _refreshActiveInteractions() {
     _refreshAIQuestions();
     _refreshClaudeInteraction();
@@ -426,6 +551,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     String decision,
     String feedback,
   ) async {
+    if (!_canMutateConversation(interaction.conversationId)) {
+      return _computeSyncBlockedReason() ??
+          'Hội thoại đang đồng bộ, vui lòng chờ.';
+    }
     final error = await _interactionsRepo.respondClaudeInteraction(
       conversationId: interaction.conversationId,
       toolUseId: interaction.toolUseId,
@@ -439,7 +568,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     if (!mounted) return error;
     if (error == null) {
       setState(() => _pendingClaudeInteraction = null);
-      _sessionsRepo.requestSync();
+    }
+    unawaited(_refreshClaudeInteraction());
+    if (!_peerSessionIds.contains(interaction.conversationId)) {
+      unawaited(_syncController.reconcile());
     }
     return error;
   }
@@ -453,53 +585,21 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
         question: question,
         onAnswered: () {
           _refreshAIQuestions();
+          if (!_isNewConversationMode &&
+              _selectedSessionId != null &&
+              !_peerSessionIds.contains(_selectedSessionId)) {
+            unawaited(_syncController.reconcile());
+          }
         },
       ),
     );
-  }
-
-  void _setupFileChangesListener() {
-    // Cancel listener cũ nếu có
-    _filesChangeSub?.cancel();
-
-    final activeSession = _activeSession;
-    if (activeSession == null) {
-      // Leave room cũ nếu không có active session
-      if (_currentConversationRoom != null) {
-        _sessionsRepo.leaveConversation(_currentConversationRoom!);
-        _currentConversationRoom = null;
-      }
-      return;
-    }
-
-    // Leave room cũ nếu đổi sang conversation khác
-    if (_currentConversationRoom != activeSession.id) {
-      if (_currentConversationRoom != null) {
-        _sessionsRepo.leaveConversation(_currentConversationRoom!);
-      }
-      // Join room mới
-      _sessionsRepo.joinConversation(activeSession.id);
-      _currentConversationRoom = activeSession.id;
-    }
-
-    // Lắng nghe file changes từ server
-    _filesChangeSub = _sessionsRepo.filesChangeStream.listen((updatedSession) {
-      if (!mounted) return;
-      // Update session data khi nhận file changes
-      setState(() {
-        final idx = _sessions.indexWhere((s) => s.id == updatedSession.id);
-        if (idx >= 0) {
-          _sessions[idx] = updatedSession;
-        }
-      });
-    });
   }
 
   /// Splash kiểm tra cài đặt trên server đang chọn; thiếu mục nào thì mở wizard cài đặt.
   /// Gọi khi mở app. Khi đổi IP từ màn Cài đặt, màn đó đã tự mở luồng (xem `ServerConfigSection`)
   /// nên chỉ mở lại khi địa chỉ này chưa được kiểm tra.
   Future<void> _runSetupCheck() async {
-    if (!mounted) return;
+    if (!mounted || !widget.enableSetupCheck) return;
     final address = _serverAddress;
     if (!ref.read(setupCheckedAddressProvider.notifier).claim(address)) return;
     await runSetupFlow(
@@ -515,28 +615,18 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       connected,
     ) {
       if (!mounted) return;
+      _syncController.setSocketLive(connected);
+      _peerWatchController.setSocketLive(connected);
       setState(() {
         _isSocketLive = connected;
         if (connected) {
           _isRemoteConnected = true;
-          // Đồng bộ lại toàn bộ snapshot ngay khi kết nối lại sau restart
-          _refreshSessions(silent: true);
-          // Kết nối lại: lấy lại trạng thái đếm ngược của conversation đang mở (không dựa vào event đã lỡ)
-          _refreshRetryState();
         }
       });
       if (connected) {
-        _resyncSelectedConversation();
+        unawaited(_reconcileAllUnconfirmedMessages());
         unawaited(_refreshActiveGitStatus(force: true));
       }
-    });
-
-    // Lắng nghe cập nhật granular cho từng conversation riêng lẻ
-    _sessionUpdateSub = _sessionsRepo.sessionUpdateStream.listen((
-      updatedSession,
-    ) {
-      if (!mounted) return;
-      _handleSessionUpdate(updatedSession);
     });
 
     // Lắng nghe cập nhật Projects độc lập
@@ -554,7 +644,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       unawaited(_refreshActiveGitStatus(force: true));
     });
 
-    // Lắng nghe cập nhật Model Quotas độc lập
     // Server báo quota đổi: tải lại quota của màn đang mở
     _quotasSub = _sessionsRepo.quotasChangedStream.listen((_) {
       if (!mounted) return;
@@ -590,9 +679,17 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       });
     });
 
-    _sessionsListSub = _sessionsRepo.sessionsListStream.listen((list) {
+    // Sidebar tách riêng khỏi kho chi tiết ChatView: chỉ nhận SessionSummary qua `sessions:list` và `session:summary`.
+    _sessionsSummaryListSub = _sessionsRepo.sessionsSummaryListStream.listen((
+      summaries,
+    ) {
       if (!mounted) return;
-      _applySessionsList(list);
+      _applySessionSummaries(summaries);
+    });
+
+    _sessionSummarySub = _sessionsRepo.sessionSummaryStream.listen((summary) {
+      if (!mounted) return;
+      _applySingleSessionSummary(summary);
     });
 
     _metaSub = _sessionsRepo.metaStream.listen((meta) {
@@ -600,256 +697,285 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       _applyServerMeta(meta);
     });
 
-    _activeStreamsSub = _sessionsRepo.activeStreamsStream.listen((streams) {
-      if (!mounted) return;
-      _applyActiveStreams(streams);
-    });
-
     _sessionRemovedSub = _sessionsRepo.sessionRemovedStream.listen((id) {
       if (!mounted) return;
       _applySessionRemoved(id);
     });
-
-    _chatStreamSub = _chatRepo.chatStream.listen((streamState) {
-      if (!mounted) return;
-      _pendingStreamStates[streamState.conversationId] = streamState;
-      // Kết thúc lượt thì áp dụng ngay (không chờ nhịp gộp), để trạng thái đúng tức thời
-      if (!streamState.isRunning) {
-        _flushChatStreams();
-        return;
-      }
-      _streamFlushTimer ??= Timer(_streamFlushEvery, _flushChatStreams);
-    });
   }
 
-  /// Áp dụng các cập nhật stream đã gộp trong một lần setState
-  void _flushChatStreams() {
-    _streamFlushTimer?.cancel();
-    _streamFlushTimer = null;
-    if (!mounted || _pendingStreamStates.isEmpty) return;
-    final batch = List<ChatTurnStreamState>.of(_pendingStreamStates.values);
-    _pendingStreamStates.clear();
+  /// Phản ứng với nguồn dữ liệu duy nhất của ChatView local ([ConversationSyncController]).
+  void _onSyncStateChanged() {
+    if (!mounted) return;
+    final sync = _syncController.state;
+    final prevPhase = _lastObservedSyncPhase;
+    final prevRoot = _lastObservedSyncRootId;
+    _lastObservedSyncPhase = sync.phase;
+    _lastObservedSyncRootId = sync.rootId;
+
+    var persistedPendingChanged = false;
+    var nextOutgoing = _outgoingState;
+    for (final step in sync.steps) {
+      final cmid = step.clientMessageId.trim();
+      if (cmid.isEmpty) continue;
+      if (nextOutgoing.containsId(cmid) ||
+          !nextOutgoing.settledIds.contains(cmid)) {
+        nextOutgoing = settleOutgoingFromSocket(nextOutgoing, cmid);
+      }
+      final removedDrafts = <String>[];
+      _pendingNewByDraft.forEach((draftKey, pending) {
+        if (pending.matchesClientMessageId(cmid)) {
+          removedDrafts.add(draftKey);
+        }
+      });
+      if (removedDrafts.isNotEmpty) {
+        for (final key in removedDrafts) {
+          _pendingNewByDraft.remove(key);
+        }
+        persistedPendingChanged = true;
+      }
+    }
+
+    final enteredSynced =
+        sync.phase == ConversationSyncPhase.synced &&
+        (prevPhase != ConversationSyncPhase.synced || prevRoot != sync.rootId);
+
     setState(() {
-      for (final streamState in batch) {
-        _activeStreams = {
-          ..._activeStreams,
-          streamState.conversationId: streamState,
-        };
-        // Chuyển sang conversation thật khi stream CỦA LƯỢT VỪA GỬI (pending_optimistic) đã có id.
-        // Chỉ nhận stream khớp prompt và không thuộc conversation đã có lúc gửi: stream của conversation
-        // khác đang chạy không được kéo khung chat đi. Người dùng đã tự chọn conversation khác thì không đổi.
-        final pendingNew = _pendingNewConversation;
-        if (pendingNew != null &&
-            (_isNewConversationMode || _selectedSessionId == null) &&
-            _activeStreams.containsKey('pending_optimistic') &&
-            matchesPendingNewConversation(
-              pending: pendingNew,
-              conversationId: streamState.conversationId,
-              streamPrompt: streamState.userPrompt,
-              isRunning: streamState.isRunning,
-            )) {
-          _pendingNewConversation = null;
-          _isNewConversationMode = false;
-          _selectedSessionId = streamState.conversationId;
-          _activeStreams = Map<String, ChatTurnStreamState>.from(_activeStreams)
-            ..remove('pending_optimistic');
-        }
-      }
-    });
-  }
+      _isSocketLive = sync.isSocketLive;
+      if (sync.isSocketLive) _isRemoteConnected = true;
+      _outgoingState = nextOutgoing;
 
-  /// Cập nhật một conversation duy nhất mà không ghi đè làm mất các conversation cũ
-  void _handleSessionUpdate(ConversationSession updated) {
-    if (updated.id == _activeSession?.id) _refreshActiveInteractions();
-    setState(() {
-      final existingIndex = _sessions.indexWhere((s) => s.id == updated.id);
-      if (existingIndex >= 0) {
-        final existing = _sessions[existingIndex];
-        final mergedFiles = _mergeFilesTouched(
-          existing.filesTouched,
-          updated.filesTouched,
-        );
-        final mergedLanes = _carryLanes(existing.subagentLanes, updated);
-        final mergedMembers = _carryMergedMembers(
-          existing.mergedMembers,
-          updated,
-        );
-
-        final finalSteps = preserveOlderSteps(existing.steps, updated.steps);
-
-        final merged = updated.copyWith(
-          steps: finalSteps,
-          filesTouched: mergedFiles,
-          subagentLanes: mergedLanes,
-          mergedMembers: mergedMembers,
-        );
-
-        _sessions[existingIndex] = merged;
-      } else {
-        // Conversation mới tinh vừa được tạo trên server!
-        _sessions.insert(0, updated);
+      // Chuẩn hóa selection theo rootId mà server xác nhận qua ACK watch.
+      if (!_isNewConversationMode &&
+          sync.rootId != null &&
+          sync.rootId!.isNotEmpty &&
+          _selectedSessionId != null &&
+          !_peerSessionIds.contains(_selectedSessionId) &&
+          _selectedSessionId == sync.requestedConversationId &&
+          _selectedSessionId != sync.rootId) {
+        _selectedSessionId = sync.rootId;
       }
 
-      // Sắp xếp các session theo updatedAt mới nhất lên đầu
-      _sessions.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
-
-      // Cập nhật lại số lượng sessionCount, runningCount và tổng token dự án
-      final pIndex = _projects.indexWhere((p) => p.name == updated.projectName);
-      if (pIndex >= 0) {
-        final p = _projects[pIndex];
-        final projectSessions = _sessions
-            .where((s) => s.projectName == p.name)
-            .toList();
-        final count = projectSessions.length;
-        final running = projectSessions
-            .where((s) => s.status == AgentStatus.running)
-            .length;
-        var sumIn = 0;
-        var sumOut = 0;
-        for (final s in projectSessions) {
-          sumIn += s.totalInputTokens;
-          sumOut += s.totalOutputTokens;
-          for (final l in s.subagentLanes) {
-            if (l.spawned && l.id != 'Coordinator') {
-              sumIn += l.totalInputTokens;
-              sumOut += l.totalOutputTokens;
-            }
-          }
-        }
-        _projects[pIndex] = p.copyWith(
-          sessionCount: count,
-          runningCount: running,
-          lastActiveAt: updated.updatedAt,
-          totalInputTokens: sumIn > p.totalInputTokens
-              ? sumIn
-              : p.totalInputTokens,
-          totalOutputTokens: sumOut > p.totalOutputTokens
-              ? sumOut
-              : p.totalOutputTokens,
-        );
-        if (_activeChatProject?.name == p.name) {
-          _activeChatProject = _projects[pIndex];
-        }
-      }
-
-      if (_selectedSessionId == updated.id) {
-        if (updated.isInterrupted ||
-            updated.status == AgentStatus.interrupted ||
-            updated.status == AgentStatus.completed) {
+      // Cập nhật metadata trên sidebar từ session đã sync (không đổi lựa chọn).
+      final syncedSession = sync.session;
+      if (syncedSession != null && syncedSession.id.isNotEmpty) {
+        final summary = SessionSummary.fromConversationSession(syncedSession);
+        _upsertSidebarSummaryInPlace(summary);
+        if (syncedSession.isInterrupted ||
+            syncedSession.status == AgentStatus.interrupted ||
+            syncedSession.status == AgentStatus.completed) {
           _isSendingPrompt = false;
         }
-        _syncDefaultSelections();
       }
-    });
-    if (updated.id == _activeSession?.id ||
-        updated.projectPath == _resolveActiveGitProjectPath()) {
-      unawaited(
-        _refreshActiveGitStatus(
-          force: updated.status != AgentStatus.running,
-        ),
-      );
-    }
-  }
-
-  /// Lane của session: khi server đã dựng đầy đủ (`lanesLoaded`) thì lấy đúng danh sách đó, kể cả
-  /// rỗng (lượt không gọi subagent). Snapshot gọn không mang lane: giữ lane cũ, nhưng khi session đã
-  /// dừng thì không giữ trạng thái đang chạy của lane cũ.
-  List<SubagentLane> _carryLanes(
-    List<SubagentLane> existing,
-    ConversationSession incoming,
-  ) {
-    if (incoming.lanesLoaded || incoming.subagentLanes.isNotEmpty) {
-      return incoming.subagentLanes;
-    }
-    if (incoming.status == AgentStatus.running) return existing;
-    return [for (final lane in existing) lane.settledFor(incoming.status)];
-  }
-
-  /// Danh sách thành viên ghép của session: giữ lại bản đã nạp khi snapshot gọn chưa mang chi tiết
-  List<MergedMemberSummary> _carryMergedMembers(
-    List<MergedMemberSummary> existing,
-    ConversationSession incoming,
-  ) {
-    if (incoming.lanesLoaded || incoming.mergedMembers.isNotEmpty) {
-      return incoming.mergedMembers;
-    }
-    if (incoming.status == AgentStatus.running) return existing;
-    return [
-      for (final m in existing)
-        m.status == AgentStatus.running
-            ? m.copyWith(status: incoming.status)
-            : m,
-    ];
-  }
-
-  /// Gộp danh sách session mới với dữ liệu đã nạp (steps, files, lanes) của session cũ
-  List<ConversationSession> _mergeSessionList(
-    List<ConversationSession> incoming,
-  ) {
-    final merged = <ConversationSession>[];
-    for (final s in incoming) {
-      final existing = _sessions.where((old) => old.id == s.id).firstOrNull;
-      if (existing == null) {
-        merged.add(s);
-        continue;
-      }
-      final mergedFiles = _mergeFilesTouched(
-        existing.filesTouched,
-        s.filesTouched,
-      );
-      final mergedLanes = _carryLanes(existing.subagentLanes, s);
-      final mergedMembers = _carryMergedMembers(existing.mergedMembers, s);
-      final steps = preserveOlderSteps(existing.steps, s.steps);
-      merged.add(
-        s.copyWith(
-          steps: steps,
-          filesTouched: mergedFiles,
-          subagentLanes: mergedLanes,
-          mergedMembers: mergedMembers,
-        ),
-      );
-    }
-    // Conversation của máy phụ không nằm trong danh sách này: giữ lại khi danh sách local được làm mới
-    for (final existing in _sessions) {
-      if (_peerSessionIds.contains(existing.id) &&
-          !merged.any((m) => m.id == existing.id)) {
-        merged.add(existing);
-      }
-    }
-    // Server trả tối đa 500 conversation: khi đạt giới hạn thì giữ lại các session cũ để không mất lịch sử
-    if (incoming.length >= 500) {
-      for (final existing in _sessions) {
-        if (!merged.any((s) => s.id == existing.id)) {
-          merged.add(existing);
-        }
-      }
-    }
-    merged.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
-    return merged;
-  }
-
-  /// `sessions:list`: danh sách conversation (không kèm steps)
-  void _applySessionsList(List<ConversationSession> list) {
-    setState(() {
-      _isRemoteConnected = true;
-      _sessions = _mergeSessionList(list);
-      _isLoading = false;
       _syncDefaultSelections();
     });
-    // Conversation được app tự chọn (lần đầu mở app) chưa có steps: tải chi tiết như khi người dùng bấm chọn
-    if (needsDetailForSelection(
-      selectedId: _selectedSessionId,
-      isNewConversationMode: _isNewConversationMode,
-      sessions: _sessions,
-      loadingIds: _detailLoadingIds,
-      failedIds: _detailFailedIds,
-    )) {
-      _loadFullSessionDetail(_selectedSessionId!);
+
+    if (persistedPendingChanged) {
+      unawaited(_persistPendingNewConversations());
+    }
+    if (enteredSynced) {
+      _syncExploreTarget();
+      _refreshActiveInteractions();
+      unawaited(_refreshActiveGitStatus(force: true));
+    }
+  }
+
+  /// Phản ứng với nguồn dữ liệu room `bridge-peer:<id>` của conversation máy phụ thuần ([BridgePeerWatchController]).
+  void _onPeerWatchStateChanged() {
+    if (!mounted) return;
+    final peerSync = _peerWatchController.state;
+    final prevPhase = _lastObservedPeerSyncPhase;
+    final prevConvId = _lastObservedPeerConvId;
+    final peerCid = peerSync.rootId ?? peerSync.requestedConversationId;
+    _lastObservedPeerSyncPhase = peerSync.phase;
+    _lastObservedPeerConvId = peerCid;
+
+    var persistedPendingChanged = false;
+    var nextOutgoing = _outgoingState;
+    for (final step in peerSync.steps) {
+      final cmid = step.clientMessageId.trim();
+      if (cmid.isEmpty) continue;
+      if (nextOutgoing.containsId(cmid) ||
+          !nextOutgoing.settledIds.contains(cmid)) {
+        nextOutgoing = settleOutgoingFromSocket(nextOutgoing, cmid);
+      }
+      final removedDrafts = <String>[];
+      _pendingNewByDraft.forEach((draftKey, pending) {
+        if (pending.matchesClientMessageId(cmid)) {
+          removedDrafts.add(draftKey);
+        }
+      });
+      if (removedDrafts.isNotEmpty) {
+        for (final key in removedDrafts) {
+          _pendingNewByDraft.remove(key);
+        }
+        persistedPendingChanged = true;
+      }
+    }
+
+    final enteredSynced =
+        peerSync.phase == ConversationSyncPhase.synced &&
+        (prevPhase != ConversationSyncPhase.synced || prevConvId != peerCid);
+
+    setState(() {
+      _isSocketLive = peerSync.isSocketLive;
+      if (peerSync.isSocketLive) _isRemoteConnected = true;
+      _outgoingState = nextOutgoing;
+
+      if (peerCid != null && peerCid.isNotEmpty) {
+        final stream = peerSync.activeStream;
+        if (stream != null) {
+          _peerActiveStreams[peerCid] = stream;
+        } else if (peerSync.phase == ConversationSyncPhase.closed ||
+            peerSync.hasSyncedOnce) {
+          _peerActiveStreams.remove(peerCid);
+        }
+      }
+
+      final watchedSession = peerSync.session;
+      if (watchedSession != null && watchedSession.id.isNotEmpty) {
+        _peerSessionIds.add(watchedSession.id);
+        final next = [..._sessions];
+        final idx = next.indexWhere((s) => s.id == watchedSession.id);
+        if (idx >= 0) {
+          final existing = next[idx];
+          next[idx] = watchedSession.copyWith(
+            steps: watchedSession.steps.isEmpty
+                ? existing.steps
+                : watchedSession.steps,
+          );
+        } else {
+          next.add(watchedSession);
+        }
+        next.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+        _sessions = next;
+        _recomputeProjectSidebarCounts(
+          watchedSession.projectName,
+          watchedSession.updatedAt,
+        );
+        if (watchedSession.isInterrupted ||
+            watchedSession.status == AgentStatus.interrupted ||
+            watchedSession.status == AgentStatus.completed) {
+          _isSendingPrompt = false;
+        }
+      }
+      if (peerSync.phase == ConversationSyncPhase.closed) {
+        _isSendingPrompt = false;
+      }
+      _syncDefaultSelections();
+    });
+
+    if (persistedPendingChanged) {
+      unawaited(_persistPendingNewConversations());
+    }
+    if (enteredSynced) {
+      _syncExploreTarget();
+      _refreshActiveInteractions();
+    }
+  }
+
+  /// Cập nhật một mục sidebar tại chỗ từ [SessionSummary]; không chạm kho chi tiết và không đổi selection.
+  void _upsertSidebarSummaryInPlace(SessionSummary summary) {
+    if (summary.id.isEmpty) return;
+    final metaSession = summary.toMetadataSession();
+    final idx = _sessions.indexWhere((s) => s.id == summary.id);
+    if (idx >= 0) {
+      _sessions[idx] = metaSession;
+    } else {
+      _sessions.insert(0, metaSession);
+    }
+    _sessions.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    _recomputeProjectSidebarCounts(summary.projectName, summary.updatedAt);
+  }
+
+  void _recomputeProjectSidebarCounts(String projectName, DateTime updatedAt) {
+    if (projectName.isEmpty) return;
+    final pIndex = _projects.indexWhere((p) => p.name == projectName);
+    if (pIndex < 0) return;
+    final p = _projects[pIndex];
+    final projectSessions = _sessions
+        .where((s) => s.projectName == p.name)
+        .toList();
+    final count = projectSessions.length;
+    final running = projectSessions
+        .where((s) => s.status == AgentStatus.running)
+        .length;
+    final nextProjects = List<ProjectWorkspace>.of(_projects);
+    nextProjects[pIndex] = p.copyWith(
+      sessionCount: count,
+      runningCount: running,
+      lastActiveAt: updatedAt,
+    );
+    _projects = nextProjects;
+    if (_activeChatProject?.name == p.name) {
+      _activeChatProject = _projects[pIndex];
+    }
+  }
+
+  /// `session:summary`: cập nhật tóm tắt từng conversation riêng lẻ trên sidebar.
+  void _applySingleSessionSummary(SessionSummary summary) {
+    setState(() {
+      _isRemoteConnected = true;
+      _upsertSidebarSummaryInPlace(summary);
+    });
+  }
+
+  /// `sessions:list`: danh sách tóm tắt sidebar (không kèm steps, không ghi đè kho chi tiết).
+  void _applySessionSummaries(List<SessionSummary> summaries) {
+    ConversationSession? autoSelected;
+    setState(() {
+      _isRemoteConnected = true;
+      final incoming = [for (final s in summaries) s.toMetadataSession()];
+      // Giữ lại các phiên máy phụ thuần trong sidebar khi danh sách local làm mới.
+      for (final existing in _sessions) {
+        if (_peerSessionIds.contains(existing.id) &&
+            !incoming.any((m) => m.id == existing.id)) {
+          incoming.add(existing);
+        }
+      }
+      if (summaries.length >= 500) {
+        for (final existing in _sessions) {
+          if (!incoming.any((s) => s.id == existing.id)) {
+            incoming.add(existing);
+          }
+        }
+      }
+      incoming.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+      _sessions = incoming;
+      _isLoading = false;
+
+      final hadSelection = _selectedSessionId != null;
+      _syncDefaultSelections();
+      if (!hadSelection &&
+          !_isNewConversationMode &&
+          _selectedSessionId != null) {
+        autoSelected = _sessions
+            .where((s) => s.id == _selectedSessionId)
+            .firstOrNull;
+      }
+    });
+
+    if (autoSelected != null) {
+      _openSelectedRoom(autoSelected!);
     }
     _syncExploreTarget();
-    _refreshActiveInteractions();
-    // Setup file changes listener và join conversation room
-    _setupFileChangesListener();
+  }
+
+  void _openSelectedRoom(ConversationSession session) {
+    if (_peerSessionIds.contains(session.id)) {
+      _syncController.enterNewConversation();
+      unawaited(
+        _peerWatchController.openPeerConversation(
+          session.id,
+          seedSummary: session,
+        ),
+      );
+      _refreshActiveInteractions();
+      return;
+    }
+    _peerWatchController.leavePeerConversation();
+    unawaited(
+      _syncController.openConversation(session.id, seedSummary: session),
+    );
   }
 
   /// `meta:update`: máy chủ, project, danh sách model
@@ -859,8 +985,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       _remoteHostName = meta.hostname;
       _serverWorkspaceRoot = meta.workspaceRoot;
       _serverHomeDir = meta.homeDir;
-      if (meta.lanIps.isNotEmpty) {}
-      _projects = meta.projects;
+      _projects = List<ProjectWorkspace>.of(meta.projects);
       if (_activeChatProject != null) {
         _activeChatProject = _projects.firstWhere(
           (p) => p.name == _activeChatProject!.name,
@@ -878,47 +1003,19 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     });
   }
 
-  /// `streams:update`: danh sách đầy đủ các lượt đang chạy trên server
-  void _applyActiveStreams(Map<String, ChatTurnStreamState> incoming) {
-    setState(() {
-      // Chỉ giữ lại stream 'pending_optimistic' (lượt vừa gửi, chờ server gán conversation id).
-      // Stream của conversation thật mà server không còn liệt kê nghĩa là lượt đã xong hoặc đã mất
-      // khi socket rớt — giữ lại sẽ làm UI kẹt ở trạng thái "đang trả lời".
-      final mergedStreams = Map<String, ChatTurnStreamState>.from(incoming);
-      final pendingOptimistic = _activeStreams['pending_optimistic'];
-      if (pendingOptimistic != null &&
-          pendingOptimistic.isRunning &&
-          !mergedStreams.containsKey('pending_optimistic')) {
-        mergedStreams['pending_optimistic'] = pendingOptimistic;
-      }
-      for (final entry in _activeStreams.entries) {
-        if (entry.key == 'pending_optimistic' ||
-            mergedStreams.containsKey(entry.key)) {
-          continue;
-        }
-        if (entry.value.isRunning && entry.key == _selectedSessionId) {
-          _isSendingPrompt = false;
-        }
-      }
-      _activeStreams = mergedStreams;
-      // Nếu session đang chọn đã hoàn tất hoặc bị gián đoạn, mở khóa composer
-      final curActive = _sessions
-          .where((s) => s.id == _selectedSessionId)
-          .firstOrNull;
-      if (curActive != null &&
-          (curActive.isInterrupted ||
-              curActive.status == AgentStatus.interrupted ||
-              curActive.status == AgentStatus.completed)) {
-        _isSendingPrompt = false;
-      }
-      _syncDefaultSelections();
-    });
-  }
-
   bool _isSessionRunningNow(ConversationSession session) {
-    return !session.isInterrupted &&
-        (session.status == AgentStatus.running ||
-            _activeStreams[session.id]?.isRunning == true);
+    if (session.isInterrupted) return false;
+    if (session.status == AgentStatus.running) return true;
+    if (_peerSessionIds.contains(session.id)) {
+      return _peerActiveStreams[session.id]?.isRunning == true;
+    }
+    final sync = _syncController.state;
+    if ((sync.rootId == session.id ||
+            sync.requestedConversationId == session.id) &&
+        sync.activeStream?.isRunning == true) {
+      return true;
+    }
+    return false;
   }
 
   void _showDeleteMessage(String text) {
@@ -969,9 +1066,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       _showDeleteMessage(result.error);
       return;
     }
-    final sessions = await _sessionsRepo.fetchRemoteSessions(_serverAddress);
-    if (!mounted || sessions == null) return;
-    _applySessionsList(sessions);
+    final summaries = await _sessionsRepo.fetchRemoteSessionSummaries(
+      _serverAddress,
+    );
+    if (!mounted || summaries == null) return;
+    _applySessionSummaries(summaries);
   }
 
   /// Ghim hoặc bỏ ghim project. Hiện "Đang ghim…" ngay, chỉ đổi trạng thái khi máy chủ xác nhận,
@@ -1077,14 +1176,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     String? removedProjectName,
   }) async {
     final results = await Future.wait([
-      _sessionsRepo.fetchRemoteSessions(_serverAddress),
+      _sessionsRepo.fetchRemoteSessionSummaries(_serverAddress),
       _sessionsRepo.fetchRemoteMeta(_serverAddress),
     ]);
     if (!mounted) return;
-    final sessions = results[0] as List<ConversationSession>?;
+    final summaries = results[0] as List<SessionSummary>?;
     final meta = results[1] as ServerMeta?;
     if (meta != null) _applyServerMeta(meta);
-    if (sessions != null) _applySessionsList(sessions);
+    if (summaries != null) _applySessionSummaries(summaries);
     setState(() {
       _sessions.removeWhere(
         (s) =>
@@ -1300,9 +1399,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                         color: colorScheme.onSurface,
                       ),
                       const SizedBox(width: 8),
-                      Text(
-                        session.pinned ? 'Bỏ ghim' : 'Ghim lên đầu project',
-                      ),
+                      Text(session.pinned ? 'Bỏ ghim' : 'Ghim lên đầu project'),
                     ],
                   ),
                 ),
@@ -1329,72 +1426,23 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     );
   }
 
-  /// `session:removed`: conversation đã bị xoá khỏi đĩa
+  /// `session:removed`: conversation đã bị xoá hoặc ẩn khỏi máy chủ.
   void _applySessionRemoved(String id) {
+    _syncController.handleSessionRemoved(id);
+    _peerWatchController.handleSessionRemoved(id);
     setState(() {
       _sessions = _sessions.where((s) => s.id != id).toList();
-    });
-  }
-
-  /// Sau khi socket kết nối lại: server đã mất room và các sự kiện đã bỏ lỡ, nên join lại room
-  /// và tải lại chi tiết conversation đang chọn để steps, lanes, trạng thái khớp với server.
-  void _resyncSelectedConversation() {
-    final id = _selectedSessionId;
-    if (id == null || _isNewConversationMode) return;
-    if (_currentConversationRoom == id) {
-      _sessionsRepo.joinConversation(id);
-    }
-    _loadFullSessionDetail(id);
-  }
-
-  Future<void> _loadFullSessionDetail(String sessionId) async {
-    if (mounted) {
-      setState(() {
-        _detailLoadingIds.add(sessionId);
-        _detailFailedIds.remove(sessionId);
-      });
-    }
-    try {
-      await _fetchFullSessionDetail(sessionId);
-    } finally {
-      if (mounted) setState(() => _detailLoadingIds.remove(sessionId));
-    }
-  }
-
-  Future<void> _fetchFullSessionDetail(String sessionId) async {
-    // Conversation của máy phụ không có trên server máy chính: lấy chi tiết qua cầu nối
-    if (_peerSessionIds.contains(sessionId)) {
-      await _loadPeerSession(sessionId);
-      return;
-    }
-    final detailed = await _sessionsRepo.fetchSessionDetail(
-      address: _serverAddress,
-      sessionId: sessionId,
-    );
-    if (!mounted) return;
-    if (detailed == null) {
-      setState(() => _detailFailedIds.add(sessionId));
-      return;
-    }
-    setState(() {
-      final idx = _sessions.indexWhere((s) => s.id == sessionId);
-      if (idx >= 0) {
-        final existing = _sessions[idx];
-        _sessions[idx] = detailed.copyWith(
-          steps: preserveOlderSteps(existing.steps, detailed.steps),
-          filesTouched: _mergeFilesTouched(
-            existing.filesTouched,
-            detailed.filesTouched,
-          ),
-        );
-      }
+      _peerSessionIds.remove(id);
+      _peerActiveStreams.remove(id);
     });
   }
 
   Future<void> _initEnvironmentAndLoad() async {
     setState(() => _isLoading = true);
     _connectionRepo.connectSocket(_serverAddress);
-    unawaited(_refreshQuota());
+    if (widget.enableInitialQuotaFetch) {
+      unawaited(_refreshQuota());
+    }
     unawaited(_refreshLocalMounts());
     unawaited(_runSetupCheck());
     await _refreshSessions(silent: false);
@@ -1410,17 +1458,15 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       return;
     }
 
-    // Socket chưa kết nối: đọc các phần qua HTTP
+    // Socket chưa kết nối: đọc danh sách tóm tắt sidebar & metadata qua HTTP (không đọc streams/detail).
     final results = await Future.wait([
-      _sessionsRepo.fetchRemoteSessions(_serverAddress),
+      _sessionsRepo.fetchRemoteSessionSummaries(_serverAddress),
       _sessionsRepo.fetchRemoteMeta(_serverAddress),
-      _sessionsRepo.fetchRemoteStreams(_serverAddress),
     ]);
     if (!mounted) return;
-    final sessions = results[0] as List<ConversationSession>?;
+    final summaries = results[0] as List<SessionSummary>?;
     final meta = results[1] as ServerMeta?;
-    final streams = results[2] as Map<String, ChatTurnStreamState>?;
-    if (sessions == null && meta == null) {
+    if (summaries == null && meta == null) {
       setState(() {
         _isRemoteConnected = false;
         _isLoading = false;
@@ -1428,8 +1474,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       return;
     }
     if (meta != null) _applyServerMeta(meta);
-    if (streams != null) _applyActiveStreams(streams);
-    if (sessions != null) _applySessionsList(sessions);
+    if (summaries != null) _applySessionSummaries(summaries);
   }
 
   /// Model mặc định theo provider: ưu tiên model đầu tiên cùng provider (Claude mặc định là Sonnet 5.5)
@@ -1670,7 +1715,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       switch (event.name) {
         case 'bridge:status':
           _onPeerStatus(BridgeStatus.fromJson(data));
-        case 'bridge:session:update':
+        case 'bridge:session:summary':
           _handlePeerSession(data);
         case 'bridge:fsmount:update':
           unawaited(_refreshPeerMounts());
@@ -1687,15 +1732,18 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
 
   void _onPeerStatus(BridgeStatus status) {
     final wasConnected = _peerConnected;
+    _peerWatchController.setPeerConnected(status.connected);
     setState(() {
       _peerConnected = status.connected;
       _peerConfigured = status.url.isNotEmpty;
     });
-    // Vừa kết nối (hoặc kết nối lại): lấy lại model, conversation và mount của máy phụ
+    // Vừa kết nối (hoặc kết nối lại): lấy lại model, danh sách sidebar và mount của máy phụ
     if (status.connected && !wasConnected) {
       unawaited(_loadPeerData());
       unawaited(_refreshPeerMounts());
-    } else if (!status.connected && wasConnected && isPeerQuotaScope(_quotaScope)) {
+    } else if (!status.connected &&
+        wasConnected &&
+        isPeerQuotaScope(_quotaScope)) {
       unawaited(_refreshQuota());
     }
   }
@@ -1796,7 +1844,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
         label: _mountLabel(state),
         enabled: localMountToggleAction(state) != null,
         peer: false,
-        reason: 'Chỉ máy chính mount project lên đây. Ở đây chỉ gỡ khi đang gắn.',
+        reason:
+            'Chỉ máy chính mount project lên đây. Ở đây chỉ gỡ khi đang gắn.',
       );
     }
     if (!_peerConfigured) return null;
@@ -1851,7 +1900,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   /// Thêm hoặc cập nhật conversation của máy phụ. Giữ steps đã tải khi bản mới không kèm steps.
   void _upsertPeerSessions(List<ConversationSession> incoming) {
     if (incoming.isEmpty || !mounted) return;
+    ConversationSession? autoSelected;
     setState(() {
+      final hadSelection = _selectedSessionId != null;
       final next = [..._sessions];
       for (final raw in incoming) {
         if (raw.id.isEmpty) continue;
@@ -1871,20 +1922,30 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       next.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
       _sessions = next;
       _syncDefaultSelections();
+      if (!hadSelection &&
+          !_isNewConversationMode &&
+          _selectedSessionId != null) {
+        autoSelected = _sessions
+            .where((s) => s.id == _selectedSessionId)
+            .firstOrNull;
+      }
     });
+    if (autoSelected != null) {
+      _openSelectedRoom(autoSelected!);
+    }
     _syncExploreTarget();
   }
 
-  /// `bridge:session:update` hoặc chi tiết conversation máy phụ
+  /// Tóm tắt sidebar `bridge:session:summary` cho conversation máy phụ chưa liên kết
   void _handlePeerSession(Map<String, dynamic> data) {
     final session = ConversationSession.fromJson(asPeerSessionJson(data));
+    if (session.id.isEmpty) return;
+    // Chỉ nhận phiên không trùng với root local đang tồn tại trong danh sách sidebar cục bộ
+    final existsLocally =
+        !_peerSessionIds.contains(session.id) &&
+        _sessions.any((s) => s.id == session.id);
+    if (existsLocally) return;
     _upsertPeerSessions([session]);
-  }
-
-  Future<void> _loadPeerSession(String cid) async {
-    final json = await _bridgeRepo.fetchPeerSession(_serverAddress, id: cid);
-    if (!mounted || json == null) return;
-    _handlePeerSession(json);
   }
 
   /// Lượt gửi tới model máy phụ có tiếp tục một conversation của máy chính không (qua cầu nối)
@@ -1943,6 +2004,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
         model: model,
         images: images,
         agentName: agentName,
+        clientMessageId: clientMessageId,
       );
     }
     return _sendToPeer(
@@ -1951,6 +2013,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       conversationId: conversationId,
       model: model,
       images: images,
+      clientMessageId: clientMessageId,
     );
   }
 
@@ -1962,6 +2025,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     required String model,
     required List<ChatImageAttachment> images,
     required String agentName,
+    required String clientMessageId,
   }) async {
     final res = await _bridgeRepo.continueConversation(
       _serverAddress,
@@ -1973,18 +2037,15 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       images: [for (final image in images) image.toJson()],
     );
     if (!res.ok) {
-      return ChatSendResult(
-        ok: false,
-        conversationId: '',
+      return res.toChatSendResult(
         projectPath: projectPath,
-        error: res.error.isEmpty ? 'Máy phụ không nhận được lệnh' : res.error,
+        fallbackClientMessageId: clientMessageId,
       );
     }
-    return ChatSendResult(
-      ok: true,
-      conversationId: conversationId,
+    return res.toChatSendResult(
       projectPath: projectPath,
-      source: res.source,
+      fallbackConversationId: conversationId,
+      fallbackClientMessageId: clientMessageId,
     );
   }
 
@@ -1995,6 +2056,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     required String conversationId,
     required String model,
     required List<ChatImageAttachment> images,
+    required String clientMessageId,
   }) async {
     final res = await _bridgeRepo.sendPrompt(
       _serverAddress,
@@ -2004,43 +2066,87 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       model: remoteModelId(model),
       images: [for (final image in images) image.toJson()],
     );
-    if (!res.ok || res.conversationId.isEmpty) {
-      return ChatSendResult(
-        ok: false,
-        conversationId: '',
-        projectPath: projectPath,
-        error: res.error.isEmpty ? 'Máy phụ không nhận được lệnh' : res.error,
-      );
+    final chatResult = res.toChatSendResult(
+      projectPath: projectPath,
+      fallbackConversationId: conversationId,
+      fallbackClientMessageId: clientMessageId,
+    );
+    if (!chatResult.isAccepted || chatResult.effectiveRoomId.isEmpty) {
+      return chatResult;
     }
-    // Thêm conversation vào danh sách ngay, để màn không hiện nhầm conversation khác trong lúc chờ
+    final roomId = chatResult.effectiveRoomId;
+    // Thêm conversation máy phụ vào sidebar ngay để không trôi về hội thoại khác trong lúc chờ
     final now = DateTime.now().toUtc().toIso8601String();
     _handlePeerSession({
-      'id': res.conversationId,
+      'id': roomId,
       'title': prompt.isEmpty ? 'Lượt mới trên máy phụ' : prompt,
       'status': 'running',
       'createdAt': now,
       'updatedAt': now,
       'projectPath': projectPath,
       'selectedModel': remoteModelId(model),
-      'source': res.source,
+      'source': chatResult.source,
     });
-    unawaited(_loadPeerSession(res.conversationId));
-    return ChatSendResult(
-      ok: true,
-      conversationId: res.conversationId,
-      projectPath: projectPath,
-      source: res.source,
-    );
+    return chatResult;
   }
 
-  /// Conversation đang mở, tra đúng theo id (không rơi về phần tử đầu như [_activeSession])
+  /// Conversation đang mở, tra đúng theo id (ưu tiên bản đầy đủ từ [ConversationSyncController] / [BridgePeerWatchController]).
   ConversationSession? get _openConversationExact {
     final id = _selectedSessionId;
     if (_isNewConversationMode || id == null || id.isEmpty) return null;
+    if (_peerSessionIds.contains(id)) {
+      final watched = _peerWatchController.session;
+      if (watched != null &&
+          (watched.id == id ||
+              _peerWatchController.rootId == id ||
+              _peerWatchController.conversationId == id)) {
+        return watched;
+      }
+    } else {
+      final synced = _syncController.session;
+      if (synced != null &&
+          (synced.id == id ||
+              _syncController.rootId == id ||
+              _syncController.state.requestedConversationId == id)) {
+        return synced;
+      }
+    }
     for (final s in _sessions) {
       if (s.id == id) return s;
     }
     return null;
+  }
+
+  /// Khóa tin đang gửi của khung chat hiện tại: `draftId` riêng cho chat mới hoặc ID room.
+  String get _outgoingKeyForView => _isNewConversationMode
+      ? _currentDraftId
+      : (_selectedSessionId ?? _currentDraftId);
+
+  bool _canSubmitChatPrompt({
+    required bool isNewChat,
+    required String targetConvId,
+    required String effectiveModel,
+  }) {
+    if (!_isSocketLive) return false;
+    final peerOrMountBlocked =
+        peerBlockReason(
+          model: effectiveModel,
+          connected: _peerConnected,
+          host: _peerHost,
+        ) ??
+        mountBlockReason(_activeChatProject);
+    if (peerOrMountBlocked != null) return false;
+    if (isNewChat) {
+      final pending = _pendingNewByDraft[_currentDraftId];
+      if (pending != null && pending.isWaitingForRoomId) return false;
+      return true;
+    }
+    if (!_canMutateConversation(targetConvId)) return false;
+    if (_pendingRetryFor(targetConvId) != null) return false;
+    if (_pendingSchedules.any((s) => s.conversationId == targetConvId)) {
+      return false;
+    }
+    return true;
   }
 
   /// [model] ghi đè model gửi (dùng khi chia sẻ lịch sử, nơi người dùng chọn model riêng).
@@ -2049,255 +2155,443 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     List<ChatImageAttachment> images, {
     String? model,
   }) async {
-    // Lượt gửi vào conversation đang mở phải đi đúng project của conversation đó,
-    // không theo dropdown project (có thể đang chọn project khác).
+    if (_sendDispatchBusy) return;
     final openConv = _openConversationExact;
     final targetProjectPath =
         (openConv != null && openConv.projectPath.isNotEmpty)
         ? openConv.projectPath
         : (_activeChatProject?.path ?? _serverWorkspaceRoot);
-    final targetConvId = _isNewConversationMode
-        ? ''
-        : (_selectedSessionId ?? '');
-
-    final optKey = targetConvId.isNotEmpty
-        ? targetConvId
-        : 'pending_optimistic';
-    // Conversation đang có lượt chạy (ví dụ Claude đang chờ đáp án): không thay stream thật bằng bản lạc quan
-    final runningNow = _activeStreams[optKey]?.isRunning == true;
+    final isNewChat =
+        _isNewConversationMode || (_selectedSessionId ?? '').isEmpty;
+    final targetConvId = isNewChat ? '' : _selectedSessionId!;
     final effectiveModel = (model != null && model.isNotEmpty)
         ? model
         : _sendModel;
-    final optProviderBase = _sourceFromModel(effectiveModel);
-    final optProvider = isPeerModel(effectiveModel)
-        ? '$kPeerModelPrefix$optProviderBase'
-        : optProviderBase;
-    final optState = ChatTurnStreamState(
-      conversationId: optKey,
-      projectPath: targetProjectPath,
-      userPrompt: promptText.isNotEmpty
-          ? promptText
-          : 'Ảnh đính kèm (${images.length})',
-      streamingText: '',
-      isRunning: true,
-      activeStepType: 'starting',
-      startedAt: DateTime.now(),
-      error: '',
-      provider: optProvider,
-      model: effectiveModel,
-    );
-    // Tin nhắn hiện ngay trên khung chat (đang gửi) trước khi máy chủ trả lời. Máy chính và máy phụ
-    // dùng cùng cách này: chỉ đổi trạng thái khi máy chủ xác nhận (xem _settleOutgoing).
+
+    if (!_canSubmitChatPrompt(
+      isNewChat: isNewChat,
+      targetConvId: targetConvId,
+      effectiveModel: effectiveModel,
+    )) {
+      return;
+    }
+
+    final draftId = _currentDraftId;
+    final targetKey = isNewChat ? draftId : targetConvId;
+    final clientMessageId = newOutgoingId();
+    if (_outgoingState.isBlockedFromSubmit(clientMessageId)) return;
+
+    final now = DateTime.now();
     final outgoing = OutgoingMessage(
-      id: newOutgoingId(),
+      id: clientMessageId,
       text: promptText,
       images: images,
-      targetKey: optKey,
+      targetKey: targetKey,
       projectPath: targetProjectPath,
       model: effectiveModel,
       agentName: _selectedAgent,
-      baselineCount: countMatchingUserSteps(
-        promptText,
-        _activeSession?.steps ?? const [],
-      ),
-      createdAt: DateTime.now(),
+      createdAt: now,
+      draftId: isNewChat ? draftId : '',
+      serverAddress: _serverAddress,
     );
+
+    _sendDispatchBusy = true;
     setState(() {
       _isSendingPrompt = true;
-      if (!runningNow) {
-        _activeStreams = {..._activeStreams, optKey: optState};
-      }
-      _addOutgoing(outgoing);
-      if (targetConvId.isEmpty) {
-        // Conversation mới: ghi lại các conversation đã có để không nhận nhầm stream của chúng
-        _pendingNewConversation = PendingNewConversation(
-          prompt: promptText,
-          baselineIds: {..._sessions.map((s) => s.id), ..._activeStreams.keys},
+      _outgoingState = startOutgoing(_outgoingState, outgoing);
+      if (isNewChat) {
+        _pendingNewByDraft[draftId] = PendingNewConversation(
+          draftId: draftId,
+          clientMessageId: clientMessageId,
+          createdAt: now,
+          serverAddress: _serverAddress,
+          projectPath: targetProjectPath,
+          model: effectiveModel,
+          agentName: _selectedAgent,
+          status: ChatSendStatus.pending,
         );
       }
     });
+    if (isNewChat) {
+      unawaited(_persistPendingNewConversations());
+    }
 
     final isContinuingLocalOnPeer = _isContinuingOnPeer(
       effectiveModel,
       targetConvId,
     );
-    final result = await _dispatchPrompt(
-      prompt: promptText,
-      projectPath: targetProjectPath,
-      conversationId: targetConvId,
-      model: effectiveModel,
-      images: images,
-      agentName: _selectedAgent,
-      clientMessageId: outgoing.id,
-    );
+    late final ChatSendResult result;
+    try {
+      result = await _dispatchPrompt(
+        prompt: promptText,
+        projectPath: targetProjectPath,
+        conversationId: targetConvId,
+        model: effectiveModel,
+        images: images,
+        agentName: _selectedAgent,
+        clientMessageId: clientMessageId,
+      );
+    } finally {
+      _sendDispatchBusy = false;
+      if (mounted) {
+        setState(() => _isSendingPrompt = false);
+      }
+    }
 
     if (!mounted) return;
-    setState(() => _isSendingPrompt = false);
-    _settleOutgoing(outgoing, result);
+    _applySendOrStatusResult(
+      result,
+      clientMessageId: clientMessageId,
+      draftId: isNewChat ? draftId : null,
+      model: effectiveModel,
+      isContinuingLocalOnPeer: isContinuingLocalOnPeer,
+      sourceConvId: targetConvId,
+      allowAutoFollowupLookup: true,
+    );
+  }
 
-    if (result.ok) {
-      setState(() {
-        _pendingNewConversation = null;
-        // Máy chủ trả id xong chỉ chuyển khung chat khi người dùng vẫn đang ở khung conversation mới
-        // (hoặc chưa chọn gì). Nếu họ đã mở conversation khác trong lúc chờ thì không kéo họ đi.
-        final stillOnNewView =
-            _isNewConversationMode || _selectedSessionId == null;
-        if (stillOnNewView) _isNewConversationMode = false;
-        if (result.conversationId.isNotEmpty &&
-            result.source.isNotEmpty &&
-            !isContinuingLocalOnPeer) {
-          _sourceByConversation[result.conversationId] = result.source;
-        }
-        if (result.conversationId.isNotEmpty) {
-          if (stillOnNewView) _selectedSessionId = result.conversationId;
-          // Ghi nhớ model đã dùng cho conversation này để lần sau mở lại vẫn giữ nguyên
-          _modelBySession[result.conversationId] = effectiveModel;
-          if (optKey != result.conversationId &&
-              _activeStreams.containsKey(optKey)) {
-            final old = _activeStreams[optKey];
-            final nextStreams = Map<String, ChatTurnStreamState>.from(
-              _activeStreams,
-            );
-            nextStreams.remove(optKey);
-            if (old != null &&
-                !nextStreams.containsKey(result.conversationId)) {
-              nextStreams[result.conversationId] = old.copyWith(
-                conversationId: result.conversationId,
-              );
-            }
-            _activeStreams = nextStreams;
+  /// Hợp nhất kết quả từ `POST /api/chat/send`, `POST /api/chat/handoff`, bridge, retry và
+  /// `GET /api/chat/message-status` theo đúng `clientMessageId`.
+  ///
+  /// - `accepted`: gỡ widget tạm NGAY lập tức (không giữ "Đã gửi", không chờ socket), mở room mới
+  ///   nếu là tin đầu và người dùng chưa chuyển màn.
+  /// - `failed`: chỉ giữ widget lỗi kèm nội dung/ảnh và nút "Thử lại" dùng lại cùng `clientMessageId`.
+  /// - `pending` / `unknown`: gỡ widget tạm khỏi danh sách chat, hiện trạng thái đối soát ngoài danh sách.
+  void _applySendOrStatusResult(
+    ChatSendResult result, {
+    required String clientMessageId,
+    required String? draftId,
+    required String model,
+    required bool isContinuingLocalOnPeer,
+    required String sourceConvId,
+    required bool allowAutoFollowupLookup,
+  }) {
+    if (!mounted) return;
+    final roomId = result.effectiveRoomId;
+    String? roomToOpen;
+    bool openAsPeer = false;
+    var persistPending = false;
+    var shouldRequestSidebarSync = false;
+    var shouldReconcileLocal = false;
+    var shouldTriggerLookup = false;
+
+    setState(() {
+      _outgoingState = settleOutgoingByResult(
+        _outgoingState,
+        result,
+        clientMessageId: clientMessageId,
+      );
+
+      if (draftId != null && draftId.isNotEmpty) {
+        final existingPending = _pendingNewByDraft[draftId];
+        final resolved = resolvePendingNewConversation(
+          pending: existingPending,
+          result: result,
+        );
+        if (result.isAccepted && roomId.isNotEmpty) {
+          _pendingNewByDraft.remove(draftId);
+          persistPending = true;
+          shouldRequestSidebarSync = true;
+          if (result.source.isNotEmpty && !isContinuingLocalOnPeer) {
+            _sourceByConversation[roomId] = result.source;
+          }
+          if (model.isNotEmpty) {
+            _modelBySession[roomId] = model;
+          }
+          final stillOnDraft =
+              _isNewConversationMode && _currentDraftId == draftId;
+          if (stillOnDraft) {
+            _isNewConversationMode = false;
+            _selectedSessionId = roomId;
+            _syncDefaultSelections();
+            roomToOpen = roomId;
+            openAsPeer = _peerSessionIds.contains(roomId);
+          }
+        } else if (result.isDefinitiveFailure) {
+          if (_pendingNewByDraft.remove(draftId) != null) {
+            persistPending = true;
+          }
+        } else if (resolved != null) {
+          _pendingNewByDraft[draftId] = resolved;
+          persistPending = true;
+          if (allowAutoFollowupLookup &&
+              (result.status == ChatSendStatus.pending ||
+                  result.isWaitingForRoomId)) {
+            shouldTriggerLookup = true;
           }
         }
-      });
-      _sessionsRepo.requestSync();
-      if (isContinuingLocalOnPeer) {
-        unawaited(_refreshRetryState(conversationId: targetConvId));
+      } else {
+        if (result.isAccepted) {
+          if (roomId.isNotEmpty &&
+              result.source.isNotEmpty &&
+              !isContinuingLocalOnPeer) {
+            _sourceByConversation[roomId] = result.source;
+          }
+          if (roomId.isNotEmpty && model.isNotEmpty) {
+            _modelBySession[roomId] = model;
+          }
+          if (roomId.isNotEmpty &&
+              sourceConvId.isNotEmpty &&
+              roomId != sourceConvId &&
+              !_isNewConversationMode &&
+              _selectedSessionId == sourceConvId) {
+            _selectedSessionId = roomId;
+            _syncDefaultSelections();
+            roomToOpen = roomId;
+            openAsPeer = _peerSessionIds.contains(roomId);
+          } else if (sourceConvId.isNotEmpty &&
+              !_peerSessionIds.contains(sourceConvId)) {
+            shouldReconcileLocal = true;
+          }
+          shouldRequestSidebarSync = true;
+        } else if (allowAutoFollowupLookup &&
+            result.status == ChatSendStatus.pending) {
+          shouldTriggerLookup = true;
+        }
       }
-    } else {
-      setState(() {
-        _pendingNewConversation = null;
-        final currentOpt = _activeStreams[optKey] ?? optState;
-        _activeStreams = {
-          ..._activeStreams,
-          optKey: currentOpt.copyWith(
-            isRunning: false,
-            activeStepType: 'error',
-            error: result.error,
+    });
+
+    if (persistPending) {
+      unawaited(_persistPendingNewConversations());
+    }
+    if (roomToOpen != null) {
+      if (openAsPeer) {
+        _syncController.enterNewConversation();
+        final seed = _sessions.where((s) => s.id == roomToOpen).firstOrNull;
+        unawaited(
+          _peerWatchController.openPeerConversation(
+            roomToOpen!,
+            seedSummary: seed,
           ),
-        };
-      });
-      ScaffoldMessenger.of(context).showSnackBar(
+        );
+      } else {
+        _peerWatchController.leavePeerConversation();
+        final seed = _sessions.where((s) => s.id == roomToOpen).firstOrNull;
+        unawaited(
+          _syncController.openConversation(roomToOpen!, seedSummary: seed),
+        );
+      }
+    } else if (shouldReconcileLocal) {
+      unawaited(_syncController.reconcile());
+    }
+    if (shouldRequestSidebarSync) {
+      _sessionsRepo.requestSync();
+    }
+    if (result.isAccepted &&
+        isContinuingLocalOnPeer &&
+        sourceConvId.isNotEmpty) {
+      unawaited(_refreshRetryState(conversationId: sourceConvId));
+    }
+    if (result.isDefinitiveFailure) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
         SnackBar(
-          content: Text('Không thể gửi tin nhắn tới Agent: ${result.error}'),
+          content: Text(
+            result.error.isNotEmpty
+                ? 'Không thể gửi tin nhắn tới Agent: ${result.error}'
+                : 'Không thể gửi tin nhắn tới Agent',
+          ),
           backgroundColor: context.scheme.error,
         ),
       );
     }
-  }
-
-  /// Khóa tin đang gửi của khung chat hiện tại
-  String get _outgoingKeyForView => _isNewConversationMode
-      ? 'pending_optimistic'
-      : (_selectedSessionId ?? 'pending_optimistic');
-
-  void _addOutgoing(OutgoingMessage message) {
-    final list = _outgoing[message.targetKey] ?? const <OutgoingMessage>[];
-    _outgoing = {
-      ..._outgoing,
-      message.targetKey: [...list, message],
-    };
-  }
-
-  /// Cập nhật tin đang gửi theo kết quả máy chủ. Thành công thì chuyển sang khóa conversation thật.
-  void _settleOutgoing(OutgoingMessage sent, ChatSendResult result) {
-    if (!mounted) return;
-    setState(() {
-      final fromKey = sent.targetKey;
-      final list = _outgoing[fromKey];
-      if (list == null) return;
-      final toKey = result.ok && result.conversationId.isNotEmpty
-          ? result.conversationId
-          : fromKey;
-      final next = <OutgoingMessage>[];
-      for (final m in list) {
-        if (m.id != sent.id) {
-          next.add(m);
-          continue;
-        }
-        next.add(
-          result.ok
-              ? m.copyWith(
-                  status: OutgoingStatus.sent,
-                  error: '',
-                  targetKey: toKey,
-                  conversationId: result.conversationId,
-                  delivery: result.delivery,
-                )
-              : m.copyWith(status: OutgoingStatus.failed, error: result.error),
-        );
-      }
-      final rest = Map<String, List<OutgoingMessage>>.from(_outgoing)
-        ..remove(fromKey);
-      if (toKey == fromKey) {
-        rest[fromKey] = next;
-      } else {
-        rest[fromKey] = list.where((m) => m.id != sent.id).toList();
-        if (rest[fromKey]!.isEmpty) rest.remove(fromKey);
-        rest[toKey] = [
-          ...(rest[toKey] ?? const []),
-          ...next.where((m) => m.id == sent.id),
-        ];
-      }
-      _outgoing = rest;
-    });
-  }
-
-  /// Gửi lại tin lỗi với cùng mã: máy chủ nhận ra mã đã có thì không chạy lượt thứ hai
-  Future<void> _retryOutgoing(OutgoingMessage failed) async {
-    setState(() {
-      final list = _outgoing[failed.targetKey] ?? const <OutgoingMessage>[];
-      _outgoing = {
-        ..._outgoing,
-        failed.targetKey: [
-          for (final m in list)
-            m.id == failed.id
-                ? m.copyWith(status: OutgoingStatus.sending, error: '')
-                : m,
-        ],
-      };
-    });
-    final convId = failed.conversationId.isNotEmpty
-        ? failed.conversationId
-        : (failed.targetKey == 'pending_optimistic' ? '' : failed.targetKey);
-    final result = await _dispatchPrompt(
-      prompt: failed.text,
-      projectPath: failed.projectPath,
-      conversationId: convId,
-      model: failed.model,
-      images: failed.images,
-      agentName: failed.agentName,
-      clientMessageId: failed.id,
-    );
-    if (!mounted) return;
-    _settleOutgoing(failed, result);
-    if (result.ok) {
-      // Conversation mới: chuyển khung chat sang conversation thật để tin vừa gửi vẫn hiện
-      if (result.conversationId.isNotEmpty) {
-        setState(() {
-          _isNewConversationMode = false;
-          _selectedSessionId ??= result.conversationId;
-        });
-      }
-      _sessionsRepo.requestSync();
+    if (shouldTriggerLookup) {
+      unawaited(_lookupMessageStatus(clientMessageId));
     }
   }
 
-  /// Huỷ tin chưa gửi được (không gửi nữa)
+  /// Tra cứu một lần qua `GET /api/chat/message-status?clientMessageId=...` (không polling).
+  Future<void> _lookupMessageStatus(String clientMessageId) async {
+    final cmid = clientMessageId.trim();
+    if (cmid.isEmpty || _checkingStatusIds.contains(cmid)) return;
+    PendingNewConversation? pendingDraft;
+    for (final entry in _pendingNewByDraft.values) {
+      if (entry.matchesClientMessageId(cmid)) {
+        pendingDraft = entry;
+        break;
+      }
+    }
+    final rec = _outgoingState.unconfirmedById[cmid];
+    if (pendingDraft == null && rec == null) return;
+
+    setState(() => _checkingStatusIds.add(cmid));
+    late final ChatSendResult result;
+    try {
+      result = await _chatRepo.fetchMessageStatus(
+        address: _serverAddress,
+        clientMessageId: cmid,
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _checkingStatusIds.remove(cmid));
+      }
+    }
+    if (!mounted) return;
+    _applySendOrStatusResult(
+      result,
+      clientMessageId: cmid,
+      draftId:
+          pendingDraft?.draftId ??
+          (rec != null && rec.draftId.isNotEmpty ? rec.draftId : null),
+      model: pendingDraft?.model ?? rec?.message.model ?? '',
+      isContinuingLocalOnPeer: false,
+      sourceConvId: rec?.message.effectiveRoomId ?? '',
+      allowAutoFollowupLookup: false,
+    );
+  }
+
+  Future<void> _reconcileAllUnconfirmedMessages() async {
+    final ids = <String>{
+      for (final p in _pendingNewByDraft.values)
+        if (p.needsStatusLookup) p.clientMessageId,
+      ..._outgoingState.unconfirmedById.keys,
+    };
+    for (final id in ids) {
+      unawaited(_lookupMessageStatus(id));
+    }
+  }
+
+  /// Lưu mã chờ của tin đầu theo máy chủ & bản nháp để phục hồi đối soát sau khi app khởi động lại.
+  Future<void> _persistPendingNewConversations() async {
+    final normalizedSelf = normalizeBaseUrl(_serverAddress);
+    final cutoff = DateTime.now().subtract(_pendingNewMaxAge);
+    final raw = await LocalConfigStore.readJson(_pendingNewStorageFile);
+    final kept = <Map<String, dynamic>>[];
+    final rawItems = raw['items'];
+    if (rawItems is List) {
+      for (final item in rawItems) {
+        if (item is! Map) continue;
+        final parsed = PendingNewConversation.fromJson(
+          Map<String, dynamic>.from(item),
+        );
+        if (parsed.clientMessageId.isEmpty ||
+            parsed.createdAt.isBefore(cutoff)) {
+          continue;
+        }
+        if (normalizeBaseUrl(parsed.serverAddress) != normalizedSelf) {
+          kept.add(parsed.toJson());
+        }
+      }
+    }
+    for (final pending in _pendingNewByDraft.values) {
+      if (pending.clientMessageId.isEmpty ||
+          pending.createdAt.isBefore(cutoff)) {
+        continue;
+      }
+      kept.add(pending.toJson());
+    }
+    await LocalConfigStore.writeJson(_pendingNewStorageFile, {'items': kept});
+  }
+
+  /// Phục hồi các mã tin đầu đang chờ của máy chủ hiện tại sau khi khởi động lại app và tra cứu một lần.
+  Future<void> _restorePendingNewConversations() async {
+    final normalizedSelf = normalizeBaseUrl(_serverAddress);
+    final cutoff = DateTime.now().subtract(_pendingNewMaxAge);
+    final raw = await LocalConfigStore.readJson(_pendingNewStorageFile);
+    final rawItems = raw['items'];
+    if (rawItems is! List || !mounted) return;
+    final restored = <PendingNewConversation>[];
+    for (final item in rawItems) {
+      if (item is! Map) continue;
+      final parsed = PendingNewConversation.fromJson(
+        Map<String, dynamic>.from(item),
+      );
+      if (parsed.clientMessageId.isEmpty ||
+          parsed.draftId.isEmpty ||
+          parsed.createdAt.isBefore(cutoff)) {
+        continue;
+      }
+      if (normalizeBaseUrl(parsed.serverAddress) == normalizedSelf &&
+          parsed.needsStatusLookup) {
+        restored.add(parsed);
+      }
+    }
+    if (restored.isEmpty || !mounted) return;
+    setState(() {
+      for (final p in restored) {
+        _pendingNewByDraft.putIfAbsent(p.draftId, () => p);
+      }
+    });
+    for (final p in restored) {
+      unawaited(_lookupMessageStatus(p.clientMessageId));
+    }
+  }
+
+  /// Gửi lại tin lỗi xác định với CÙNG `clientMessageId`, nội dung và ảnh.
+  /// Khi máy chủ xác nhận `accepted`, widget lỗi bị xóa ngay lập tức.
+  Future<void> _retryOutgoing(OutgoingMessage failed) async {
+    if (_sendDispatchBusy || _outgoingState.isBlockedFromSubmit(failed.id)) {
+      return;
+    }
+    final isNewChat = failed.draftId.isNotEmpty;
+    final convId = isNewChat
+        ? ''
+        : (failed.effectiveRoomId.isNotEmpty
+              ? failed.effectiveRoomId
+              : failed.targetKey);
+    if (!_canSubmitChatPrompt(
+      isNewChat: isNewChat,
+      targetConvId: convId,
+      effectiveModel: failed.model,
+    )) {
+      return;
+    }
+
+    _sendDispatchBusy = true;
+    setState(() {
+      _isSendingPrompt = true;
+      _outgoingState = retryOutgoing(_outgoingState, failed.id);
+      if (isNewChat) {
+        _pendingNewByDraft[failed.draftId] = PendingNewConversation(
+          draftId: failed.draftId,
+          clientMessageId: failed.id,
+          createdAt: failed.createdAt,
+          serverAddress: _serverAddress,
+          projectPath: failed.projectPath,
+          model: failed.model,
+          agentName: failed.agentName,
+          status: ChatSendStatus.pending,
+        );
+      }
+    });
+    if (isNewChat) {
+      unawaited(_persistPendingNewConversations());
+    }
+
+    final isContinuingLocalOnPeer = _isContinuingOnPeer(failed.model, convId);
+    late final ChatSendResult result;
+    try {
+      result = await _dispatchPrompt(
+        prompt: failed.text,
+        projectPath: failed.projectPath,
+        conversationId: convId,
+        model: failed.model,
+        images: failed.images,
+        agentName: failed.agentName,
+        clientMessageId: failed.id,
+      );
+    } finally {
+      _sendDispatchBusy = false;
+      if (mounted) {
+        setState(() => _isSendingPrompt = false);
+      }
+    }
+
+    if (!mounted) return;
+    _applySendOrStatusResult(
+      result,
+      clientMessageId: failed.id,
+      draftId: isNewChat ? failed.draftId : null,
+      model: failed.model,
+      isContinuingLocalOnPeer: isContinuingLocalOnPeer,
+      sourceConvId: convId,
+      allowAutoFollowupLookup: true,
+    );
+  }
+
+  /// Huỷ tin lỗi xác định (không gửi nữa).
   void _cancelOutgoing(OutgoingMessage failed) {
     setState(() {
-      final list = _outgoing[failed.targetKey] ?? const <OutgoingMessage>[];
-      final next = list.where((m) => m.id != failed.id).toList();
-      _outgoing = {..._outgoing, failed.targetKey: next};
+      _outgoingState = cancelOutgoing(_outgoingState, failed.id);
     });
   }
 
@@ -2376,6 +2670,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
           .firstOrNull;
       if (target == null) return;
       _selectConversation(target);
+      if (!_peerSessionIds.contains(target.id)) {
+        await _syncController.openConversation(target.id, seedSummary: target);
+        if (!mounted || _selectedSessionId != target.id) return;
+      }
     }
     await _handleSendPrompt(req.prompt, const [], model: req.model);
   }
@@ -2399,6 +2697,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
         : (_selectedSessionId ?? '');
     if (targetConvId.isEmpty) {
       return (ok: false, message: 'Mở một conversation trước khi hẹn giờ gửi');
+    }
+    if (!_canMutateConversation(targetConvId)) {
+      return (
+        ok: false,
+        message:
+            _computeSyncBlockedReason() ??
+            'Hội thoại đang đồng bộ, vui lòng chờ.',
+      );
     }
     if (isPeerModel(_sendModel)) {
       return (ok: false, message: 'Chưa hỗ trợ hẹn giờ cho model máy phụ');
@@ -2432,6 +2738,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
         }
       });
     }
+    if (mounted) {
+      await _refreshRetryState(conversationId: targetConvId);
+      if (!_peerSessionIds.contains(targetConvId)) {
+        unawaited(_syncController.reconcile());
+      }
+    }
     return (ok: result.ok, message: result.message);
   }
 
@@ -2442,6 +2754,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     final cid = _selectedSessionId;
     if (cid == null || cid.isEmpty) {
       return (ok: false, message: 'Chưa mở conversation');
+    }
+    if (!_canMutateConversation(cid)) {
+      return (
+        ok: false,
+        message:
+            _computeSyncBlockedReason() ??
+            'Hội thoại đang đồng bộ, vui lòng chờ.',
+      );
     }
     if (_decisionBusyConversations.contains(cid)) {
       return (ok: false, message: 'Đang xử lý, vui lòng chờ');
@@ -2469,9 +2789,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
         }
       }
     });
-    // Lỗi, hoặc server không trả lịch: đối soát lại để hiện đúng trạng thái thật
-    if (!result.ok || result.pending == null) {
-      await _refreshRetryState(conversationId: cid);
+    // Đối soát GET sau thao tác (kể cả khi lỗi) để luôn hiện đúng trạng thái thật
+    await _refreshRetryState(conversationId: cid);
+    if (!_peerSessionIds.contains(cid)) {
+      unawaited(_syncController.reconcile());
     }
     return (ok: result.ok, message: result.message);
   }
@@ -2479,7 +2800,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   /// Bỏ qua quyết định chờ xác nhận của conversation đang mở
   Future<void> _dismissRetryDecision() async {
     final cid = _selectedSessionId;
-    if (cid == null || cid.isEmpty) return;
+    if (cid == null || cid.isEmpty || !_canMutateConversation(cid)) return;
     if (_decisionBusyConversations.contains(cid)) return;
     setState(() => _decisionBusyConversations.add(cid));
     await _interactionsRepo.dismissRetryDecision(
@@ -2495,10 +2816,15 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
           .toList();
     });
     await _refreshRetryState(conversationId: cid);
+    if (!_peerSessionIds.contains(cid)) {
+      unawaited(_syncController.reconcile());
+    }
   }
 
   /// Hủy một tin đã hẹn giờ. Trả về false nếu đã gửi hoặc đã hủy.
   Future<bool> _cancelSchedule(String id) async {
+    final cid = _selectedSessionId;
+    if (cid == null || !_canMutateConversation(cid)) return false;
     if (_cancellingScheduleIds.contains(id)) return false;
     setState(() => _cancellingScheduleIds.add(id));
     final ok = await _interactionsRepo.cancelScheduledSend(
@@ -2513,7 +2839,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
         _pendingSchedules = _pendingSchedules.where((s) => s.id != id).toList();
       }
     });
-    if (!ok) {
+    await _refreshRetryState(conversationId: cid);
+    if (!_peerSessionIds.contains(cid)) {
+      unawaited(_syncController.reconcile());
+    }
+    if (!ok && mounted) {
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(
         SnackBar(
           content: const Text('Không hủy được lịch hẹn (có thể đã gửi)'),
@@ -2528,6 +2858,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   Future<({bool ok, String message})> _sendRetryNow(
     String conversationId,
   ) async {
+    if (!_canMutateConversation(conversationId)) {
+      return (
+        ok: false,
+        message:
+            _computeSyncBlockedReason() ??
+            'Hội thoại đang đồng bộ, vui lòng chờ.',
+      );
+    }
     final result = await _interactionsRepo.sendRetryNow(
       address: _serverAddress,
       conversationId: conversationId,
@@ -2536,11 +2874,15 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       _retryEpoch++;
       // Đến lượt gửi: máy chủ báo trạng thái "đang gửi lại" qua đối soát
       await _refreshRetryState(conversationId: conversationId);
+      if (!_peerSessionIds.contains(conversationId)) {
+        unawaited(_syncController.reconcile());
+      }
     }
     return result;
   }
 
   Future<void> _cancelRetry(String conversationId) async {
+    if (!_canMutateConversation(conversationId)) return;
     if (_cancellingRetryConversations.contains(conversationId)) return;
     setState(() => _cancellingRetryConversations.add(conversationId));
     final ok = await _interactionsRepo.cancelRetry(
@@ -2560,6 +2902,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     });
     // Đối soát với máy chủ: đó là nguồn đúng, kể cả khi lịch đã được gửi trước đó
     await _refreshRetryState(conversationId: conversationId);
+    if (!_peerSessionIds.contains(conversationId)) {
+      unawaited(_syncController.reconcile());
+    }
     if (!ok && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -2571,17 +2916,23 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   }
 
   /// Trả lời yêu cầu quyền dùng tool của Claude. Máy chủ xác nhận bằng cách xóa yêu cầu khỏi luồng stream
-  /// (thẻ tự biến mất); danh sách conversation được đồng bộ lại sau đó.
+  /// (thẻ tự biến mất); đối soát lại room sau đó.
   Future<String?> _handleAnswerPermission(String requestId, bool allow) async {
     final cid = _selectedSessionId ?? '';
     if (cid.isEmpty) return 'Chưa chọn cuộc hội thoại';
+    if (!_canMutateConversation(cid)) {
+      return _computeSyncBlockedReason() ??
+          'Hội thoại đang đồng bộ, vui lòng chờ.';
+    }
     final error = await _chatRepo.answerRemotePermission(
       address: _serverAddress,
       conversationId: cid,
       requestId: requestId,
       allow: allow,
     );
-    _sessionsRepo.requestSync();
+    if (!_peerSessionIds.contains(cid)) {
+      unawaited(_syncController.reconcile());
+    }
     return error;
   }
 
@@ -2593,6 +2944,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   ) async {
     final cid = _selectedSessionId ?? '';
     if (cid.isEmpty) return 'Chưa chọn cuộc hội thoại';
+    if (!_canMutateConversation(cid)) {
+      return _computeSyncBlockedReason() ??
+          'Hội thoại đang đồng bộ, vui lòng chờ.';
+    }
     final wire = switch (decision) {
       PlanDecision.approve => 'approve',
       PlanDecision.feedback => 'feedback',
@@ -2605,13 +2960,15 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       decision: wire,
       feedback: feedback,
     );
-    _sessionsRepo.requestSync();
+    if (!_peerSessionIds.contains(cid)) {
+      unawaited(_syncController.reconcile());
+    }
     return error;
   }
 
   Future<void> _handleStopTurn() async {
     final cid = _selectedSessionId ?? '';
-    if (cid.isEmpty) return;
+    if (cid.isEmpty || !_canMutateConversation(cid)) return;
     if (_peerSessionIds.contains(cid)) {
       // Conversation của máy phụ: dừng qua cầu nối
       await _bridgeRepo.stopTurn(_serverAddress, conversationId: cid);
@@ -2621,12 +2978,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       address: _serverAddress,
       conversationId: cid,
     );
-    _sessionsRepo.requestSync();
+    unawaited(_syncController.reconcile());
   }
 
   Future<void> _handleApprovePlan(PlanArtifactInfo plan) async {
     final active = _activeSession;
-    if (active == null) return;
+    if (active == null || !_canMutateConversation(active.id)) return;
 
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
@@ -2670,7 +3027,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
           duration: const Duration(seconds: 3),
         ),
       );
-      await _loadFullSessionDetail(active.id);
     } else {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -2680,11 +3036,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
         ),
       );
     }
+    await _syncController.reconcile();
   }
 
   Future<void> _handleRejectPlan(PlanArtifactInfo plan, String feedback) async {
     final active = _activeSession;
-    if (active == null) return;
+    if (active == null || !_canMutateConversation(active.id)) return;
 
     final res = await _interactionsRepo.submitPlanAction(
       address: _serverAddress,
@@ -2706,7 +3063,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
           duration: const Duration(seconds: 3),
         ),
       );
-      await _loadFullSessionDetail(active.id);
     } else {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -2716,11 +3072,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
         ),
       );
     }
+    await _syncController.reconcile();
   }
 
   Future<void> _handleCancelPlan(PlanArtifactInfo plan) async {
     final active = _activeSession;
-    if (active == null) return;
+    if (active == null || !_canMutateConversation(active.id)) return;
 
     final res = await _interactionsRepo.submitPlanAction(
       address: _serverAddress,
@@ -2739,7 +3096,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
           duration: const Duration(seconds: 3),
         ),
       );
-      await _loadFullSessionDetail(active.id);
     } else {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -2749,6 +3105,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
         ),
       );
     }
+    await _syncController.reconcile();
   }
 
   Future<GitPushResponse> _handleGitPush(
@@ -2776,54 +3133,27 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   }
 
   Future<bool?> _handleLoadOlderHistory() async {
-    final active = _activeSession;
-    // Đợi nạp xong chi tiết ban đầu thay vì gửi beforeStep=null và khóa nhầm phân trang
-    if (active == null || active.steps.isEmpty) return true;
-
-    // Bước cũ nhất theo THỜI GIAN. Không dùng stepIndex nhỏ nhất: bước của các thành viên trong chuỗi
-    // nằm trong các transcript khác nhau nên chỉ số không so sánh được (agy thường có bước 0 ở thành viên
-    // mới, khiến việc tải thêm dừng ngay). Server dùng mốc này cho chuỗi, còn conversation thường vẫn dùng
-    // stepIndex nhỏ nhất.
-    var earliest = active.steps.first;
-    var earliestStep = earliest.stepIndex;
-    for (final s in active.steps) {
-      if (s.createdAt.isBefore(earliest.createdAt)) earliest = s;
-      if (s.stepIndex < earliestStep) earliestStep = s.stepIndex;
-    }
-
-    final page = await _sessionsRepo.fetchSessionStepsPage(
-      address: _serverAddress,
-      sessionId: active.id,
-      beforeStepIndex: earliestStep,
-      beforeAt: earliest.createdAt,
-      limit: 50,
-    );
-
+    final sid = _selectedSessionId;
+    if (_isNewConversationMode || sid == null || sid.isEmpty) return false;
+    if (_peerSessionIds.contains(sid)) return false;
+    await _syncController.loadOlderSteps(limit: 50);
     if (!mounted) return null;
-    if (page == null) return null;
-
-    var addedSteps = false;
-    if (page.steps.isNotEmpty) {
-      setState(() {
-        final idx = _sessions.indexWhere((s) => s.id == active.id);
-        if (idx >= 0) {
-          final current = _sessions[idx];
-          final merged = prependOlderSteps(current.steps, page.steps);
-          if (merged.length > current.steps.length) {
-            addedSteps = true;
-            _sessions[idx] = current.copyWith(steps: merged);
-          }
-        }
-      });
-    }
-    return page.hasMore && addedSteps;
+    final state = _syncController.state;
+    if (state.olderStepsError != null) return null;
+    return state.hasMoreOlderSteps;
   }
 
   void _openAgentMapScreen() {
-    // Đọc session qua hàm để màn hình tự cập nhật khi snapshot đổi (subagent mới, trạng thái mới)
+    // Dùng chung đăng ký room với ConversationSyncController và BridgePeerWatchController.
     Navigator.of(context).push(
       MaterialPageRoute(
-        builder: (_) => AgentMapScreen(sessionReader: () => _activeSession),
+        builder: (_) => AgentMapScreen(
+          sessionReader: () => _activeSession,
+          sessionListenable: Listenable.merge([
+            _syncController,
+            _peerWatchController,
+          ]),
+        ),
       ),
     );
   }
@@ -2834,6 +3164,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => AgentMapScreen(
+          sessionListenable: Listenable.merge([
+            _syncController,
+            _peerWatchController,
+          ]),
           sessionReader: () {
             final session = _activeSession;
             if (session == null) return null;
@@ -2846,43 +3180,20 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     );
   }
 
-  List<FileTouchRecord> _mergeFilesTouched(
-    List<FileTouchRecord> oldFiles,
-    List<FileTouchRecord> newFiles,
-  ) {
-    if (newFiles.isEmpty) return oldFiles;
-    if (oldFiles.isEmpty) return newFiles;
-
-    final seen = <String>{};
-    final merged = <FileTouchRecord>[];
-
-    // Ưu tiên các records từ newFiles
-    for (final f in newFiles) {
-      final key = '${f.path}__${f.stepIndex}__${f.action}';
-      if (seen.add(key)) {
-        merged.add(f);
-      }
-    }
-
-    // Bổ sung các records cũ từ oldFiles nếu chưa có
-    for (final f in oldFiles) {
-      final key = '${f.path}__${f.stepIndex}__${f.action}';
-      if (seen.add(key)) {
-        merged.add(f);
-      }
-    }
-
-    return merged;
-  }
-
   void _startNewConversationInProject(ProjectWorkspace? project) {
     _closeNonSplitPanelPages();
+    _syncController.enterNewConversation();
+    _peerWatchController.leavePeerConversation();
     setState(() {
       _isNewConversationMode = true;
       _selectedSessionId = null;
+      _currentDraftId = newDraftId();
+      _pendingAIQuestions = [];
+      _pendingClaudeInteraction = null;
       if (project != null) {
         _activeChatProject = project;
       }
+      _syncDefaultSelections();
     });
     _syncExploreTarget();
   }
@@ -3295,20 +3606,113 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
 
   ConversationSession? get _activeSession {
     if (_isNewConversationMode) return null;
-    if (_sessions.isEmpty) return null;
-    return _sessions.firstWhere(
-      (s) => s.id == _selectedSessionId,
-      orElse: () => _sessions.first,
-    );
+    final sid = _selectedSessionId;
+    if (sid != null && sid.isNotEmpty) {
+      if (_peerSessionIds.contains(sid)) {
+        final watched = _peerWatchController.session;
+        if (watched != null &&
+            (watched.id == sid ||
+                _peerWatchController.rootId == sid ||
+                _peerWatchController.conversationId == sid)) {
+          return watched;
+        }
+      } else {
+        final synced = _syncController.session;
+        if (synced != null &&
+            (synced.id == sid ||
+                _syncController.rootId == sid ||
+                _syncController.state.requestedConversationId == sid)) {
+          return synced;
+        }
+      }
+      final fromList = _sessions.where((s) => s.id == sid).firstOrNull;
+      if (fromList != null) return fromList;
+    }
+    return null;
   }
 
   ChatTurnStreamState? get _currentSessionStream {
+    if (_isNewConversationMode) return null;
+    final cid = _selectedSessionId;
+    if (cid == null || cid.isEmpty) return null;
+    if (_peerSessionIds.contains(cid)) {
+      if (_peerWatchController.conversationId == cid ||
+          _peerWatchController.rootId == cid) {
+        return _peerWatchController.activeStream;
+      }
+      return _peerActiveStreams[cid];
+    }
+    return _syncController.activeStream;
+  }
+
+  /// Lý do khóa đồng bộ/kết nối cho ChatView (dùng chung cho UI lẫn hàm thực thi).
+  String? _computeSyncBlockedReason() {
     if (_isNewConversationMode) {
-      return _activeStreams['pending_optimistic'];
+      if (!_isSocketLive) return 'Mất kết nối';
+      final pending = _pendingNewByDraft[_currentDraftId];
+      if (pending != null && pending.isWaitingForRoomId) {
+        return pending.statusLabel;
+      }
+      return null;
     }
     final cid = _selectedSessionId;
-    if (cid == null) return _activeStreams['pending_optimistic'];
-    return _activeStreams[cid] ?? _activeStreams['pending_optimistic'];
+    if (cid == null || cid.isEmpty) {
+      return _isSocketLive ? null : 'Mất kết nối';
+    }
+    if (_peerSessionIds.contains(cid)) {
+      if (_peerWatchController.conversationId == cid ||
+          _peerWatchController.rootId == cid) {
+        return _peerWatchController.blockedReason;
+      }
+      return _isSocketLive ? null : 'Mất kết nối';
+    }
+    return _syncController.blockedReason;
+  }
+
+  VoidCallback? _resolveRetrySyncCallback() {
+    if (_isNewConversationMode) return null;
+    final cid = _selectedSessionId;
+    if (cid == null || cid.isEmpty) return null;
+    if (_peerSessionIds.contains(cid)) {
+      if ((_peerWatchController.conversationId == cid ||
+              _peerWatchController.rootId == cid) &&
+          _peerWatchController.canRetry) {
+        return () => unawaited(_peerWatchController.retrySync());
+      }
+      return null;
+    }
+    if (_syncController.canRetry) {
+      return () => unawaited(_syncController.retrySync());
+    }
+    return null;
+  }
+
+  /// Trạng thái đối soát tin gửi chưa rõ (`pending`/`unknown`/chờ ID tin đầu) hiển thị ngoài danh sách chat.
+  ({String? label, bool checking, VoidCallback? onRecheck})
+  _outgoingStatusBannerInfo() {
+    if (_isNewConversationMode) {
+      final pending = _pendingNewByDraft[_currentDraftId];
+      if (pending != null && pending.needsStatusLookup) {
+        final checking = _checkingStatusIds.contains(pending.clientMessageId);
+        return (
+          label: pending.statusLabel,
+          checking: checking,
+          onRecheck: () =>
+              unawaited(_lookupMessageStatus(pending.clientMessageId)),
+        );
+      }
+    }
+    final recs = _outgoingState.unconfirmedFor(_outgoingKeyForView);
+    if (recs.isNotEmpty) {
+      final latest = recs.last;
+      final checking = _checkingStatusIds.contains(latest.id);
+      return (
+        label: latest.statusLabel,
+        checking: checking,
+        onRecheck: () => unawaited(_lookupMessageStatus(latest.id)),
+      );
+    }
+    return (label: null, checking: false, onRecheck: null);
   }
 
   Widget _buildAIQuestionBanner(BuildContext context) {
@@ -3368,9 +3772,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
 
   /// Phạm vi quota và model tương ứng: chỉ lấy theo model đang chọn ở chatbox,
   /// không phụ thuộc vào conversation hay lượt đang chạy.
-  ({String scope, String model}) get _quotaTarget => resolveQuotaTarget(
-    selectedModel: _effectiveModel,
-  );
+  ({String scope, String model}) get _quotaTarget =>
+      resolveQuotaTarget(selectedModel: _effectiveModel);
 
   String get _quotaScope => _quotaTarget.scope;
 
@@ -3454,10 +3857,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     final res = await recheckAgyVerification(_serverAddress);
     if (!mounted) return res;
     if (res.ok && res.verified) {
-      setState(() {
-        _activeStreams = Map<String, ChatTurnStreamState>.from(_activeStreams)
-          ..removeWhere((_, s) => !s.isRunning && s.needsVerification);
-      });
+      unawaited(_syncController.reconcile());
     }
     await _refreshQuota();
     return res;
@@ -3637,8 +4037,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
 
   ({int input, int output}) _activeProjectTokenTotals() {
     final session = _activeSession;
-    final projectName =
-        _activeChatProject?.name ?? session?.projectName ?? '';
+    final projectName = _activeChatProject?.name ?? session?.projectName ?? '';
     final projectPath = _resolveActiveGitProjectPath();
     ProjectWorkspace? matched = _activeChatProject;
     if (matched == null && (projectName.isNotEmpty || projectPath.isNotEmpty)) {
@@ -3692,7 +4091,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     if (!force && !changedPath) {
       final last = _lastGitStatusFetchAt;
       if (last != null &&
-          DateTime.now().difference(last) < const Duration(milliseconds: 1500)) {
+          DateTime.now().difference(last) <
+              const Duration(milliseconds: 1500)) {
         return;
       }
     }
@@ -3729,7 +4129,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       projectName: projectName,
       fileStatuses: _explorerFileStatuses(session),
     );
-    unawaited(_refreshActiveGitStatus(force: projectRoot != _activeGitStatusPath));
+    unawaited(
+      _refreshActiveGitStatus(force: projectRoot != _activeGitStatusPath),
+    );
   }
 
   /// Quay về màn hình chính: đóng mọi trang panel đang mở.
@@ -3798,7 +4200,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       child: LiquidGlassContainer(
         key: key,
         borderRadius: BorderRadius.circular(18),
-        child: child,
+        child: Material(type: MaterialType.transparency, child: child),
       ),
     );
   }
@@ -3966,7 +4368,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
     return out;
   }
 
-  /// Chọn một conversation từ rail (giống thao tác trong sidebar)
+  /// Chọn một conversation từ rail hoặc sidebar
   void _selectConversation(ConversationSession session) {
     _closeNonSplitPanelPages();
     final matchedProj = _projects.firstWhere(
@@ -3986,12 +4388,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       _syncDefaultSelections();
     });
     _syncExploreTarget();
-    _refreshActiveInteractions();
-    // Join room của conversation vừa chọn ngay, không chờ sessions:list (nếu không, stream và trạng thái chạy không tới UI)
-    _setupFileChangesListener();
-    if (session.steps.isEmpty) {
-      _loadFullSessionDetail(session.id);
-    }
+    _openSelectedRoom(session);
   }
 
   /// Khung chính: header, banner câu hỏi, rồi nội dung (chat hoặc split viewer | chat)
@@ -4397,10 +4794,36 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
         child: _buildDisconnectedView(context),
       );
     }
+    final outgoingBanner = _outgoingStatusBannerInfo();
+    final syncState = _syncController.state;
+    final peerSyncState = _peerWatchController.state;
+    final selectedIsPeer =
+        _selectedSessionId != null &&
+        _peerSessionIds.contains(_selectedSessionId);
+    final isDetailLoading =
+        !_isNewConversationMode &&
+        (selectedIsPeer
+            ? (peerSyncState.phase == ConversationSyncPhase.loading &&
+                  peerSyncState.steps.isEmpty)
+            : (syncState.phase == ConversationSyncPhase.loading &&
+                  syncState.steps.isEmpty));
+    final detailFailed =
+        !_isNewConversationMode &&
+        (selectedIsPeer
+            ? (peerSyncState.phase == ConversationSyncPhase.error &&
+                  peerSyncState.steps.isEmpty)
+            : (syncState.phase == ConversationSyncPhase.error &&
+                  syncState.steps.isEmpty));
     return ChatCanvasView(
-      outgoingMessages: _outgoing[_outgoingKeyForView] ?? const [],
+      outgoingMessages: _outgoingState.visibleFor(_outgoingKeyForView),
       onRetryOutgoing: _retryOutgoing,
       onCancelOutgoing: _cancelOutgoing,
+      outgoingStatusLabel: outgoingBanner.label,
+      isCheckingOutgoingStatus: outgoingBanner.checking,
+      onRecheckOutgoingStatus: outgoingBanner.onRecheck,
+      draftId: _isNewConversationMode ? _currentDraftId : null,
+      syncBlockedReason: _computeSyncBlockedReason(),
+      onRetrySync: _resolveRetrySyncCallback(),
       floatingTopHeader: floatingHeader,
       desktopLeftInset: desktopLeftInset,
       workspaceRoot: _serverWorkspaceRoot,
@@ -4470,12 +4893,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
       cancellingScheduleIds: _cancellingScheduleIds,
       cancellingRetryConversationIds: _cancellingRetryConversations,
       decisionBusyConversationIds: _decisionBusyConversations,
-      isDetailLoading:
-          _selectedSessionId != null &&
-          _detailLoadingIds.contains(_selectedSessionId),
-      detailFailed:
-          _selectedSessionId != null &&
-          _detailFailedIds.contains(_selectedSessionId),
+      isDetailLoading: isDetailLoading,
+      detailFailed: detailFailed,
       schedulingInFlight: _schedulingConversationIds.contains(
         _selectedSessionId,
       ),
@@ -5130,7 +5549,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                 key: const Key('sidebar-trash'),
                 style: TextButton.styleFrom(
                   visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
                 ),
                 onPressed: () {
                   if (Navigator.of(context).canPop() && isMobileDrawer) {
@@ -5138,7 +5560,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                   }
                   _openFromSidebar(context, const TrashScreen());
                 },
-                icon: Icon(Icons.delete_sweep_rounded, size: 16, color: colorScheme.primary),
+                icon: Icon(
+                  Icons.delete_sweep_rounded,
+                  size: 16,
+                  color: colorScheme.primary,
+                ),
                 label: Text(
                   'Thùng rác',
                   style: textTheme.labelMedium?.copyWith(
@@ -5151,7 +5577,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                 key: const Key('sidebar-api-docs'),
                 style: TextButton.styleFrom(
                   visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
                 ),
                 onPressed: () {
                   if (Navigator.of(context).canPop() && isMobileDrawer) {
@@ -5159,7 +5588,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                   }
                   _openFromSidebar(context, const ApiDocsScreen());
                 },
-                icon: Icon(Icons.api_rounded, size: 16, color: colorScheme.primary),
+                icon: Icon(
+                  Icons.api_rounded,
+                  size: 16,
+                  color: colorScheme.primary,
+                ),
                 label: Text(
                   'API',
                   style: textTheme.labelMedium?.copyWith(
@@ -5462,11 +5895,15 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
                         children: [
                           const ThrottledSpinner(size: 10, strokeWidth: 1.6),
                           const SizedBox(width: 6),
-                          Text(
-                            'Đang tải conversation…',
-                            style: textTheme.labelSmall?.copyWith(
-                              color: colorScheme.onSurfaceVariant.withAlpha(
-                                150,
+                          Flexible(
+                            child: Text(
+                              'Đang tải conversation…',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: textTheme.labelSmall?.copyWith(
+                                color: colorScheme.onSurfaceVariant.withAlpha(
+                                  150,
+                                ),
                               ),
                             ),
                           ),
@@ -5581,40 +6018,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView> {
   }) {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
-    final isRunning =
-        !session.isInterrupted &&
-        (session.status == AgentStatus.running ||
-            _activeStreams[session.id]?.isRunning == true);
+    final isRunning = _isSessionRunningNow(session);
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 2),
       child: InkWell(
         borderRadius: BorderRadius.circular(8),
         onTap: () {
-          _closeNonSplitPanelPages();
-          final matchedProj = _projects.firstWhere(
-            (p) => p.name == session.projectName,
-            orElse: () => ProjectWorkspace(
-              id: session.projectName,
-              name: session.projectName,
-              path: session.projectPath,
-              sessionCount: 1,
-              runningCount: 0,
-            ),
-          );
-          setState(() {
-            _isNewConversationMode = false;
-            _selectedSessionId = session.id;
-            _activeChatProject = matchedProj;
-            _syncDefaultSelections();
-          });
-          _syncExploreTarget();
-          _refreshActiveInteractions();
-          // Join room của conversation vừa chọn ngay (không chờ sessions:list)
-          _setupFileChangesListener();
-          if (session.steps.isEmpty) {
-            _loadFullSessionDetail(session.id);
-          }
+          _selectConversation(session);
           if (closeDrawerOnTap && Navigator.of(context).canPop()) {
             Navigator.of(context).pop();
           }

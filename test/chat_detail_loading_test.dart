@@ -34,6 +34,7 @@ Future<void> _pump(
   WidgetTester tester, {
   required bool isDetailLoading,
   required bool detailFailed,
+  VoidCallback? onRetrySync,
 }) async {
   tester.view.physicalSize = const Size(1400, 1000);
   tester.view.devicePixelRatio = 1.0;
@@ -60,6 +61,7 @@ Future<void> _pump(
           activeStream: null,
           isDetailLoading: isDetailLoading,
           detailFailed: detailFailed,
+          onRetrySync: onRetrySync,
           onSelectProject: (_) {},
           onSelectAgent: (_) {},
           onSelectModel: (_) {},
@@ -79,29 +81,70 @@ Future<void> _pump(
 }
 
 void main() {
-  testWidgets('đang tải chi tiết: hiện spinner và nhãn, không hiện màn chào mừng trống',
-      (tester) async {
-    await _pump(tester, isDetailLoading: true, detailFailed: false);
+  testWidgets(
+    'đang tải chi tiết: hiện spinner, khóa composer với nhãn tại chỗ, không hiện màn chào mừng trống',
+    (tester) async {
+      await _pump(tester, isDetailLoading: true, detailFailed: false);
 
-    expect(find.text(_loadingText), findsOneWidget);
-    expect(find.byType(ThrottledSpinner), findsWidgets);
-    expect(find.text(_failedText), findsNothing);
-  });
+      expect(find.text(_loadingText), findsOneWidget);
+      expect(find.byType(ThrottledSpinner), findsWidgets);
+      expect(find.text(_failedText), findsNothing);
+      expect(find.byKey(const Key('composer-blocked')), findsOneWidget);
+      expect(find.text('Đang tải hội thoại…'), findsOneWidget);
+      expect(find.byKey(const Key('composer-blocked-spinner')), findsOneWidget);
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const Key('composer-text-field')))
+            .enabled,
+        isFalse,
+      );
+    },
+  );
 
-  testWidgets('tải lỗi: hiện thông báo tiếng Việt, không còn spinner',
-      (tester) async {
-    await _pump(tester, isDetailLoading: false, detailFailed: true);
+  testWidgets(
+    'tải lỗi: hiện thông báo tiếng Việt, tắt spinner tải và cho bấm Thử lại đồng bộ',
+    (tester) async {
+      var retried = 0;
+      await _pump(
+        tester,
+        isDetailLoading: false,
+        detailFailed: true,
+        onRetrySync: () => retried++,
+      );
 
-    expect(find.text(_failedText), findsOneWidget);
-    expect(find.text(_loadingText), findsNothing);
-    expect(find.byType(ThrottledSpinner), findsNothing);
-  });
+      expect(find.text(_failedText), findsOneWidget);
+      expect(find.text(_loadingText), findsNothing);
+      expect(find.byKey(const Key('composer-blocked')), findsOneWidget);
+      expect(find.byKey(const Key('composer-blocked-spinner')), findsNothing);
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const Key('composer-text-field')))
+            .enabled,
+        isFalse,
+      );
 
-  testWidgets('đã tải xong, không lỗi: không còn nhãn đang tải',
-      (tester) async {
-    await _pump(tester, isDetailLoading: false, detailFailed: false);
+      final retryBtn = find.byKey(const Key('composer-sync-retry-button'));
+      expect(retryBtn, findsOneWidget);
+      await tester.tap(retryBtn);
+      await tester.pump();
+      expect(retried, 1);
+    },
+  );
 
-    expect(find.text(_loadingText), findsNothing);
-    expect(find.text(_failedText), findsNothing);
-  });
+  testWidgets(
+    'đã tải xong, không lỗi: không còn nhãn đang tải và mở khóa khung chat',
+    (tester) async {
+      await _pump(tester, isDetailLoading: false, detailFailed: false);
+
+      expect(find.text(_loadingText), findsNothing);
+      expect(find.text(_failedText), findsNothing);
+      expect(find.byKey(const Key('composer-blocked')), findsNothing);
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const Key('composer-text-field')))
+            .enabled,
+        isTrue,
+      );
+    },
+  );
 }

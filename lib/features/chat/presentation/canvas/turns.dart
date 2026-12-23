@@ -69,6 +69,109 @@ extension _CanvasExtTurns on _ChatCanvasViewState {
     return result;
   }
 
+  int _deepValueSignature(Object? value, [int depth = 0]) {
+    if (value == null) return 0;
+    if (depth > 6) return value.hashCode;
+    if (value is Map) {
+      var acc = value.length;
+      for (final entry in value.entries) {
+        acc = Object.hash(
+          acc,
+          entry.key,
+          _deepValueSignature(entry.value, depth + 1),
+        );
+      }
+      return acc;
+    }
+    if (value is Iterable) {
+      return Object.hashAll(
+        value.map((item) => _deepValueSignature(item, depth + 1)),
+      );
+    }
+    return value.hashCode;
+  }
+
+  int _toolCallSignature(ToolCallInfo tool) => Object.hash(
+    tool.name,
+    tool.summaryLabel,
+    tool.targetPath,
+    tool.repoTag,
+    tool.resultBrief,
+    _deepValueSignature(tool.args),
+  );
+
+  /// Chữ ký nội dung đầy đủ của một bước (bao gồm nội dung chữ, thinking, trạng thái, tool call,
+  /// token, model và ảnh) để bước ở giữa hoặc đổi nội dung cùng độ dài luôn làm mới đúng lượt.
+  int _stepRenderSignature(AgentStep step) => Object.hash(
+    step.stepIndex,
+    step.source,
+    step.type,
+    step.status,
+    step.createdAt.microsecondsSinceEpoch,
+    step.content,
+    step.thinking,
+    Object.hashAll(step.toolCalls.map(_toolCallSignature)),
+    step.inputTokens,
+    step.outputTokens,
+    step.cacheReadTokens,
+    step.agentName,
+    step.phase,
+    step.vietnameseTitle,
+    step.vietnameseDetail,
+    step.model,
+    step.modelEffort,
+    step.provider,
+    step.imageCount,
+    Object.hashAll(step.imageUrls),
+  );
+
+  int _stepsListSignature(List<AgentStep> steps) => Object.hash(
+    steps.length,
+    Object.hashAll(steps.map(_stepRenderSignature)),
+  );
+
+  int _fileTouchSignature(FileTouchRecord record) => Object.hash(
+    record.path,
+    record.action,
+    record.repo,
+    record.agentName,
+    record.stepIndex,
+    record.timestamp.microsecondsSinceEpoch,
+    record.addedLines,
+    record.removedLines,
+    record.diffPreview,
+    record.source,
+  );
+
+  int _filesTouchedSignature(List<FileTouchRecord> files) =>
+      Object.hash(files.length, Object.hashAll(files.map(_fileTouchSignature)));
+
+  int _outgoingMessagesSignature(List<OutgoingMessage> messages) => Object.hash(
+    messages.length,
+    Object.hashAll(
+      messages.map(
+        (m) => Object.hash(
+          m.id,
+          m.status,
+          m.error,
+          m.text,
+          m.imageCount,
+          m.targetKey,
+          m.conversationId,
+          m.rootId,
+          m.delivery,
+          m.draftId,
+          m.serverAddress,
+        ),
+      ),
+    ),
+  );
+
+  String _turnStableKey(_ChatTurnGroup turn) {
+    final anchor = turn.userStep ?? turn.agentSteps.first;
+    return stepKey(anchor);
+  }
+
   /// Đếm số lượt hội thoại mà không cần nhóm file (dùng khi phân trang cuộn).
   int _countTurnGroups(List<AgentStep> steps) {
     if (steps.isEmpty) return 0;
@@ -97,6 +200,8 @@ extension _CanvasExtTurns on _ChatCanvasViewState {
       (touchesByStep[f.stepIndex] ??= []).add(f);
     }
 
+    final seenTurnKeys = <String>{};
+
     AgentStep? currentUser;
     var currentAgentSteps = <AgentStep>[];
 
@@ -109,18 +214,30 @@ extension _CanvasExtTurns on _ChatCanvasViewState {
           matchedTouches.addAll(list);
         }
       }
-      // Khóa ổn định theo stepIndex đầu tiên của lượt: nạp thêm lịch sử cũ ở đầu
+      // Khóa ổn định theo bước đầu tiên của lượt: nạp thêm lịch sử cũ ở đầu
       // không làm dịch key hay trạng thái mở rộng của các lượt đang hiển thị.
-      final stableTurnId =
-          currentUser?.stepIndex ?? currentAgentSteps.first.stepIndex;
-      groups.add(
-        _ChatTurnGroup(
-          turnIndex: stableTurnId,
-          userStep: currentUser,
-          agentSteps: currentAgentSteps,
-          groupedFiles: GroupedFileChange.groupRecords(matchedTouches),
-        ),
+      final anchor = currentUser ?? currentAgentSteps.first;
+      final stableTurnId = anchor.stepIndex;
+      final stableKey = stepKey(anchor);
+      final turnVersion = Object.hash(
+        currentUser == null ? 0 : _stepRenderSignature(currentUser),
+        Object.hashAll(currentAgentSteps.map(_stepRenderSignature)),
+        Object.hashAll(matchedTouches.map(_fileTouchSignature)),
       );
+      seenTurnKeys.add(stableKey);
+      final cached = _turnGroupCache[stableKey];
+      if (cached != null && cached.version == turnVersion) {
+        groups.add(cached.group);
+        return;
+      }
+      final group = _ChatTurnGroup(
+        turnIndex: stableTurnId,
+        userStep: currentUser,
+        agentSteps: currentAgentSteps,
+        groupedFiles: GroupedFileChange.groupRecords(matchedTouches),
+      );
+      _turnGroupCache[stableKey] = (version: turnVersion, group: group);
+      groups.add(group);
     }
 
     for (final step in steps) {
@@ -137,8 +254,12 @@ extension _CanvasExtTurns on _ChatCanvasViewState {
     }
     flushGroup();
 
-    for (var i = 0; i + 1 < groups.length; i++) {
-      groups[i].nextTurnStart = groups[i + 1].userStep?.createdAt;
+    _turnGroupCache.removeWhere((key, _) => !seenTurnKeys.contains(key));
+
+    for (var i = 0; i < groups.length; i++) {
+      groups[i].nextTurnStart = i + 1 < groups.length
+          ? groups[i + 1].userStep?.createdAt
+          : null;
     }
     return groups;
   }
@@ -178,6 +299,7 @@ extension _CanvasExtTurns on _ChatCanvasViewState {
       widget.outgoingMessages,
       widget.session?.steps ?? const <AgentStep>[],
       DateTime.now(),
+      turnRunning: _isConversationTurnRunning,
     );
     for (final message in outgoingNow.reversed) {
       blocks.add(
@@ -193,11 +315,12 @@ extension _CanvasExtTurns on _ChatCanvasViewState {
     for (int i = visibleTurns.length - 1; i >= 0; i--) {
       final turn = visibleTurns[i];
       final isNewestTurn = i == visibleTurns.length - 1;
+      final turnKey = _turnStableKey(turn);
 
       blocks.add(
         _ChatFlatBlock(
           kind: _ChatBlockKind.turnSpacing,
-          keyId: 'space_${turn.turnIndex}',
+          keyId: 'space_$turnKey',
         ),
       );
 
@@ -211,7 +334,7 @@ extension _CanvasExtTurns on _ChatCanvasViewState {
         blocks.add(
           _ChatFlatBlock(
             kind: _ChatBlockKind.aiTurnCard,
-            keyId: 'ai_${turn.turnIndex}',
+            keyId: 'ai_$turnKey',
             turn: turn,
             isLastTurn: isNewestTurn,
           ),
@@ -223,7 +346,7 @@ extension _CanvasExtTurns on _ChatCanvasViewState {
         blocks.add(
           _ChatFlatBlock(
             kind: _ChatBlockKind.userPromptBubble,
-            keyId: 'user_${turn.turnIndex}',
+            keyId: 'user_$turnKey',
             turn: turn,
           ),
         );
@@ -250,60 +373,16 @@ extension _CanvasExtTurns on _ChatCanvasViewState {
     return blocks;
   }
 
-  /// Đổi id model thô thành nhãn đọc tự nhiên: tra bảng [widget.modelLabels] trước,
-  /// sau đó định dạng `claude-*` / `gemini-*`. Model máy phụ (`peer:`) giữ thêm tên máy.
-  String _formatResponseModel(String raw) {
-    final trimmed = raw.trim();
-    if (trimmed.isEmpty) return trimmed;
-    final peer = isPeerModel(trimmed);
-    final id = remoteModelId(trimmed);
-    String base = '';
-    for (final prefix in const ['', 'agy:', 'claude-cli:', 'codex:']) {
-      final key = peer ? toPeerModelId('$prefix$id') : '$prefix$id';
-      final label = widget.modelLabels[key] ?? widget.modelLabels['$prefix$id'];
-      if (label != null && label.isNotEmpty) {
-        base = label;
-        break;
-      }
-    }
-    if (base.isEmpty) {
-      if (id == 'agy') {
-        base = 'Antigravity';
-      } else if (id == 'claude-cli') {
-        base = 'Claude Code';
-      } else if (id == 'codex' || id == 'codex-cli') {
-        base = 'Codex';
-      } else if (id.startsWith('codex:')) {
-        base = id.substring('codex:'.length);
-      } else if (id.startsWith('claude-')) {
-        final parts = id.split('-');
-        if (parts.length < 2) {
-          base = id;
-        } else {
-          final family = parts[1].isEmpty
-              ? ''
-              : parts[1][0].toUpperCase() + parts[1].substring(1);
-          final version = parts
-              .skip(2)
-              .where(
-                (p) => p.isNotEmpty && p.length <= 2 && int.tryParse(p) != null,
-              )
-              .join('.');
-          base = version.isEmpty ? 'Claude $family' : 'Claude $family $version';
-        }
-      } else if (id.startsWith('gemini-')) {
-        final parts = id.split('-');
-        base = parts
-            .where((p) => p.isNotEmpty)
-            .map((p) => p[0].toUpperCase() + p.substring(1))
-            .join(' ');
-      } else {
-        base = id;
-      }
-    }
-    if (!peer) return base;
+  String _formatResponseModel(String raw, String effort) {
+    final label = formatModelDisplay(
+      raw,
+      labels: widget.modelLabels,
+      effortLevels: resolveEffortLevels(widget.effortLevels),
+      explicitEffort: effort,
+    );
+    if (!isPeerModel(raw)) return label;
     final host = widget.peerHost.trim();
-    return host.isEmpty ? '$base · máy phụ' : '$base · $host';
+    return host.isEmpty ? '$label · máy phụ' : '$label · $host';
   }
 
   String _lastLinesOf(String text, int count) {

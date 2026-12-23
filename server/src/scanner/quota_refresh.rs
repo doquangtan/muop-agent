@@ -1,11 +1,15 @@
-//! Ghi quota Claude và Codex vào DB. Đường đọc (REST, socket, bot, retry) chỉ đọc DB, không gọi CLI hay RPC.
+//! Watcher làm mới quota và trạng thái tài khoản của Claude, Codex và agy. Đường đọc (REST, socket, bot, retry)
+//! chỉ đọc DB, không gọi CLI hay RPC.
 //!
-//! Ghi xảy ra ở ba lúc (giống agy, xem `agy_account`):
-//! - watcher nền (`tick`, mỗi nhịp 15 giây): khi đã qua chu kỳ `REFRESH_EVERY`;
-//! - lúc user gửi lượt tới provider đó (`request` gọi khi lượt bắt đầu);
-//! - lúc lượt của provider đó kết thúc, kể cả lỗi hoặc bị dừng (`request` gọi khi lượt kết thúc).
+//! Hai nhóm chu kỳ (`tick` chạy mỗi `TICK_EVERY`, chỉ kiểm tra đến hạn rồi khởi chạy job):
+//! - `ACCOUNT_REFRESH_EVERY` (30 giây): kiểm tra trạng thái tài khoản, KHÔNG lấy limit qua API.
+//!   Claude: `claude auth status`; Codex: `account/read`; agy: kiểm tra đăng nhập qua ACP (`agy_auth::watch_status`).
+//! - `LIMIT_REFRESH_EVERY` (60 giây): lấy limit qua API bằng token. Claude: usage (`get_usage`);
+//!   Codex: `account/rateLimits/read`; agy: quota qua hub (`agy_account::refresh`, do `agy_account::watch`).
 //!
-//! Mỗi provider chạy trên luồng riêng (không chiếm worker của `infra::jobs`, vì fetch có thể chờ 30 giây),
+//! Ngoài chu kỳ, lượt chat cũng làm mới ngay limit của đúng provider khi bắt đầu và khi kết thúc (`request`).
+//!
+//! Mỗi job chạy trên luồng riêng (không chiếm worker của `infra::jobs`, vì fetch có thể chờ 30 giây),
 //! cờ "đang chạy" chống chạy chồng. Chế độ cô lập (`MUOP_ISOLATED=1`) không chạm CLI hay RPC thật.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,15 +19,27 @@ use std::time::{Duration, Instant};
 use crate::chat::provider::Provider;
 use crate::chat::AppState;
 
-/// Chu kỳ tối thiểu giữa hai lần ghi tự động (watcher). Lượt chat thì luôn ghi.
-const REFRESH_EVERY: Duration = Duration::from_secs(300);
+/// Chu kỳ kiểm tra của `tick` (các chu kỳ 30 và 60 giây có sai số tối đa bằng nhịp này)
+pub const TICK_EVERY: Duration = Duration::from_secs(5);
+/// Nhóm không lấy limit qua API: kiểm tra trạng thái tài khoản
+pub const ACCOUNT_REFRESH_EVERY: Duration = Duration::from_secs(30);
+/// Nhóm lấy limit qua API bằng token (usage Claude, rateLimits Codex, quota agy qua hub)
+pub const LIMIT_REFRESH_EVERY: Duration = Duration::from_secs(60);
 
 static CLAUDE_BUSY: AtomicBool = AtomicBool::new(false);
-static CODEX_BUSY: AtomicBool = AtomicBool::new(false);
-/// Lần thử lấy Codex gần nhất (thành công hay không), dùng cho chu kỳ của watcher
-static CODEX_LAST_TRY: Mutex<Option<Instant>> = Mutex::new(None);
+static CODEX_LIMIT_BUSY: AtomicBool = AtomicBool::new(false);
+static CODEX_ACCOUNT_BUSY: AtomicBool = AtomicBool::new(false);
+/// Lần lấy limit Codex gần nhất (thành công hay không)
+static CODEX_LIMIT_LAST: Mutex<Option<Instant>> = Mutex::new(None);
+/// Lần kiểm tra tài khoản Codex gần nhất
+static CODEX_ACCOUNT_LAST: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// Lúc lượt của `provider` bắt đầu hoặc kết thúc: làm mới quota của đúng provider đó, không chờ.
+/// Đã đến hạn chưa: chưa thử lần nào, hoặc đã qua `every` kể từ lần thử gần nhất
+pub(crate) fn is_due(last: Option<Instant>, every: Duration) -> bool {
+    last.is_none_or(|t| t.elapsed() >= every)
+}
+
+/// Lúc lượt của `provider` bắt đầu hoặc kết thúc: làm mới limit của đúng provider đó, không chờ.
 /// Agy không ở đây: `agy_account::request_refresh` đã lo.
 pub fn request(state: &AppState, provider: Provider) {
     if crate::infra::isolation::is_isolated() {
@@ -31,32 +47,37 @@ pub fn request(state: &AppState, provider: Provider) {
     }
     match provider {
         Provider::ClaudeCli => spawn_claude(state),
-        Provider::Codex => spawn_codex(state),
+        Provider::Codex => spawn_codex_limit(state),
         Provider::Agy => {}
     }
 }
 
-/// Nhịp của watcher nền (gọi mỗi 15 giây từ `main.rs`): chỉ kiểm tra và khởi chạy, không chờ kết quả.
+/// Nhịp của watcher (gọi mỗi `TICK_EVERY` từ `main.rs`): chỉ kiểm tra đến hạn và khởi chạy, không chờ kết quả.
 pub fn tick(state: &AppState) {
     if crate::infra::isolation::is_isolated() {
         return;
     }
-    // Làm nóng cache trạng thái đăng nhập Claude (spawn CLI ~0,3 giây, nên chạy trên worker, không trên runtime)
+    // Trạng thái tài khoản Claude (30 giây): spawn CLI ~0,3 giây nên chạy trên worker.
+    // Tự kiểm tra tuổi dữ liệu đã lưu, nên gọi mỗi nhịp cũng không spawn thừa.
     crate::infra::jobs::submit("claude-auth-warm", || {
         crate::claude_auth::refresh_cli_auth_status_if_stale();
     });
+    // Limit Claude (60 giây): `usage_refresh_due` tự kiểm tra chu kỳ và backoff
     if crate::claude::code::usage_refresh_due() {
         spawn_claude(state);
     }
-    if codex_due() {
-        spawn_codex(state);
+    // Tài khoản Codex (30 giây) và limit Codex (60 giây)
+    if is_due(
+        *CODEX_ACCOUNT_LAST.lock().unwrap_or_else(|e| e.into_inner()),
+        ACCOUNT_REFRESH_EVERY,
+    ) {
+        spawn_codex_account(state);
     }
-}
-
-fn codex_due() -> bool {
-    match CODEX_LAST_TRY.lock() {
-        Ok(last) => last.is_none_or(|t| t.elapsed() >= REFRESH_EVERY),
-        Err(_) => false,
+    if is_due(
+        *CODEX_LIMIT_LAST.lock().unwrap_or_else(|e| e.into_inner()),
+        LIMIT_REFRESH_EVERY,
+    ) {
+        spawn_codex_limit(state);
     }
 }
 
@@ -68,10 +89,23 @@ fn spawn_claude(state: &AppState) {
     });
 }
 
-fn spawn_codex(state: &AppState) {
+/// Tài khoản Codex (30 giây, `account/read`): không lấy limit
+fn spawn_codex_account(state: &AppState) {
     let st = state.clone();
-    run_once(&CODEX_BUSY, "quota-codex", move || {
-        if let Ok(mut last) = CODEX_LAST_TRY.lock() {
+    run_once(&CODEX_ACCOUNT_BUSY, "quota-codex-account", move || {
+        if let Ok(mut last) = CODEX_ACCOUNT_LAST.lock() {
+            *last = Some(Instant::now());
+        }
+        let _ = crate::codex_auth::run_sync(crate::codex_auth::status());
+        let _ = st.broadcast_quotas_update(false);
+    });
+}
+
+/// Limit Codex (60 giây, `account/rateLimits/read`). Lượt chat cũng gọi hàm này.
+fn spawn_codex_limit(state: &AppState) {
+    let st = state.clone();
+    run_once(&CODEX_LIMIT_BUSY, "quota-codex-limit", move || {
+        if let Ok(mut last) = CODEX_LIMIT_LAST.lock() {
             *last = Some(Instant::now());
         }
         // Trạng thái đăng nhập trong bộ nhớ chỉ được làm mới khi có client hỏi, nên sau restart có thể còn "idle":
@@ -113,6 +147,18 @@ mod tests {
     use std::sync::Arc;
 
     static TEST_BUSY: AtomicBool = AtomicBool::new(false);
+
+    /// Chu kỳ 30 và 60 giây: chưa thử thì đến hạn; mới thử thì chưa; quá chu kỳ thì đến hạn
+    #[test]
+    fn due_follows_account_and_limit_intervals() {
+        let now = Instant::now();
+        assert!(is_due(None, ACCOUNT_REFRESH_EVERY));
+        assert!(!is_due(Some(now), ACCOUNT_REFRESH_EVERY));
+        let ago = |s: u64| now.checked_sub(Duration::from_secs(s)).unwrap();
+        assert!(is_due(Some(ago(31)), ACCOUNT_REFRESH_EVERY));
+        assert!(!is_due(Some(ago(31)), LIMIT_REFRESH_EVERY));
+        assert!(is_due(Some(ago(61)), LIMIT_REFRESH_EVERY));
+    }
 
     fn wait_until(cond: impl Fn() -> bool) -> bool {
         let deadline = Instant::now() + Duration::from_secs(5);
