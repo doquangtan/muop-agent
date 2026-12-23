@@ -80,6 +80,7 @@ String pmEventKindLabel(String kind) => switch (kind) {
   'decision_required' => 'Đang chờ model chính quyết định',
   'verify_requested' => 'Đang kiểm chứng',
   'plan_closed' => 'Đã đóng kế hoạch',
+  'coordinator_changed' => 'Đổi điều phối viên',
   '' => 'Sự kiện PM',
   _ => 'Sự kiện PM ($kind)',
 };
@@ -299,6 +300,56 @@ class DelegationSettings {
   }
 }
 
+/// Phần đầu thông báo lỗi khi kế hoạch PM khóa khung chat (khớp `server/src/delegation/lock.rs`).
+const String kPmLockErrorPrefix = 'Kế hoạch PM đang chạy';
+
+/// `true` nếu thông báo lỗi là do khóa PM.
+bool isPmLockError(String error) =>
+    error.trimLeft().startsWith(kPmLockErrorPrefix);
+
+/// Lý do khóa khung chat chuẩn tiếng Việt khi kế hoạch PM đang chạy.
+String pmLockReason(int completed, int total) =>
+    '$kPmLockErrorPrefix (Hoàn thành $completed/$total). '
+    'Khung chat tạm khóa: dùng Đổi điều phối viên hoặc Hủy kế hoạch.';
+
+/// Trạng thái khóa khung chat khi kế hoạch PM của chuỗi conversation đang chạy.
+class PmModeLock {
+  const PmModeLock({
+    required this.planId,
+    required this.status,
+    required this.total,
+    required this.completed,
+    required this.running,
+  });
+
+  final String planId;
+  final String status;
+  final int total;
+  final int completed;
+  final int running;
+
+  factory PmModeLock.fromJson(Map<String, dynamic> json) => PmModeLock(
+    planId: _strOf(json['planId']),
+    status: _strOf(json['status']),
+    total: _intOf(json['total']),
+    completed: _intOf(json['completed']),
+    running: _intOf(json['running']),
+  );
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PmModeLock &&
+          planId == other.planId &&
+          status == other.status &&
+          total == other.total &&
+          completed == other.completed &&
+          running == other.running;
+
+  @override
+  int get hashCode => Object.hash(planId, status, total, completed, running);
+}
+
 class PmModeStatus {
   const PmModeStatus({
     required this.conversationId,
@@ -313,6 +364,7 @@ class PmModeStatus {
     required this.remainingSubagents,
     required this.runningSubagents,
     required this.maxConcurrentTotal,
+    this.lock,
   });
 
   final String conversationId;
@@ -327,6 +379,7 @@ class PmModeStatus {
   final int remainingSubagents;
   final int runningSubagents;
   final int maxConcurrentTotal;
+  final PmModeLock? lock;
 
   factory PmModeStatus.fromJson(Map<String, dynamic> json) => PmModeStatus(
     conversationId: _strOf(json['conversationId']),
@@ -341,6 +394,9 @@ class PmModeStatus {
     remainingSubagents: _intOf(json['remainingSubagents'], fallback: 6),
     runningSubagents: _intOf(json['runningSubagents']),
     maxConcurrentTotal: _intOf(json['maxConcurrentTotal'], fallback: 2),
+    lock: json['lock'] is Map
+        ? PmModeLock.fromJson(Map<String, dynamic>.from(json['lock'] as Map))
+        : null,
   );
 }
 
@@ -476,6 +532,21 @@ class PmPlan {
   bool get isActive =>
       isPendingApproval || isExecuting || isVerifying || isNeedsFix;
 
+  /// Kế hoạch đang khóa khung chat người dùng (khớp `server/src/delegation/lock.rs`).
+  bool get isChatLocking =>
+      status == 'approved' ||
+      status == 'executing' ||
+      status == 'verifying' ||
+      status == 'needs_fix';
+
+  /// Tổng task tính tiến độ khóa (không tính task đã bị thay thế).
+  int get lockTotalCount => tasks.where((t) => t.status != 'superseded').length;
+
+  /// Số task đã hoàn thành/bỏ qua khi tính tiến độ khóa.
+  int get lockCompletedCount => tasks
+      .where((t) => t.status == 'completed' || t.status == 'skipped')
+      .length;
+
   int get completedCount => tasks.where((t) => t.status == 'completed').length;
   int get runningCount => tasks.where((t) => t.status == 'running').length;
   int get failedCount => tasks.where((t) => t.status == 'failed').length;
@@ -487,7 +558,10 @@ class PmPlan {
   String get statusLabel => switch (status) {
     'pending_approval' => 'Chờ duyệt',
     'approved' => 'Đã duyệt',
-    'executing' => 'Đang thực thi $completedCount/${tasks.length}',
+    'executing' =>
+      runningCount > 0
+          ? 'Hoàn thành $completedCount/${tasks.length} · Đang thực thi $runningCount'
+          : 'Hoàn thành $completedCount/${tasks.length}',
     'verifying' =>
       verifyRound > 0
           ? 'Đang kiểm chứng (vòng $verifyRound)'
@@ -834,6 +908,48 @@ class PmEventPlanClosedPayload {
       );
 }
 
+/// Payload của sự kiện `coordinator_changed`.
+class PmEventCoordinatorChangedPayload {
+  const PmEventCoordinatorChangedPayload({
+    this.from = '',
+    this.to = '',
+    this.reason = '',
+  });
+
+  final String from;
+  final String to;
+  final String reason;
+
+  factory PmEventCoordinatorChangedPayload.fromJson(
+    Map<String, dynamic> json,
+  ) => PmEventCoordinatorChangedPayload(
+    from: _strOf(json['from']),
+    to: _strOf(json['to']),
+    reason: _strOf(json['reason']),
+  );
+}
+
+/// Kết quả gọi `POST /api/delegation/coordinator/switch`.
+class CoordinatorSwitchResult {
+  const CoordinatorSwitchResult({
+    required this.ok,
+    this.conversationId = '',
+    this.model = '',
+    this.plan,
+    this.stopped = false,
+    this.duplicate = false,
+    this.error,
+  });
+
+  final bool ok;
+  final String conversationId;
+  final String model;
+  final PmPlan? plan;
+  final bool stopped;
+  final bool duplicate;
+  final String? error;
+}
+
 /// Một sự kiện trong vòng lặp điều phối PM (`pm:event`, `GET /api/delegation/events`, bước `PM_EVENT`).
 /// Parse an toàn mọi payload và bỏ qua field lạ.
 class PmEvent {
@@ -880,6 +996,9 @@ class PmEvent {
 
   PmEventPlanClosedPayload get planClosed =>
       PmEventPlanClosedPayload.fromJson(payload);
+
+  PmEventCoordinatorChangedPayload get coordinatorChanged =>
+      PmEventCoordinatorChangedPayload.fromJson(payload);
 
   /// Nhãn tiếng Việt gọn dùng trong dòng sự kiện chat và nhật ký sự kiện.
   String get displayLabel {
@@ -967,6 +1086,15 @@ class PmEvent {
       case 'plan_closed':
         final p = planClosed;
         return 'Đã đóng kế hoạch · ${pmVerdictLabel(p.verdict)}';
+      case 'coordinator_changed':
+        final p = coordinatorChanged;
+        final from = shortPmModelName(p.from);
+        final to = shortPmModelName(p.to);
+        if (from.isNotEmpty && to.isNotEmpty) {
+          return 'Đổi điều phối viên: $from → $to';
+        }
+        if (to.isNotEmpty) return 'Đổi điều phối viên: $to';
+        return 'Đổi điều phối viên';
       default:
         return kindLabel;
     }

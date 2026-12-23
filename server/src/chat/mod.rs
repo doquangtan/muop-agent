@@ -59,6 +59,7 @@ pub(crate) use claude_channel::answer_plan as answer_claude_plan;
 pub(crate) use claude_channel::set_stream_permission as set_acp_stream_permission;
 pub(crate) use claude_channel::PlanAnswer;
 use claude_channel::*;
+pub(crate) use claude_session::session_busy as claude_session_busy;
 /// Trả lời yêu cầu quyền dùng tool: Codex trước (yêu cầu của `codex app-server`), còn lại là Claude
 pub(crate) use codex_session::answer_permission as answer_claude_permission;
 // Chế độ quyền của Codex: API cài đặt quyền (provider `codex`) dùng hai hàm này

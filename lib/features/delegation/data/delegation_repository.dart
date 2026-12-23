@@ -341,6 +341,62 @@ class DelegationRepository {
     }
   }
 
+  /// Dừng điều phối viên PM hiện tại (giữ nguyên worker con) và chuyển sang [model] mới.
+  /// Trả về [CoordinatorSwitchResult]; lỗi hoặc timeout trả `ok: false` kèm thông báo tiếng Việt.
+  Future<CoordinatorSwitchResult> switchCoordinator(
+    String address, {
+    required String conversationId,
+    required String model,
+    String? reason,
+    String? clientMessageId,
+  }) async {
+    final baseUrl = normalizeBaseUrl(address);
+    final trimmedReason = reason?.trim() ?? '';
+    final trimmedClientId = clientMessageId?.trim() ?? '';
+    try {
+      final reply = await httpRequest(
+        'POST',
+        Uri.parse('$baseUrl/api/delegation/coordinator/switch'),
+        json: {
+          'conversationId': conversationId,
+          'model': model,
+          if (trimmedReason.isNotEmpty) 'reason': trimmedReason,
+          if (trimmedClientId.isNotEmpty) 'clientMessageId': trimmedClientId,
+        },
+        timeout: const Duration(seconds: 35),
+      );
+      final body = reply.text.isEmpty ? null : jsonDecode(reply.text);
+      if (reply.status == 200 && body is Map && body['ok'] == true) {
+        final plan = body['plan'] is Map
+            ? PmPlan.fromJson(Map<String, dynamic>.from(body['plan'] as Map))
+            : null;
+        return CoordinatorSwitchResult(
+          ok: true,
+          conversationId: '${body['conversationId'] ?? conversationId}',
+          model: '${body['model'] ?? model}',
+          plan: plan,
+          stopped: body['stopped'] == true,
+          duplicate: body['duplicate'] == true,
+        );
+      }
+      final err = body is Map ? '${body['error'] ?? ''}'.trim() : '';
+      return CoordinatorSwitchResult(
+        ok: false,
+        error: err.isNotEmpty ? err : 'Không đổi được điều phối viên.',
+      );
+    } on TimeoutException {
+      return const CoordinatorSwitchResult(
+        ok: false,
+        error: 'Quá thời gian chờ máy chủ đổi điều phối viên. Đã kiểm tra lại trạng thái.',
+      );
+    } catch (_) {
+      return const CoordinatorSwitchResult(
+        ok: false,
+        error: 'Không kết nối được máy chủ. Thử lại sau.',
+      );
+    }
+  }
+
   /// Đối soát nhật ký sự kiện PM bằng REST (KHÔNG truyền `afterSeq > 0` khi chỉ đọc,
   /// vì `afterSeq` trên server dùng để xác nhận model đã nhận sự kiện).
   Future<PmEventsResponse> fetchEvents(
@@ -415,9 +471,94 @@ class DelegationRepository {
         .cast<PmEvent>();
   }
 
+  /// Lắng nghe `pm:event` khớp một hoặc nhiều conversation (ví dụ conversation hiện tại và root chuỗi).
+  Stream<PmEvent> watchPmEventsForConversations({
+    required Iterable<String> conversationIds,
+    Stream<dynamic>? rawStream,
+  }) {
+    final source = rawStream ?? AppDependencies.socket.on('pm:event');
+    final allowed = {
+      for (final id in conversationIds)
+        if (id.trim().isNotEmpty) id.trim(),
+    };
+    return source
+        .where(
+          (data) =>
+              allowed.isEmpty || pmEventMatchesConversations(data, allowed),
+        )
+        .map((data) => parsePmEventSocketPayload(data))
+        .where((event) => event != null)
+        .cast<PmEvent>();
+  }
+
+  /// Lắng nghe sự kiện `delegation:updated` realtime từ socket (không polling).
+  Stream<Map<String, dynamic>> watchDelegationUpdates({
+    Iterable<String> conversationIds = const [],
+    Stream<dynamic>? rawStream,
+  }) {
+    final source = rawStream ?? AppDependencies.socket.on('delegation:updated');
+    final allowed = {
+      for (final id in conversationIds)
+        if (id.trim().isNotEmpty) id.trim(),
+    };
+    return source
+        .map((data) => (data is List && data.isNotEmpty) ? data.first : data)
+        .where((data) => data is Map)
+        .map((data) => Map<String, dynamic>.from(data as Map))
+        .where(
+          (map) =>
+              allowed.isEmpty ||
+              delegationUpdateMatchesConversations(map, allowed),
+        );
+  }
+
   /// Phát mỗi khi socket vừa kết nối lại để UI đối soát bằng REST GET.
   Stream<void> watchReconnect({Stream<void>? connectEvents}) =>
       connectEvents ?? AppDependencies.socket.connectEvents;
+}
+
+/// Kiểm tra payload socket `pm:event` có thuộc một trong [conversationIds] hay không.
+bool pmEventMatchesConversations(
+  dynamic data,
+  Iterable<String> conversationIds,
+) {
+  final allowed = {
+    for (final id in conversationIds)
+      if (id.trim().isNotEmpty) id.trim(),
+  };
+  if (allowed.isEmpty) return false;
+  final value = (data is List && data.isNotEmpty) ? data.first : data;
+  if (value is! Map) return false;
+  final outerParent = '${value['parentConversationId'] ?? ''}'.trim();
+  final outerRoot = '${value['rootId'] ?? value['rootConversationId'] ?? ''}'
+      .trim();
+  if (allowed.contains(outerParent) || allowed.contains(outerRoot)) return true;
+  final rawEvent = value['event'];
+  final Map? eventMap = rawEvent is Map
+      ? rawEvent
+      : (value.containsKey('kind') ? value : null);
+  if (eventMap == null) return false;
+  final innerParent = '${eventMap['parentConversationId'] ?? ''}'.trim();
+  final innerRoot =
+      '${eventMap['rootId'] ?? eventMap['rootConversationId'] ?? ''}'.trim();
+  return allowed.contains(innerParent) || allowed.contains(innerRoot);
+}
+
+/// Kiểm tra payload socket `delegation:updated` có thuộc một trong [conversationIds] hay không.
+bool delegationUpdateMatchesConversations(
+  dynamic data,
+  Iterable<String> conversationIds,
+) {
+  final allowed = {
+    for (final id in conversationIds)
+      if (id.trim().isNotEmpty) id.trim(),
+  };
+  if (allowed.isEmpty) return false;
+  final value = (data is List && data.isNotEmpty) ? data.first : data;
+  if (value is! Map) return false;
+  final root = '${value['rootConversationId'] ?? value['rootId'] ?? ''}'.trim();
+  final parent = '${value['parentConversationId'] ?? ''}'.trim();
+  return allowed.contains(root) || allowed.contains(parent);
 }
 
 /// Giải mã payload socket `pm:event` (`{parentConversationId, rootId?, event}`).

@@ -32,6 +32,12 @@ Giao thức giả (đủ để một lượt chat Claude của server chạy h�
                                     Cờ được nhớ theo session trong $FAKE_STATE_DIR (mặc định $HOME/.fake_claude).
   [[FAKE pm failfirst]]             thoát sau PM-READY để harness chặn lần spawn đánh thức đầu tiên.
   [[FAKE pm ratelimit]]             PM-READY bình thường, ghi phong bì nhưng trả 429 và không tự ack.
+  [[FAKE pm slowwake=SECS]]         lượt đánh thức (phong bì) ack xong rồi giữ lượt SECS giây (vẫn phản hồi interrupt):
+                                    mô phỏng điều phối viên đang bận khi người dùng đổi điều phối viên.
+Lượt chuyển giao điều phối viên (khối <muop-pm-coordinator-takeover>, mã tin `pm-coordinator:`): fake đọc
+parentConversationId, planId, afterSeq và danh sách task trong khối, gọi GET /api/delegation/events (giống
+pm_next_event: afterSeq ack tới mốc đó), rồi gọi lần nữa với afterSeq=nextSeq để ack sự kiện vừa nhận, ghi một bản
+ghi `{"takeover": true, ...}` vào $PM_INBOX rồi trả lời.
 Prompt không có đánh dấu nào: trả lời "FAKE-REPLY"; nếu prompt có chỉ dẫn <muop-report> (prompt worker) thì
 kèm báo cáo done.
 
@@ -60,9 +66,10 @@ FAKE_MARK = re.compile(r"\[\[FAKE\s+(.*?)\]\]", re.S)
 KV_START = re.compile(r"(?:^|\s)([A-Za-z_][A-Za-z0-9_]*)=")
 # Chỉ nhận thẻ mở có toSeq="<số>": khối <muop-pm-context> của server nhắc tới <muop-pm-event ...> làm ví dụ.
 ENVELOPE = re.compile(r'<muop-pm-event\b([^>]*\btoSeq="\d+"[^>]*)>(.*?)</muop-pm-event>', re.S)
+TAKEOVER = re.compile(r"<muop-pm-coordinator-takeover\b([^>]*)>(.*?)</muop-pm-coordinator-takeover>", re.S)
 VERBS = {
     "ok", "blocked", "failed", "fail", "crash", "ratelimit", "sleep", "nomarker",
-    "badreport", "files", "pm", "noack", "failfirst",
+    "badreport", "files", "pm", "noack", "failfirst", "slowwake",
 }
 
 
@@ -284,6 +291,47 @@ def handle_pm_envelope(session, text, noack):
     return count, last_to
 
 
+def handle_pm_takeover(session, open_attrs, body):
+    """Điều phối viên mới: đọc khối chuyển giao rồi gọi pm_next_event đúng parentConversationId. Ghi $PM_INBOX."""
+    attrs = dict(re.findall(r'(\w+)="([^"]*)"', open_attrs))
+    parent = (re.search(r"`parentConversationId` = `([^`]+)`", body) or [None, ""])[1]
+    after_m = re.search(r"afterSeq=(\d+)", body)
+    after = int(after_m.group(1)) if after_m else 0
+    rec = {
+        "ts": now_iso(), "takeover": True, "conversationId": session.sid, "model": session.model,
+        "parent": parent, "planId": attrs.get("planId", ""), "from": attrs.get("from", ""),
+        "to": attrs.get("to", ""), "afterSeq": after,
+        "taskIds": re.findall(r"^- `([^`]+)` · ", body, re.M),
+        "unackedListed": [int(n) for n in re.findall(r"^- #(\d+) .*\(CHƯA ack\)", body, re.M)],
+        "kinds": [], "seqs": [], "status": None,
+    }
+    base = os.environ.get("MUOP_API_BASE") or "http://127.0.0.1:%s" % os.environ.get("PORT", "")
+    url = f"{base}/api/delegation/events?parentId={parent}&afterSeq={after}&timeoutSecs=1"
+    try:
+        with urllib.request.urlopen(url, timeout=10) as resp:
+            rec["status"] = resp.status
+            data = json.loads(resp.read() or b"{}")
+        rec["kinds"] = [e.get("kind") for e in data.get("events", [])]
+        rec["seqs"] = [e.get("seq") for e in data.get("events", [])]
+        rec["nextSeq"] = data.get("nextSeq")
+        # Như model thật: xử lý xong thì gọi pm_next_event lần nữa với afterSeq = nextSeq để ack các sự kiện vừa nhận
+        if data.get("nextSeq"):
+            ack_url = f"{base}/api/delegation/events?parentId={parent}&afterSeq={data['nextSeq']}&timeoutSecs=1"
+            with urllib.request.urlopen(ack_url, timeout=10) as resp:
+                rec["ackStatus"] = resp.status
+    except Exception as e:  # noqa: BLE001 - ghi nhận mọi lỗi mạng
+        rec["error"] = str(e)
+        log("pm_takeover_error", error=str(e), url=url)
+    inbox = os.environ.get("PM_INBOX")
+    if inbox:
+        try:
+            with open(inbox, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+    return rec
+
+
 # ---------------------------------------------------------------- một lượt
 
 
@@ -346,20 +394,25 @@ def run_turn(session, message):
     text = user_text(message)
     # Dữ liệu trong phong bì có thể trích nguyên prompt worker, không chạy lại đánh dấu đó.
     envelope = ENVELOPE.search(text) is not None
-    d = parse_directives("" if envelope else text)
+    takeover = TAKEOVER.search(text)
+    d = parse_directives("" if envelope or takeover else text)
     verbs, kv = d["verbs"], d["kv"]
     state = session.load_state()
     if "pm" in verbs:
         state["pm"] = True
         state["noack"] = bool({"noack", "failfirst"} & verbs)
         state["pm_ratelimit"] = "ratelimit" in verbs
+        try:
+            state["slow_wake"] = float(kv.get("slowwake") or 0)
+        except ValueError:
+            state["slow_wake"] = 0.0
         verbs.discard("ratelimit")
         session.save_state(state)
     if envelope and state.get("pm_ratelimit"):
         handle_pm_envelope(session, text, noack=True)
         verbs.add("ratelimit")
     log("turn", sid=session.sid, model=session.model, turn=session.turns, cwd=session.cwd,
-        prompt=text[:400], verbs=sorted(verbs), kv=kv, envelope=envelope)
+        prompt=text[:400], verbs=sorted(verbs), kv=kv, envelope=envelope, takeover=bool(takeover))
 
     session.init_event()
     session.write_record("user", {"role": "user", "content": text})
@@ -418,11 +471,24 @@ def run_turn(session, message):
 
     files = safe_write_files(session.cwd, kv["files"].split(",")) if kv.get("files") else []
 
+    if takeover:
+        rec = handle_pm_takeover(session, takeover.group(1), takeover.group(2))
+        reply = f"PM-TAKEOVER parent={rec['parent']} seqs={rec['seqs']}"
+        stream_text(reply)
+        finish_ok(session, reply, started)
+        log("turn_end", outcome="pm_takeover", parent=rec["parent"], seqs=rec["seqs"])
+        return
+
     if envelope:
         noack = bool(state.get("noack")) or "noack" in verbs
         count, last_to = handle_pm_envelope(session, text, noack)
         reply = f"PM-{'SEEN' if noack else 'ACK'} envelopes={count} toSeq={last_to}"
         stream_text(reply)
+        slow = float(state.get("slow_wake") or 0)
+        if slow > 0 and interruptible_sleep(slow):
+            finish_error(session, "Request interrupted by user", started)
+            log("turn_end", outcome="interrupted", envelope=True)
+            return
         finish_ok(session, reply, started)
         log("turn_end", outcome="pm_envelope", envelopes=count, toSeq=last_to, noack=noack)
         return

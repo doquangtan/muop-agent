@@ -99,7 +99,10 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
         cornerRadius: 16,
         shadowBlur: 8,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+          padding: EdgeInsets.symmetric(
+            horizontal: isMobile ? 10 : 12,
+            vertical: isMobile ? 6 : 7,
+          ),
           child: Row(
             children: [
               Container(
@@ -171,7 +174,7 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
                         inputTokens: projectInputTokens,
                         outputTokens: projectOutputTokens,
                         tooltipPrefix: 'Toàn dự án',
-                        compact: true,
+                        size: ChatChipSize.compact,
                       ),
                   ],
                 ),
@@ -432,189 +435,406 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
         ? session.projectPath
         : widget.workspaceRoot;
 
+    final bool showMinimalTwoRow = isMobile && !_isTaskRunningExpanded;
+    final String minimalActionLine = coordinatorActionDetail.isNotEmpty
+        ? '$coordinatorActionTitle — $coordinatorActionDetail'
+        : coordinatorActionTitle;
+    final animDur = reduceMotionOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 200);
+
     return LiquidGlassPill(
       cornerRadius: 16,
       shadowBlur: 8,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          // [Header Row] Thanh ghim gọn kiểu Pinned Message: "1 task running" + chevron
-          InkWell(
-            borderRadius: BorderRadius.circular(16),
-            onTap: () => _applyState(
-              () => _isTaskRunningExpanded = !_isTaskRunningExpanded,
-            ),
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-              child: Row(
-                children: [
-                  Container(
-                    width: 2.5,
-                    height: 18,
-                    decoration: BoxDecoration(
-                      color: colorScheme.primary,
-                      borderRadius: BorderRadius.circular(2),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Wrap(
-                      spacing: 6,
-                      runSpacing: 4,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        Text(
-                          taskTitle,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: textTheme.bodySmall?.copyWith(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w600,
-                            color: colorScheme.onSurface,
-                          ),
-                        ),
-                        if (hasProjectTokens)
-                          TokenPairChips(
-                            key: const Key('task-banner-project-tokens'),
-                            inputKey: const Key(
-                              'task-banner-project-input-token',
-                            ),
-                            outputKey: const Key(
-                              'task-banner-project-output-token',
-                            ),
-                            inputTokens: projectInputTokens,
-                            outputTokens: projectOutputTokens,
-                            tooltipPrefix: 'Toàn dự án',
-                            compact: true,
-                          ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  // Nút Mở tệp vừa tải về (nếu có)
-                  if (lastDownloaded != null &&
-                      lastDownloaded.trim().isNotEmpty) ...[
-                    InkWell(
-                      borderRadius: BorderRadius.circular(6),
-                      onTap: () => widget.onOpenDownloadedFile(lastDownloaded),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 2,
-                        ),
-                        decoration: BoxDecoration(
-                          color: context.status.success.withAlpha(35),
-                          borderRadius: BorderRadius.circular(6),
-                          border: Border.all(
-                            color: context.status.success.withAlpha(100),
-                          ),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.open_in_new_rounded,
-                              size: 11,
-                              color: context.status.success,
-                            ),
-                            const SizedBox(width: 3),
-                            Text(
-                              isMobile
-                                  ? 'Tệp'
-                                  : 'Mở: ${lastDownloaded.split('/').last}',
-                              style: textTheme.labelSmall?.copyWith(
-                                fontSize: 9.5,
-                                fontWeight: FontWeight.w700,
-                                color: context.status.success,
-                              ),
-                            ),
-                          ],
-                        ),
+      child: AnimatedSize(
+        duration: animDur,
+        curve: Curves.easeOutCubic,
+        alignment: Alignment.topCenter,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // [Header Row] Thanh ghim gọn kiểu Pinned Message: bấm chevron (hoặc dòng header) để thu gọn 2 hàng ↔ mở rộng
+            InkWell(
+              key: const Key('task-banner-minimize-toggle'),
+              borderRadius: BorderRadius.circular(16),
+              onTap: () => _applyState(
+                () => _isTaskRunningExpanded = !_isTaskRunningExpanded,
+              ),
+              child: Padding(
+                padding: showMinimalTwoRow
+                    ? const EdgeInsets.fromLTRB(10, 5, 8, 3)
+                    : const EdgeInsets.fromLTRB(12, 8, 12, 8),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 2.5,
+                      height: showMinimalTwoRow ? 14 : 18,
+                      decoration: BoxDecoration(
+                        color: colorScheme.primary,
+                        borderRadius: BorderRadius.circular(2),
                       ),
                     ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: showMinimalTwoRow
+                          ? Row(
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    taskTitle,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: textTheme.bodySmall?.copyWith(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                      color: colorScheme.onSurface,
+                                    ),
+                                  ),
+                                ),
+                                if (runningSubagents.isNotEmpty) ...[
+                                  const SizedBox(width: 5),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 5,
+                                      vertical: 1,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: context.status.warning.withAlpha(
+                                        32,
+                                      ),
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: Text(
+                                      '+${runningSubagents.length} sub',
+                                      style: textTheme.labelSmall?.copyWith(
+                                        fontSize: 9.5,
+                                        fontWeight: FontWeight.w700,
+                                        color: context.status.warning,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            )
+                          : Wrap(
+                              spacing: 6,
+                              runSpacing: 4,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                Text(
+                                  taskTitle,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: textTheme.bodySmall?.copyWith(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: colorScheme.onSurface,
+                                  ),
+                                ),
+                                if (hasProjectTokens)
+                                  TokenPairChips(
+                                    key: const Key('task-banner-project-tokens'),
+                                    inputKey: const Key(
+                                      'task-banner-project-input-token',
+                                    ),
+                                    outputKey: const Key(
+                                      'task-banner-project-output-token',
+                                    ),
+                                    inputTokens: projectInputTokens,
+                                    outputTokens: projectOutputTokens,
+                                    tooltipPrefix: 'Toàn dự án',
+                                    size: ChatChipSize.compact,
+                                  ),
+                              ],
+                            ),
+                    ),
                     const SizedBox(width: 6),
-                  ],
-                  // Nút Files Changed (lấy từ Git Changes thật nếu là git repo)
-                  if (changedFilesCount > 0) ...[
-                    InkWell(
-                      borderRadius: BorderRadius.circular(6),
-                      onTap: widget.onOpenChangesTab,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 2,
-                        ),
-                        decoration: BoxDecoration(
-                          color: colorScheme.primaryContainer.withAlpha(100),
-                          borderRadius: BorderRadius.circular(6),
-                          border: Border.all(
-                            color: colorScheme.primary.withAlpha(80),
+                    // Nút Mở tệp vừa tải về (nếu có)
+                    if (lastDownloaded != null &&
+                        lastDownloaded.trim().isNotEmpty) ...[
+                      InkWell(
+                        borderRadius: BorderRadius.circular(6),
+                        onTap: () => widget.onOpenDownloadedFile(lastDownloaded),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
                           ),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.difference_rounded,
-                              size: 11,
-                              color: colorScheme.primary,
+                          decoration: BoxDecoration(
+                            color: context.status.success.withAlpha(35),
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(
+                              color: context.status.success.withAlpha(100),
                             ),
-                            const SizedBox(width: 3),
-                            Text(
-                              isMobile
-                                  ? '$changedFilesCount'
-                                  : '$changedFilesCount tệp',
-                              style: textTheme.labelSmall?.copyWith(
-                                fontSize: 9.5,
-                                fontWeight: FontWeight.w700,
-                                color: colorScheme.onSurface,
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.open_in_new_rounded,
+                                size: 11,
+                                color: context.status.success,
                               ),
-                            ),
-                            if (totalAdded > 0 || totalRemoved > 0) ...[
                               const SizedBox(width: 3),
                               Text(
-                                '+$totalAdded',
+                                isMobile
+                                    ? 'Tệp'
+                                    : 'Mở: ${lastDownloaded.split('/').last}',
                                 style: textTheme.labelSmall?.copyWith(
-                                  fontFamily: 'monospace',
-                                  fontSize: 8.5,
+                                  fontSize: 9.5,
                                   fontWeight: FontWeight.w700,
                                   color: context.status.success,
                                 ),
                               ),
-                              if (totalRemoved > 0) ...[
-                                const SizedBox(width: 2),
+                            ],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                    // Nút Files Changed (lấy từ Git Changes thật nếu là git repo)
+                    if (changedFilesCount > 0) ...[
+                      InkWell(
+                        borderRadius: BorderRadius.circular(6),
+                        onTap: widget.onOpenChangesTab,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: colorScheme.primaryContainer.withAlpha(100),
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(
+                              color: colorScheme.primary.withAlpha(80),
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.difference_rounded,
+                                size: 11,
+                                color: colorScheme.primary,
+                              ),
+                              const SizedBox(width: 3),
+                              Text(
+                                isMobile
+                                    ? '$changedFilesCount'
+                                    : '$changedFilesCount tệp',
+                                style: textTheme.labelSmall?.copyWith(
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: colorScheme.onSurface,
+                                ),
+                              ),
+                              if (!showMinimalTwoRow &&
+                                  (totalAdded > 0 || totalRemoved > 0)) ...[
+                                const SizedBox(width: 3),
                                 Text(
-                                  '-$totalRemoved',
+                                  '+$totalAdded',
                                   style: textTheme.labelSmall?.copyWith(
                                     fontFamily: 'monospace',
                                     fontSize: 8.5,
                                     fontWeight: FontWeight.w700,
-                                    color: context.scheme.error,
+                                    color: context.status.success,
                                   ),
                                 ),
+                                if (totalRemoved > 0) ...[
+                                  const SizedBox(width: 2),
+                                  Text(
+                                    '-$totalRemoved',
+                                    style: textTheme.labelSmall?.copyWith(
+                                      fontFamily: 'monospace',
+                                      fontSize: 8.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: context.scheme.error,
+                                    ),
+                                  ),
+                                ],
                               ],
                             ],
-                          ],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                    ],
+                    Tooltip(
+                      message: _isTaskRunningExpanded
+                          ? 'Thu gọn banner'
+                          : 'Mở rộng banner',
+                      child: Icon(
+                        _isTaskRunningExpanded
+                            ? Icons.keyboard_arrow_up_rounded
+                            : Icons.keyboard_arrow_down_rounded,
+                        size: 18,
+                        color: colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+
+            // [Row 2 minimal trên mobile] Chỉ 1 dòng trạng thái gọn + nút dừng, giữ toàn bộ banner ở đúng 2 hàng
+            if (showMinimalTwoRow && isCoordinatorRunning)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(10, 0, 8, 5),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(8),
+                        onTap: () =>
+                            _showRunningCoordinatorDetailModal(context),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 2,
+                            vertical: 3,
+                          ),
+                          child: Row(
+                            children: [
+                              if (coordinatorToolBadge == 'Thinking')
+                                _AnimatedThinkingRobotIcon(
+                                  size: 14,
+                                  color: context.scheme.tertiary,
+                                )
+                              else
+                                SizedBox(
+                                  width: 13,
+                                  height: 13,
+                                  child: ThrottledSpinner(
+                                    strokeWidth: 1.8,
+                                    color: coordinatorBadgeColor,
+                                  ),
+                                ),
+                              const SizedBox(width: 7),
+                              Text(
+                                'Coordinator',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: textTheme.labelSmall?.copyWith(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                  color: colorScheme.primary,
+                                ),
+                              ),
+                              const SizedBox(width: 5),
+                              Expanded(
+                                child: Text(
+                                  minimalActionLine,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w500,
+                                    color: colorScheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
                     const SizedBox(width: 6),
+                    Opacity(
+                      opacity: _isSyncLocked ? 0.45 : 1.0,
+                      child: SizedBox(
+                        width: 28,
+                        height: 28,
+                        child: Stack(
+                          alignment: Alignment.center,
+                          children: [
+                            IgnorePointer(
+                              child: ThrottledSpinner(
+                                key: const Key('task-stop-spinner'),
+                                size: 26,
+                                strokeWidth: 1.8,
+                                color: colorScheme.error,
+                              ),
+                            ),
+                            IconButton(
+                              key: const Key('composer-stop-button'),
+                              tooltip: _stopRequested
+                                  ? 'Đang dừng…'
+                                  : _isSyncLocked
+                                  ? (_syncInteractionLock()?.reason ??
+                                        'Đang đồng bộ…')
+                                  : 'Dừng',
+                              onPressed: (_stopRequested || _isSyncLocked)
+                                  ? null
+                                  : _requestStopTurn,
+                              style: IconButton.styleFrom(
+                                foregroundColor: colorScheme.error,
+                                disabledForegroundColor: colorScheme.error
+                                    .withAlpha(140),
+                                backgroundColor: colorScheme.error.withAlpha(
+                                  28,
+                                ),
+                                minimumSize: const Size(22, 22),
+                                maximumSize: const Size(22, 22),
+                                padding: EdgeInsets.zero,
+                                shape: const CircleBorder(),
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              icon: const Icon(Icons.stop_rounded, size: 13),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
                   ],
-                  Icon(
-                    _isTaskRunningExpanded
-                        ? Icons.keyboard_arrow_up_rounded
-                        : Icons.keyboard_arrow_down_rounded,
-                    size: 18,
-                    color: colorScheme.onSurfaceVariant,
+                ),
+              )
+            else if (showMinimalTwoRow && runningSubagents.isNotEmpty)
+              InkWell(
+                borderRadius: BorderRadius.circular(8),
+                onTap: () =>
+                    _showRunningAgentDetailModal(context, runningSubagents.first),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 1, 10, 5),
+                  child: Row(
+                    children: [
+                      SizedBox(
+                        width: 13,
+                        height: 13,
+                        child: ThrottledSpinner(
+                          strokeWidth: 1.8,
+                          color: context.status.warning,
+                        ),
+                      ),
+                      const SizedBox(width: 7),
+                      Text(
+                        runningSubagents.first.name,
+                        style: textTheme.labelSmall?.copyWith(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          color: context.status.warning,
+                        ),
+                      ),
+                      const SizedBox(width: 5),
+                      Expanded(
+                        child: Text(
+                          runningSubagents.first.currentActionText.isNotEmpty
+                              ? runningSubagents.first.currentActionText
+                              : 'Đang xử lý tác vụ…',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
-                ],
+                ),
               ),
-            ),
-          ),
 
-          // [Coordinator Running Task Row] Khi Main Agent chạy: bấm vào để xem bên trong đang làm gì; nút dừng icon + spinner đỏ nằm bên phải
-          if (isCoordinatorRunning)
+            // [Coordinator Running Task Row] Bản đầy đủ (desktop hoặc mobile khi mở rộng)
+            if (!showMinimalTwoRow && isCoordinatorRunning)
             Row(
               children: [
                 Expanded(
@@ -851,8 +1071,9 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
               ],
             ),
 
-          // [Subagent Running Rows] CHỈ hiện Agent nào ĐANG CHẠY: bấm vào để xem chi tiết thống nhất
-          for (final lane in runningSubagents) ...[
+          // [Subagent Running Rows] CHỈ hiện khi không ở chế độ minimal 2 hàng trên mobile
+          if (!showMinimalTwoRow)
+            for (final lane in runningSubagents) ...[
             Builder(
               builder: (context) {
                 final modelInfo = parseSubagentModelInfo(
@@ -1097,7 +1318,8 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
               ),
             ),
           ],
-        ],
+          ],
+        ),
       ),
     );
   }

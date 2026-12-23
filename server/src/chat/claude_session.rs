@@ -937,6 +937,16 @@ pub(crate) fn interrupt_line(request_id: &str) -> String {
     line
 }
 
+/// Tiến trình Claude của cuộc hội thoại còn đang giữ một lượt (stream có thể đã chốt nhưng CLI chưa phát `result`).
+/// Lượt mới gửi vào lúc này sẽ bị chèn (steer) vào tiến trình cũ thay vì dựng lại với cấu hình mới.
+pub(crate) fn session_busy(cid: &str) -> bool {
+    registry()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(cid).cloned())
+        .is_some_and(|s| s.is_busy())
+}
+
 /// Dừng lượt đang chạy của cuộc hội thoại bằng `control_request interrupt`. Tiến trình được GIỮ LẠI: CLI ghi
 /// `[Request interrupted by user]` vào transcript để đóng `tool_use` dở, phát `result` (kết thúc lượt) và vẫn nhận
 /// lượt sau trong cùng ngữ cảnh. Nếu lượt chưa kết thúc sau [`INTERRUPT_WAIT`] thì dừng cả nhóm tiến trình.

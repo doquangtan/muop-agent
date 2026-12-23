@@ -7,11 +7,12 @@ import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 ///
 /// Theo mục 5 của kế hoạch đồng bộ ChatView:
 /// - `sending`: vừa bấm gửi, hiện "Đang gửi…" và khóa bấm đúp ngay khung hình đầu.
+/// - `sent`: máy chủ đã xác nhận `accepted`; giữ tin hiện bên phía user cho tới khi nhận bất kỳ
+///   event nào cập nhật luồng tin mới (`conversation:update` / `conversation:stream` hoặc bước thật).
 /// - `failed`: máy chủ xác nhận gửi thất bại; giữ nội dung, ảnh và nút "Thử lại" dùng lại [OutgoingMessage.id].
 ///
-/// Không còn trạng thái `sent`: khi máy chủ xác nhận `accepted`, widget tạm bị xóa ngay lập tức.
 /// Trạng thái `pending`/`unknown` (timeout hoặc mất ACK) được tách sang [OutgoingReconciliation].
-enum OutgoingStatus { sending, failed }
+enum OutgoingStatus { sending, sent, failed }
 
 /// Tin nhắn tạm của người dùng hiện trên khung chat trong lúc đang gửi hoặc khi gửi lỗi xác định.
 class OutgoingMessage {
@@ -150,7 +151,7 @@ class OutgoingDispatchState {
     this.inFlightIds = const {},
   });
 
-  /// Chỉ chứa tin `sending` hoặc `failed`, khóa theo `targetKey`.
+  /// Chỉ chứa tin `sending`, `sent` hoặc `failed`, khóa theo `targetKey`.
   final Map<String, List<OutgoingMessage>> visibleByKey;
 
   /// Bản ghi `pending`/`unknown` tách hẳn khỏi danh sách bong bóng chat, khóa theo `clientMessageId`.
@@ -257,7 +258,11 @@ OutgoingDispatchState retryOutgoing(
 
 /// Cập nhật trạng thái outgoing theo phản hồi của máy chủ (`send`, `handoff`, hoặc `message-status`).
 ///
-/// - `accepted`: xóa ngay widget tạm và bản ghi đối soát (giải phóng nội dung và ảnh), đánh dấu đã chốt.
+/// - `accepted`: nếu widget đang hiện (`sending`) thì giữ lại ở trạng thái `sent` bên phía user
+///   (chuyển `targetKey` sang `effectiveRoomId` nếu là tin đầu của chat mới) cho tới khi nhận
+///   event cập nhật luồng tin mới; đồng thời xóa bản ghi đối soát và đánh dấu đã chốt.
+///   Nếu bản ghi chỉ nằm trong `unconfirmedById` (tra cứu lại sau `unknown`/`pending`) thì không
+///   tự dựng lại bong bóng vào danh sách chat.
 /// - `failed`: giữ/khôi phục widget lỗi kèm nội dung, ảnh và nút "Thử lại" (dùng lại cùng mã).
 /// - `pending`/`unknown`: gỡ widget tạm khỏi danh sách chat, giữ bản ghi đối soát ngoài danh sách.
 /// - Nếu mã đã được chốt trước đó (ví dụ socket đến trước ACK), ACK trễ không dựng lại widget.
@@ -288,11 +293,34 @@ OutgoingDispatchState settleOutgoingByResult(
 
   switch (result.status) {
     case ChatSendStatus.accepted:
+      final current = state.findVisibleById(id);
+      final nextUnconfirmed = Map<String, OutgoingReconciliation>.from(
+        state.unconfirmedById,
+      )..remove(id);
+      if (current != null) {
+        final roomId = result.effectiveRoomId;
+        final sent = current.copyWith(
+          targetKey: roomId.isNotEmpty ? roomId : current.targetKey,
+          status: OutgoingStatus.sent,
+          error: '',
+          conversationId: result.conversationId.isNotEmpty
+              ? result.conversationId
+              : current.conversationId,
+          rootId: result.rootId.isNotEmpty ? result.rootId : current.rootId,
+          delivery: result.delivery.isNotEmpty
+              ? result.delivery
+              : current.delivery,
+        );
+        return OutgoingDispatchState(
+          visibleByKey: _replaceVisibleMessage(state.visibleByKey, sent),
+          unconfirmedById: nextUnconfirmed,
+          settledIds: {...state.settledIds, id},
+          inFlightIds: nextInFlight,
+        );
+      }
       return OutgoingDispatchState(
         visibleByKey: _removeVisibleId(state.visibleByKey, id),
-        unconfirmedById: Map<String, OutgoingReconciliation>.from(
-          state.unconfirmedById,
-        )..remove(id),
+        unconfirmedById: nextUnconfirmed,
         settledIds: {...state.settledIds, id},
         inFlightIds: nextInFlight,
       );
@@ -384,6 +412,46 @@ OutgoingDispatchState settleOutgoingFromSocket(
   );
 }
 
+/// Xóa toàn bộ bong bóng `sent` của [roomId] (và [extraTargetKeys] nếu có) ngay khi nhận bất kỳ
+/// event nào cập nhật luồng tin mới (`conversation:update`, `conversation:stream`, hoặc bản bridge).
+/// Giữ nguyên tin `sending` và `failed`.
+OutgoingDispatchState clearSentOutgoingForRoom(
+  OutgoingDispatchState state,
+  String roomId, {
+  Set<String> extraTargetKeys = const {},
+}) {
+  final target = roomId.trim();
+  if (target.isEmpty && extraTargetKeys.isEmpty) return state;
+
+  var changed = false;
+  final next = <String, List<OutgoingMessage>>{};
+  for (final entry in state.visibleByKey.entries) {
+    final keyMatches =
+        (target.isNotEmpty && entry.key == target) ||
+        extraTargetKeys.contains(entry.key);
+    final filtered = <OutgoingMessage>[];
+    for (final m in entry.value) {
+      final matchesRoom =
+          keyMatches || (target.isNotEmpty && m.effectiveRoomId == target);
+      if (m.status == OutgoingStatus.sent && matchesRoom) {
+        changed = true;
+      } else {
+        filtered.add(m);
+      }
+    }
+    if (filtered.isNotEmpty) {
+      next[entry.key] = filtered;
+    }
+  }
+  if (!changed) return state;
+  return OutgoingDispatchState(
+    visibleByKey: next,
+    unconfirmedById: state.unconfirmedById,
+    settledIds: state.settledIds,
+    inFlightIds: state.inFlightIds,
+  );
+}
+
 /// Huỷ một bong bóng lỗi xác định (không gửi nữa).
 OutgoingDispatchState cancelOutgoing(
   OutgoingDispatchState state,
@@ -421,9 +489,11 @@ OutgoingDispatchState removeUnconfirmedOutgoing(
   );
 }
 
-/// Tin tạm cần hiển thị trên khung chat: chỉ `sending` và `failed` chưa nằm trong [settledClientMessageIds].
+/// Tin tạm cần hiển thị trên khung chat: `sending`, `sent` và `failed`.
+/// Tin `sending`/`failed` đã nằm trong [settledClientMessageIds] bị ẩn; tin `sent` được giữ hiển thị
+/// cho tới khi nhận event cập nhật luồng tin mới.
 ///
-/// Không còn giữ tin `sent`, không so khớp nội dung, không dùng `baselineCount`, và không ẩn `steer`
+/// Không so khớp nội dung, không dùng `baselineCount`, và không ẩn `steer`
 /// theo trạng thái lượt. Tham số [steps], [now], [turnRunning] được giữ để tương thích chữ ký gọi cũ.
 List<OutgoingMessage> visibleOutgoing(
   List<OutgoingMessage> messages,
@@ -433,6 +503,7 @@ List<OutgoingMessage> visibleOutgoing(
   Set<String> settledClientMessageIds = const {},
 }) {
   return messages.where((m) {
+    if (m.status == OutgoingStatus.sent) return true;
     if (settledClientMessageIds.contains(m.id)) return false;
     return m.status == OutgoingStatus.sending ||
         m.status == OutgoingStatus.failed;

@@ -203,7 +203,7 @@ pub struct PeerQuotaQuery {
 /// không dùng quota của máy này.
 pub async fn handle_peer_quota(Query(query): Query<PeerQuotaQuery>) -> impl IntoResponse {
     let provider = query.provider.unwrap_or_default();
-    if provider != "agy" && provider != "claude" {
+    if !matches!(provider.as_str(), "agy" | "claude" | "codex") {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": "provider không hợp lệ" })),

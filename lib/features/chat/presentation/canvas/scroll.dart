@@ -123,10 +123,57 @@ extension _CanvasExtScroll on _ChatCanvasViewState {
     }
   }
 
+  /// Ẩn khung chat khi người dùng cuộn lên đọc tin cũ trên mobile (`delta > 0` với `reverse: true`),
+  /// hiện lại ngay khi cuộn xuống nhẹ (`delta < 0`) hoặc ở gần đáy.
+  void _handleMobileScrollDockVisibility(
+    BuildContext context,
+    ScrollUpdateNotification notification,
+  ) {
+    final pixels = notification.metrics.pixels;
+    final delta = notification.scrollDelta ?? (pixels - _lastScrollPixels);
+    _lastScrollPixels = pixels;
+
+    final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
+    if (keyboardOpen || _shouldForceShowComposerOnLock || pixels <= 64) {
+      _scrollAccumDelta = 0.0;
+      if (_composerHiddenOnScrollNotifier.value) {
+        _composerHiddenOnScrollNotifier.value = false;
+      }
+      return;
+    }
+
+    if (!_userDragging && notification.dragDetails == null) return;
+    if (delta == 0) return;
+
+    // Đổi hướng cuộn -> reset bộ đếm để phản hồi nhanh khi cuộn ngược lại
+    if ((delta > 0 && _scrollAccumDelta < 0) ||
+        (delta < 0 && _scrollAccumDelta > 0)) {
+      _scrollAccumDelta = 0.0;
+    }
+    _scrollAccumDelta += delta;
+
+    // Cuộn lên đọc lịch sử cũ (delta > 0) >= 24px -> ẩn chat box
+    if (_scrollAccumDelta >= 24 && pixels > 80) {
+      if (!_composerHiddenOnScrollNotifier.value) {
+        _composerHiddenOnScrollNotifier.value = true;
+      }
+    }
+    // Cuộn xuống nhẹ (delta < 0) >= 14px -> hiện lại chat box
+    else if (_scrollAccumDelta <= -14) {
+      if (_composerHiddenOnScrollNotifier.value) {
+        _composerHiddenOnScrollNotifier.value = false;
+      }
+    }
+  }
+
   void _scrollToBottom({bool animated = true}) {
     if (_hasUnreadNewMessagesNotifier.value) {
       _hasUnreadNewMessagesNotifier.value = false;
     }
+    if (_composerHiddenOnScrollNotifier.value) {
+      _composerHiddenOnScrollNotifier.value = false;
+    }
+    _scrollAccumDelta = 0.0;
     if (!_scrollController.hasClients) return;
     final shouldAnimate = animated && !reduceMotionOf(context);
     if (shouldAnimate) {

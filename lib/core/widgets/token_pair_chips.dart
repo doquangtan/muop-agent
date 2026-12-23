@@ -2,6 +2,8 @@ import 'dart:convert';
 
 import 'package:material_ui/material_ui.dart';
 
+import 'package:muop_agent/core/widgets/chat_chip.dart';
+
 /// Định dạng gọn số token (vd. `0`, `842`, `1.2k`, `45k`, `1.25M`).
 String formatCompactTokenCount(int count) {
   if (count <= 0) return '0';
@@ -32,11 +34,7 @@ int estimatePromptTokens(String text) {
   return (bytes / 4).ceil().clamp(1, 100000000);
 }
 
-/// Cặp chip đồng bộ kiểu dáng với chip `actions` hiển thị **Total Input Token** và **Total Output Token**
-/// trên:
-/// - Bong bóng chat Người dùng & AI phản hồi
-/// - Banner Task (`compact: true`)
-/// - Tab Tệp đã cập nhật (Changes)
+/// Số token trong bong bóng chat, banner tác vụ và tab tệp đã cập nhật.
 class TokenPairChips extends StatelessWidget {
   const TokenPairChips({
     super.key,
@@ -44,7 +42,7 @@ class TokenPairChips extends StatelessWidget {
     required this.outputTokens,
     this.cacheTokens = 0,
     this.tooltipPrefix = '',
-    this.compact = false,
+    this.size = ChatChipSize.regular,
     this.inputColor,
     this.outputColor,
     this.textColor,
@@ -58,7 +56,7 @@ class TokenPairChips extends StatelessWidget {
   final int outputTokens;
   final int cacheTokens;
   final String tooltipPrefix;
-  final bool compact;
+  final ChatChipSize size;
   final Color? inputColor;
   final Color? outputColor;
   final Color? textColor;
@@ -69,116 +67,53 @@ class TokenPairChips extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final defaultBg = isDark
-        ? Colors.white.withValues(alpha: 0.06)
-        : Colors.black.withValues(alpha: 0.04);
-    final defaultBorder = colorScheme.outlineVariant.withAlpha(140);
-    final resolvedBg = backgroundColor ?? defaultBg;
-    final resolvedBorder = borderColor ?? defaultBorder;
-    final resolvedText = textColor ?? colorScheme.onSurface;
-    final inIconColor = inputColor ?? colorScheme.primary;
-    final outIconColor = outputColor ?? colorScheme.tertiary;
-
     final prefix = tooltipPrefix.trim().isEmpty ? '' : '$tooltipPrefix · ';
     final cacheSuffix = cacheTokens > 0
         ? ' (Cache: ${formatExactTokenCount(cacheTokens)})'
         : '';
 
-    return Row(
-      mainAxisSize: MainAxisSize.min,
+    Widget chip({
+      required Key? key,
+      required IconData icon,
+      required Color? color,
+      required String label,
+      required String tooltip,
+    }) => Tooltip(
+      key: key,
+      message: tooltip,
+      child: ChatChip(
+        size: size,
+        icon: icon,
+        iconColor: color,
+        label: label,
+        textColor: textColor,
+        backgroundColor: backgroundColor,
+        borderColor: borderColor,
+      ),
+    );
+
+    return Wrap(
+      spacing: size.spacing,
+      runSpacing: size.runSpacing,
+      crossAxisAlignment: WrapCrossAlignment.center,
       children: [
-        _TokenActionChip(
+        chip(
           key: inputKey,
           icon: Icons.arrow_upward_rounded,
+          color: inputColor,
           label: 'In ${formatCompactTokenCount(inputTokens)}',
           tooltip:
               '${prefix}Total input token: ${formatExactTokenCount(inputTokens)}$cacheSuffix',
-          iconColor: inIconColor,
-          textColor: resolvedText,
-          backgroundColor: resolvedBg,
-          borderColor: resolvedBorder,
-          compact: compact,
         ),
-        SizedBox(width: compact ? 4 : 8),
-        _TokenActionChip(
+        chip(
           key: outputKey,
           icon: Icons.arrow_downward_rounded,
+          color: outputColor ?? Theme.of(context).colorScheme.tertiary,
           label: 'Out ${formatCompactTokenCount(outputTokens)}',
           tooltip:
               '${prefix}Total output token: ${formatExactTokenCount(outputTokens)}',
-          iconColor: outIconColor,
-          textColor: resolvedText,
-          backgroundColor: resolvedBg,
-          borderColor: resolvedBorder,
-          compact: compact,
         ),
       ],
-    );
-  }
-}
-
-class _TokenActionChip extends StatelessWidget {
-  const _TokenActionChip({
-    super.key,
-    required this.icon,
-    required this.label,
-    required this.tooltip,
-    required this.iconColor,
-    required this.textColor,
-    required this.backgroundColor,
-    required this.borderColor,
-    required this.compact,
-  });
-
-  final IconData icon;
-  final String label;
-  final String tooltip;
-  final Color iconColor;
-  final Color textColor;
-  final Color backgroundColor;
-  final Color borderColor;
-  final bool compact;
-
-  @override
-  Widget build(BuildContext context) {
-    final textTheme = Theme.of(context).textTheme;
-    return Tooltip(
-      message: tooltip,
-      child: Container(
-        padding: compact
-            ? const EdgeInsets.symmetric(horizontal: 6, vertical: 2)
-            : const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-        decoration: BoxDecoration(
-          color: backgroundColor,
-          borderRadius: BorderRadius.circular(compact ? 8 : 12),
-          border: Border.all(
-            color: borderColor,
-            width: 0.8,
-          ),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              icon,
-              size: compact ? 10.5 : 14.5,
-              color: iconColor,
-            ),
-            SizedBox(width: compact ? 3 : 6),
-            Text(
-              label,
-              style: textTheme.labelSmall?.copyWith(
-                fontSize: compact ? 9.5 : null,
-                fontWeight: FontWeight.w600,
-                color: textColor,
-                height: compact ? 1.1 : null,
-              ),
-            ),
-          ],
-        ),
-      ),
     );
   }
 }

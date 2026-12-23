@@ -20,6 +20,7 @@ import 'package:muop_agent/features/delegation/presentation/pm_plan_map_screen.d
 import 'package:muop_agent/features/chat/domain/checklist_steps.dart';
 import 'package:muop_agent/core/theme/chat_theme_painter.dart';
 import 'package:muop_agent/core/widgets/authenticated_network_image.dart';
+import 'package:muop_agent/core/widgets/chat_chip.dart';
 import 'package:muop_agent/core/widgets/liquid_glass.dart';
 import 'package:muop_agent/core/widgets/markdown_table_view.dart';
 import 'package:muop_agent/core/widgets/mermaid/mermaid_diagram_view.dart';
@@ -56,6 +57,7 @@ import 'package:muop_agent/features/quota/domain/quota_entities.dart';
 import 'package:muop_agent/features/projects/domain/project_entities.dart';
 import 'package:muop_agent/features/server_files/domain/server_file_entities.dart';
 import 'package:muop_agent/features/server_files/presentation/server_file_browser_sheet.dart';
+import 'package:muop_agent/features/settings/domain/permission_mode_repository.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 import 'package:muop_agent/features/sessions/domain/step_merge.dart';
 import 'package:muop_agent/features/sessions/presentation/agent_presentation.dart';
@@ -159,6 +161,8 @@ class ChatCanvasView extends StatefulWidget {
     this.onFetchMcpTools,
     this.onOpenTurnAgentMap,
     this.pmPlansRepository = const DelegationRepository(),
+    this.permissionModeRepository,
+    this.connectEvents,
     this.onOpenCreateProject,
     this.onGitPush,
     this.onOpenGitHistory,
@@ -349,6 +353,12 @@ class ChatCanvasView extends StatefulWidget {
 
   /// Nguồn danh sách kế hoạch PM của conversation (chip Sơ đồ phân rã). Mặc định là máy chủ đang kết nối.
   final DelegationRepository pmPlansRepository;
+
+  /// Nguồn đọc/ghi quyền dùng tool (tùy chọn, dùng cho kiểm thử). Mặc định `AppDependencies.permissionMode`.
+  final PermissionModeRepository? permissionModeRepository;
+
+  /// Luồng sự kiện kết nối lại socket (tùy chọn, dùng cho kiểm thử). Mặc định `AppDependencies.socket.connectEvents`.
+  final Stream<void>? connectEvents;
   final VoidCallback? onOpenCreateProject;
   final Future<GitPushResponse> Function(String projectPath, String branch)?
   onGitPush;
@@ -396,6 +406,7 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
   /// Kế hoạch PM của conversation đang mở (chip Sơ đồ phân rã nằm ở lượt đã lập kế hoạch)
   List<PmPlan> _pmPlans = const <PmPlan>[];
   int _pmPlansRequest = 0;
+  StreamSubscription<void>? _reconnectSub;
   bool _isLoadingMoreTurns = false;
   bool _hasLoadedAllServerHistory = false;
   bool _hasOlderHistoryError = false;
@@ -406,10 +417,21 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
   final ValueNotifier<bool> _hasUnreadNewMessagesNotifier = ValueNotifier<bool>(
     false,
   );
+  final ValueNotifier<bool> _composerHiddenOnScrollNotifier =
+      ValueNotifier<bool>(false);
+  bool _userDragging = false;
+  double _lastScrollPixels = 0.0;
+  double _scrollAccumDelta = 0.0;
   late final Listenable _scrollBottomIndicatorListenable = Listenable.merge([
     _showScrollToBottomNotifier,
     _hasUnreadNewMessagesNotifier,
   ]);
+  late final Listenable _dockVisibilityAndIndicatorListenable =
+      Listenable.merge([
+        _scrollBottomIndicatorListenable,
+        _dockHeightNotifier,
+        _composerHiddenOnScrollNotifier,
+      ]);
   final ValueNotifier<double> _dockHeightNotifier = ValueNotifier<double>(
     110.0,
   );
@@ -474,6 +496,7 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
   void initState() {
     super.initState();
     _scrollController.addListener(_onScroll);
+    _subscribeReconnect();
     unawaited(_refreshPmPlans());
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _scrollToBottom(animated: false);
@@ -481,18 +504,29 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
     });
   }
 
+  void _subscribeReconnect() {
+    final stream = widget.connectEvents ?? AppDependencies.socket.connectEvents;
+    _reconnectSub = stream.listen((_) {
+      if (!mounted) return;
+      unawaited(_refreshPmPlans());
+    });
+  }
+
   @override
   void didUpdateWidget(covariant ChatCanvasView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.connectEvents != widget.connectEvents) {
+      _reconnectSub?.cancel();
+      _subscribeReconnect();
+    }
     // Lượt đã dừng hoặc kết thúc: trạng thái "đang dừng" không còn ý nghĩa
     if (!_ChatCanvasViewState._isTurnRunning(widget)) _stopRequested = false;
-    // Lượt vừa chuyển từ đang chạy sang đã xong: kế hoạch PM được lập trong lượt thường được lưu
-    // ngay trước khi lượt kết thúc, nhưng `updatedAt` có thể không đổi nên phải tải lại theo trạng thái.
+    // Chỉ tải lại kế hoạch PM khi mở conversation mới, đổi máy chủ, lượt vừa kết thúc,
+    // hoặc khi socket reconnect / nhận `pm:plan:update` (không tải lại khi nạp trang cũ hay cập nhật steps).
     final turnJustEnded =
         _ChatCanvasViewState._isTurnRunning(oldWidget) &&
         !_ChatCanvasViewState._isTurnRunning(widget);
     if (oldWidget.session?.id != widget.session?.id ||
-        oldWidget.session?.updatedAt != widget.session?.updatedAt ||
         oldWidget.serverBaseUrl != widget.serverBaseUrl ||
         turnJustEnded) {
       unawaited(_refreshPmPlans());
@@ -513,6 +547,10 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
       _pendingServerTurnsExpand = false;
       _showScrollToBottomNotifier.value = false;
       _hasUnreadNewMessagesNotifier.value = false;
+      _composerHiddenOnScrollNotifier.value = false;
+      _userDragging = false;
+      _scrollAccumDelta = 0.0;
+      _lastScrollPixels = 0.0;
       _expandedResponseTurns.clear();
       _expandedPromptTurns.clear();
       _promptLayoutCache.clear();
@@ -623,12 +661,14 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
 
   @override
   void dispose() {
+    _reconnectSub?.cancel();
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     _promptController.dispose();
     _inputFocusNode.dispose();
     _showScrollToBottomNotifier.dispose();
     _hasUnreadNewMessagesNotifier.dispose();
+    _composerHiddenOnScrollNotifier.dispose();
     _dockHeightNotifier.dispose();
     _topOverlayHeightNotifier.dispose();
     super.dispose();
@@ -744,7 +784,25 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
             : SelectionArea(
                 child: NotificationListener<ScrollNotification>(
                   onNotification: (notification) {
-                    if (notification is OverscrollNotification &&
+                    if (notification is ScrollStartNotification) {
+                      if (notification.dragDetails != null) {
+                        // Khi người dùng bắt đầu cuộn bằng tay -> ẩn bàn phím ngay.
+                        FocusManager.instance.primaryFocus?.unfocus();
+                        _userDragging = true;
+                        _scrollAccumDelta = 0.0;
+                        _lastScrollPixels = notification.metrics.pixels;
+                      }
+                    } else if (notification is ScrollUpdateNotification) {
+                      if (isMobile) {
+                        _handleMobileScrollDockVisibility(
+                          context,
+                          notification,
+                        );
+                      }
+                    } else if (notification is ScrollEndNotification) {
+                      _userDragging = false;
+                      _scrollAccumDelta = 0.0;
+                    } else if (notification is OverscrollNotification &&
                         notification.overscroll > 0) {
                       _maybeLoadOlderTurns();
                     }
@@ -755,14 +813,16 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
                     builder: (context, _) => ListView.builder(
                       controller: _scrollController,
                       reverse: true,
+                      keyboardDismissBehavior:
+                          ScrollViewKeyboardDismissBehavior.onDrag,
                       scrollCacheExtent: const ScrollCacheExtent.pixels(600),
                       addAutomaticKeepAlives: false,
                       padding: EdgeInsets.fromLTRB(
-                        widget.desktopLeftInset + (isMobile ? 12 : 28),
-                        _topOverlayHeightNotifier.value + 12,
-                        isMobile ? 12 : 28,
+                        widget.desktopLeftInset + (isMobile ? 10 : 28),
+                        _topOverlayHeightNotifier.value + (isMobile ? 8 : 12),
+                        isMobile ? 10 : 28,
                         // Đệm đáy theo đúng chiều cao thực tế của đảo nổi để tin nhắn cuối không bị che
-                        _dockHeightNotifier.value + 18,
+                        _dockHeightNotifier.value + (isMobile ? 14 : 18),
                       ),
                       itemCount: flatBlocks.length,
                       itemBuilder: (context, index) {
@@ -788,6 +848,13 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
       ],
     );
 
+    final topHeaderColumn = Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (widget.floatingTopHeader != null) widget.floatingTopHeader!,
+        _budgetTopPinnedBar(context, isMobile, isTurnRunning),
+      ],
+    );
     final topOverlay = Align(
       alignment: Alignment.topCenter,
       child: Padding(
@@ -800,13 +867,24 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
                 _topOverlayHeightNotifier.value = h;
               }
             },
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (widget.floatingTopHeader != null) widget.floatingTopHeader!,
-                _budgetTopPinnedBar(context, isMobile, isTurnRunning),
-              ],
-            ),
+            child: isMobile
+                // Nền chuyển sắc mờ nhẹ trên mobile để chữ tin nhắn không lẫn vào thanh trạng thái / header nổi
+                ? DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [
+                          colorScheme.surface.withValues(alpha: 0.90),
+                          colorScheme.surface.withValues(alpha: 0.65),
+                          colorScheme.surface.withValues(alpha: 0.0),
+                        ],
+                        stops: const [0.0, 0.45, 1.0],
+                      ),
+                    ),
+                    child: topHeaderColumn,
+                  )
+                : topHeaderColumn,
           ),
         ),
       ),
@@ -822,13 +900,24 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
             topOverlay,
             if (flatBlocks.isNotEmpty)
               ListenableBuilder(
-                listenable: _scrollBottomIndicatorListenable,
+                listenable: _dockVisibilityAndIndicatorListenable,
                 builder: (context, _) {
                   final showBtn = _showScrollToBottomNotifier.value;
                   final hasUnread = _hasUnreadNewMessagesNotifier.value;
                   if (!showBtn && !hasUnread) return const SizedBox.shrink();
                   final reduceMotion = reduceMotionOf(context);
                   final highContrast = MediaQuery.highContrastOf(context);
+                  final dockHeight = _dockHeightNotifier.value;
+                  final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
+                  final dockHidden =
+                      isMobile &&
+                      !keyboardOpen &&
+                      !_shouldForceShowComposerOnLock &&
+                      _composerHiddenOnScrollNotifier.value;
+                  final bottomSafe = MediaQuery.paddingOf(context).bottom;
+                  final targetBottom = dockHidden
+                      ? math.max(14.0, bottomSafe + 10.0)
+                      : dockHeight + 12;
                   final indicator = Tooltip(
                     message: hasUnread
                         ? 'Có tin nhắn mới — cuộn xuống đáy'
@@ -905,19 +994,20 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
                             ),
                           ),
                   );
-                  return ValueListenableBuilder<double>(
-                    valueListenable: _dockHeightNotifier,
-                    builder: (context, dockHeight, _) => Positioned(
-                      right: isMobile ? 14 : 24,
-                      bottom: dockHeight + 12,
-                      child: reduceMotion
-                          ? indicator
-                          : AnimatedSize(
-                              duration: const Duration(milliseconds: 200),
-                              curve: Curves.easeOutCubic,
-                              child: indicator,
-                            ),
-                    ),
+                  return AnimatedPositioned(
+                    duration: reduceMotion
+                        ? Duration.zero
+                        : const Duration(milliseconds: 200),
+                    curve: Curves.easeOutCubic,
+                    right: isMobile ? 12 : 24,
+                    bottom: targetBottom,
+                    child: reduceMotion
+                        ? indicator
+                        : AnimatedSize(
+                            duration: const Duration(milliseconds: 200),
+                            curve: Curves.easeOutCubic,
+                            child: indicator,
+                          ),
                   );
                 },
               ),
@@ -925,18 +1015,50 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
               alignment: Alignment.bottomCenter,
               child: Padding(
                 padding: EdgeInsets.only(left: widget.desktopLeftInset),
-                child: RepaintBoundary(
-                  child: _DockSizeMeasurer(
-                    onHeightChanged: (h) {
-                      if (mounted &&
-                          (_dockHeightNotifier.value - h).abs() > 0.5) {
-                        _dockHeightNotifier.value = h;
-                      }
-                    },
-                    child: _buildBottomDockStack(
-                      context,
-                      isMobile,
-                      isTurnRunning,
+                child: ValueListenableBuilder<bool>(
+                  valueListenable: _composerHiddenOnScrollNotifier,
+                  builder: (context, hiddenByScroll, child) {
+                    final keyboardOpen =
+                        MediaQuery.viewInsetsOf(context).bottom > 0;
+                    final shouldHide =
+                        isMobile &&
+                        !keyboardOpen &&
+                        !_shouldForceShowComposerOnLock &&
+                        hiddenByScroll;
+                    final reduceMotion = reduceMotionOf(context);
+                    final dur = reduceMotion
+                        ? Duration.zero
+                        : const Duration(milliseconds: 200);
+                    return IgnorePointer(
+                      ignoring: shouldHide,
+                      child: AnimatedSlide(
+                        offset: shouldHide
+                            ? const Offset(0, 1.05)
+                            : Offset.zero,
+                        duration: dur,
+                        curve: Curves.easeOutCubic,
+                        child: AnimatedOpacity(
+                          opacity: shouldHide ? 0.0 : 1.0,
+                          duration: dur,
+                          curve: Curves.easeOutCubic,
+                          child: child,
+                        ),
+                      ),
+                    );
+                  },
+                  child: RepaintBoundary(
+                    child: _DockSizeMeasurer(
+                      onHeightChanged: (h) {
+                        if (mounted &&
+                            (_dockHeightNotifier.value - h).abs() > 0.5) {
+                          _dockHeightNotifier.value = h;
+                        }
+                      },
+                      child: _buildBottomDockStack(
+                        context,
+                        isMobile,
+                        isTurnRunning,
+                      ),
                     ),
                   ),
                 ),

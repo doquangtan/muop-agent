@@ -6,9 +6,11 @@
 //!   ẩn khỏi sidebar và gắn thành `SubagentLane` trong Agent map.
 
 pub mod context;
+pub mod coordinator;
 pub mod events;
 pub(crate) mod knobs;
 pub mod lanes;
+pub mod lock;
 pub mod plan;
 pub mod report;
 pub mod selector;
@@ -108,6 +110,7 @@ pub fn is_delegated_child(id: &str) -> bool {
 }
 
 pub use context::{strip_pm_context, strip_pm_event};
+pub use coordinator::strip_pm_takeover;
 pub use lanes::build_delegated_lanes;
 
 /// Số task tối đa trong một kế hoạch PM (chặn model tạo kế hoạch vô hạn). Khác với `maxSubagents`:
@@ -284,6 +287,11 @@ pub fn pm_mode_status(conversation_id: &str) -> PmModeStatusDto {
         remaining_subagents: settings.max_subagents.saturating_sub(used),
         running_subagents: running,
         max_concurrent_total: settings.max_concurrent_total,
+        lock: if cid.is_empty() {
+            None
+        } else {
+            lock::pm_lock_for(cid)
+        },
     }
 }
 
@@ -296,7 +304,24 @@ pub fn maybe_inject_pm_context(
     request_pm_mode: bool,
     provider_source: &str,
 ) -> (String, Option<(String, String, String, String)>) {
-    let settings = get_settings();
+    inject_pm_context_with(
+        get_settings(),
+        conv_id,
+        project_path,
+        user_text,
+        request_pm_mode,
+        provider_source,
+    )
+}
+
+fn inject_pm_context_with(
+    settings: DelegationSettings,
+    conv_id: &str,
+    project_path: &str,
+    user_text: &str,
+    request_pm_mode: bool,
+    provider_source: &str,
+) -> (String, Option<(String, String, String, String)>) {
     if !settings.enabled {
         return (user_text.to_string(), None);
     }
@@ -374,6 +399,13 @@ pub fn maybe_inject_pm_context(
     } else {
         clean_cid
     };
+    // `parentConversationId` của khối PM là nơi nhật ký sự kiện của kế hoạch: parent của kế hoạch đang có của
+    // root, không phải id conversation đang gửi (thành viên chuỗi khác provider có id khác root).
+    let parent_id = if root_id.is_empty() {
+        effective_id.to_string()
+    } else {
+        pm_parent_for_root(&root_id)
+    };
     let snap = context::PmSnapshot::build(
         &settings,
         if root_id.is_empty() {
@@ -381,7 +413,7 @@ pub fn maybe_inject_pm_context(
         } else {
             &root_id
         },
-        effective_id,
+        &parent_id,
         project_path,
         0,
         used,
@@ -411,6 +443,15 @@ pub fn maybe_inject_pm_context(
         format!("{block}{user_text}"),
         Some((target_key, hash, snap_json, provider_source.to_string())),
     )
+}
+
+/// Parent của kế hoạch đang hoạt động (mới nhất) của root; chưa có kế hoạch thì chính root
+pub(crate) fn pm_parent_for_root(root_id: &str) -> String {
+    store::list_pm_plans_for_root(root_id)
+        .into_iter()
+        .find(|plan| !plan.parent_conversation_id.trim().is_empty())
+        .map(|plan| plan.parent_conversation_id)
+        .unwrap_or_else(|| root_id.to_string())
 }
 
 pub fn commit_pm_context(commit: (String, String, String, String), resolved_cid: &str) {
@@ -1470,6 +1511,47 @@ pub fn reconcile_on_startup() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chain_member_pm_context_names_the_plan_parent_not_the_member() {
+        let root = format!("ctx-root-{}", Uuid::new_v4());
+        let member = format!("ctx-member-{}", Uuid::new_v4());
+        let now = Utc::now().to_rfc3339();
+        for (cid, provider, active) in [(&root, "codex-cli", false), (&member, "agy", true)] {
+            assert!(store::thread_upsert_member(&store::ThreadMemberRow {
+                thread_id: root.clone(),
+                conversation_id: cid.clone(),
+                provider: provider.to_string(),
+                is_active: active,
+                created_at: now.clone(),
+            }));
+        }
+        let plan: crate::models::PmPlanDto = serde_json::from_value(json!({
+            "planId": format!("ctx-plan-{root}"), "rootConversationId": root,
+            "parentConversationId": root, "projectPath": "", "goal": "g", "status": "executing",
+            "tasks": [{"id": "T1", "title": "t", "role": "backend", "prompt": "p", "status": "running"}],
+            "createdAt": now, "updatedAt": now
+        }))
+        .unwrap();
+        assert!(store::upsert_pm_plan(&plan, None, &[]));
+        let settings = DelegationSettings {
+            enabled: true,
+            ..get_settings()
+        };
+        let (prompt, commit) =
+            inject_pm_context_with(settings, &member, "", "tiếp tục", true, "agy");
+        assert!(
+            prompt.contains(&format!("- `parentConversationId`: `{root}`")),
+            "{prompt}"
+        );
+        assert!(!prompt.contains(&format!("- `parentConversationId`: `{member}`")));
+        assert!(prompt.contains(&format!("- `rootConversationId`: `{root}`")));
+        assert_eq!(commit.unwrap().0, root, "ngữ cảnh lưu theo root của chuỗi");
+        assert_eq!(pm_parent_for_root(&root), root);
+        assert_eq!(pm_parent_for_root("ctx-no-plan"), "ctx-no-plan");
+        let _ = store::delete_pm_data_for_root(&root, &[]);
+        let _ = store::thread_delete(&root);
+    }
 
     #[test]
     fn old_settings_keep_their_values_and_default_new_fields() {

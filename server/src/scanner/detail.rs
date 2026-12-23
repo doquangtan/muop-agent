@@ -41,30 +41,42 @@ pub(crate) fn strip_pm_context_in_steps(steps: &mut Vec<AgentStep>) {
     for mut step in original {
         if step.step_type == "USER_INPUT" || step.source == "USER" {
             let (clean, events) = crate::delegation::strip_pm_event(&step.content);
+            let (clean, takeover) = crate::delegation::strip_pm_takeover(&clean);
             let (clean, had_context) = crate::delegation::strip_pm_context(&clean);
             step.content = clean;
-            step.pm_mode |= had_context || events.is_some();
+            // (tiêu đề, nội dung JSON) của mỗi phong bì PM tách được từ bước này
+            let mut envelopes: Vec<(&str, String)> = Vec::new();
             if let Some(content) = events {
-                let event_step = AgentStep {
-                    step_index: step.step_index,
-                    source: "SYSTEM".to_string(),
-                    step_type: "PM_EVENT".to_string(),
-                    status: step.status.clone(),
-                    created_at: step.created_at.clone(),
-                    content,
-                    agent_name: step.agent_name.clone(),
-                    phase: step.phase.clone(),
-                    vietnamese_title: "Sự kiện PM".to_string(),
-                    provider: step.provider.clone(),
-                    pm_mode: true,
-                    ..Default::default()
-                };
-                // Hai bước cùng thuộc một dòng transcript, nên phân trang lấy cả hai cùng lúc.
+                envelopes.push(("Sự kiện PM", content));
+            }
+            if let Some(content) = takeover {
+                envelopes.push(("Đổi điều phối viên", content));
+            }
+            step.pm_mode |= had_context || !envelopes.is_empty();
+            if !envelopes.is_empty() {
+                let event_steps: Vec<AgentStep> = envelopes
+                    .into_iter()
+                    .map(|(title, content)| AgentStep {
+                        step_index: step.step_index,
+                        source: "SYSTEM".to_string(),
+                        step_type: "PM_EVENT".to_string(),
+                        status: step.status.clone(),
+                        created_at: step.created_at.clone(),
+                        content,
+                        agent_name: step.agent_name.clone(),
+                        phase: step.phase.clone(),
+                        vietnamese_title: title.to_string(),
+                        provider: step.provider.clone(),
+                        pm_mode: true,
+                        ..Default::default()
+                    })
+                    .collect();
+                // Các bước cùng thuộc một dòng transcript, nên phân trang lấy cả hai cùng lúc.
                 if !step.content.is_empty() || step.image_count > 0 || !step.image_urls.is_empty() {
                     step.vietnamese_detail = extract_user_request(&step.content);
                     steps.push(step);
                 }
-                steps.push(event_step);
+                steps.extend(event_steps);
                 continue;
             }
         }
@@ -118,6 +130,55 @@ mod pm_event_tests {
         assert_eq!(steps[1].step_type, "PM_EVENT");
         assert_eq!(steps[1].step_index, steps[0].step_index);
         assert_eq!(steps[1].image_count, 0);
+    }
+
+    const TAKEOVER: &str = "<muop-pm-coordinator-takeover version=\"1\" planId=\"pl-1\" from=\"codex:gpt-x-high\" to=\"claude-cli:claude-haiku-5-5\" reason=\"hết &quot;quota&quot;\">\n\
+Bạn TIẾP QUẢN vai trò điều phối viên.\n\
+</muop-pm-coordinator-takeover>";
+
+    #[test]
+    fn takeover_becomes_coordinator_changed_event_step() {
+        let mut steps = vec![AgentStep {
+            step_type: "USER_INPUT".to_string(),
+            source: "USER".to_string(),
+            step_index: 9,
+            provider: "claude-cli".to_string(),
+            content: format!("{TAKEOVER}\n\nTiếp tục nhé"),
+            ..Default::default()
+        }];
+        strip_pm_context_in_steps(&mut steps);
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].step_type, "USER_INPUT");
+        assert_eq!(steps[0].content, "Tiếp tục nhé");
+        assert!(steps[0].pm_mode);
+        assert_eq!(steps[1].step_type, "PM_EVENT");
+        assert_eq!(steps[1].source, "SYSTEM");
+        assert_eq!(steps[1].vietnamese_title, "Đổi điều phối viên");
+        assert_eq!(steps[1].step_index, 9);
+        assert!(steps[1].pm_mode);
+        let events: serde_json::Value = serde_json::from_str(&steps[1].content).unwrap();
+        assert_eq!(events[0]["kind"], "coordinator_changed");
+        assert_eq!(events[0]["payload"]["from"], "codex:gpt-x-high");
+        assert_eq!(events[0]["payload"]["to"], "claude-cli:claude-haiku-5-5");
+        assert_eq!(events[0]["payload"]["reason"], "hết \"quota\"");
+        assert_eq!(events[0]["payload"]["planId"], "pl-1");
+        assert!(steps
+            .iter()
+            .all(|s| !s.content.contains("muop-pm-coordinator-takeover")));
+    }
+
+    #[test]
+    fn takeover_alone_leaves_only_event_step() {
+        let mut steps = vec![AgentStep {
+            step_type: "USER_INPUT".to_string(),
+            step_index: 4,
+            content: TAKEOVER.to_string(),
+            ..Default::default()
+        }];
+        strip_pm_context_in_steps(&mut steps);
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].step_type, "PM_EVENT");
+        assert_eq!(steps[0].vietnamese_title, "Đổi điều phối viên");
     }
 }
 

@@ -1206,6 +1206,136 @@ void main() {
     });
   });
 
+  group('ConversationSyncController — chat vừa tạo (pending) không bị đóng', () {
+    ConversationSyncPage pageOf(String id) => ConversationSyncPage(
+      ok: true,
+      rootId: id,
+      mode: 'latest',
+      throughCursor: '1',
+      upserts: [_step(1, content: 'lượt đầu')],
+      session: _sessionMeta(id),
+      hasMore: false,
+    );
+
+    test('watch trả pending hai lần (transcript chưa có) rồi ok: không đóng, thử lại và đồng bộ', () async {
+      final gateway = _FakeSocketTransport(connected: true);
+      addTearDown(gateway.close);
+      var watchCalls = 0;
+      gateway.onEmitWithAck = (event, data) async {
+        final req = data as Map;
+        if (event == 'conversation:watch') {
+          watchCalls++;
+          if (watchCalls <= 2) {
+            return {
+              'ok': false,
+              'viewId': req['viewId'],
+              'error': 'Hội thoại đang được tạo, thử lại sau ít giây.',
+              'errorCode': 'pending',
+            };
+          }
+          return {
+            'ok': true,
+            'rootId': 'root-N',
+            'viewId': req['viewId'],
+            'mode': 'latest',
+            'throughCursor': '1',
+            'syncId': 's1',
+          };
+        }
+        return {'ok': true, 'rootId': 'root-N', 'throughCursor': '1'};
+      };
+
+      final controller = ConversationSyncController(
+        gateway: gateway,
+        serverAddress: 'http://127.0.0.1:8787',
+        fetchSyncPage: ({required address, required syncId, pageToken}) async =>
+            pageOf('root-N'),
+        streamFlushInterval: Duration.zero,
+        startingWatchRetryDelay: Duration.zero,
+      );
+      addTearDown(controller.dispose);
+
+      await controller.openConversation('root-N');
+
+      expect(watchCalls, 3);
+      expect(controller.phase, ConversationSyncPhase.synced);
+      expect(controller.canInteract, isTrue);
+      expect(controller.steps.map((s) => s.content), ['lượt đầu']);
+    });
+
+    test('pending kéo dài hết số lần thử: báo lỗi có thể thử lại, KHÔNG đóng hội thoại', () async {
+      final gateway = _FakeSocketTransport(connected: true);
+      addTearDown(gateway.close);
+      var watchCalls = 0;
+      gateway.onEmitWithAck = (event, data) async {
+        final req = data as Map;
+        if (event == 'conversation:watch') {
+          watchCalls++;
+          return {
+            'ok': false,
+            'viewId': req['viewId'],
+            'error': 'Hội thoại đang được tạo, thử lại sau ít giây.',
+            'errorCode': 'pending',
+          };
+        }
+        return {'ok': true, 'rootId': 'root-N', 'throughCursor': '1'};
+      };
+
+      final controller = ConversationSyncController(
+        gateway: gateway,
+        serverAddress: 'http://127.0.0.1:8787',
+        fetchSyncPage: ({required address, required syncId, pageToken}) async =>
+            pageOf('root-N'),
+        streamFlushInterval: Duration.zero,
+        startingWatchRetryDelay: Duration.zero,
+        maxStartingWatchRetries: 3,
+      );
+      addTearDown(controller.dispose);
+
+      await controller.openConversation('root-N');
+
+      expect(watchCalls, 4);
+      expect(controller.phase, ConversationSyncPhase.error);
+      expect(controller.phase, isNot(ConversationSyncPhase.closed));
+      expect(controller.canRetry, isTrue);
+      expect(controller.blockedReason, contains('đang được tạo'));
+    });
+
+    test('not_found (đã xóa / không có lượt chạy) vẫn đóng ngay, không thử lại', () async {
+      final gateway = _FakeSocketTransport(connected: true);
+      addTearDown(gateway.close);
+      var watchCalls = 0;
+      gateway.onEmitWithAck = (event, data) async {
+        final req = data as Map;
+        if (event == 'conversation:watch') {
+          watchCalls++;
+          return {
+            'ok': false,
+            'viewId': req['viewId'],
+            'error': 'Hội thoại không tồn tại hoặc đã bị ẩn.',
+            'errorCode': 'not_found',
+          };
+        }
+        return {'ok': true, 'rootId': 'root-N', 'throughCursor': '1'};
+      };
+
+      final controller = ConversationSyncController(
+        gateway: gateway,
+        serverAddress: 'http://127.0.0.1:8787',
+        fetchSyncPage: ({required address, required syncId, pageToken}) async =>
+            pageOf('root-N'),
+        streamFlushInterval: Duration.zero,
+        startingWatchRetryDelay: Duration.zero,
+      );
+      addTearDown(controller.dispose);
+
+      await controller.openConversation('root-N');
+
+      expect(watchCalls, 1);
+      expect(controller.phase, ConversationSyncPhase.closed);
+    });
+  });
+
   group('ConversationSyncController — conversation:stream & SessionRepository sidebar summary', () {
     test('conversation:stream bỏ gói streamSeq cũ, gộp token và chặn gói muộn sau khi kết thúc lượt', () async {
       final gateway = _FakeSocketTransport(connected: true);

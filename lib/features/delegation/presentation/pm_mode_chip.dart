@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/theme/app_theme.dart';
@@ -6,18 +8,33 @@ import 'package:muop_agent/features/delegation/data/delegation_repository.dart';
 import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
 
 /// Chip bật/tắt **PM Mode (Project Manager)** đặt cạnh `PermissionModeChip` trong khung chat.
-/// Trạng thái chỉ đổi sau khi máy chủ xác nhận; sau khi đổi thì đối soát lại bằng `GET`.
+/// Trạng thái chỉ đổi sau khi máy chủ xác nhận; tự đối soát khi có `pm:event`, `delegation:updated`
+/// (debounce 300ms), khi socket kết nối lại, và sau khi bật/tắt. Không polling.
 class PmModeChip extends StatefulWidget {
   const PmModeChip({
     super.key,
     required this.serverAddress,
     required this.conversationId,
     this.repository = const DelegationRepository(),
+    this.eventStream,
+    this.delegationStream,
+    this.connectEvents,
+    this.onStatusChanged,
+    this.refreshDebounce = const Duration(milliseconds: 300),
   });
 
   final String serverAddress;
   final String conversationId;
   final DelegationRepository repository;
+  final Stream<dynamic>? eventStream;
+  final Stream<dynamic>? delegationStream;
+  final Stream<void>? connectEvents;
+
+  /// Báo cho khung chat khi trạng thái PM Mode (gồm `lock`) vừa được server xác nhận.
+  final ValueChanged<PmModeStatus?>? onStatusChanged;
+
+  /// Thời gian gom sự kiện realtime trước khi gọi lại `GET /api/delegation/pm-mode`.
+  final Duration refreshDebounce;
 
   @override
   State<PmModeChip> createState() => _PmModeChipState();
@@ -26,41 +43,147 @@ class PmModeChip extends StatefulWidget {
 class _PmModeChipState extends State<PmModeChip> {
   bool _loading = false;
   bool _saving = false;
+  int _loadSeq = 0;
   PmModeStatus? _status;
+  String _subscribedFilterKey = '';
+  Timer? _debounceTimer;
+  StreamSubscription<PmEvent>? _pmEventSub;
+  StreamSubscription<Map<String, dynamic>>? _delegationSub;
+  StreamSubscription<void>? _reconnectSub;
+
+  Set<String> get _filterIds {
+    final ids = <String>{};
+    final cid = widget.conversationId.trim();
+    if (cid.isNotEmpty) ids.add(cid);
+    final root = _status?.rootConversationId.trim() ?? '';
+    if (root.isNotEmpty) ids.add(root);
+    return ids;
+  }
+
+  String _computeFilterKey(Set<String> ids) {
+    final sorted = ids.toList()..sort();
+    return sorted.join('|');
+  }
 
   @override
   void initState() {
     super.initState();
+    _subscribeReconnect();
+    _subscribeRealtimeEvents();
     _load();
   }
 
   @override
   void didUpdateWidget(covariant PmModeChip oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final streamsChanged =
+        oldWidget.eventStream != widget.eventStream ||
+        oldWidget.delegationStream != widget.delegationStream ||
+        oldWidget.repository != widget.repository;
+    if (oldWidget.connectEvents != widget.connectEvents ||
+        oldWidget.repository != widget.repository) {
+      _reconnectSub?.cancel();
+      _subscribeReconnect();
+    }
     if (oldWidget.serverAddress != widget.serverAddress ||
         oldWidget.conversationId != widget.conversationId) {
+      _debounceTimer?.cancel();
+      _status = null;
+      _subscribeRealtimeEvents(force: true);
       _load();
+      return;
+    }
+    if (streamsChanged) {
+      _subscribeRealtimeEvents(force: true);
     }
   }
 
-  Future<void> _load() async {
+  void _subscribeReconnect() {
+    _reconnectSub = widget.repository
+        .watchReconnect(connectEvents: widget.connectEvents)
+        .listen((_) {
+          if (!mounted) return;
+          _debounceTimer?.cancel();
+          unawaited(_load(silent: _status != null));
+        });
+  }
+
+  void _subscribeRealtimeEvents({bool force = false}) {
+    final ids = _filterIds;
+    final key = _computeFilterKey(ids);
+    if (!force && key == _subscribedFilterKey) return;
+    _pmEventSub?.cancel();
+    _pmEventSub = null;
+    _delegationSub?.cancel();
+    _delegationSub = null;
+    _subscribedFilterKey = key;
+    if (ids.isEmpty) return;
+
+    _pmEventSub = widget.repository
+        .watchPmEventsForConversations(
+          conversationIds: ids,
+          rawStream: widget.eventStream,
+        )
+        .listen((_) {
+          if (!mounted) return;
+          _scheduleRefresh();
+        });
+    _delegationSub = widget.repository
+        .watchDelegationUpdates(
+          conversationIds: ids,
+          rawStream: widget.delegationStream,
+        )
+        .listen((_) {
+          if (!mounted) return;
+          _scheduleRefresh();
+        });
+  }
+
+  void _scheduleRefresh() {
+    if (!mounted || widget.conversationId.trim().isEmpty) return;
+    _debounceTimer?.cancel();
+    _debounceTimer = Timer(widget.refreshDebounce, () {
+      if (!mounted) return;
+      unawaited(_load(silent: _status != null));
+    });
+  }
+
+  @override
+  void dispose() {
+    _debounceTimer?.cancel();
+    _pmEventSub?.cancel();
+    _delegationSub?.cancel();
+    _reconnectSub?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _load({bool silent = false}) async {
+    final seq = ++_loadSeq;
     if (widget.conversationId.trim().isEmpty) {
       setState(() {
         _status = null;
         _loading = false;
       });
+      _subscribeRealtimeEvents();
+      widget.onStatusChanged?.call(null);
       return;
     }
-    setState(() => _loading = true);
+    if (!silent) {
+      setState(() => _loading = true);
+    }
     final status = await widget.repository.fetchPmMode(
       widget.serverAddress,
       widget.conversationId,
     );
-    if (!mounted) return;
+    if (!mounted || seq != _loadSeq) return;
     setState(() {
       _loading = false;
-      _status = status;
+      if (status != null || !silent) _status = status;
     });
+    _subscribeRealtimeEvents();
+    if (status != null || !silent) {
+      widget.onStatusChanged?.call(_status);
+    }
   }
 
   Future<void> _toggle() async {
@@ -89,15 +212,20 @@ class _PmModeChipState extends State<PmModeChip> {
       );
       return;
     }
+    final seq = ++_loadSeq;
     final confirmed = await widget.repository.fetchPmMode(
       widget.serverAddress,
       widget.conversationId,
     );
-    if (!mounted) return;
+    if (!mounted || seq != _loadSeq) return;
     setState(() {
       _saving = false;
       if (confirmed != null) _status = confirmed;
     });
+    _subscribeRealtimeEvents();
+    if (confirmed != null) {
+      widget.onStatusChanged?.call(confirmed);
+    }
   }
 
   @override

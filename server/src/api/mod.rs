@@ -324,6 +324,10 @@ pub fn router() -> Router<AppState> {
             post(delegation::handle_task_skip),
         )
         .route(
+            "/api/delegation/coordinator/switch",
+            post(delegation::handle_coordinator_switch),
+        )
+        .route(
             "/api/delegation/plan/verify-report",
             post(delegation::handle_plan_verify_report),
         )

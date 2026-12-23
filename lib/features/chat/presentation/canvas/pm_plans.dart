@@ -16,11 +16,13 @@ extension _CanvasExtPmPlans on _ChatCanvasViewState {
       parentConversationId: cid,
     );
     if (!mounted || request != _pmPlansRequest) return;
+    final filtered = [
+      for (final p in plans)
+        if (p.parentConversationId == cid || p.rootConversationId == cid) p,
+    ];
+    _pruneServerUnlockedPlanIds(filtered);
     _applyState(() {
-      _pmPlans = [
-        for (final p in plans)
-          if (p.parentConversationId == cid || p.rootConversationId == cid) p,
-      ];
+      _pmPlans = filtered;
     });
   }
 
@@ -88,7 +90,16 @@ extension _CanvasExtPmPlans on _ChatCanvasViewState {
               child: PmPlanBannerCard(
                 serverAddress: widget.serverBaseUrl,
                 conversationId: sid,
+                initialPlan: plan,
+                repository: widget.pmPlansRepository,
+                connectEvents: widget.connectEvents,
                 onChanged: _refreshPmPlans,
+                isPeerSession: widget.isPeerSession,
+                currentModel: widget.selectedModel,
+                onCoordinatorSwitched: (model, _, _) {
+                  widget.onSelectModel(model);
+                  _refreshPmPlans();
+                },
               ),
             ),
           ),
@@ -104,9 +115,12 @@ extension _CanvasExtPmPlans on _ChatCanvasViewState {
   }
 
   /// Chip "Sơ đồ phân rã" ở hàng actions của thẻ AI: mở sơ đồ của kế hoạch PM đã lập trong lượt này
-  Widget _buildPmPlanChip(BuildContext context, PmPlan plan) {
+  Widget _buildPmPlanChip(
+    BuildContext context,
+    PmPlan plan,
+    ChatChipSize size,
+  ) {
     final colorScheme = Theme.of(context).colorScheme;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
     final accent = switch (plan.status) {
       'completed' => context.status.success,
       'needs_fix' => context.status.warning,
@@ -114,39 +128,19 @@ extension _CanvasExtPmPlans on _ChatCanvasViewState {
       'cancelled' || 'rejected' => colorScheme.outline,
       _ => colorScheme.primary,
     };
-    return InkWell(
+    return ChatChip(
       key: Key('chat-turn-pm-plan-${plan.planId}'),
-      borderRadius: BorderRadius.circular(12),
+      size: size,
+      icon: Icons.account_tree_rounded,
+      iconColor: accent,
+      borderColor: accent.withAlpha(150),
+      label: 'Sơ đồ phân rã · ${plan.tasks.length} việc',
       onTap: () => Navigator.of(context).push(
         MaterialPageRoute<void>(
           builder: (_) => PmPlanMapScreen(
             serverAddress: widget.serverBaseUrl,
             initialPlan: plan,
           ),
-        ),
-      ),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-        decoration: BoxDecoration(
-          color: isDark
-              ? Colors.white.withValues(alpha: 0.06)
-              : Colors.black.withValues(alpha: 0.04),
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: accent.withAlpha(150), width: 0.8),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.account_tree_rounded, size: 14.5, color: accent),
-            const SizedBox(width: 6),
-            Text(
-              'Sơ đồ phân rã · ${plan.tasks.length} việc',
-              style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                fontWeight: FontWeight.w600,
-                color: colorScheme.onSurface,
-              ),
-            ),
-          ],
         ),
       ),
     );

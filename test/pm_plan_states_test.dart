@@ -142,7 +142,7 @@ ThemeData _theme() => buildAppTheme(
     );
 
 void main() {
-  test('PmPlan.statusLabel và cờ trạng thái cho verifying, needs_fix, unresolved', () {
+  test('PmPlan.statusLabel và cờ trạng thái cho executing, verifying, needs_fix, unresolved', () {
     expect(_plan('verifying', verifyRound: 2).statusLabel,
         'Đang kiểm chứng (vòng 2)');
     expect(_plan('verifying').statusLabel, 'Đang kiểm chứng');
@@ -152,6 +152,22 @@ void main() {
     expect(_plan('needs_fix').isActive, isTrue);
     expect(_plan('unresolved').isActive, isFalse);
     final p = _plan('executing');
+    expect(p.statusLabel, 'Hoàn thành 1/4');
+    final pRunning = _plan(
+      'executing',
+      tasks: [
+        _task('T1', 'completed'),
+        _task('T2', 'running'),
+        _task('T3', 'running'),
+        _task('T4', 'planned'),
+      ],
+    );
+    expect(pRunning.statusLabel, 'Hoàn thành 1/4 · Đang thực thi 2');
+    expect(p.isChatLocking, isTrue);
+    expect(_plan('pending_approval').isChatLocking, isFalse);
+    expect(_plan('completed').isChatLocking, isFalse);
+    expect(p.lockTotalCount, 3);
+    expect(p.lockCompletedCount, 2);
     expect(p.blockedCount, 1);
     expect(p.supersededCount, 1);
     expect(p.skippedCount, 1);
@@ -412,7 +428,28 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.textContaining('Đang thực thi'), findsOneWidget);
+      expect(find.textContaining('Hoàn thành 1/4'), findsOneWidget);
+      expect(find.textContaining('Đang thực thi'), findsNothing);
+
+      // Khi có task đang chạy thì hiện thêm số task đang thực thi
+      planCtrl.add(
+        _planMsg(
+          _plan(
+            'executing',
+            tasks: [
+              _task('T1', 'completed'),
+              _task('T2', 'running'),
+              _task('T3', 'running'),
+              _task('T4', 'planned'),
+            ],
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('Hoàn thành 1/4 · Đang thực thi 2'),
+        findsOneWidget,
+      );
 
       // Sự kiện task lỗi hiện thành dòng gợi ý trong thẻ
       events.add(_eventMsg(4, 'task_failed', {
@@ -427,7 +464,7 @@ void main() {
       events.add(_eventMsg(5, 'verify_requested', {'round': 2}));
       await tester.pumpAndSettle();
       expect(find.textContaining('Đang kiểm chứng (vòng 2)'), findsOneWidget);
-      expect(find.textContaining('Đang thực thi'), findsNothing);
+      expect(find.textContaining('Hoàn thành 1/4'), findsNothing);
 
       planCtrl.add(_planMsg(_plan('needs_fix', verifyRound: 2)));
       await tester.pumpAndSettle();

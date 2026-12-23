@@ -62,6 +62,8 @@ class ChatSendResult {
     required this.conversationId,
     required this.projectPath,
     this.error = '',
+    this.errorCode = '',
+    this.pmLocked = false,
     this.source = '',
     this.delivery = '',
     this.clientMessageId = '',
@@ -73,6 +75,12 @@ class ChatSendResult {
   final String conversationId;
   final String projectPath;
   final String error;
+
+  /// Mã lỗi ổn định từ máy chủ (vd. `pmLocked`, `clientMessageConflict`).
+  final String errorCode;
+
+  /// `true` khi máy chủ từ chối gửi vì kế hoạch PM của chuỗi đang chạy.
+  final bool pmLocked;
 
   /// Provider đã xử lý lượt chat: `claude-cli`, `agy`, `codex` (hoặc `codex-cli`)
   final String source;
@@ -119,6 +127,8 @@ class ChatSendResult {
     'source': source,
     'delivery': delivery,
     'error': error,
+    if (errorCode.isNotEmpty) 'errorCode': errorCode,
+    if (pmLocked) 'pmLocked': pmLocked,
   };
 
   factory ChatSendResult.fromJson(
@@ -135,6 +145,8 @@ class ChatSendResult {
       fallbackUnknown: httpStatus >= 500,
     );
     final rawError = '${map['error'] ?? ''}';
+    final errorCode = '${map['errorCode'] ?? ''}'.trim();
+    final pmLocked = map['pmLocked'] == true || errorCode == 'pmLocked';
     final error = rawError.isNotEmpty
         ? rawError
         : (status == ChatSendStatus.failed && !isHttpOk
@@ -150,6 +162,8 @@ class ChatSendResult {
           : fallbackClientMessageId.trim(),
       projectPath: '${map['projectPath'] ?? fallbackProjectPath}',
       error: error,
+      errorCode: errorCode,
+      pmLocked: pmLocked,
       source: '${map['source'] ?? ''}'.trim(),
       delivery: '${map['delivery'] ?? ''}'.trim(),
       status: status,

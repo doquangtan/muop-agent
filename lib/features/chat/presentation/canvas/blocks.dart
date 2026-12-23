@@ -237,36 +237,32 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
                               style: textStyle,
                             ),
                             const SizedBox(height: 8),
-                            Wrap(
-                              spacing: 8,
-                              runSpacing: 6,
-                              alignment: WrapAlignment.end,
-                              crossAxisAlignment: WrapCrossAlignment.center,
-                              children: [
-                                TokenPairChips(
-                                  key: ValueKey('user-tokens-$turnIndex'),
-                                  inputKey: ValueKey(
-                                    'user-input-token-$turnIndex',
-                                  ),
-                                  outputKey: ValueKey(
-                                    'user-output-token-$turnIndex',
-                                  ),
-                                  inputTokens: userStep.inputTokens > 0
-                                      ? userStep.inputTokens
-                                      : estimatePromptTokens(promptContent),
-                                  outputTokens: userStep.outputTokens,
-                                  tooltipPrefix: 'Tin người dùng',
-                                  inputColor: chatTheme.userBubbleText
-                                      .withValues(alpha: 0.86),
-                                  outputColor: chatTheme.userBubbleText
-                                      .withValues(alpha: 0.86),
-                                  textColor: chatTheme.userBubbleText,
-                                  backgroundColor: chatTheme.userBubbleText
-                                      .withValues(alpha: 0.08),
-                                  borderColor: chatTheme.userBubbleText
-                                      .withValues(alpha: 0.22),
-                                ),
-                              ],
+                            TokenPairChips(
+                              size: isMobile
+                                  ? ChatChipSize.mobile
+                                  : ChatChipSize.regular,
+                              key: ValueKey('user-tokens-$turnIndex'),
+                              inputKey: ValueKey('user-input-token-$turnIndex'),
+                              outputKey: ValueKey(
+                                'user-output-token-$turnIndex',
+                              ),
+                              inputTokens: userStep.inputTokens > 0
+                                  ? userStep.inputTokens
+                                  : estimatePromptTokens(promptContent),
+                              outputTokens: userStep.outputTokens,
+                              tooltipPrefix: 'Tin người dùng',
+                              inputColor: chatTheme.userBubbleText.withValues(
+                                alpha: 0.86,
+                              ),
+                              outputColor: chatTheme.userBubbleText.withValues(
+                                alpha: 0.86,
+                              ),
+                              textColor: chatTheme.userBubbleText,
+                              backgroundColor: chatTheme.userBubbleText
+                                  .withValues(alpha: 0.08),
+                              borderColor: chatTheme.userBubbleText.withValues(
+                                alpha: 0.22,
+                              ),
                             ),
                           ],
                         );
@@ -814,10 +810,9 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
   }
 
   /// Thẻ phản hồi AI của một lượt:
-  /// - Nút actions ở giữa trên cùng (bấm để xem danh sách trong dialog)
   /// - Nội dung phản hồi căn trái (đang stream thì lấy nội dung live)
   /// - Thinking đang chạy nằm bên trong thẻ
-  /// - Chip file thay đổi ở dưới cùng (bấm để xem trong dialog)
+  /// - Hàng chip thao tác, sơ đồ, tệp thay đổi và token ở dưới cùng
   Widget _buildAiTurnCard(
     BuildContext context,
     _ChatTurnGroup turn, {
@@ -1098,20 +1093,39 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
               !hasTokens) {
             return const SizedBox.shrink();
           }
+          final size = isMobile ? ChatChipSize.mobile : ChatChipSize.regular;
           return Padding(
-            padding: const EdgeInsets.only(top: 10),
-            // Wrap: trên màn hình hẹp các chip tự xuống dòng thay vì tràn
+            padding: EdgeInsets.only(top: isMobile ? 6 : 10),
             child: Wrap(
-              spacing: 8,
-              runSpacing: 6,
+              spacing: size.spacing,
+              runSpacing: size.runSpacing,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                if (hasActions) _buildActionsButton(context, turn),
+                if (hasActions)
+                  ChatChip(
+                    size: size,
+                    icon: Icons.build_circle_outlined,
+                    label: turnActionsLabel(turn.actions.length),
+                    onTap: () => _showActionsDialog(context, turn),
+                  ),
                 if (hasAgentMap)
-                  _buildAgentMapChip(context, turn, turnLaneCount),
-                for (final plan in pmPlans) _buildPmPlanChip(context, plan),
+                  ChatChip(
+                    key: Key('chat-turn-agent-map-${turn.turnIndex}'),
+                    size: size,
+                    icon: Icons.hub_outlined,
+                    label: 'Agent map · $turnLaneCount',
+                    onTap: () =>
+                        widget.onOpenTurnAgentMap?.call(turnSpanOfTurn),
+                  ),
+                for (final plan in pmPlans)
+                  _buildPmPlanChip(context, plan, size),
                 if (turn.groupedFiles.isNotEmpty)
-                  _buildFilesChip(context, turn),
+                  ChatChip(
+                    size: size,
+                    icon: Icons.description_outlined,
+                    label: '${turn.groupedFiles.length} tệp thay đổi',
+                    onTap: () => _showFilesChangedDialog(context, turn),
+                  ),
                 if (hasTokens)
                   TokenPairChips(
                     key: ValueKey('ai-tokens-${turn.turnIndex}'),
@@ -1121,6 +1135,7 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
                     outputTokens: turn.totalOutputTokens,
                     cacheTokens: turn.totalCacheTokens,
                     tooltipPrefix: 'Phản hồi AI',
+                    size: size,
                   ),
               ],
             ),
@@ -1204,137 +1219,6 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
       color: Theme.of(context).colorScheme.onSurfaceVariant,
       icon: const Icon(Icons.ios_share_rounded),
       onPressed: () => onShare(stepIndex),
-    );
-  }
-
-  /// Chip gọn ở dưới thẻ AI: "N actions", bấm để mở dialog danh sách actions
-  Widget _buildActionsButton(BuildContext context, _ChatTurnGroup turn) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    return InkWell(
-      borderRadius: BorderRadius.circular(12),
-      onTap: () => _showActionsDialog(context, turn),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-        decoration: BoxDecoration(
-          color: isDark
-              ? Colors.white.withValues(alpha: 0.06)
-              : Colors.black.withValues(alpha: 0.04),
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(
-            color: colorScheme.outlineVariant.withAlpha(140),
-            width: 0.8,
-          ),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              Icons.build_circle_outlined,
-              size: 14.5,
-              color: colorScheme.primary,
-            ),
-            const SizedBox(width: 6),
-            Text(
-              turnActionsLabel(turn.actions.length),
-              style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                fontWeight: FontWeight.w600,
-                color: colorScheme.onSurface,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  /// Chip "Agent map · N" ở hàng actions của thẻ AI: mở sơ đồ các sub-agent được gọi trong lượt này
-  Widget _buildAgentMapChip(
-    BuildContext context,
-    _ChatTurnGroup turn,
-    int count,
-  ) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    return InkWell(
-      key: Key('chat-turn-agent-map-${turn.turnIndex}'),
-      borderRadius: BorderRadius.circular(12),
-      onTap: () => widget.onOpenTurnAgentMap?.call(
-        turnSpan(
-          agentSteps: turn.agentSteps,
-          userStep: turn.userStep,
-          nextStart: turn.nextTurnStart,
-        ),
-      ),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-        decoration: BoxDecoration(
-          color: isDark
-              ? Colors.white.withValues(alpha: 0.06)
-              : Colors.black.withValues(alpha: 0.04),
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(
-            color: colorScheme.outlineVariant.withAlpha(140),
-            width: 0.8,
-          ),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.hub_outlined, size: 14.5, color: colorScheme.primary),
-            const SizedBox(width: 6),
-            Text(
-              'Agent map · $count',
-              style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                fontWeight: FontWeight.w600,
-                color: colorScheme.onSurface,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  /// Chip gọn ở dưới cùng của thẻ AI: tóm tắt số file thay đổi, bấm để mở danh sách
-  Widget _buildFilesChip(BuildContext context, _ChatTurnGroup turn) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final count = turn.groupedFiles.length;
-    return InkWell(
-      borderRadius: BorderRadius.circular(12),
-      onTap: () => _showFilesChangedDialog(context, turn),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-        decoration: BoxDecoration(
-          color: isDark
-              ? Colors.white.withValues(alpha: 0.06)
-              : Colors.black.withValues(alpha: 0.04),
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(
-            color: colorScheme.outlineVariant.withAlpha(140),
-            width: 0.8,
-          ),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              Icons.description_outlined,
-              size: 14.5,
-              color: colorScheme.primary,
-            ),
-            const SizedBox(width: 6),
-            Text(
-              '$count tệp thay đổi',
-              style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                fontWeight: FontWeight.w600,
-                color: colorScheme.onSurface,
-              ),
-            ),
-          ],
-        ),
-      ),
     );
   }
 }

@@ -2593,8 +2593,13 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
             "Bridge",
             "bridgeQuota",
             "Proxy quota của máy A theo provider",
-            "provider: agy | claude.",
-            vec![q_param("provider", "string", true, "agy hoặc claude")],
+            "provider: agy | claude | codex.",
+            vec![q_param(
+                "provider",
+                "string",
+                true,
+                "agy, claude hoặc codex",
+            )],
             None,
             json_ok_schema(schema_ref("QuotaReport")),
         ),
@@ -2866,6 +2871,33 @@ fn add_pm_delegation_paths(paths: &mut Map<String, Value>) {
             plan_response,
         ),
         (
+            "/api/delegation/coordinator/switch",
+            "switchPmCoordinator",
+            "Đổi điều phối viên PM",
+            "Dừng điều phối viên hiện tại (không dừng worker con), gửi prompt chuyển giao (trạng thái kế hoạch, mốc ack, sự kiện gần nhất, parentConversationId của kế hoạch) tới model mới. Trả 409 khi không có kế hoạch PM đang hoạt động hoặc điều phối viên cũ chưa dừng, 400 khi model không hợp lệ.",
+            json!({
+                "type": "object", "required": ["conversationId", "model"],
+                "properties": {
+                    "conversationId": { "type": "string", "description": "Root hoặc thành viên của chuỗi conversation PM" },
+                    "model": { "type": "string", "description": "Model có trong danh sách hiện có, ví dụ claude-cli:claude-haiku-5-5" },
+                    "reason": { "type": "string", "description": "Lý do đổi; mặc định: không còn phản hồi / hết quota" },
+                    "clientMessageId": { "type": "string", "description": "Khử trùng khi gửi lại cùng yêu cầu" }
+                }
+            }),
+            json!({ "conversationId": "root-123", "model": "claude-cli:claude-haiku-5-5", "reason": "Codex hết quota" }),
+            json!({
+                "type": "object", "required": ["ok", "conversationId", "model", "plan", "stopped"],
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "conversationId": { "type": "string", "description": "Root của chuỗi" },
+                    "model": { "type": "string" },
+                    "plan": { "type": "object", "description": "Kế hoạch PM đang hoạt động" },
+                    "stopped": { "type": "boolean", "description": "Có lượt của điều phối viên cũ bị dừng" },
+                    "duplicate": { "type": "boolean", "description": "Trùng clientMessageId đã xử lý: không dừng, không gửi lại" }
+                }
+            }),
+        ),
+        (
             "/api/delegation/reply",
             "replyDelegatedTask",
             "Tiếp tục cùng sub-agent",
@@ -3022,7 +3054,7 @@ fn build_schemas() -> Value {
                 "kind": { "type": "string", "enum": [
                     "plan_approved", "plan_rejected", "task_started", "task_completed", "task_failed", "task_blocked",
                     "task_fallback", "task_cancelled", "task_superseded", "task_skipped", "decision_required",
-                    "verify_requested", "plan_closed"
+                    "verify_requested", "plan_closed", "coordinator_changed"
                 ] },
                 "taskId": { "type": "string" },
                 "createdAt": { "type": "string", "format": "date-time" },

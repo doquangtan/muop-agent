@@ -191,6 +191,8 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
             itemBuilder: (ctx) => [
               _TwoStepModelMenuEntry(
                 buckets: buckets,
+                quotaReports: widget.quotaReports,
+                serverBaseUrl: widget.serverBaseUrl,
                 selectedGroupId: current?.id,
                 currentCliId: currentCli?.id,
               ),
@@ -322,18 +324,21 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     return kQuotaProviderAgy;
   }
 
-  /// Nhóm quota của provider đang hiển thị, chọn theo model đang chọn (agy có nhiều nhóm).
+  /// Thanh chat và menu CLI dùng cùng quy tắc chọn nhóm quota của Agy.
   /// Thiếu dữ liệu thì [primaryGroup] là null và [error] ghi lý do.
-  ({ModelQuotaGroup? primaryGroup, ModelQuotaGroup? geminiGroup, String error})
-  _resolveQuotaForSelectedModel() {
-    final report = widget.quotaReports[_quotaProvider];
+  static ({
+    ModelQuotaGroup? primaryGroup,
+    ModelQuotaGroup? geminiGroup,
+    String error,
+  })
+  _resolveQuota(QuotaReport? report, String provider, String model) {
     final error = report == null
         ? 'Chưa lấy được dữ liệu quota'
         : (report.error.isEmpty ? 'Không có dữ liệu quota' : report.error);
     final groups = (report?.groups ?? const <ModelQuotaGroup>[])
         .where((g) => g.buckets.isNotEmpty)
         .toList();
-    final baseQuotaProvider = quotaProviderOf(_quotaProvider);
+    final baseQuotaProvider = quotaProviderOf(provider);
     if (baseQuotaProvider == kQuotaProviderClaude ||
         baseQuotaProvider == kQuotaProviderCodex) {
       return (
@@ -357,11 +362,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
       }
     }
 
-    final m =
-        (widget.selectedModel.isNotEmpty && widget.selectedModel != 'default'
-                ? widget.selectedModel
-                : widget.quotaModel)
-            .toLowerCase();
+    final m = model.toLowerCase();
     if (m.contains('claude') || m.contains('gpt')) {
       return (
         primaryGroup: claudeGpt ?? gemini,
@@ -373,7 +374,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
       return (primaryGroup: argon ?? gemini, geminiGroup: gemini, error: error);
     }
     return (
-      primaryGroup: gemini ?? argon ?? claudeGpt,
+      primaryGroup: gemini ?? argon ?? claudeGpt ?? groups.firstOrNull,
       geminiGroup: gemini,
       error: error,
     );
@@ -599,8 +600,14 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
 
-    final resolved = _resolveQuotaForSelectedModel();
     final report = widget.quotaReports[_quotaProvider];
+    final resolved = _resolveQuota(
+      report,
+      _quotaProvider,
+      widget.selectedModel.isNotEmpty && widget.selectedModel != 'default'
+          ? widget.selectedModel
+          : widget.quotaModel,
+    );
     final quotaLoading = report?.loading ?? false;
     final needsVerification = report?.needsVerification ?? false;
     final primaryGroup = resolved.primaryGroup;
@@ -675,13 +682,16 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
       builder: (context, constraints) {
         final compactBar = isMobile || constraints.maxWidth < 540;
         if (compactBar) {
-          // Màn hẹp / khung chat chia đôi: Wrap tự xuống dòng, không bị tràn mép phải.
+          // Màn hẹp / khung chat chia đôi: Wrap tự xuống dòng gọn, không bị tràn mép phải.
           return Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+            padding: EdgeInsets.symmetric(
+              horizontal: isMobile ? 2 : 4,
+              vertical: isMobile ? 1 : 2,
+            ),
             child: Wrap(
               crossAxisAlignment: WrapCrossAlignment.center,
-              spacing: 6,
-              runSpacing: 4,
+              spacing: isMobile ? 4 : 6,
+              runSpacing: isMobile ? 2 : 4,
               children: [
                 _buildModelSelector(colorScheme, textTheme, isMobile),
                 _buildContextChip(colorScheme, textTheme, compact: true),
@@ -746,8 +756,8 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
             children: [
               RepaintBoundary(
                 child: SizedBox(
-                  width: 26,
-                  height: 26,
+                  width: 22,
+                  height: 22,
                   child: CustomPaint(
                     painter: _QuotaRingPainter(
                       fraction: fraction,
@@ -761,7 +771,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
                           maxLines: 1,
                           style: textTheme.labelSmall?.copyWith(
                             fontFamily: 'monospace',
-                            fontSize: 8,
+                            fontSize: 7.5,
                             height: 1,
                             fontWeight: FontWeight.w800,
                             color: color,
@@ -772,7 +782,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
                   ),
                 ),
               ),
-              const SizedBox(width: 4),
+              const SizedBox(width: 3),
               Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -782,8 +792,8 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
                     maxLines: 1,
                     style: textTheme.labelSmall?.copyWith(
                       fontFamily: 'monospace',
-                      fontSize: 10.5,
-                      height: 1.15,
+                      fontSize: 9.5,
+                      height: 1.08,
                       fontWeight: FontWeight.w700,
                       color: colorScheme.onSurfaceVariant,
                     ),
@@ -794,8 +804,8 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
                       maxLines: 1,
                       style: textTheme.labelSmall?.copyWith(
                         fontFamily: 'monospace',
-                        fontSize: 9,
-                        height: 1.1,
+                        fontSize: 8.5,
+                        height: 1.05,
                         color: colorScheme.onSurfaceVariant,
                       ),
                     ),
@@ -827,7 +837,10 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     }
 
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+      padding: EdgeInsets.symmetric(
+        horizontal: isMobile ? 2 : 4,
+        vertical: isMobile ? 1 : 2,
+      ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -876,6 +889,9 @@ class _CliModelBucket {
   final String provider;
   final List<ModelGroup> groups;
 
+  String get quotaScope =>
+      isPeer ? '$kPeerQuotaScopePrefix$provider' : provider;
+
   IconData get icon {
     if (isPeer) return Icons.lan_rounded;
     return switch (provider) {
@@ -892,11 +908,15 @@ class _CliModelBucket {
 class _TwoStepModelMenuEntry extends PopupMenuEntry<String> {
   const _TwoStepModelMenuEntry({
     required this.buckets,
+    required this.quotaReports,
+    required this.serverBaseUrl,
     required this.selectedGroupId,
     required this.currentCliId,
   });
 
   final List<_CliModelBucket> buckets;
+  final Map<String, QuotaReport> quotaReports;
+  final String serverBaseUrl;
   final String? selectedGroupId;
   final String? currentCliId;
 
@@ -913,6 +933,7 @@ class _TwoStepModelMenuEntry extends PopupMenuEntry<String> {
 
 class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
   String? _activeCliId;
+  final _reports = <String, QuotaReport>{};
 
   @override
   void initState() {
@@ -920,7 +941,45 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
     // Chỉ có 1 CLI khả dụng (ví dụ conversation máy phụ): mở thẳng danh sách model
     if (widget.buckets.length == 1) {
       _activeCliId = widget.buckets.first.id;
+      return;
     }
+    _reports.addAll(widget.quotaReports);
+    if (widget.serverBaseUrl.isEmpty) return;
+
+    // Popup có route riêng. Chỉ tải một lần khi mở, không chờ máy phụ để hiện máy chính.
+    Future<QuotaSnapshot?>? local;
+    for (final bucket in widget.buckets) {
+      final scope = bucket.quotaScope;
+      _reports.putIfAbsent(scope, () => QuotaReport.loading(scope));
+      final Future<QuotaReport?> request;
+      if (bucket.isPeer) {
+        request = AppDependencies.bridge.fetchPeerQuota(
+          widget.serverBaseUrl,
+          provider: bucket.provider,
+        );
+      } else {
+        local ??= AppDependencies.quota.fetchAll(widget.serverBaseUrl);
+        request = local.then(
+          (snapshot) => switch (scope) {
+            kQuotaProviderClaude => snapshot?.claude,
+            kQuotaProviderCodex => snapshot?.codex,
+            _ => snapshot?.agy,
+          },
+        );
+      }
+      unawaited(_loadReport(scope, request));
+    }
+  }
+
+  Future<void> _loadReport(String scope, Future<QuotaReport?> request) async {
+    QuotaReport? report;
+    try {
+      report = await request.timeout(const Duration(seconds: 8));
+    } catch (_) {
+      report = QuotaReport.missing(scope);
+    }
+    if (!mounted) return;
+    setState(() => _reports[scope] = report ?? QuotaReport.missing(scope));
   }
 
   @override
@@ -965,24 +1024,33 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
   }
 
   Widget _buildCliStep(ColorScheme colorScheme, TextTheme textTheme) {
-    return Column(
+    final headerStyle = textTheme.labelSmall?.copyWith(
+      fontWeight: FontWeight.w700,
+      color: colorScheme.onSurfaceVariant,
+    );
+    return Padding(
       key: const ValueKey('cli-step'),
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(14, 6, 14, 6),
-          child: Text(
-            'Chọn CLI',
-            style: textTheme.labelSmall?.copyWith(
-              fontWeight: FontWeight.w700,
-              color: colorScheme.onSurfaceVariant,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 5,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(8, 5, 8, 3),
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              spacing: 8,
+              children: [
+                Text('Chọn CLI', style: headerStyle),
+                Text('Còn lại tuần này', style: headerStyle),
+              ],
             ),
           ),
-        ),
-        for (final bucket in widget.buckets)
-          _buildCliRow(colorScheme, textTheme, bucket),
-      ],
+          for (final bucket in widget.buckets)
+            _buildCliRow(colorScheme, textTheme, bucket),
+        ],
+      ),
     );
   }
 
@@ -993,40 +1061,102 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
   ) {
     final isCurrent = bucket.id == widget.currentCliId;
     final accent = bucket.isPeer ? colorScheme.tertiary : colorScheme.primary;
-    final icon = bucket.icon;
-    return InkWell(
+    final report = _reports[bucket.quotaScope];
+    final selected = isCurrent ? widget.selectedGroupId : null;
+    final resolved = _CanvasExtModelBar._resolveQuota(
+      report,
+      bucket.provider,
+      selected ?? bucket.groups.first.id,
+    );
+    final pct = resolved.primaryGroup?.weeklyBucket?.remainingPercent.clamp(
+      0.0,
+      100.0,
+    );
+    final (label, description) = switch (pct) {
+      final value? => ('${value.round()}%', 'Quota tuần còn ${value.round()}%'),
+      null when report?.loading == true => ('…', 'Đang tải quota tuần'),
+      _ => ('—', 'Chưa có quota tuần'),
+    };
+    final track = colorScheme.surfaceContainerHighest;
+    final tone = pct == null
+        ? colorScheme.onSurfaceVariant
+        : quotaStatusColor(context, pct);
+    final highContrast = MediaQuery.highContrastOf(context);
+    final fill = Color.alphaBlend(
+      tone.withAlpha(highContrast ? 95 : 62),
+      track,
+    );
+    final content = Row(
+      children: [
+        Icon(bucket.icon, size: 16, color: accent),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            bucket.label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: textTheme.bodyMedium?.copyWith(
+              fontWeight: isCurrent ? FontWeight.w800 : FontWeight.w600,
+              color: colorScheme.onSurface,
+            ),
+          ),
+        ),
+        if (isCurrent) ...[
+          const SizedBox(width: 4),
+          Icon(Icons.check_rounded, size: 16, color: accent),
+        ],
+        const SizedBox(width: 8),
+        Text(
+          label,
+          semanticsLabel: description,
+          style: textTheme.labelMedium?.copyWith(
+            fontWeight: FontWeight.w800,
+            color: pct == null || pct == 0 ? tone : colorScheme.onSurface,
+          ),
+        ),
+        const SizedBox(width: 4),
+        Icon(
+          Icons.chevron_right_rounded,
+          size: 18,
+          color: colorScheme.onSurfaceVariant,
+        ),
+      ],
+    );
+    return Material(
       key: Key('cli-option-${bucket.id}'),
-      onTap: () => setState(() => _activeCliId = bucket.id),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-        child: Row(
-          children: [
-            Icon(icon, size: 16, color: accent),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                bucket.label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: textTheme.bodyMedium?.copyWith(
-                  fontWeight: isCurrent ? FontWeight.w800 : FontWeight.w600,
-                  color: bucket.isPeer
-                      ? colorScheme.tertiary
-                      : colorScheme.onSurface,
-                ),
+      color: track,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: highContrast
+            ? BorderSide(color: colorScheme.outline)
+            : BorderSide.none,
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: AnimatedFractionallySizedBox(
+              alignment: Alignment.centerLeft,
+              widthFactor: (pct ?? 0) / 100,
+              duration: reduceMotionOf(context)
+                  ? Duration.zero
+                  : const Duration(milliseconds: 180),
+              curve: Curves.easeOutCubic,
+              child: ColoredBox(color: fill),
+            ),
+          ),
+          Material(
+            type: MaterialType.transparency,
+            child: InkWell(
+              onTap: () => setState(() => _activeCliId = bucket.id),
+              child: Container(
+                constraints: const BoxConstraints(minHeight: 44),
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 8),
+                child: content,
               ),
             ),
-            if (isCurrent) ...[
-              Icon(Icons.check_rounded, size: 15, color: accent),
-              const SizedBox(width: 4),
-            ],
-            Icon(
-              Icons.chevron_right_rounded,
-              size: 18,
-              color: colorScheme.onSurfaceVariant,
-            ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }

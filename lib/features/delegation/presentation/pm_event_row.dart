@@ -46,6 +46,10 @@ import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
       'cancelled' => (icon: Icons.stop_circle_outlined, color: scheme.outline),
       _ => (icon: Icons.flag_outlined, color: scheme.onSurfaceVariant),
     },
+    'coordinator_changed' => (
+      icon: Icons.switch_account_rounded,
+      color: scheme.primary,
+    ),
     _ => (icon: Icons.bolt_rounded, color: scheme.onSurfaceVariant),
   };
 }
@@ -440,6 +444,15 @@ class _SinglePmEventTileState extends State<_SinglePmEventTile> {
         addLine('Kết luận', pmVerdictLabel(p.verdict));
         addLine('Ghi chú', p.notes);
         addList('Task lỗi', p.failedTasks, color: scheme.error);
+      case 'coordinator_changed':
+        final p = event.coordinatorChanged;
+        if (p.from.trim().isNotEmpty) {
+          addLine('Từ', shortPmModelName(p.from));
+        }
+        if (p.to.trim().isNotEmpty) {
+          addLine('Sang', shortPmModelName(p.to));
+        }
+        addLine('Lý do', p.reason);
       default:
         for (final entry in event.payload.entries) {
           final v = entry.value;

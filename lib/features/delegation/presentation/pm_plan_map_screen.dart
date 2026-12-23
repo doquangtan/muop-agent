@@ -10,6 +10,7 @@ import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/delegation/data/delegation_repository.dart';
 import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
+import 'package:muop_agent/features/delegation/presentation/coordinator_switch_sheet.dart';
 import 'package:muop_agent/features/delegation/presentation/pm_event_log_sheet.dart';
 import 'package:muop_agent/features/delegation/presentation/pm_plan_layout.dart';
 import 'package:muop_agent/features/subagents/data/subagent_repository.dart';
@@ -29,6 +30,9 @@ class PmPlanMapScreen extends StatefulWidget {
     this.childStream,
     this.eventStream,
     this.connectEvents,
+    this.isPeerSession = false,
+    this.currentModel = '',
+    this.onCoordinatorSwitched,
   });
 
   final String serverAddress;
@@ -45,6 +49,15 @@ class PmPlanMapScreen extends StatefulWidget {
   /// Sự kiện kết nối lại socket để đối soát bằng GET
   final Stream<void>? connectEvents;
 
+  /// Máy phụ không hiện nút Đổi điều phối viên.
+  final bool isPeerSession;
+
+  /// Model điều phối hiện tại của conversation.
+  final String currentModel;
+
+  /// Gọi sau khi máy chủ xác nhận đổi điều phối viên và đã đối soát `GET plan` + `pm-mode`.
+  final CoordinatorSwitchedCallback? onCoordinatorSwitched;
+
   @override
   State<PmPlanMapScreen> createState() => _PmPlanMapScreenState();
 }
@@ -54,6 +67,7 @@ const double _pmMaxScale = 2.0;
 
 class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
   late PmPlan _plan = widget.initialPlan;
+  late String _currentModel = widget.currentModel;
   List<String> _availableModels = const [];
   List<PmEvent> _events = const [];
   bool _busy = false;
@@ -90,6 +104,14 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
     _subscribeEvents();
     unawaited(_refresh());
     unawaited(_loadModels());
+  }
+
+  @override
+  void didUpdateWidget(covariant PmPlanMapScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.currentModel != widget.currentModel) {
+      _currentModel = widget.currentModel;
+    }
   }
 
   Map<String, dynamic>? _asSocketMap(dynamic raw) {
@@ -224,6 +246,36 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
         eventStream: widget.eventStream,
         connectEvents: widget.connectEvents,
         initialEvents: _events,
+      ),
+    );
+  }
+
+  void _openSwitchCoordinator() {
+    if (_busy || !_plan.isActive || widget.isPeerSession) return;
+    unawaited(
+      showCoordinatorSwitchSheet(
+        context,
+        serverAddress: widget.serverAddress,
+        conversationId: _parentConversationId,
+        currentModel: _currentModel,
+        repository: widget.repository,
+        onSwitched: (model, freshPlan, freshPmMode) {
+          if (!mounted) return;
+          setState(() {
+            _currentModel = model;
+            if (freshPlan != null) _plan = freshPlan;
+            _error = '';
+          });
+          widget.onCoordinatorSwitched?.call(model, freshPlan, freshPmMode);
+          unawaited(_refresh());
+        },
+        onReconciled: (freshPlan, _) {
+          if (!mounted) return;
+          if (freshPlan != null) {
+            setState(() => _plan = freshPlan);
+          }
+          unawaited(_refresh());
+        },
       ),
     );
   }
@@ -433,15 +485,26 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
         children: [
           const Text(
             'Sơ đồ phân rã PM',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
             style: TextStyle(fontWeight: FontWeight.w700, fontSize: 17),
           ),
           Text(
             '${_plan.tasks.length} việc con · ${_plan.statusLabel}',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
             style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
           ),
         ],
       ),
       actions: [
+        if (_plan.isActive && !widget.isPeerSession)
+          IconButton(
+            key: const Key('pm-plan-map-switch-coordinator'),
+            tooltip: 'Đổi điều phối viên',
+            onPressed: _busy ? null : _openSwitchCoordinator,
+            icon: const Icon(Icons.switch_account_rounded, size: 20),
+          ),
         IconButton(
           key: const Key('pm-plan-map-event-log'),
           tooltip: 'Nhật ký sự kiện',

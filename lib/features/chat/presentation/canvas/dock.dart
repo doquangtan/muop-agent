@@ -306,9 +306,9 @@ extension _CanvasExtDock on _ChatCanvasViewState {
 
     return Padding(
       padding: EdgeInsets.fromLTRB(
-        isMobile ? 10 : 16,
-        6,
-        isMobile ? 10 : 16,
+        isMobile ? 8 : 16,
+        isMobile ? 4 : 6,
+        isMobile ? 8 : 16,
         0,
       ),
       child: SizedBox(
@@ -362,14 +362,15 @@ extension _CanvasExtDock on _ChatCanvasViewState {
     bool isTurnRunning,
   ) {
     final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
-    final cornerRadius = isMobile ? 24.0 : 26.0;
+    final bottomSafe = MediaQuery.paddingOf(context).bottom;
+    final cornerRadius = isMobile ? 20.0 : 26.0;
 
     final islandBody = Padding(
       padding: EdgeInsets.fromLTRB(
-        isMobile ? 8 : 12,
-        isMobile ? 6 : 8,
-        isMobile ? 8 : 12,
-        isMobile ? 6 : 8,
+        isMobile ? 7 : 12,
+        isMobile ? 4 : 8,
+        isMobile ? 7 : 12,
+        isMobile ? 4 : 8,
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -378,7 +379,7 @@ extension _CanvasExtDock on _ChatCanvasViewState {
           if (!(isMobile && keyboardOpen)) ...[
             _buildModelUsageMiddleBar(context, isMobile),
             Divider(
-              height: 10,
+              height: isMobile ? 6 : 10,
               thickness: 0.6,
               color: Theme.of(context).brightness == Brightness.dark
                   ? Colors.white.withValues(alpha: 0.10)
@@ -394,10 +395,10 @@ extension _CanvasExtDock on _ChatCanvasViewState {
     // Không bọc thêm Align ở đây vì _DockSizeMeasurer bên ngoài cần đo đúng chiều cao thực tế của đảo nổi.
     return Padding(
       padding: EdgeInsets.fromLTRB(
-        isMobile ? 10 : 16,
+        isMobile ? 8 : 16,
         0,
-        isMobile ? 10 : 16,
-        isMobile ? 10 : 14,
+        isMobile ? 8 : 16,
+        isMobile ? (keyboardOpen ? 6 : math.max(8.0, bottomSafe)) : 14,
       ),
       child: SizedBox(
         width: double.infinity,

@@ -5,11 +5,11 @@ import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/chat/domain/outgoing_message.dart';
 
-/// Bong bóng tin nhắn tạm (chỉ hiện khi đang gửi hoặc lỗi xác định).
+/// Bong bóng tin nhắn tạm (hiện khi đang gửi, đã gửi chờ event luồng tin mới, hoặc lỗi xác định).
 ///
-/// Khi máy chủ xác nhận `accepted` (kể cả `steer` và `followUp`), widget này bị gỡ ngay khỏi danh
-/// sách chat thay vì chuyển sang trạng thái "Đã gửi". Trạng thái `pending`/`unknown` dùng
-/// [OutgoingStatusBanner] ở thanh trạng thái ngoài danh sách chat.
+/// Khi máy chủ xác nhận `accepted`, bong bóng vẫn được giữ bên phía người dùng ở trạng thái `sent`
+/// cho tới khi nhận bất kỳ event nào cập nhật luồng tin mới (`conversation:update`/`conversation:stream`).
+/// Trạng thái `pending`/`unknown` dùng [OutgoingStatusBanner] ở thanh trạng thái ngoài danh sách chat.
 class OutgoingMessageBubble extends StatelessWidget {
   const OutgoingMessageBubble({
     super.key,
@@ -30,6 +30,12 @@ class OutgoingMessageBubble extends StatelessWidget {
     final scheme = context.scheme;
     final failed = message.status == OutgoingStatus.failed;
     final sending = message.status == OutgoingStatus.sending;
+    final sent = message.status == OutgoingStatus.sent;
+    final sentLabel = switch (message.delivery) {
+      'steer' => 'Đã chèn vào lượt đang chạy',
+      'followUp' => 'Đã xếp hàng chờ lượt xong',
+      _ => 'Đã gửi',
+    };
     final reduceMotion = reduceMotionOf(context);
     final text = message.text.isNotEmpty
         ? message.text
@@ -136,6 +142,25 @@ class OutgoingMessageBubble extends StatelessWidget {
                       const SizedBox(width: 8),
                       Text(
                         'Đang gửi…',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  )
+                : sent
+                ? _StatusRow(
+                    key: const ValueKey('sent'),
+                    children: [
+                      Icon(
+                        Icons.check_rounded,
+                        size: 13,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        sentLabel,
                         style: TextStyle(
                           fontSize: 12,
                           color: scheme.onSurfaceVariant,

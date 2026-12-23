@@ -8,7 +8,7 @@ chuẩn.
 | :--- | :--- |
 | `fake_claude.py` | CLI `claude` giả (stream-json hai chiều, tiến trình sống nhiều lượt, ghi transcript) |
 | `harness.py` | Lớp `IsolatedServer`: dựng/dừng/kill/restart server cô lập, REST helper, helper kế hoạch PM |
-| `scenarios.py` | 26 kịch bản live (a-z), mỗi ca một server cô lập riêng |
+| `scenarios.py` | 29 kịch bản live (a-z, aa-ac), mỗi ca một server cô lập riêng |
 | `run_all.py` | Chạy các kịch bản, ghi kết quả, đối chiếu server gốc |
 | `README.md` | Tài liệu này |
 
@@ -22,8 +22,8 @@ make test-pm-isolated     # build-pm-test-server rồi python3 -I server/scripts
 
 Chạy riêng: `python3 -I server/scripts/pm_isolated/run_all.py --list`, `--only a,slots,3` (chữ cái, tên hoặc số nhóm),
 `--timeout N`. Trạng thái mỗi ca: `PASS`, `FAIL`, `KNOWN_GAP` (thiếu sót đã biết, chưa sửa), `KNOWN_BUG` (lỗi thật đã
-tái hiện). Lần chạy 2026-12-23: `PASS=25 FAIL=0 KNOWN_GAP=1 KNOWN_BUG=0` (ca `z` pm_ratelimit là KNOWN_GAP); `make test-pm`
-90 passed. Ghi chú đầy đủ và giới hạn: mục 8.23 của `AGENTS.md`. Lưu ý: test Rust ghi vào DB thật của server (dọn dữ
+tái hiện). Lần chạy 2026-12-23 (29 ca): `PASS=27 FAIL=0 KNOWN_GAP=2 KNOWN_BUG=0` (`z` pm_ratelimit và `ac` coordinator_errors là
+KNOWN_GAP; `ab` coordinator_switch PASS sau khi sửa lỗi đổi điều phối viên lúc PM cũ đang bận); `cargo test` 972 passed. Ghi chú đầy đủ và giới hạn: mục 8.23 của `AGENTS.md`. Lưu ý: test Rust ghi vào DB thật của server (dọn dữ
 liệu nhưng bộ đếm `seq` của `pm_events` nhảy), kịch bản live thì không.
 
 ## Chạy nhanh (smoke)
@@ -95,6 +95,14 @@ Có thể đặt nhiều đánh dấu một lượt, ví dụ `[[FAKE sleep=2]] 
 | `[[FAKE files=a,b]]` | ghi file thật vào cwd (đường dẫn tương đối; tuyệt đối hoặc `..` bị bỏ qua); `filesChanged` có các file đã ghi |
 | `[[FAKE pm]]` | conversation PM. Nhận phong bì `<muop-pm-event ... toSeq="M">` → ghi 1 dòng JSON vào `$PM_INBOX` (`ts, conversationId, fromSeq, toSeq, kinds, acked`) rồi `GET /api/delegation/events?parentId=<sid>&afterSeq=M&timeoutSecs=1` để ack |
 | `[[FAKE pm noack]]` | như trên nhưng KHÔNG ack (mô phỏng PM chết giữa chừng); cờ nhớ theo session cho tới khi có `[[FAKE pm]]` mới |
+| `[[FAKE pm slowwake=SECS]]` | lượt đánh thức (phong bì) ack xong rồi GIỮ lượt SECS giây, `interrupt` kết thúc ngay (log `turn_end` `outcome=interrupted`, `envelope=true`): mô phỏng điều phối viên đang bận khi đổi điều phối viên. Cờ nhớ theo session |
+
+Lượt chuyển giao điều phối viên (prompt có khối `<muop-pm-coordinator-takeover ...>`, nhóm 5): fake đọc
+`parentConversationId` (dòng "Định danh BẮT BUỘC"), `planId`, `afterSeq`, danh sách task, gọi
+`GET /api/delegation/events?parentId=<parent>&afterSeq=<mốc ack>` rồi lần nữa với `afterSeq=nextSeq` (ack sự kiện vừa
+nhận, như model chạy vòng `pm_next_event`), và ghi vào `$PM_INBOX` một bản ghi có khóa `"takeover": true` (`parent`,
+`planId`, `from`, `to`, `afterSeq`, `taskIds`, `unackedListed`, `kinds`, `seqs`, `model`). Các ca dùng `wake_envelopes`
+(bản ghi không có `takeover`) và `takeovers` (bản ghi có `takeover`) để tách hai loại.
 
 Không có đánh dấu: trả `FAKE-REPLY`; nếu prompt có chỉ dẫn `<muop-report>` (prompt worker) thì kèm báo cáo
 `done`. Transcript được ghi TRƯỚC khi phát `assistant`/`result`, nên server bị kill giữa lượt thì transcript vẫn
@@ -128,7 +136,9 @@ Server hỏi `claude auth status --json` qua `MUOP_CLAUDE_BIN`. `fake_claude.py`
 `{"loggedIn": true, "email": "fake@example.invalid", ...}` — không có `~/.claude/.credentials.json`, không sao
 chép credential nào. Model dùng id dạng `claude-cli:fake-pm`, `claude-cli:fake-worker`; server không kiểm tra id
 với danh sách model thật khi nhận lượt chat hay khi lưu cài đặt điều phối, và `claude --help` giả không có
-`--effort` nên không có hậu tố mức.
+`--effort` nên không có hậu tố mức. Ngoại lệ: `POST /api/delegation/coordinator/switch` CHỈ nhận model nằm trong danh sách
+model (`scanner::default_models`); server cô lập không có model Claude thật nên các ca nhóm 5 ghi khóa
+`claude_model_ids` vào `app_settings` của DB thử (`seed_models` trong `scenarios.py`).
 
 ## Các bảo vệ an toàn
 

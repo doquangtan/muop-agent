@@ -148,7 +148,7 @@ void main() {
       );
       expect(
         field.decoration?.hintText,
-        'Tiếp tục với model trên MacBook-Pro...',
+        'Tiếp tục trên MacBook-Pro...',
       );
     },
   );

@@ -81,6 +81,7 @@ class ConversationSyncState {
     this.resetReason,
     this.renderVersion = 0,
     this.selectionSeq = 0,
+    this.messageFlowEventSeq = 0,
   });
 
   final ConversationSyncPhase phase;
@@ -130,6 +131,10 @@ class ConversationSyncState {
 
   /// Số thứ tự của lựa chọn hiện tại (tăng mỗi lần đổi hội thoại hoặc mở chat mới, kể cả A → B → A).
   final int selectionSeq;
+
+  /// Tăng đơn điệu mỗi khi nhận bất kỳ event nào cập nhật luồng tin mới (`conversation:update` /
+  /// `conversation:stream` hoặc bản bridge). Không tăng khi tải trang lịch sử cũ.
+  final int messageFlowEventSeq;
 
   /// Đang theo dõi một hội thoại có ID (không phải chat trắng và chưa đóng vĩnh viễn).
   bool get isWatching =>
@@ -215,6 +220,8 @@ class ConversationSyncController extends ChangeNotifier {
     this._streamFlushInterval = const Duration(milliseconds: 100),
     this._maxBufferedUpdates = 128,
     this._maxSyncRecoveryAttempts = 3,
+    this._startingWatchRetryDelay = const Duration(milliseconds: 500),
+    this._maxStartingWatchRetries = 40,
     this._viewIdGenerator,
     bool? initialSocketLive,
   }) : assert(
@@ -250,6 +257,8 @@ class ConversationSyncController extends ChangeNotifier {
   final Duration _streamFlushInterval;
   final int _maxBufferedUpdates;
   final int _maxSyncRecoveryAttempts;
+  final Duration _startingWatchRetryDelay;
+  final int _maxStartingWatchRetries;
   final String Function()? _viewIdGenerator;
 
   late final StreamSubscription<dynamic> _updateSub;
@@ -271,6 +280,7 @@ class ConversationSyncController extends ChangeNotifier {
   int _syncAttemptSeq = 0;
   int _viewIdCounter = 0;
   int _renderVersion = 0;
+  int _messageFlowEventSeq = 0;
 
   ConversationSyncPhase _phase = ConversationSyncPhase.blank;
   String? _requestedConversationId;
@@ -731,7 +741,9 @@ class ConversationSyncController extends ChangeNotifier {
 
       final activeViewId = _viewId!;
       final currentCursor = _cursor;
-      final watchAck = await _requestWatch(
+      final watchAck = await _watchUntilStarted(
+        seq: seq,
+        attemptSeq: attemptSeq,
         conversationId: requestedId,
         viewId: activeViewId,
         cursor: currentCursor,
@@ -1170,6 +1182,7 @@ class ConversationSyncController extends ChangeNotifier {
     if (_rootId != null && event.rootId != _rootId) return;
 
     _activeStream = event.stream;
+    _messageFlowEventSeq++;
     _bumpRenderVersion();
     _publishState();
   }
@@ -1192,6 +1205,7 @@ class ConversationSyncController extends ChangeNotifier {
         _recordEndedTurn(turnId);
       }
       _activeStream = incoming;
+      _messageFlowEventSeq++;
       _bumpRenderVersion();
     }
   }
@@ -1270,6 +1284,7 @@ class ConversationSyncController extends ChangeNotifier {
     if (event.toCursor.isNotEmpty) {
       _setCursor(event.toCursor);
     }
+    _messageFlowEventSeq++;
     _bumpRenderVersion();
   }
 
@@ -1333,6 +1348,38 @@ class ConversationSyncController extends ChangeNotifier {
         _endedTurnIds.remove(oldest);
       }
     }
+  }
+
+  /// Hội thoại vừa tạo: lượt đang chạy nhưng transcript chưa ghi xuống đĩa, server trả `pending`.
+  /// Thử lại theo khoảng ngắn và có giới hạn, phase giữ `loading`. Hết lượt thì trả ack `pending`
+  /// để `_runSyncLoop` báo lỗi kèm nút "Thử lại" (không đóng hội thoại như `not_found`).
+  Future<ConversationWatchAck?> _watchUntilStarted({
+    required int seq,
+    required int attemptSeq,
+    required String conversationId,
+    required String viewId,
+    String? cursor,
+  }) async {
+    var ack = await _requestWatch(
+      conversationId: conversationId,
+      viewId: viewId,
+      cursor: cursor,
+    );
+    var retries = 0;
+    while (ack != null &&
+        !ack.ok &&
+        ack.errorCode == 'pending' &&
+        retries < _maxStartingWatchRetries) {
+      retries++;
+      await Future<void>.delayed(_startingWatchRetryDelay);
+      if (_isStale(seq, attemptSeq)) return ack;
+      ack = await _requestWatch(
+        conversationId: conversationId,
+        viewId: viewId,
+        cursor: cursor,
+      );
+    }
+    return ack;
   }
 
   Future<ConversationWatchAck?> _requestWatch({
@@ -1434,6 +1481,7 @@ class ConversationSyncController extends ChangeNotifier {
       resetReason: _resetReason,
       renderVersion: _renderVersion,
       selectionSeq: _selectionSeq,
+      messageFlowEventSeq: _messageFlowEventSeq,
     );
     if (!_stateController.isClosed) {
       _stateController.add(_state);
@@ -1650,6 +1698,7 @@ class BridgePeerWatchController extends ChangeNotifier {
   int _selectionSeq = 0;
   int _syncAttemptSeq = 0;
   int _renderVersion = 0;
+  int _messageFlowEventSeq = 0;
 
   ConversationSyncPhase _phase = ConversationSyncPhase.blank;
   String? _conversationId;
@@ -2455,6 +2504,7 @@ class BridgePeerWatchController extends ChangeNotifier {
     if (event == null || !_matchesPeerId(event.rootId)) return;
 
     _activeStream = event.stream;
+    _messageFlowEventSeq++;
     _bumpRenderVersion();
     _publishState();
   }
@@ -2477,6 +2527,7 @@ class BridgePeerWatchController extends ChangeNotifier {
         _recordEndedTurn(turnId);
       }
       _activeStream = incoming;
+      _messageFlowEventSeq++;
       _bumpRenderVersion();
     }
   }
@@ -2561,6 +2612,7 @@ class BridgePeerWatchController extends ChangeNotifier {
     if (event.toCursor.isNotEmpty) {
       _setCursor(event.toCursor);
     }
+    _messageFlowEventSeq++;
     _bumpRenderVersion();
   }
 
@@ -2668,6 +2720,7 @@ class BridgePeerWatchController extends ChangeNotifier {
       resetReason: _resetReason,
       renderVersion: _renderVersion,
       selectionSeq: _selectionSeq,
+      messageFlowEventSeq: _messageFlowEventSeq,
     );
     if (!_stateController.isClosed) {
       _stateController.add(_state);

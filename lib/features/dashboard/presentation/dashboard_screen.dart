@@ -210,6 +210,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
   final Map<String, ChatTurnStreamState> _peerActiveStreams = {};
   ConversationSyncPhase? _lastObservedPeerSyncPhase;
   String? _lastObservedPeerConvId;
+  int _lastObservedPeerEventSeq = 0;
 
   /// Mức suy nghĩ (effort) do CLI của server hỗ trợ; rỗng cho tới khi có meta
   List<String> _effortLevels = const [];
@@ -241,16 +242,17 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
   /// Các tin đầu của phiên chat mới đang chờ ID hoặc tra cứu trạng thái, khóa theo `draftId`.
   final Map<String, PendingNewConversation> _pendingNewByDraft = {};
 
-  /// Trạng thái bong bóng gửi tạm (`sending` / `failed`), bản ghi đối soát (`pending` / `unknown`),
+  /// Trạng thái bong bóng gửi tạm (`sending` / `sent` / `failed`), bản ghi đối soát (`pending` / `unknown`),
   /// và khóa chống gửi lặp độc lập theo `clientMessageId`.
   OutgoingDispatchState _outgoingState = const OutgoingDispatchState();
 
   /// Các `clientMessageId` đang gọi `GET /api/chat/message-status` để chặn gọi trùng.
   final Set<String> _checkingStatusIds = {};
 
-  /// Theo dõi chuyển pha của [_syncController] để đối soát tương tác/git khi vừa vào trạng thái synced.
+  /// Theo dõi chuyển pha và event luồng tin mới của [_syncController].
   ConversationSyncPhase? _lastObservedSyncPhase;
   String? _lastObservedSyncRootId;
+  int _lastObservedSyncEventSeq = 0;
 
   /// Rail hội thoại được ghim (mở rộng hẳn) trên desktop; mặc định hiện sidebar
   bool _showDesktopSidebar = true;
@@ -709,8 +711,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     final sync = _syncController.state;
     final prevPhase = _lastObservedSyncPhase;
     final prevRoot = _lastObservedSyncRootId;
+    final hasNewFlowEvent =
+        sync.messageFlowEventSeq != _lastObservedSyncEventSeq;
     _lastObservedSyncPhase = sync.phase;
     _lastObservedSyncRootId = sync.rootId;
+    _lastObservedSyncEventSeq = sync.messageFlowEventSeq;
 
     var persistedPendingChanged = false;
     var nextOutgoing = _outgoingState;
@@ -733,6 +738,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
         }
         persistedPendingChanged = true;
       }
+    }
+    if (hasNewFlowEvent && sync.rootId != null && sync.rootId!.isNotEmpty) {
+      final reqId = sync.requestedConversationId?.trim() ?? '';
+      nextOutgoing = clearSentOutgoingForRoom(
+        nextOutgoing,
+        sync.rootId!,
+        extraTargetKeys: {if (reqId.isNotEmpty) reqId},
+      );
     }
 
     final enteredSynced =
@@ -786,8 +799,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     final prevPhase = _lastObservedPeerSyncPhase;
     final prevConvId = _lastObservedPeerConvId;
     final peerCid = peerSync.rootId ?? peerSync.requestedConversationId;
+    final hasNewFlowEvent =
+        peerSync.messageFlowEventSeq != _lastObservedPeerEventSeq;
     _lastObservedPeerSyncPhase = peerSync.phase;
     _lastObservedPeerConvId = peerCid;
+    _lastObservedPeerEventSeq = peerSync.messageFlowEventSeq;
 
     var persistedPendingChanged = false;
     var nextOutgoing = _outgoingState;
@@ -810,6 +826,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
         }
         persistedPendingChanged = true;
       }
+    }
+    if (hasNewFlowEvent && peerCid != null && peerCid.isNotEmpty) {
+      final reqId = peerSync.requestedConversationId?.trim() ?? '';
+      nextOutgoing = clearSentOutgoingForRoom(
+        nextOutgoing,
+        peerCid,
+        extraTargetKeys: {if (reqId.isNotEmpty) reqId},
+      );
     }
 
     final enteredSynced =
@@ -2253,8 +2277,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
   /// Hợp nhất kết quả từ `POST /api/chat/send`, `POST /api/chat/handoff`, bridge, retry và
   /// `GET /api/chat/message-status` theo đúng `clientMessageId`.
   ///
-  /// - `accepted`: gỡ widget tạm NGAY lập tức (không giữ "Đã gửi", không chờ socket), mở room mới
-  ///   nếu là tin đầu và người dùng chưa chuyển màn.
+  /// - `accepted`: giữ widget tạm bên phía user ở trạng thái `sent` cho tới khi nhận bất kỳ
+  ///   event nào cập nhật luồng tin mới; mở room mới nếu là tin đầu và người dùng chưa chuyển màn.
   /// - `failed`: chỉ giữ widget lỗi kèm nội dung/ảnh và nút "Thử lại" dùng lại cùng `clientMessageId`.
   /// - `pending` / `unknown`: gỡ widget tạm khỏi danh sách chat, hiện trạng thái đối soát ngoài danh sách.
   void _applySendOrStatusResult(
@@ -4608,6 +4632,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
         ? context.status.success
         : context.status.warning;
 
+    final iconBtnSize = isMobile ? 38.0 : 42.0;
     Widget glassIconBtn({
       required IconData icon,
       required String tooltip,
@@ -4617,17 +4642,17 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
       return Tooltip(
         message: tooltip,
         child: LiquidGlassPill(
-          cornerRadius: 21,
+          cornerRadius: iconBtnSize / 2,
           shadowBlur: 10,
           child: InkWell(
-            borderRadius: BorderRadius.circular(21),
+            borderRadius: BorderRadius.circular(iconBtnSize / 2),
             onTap: onTap,
             child: SizedBox(
-              width: 42,
-              height: 42,
+              width: iconBtnSize,
+              height: iconBtnSize,
               child: Icon(
                 icon,
-                size: 20,
+                size: isMobile ? 19 : 20,
                 color: iconColor ?? colorScheme.onSurface,
               ),
             ),
@@ -4637,28 +4662,28 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     }
 
     final centerPill = LiquidGlassPill(
-      cornerRadius: 23,
+      cornerRadius: isMobile ? 20 : 23,
       shadowBlur: 10,
       child: InkWell(
-        borderRadius: BorderRadius.circular(23),
+        borderRadius: BorderRadius.circular(isMobile ? 20 : 23),
         onTap: _openSettings,
         child: SizedBox(
           width: double.infinity,
-          height: 44,
+          height: isMobile ? 40 : 44,
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10),
+            padding: EdgeInsets.symmetric(horizontal: isMobile ? 8 : 10),
             child: Row(
               children: [
                 ClipRRect(
-                  borderRadius: BorderRadius.circular(14),
+                  borderRadius: BorderRadius.circular(isMobile ? 12 : 14),
                   child: Image.asset(
                     'assets/images/logo.png',
-                    width: 28,
-                    height: 28,
+                    width: isMobile ? 24 : 28,
+                    height: isMobile ? 24 : 28,
                     fit: BoxFit.cover,
                   ),
                 ),
-                const SizedBox(width: 9),
+                SizedBox(width: isMobile ? 7 : 9),
                 Expanded(
                   child: Column(
                     mainAxisAlignment: MainAxisAlignment.center,
@@ -4727,9 +4752,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
 
     return Padding(
       padding: EdgeInsets.fromLTRB(
-        isMobile ? 10 : 16,
-        topInset + (isMobile ? 6 : 10),
-        isMobile ? 10 : 16,
+        isMobile ? 8 : 16,
+        topInset + (isMobile ? 4 : 10),
+        isMobile ? 8 : 16,
         0,
       ),
       child: Column(

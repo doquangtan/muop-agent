@@ -159,6 +159,10 @@ fn chain_is_running<'a>(
 }
 
 fn can_send(state: &AppState, parent: &str) -> bool {
+    // Đang đổi điều phối viên: lô sự kiện chờ để điều phối viên mới nhận qua prompt chuyển giao / pm_next_event
+    if super::coordinator::is_switching(&thread::root_of(parent)) {
+        return false;
+    }
     let grace = knobs::get().waiter_grace;
     if !grace.is_zero() && events::waiter_seen_within(parent, grace) {
         return false;
@@ -525,6 +529,26 @@ mod tests {
             .ends_with('…'));
         assert!(decoded[0].payload["report"].get("summary").is_none());
         assert_eq!(decoded[2].payload, batch[2].payload);
+    }
+
+    #[test]
+    fn wake_envelope_carries_the_plan_parent_and_coordinator_change_never_wakes() {
+        // Mỗi sự kiện mang đúng parentConversationId của kế hoạch (điều phối viên thành viên chuỗi đọc từ đây)
+        let mut batch = [event(4, "task_completed")];
+        batch[0].parent_conversation_id = "plan-parent".into();
+        let envelope = render_batch(&mut batch).unwrap();
+        assert!(envelope.contains("\"parentConversationId\":\"plan-parent\""));
+        assert!(envelope.contains("afterSeq=4"));
+
+        // coordinator_changed không thuộc loại đánh thức
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE pm_events (seq INTEGER, parent_conversation_id TEXT, kind TEXT);
+             CREATE TABLE pm_event_cursor (parent_conversation_id TEXT, acked_seq INTEGER);
+             INSERT INTO pm_events VALUES (1, 'p', 'coordinator_changed');",
+        )
+        .unwrap();
+        assert!(read_pending_parents(&db).unwrap().is_empty());
     }
 
     #[test]

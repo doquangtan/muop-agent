@@ -1930,6 +1930,9 @@ pub struct PmModeStatusDto {
     pub remaining_subagents: u32,
     pub running_subagents: u32,
     pub max_concurrent_total: u32,
+    /// Khóa khung chat khi kế hoạch PM của chuỗi đang chạy (`null` nếu không khóa)
+    #[serde(default)]
+    pub lock: Option<crate::delegation::lock::PmLock>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

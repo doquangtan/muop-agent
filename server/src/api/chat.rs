@@ -102,7 +102,9 @@ pub async fn handle_chat_send(
 
 /// Mã lỗi ổn định cho các lỗi của khử trùng (client không nên so chữ tiếng Việt)
 fn send_error_code(error: &str) -> &'static str {
-    if error == ERR_CLIENT_ID_CONFLICT {
+    if crate::delegation::lock::is_lock_error(error) {
+        crate::delegation::lock::LOCK_ERROR_CODE
+    } else if error == ERR_CLIENT_ID_CONFLICT {
         "clientMessageConflict"
     } else if error == ERR_CLAIM_UNAVAILABLE {
         "idempotencyUnavailable"
@@ -134,7 +136,10 @@ fn status_of(
 ) -> &'static str {
     // Lỗi của chính lần gọi này (trùng mã khác nội dung, không ghi được khóa) không phải trạng thái của lượt
     // đã lưu: lần gọi này chắc chắn không chạy gì
-    if matches!(code, "clientMessageConflict" | "idempotencyUnavailable") {
+    if matches!(
+        code,
+        "clientMessageConflict" | "idempotencyUnavailable" | "pmLocked"
+    ) {
         return CLIENT_MSG_FAILED_STATUS;
     }
     match row {
@@ -171,8 +176,11 @@ fn status_json(view: &StatusView<'_>, status: &str, extra: Value) -> Value {
         "error": view.error,
         "errorCode": code,
         // Chỉ `failed` chắc chắn chưa chạy gì; xung đột nội dung phải dùng mã mới chứ không gửi lại
-        "retryable": status == "failed" && code != "clientMessageConflict",
+        "retryable": status == "failed" && !matches!(code, "clientMessageConflict" | "pmLocked"),
     });
+    if code == crate::delegation::lock::LOCK_ERROR_CODE {
+        value["pmLocked"] = Value::Bool(true);
+    }
     if let (Value::Object(map), Value::Object(more)) = (&mut value, extra) {
         map.extend(more);
     }
@@ -990,5 +998,31 @@ mod send_status_tests {
         assert_eq!(v["messages"][0]["promptDigest"], "abc");
         assert_eq!(v["messages"][0]["status"], "accepted");
         assert_eq!(v["messages"][0]["inThisProcess"], true);
+    }
+
+    #[test]
+    fn pm_lock_error_is_flagged_and_not_retryable() {
+        let res = ChatSendResponse {
+            ok: false,
+            conversation_id: String::new(),
+            project_path: String::new(),
+            error: "Kế hoạch PM đang chạy (Hoàn thành 1/2). Khung chat bị khóa.".into(),
+            source: String::new(),
+            delivery: String::new(),
+        };
+        let v = send_result_value("pm-lock-test-id", &res);
+        assert_eq!(v["pmLocked"], true);
+        assert_eq!(v["errorCode"], "pmLocked");
+        assert_eq!(v["status"], "failed");
+        assert_eq!(v["retryable"], false);
+        let plain = send_result_value(
+            "pm-lock-test-id",
+            &ChatSendResponse {
+                error: "Lỗi khác".into(),
+                ..res
+            },
+        );
+        assert!(plain.get("pmLocked").is_none());
+        assert_eq!(plain["retryable"], true);
     }
 }

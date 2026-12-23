@@ -45,7 +45,7 @@ abstract class BridgeRepository {
     required String id,
   });
 
-  /// Quota của máy phụ (`agy` hoặc `claude`). Null khi không kết nối được máy phụ.
+  /// Quota của máy phụ (`agy`, `claude` hoặc `codex`). Null khi không kết nối được máy phụ.
   Future<QuotaReport?> fetchPeerQuota(
     String address, {
     required String provider,

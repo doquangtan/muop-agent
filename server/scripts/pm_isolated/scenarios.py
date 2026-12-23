@@ -5,7 +5,8 @@ Mỗi kịch bản là một hàm `s_<chữ cái>(ctx)`: dựng server sạch ri
 in PASS/FAIL từng kiểm tra. Không chạy trực tiếp: dùng `run_all.py`. Chỉ dùng thư viện chuẩn Python 3.
 
 Nhóm 1 (a-c) luồng thường, nhóm 2 (d-j) lỗi do model quyết, nhóm 3 (k-q) NGƯNG NGANG (kill -9, SIGTERM, restart),
-nhóm 4 (r-z) ngưng ngang khác (crash worker, dừng/hủy/xóa, đường đánh thức, idle polling).
+nhóm 4 (r-z) ngưng ngang khác (crash worker, dừng/hủy/xóa, đường đánh thức, idle polling),
+nhóm 5 (aa-ac) khóa chat khi plan chạy và đổi điều phối viên (`delegation/lock.rs`, `delegation/coordinator.rs`).
 
 Quy ước kiểm tra: `ctx.check` (PASS/FAIL), `ctx.known(...)` (KNOWN_BUG khi một lỗi THẬT của server đã được xác
 nhận bằng chạy thật: kịch bản được giữ nguyên, lỗi ghi rõ ở mô tả), `ctx.info` ghi kết quả quan sát thật.
@@ -962,7 +963,10 @@ def s_w(ctx):
 
 
 def s_x(ctx):
-    """A7. Quan sát client_id thực của cả lần gửi thất bại và lần thử lại."""
+    """A7. Quan sát client_id thực của cả lần gửi thất bại và lần thử lại.
+
+    Từ commit giao thức đồng bộ (5d33dbf) lượt gửi lỗi KHÔNG xóa dòng `chat_client_messages` nữa: dòng được giữ ở
+    `failed` rồi `claim` lại (`pending`) khi thử lại cùng mã, nên quan sát chuyển trạng thái thay vì xóa/chèn."""
     srv = ctx.server(pm_flag="failfirst", pm_env={"MUOP_PM_WAKE_RETRY_SECS": "2"})
     pm = srv.pm_conversation
     first = ctx.until(lambda: next((r for r in srv.fake_log_records()
@@ -975,8 +979,9 @@ def s_x(ctx):
             CREATE TABLE wake_attempts(action TEXT, id TEXT);
             CREATE TRIGGER observe_claim AFTER INSERT ON chat_client_messages
             BEGIN INSERT INTO wake_attempts VALUES ('claim', NEW.client_id); END;
-            CREATE TRIGGER observe_release AFTER DELETE ON chat_client_messages
-            BEGIN INSERT INTO wake_attempts VALUES ('release', OLD.client_id); END;
+            CREATE TRIGGER observe_status AFTER UPDATE OF status ON chat_client_messages
+            WHEN OLD.status <> NEW.status
+            BEGIN INSERT INTO wake_attempts VALUES (NEW.status, NEW.client_id); END;
         """)
 
         def attempts():
@@ -992,14 +997,15 @@ def s_x(ctx):
             last = batch[-1]["seq"]
             mid = f"pm-event:{pm}:{last}"
             ctx.until(lambda: len(attempts()) >= 2, 6, "gửi lỗi và trả mã lô", interval=0.05)
-            ctx.need("claim rồi release", attempts() == [("claim", mid), ("release", mid)], attempts())
+            ctx.need("claim rồi failed", attempts() == [("claim", mid), ("failed", mid)], attempts())
             ctx.need("chưa giao, chưa ack", not pm_envelopes(srv) and cursor(srv) == 0, cursor(srv))
         finally:
             os.chmod(srv.claude_bin, 0o755)
         ctx.until(lambda: pm_envelopes(srv) and cursor(srv) == last, 10, "giao lại và ack")
         time.sleep(0.6)
-        ctx.check("thử lại đúng client_message_id", attempts() ==
-                  [("claim", mid), ("release", mid), ("claim", mid)], attempts())
+        ctx.check("thử lại đúng client_message_id (failed -> pending -> accepted trên cùng một dòng)",
+                  attempts()[:3] == [("claim", mid), ("failed", mid), ("pending", mid)]
+                  and attempts()[-1] == ("accepted", mid) and {i for _, i in attempts()} == {mid}, attempts())
         inbox = pm_envelopes(srv)
         ctx.check("CLI chỉ nhận một lần và server tự ack đúng lô",
                   len(inbox) == 1 and not inbox[0]["acked"] and inbox[0]["seqs"] == [e["seq"] for e in batch]
@@ -1057,6 +1063,248 @@ def s_z(ctx):
              "Server ack khi gửi thành công. PM lỗi 429 không xử lý được lô, hết hạn thành unresolved.")
 
 
+
+# ================================================================ NHÓM 5: khóa chat và đổi điều phối viên
+
+PM2 = "claude-cli:fake-pm2"
+PM3 = "claude-cli:fake-pm3"
+
+
+def seed_models(srv, models=("claude-cli:fake-pm", PM2, PM3)):
+    """Server cô lập không có model Claude thật; `coordinator/switch` chỉ nhận model nằm trong danh sách model.
+    Ghi danh sách vào app_settings của DB thử (khóa `claude_model_ids`, giống lúc đăng nhập thật lưu)."""
+    path = db_path(srv)
+    with closing(sqlite3.connect(path, timeout=10)) as db:
+        db.execute("INSERT OR REPLACE INTO app_settings(key, value, updated_at) VALUES (?, ?, ?)",
+                   ("claude_model_ids", json.dumps(list(models)), "2026-12-23T00:00:00Z"))
+        db.commit()
+    st, meta = srv.get("/api/meta")
+    return st == 200
+
+
+def user_send(srv, prompt, cid=None, mid=None, model="claude-cli:fake-pm"):
+    body = {"prompt": prompt, "projectPath": srv.project, "conversationId": cid or srv.pm_conversation,
+            "agentName": "", "model": model, "images": []}
+    if mid:
+        body["clientMessageId"] = mid
+    return srv.post("/api/chat/send", body)
+
+
+def lock_of(srv):
+    return srv.get(f"/api/delegation/pm-mode?conversationId={srv.pm_conversation}")[1].get("status", {}).get("lock")
+
+
+def takeovers(srv):
+    return [r for r in srv.pm_inbox_records() if r.get("takeover")]
+
+
+def wake_envelopes(srv):
+    return [r for r in srv.pm_inbox_records() if not r.get("takeover")]
+
+
+def fake_turns(srv, sid=None):
+    return [r for r in srv.fake_log_records() if r.get("event") == "turn" and (sid is None or r.get("sid") == sid)]
+
+
+def s_aa(ctx):
+    """Khóa chat: pending_approval không khóa; executing/verifying khóa (pmLocked); lượt pm-event vẫn giao; xong thì gửi được."""
+    srv = ctx.server(pm_env={"MUOP_PM_WAKE_DEBOUNCE_MS": "200"})
+    pm = srv.pm_conversation
+    pid = new_plan(srv, [T(srv, "T1", fk("sleep=8", "ok"))], approve=False)
+    ctx.check("plan pending_approval", plan_of(srv, pid).get("status") == "pending_approval")
+    ctx.check("pending_approval: GET pm-mode không có lock", lock_of(srv) is None, lock_of(srv))
+    st, res = user_send(srv, "tin khi chưa duyệt [[FAKE ok]]", mid="aa-pending")
+    ctx.check("pending_approval: tin người dùng gửi được (200, ok, không pmLocked)",
+              st == 200 and res.get("ok") is True and not res.get("pmLocked"), (st, res))
+    srv.wait_turn_done(pm, timeout=30)
+
+    srv.approve(pid)
+    ctx.until(lambda: plan_of(srv, pid).get("status") == "executing", 10, "plan executing")
+    lock = ctx.until(lambda: lock_of(srv), 10, "lock xuất hiện trong GET pm-mode")
+    ctx.check("lock mô tả plan đang chạy",
+              lock.get("planId") == pid and lock.get("status") == "executing" and lock.get("total") == 1
+              and lock.get("completed") == 0, lock)
+    before = len(fake_turns(srv, pm))
+    st, res = user_send(srv, "TIN-BI-KHOA [[FAKE ok]]", mid="aa-locked")
+    ctx.check("executing: HTTP 400, ok=false, pmLocked=true, errorCode=pmLocked",
+              st == 400 and res.get("ok") is False and res.get("pmLocked") is True and res.get("errorCode") == "pmLocked", (st, res))
+    ctx.check("lỗi tiếng Việt, status=failed, retryable=false",
+              str(res.get("error", "")).startswith("Kế hoạch PM đang chạy") and res.get("status") == "failed"
+              and res.get("retryable") is False, res)
+    ms = srv.get("/api/chat/message-status?clientMessageId=aa-locked")
+    ctx.info("message-status của tin bị khóa", ms)
+    time.sleep(1)
+    ctx.check("tin bị khóa không tạo lượt provider nào",
+              not any("TIN-BI-KHOA" in (r.get("prompt") or "") for r in srv.fake_log_records())
+              and not [r for r in fake_turns(srv, pm)[before:] if "TIN-BI-KHOA" in (r.get("prompt") or "")])
+
+    # lượt pm-event (đánh thức) không bị khóa: phong bì plan_approved phải đến khi plan còn executing
+    inbox = ctx.until(lambda: wake_envelopes(srv), 20, "phong bì đánh thức được giao khi chat đang bị khóa")
+    ctx.check("phong bì giao trong lúc khóa mang plan_approved", any("plan_approved" in r["kinds"] for r in inbox), inbox)
+    ctx.check("lúc giao phong bì plan vẫn executing (T1 còn ngủ)", plan_of(srv, pid).get("status") == "executing")
+
+    run_to_verify(srv, ctx, pid, timeout=60)
+    lock = lock_of(srv)
+    ctx.check("verifying vẫn khóa", bool(lock) and lock.get("status") == "verifying" and lock.get("completed") == 1, lock)
+    st, res = user_send(srv, "TIN-VERIFYING [[FAKE ok]]", mid="aa-verifying")
+    ctx.check("verifying: bị từ chối pmLocked", st == 400 and res.get("pmLocked") is True, (st, res))
+
+    ctx.check("PM pass -> plan đóng", pm_report(srv, pid, "pass")[0] == 200)
+    ctx.until(lambda: plan_of(srv, pid).get("status") == "completed", 20, "plan completed")
+    ctx.check("plan xong: không còn lock", lock_of(srv) is None, lock_of(srv))
+    ctx.until(lambda: not srv.streams().get(pm, {}).get("isRunning"), 30, "PM nhả lượt đánh thức", fatal=False)
+    st, res = user_send(srv, "tin sau khi xong [[FAKE ok]]", mid="aa-after")
+    ctx.check("plan xong: tin người dùng gửi được lại", st == 200 and res.get("ok") is True and not res.get("pmLocked"), (st, res))
+    srv.wait_turn_done(pm, timeout=30)
+    sequential(srv, ctx)
+
+
+def s_ab(ctx):
+    """Đổi điều phối viên khi điều phối viên cũ đang chạy: dừng lượt cũ, prompt chuyển giao, điều phối viên mới đọc đúng nhật ký."""
+    # Debounce dài: sau khi lượt cũ bị dừng, vòng đánh thức không chen vào trước lượt chuyển giao (chạy đua đã quan sát
+    # được với debounce 200 ms, xem mục 8.23 AGENTS.md), nên sự kiện chưa ack chỉ đến điều phối viên mới qua pm_next_event.
+    srv = ctx.server(pm_flag="slowwake=60", pm_env={"MUOP_PM_WAKE_DEBOUNCE_MS": "4000"})
+    pm = srv.pm_conversation
+    ctx.need("seed danh sách model", seed_models(srv))
+    pid = new_plan(srv, [T(srv, "T1", fk("sleep=8", "ok")), T(srv, "T2", fk("sleep=40", "ok"), deps=["T1"])])
+    # PM cũ nhận phong bì plan_approved, ack rồi giữ lượt 60 giây (slowwake)
+    ctx.until(lambda: wake_envelopes(srv), 20, "PM cũ nhận phong bì đầu")
+    ctx.until(lambda: srv.streams().get(pm, {}).get("isRunning"), 10, "PM cũ đang bận (lượt đánh thức giữ lượt)")
+    ctx.until(lambda: n_ev(srv, "task_completed", "T1") == 1 and pstatus(srv, pid, "T2") == "running", 40,
+              "T1 xong, T2 đang chạy trong lúc PM cũ bận")
+    acked = cursor(srv)
+    completed_seq = evs(srv, "task_completed", "T1")[0]["seq"]
+    ctx.need("điều kiện: PM cũ đã ack phong bì đầu nhưng chưa nhận task_completed", 0 < acked < completed_seq, (acked, completed_seq))
+    ctx.need("điều kiện: PM cũ vẫn đang chạy", bool(srv.streams().get(pm, {}).get("isRunning")))
+    starts_before = len([r for r in srv.fake_log_records() if r.get("event") == "start" and r.get("sid") == pm])
+
+    # PM cũ bận mà tin người dùng bị khóa, còn đổi điều phối viên thì không (lượt hệ thống miễn khóa)
+    st, res = user_send(srv, "người dùng chen vào [[FAKE ok]]", mid="ab-user")
+    ctx.check("trước khi đổi: tin người dùng bị khóa", st == 400 and res.get("pmLocked") is True, (st, res))
+
+    body = {"conversationId": pm, "model": PM2, "reason": "PM cũ hết quota", "clientMessageId": "ab-sw-1"}
+    st, res = srv.post("/api/delegation/coordinator/switch", body, timeout=60)
+    ctx.need("switch trả 200 ok", st == 200 and res.get("ok") is True, (st, res))
+    ctx.check("phản hồi: conversationId=root, model mới, stopped=true, duplicate=false, plan đúng",
+              res.get("conversationId") == pm and res.get("model") == PM2 and res.get("stopped") is True
+              and res.get("duplicate") is False and (res.get("plan") or {}).get("planId") == pid, res)
+
+    recs = ctx.until(lambda: takeovers(srv), 20, "điều phối viên mới nhận lượt chuyển giao")
+    rec = recs[0]
+    ctx.check("lượt cũ bị dừng (interrupted) trước lượt chuyển giao", any(
+        r.get("event") == "turn_end" and r.get("outcome") == "interrupted" and r.get("envelope") for r in srv.fake_log_records()))
+    ctx.check("prompt chuyển giao mang planId", rec["planId"] == pid, rec)
+    ctx.check("prompt mang parentConversationId = root", rec["parent"] == pm, rec)
+    ctx.check("prompt liệt kê đủ task T1, T2", set(rec["taskIds"]) >= {"T1", "T2"}, rec["taskIds"])
+    ctx.check("prompt mang mốc ack hiện tại và from/to", rec["afterSeq"] == acked and rec["to"] == PM2
+              and rec["from"].endswith("fake-pm"), (rec["afterSeq"], acked, rec["from"], rec["to"]))
+    ctx.check("prompt đánh dấu task_completed là CHƯA ack", completed_seq in rec["unackedListed"], rec["unackedListed"])
+    ctx.check("pm_next_event của điều phối viên mới (đúng parent, afterSeq=mốc ack) trả 200", rec["status"] == 200, rec)
+    # Sự kiện chưa ack đến điều phối viên mới đúng MỘT lần: qua chính pm_next_event của lượt chuyển giao, hoặc qua
+    # phong bì đánh thức nếu vòng đánh thức giao trước (hai đường chạy đua nhau, kết quả nào cũng hợp lệ).
+    via_takeover = rec["seqs"].count(completed_seq)
+    via_wake = sum(r["seqs"].count(completed_seq) for r in wake_envelopes(srv))
+    ctx.info("task_completed của T1 đến điều phối viên mới qua", f"pm_next_event={via_takeover}, phong bì đánh thức={via_wake}")
+    ctx.check("điều phối viên mới nhận sự kiện chưa ack đúng một lần, không nhận lại sự kiện đã ack",
+              via_takeover + via_wake == 1 and all(seq > acked for seq in rec["seqs"]),
+              (rec["seqs"], [r["seqs"] for r in wake_envelopes(srv)]))
+
+    # model mới có hiệu lực trên tiến trình thật (cùng provider: đổi model dựng lại tiến trình)
+    turns = fake_turns(srv, pm)
+    last = [t for t in turns if t.get("takeover")]
+    ctx.info("model của lượt chuyển giao theo log fake", [t.get("model") for t in last])
+    ctx.known("lượt chuyển giao chạy bằng model mới (fake-pm2) khi điều phối viên cũ đang bận",
+              bool(last) and last[-1].get("model") == "fake-pm2",
+              "LỖI THẬT (server): điều phối viên cũ đang bận, sau khi dừng lượt thì lượt chuyển giao bị chèn (steer) vào "
+              "chính tiến trình cũ (claude_session::lookup thấy session.is_busy() = true) nên chạy bằng model CŨ "
+              f"{[t.get('model') for t in last]}, không respawn với model mới; sự kiện của lượt bị log là 'ngoài lượt'. "
+              "Khi điều phối viên rảnh thì đổi model respawn đúng (xem phần 2 của ca này).")
+    starts = [r for r in srv.fake_log_records() if r.get("event") == "start" and r.get("sid") == pm]
+    ctx.info("số lần spawn tiến trình PM (trước/sau)", (starts_before, len(starts)))
+
+    # nhật ký: coordinator_changed đúng một lần, không đánh thức
+    changed = ctx.until(lambda: evs(srv, "coordinator_changed"), 10, "sự kiện coordinator_changed")
+    ctx.check("đúng một coordinator_changed với from/to/reason", len(changed) == 1
+              and changed[0]["payload"].get("to") == PM2 and changed[0]["payload"].get("reason") == "PM cũ hết quota"
+              and changed[0]["payload"].get("from", "").endswith("fake-pm"), changed)
+    ctx.check("coordinator_changed không đi vào phong bì đánh thức nào",
+              all("coordinator_changed" not in r["kinds"] for r in wake_envelopes(srv)), wake_envelopes(srv))
+    ctx.check("điều phối viên được lưu là model mới", srv.get(f"/api/conversation/model?id={pm}")[1].get("model") == PM2,
+              srv.get(f"/api/conversation/model?id={pm}")[1])
+
+    # lặp cùng clientMessageId: không dừng, không gửi lại
+    n_tk = len(takeovers(srv))
+    st, again = srv.post("/api/delegation/coordinator/switch", body, timeout=60)
+    ctx.check("gửi lại cùng clientMessageId: duplicate=true, stopped=false", st == 200 and again.get("duplicate") is True
+              and again.get("stopped") is False, (st, again))
+    time.sleep(1)
+    ctx.check("không có lượt chuyển giao thứ hai", len(takeovers(srv)) == n_tk and n_ev(srv, "coordinator_changed") == 1)
+
+    # phần 2: điều phối viên đang rảnh -> đổi sang model thứ ba phải dựng lại tiến trình với model mới
+    ctx.until(lambda: not srv.streams().get(pm, {}).get("isRunning"), 20, "điều phối viên rảnh sau lượt chuyển giao")
+    starts_idle = len([r for r in srv.fake_log_records() if r.get("event") == "start" and r.get("sid") == pm])
+    st, res3 = srv.post("/api/delegation/coordinator/switch",
+                        {"conversationId": pm, "model": PM3, "clientMessageId": "ab-sw-2"}, timeout=60)
+    ctx.check("điều phối viên rảnh: switch 200, stopped=false", st == 200 and res3.get("ok") is True
+              and res3.get("stopped") is False and res3.get("model") == PM3, (st, res3))
+    ctx.until(lambda: len(takeovers(srv)) == n_tk + 1, 20, "lượt chuyển giao thứ hai")
+    second = takeovers(srv)[-1]
+    ctx.check("lượt chuyển giao thứ hai: from=model trước, to=model mới, cùng planId/parent",
+              second["from"].endswith("fake-pm2") and second["to"] == PM3 and second["planId"] == pid
+              and second["parent"] == pm, second)
+    ctx.check("điều phối viên rảnh: dựng lại tiến trình với model mới (fake-pm3)", any(
+        r.get("event") == "turn" and r.get("takeover") and r.get("model") == "fake-pm3" for r in srv.fake_log_records())
+        and len([r for r in srv.fake_log_records() if r.get("event") == "start" and r.get("sid") == pm]) == starts_idle + 1,
+        (starts_idle, [t.get("model") for t in fake_turns(srv, pm) if t.get("takeover")]))
+    ctx.check("hai coordinator_changed trong nhật ký, vẫn không đánh thức",
+              n_ev(srv, "coordinator_changed") == 2
+              and all("coordinator_changed" not in r["kinds"] for r in wake_envelopes(srv)))
+
+    # worker con KHÔNG bị dừng
+    ctx.check("worker T2 không bị dừng (vẫn running)", pstatus(srv, pid, "T2") == "running")
+    child = ptask(plan_of(srv, pid), "T2").get("taskId")
+    st, _ = srv.post("/api/delegation/cancel", {"taskId": child})
+    ctx.check("dọn: hủy T2", st == 200)
+    sequential(srv, ctx)
+
+
+def s_ac(ctx):
+    """Đổi điều phối viên: không có plan -> 409; model sai -> 400; plan đã đóng -> 409. Ca khác provider là KNOWN_GAP."""
+    srv = ctx.server()
+    pm = srv.pm_conversation
+    ctx.need("seed danh sách model", seed_models(srv))
+    url = "/api/delegation/coordinator/switch"
+    st, res = srv.post(url, {"conversationId": pm, "model": PM2})
+    ctx.check("không có kế hoạch: 409, ok=false, lời báo tiếng Việt",
+              st == 409 and res.get("ok") is False and "kế hoạch PM" in str(res.get("error")), (st, res))
+    st, res = srv.post(url, {"conversationId": f"khong-co-{pm}", "model": PM2})
+    ctx.check("conversation lạ (không có plan): 409", st == 409, (st, res))
+    for body, label in [({"conversationId": "", "model": PM2}, "conversationId rỗng"),
+                        ({"conversationId": pm, "model": "  "}, "model rỗng")]:
+        st, res = srv.post(url, body)
+        ctx.check(f"{label}: 400", st == 400 and res.get("ok") is False, (st, res))
+
+    pid = new_plan(srv, [T(srv, "T1", fk("ok"))], approve=False)
+    for model, label in [("claude-cli:khong-ton-tai", "model không có trong danh sách"),
+                         ("peer:claude-cli:fake-pm", "model máy phụ (peer:)"),
+                         ("agy:gemini-x", "model agy không có trong danh sách")]:
+        st, res = srv.post(url, {"conversationId": pm, "model": model})
+        ctx.check(f"{label}: 400 và không đổi gì", st == 400 and res.get("ok") is False
+                  and "danh sách model" in str(res.get("error")), (st, res))
+    ctx.check("không có coordinator_changed sau các lần bị từ chối", n_ev(srv, "coordinator_changed") == 0)
+    ctx.check("không có lượt chuyển giao nào", not takeovers(srv))
+
+    srv.approve(pid)
+    run_to_verify(srv, ctx, pid, timeout=60)
+    ctx.check("PM pass", pm_report(srv, pid, "pass")[0] == 200)
+    ctx.until(lambda: plan_of(srv, pid).get("status") == "completed", 20, "plan completed")
+    st, res = srv.post(url, {"conversationId": pm, "model": PM2})
+    ctx.check("plan đã kết thúc: 409", st == 409 and res.get("ok") is False, (st, res))
+    ctx._add("KNOWN_GAP", "đổi điều phối viên sang provider khác (agy/codex)",
+             "Không kiểm chứng được bằng CLI claude giả: nhánh handoff khác provider (thành viên chuỗi mới, "
+             "parentConversationId của khối PM) chỉ có unit test trong delegation::coordinator và delegation::tests.")
+
+
 # ================================================================ danh sách
 
 SCENARIOS = [
@@ -1087,4 +1335,7 @@ SCENARIOS = [
     ("x", 4, "wake_retry", "A7 gửi lỗi, thử lại cùng client_message_id", 60, s_x),
     ("y", 4, "wake_race", "A8 hai worker xong gần đồng thời, không trùng hoặc mất sự kiện", 60, s_y),
     ("z", 4, "pm_ratelimit", "PM lỗi 429 sau ack, hết hạn quyết định (KNOWN_GAP)", 60, s_z),
+    ("aa", 5, "chat_lock", "khóa chat khi plan chạy; pm-event vẫn giao; xong thì gửi được", 240, s_aa),
+    ("ab", 5, "coordinator_switch", "đổi điều phối viên khi PM cũ đang chạy: chuyển giao + nhật ký", 240, s_ab),
+    ("ac", 5, "coordinator_errors", "đổi điều phối viên: 409 không plan/đã đóng, 400 model sai", 240, s_ac),
 ]

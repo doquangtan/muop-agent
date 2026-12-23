@@ -4876,6 +4876,7 @@ pub fn pm_event_append(
                 | "decision_required"
                 | "verify_requested"
                 | "plan_closed"
+                | "coordinator_changed"
         )
     {
         return None;

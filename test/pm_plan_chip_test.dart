@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
+import 'package:muop_agent/core/widgets/chat_chip.dart';
 import 'package:muop_agent/features/chat/presentation/chat_canvas_view.dart';
 import 'package:muop_agent/features/delegation/data/delegation_repository.dart';
 import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
@@ -107,8 +108,14 @@ void main() {
     source: 'claude-cli',
   );
 
-  Future<void> pumpCanvas(WidgetTester tester, DelegationRepository repo) async {
-    tester.view.physicalSize = const Size(1400, 1000);
+  Future<void> pumpCanvas(
+    WidgetTester tester,
+    DelegationRepository repo, {
+    Size size = const Size(1400, 1000),
+    ConversationSession? conversation,
+    VoidCallback? onAgentMap,
+  }) async {
+    tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
     await tester.pumpWidget(
@@ -119,7 +126,8 @@ void main() {
         ),
         home: Scaffold(
           body: ChatCanvasView(
-            session: session,
+            session: conversation ?? session,
+            onOpenTurnAgentMap: onAgentMap == null ? null : (_) => onAgentMap(),
             projects: const <ProjectWorkspace>[],
             selectedProject: null,
             availableAgents: const ['Coordinator'],
@@ -151,6 +159,86 @@ void main() {
     await tester.pump();
     await tester.pump();
   }
+
+  testWidgets(
+    'Mobile đồng bộ chip người dùng, AI, tệp, Agent map và kế hoạch PM',
+    (tester) async {
+      var opened = false;
+      await pumpCanvas(
+        tester,
+        _PlanRepo(plans: [_plan(status: 'completed')]),
+        size: const Size(360, 800),
+        onAgentMap: () => opened = true,
+        conversation: session.copyWith(
+          steps: [
+            session.steps.first.copyWith(inputTokens: 87),
+            session.steps[1].copyWith(
+              model: '',
+              inputTokens: 1234,
+              outputTokens: 456,
+            ),
+          ],
+          subagentLanes: [
+            SubagentLane.fromJson({
+              'id': 'sub',
+              'spawned': true,
+              'spawnStepIndex': 1,
+            }),
+          ],
+          filesTouched: [
+            FileTouchRecord.fromJson({
+              'path': '/tmp/pm/main.dart',
+              'action': 'EDIT',
+              'stepIndex': 1,
+            }),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      final chips = find.byType(ChatChip);
+      expect(chips, findsNWidgets(8));
+      for (final label in [
+        'In 87',
+        'Out 0',
+        '1 action',
+        'Agent map · 1',
+        'Sơ đồ phân rã · 3 việc',
+        '1 tệp thay đổi',
+        'In 1.2k',
+        'Out 456',
+      ]) {
+        expect(
+          find.descendant(of: chips, matching: find.text(label)),
+          findsOneWidget,
+        );
+      }
+      Set<double> heights() => {
+        for (final chip in chips.evaluate()) chip.size!.height,
+      };
+      expect(heights(), {22.0});
+      final labels = find.descendant(of: chips, matching: find.byType(Text));
+      final icons = find.descendant(of: chips, matching: find.byType(Icon));
+      expect(
+        tester.widgetList<Text>(labels).map((t) => t.style?.fontSize).toSet(),
+        {11.0},
+      );
+      expect(tester.widgetList<Icon>(icons).map((i) => i.size).toSet(), {13.0});
+      expect(
+        tester.getTopLeft(find.text('Out 456')).dy,
+        greaterThan(tester.getTopLeft(find.text('1 action')).dy),
+      );
+
+      tester.platformDispatcher.textScaleFactorTestValue = 1.4;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await tester.pumpAndSettle();
+      expect(heights(), hasLength(1));
+      expect(heights().single, greaterThan(22.0));
+      await tester.tap(find.text('Agent map · 1'));
+      await tester.pumpAndSettle();
+      expect(opened, isTrue);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('chip Sơ đồ phân rã hiện ở lượt đã lập kế hoạch, kể cả kế hoạch đã xong', (
     tester,

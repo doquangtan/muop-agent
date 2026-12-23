@@ -9,6 +9,7 @@ import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/delegation/data/delegation_repository.dart';
 import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
+import 'package:muop_agent/features/delegation/presentation/coordinator_switch_sheet.dart';
 import 'package:muop_agent/features/delegation/presentation/pm_plan_map_screen.dart';
 import 'package:muop_agent/features/subagents/data/subagent_repository.dart';
 import 'package:muop_agent/features/subagents/domain/subagent_detail_models.dart';
@@ -24,15 +25,24 @@ class PmPlanBannerCard extends StatefulWidget {
     super.key,
     required this.serverAddress,
     required this.conversationId,
+    this.initialPlan,
     this.repository = const DelegationRepository(),
     this.planStream,
     this.eventStream,
     this.connectEvents,
     this.onChanged,
+    this.isPeerSession = false,
+    this.currentModel = '',
+    this.onCoordinatorSwitched,
   });
 
   final String serverAddress;
   final String conversationId;
+
+  /// Kế hoạch đã được parent tải sẵn (nếu có) để tránh gọi lại `GET /api/delegation/plan/latest`
+  /// mỗi lần banner mount lại (ví dụ khi cuộn ngược lại trong ListView sau khi tải thêm trang cũ).
+  /// Banner vẫn đối soát khi reconnect, khi có sự kiện `pm:event`, và sau khi duyệt/từ chối.
+  final PmPlan? initialPlan;
   final DelegationRepository repository;
   final Stream<dynamic>? planStream;
   final Stream<dynamic>? eventStream;
@@ -40,6 +50,15 @@ class PmPlanBannerCard extends StatefulWidget {
 
   /// Gọi khi có sự kiện kế hoạch của conversation này (để canvas tải lại chip Sơ đồ phân rã)
   final VoidCallback? onChanged;
+
+  /// Máy phụ không hỗ trợ đổi điều phối viên từ banner này.
+  final bool isPeerSession;
+
+  /// Model điều phối hiện tại của conversation (hiển thị và chọn sẵn trong bảng đổi điều phối).
+  final String currentModel;
+
+  /// Gọi sau khi máy chủ xác nhận đổi điều phối viên và đã đối soát `GET plan` + `pm-mode`.
+  final CoordinatorSwitchedCallback? onCoordinatorSwitched;
 
   @override
   State<PmPlanBannerCard> createState() => _PmPlanBannerCardState();
@@ -55,11 +74,26 @@ class _PmPlanBannerCardState extends State<PmPlanBannerCard> {
   StreamSubscription<PmEvent>? _eventSub;
   StreamSubscription<void>? _reconnectSub;
 
+  bool _samePlanSnapshot(PmPlan? a, PmPlan? b) {
+    if (identical(a, b)) return true;
+    if (a == null || b == null) return false;
+    return a.planId == b.planId &&
+        a.status == b.status &&
+        a.updatedAt == b.updatedAt &&
+        a.verifyRound == b.verifyRound &&
+        a.completedCount == b.completedCount &&
+        a.runningCount == b.runningCount &&
+        a.tasks.length == b.tasks.length;
+  }
+
   @override
   void initState() {
     super.initState();
+    _plan = widget.initialPlan;
     _subscribe();
-    unawaited(_load());
+    if (widget.initialPlan == null) {
+      unawaited(_load());
+    }
   }
 
   @override
@@ -71,12 +105,30 @@ class _PmPlanBannerCardState extends State<PmPlanBannerCard> {
       _eventSub?.cancel();
       _reconnectSub?.cancel();
       setState(() {
-        _plan = null;
+        _plan = widget.initialPlan;
         _latestEventHint = '';
         _error = '';
       });
       _subscribe();
-      unawaited(_load());
+      if (widget.initialPlan == null) {
+        unawaited(_load());
+      }
+      return;
+    }
+    if (oldWidget.planStream != widget.planStream ||
+        oldWidget.eventStream != widget.eventStream ||
+        oldWidget.connectEvents != widget.connectEvents) {
+      _sub?.cancel();
+      _eventSub?.cancel();
+      _reconnectSub?.cancel();
+      _subscribe();
+    }
+    if (widget.initialPlan != null &&
+        !_samePlanSnapshot(oldWidget.initialPlan, widget.initialPlan)) {
+      setState(() {
+        _plan = widget.initialPlan;
+        if (!widget.initialPlan!.isActive) _latestEventHint = '';
+      });
     }
   }
 
@@ -120,7 +172,8 @@ class _PmPlanBannerCardState extends State<PmPlanBannerCard> {
               event.kind == 'plan_rejected' ||
               event.kind == 'plan_closed' ||
               event.kind == 'verify_requested' ||
-              event.kind == 'decision_required') {
+              event.kind == 'decision_required' ||
+              event.kind == 'coordinator_changed') {
             unawaited(_load());
             widget.onChanged?.call();
           }
@@ -174,6 +227,9 @@ class _PmPlanBannerCardState extends State<PmPlanBannerCard> {
       }
       if (res.error != null) _error = res.error!;
     });
+    if (fresh != null || res.plan != null) {
+      widget.onChanged?.call();
+    }
   }
 
   Future<void> _reject() async {
@@ -204,6 +260,9 @@ class _PmPlanBannerCardState extends State<PmPlanBannerCard> {
       }
       if (res.error != null) _error = res.error!;
     });
+    if (fresh != null || res.plan != null) {
+      widget.onChanged?.call();
+    }
   }
 
   void _openMap() {
@@ -218,7 +277,42 @@ class _PmPlanBannerCardState extends State<PmPlanBannerCard> {
           planStream: widget.planStream,
           eventStream: widget.eventStream,
           connectEvents: widget.connectEvents,
+          isPeerSession: widget.isPeerSession,
+          currentModel: widget.currentModel,
+          onCoordinatorSwitched: widget.onCoordinatorSwitched,
         ),
+      ),
+    );
+  }
+
+  void _openSwitchCoordinator() {
+    final plan = _plan;
+    if (_busy || plan == null || !plan.isActive || widget.isPeerSession) return;
+    unawaited(
+      showCoordinatorSwitchSheet(
+        context,
+        serverAddress: widget.serverAddress,
+        conversationId: widget.conversationId,
+        currentModel: widget.currentModel,
+        repository: widget.repository,
+        onSwitched: (model, freshPlan, freshPmMode) {
+          if (!mounted) return;
+          if (freshPlan != null) {
+            setState(() {
+              _plan = freshPlan;
+              _error = '';
+            });
+          }
+          widget.onCoordinatorSwitched?.call(model, freshPlan, freshPmMode);
+          widget.onChanged?.call();
+        },
+        onReconciled: (freshPlan, _) {
+          if (!mounted) return;
+          if (freshPlan != null) {
+            setState(() => _plan = freshPlan);
+            widget.onChanged?.call();
+          }
+        },
       ),
     );
   }
@@ -294,7 +388,7 @@ class _PmPlanBannerCardState extends State<PmPlanBannerCard> {
                     child: Text(
                       'Kế hoạch PM · ${plan.tasks.length} việc con (${plan.statusLabel})',
                       key: ValueKey(
-                        'pm-plan-status-${plan.status}-${plan.verifyRound}-${plan.completedCount}',
+                        'pm-plan-status-${plan.status}-${plan.verifyRound}-${plan.completedCount}-${plan.runningCount}',
                       ),
                       style: textTheme.labelLarge?.copyWith(
                         fontWeight: FontWeight.w700,
@@ -305,6 +399,19 @@ class _PmPlanBannerCardState extends State<PmPlanBannerCard> {
                     ),
                   ),
                 ),
+                if (plan.isActive && !widget.isPeerSession)
+                  IconButton(
+                    key: const Key('pm-plan-switch-coordinator-btn'),
+                    tooltip: 'Đổi điều phối viên',
+                    visualDensity: VisualDensity.compact,
+                    constraints: const BoxConstraints(
+                      minWidth: 32,
+                      minHeight: 32,
+                    ),
+                    padding: const EdgeInsets.all(4),
+                    onPressed: _busy ? null : _openSwitchCoordinator,
+                    icon: const Icon(Icons.switch_account_rounded, size: 17),
+                  ),
                 TextButton.icon(
                   key: const Key('pm-plan-open-map'),
                   onPressed: _openMap,

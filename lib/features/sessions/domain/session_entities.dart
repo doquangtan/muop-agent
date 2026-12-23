@@ -1132,7 +1132,7 @@ class ModelQuotaGroup {
         return b;
       }
     }
-    return buckets.isNotEmpty ? buckets.first : null;
+    return null;
   }
 
   ModelQuotaBucket? get fiveHourBucket {

@@ -1222,13 +1222,29 @@ void main() {
       );
       await tester.pump();
 
-      // Khung hình kế tiếp sau accepted: 0 widget tạm (không có "Đã gửi")
-      expect(find.byType(OutgoingMessageBubble), findsNothing);
-      expect(find.text('Đã gửi'), findsNothing);
+      // Khung hình kế tiếp sau accepted: vẫn giữ tin bên phía user với trạng thái "Đã gửi"
+      expect(find.byType(OutgoingMessageBubble), findsOneWidget);
+      expect(find.text('Đã gửi'), findsOneWidget);
 
       await tester.pump(const Duration(milliseconds: 300));
       expect(env.syncController.rootId, 'root-created');
       expect(env.syncController.canInteract, isTrue);
+
+      // Khi nhận bất kỳ event nào cập nhật luồng tin mới -> xóa luôn widget tạm
+      env.transport.dispatch('conversation:stream', {
+        'rootId': 'root-created',
+        'turnId': 'turn-1',
+        'streamSeq': 1,
+        'stream': {
+          'conversationId': 'root-created',
+          'projectPath': '/ws/proj-1',
+          'streamingText': 'Đang trả lời...',
+          'isRunning': true,
+        },
+      });
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.byType(OutgoingMessageBubble), findsNothing);
     },
   );
 

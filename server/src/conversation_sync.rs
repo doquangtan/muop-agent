@@ -26,6 +26,7 @@ const TTL: i64 = 600;
 const MAX_SYNCS: usize = 128;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const GONE: &str = "Hội thoại không tồn tại hoặc đã bị ẩn.";
+const STARTING: &str = "Hội thoại đang được tạo, thử lại sau ít giây.";
 const EXPIRED: &str = "Phiên đồng bộ đã hết hạn. Vui lòng kết nối lại.";
 const RETRY: &str = "Chưa đọc được đầy đủ chỉ mục hội thoại. Vui lòng thử lại.";
 
@@ -733,9 +734,15 @@ fn response(result: Result<Value>) -> Value {
     })
 }
 
+/// Mã lỗi `pending`: hội thoại vừa được tạo, lượt đang chạy nhưng transcript chưa ghi xuống đĩa.
+/// Khác `not_found` (đã mất): client thử lại watch thay vì đóng hội thoại.
+pub(crate) fn watch_failure(error: &str, running: bool) -> Option<(&'static str, &'static str)> {
+    (error == GONE && running).then_some((STARTING, "pending"))
+}
+
 pub fn watch(state: &AppState, root: &str, cursor: Option<&str>, view_id: &str) -> Value {
     let _guard = lock(root);
-    let mut ack = response((|| {
+    let result = (|| {
         let mut db = open()?;
         refresh(state, &mut db, root, None)?;
         let stream = thread::root_streams(&streams(state)).remove(root);
@@ -746,7 +753,19 @@ pub fn watch(state: &AppState, root: &str, cursor: Option<&str>, view_id: &str) 
             view_id,
             &serde_json::to_value(stream)?,
         )
-    })());
+    })();
+    let mut ack = match result {
+        Err(e) => {
+            let running = valid(root)
+                && !store::hidden_conversation_ids().contains(root)
+                && streams(state).get(root).is_some_and(|s| s.is_running);
+            match watch_failure(&e.to_string(), running) {
+                Some((error, code)) => json!({"ok":false,"error":error,"errorCode":code}),
+                None => response(Err(e)),
+            }
+        }
+        ok => response(ok),
+    };
     ack["viewId"] = json!(view_id);
     ack["rootId"] = json!(root);
     ack
@@ -925,6 +944,16 @@ pub(crate) fn history(
 mod tests {
     use super::*;
     const META: &str = r#"{"projectName":"p","id":"r"}"#;
+
+    #[test]
+    fn watch_reports_pending_only_for_running_missing_conversation() {
+        // Chat mới: lượt đang chạy, transcript chưa có → pending (client thử lại, không đóng).
+        assert_eq!(watch_failure(GONE, true), Some((STARTING, "pending")));
+        // Đã xóa / không có lượt chạy → not_found như cũ.
+        assert_eq!(watch_failure(GONE, false), None);
+        // Lỗi khác không bao giờ được đổi thành pending.
+        assert_eq!(watch_failure(RETRY, true), None);
+    }
 
     fn fixture(db: &Connection, member: &str, n: usize, change: Option<usize>) {
         db.execute(

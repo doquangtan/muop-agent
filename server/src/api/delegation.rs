@@ -758,6 +758,32 @@ pub async fn handle_task_skip(
     ))
 }
 
+/// `POST /api/delegation/coordinator/switch` `{ conversationId, model, reason?, clientMessageId? }`
+/// Dừng điều phối viên PM hiện tại (không dừng worker con) và giao vai trò cho model mới.
+pub async fn handle_coordinator_switch(
+    State(state): State<AppState>,
+    req: Result<Json<delegation::coordinator::SwitchRequest>, JsonRejection>,
+) -> Result<ApiResponse, ApiResponse> {
+    let Json(req) = req.map_err(json_error)?;
+    if req.conversation_id.trim().is_empty() || req.model.trim().is_empty() {
+        return Err(api_error(400, "Thiếu conversationId hoặc model"));
+    }
+    match delegation::coordinator::switch(&state, req).await {
+        Ok(out) => Ok((
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "conversationId": out.conversation_id,
+                "model": out.model,
+                "plan": out.plan,
+                "stopped": out.stopped,
+                "duplicate": out.duplicate,
+            })),
+        )),
+        Err((code, error)) => Err(api_error(code, error)),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PmVerifyReportRequest {
@@ -1109,6 +1135,51 @@ mod tests {
                 "{uri}: {error}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn coordinator_switch_rejects_missing_fields_and_conversations_without_plan() {
+        let mut app = app();
+        let uri = "/api/delegation/coordinator/switch";
+        for body in [
+            json!({"conversationId": "", "model": "agy:x"}),
+            json!({"conversationId": "c", "model": " "}),
+            json!({"conversationId": "c"}),
+        ] {
+            let (status, body) = request(&mut app, uri, Some(body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["ok"], false);
+        }
+        let cid = format!("no-plan-{}", uuid::Uuid::new_v4());
+        let (status, body) = request(
+            &mut app,
+            uri,
+            Some(json!({"conversationId": cid, "model": "agy:x"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("kế hoạch PM"));
+
+        // Có kế hoạch nhưng model không có trong danh sách: 400
+        let root = format!("sw-root-{}", uuid::Uuid::new_v4());
+        let now = chrono::Utc::now().to_rfc3339();
+        let plan: PmPlanDto = serde_json::from_value(json!({
+            "planId": format!("sw-plan-{root}"), "rootConversationId": root,
+            "parentConversationId": root, "projectPath": "", "goal": "g", "status": "executing",
+            "tasks": [{"id": "T1", "title": "t", "role": "backend", "prompt": "p", "status": "running"}],
+            "createdAt": now, "updatedAt": now
+        }))
+        .unwrap();
+        assert!(store::upsert_pm_plan(&plan, None, &[]));
+        let (status, body) = request(
+            &mut app,
+            uri,
+            Some(json!({"conversationId": root, "model": "agy:khong-ton-tai"})),
+        )
+        .await;
+        let _ = store::delete_pm_data_for_root(&root, &[]);
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("danh sách model"));
     }
 
     #[tokio::test]

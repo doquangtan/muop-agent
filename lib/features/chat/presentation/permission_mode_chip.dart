@@ -1,5 +1,8 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
+import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/features/settings/domain/permission_mode_repository.dart';
@@ -24,6 +27,7 @@ class PermissionModeChip extends StatefulWidget {
     required this.serverAddress,
     required this.provider,
     required this.repository,
+    this.connectEvents,
   });
 
   final String serverAddress;
@@ -31,6 +35,7 @@ class PermissionModeChip extends StatefulWidget {
   /// `claude`, `agy` hoặc `codex`
   final String provider;
   final PermissionModeRepository repository;
+  final Stream<void>? connectEvents;
 
   @override
   State<PermissionModeChip> createState() => _PermissionModeChipState();
@@ -40,37 +45,63 @@ class _PermissionModeChipState extends State<PermissionModeChip> {
   bool _loading = true;
   bool _failed = false;
   bool _saving = false;
+  int _loadSeq = 0;
   PermissionModeState? _state;
+  StreamSubscription<void>? _reconnectSub;
 
   @override
   void initState() {
     super.initState();
+    _subscribeReconnect();
     _load();
   }
 
   @override
   void didUpdateWidget(covariant PermissionModeChip oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.connectEvents != widget.connectEvents) {
+      _reconnectSub?.cancel();
+      _subscribeReconnect();
+    }
     if (oldWidget.provider != widget.provider ||
         oldWidget.serverAddress != widget.serverAddress) {
       _load();
     }
   }
 
-  Future<void> _load() async {
-    setState(() {
-      _loading = true;
-      _failed = false;
+  void _subscribeReconnect() {
+    final stream = widget.connectEvents ?? AppDependencies.socket.connectEvents;
+    _reconnectSub = stream.listen((_) {
+      if (!mounted) return;
+      unawaited(_load(silent: _state != null));
     });
+  }
+
+  @override
+  void dispose() {
+    _reconnectSub?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _load({bool silent = false}) async {
+    final seq = ++_loadSeq;
+    if (!silent) {
+      setState(() {
+        _loading = true;
+        _failed = false;
+      });
+    }
     final state = await widget.repository.fetch(
       address: widget.serverAddress,
       provider: widget.provider,
     );
-    if (!mounted) return;
+    if (!mounted || seq != _loadSeq) return;
     setState(() {
       _loading = false;
-      _state = state;
-      _failed = state == null;
+      if (state != null || !silent) {
+        _state = state;
+        _failed = state == null;
+      }
     });
   }
 
@@ -93,11 +124,12 @@ class _PermissionModeChipState extends State<PermissionModeChip> {
       return;
     }
     // Máy chủ đã nhận: đọc lại để hiển thị đúng giá trị đang lưu
+    final seq = ++_loadSeq;
     final confirmed = await widget.repository.fetch(
       address: widget.serverAddress,
       provider: widget.provider,
     );
-    if (!mounted) return;
+    if (!mounted || seq != _loadSeq) return;
     setState(() {
       _saving = false;
       _state = confirmed ?? current.withFullAccess(fullAccess);

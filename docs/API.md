@@ -166,8 +166,9 @@ Phản hồi (dùng chung cho `POST /api/chat/send`, ack của socket `chat:send
 
 - `status`: `accepted` (server đã nhận tin; `conversationId` có thể còn rỗng với tin đầu), `pending` / `unknown` (chưa rõ kết quả, chỉ được tra cứu bằng `GET /api/chat/message-status`, KHÔNG gửi lại), `failed` (chắc chắn chưa chạy provider, được gửi lại cùng mã).
 - `rootId`: conversation gốc dùng để vào room (mục 17.5); khác `conversationId` khi tin thuộc chuỗi bàn giao hoặc conversation con.
-- `retryable`: `true` khi `failed` và gửi lại cùng mã là hợp lệ; `false` với `clientMessageConflict` (phải dùng mã mới). `errorCode` hiện chỉ có `clientMessageConflict`, còn lại rỗng.
+- `retryable`: `true` khi `failed` và gửi lại cùng mã là hợp lệ; `false` với `clientMessageConflict` (phải dùng mã mới). `errorCode` hiện có `clientMessageConflict` và `pmLocked`, còn lại rỗng.
 - HTTP 200 khi `ok`, 400 khi `failed` (kể cả xung đột mã). Trạng thái `pending`/`unknown` không bị chuyển thành `failed`.
+- **Khóa khi kế hoạch PM đang chạy**: nếu kế hoạch của root chuỗi ở trạng thái `approved`, `executing`, `verifying` hoặc `needs_fix` thì tin người dùng (cả vào thành viên của chuỗi bàn giao) bị từ chối ngay, trước khi đăng ký mã và trước khi chạy provider: HTTP 400, `ok: false`, `status: "failed"`, `errorCode: "pmLocked"`, `pmLocked: true`, `retryable: false`, `error` = `Kế hoạch PM đang chạy (Hoàn thành M/N). Khung chat bị khóa; dùng Đổi điều phối viên hoặc Hủy kế hoạch.` (`M` = task đã `completed`/`skipped`, `N` = số task không tính `superseded`). Trường `pmLocked` chỉ có khi bị khóa. Không bị khóa: kế hoạch `pending_approval`, `completed`, `cancelled`, `rejected`, `unresolved`; mã tin bắt đầu bằng `pm-event:` hoặc `pm-coordinator:` (kể cả khi có tiền tố `handoff:`); lượt tự gửi lại khi bị giới hạn tốc độ (`attempt > 0`); tin `Trả lời câu hỏi:` khi chuỗi đang có câu hỏi chờ đáp án; chat mới chưa có `conversationId`. Duyệt/từ chối/hủy kế hoạch, dừng lượt và trả lời quyền dùng tool/kế hoạch đi qua endpoint riêng nên không bị khóa. Worker con của kế hoạch không thuộc chuỗi của root nên không bị khóa. Trạng thái khóa đối soát bằng `lock` của `GET /api/delegation/pm-mode`.
 - `delivery`: `steer`, `followUp` hoặc rỗng (mục 8.16 của AGENTS.md). Với `steer` không có bước người dùng riêng được đảm bảo.
 
 Lượt chat chạy bất đồng bộ. Tiến độ (`conversation:stream`) và bước thật (`conversation:update`) chỉ phát vào room `conversation:<rootId>` của socket đã `conversation:watch` (mục 17.5); `chat:stream`, `session:update`, `streams:update` và `fileschange` không còn phát chung. Phản hồi gửi KHÔNG tự tạo bong bóng lịch sử: bước người dùng thật đến qua `conversation:update` và mang `clientMessageId` (server gắn theo sổ gửi, khớp nội dung và thời điểm; không gắn khi không chắc chắn).
@@ -307,6 +308,12 @@ Body `PlanActionRequest`:
 
 ## 6b. Điều phối PM theo sự kiện
 
+### `GET /api/delegation/pm-mode?conversationId=<id>`
+
+Trả `{ ok, status }` (`PUT` cùng route nhận `{ conversationId, enabled }` và trả cùng dạng). `status` gồm `conversationId`, `rootConversationId`, `enabled`, `featureEnabled`, `depth`, `maxDepth`, `usedSubagents`, `maxSubagents`, `remainingSubagents`, `runningSubagents`, `maxConcurrentTotal` và `lock`.
+
+`lock` là `null` khi khung chat không bị khóa, hoặc `{ "planId", "status", "total", "completed", "running" }` khi kế hoạch của root chuỗi đang `approved`/`executing`/`verifying`/`needs_fix` (xem khóa tin nhắn ở `POST /api/chat/send`, mục 3). `total` không tính task `superseded`; `completed` gồm task `completed` và `skipped`; `running` là task đang chạy. Client đối soát trạng thái khóa bằng trường này sau khi mở conversation, kết nối lại hoặc nhận lỗi `pmLocked`.
+
 ### `GET /api/delegation/events?parentId=<id>&afterSeq=0&timeoutSecs=0`
 
 `parentId` là ID conversation hoặc root. Server tra root như `GET /api/delegation/list` và đọc nhật ký theo conversation đã nộp kế hoạch mới cập nhật nhất của root. Khi chưa có kế hoạch, server đọc nhật ký của root. `afterSeq` (mặc định 0) xác nhận mọi sự kiện có `seq <= afterSeq`. Server lưu mốc xác nhận lớn nhất trong SQLite. Sự kiện đã xác nhận được giữ lại tối đa 500 mục mỗi nhật ký.
@@ -349,6 +356,18 @@ Body `{planId, planTaskId, reason, unblockDependents}`. Bỏ qua task lỗi ho�
 
 Body `{planId, verdict, notes, failedTasks}`. Gửi sau khi thực hiện các bước trong `verify_requested`. `verdict` nhận `pass` hoặc `fail`. `notes` ghi kết quả kiểm chứng và `failedTasks` là mảng ID task trong kế hoạch. Khi `pass`, `failedTasks` phải rỗng và kế hoạch đóng. Khi `fail`, kế hoạch chuyển sang `needs_fix` để sửa tiếp, hoặc đóng với `unresolved` nếu đã hết số vòng kiểm chứng. Trả `{ok, plan}`.
 
+### `POST /api/delegation/coordinator/switch`
+
+Đổi điều phối viên (PM) của kế hoạch đang chạy, ví dụ khi model điều phối bị giới hạn. Body `{conversationId, model, reason?, clientMessageId?}`. `conversationId` là root hoặc một thành viên của chuỗi conversation; `model` phải có trong danh sách model hiện có (`GET /api/meta`); `reason` mặc định là "không còn phản hồi / hết quota"; `clientMessageId` khử trùng khi gửi lại cùng yêu cầu.
+
+Quy trình: (1) kiểm tra root có kế hoạch PM `pending_approval`/`approved`/`executing`/`verifying`/`needs_fix`; (2) nếu chuỗi điều phối đang có lượt chạy thì dừng và chờ stream kết thúc tối đa 15 giây (không dừng worker con của kế hoạch); (3) gửi khối `<muop-pm-coordinator-takeover>` tới model mới bằng cùng đường với `POST /api/chat/send` (`pmMode: true`, mã tin `pm-coordinator:<root>:<…>`, được miễn khóa `pmLocked`): cùng provider chỉ đổi model của conversation, khác provider thì tạo thành viên chuỗi mới theo `POST /api/chat/handoff`; (4) lưu model vào `conversation_models` và ghi sự kiện `coordinator_changed`.
+
+Khối chuyển giao gồm `planId`, trạng thái và mục tiêu kế hoạch, danh sách task (id, tiêu đề, trạng thái, model, `taskId`), quyết định đang chờ và hạn, tối đa 20 sự kiện gần nhất (kể cả đã ack, đánh dấu sự kiện chưa ack), mốc `ackedSeq`, và `parentConversationId` BẮT BUỘC dùng là root của chuỗi (không phải id conversation thành viên). Việc cần làm ngay: `delegate_plan_status`, rồi `pm_next_event(parentConversationId=<root>, afterSeq=<ackedSeq>)` và tiếp tục vòng lặp.
+
+Thành công: `{ok: true, conversationId, model, plan, stopped, duplicate}`. `conversationId` luôn là root; `stopped` là có lượt của điều phối viên cũ bị dừng; `duplicate` là `true` khi `clientMessageId` đã được xử lý trước đó (không dừng, không gửi lại). Lỗi (`{ok: false, error}`, tiếng Việt): `400` thiếu `conversationId`/`model` hoặc model không có trong danh sách; `409` không có kế hoạch PM đang hoạt động, điều phối viên cũ chưa dừng sau 15 giây, yêu cầu cùng mã đang xử lý, hoặc không gửi được lượt chuyển giao.
+
+Sự kiện `coordinator_changed` có `payload` `{from, to, reason}` (`from` là model trước đó, có thể rỗng), thuộc nhật ký của kế hoạch và KHÔNG đánh thức model điều phối.
+
 ### `POST /api/delegation/reply`
 
 Body `{taskId, prompt, model?}`. Tiếp tục conversation của sub-agent cho task đã có worker. `model` tùy chọn, bỏ trống để giữ model hiện tại. Model mới phải thuộc cùng provider. Muốn đổi provider thì tạo task thay thế. Trả `{ok, task, status}`.
@@ -372,6 +391,7 @@ Mỗi sự kiện gồm `{seq, parentConversationId, planId, kind, taskId, creat
 | `decision_required` | `pending: [{planTaskId, taskId, failureKind, error}]` và `deadlineAt` (RFC 3339). |
 | `verify_requested` | `round`, `maxVerifyRounds`, `tasks: [{planTaskId, title, status, summary, filesModified}]`, `filesModified`, `verificationSteps`, `failedTasks`. |
 | `plan_closed` | `verdict` (`pass`, `unresolved`, `rejected`, `cancelled`), `notes`, `failedTasks`. |
+| `coordinator_changed` | `from`, `to` (model điều phối trước và sau), `reason`. Không đánh thức. |
 
 Socket.IO phát `pm:event` với `{parentConversationId, event}` sau khi ghi sự kiện. Dùng REST để đọc lại sự kiện khi kết nối lại và xác nhận bằng `afterSeq`.
 
@@ -813,7 +833,7 @@ Mỗi ChatView một socket đăng ký một room `conversation:<rootId>`. Dữ 
 
 **`stepId`.** `<memberId>:<ordinal 20 chữ số>:<createdAt>`, ổn định khi nội dung/trạng thái/toolCalls đổi (cùng ID trong trang cuối, delta, sự kiện); `stepIndex` chỉ để hiển thị, có thể trùng hoặc lùi (agy). Bước người dùng gửi qua `POST /api/chat/send` mang `clientMessageId` khi khớp được sổ gửi.
 
-**Mã lỗi** (`errorCode`): `not_found` (không tồn tại/đã ẩn/đã xóa: client đóng đăng ký), `sync_expired` (syncId hết hạn hoặc không có: watch lại từ mốc đã áp dụng), `invalid_page` (pageToken sai), `sync_failed` (chỉ mục chưa đọc đủ, thử lại). Xóa conversation: server gỡ room và phát `session:removed {id}`.
+**Mã lỗi** (`errorCode`): `not_found` (không tồn tại/đã ẩn/đã xóa: client đóng đăng ký), `pending` (hội thoại vừa tạo: lượt đang chạy nhưng transcript chưa ghi xuống đĩa nên chưa đọc được; client thử lại watch theo khoảng ngắn, hết lượt thì báo lỗi có nút thử lại, KHÔNG đóng hội thoại; chỉ trả khi `not_found` xảy ra lúc có lượt đang chạy cho đúng id), `sync_expired` (syncId hết hạn hoặc không có: watch lại từ mốc đã áp dụng), `invalid_page` (pageToken sai), `sync_failed` (chỉ mục chưa đọc đủ, thử lại). Xóa conversation: server gỡ room và phát `session:removed {id}`.
 
 **Bridge.** B gọi `conversation:client {protocol: 2}` rồi `conversation:watch` trên A cho từng root đang có người xem; mỗi cặp (địa chỉ A, conversation) dùng chung một phiên watch có đếm tham chiếu và chỉ đóng khi người xem cuối rời. Client bridge hiện KHÔNG gọi `GET /api/conversation/sync` của A: sau ACK nó ghi cursor, rồi dựng lại bản sao bằng `GET` đầy đủ qua REST (`continuation::fetch_or_cached_peer_session`). Cursor bridge chỉ ở bộ nhớ (mất khi restart B, tối đa 512 mục).
 
@@ -837,7 +857,7 @@ Server máy B kết nối tới server máy A để gửi lệnh tới agent đa
 | `POST /api/bridge/stop` | `{ "conversationId" }` | Ack của A (`chat:stop`). |
 | `POST /api/bridge/respond` | Như `POST /api/claude/respond` của A | Proxy phản hồi của A. |
 | `GET /api/bridge/meta` | | Proxy `GET /api/meta` của A: `availableModels`, `modelLabels`, `hostname`. Lỗi kết nối: 502. |
-| `GET /api/bridge/quota?provider=<agy\|claude>` | | Proxy quota của A cho một provider. Provider khác: 400. |
+| `GET /api/bridge/quota?provider=<agy\|claude\|codex>` | | Proxy quota của A cho một provider. Provider khác: 400. |
 | `GET /api/bridge/sessions` | | Proxy `GET /api/sessions` của A (`{sessions: [...]}`, dạng summary). |
 | `GET /api/bridge/session?id=<id>` | | Proxy `GET /api/session?id=` của A (đầy đủ steps). `id` kiểm tra như `pending`: khác là 400. |
 | `GET /api/bridge/pending?conversationId=<id>` | | Proxy `GET /api/claude/pending?id=` của A: `{ok, conversationId, pending}`, `pending` là `null` khi không có tương tác chờ. `conversationId` chỉ nhận chữ, số, `-`, `_` (khác: 400). |

@@ -466,3 +466,6 @@ tr:last-child td { border-bottom: none; }
   .hero { padding-top: 48px; }
   .endpoint { padding: 16px; }
 }
+.dl-play { display: inline-flex; align-items: center; gap: 10px; }
+.dl-play .play-ico { flex: none; }
+.dl-client .dl-btn + .dl-btn { margin-top: 10px; }

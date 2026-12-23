@@ -28,9 +28,30 @@ enum _ChatLockKind {
   /// Máy phụ (bridge peer) mất kết nối.
   peerBlocked,
 
+  /// Kế hoạch PM của chuỗi conversation đang chạy.
+  pmLocked,
+
   /// Lịch tự gửi lại (retry) hoặc tin hẹn giờ đang đếm ngược.
   countdown,
 }
+
+/// Trạng thái PM Mode gần nhất (gồm `lock`) theo từng instance `_ChatCanvasViewState`,
+/// giữ ngoài `chat_canvas_view.dart` để không mở rộng phạm vi sửa file.
+final Expando<PmModeStatus> _pmModeStatusByState = Expando<PmModeStatus>(
+  'pmModeStatus',
+);
+
+/// Tập `planId` đã được `GET /api/delegation/pm-mode` xác nhận mở khóa trong lúc `_pmPlans` chờ đối soát.
+final Expando<Set<String>> _serverUnlockedPlanIdsByState = Expando<Set<String>>(
+  'pmServerUnlockedPlanIds',
+);
+
+/// Các `clientMessageId` đã bị từ chối với lỗi `pmLocked` đã xử lý khôi phục nháp và đối soát.
+final Expando<Set<String>> _handledPmLockOutgoingIdsByState =
+    Expando<Set<String>>('pmHandledPmLockOutgoingIds');
+final Expando<String> _pmLockOutgoingSidByState = Expando<String>(
+  'pmLockOutgoingSid',
+);
 
 class _ChatLock {
   const _ChatLock({
@@ -99,6 +120,13 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     }
     final sid = widget.session?.id;
     if (sid == null || sid.isEmpty) return null;
+    final pmLock = _pmLockForSession(sid);
+    if (pmLock != null) {
+      return _ChatLock(
+        kind: _ChatLockKind.pmLocked,
+        reason: pmLockReason(pmLock.completed, pmLock.total),
+      );
+    }
     final retry = widget.pendingRetry;
     if (retry != null && retry.conversationId == sid) {
       final reason = retry.sending
@@ -124,17 +152,187 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
 
   bool get _isComposerLocked => _composerLock() != null;
 
+  /// Chỉ ép hiện lại chat box đang ẩn theo cuộn với các khóa cần người dùng nhìn/xử lý
+  /// (mất kết nối, lỗi đồng bộ, đếm ngược retry/hẹn giờ, hoặc tải trang đầu).
+  /// Khi đang nạp thêm trang lịch sử cũ (dù từ `_isLoadingMoreTurns` hay `ConversationSyncController`),
+  /// giữ nguyên trạng thái ẩn để chat box không bật lên giữa lúc đọc lịch sử.
+  bool get _shouldForceShowComposerOnLock {
+    final lock = _composerLock();
+    if (lock == null) return false;
+    if (lock.kind == _ChatLockKind.syncLoading) {
+      final lower = lock.reason.toLowerCase();
+      if (_isLoadingMoreTurns ||
+          lower.contains('lịch sử cũ') ||
+          lower.contains('lịch sử hội thoại')) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  PmModeLock? _pmLockForSession(String sid) {
+    final status = _pmModeStatusByState[this];
+    if (status != null && status.conversationId == sid && status.lock != null) {
+      return status.lock;
+    }
+    final unlockedIds = _serverUnlockedPlanIdsByState[this] ?? const <String>{};
+    for (final plan in _pmPlans) {
+      final matches =
+          plan.parentConversationId == sid || plan.rootConversationId == sid;
+      if (matches &&
+          plan.isChatLocking &&
+          !unlockedIds.contains(plan.planId)) {
+        return PmModeLock(
+          planId: plan.planId,
+          status: plan.status,
+          total: plan.lockTotalCount,
+          completed: plan.lockCompletedCount,
+          running: plan.runningCount,
+        );
+      }
+    }
+    return null;
+  }
+
+  void _handlePmModeStatusChanged(String sid, PmModeStatus? status) {
+    if (!mounted || widget.session?.id != sid) return;
+    if (status != null &&
+        status.conversationId.isNotEmpty &&
+        status.conversationId != sid) {
+      return;
+    }
+    final rawPrev = _pmModeStatusByState[this];
+    final prev = (rawPrev != null && rawPrev.conversationId == sid)
+        ? rawPrev
+        : null;
+    _pmModeStatusByState[this] = status;
+    final unlockedIds = _serverUnlockedPlanIdsByState[this] ??= <String>{};
+    var unlockChanged = false;
+    if (status?.lock != null) {
+      unlockChanged = unlockedIds.remove(status!.lock!.planId);
+    } else if (prev?.lock != null && status != null && status.lock == null) {
+      unlockChanged = unlockedIds.add(prev!.lock!.planId);
+      unawaited(_refreshPmPlans());
+    }
+    if (prev?.lock != status?.lock || unlockChanged) {
+      _applyState(() {});
+    }
+  }
+
+  void _pruneServerUnlockedPlanIds(List<PmPlan> freshPlans) {
+    final unlockedIds = _serverUnlockedPlanIdsByState[this];
+    if (unlockedIds == null || unlockedIds.isEmpty) return;
+    final stillLocking = {
+      for (final p in freshPlans)
+        if (p.isChatLocking) p.planId,
+    };
+    unlockedIds.removeWhere((id) => !stillLocking.contains(id));
+  }
+
+  void _scheduleCheckPmLockSendError() {
+    final sid = widget.session?.id ?? '';
+    if (sid.isEmpty) return;
+    if (_pmLockOutgoingSidByState[this] != sid) {
+      _pmLockOutgoingSidByState[this] = sid;
+      _handledPmLockOutgoingIdsByState[this] = <String>{};
+    }
+    final handled = _handledPmLockOutgoingIdsByState[this] ??= <String>{};
+    OutgoingMessage? match;
+    for (final msg in widget.outgoingMessages) {
+      if (msg.status != OutgoingStatus.failed ||
+          handled.contains(msg.id) ||
+          !isPmLockError(msg.error)) {
+        continue;
+      }
+      final msgRoom = msg.effectiveRoomId;
+      if (msgRoom == sid || msg.targetKey == sid || msgRoom.isEmpty) {
+        match = msg;
+        break;
+      }
+    }
+    if (match == null) return;
+    final failedMsg = match;
+    handled.add(failedMsg.id);
+    final actionToken = _conversationActionToken;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          actionToken != _conversationActionToken ||
+          widget.session?.id != sid) {
+        return;
+      }
+      _applyPmLockSendFailure(sid, actionToken, failedMsg);
+    });
+  }
+
+  void _applyPmLockSendFailure(
+    String sid,
+    int actionToken,
+    OutgoingMessage msg,
+  ) {
+    var restoredImages = false;
+    if (_promptController.text.trim().isEmpty && msg.text.isNotEmpty) {
+      _promptController.value = TextEditingValue(
+        text: msg.text,
+        selection: TextSelection.collapsed(offset: msg.text.length),
+      );
+    }
+    if (_pendingImages.isEmpty && msg.images.isNotEmpty) {
+      _pendingImages = msg.images;
+      restoredImages = true;
+    }
+    if (restoredImages) {
+      _applyState(() {});
+    }
+    final message = msg.error.trim().isNotEmpty
+        ? msg.error.trim()
+        : 'Kế hoạch PM đang chạy. Khung chat tạm khóa.';
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: context.scheme.error,
+      ),
+    );
+    unawaited(_reconcilePmLockAfterSendError(sid, actionToken));
+  }
+
+  Future<void> _reconcilePmLockAfterSendError(
+    String sid,
+    int actionToken,
+  ) async {
+    final status = await widget.pmPlansRepository.fetchPmMode(
+      widget.serverBaseUrl,
+      sid,
+    );
+    if (!mounted ||
+        actionToken != _conversationActionToken ||
+        widget.session?.id != sid) {
+      return;
+    }
+    if (status != null) {
+      _handlePmModeStatusChanged(sid, status);
+    }
+    await _refreshPmPlans();
+  }
+
   /// Khóa một khu vực tương tác trong luồng chat (thẻ quyền, kế hoạch, câu hỏi, lịch...)
   /// mà vẫn cho phép cử chỉ cuộn đi qua nhờ [IgnorePointer]. Chặn cả focus/phím tắt.
+  ///
+  /// Luôn giữ nguyên cấu trúc widget (không rẽ nhánh `if (!locked) return child`) để các
+  /// widget có trạng thái bên trong (`PermissionModeChip`, `PmModeChip`, `PmPlanBannerCard`,
+  /// thẻ quyền/câu hỏi...) không bị unmount/remount và tải lại API mỗi lần khóa/mở khóa
+  /// (ví dụ khi tải trang lịch sử cũ hoặc đổi trạng thái chạy).
   Widget _lockInteractiveArea({required bool locked, required Widget child}) {
-    if (!locked) return child;
     return IgnorePointer(
-      ignoring: true,
+      ignoring: locked,
       child: Focus(
         canRequestFocus: false,
-        descendantsAreFocusable: false,
-        descendantsAreTraversable: false,
-        child: Opacity(opacity: 0.55, child: child),
+        skipTraversal: locked,
+        descendantsAreFocusable: !locked,
+        descendantsAreTraversable: !locked,
+        child: Opacity(
+          opacity: locked ? 0.55 : 1.0,
+          child: Semantics(container: true, child: child),
+        ),
       ),
     );
   }
@@ -611,7 +809,9 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
           child: PermissionModeChip(
             serverAddress: widget.serverBaseUrl,
             provider: provider,
-            repository: AppDependencies.permissionMode,
+            repository:
+                widget.permissionModeRepository ?? AppDependencies.permissionMode,
+            connectEvents: widget.connectEvents,
           ),
         ),
       if (widget.session != null && widget.session!.id.isNotEmpty)
@@ -620,6 +820,10 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
           child: PmModeChip(
             serverAddress: widget.serverBaseUrl,
             conversationId: widget.session!.id,
+            repository: widget.pmPlansRepository,
+            connectEvents: widget.connectEvents,
+            onStatusChanged: (status) =>
+                _handlePmModeStatusChanged(widget.session!.id, status),
           ),
         ),
       // Màn hẹp / chia đôi: menu gọn project/agent; màn rộng: hai pill đầy đủ
@@ -646,6 +850,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final reduceMotion = reduceMotionOf(context);
     final highContrast = MediaQuery.highContrastOf(context);
+    _scheduleCheckPmLockSendError();
     final lock = _composerLock();
     final animDuration = reduceMotion
         ? Duration.zero
@@ -743,9 +948,11 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                       ? 'máy phụ'
                       : widget.peerHost.trim();
                   final hintText = continuingViaBridge
-                      ? 'Tiếp tục với model trên $peerLabel...'
+                      ? 'Tiếp tục trên $peerLabel...'
                       : isTurnRunning
-                      ? 'Nhắn thêm để chèn vào lượt đang chạy…'
+                      ? (compactControls
+                            ? 'Nhắn thêm khi đang chạy…'
+                            : 'Nhắn thêm để chèn vào lượt đang chạy…')
                       : compactControls
                       ? 'Nhắn cho $activeProjectName...'
                       : 'Ask anything in $activeProjectName, or type / for workflows...';
@@ -793,7 +1000,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                           // Hàng trên: toàn bộ control buttons bên trong khung text field
                           Padding(
                             key: const Key('composer-compact-controls-row'),
-                            padding: const EdgeInsets.fromLTRB(6, 4, 6, 0),
+                            padding: const EdgeInsets.fromLTRB(4, 2, 4, 0),
                             child: Row(
                               crossAxisAlignment: CrossAxisAlignment.center,
                               children: [
@@ -808,10 +1015,10 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                                     ),
                                   ),
                                 ),
-                                const SizedBox(width: 4),
+                                const SizedBox(width: 2),
                                 _buildScheduleButton(
                                   colorScheme,
-                                  size: isMobile ? 30 : 32,
+                                  size: isMobile ? 28 : 30,
                                 ),
                               ],
                             ),
@@ -819,7 +1026,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                           // Hàng dưới: ô nhập + chỉ nút đính kèm và nút gửi
                           Padding(
                             key: const Key('composer-compact-input-row'),
-                            padding: const EdgeInsets.fromLTRB(12, 2, 6, 6),
+                            padding: const EdgeInsets.fromLTRB(10, 0, 4, 4),
                             child: Row(
                               crossAxisAlignment: CrossAxisAlignment.end,
                               children: [
@@ -831,14 +1038,14 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                                     enabled: !composerLocked,
                                     readOnly: composerLocked,
                                     minLines: 1,
-                                    maxLines: 5,
+                                    maxLines: isMobile ? 4 : 5,
                                     keyboardType: TextInputType.multiline,
                                     autocorrect: false,
                                     enableSuggestions: true,
                                     textInputAction: TextInputAction.newline,
                                     style: textTheme.bodyMedium?.copyWith(
-                                      height: 1.38,
-                                      fontSize: 14,
+                                      height: 1.32,
+                                      fontSize: isMobile ? 13.5 : 14,
                                       color: colorScheme.onSurface,
                                     ),
                                     decoration: InputDecoration(
@@ -849,7 +1056,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                                       contentPadding:
                                           const EdgeInsets.symmetric(
                                             horizontal: 2,
-                                            vertical: 6,
+                                            vertical: 5,
                                           ),
                                       border: InputBorder.none,
                                       enabledBorder: InputBorder.none,
@@ -858,9 +1065,9 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                                     ),
                                   ),
                                 ),
-                                const SizedBox(width: 4),
-                                _buildAttachButton(colorScheme, size: 32),
-                                const SizedBox(width: 3),
+                                const SizedBox(width: 2),
+                                _buildAttachButton(colorScheme, size: 30),
+                                const SizedBox(width: 2),
                                 _buildSendButton(colorScheme, isTurnRunning),
                               ],
                             ),
@@ -954,10 +1161,15 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     final isError =
         lock.kind == _ChatLockKind.syncError ||
         lock.kind == _ChatLockKind.peerBlocked;
-    final accent = isError ? colorScheme.error : colorScheme.primary;
+    final isPmLocked = lock.kind == _ChatLockKind.pmLocked;
+    final accent = isError
+        ? colorScheme.error
+        : isPmLocked
+        ? context.status.warning
+        : colorScheme.primary;
     final textColor = isError
         ? colorScheme.error
-        : isLoading
+        : isLoading || isPmLocked
         ? colorScheme.onSurface
         : colorScheme.onSurfaceVariant;
     final bgColor = highContrast
@@ -987,6 +1199,11 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
       ),
       _ChatLockKind.peerBlocked => Icon(
         Icons.cloud_off_rounded,
+        size: 16,
+        color: accent,
+      ),
+      _ChatLockKind.pmLocked => Icon(
+        Icons.lock_outline_rounded,
         size: 16,
         color: accent,
       ),
@@ -1021,7 +1238,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                 key: const Key('composer-blocked'),
                 style: textTheme.bodySmall?.copyWith(
                   color: textColor,
-                  fontWeight: isLoading || isError
+                  fontWeight: isLoading || isError || isPmLocked
                       ? FontWeight.w600
                       : FontWeight.w500,
                 ),
