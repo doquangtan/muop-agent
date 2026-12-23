@@ -6,7 +6,8 @@ in PASS/FAIL từng kiểm tra. Không chạy trực tiếp: dùng `run_all.py`.
 
 Nhóm 1 (a-c) luồng thường, nhóm 2 (d-j) lỗi do model quyết, nhóm 3 (k-q) NGƯNG NGANG (kill -9, SIGTERM, restart),
 nhóm 4 (r-z) ngưng ngang khác (crash worker, dừng/hủy/xóa, đường đánh thức, idle polling),
-nhóm 5 (aa-ac) khóa chat khi plan chạy và đổi điều phối viên (`delegation/lock.rs`, `delegation/coordinator.rs`).
+nhóm 5 (aa-ae) khóa chat khi plan chạy, đổi điều phối viên (`delegation/lock.rs`, `delegation/coordinator.rs`),
+trần quota 5h và `delegate_quota` (`delegation/quota_guard.rs`).
 
 Quy ước kiểm tra: `ctx.check` (PASS/FAIL), `ctx.known(...)` (KNOWN_BUG khi một lỗi THẬT của server đã được xác
 nhận bằng chạy thật: kịch bản được giữ nguyên, lỗi ghi rõ ở mô tả), `ctx.info` ghi kết quả quan sát thật.
@@ -1305,6 +1306,253 @@ def s_ac(ctx):
              "parentConversationId của khối PM) chỉ có unit test trong delegation::coordinator và delegation::tests.")
 
 
+# ================================================================ NHÓM 5b: trần quota 5h và delegate_quota
+
+CODEX_WORKER = "codex:fake-codex"
+QUOTA_MODELS = [
+    {"model": WORKER, "enabled": True, "roleHint": "general", "maxConcurrent": 4},
+    {"model": CODEX_WORKER, "enabled": True, "roleHint": "general", "maxConcurrent": 4},
+]
+
+
+def seed_claude_quota(srv, five_hour_used=None, weekly_used=40.0):
+    """Ghi quota Claude giả vào `app_settings.claude_usage_state` của DB thử rồi khởi động lại server.
+    Trạng thái limit nạp từ DB một lần khi dùng lần đầu (`limits_state`), nên phải dừng, ghi, chạy lại.
+    `five_hour_used=None` = không có dữ liệu quota (cửa sổ rỗng). Server cô lập không có watcher quota nên số giả
+    không bị ghi đè."""
+    windows = []
+    future = lambda hours: (datetime.utcfromtimestamp(time.time() + hours * 3600).replace(microsecond=0)
+                            .isoformat() + "+00:00")
+    if five_hour_used is not None:
+        windows.append({"key": "five_hour", "label": "Phiên 5 giờ", "window": "5h",
+                        "utilization": float(five_hour_used), "resetsAt": future(2),
+                        "updatedAtMs": int(time.time() * 1000)})
+        windows.append({"key": "seven_day", "label": "Tuần (tất cả model)", "window": "weekly",
+                        "utilization": float(weekly_used), "resetsAt": future(72),
+                        "updatedAtMs": int(time.time() * 1000)})
+    state = {"windows": windows, "backoffUntilMs": 0, "lastError": "", "lastErrorAtMs": 0}
+    srv.stop()
+    path = db_path(srv)
+    with closing(sqlite3.connect(path, timeout=10)) as db:
+        db.execute("INSERT OR REPLACE INTO app_settings(key, value, updated_at) VALUES (?, ?, ?)",
+                   ("claude_usage_state", json.dumps(state), "2026-12-24T00:00:00Z"))
+        db.commit()
+    srv.start()
+
+
+def delegated_task_count(srv):
+    with closing(sqlite3.connect(f"file:{db_path(srv)}?mode=ro", uri=True, timeout=5)) as db:
+        return db.execute("SELECT COUNT(*) FROM delegated_tasks").fetchone()[0]
+
+
+def reject_plan(srv, plan_id):
+    return srv.post("/api/delegation/plan/reject", {"planId": plan_id, "reason": "dọn"})
+
+
+def quota_server(ctx, ceiling, **kw):
+    srv = ctx.server(models=QUOTA_MODELS, coordinatorQuotaCeilingPct=ceiling, **kw)
+    ctx.check("cài đặt lưu trần quota",
+              srv.get("/api/delegation/models")[1].get("coordinatorQuotaCeilingPct") == ceiling,
+              srv.get("/api/delegation/models")[1])
+    return srv
+
+
+def set_ceiling(srv, ceiling):
+    srv.configure_delegation(models=QUOTA_MODELS, coordinatorQuotaCeilingPct=ceiling)
+
+
+def s_ad(ctx):
+    """Trần quota 5h: 0 = tắt; 80 + đã dùng >= 80 chặn model cùng CLI điều phối (409, không tạo task); 70 và không có
+    dữ liệu thì không chặn; CLI khác không bị chặn; task đang chạy không bị trần dừng."""
+    srv = quota_server(ctx, 0)
+    pm = srv.pm_conversation
+
+    # ---- 1. trần 0, đã dùng 95%: giao việc cho Claude cùng CLI vẫn chạy bình thường
+    seed_claude_quota(srv, 95)
+    ctx.check("điều kiện: quota giả 5h đã dùng 95% đọc được qua API",
+              bool(srv.get("/api/quota/claude")[1].get("groups")), srv.get("/api/quota/claude")[1])
+    pid1 = new_plan(srv, [T(srv, "T1", fk("sleep=6", "ok"))])
+    ctx.check("trần 0: task gán đúng model Claude cùng CLI điều phối",
+              ptask(plan_of(srv, pid1), "T1").get("assignedModel") == WORKER, ptask(plan_of(srv, pid1), "T1"))
+    ctx.until(lambda: pstatus(srv, pid1, "T1") == "running", 20, "T1 chạy dù quota 95% (trần 0)")
+
+    # ---- 2. bật trần 80 khi quota 95% và task đang chạy: chặn việc MỚI, không đụng việc đang chạy
+    set_ceiling(srv, 80)
+    ctx.check("trần 80 lưu được, không cần restart",
+              srv.get("/api/delegation/models")[1].get("coordinatorQuotaCeilingPct") == 80)
+    n_plan_tasks = len(plan_of(srv, pid1).get("tasks", []))
+    st, res = add_task(srv, pid1, T(srv, "T2", fk("ok")))
+    err = str(res.get("error", ""))
+    ctx.check("pm_add_task chỉ định Claude bị từ chối 409, lỗi tiếng Việt nêu model, mức đã dùng và trần",
+              st == 409 and res.get("ok") is False and "bị chặn" in err and "95% >= trần 80%" in err and WORKER in err,
+              (st, res))
+    ctx.check("add-task bị chặn không thêm task vào kế hoạch",
+              len(plan_of(srv, pid1).get("tasks", [])) == n_plan_tasks and not ptask(plan_of(srv, pid1), "T2"))
+    tasks_before = delegated_task_count(srv)
+    st, res = srv.post("/api/delegation/start", {"parentConversationId": pm, "projectPath": srv.project,
+                                                 "title": "t", "prompt": fk("ok"), "model": WORKER})
+    ctx.check("delegate_start chỉ định Claude bị từ chối 409 (lỗi tiếng Việt), không tạo task",
+              st == 409 and "bị chặn" in str(res.get("error", "")) and delegated_task_count(srv) == tasks_before, (st, res))
+    ctx.check("task T1 đang chạy không bị trần dừng", pstatus(srv, pid1, "T1") in ("running", "completed")
+              and n_ev(srv, "task_failed") == 0 and n_ev(srv, "task_cancelled") == 0, kinds_counter(srv))
+    run_to_verify(srv, ctx, pid1, timeout=60)
+    ctx.check("T1 (giao khi trần 0) hoàn tất bình thường dù quota 95%", n_ev(srv, "task_completed", "T1") == 1,
+              kinds_counter(srv))
+    ctx.check("PM pass", pm_report(srv, pid1, "pass")[0] == 200)
+    ctx.until(lambda: plan_of(srv, pid1).get("status") == "completed", 20, "plan 1 completed")
+    ctx.until(lambda: not srv.streams().get(pm, {}).get("isRunning"), 30, "PM nhả lượt", fatal=False)
+
+    # ---- 3. trần 80, đã dùng 90%: nộp kế hoạch chỉ định Claude bị chặn, không tạo gì
+    seed_claude_quota(srv, 90)
+    ctx.check("điều kiện: trần 80 giữ qua restart",
+              srv.get("/api/delegation/models")[1].get("coordinatorQuotaCeilingPct") == 80)
+    tasks_before = delegated_task_count(srv)
+    st, res = srv.post("/api/delegation/plan", {
+        "parentConversationId": pm, "projectPath": srv.project, "goal": "bị chặn", "assumptions": [],
+        "verificationSteps": ["x"], "tasks": [T(srv, "T1", fk("ok"))]})
+    err = str(res.get("error", ""))
+    ctx.check("nộp kế hoạch chỉ định Claude bị từ chối 409, ok=false", st == 409 and res.get("ok") is False, (st, res))
+    ctx.check("lỗi tiếng Việt nêu model, mức đã dùng 90% và trần 80%",
+              "bị chặn" in err and "90% >= trần 80%" in err and WORKER in err, err)
+    ctx.check("không tạo kế hoạch mới", (srv.plan() or {}).get("planId") == pid1, srv.plan())
+    ctx.check("không tạo task nào", delegated_task_count(srv) == tasks_before, (tasks_before, delegated_task_count(srv)))
+    # model để trống: server tự chọn model của CLI khác (codex)
+    pid2 = new_plan(srv, [T(srv, "T1", fk("ok"), model="")], approve=False)
+    ctx.check("model để trống: tự chọn model CLI khác, không phải Claude",
+              ptask(plan_of(srv, pid2), "T1").get("assignedModel") == CODEX_WORKER, ptask(plan_of(srv, pid2), "T1"))
+    ctx.check("dọn: reject plan chờ duyệt", reject_plan(srv, pid2)[0] == 200)
+
+    # ---- 4. trần 80, đã dùng 70%: không chặn
+    seed_claude_quota(srv, 70)
+    st, res = srv.post("/api/delegation/plan", {
+        "parentConversationId": pm, "projectPath": srv.project, "goal": "dưới trần", "assumptions": [],
+        "verificationSteps": ["x"], "tasks": [T(srv, "T1", fk("ok"))]})
+    ctx.check("đã dùng 70% < trần 80%: nộp kế hoạch với Claude được (200)", st == 200 and res.get("ok"), (st, res))
+    pid3 = res.get("planId")
+    ctx.check("task gán đúng model Claude", ptask(plan_of(srv, pid3), "T1").get("assignedModel") == WORKER, plan_of(srv, pid3))
+    ctx.check("dọn: reject plan 3", reject_plan(srv, pid3)[0] == 200)
+
+    # ---- 5. trần 80, không có dữ liệu quota: không chặn
+    seed_claude_quota(srv, None)
+    st, res = srv.post("/api/delegation/plan", {
+        "parentConversationId": pm, "projectPath": srv.project, "goal": "không có số", "assumptions": [],
+        "verificationSteps": ["x"], "tasks": [T(srv, "T1", fk("ok"))]})
+    ctx.check("không có dữ liệu quota: không chặn (200)", st == 200 and res.get("ok"), (st, res))
+    pid4 = res.get("planId")
+    ctx.check("task gán đúng model Claude", ptask(plan_of(srv, pid4), "T1").get("assignedModel") == WORKER)
+    ctx.check("dọn: reject plan 4", reject_plan(srv, pid4)[0] == 200)
+    sequential(srv, ctx)
+    ctx._add("KNOWN_GAP", "trần quota với agy và Codex thật",
+             "Chỉ seed được quota Claude (claude_usage_state) bằng CLI claude giả. Nhánh agy (bucket 5h theo họ model) "
+             "và Codex (five_hour) của trần chỉ có unit test trong delegation::quota_guard; model codex: ở ca này chỉ "
+             "là model thuộc CLI khác để chứng minh không bị chặn, không chạy worker thật.")
+
+
+def mcp_stdio(srv, calls):
+    """Chạy `muop-agent-server mcp` (stdio) với môi trường của server thử và trả danh sách phản hồi theo id."""
+    import subprocess
+    messages = [{"id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "pmtest", "version": "1"}}},
+        {"method": "notifications/initialized"}, {"id": 2, "method": "tools/list"}]
+    for n, (name, args) in enumerate(calls, start=3):
+        messages.append({"id": n, "method": "tools/call", "params": {"name": name, "arguments": args}})
+    stdin = "".join(json.dumps({"jsonrpc": "2.0", **m}) + "\n" for m in messages)
+    run = subprocess.run([harness.server_binary(), "mcp"], env=srv.env(), cwd=srv.root, input=stdin,
+                         capture_output=True, encoding="utf-8", timeout=60)
+    out = {}
+    for line in run.stdout.splitlines():
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        out[r.get("id")] = r
+    return run.returncode, out
+
+
+def s_ae(ctx):
+    """GET /api/delegation/quota, tool MCP delegate_quota và khối <muop-pm-context> nhắc delegate_quota."""
+    srv = quota_server(ctx, 80)
+    pm = srv.pm_conversation
+    seed_claude_quota(srv, 90, weekly_used=40.0)
+    st, q = srv.get(f"/api/delegation/quota?conversationId={pm}")
+    ctx.need("GET /api/delegation/quota trả 200, ok", st == 200 and q.get("ok") is True, (st, q))
+    ctx.check("coordinatorModel và ceilingPct đúng", q.get("coordinatorModel") == "claude-cli:fake-pm"
+              and q.get("ceilingPct") == 80, (q.get("coordinatorModel"), q.get("ceilingPct")))
+    prov = {p["provider"]: p for p in q.get("providers", [])}
+    cl = prov.get("claude-cli", {})
+    ctx.check("provider claude-cli: fiveHour.usedPct=90, weekly.usedPct=40",
+              (cl.get("fiveHour") or {}).get("usedPct") == 90 and (cl.get("weekly") or {}).get("usedPct") == 40, cl)
+    ctx.check("claude-cli: dùng chung quota với điều phối viên và bị trần chặn",
+              cl.get("sharedWithCoordinator") is True and cl.get("blockedByCeiling") is True
+              and "quota 5h đã dùng 90%" in str(cl.get("reason")), cl)
+    cx = prov.get("codex", {})
+    ctx.check("provider codex: không dùng chung quota, không bị chặn, chưa có số 5h",
+              cx.get("sharedWithCoordinator") is False and cx.get("blockedByCeiling") is False
+              and cx.get("fiveHour") is None, cx)
+    models = {m["model"]: m for m in q.get("models", [])}
+    w, c = models.get(WORKER, {}), models.get(CODEX_WORKER, {})
+    ctx.check("models: Claude không khả dụng kèm lý do trần", w.get("available") is False
+              and "quota 5h đã dùng 90%" in str(w.get("reason")) and "trần 80%" in str(w.get("reason")), w)
+    ctx.check("models: Codex khả dụng, không có lý do", c.get("available") is True and not c.get("reason"), c)
+    ctx.check("advice là danh sách có lời khuyên trần và cân bằng tải",
+              any("trần 80%" in a for a in q.get("advice", [])) and any("cổng chặn" in a for a in q.get("advice", [])),
+              q.get("advice"))
+    ctx.check("không đọc từ CLI: server không gọi CLI claude để lấy quota",
+              not [r for r in srv.fake_log_records() if r.get("event") == "turn" and "usage" in (r.get("prompt") or "")])
+
+    # đã dùng 70%: không chặn
+    seed_claude_quota(srv, 70, weekly_used=40.0)
+    q = srv.get(f"/api/delegation/quota?conversationId={pm}")[1]
+    cl = {p["provider"]: p for p in q.get("providers", [])}.get("claude-cli", {})
+    w = {m["model"]: m for m in q.get("models", [])}.get(WORKER, {})
+    ctx.check("70% < trần: fiveHour.usedPct=70, không bị chặn, model khả dụng",
+              (cl.get("fiveHour") or {}).get("usedPct") == 70 and cl.get("blockedByCeiling") is False
+              and w.get("available") is True, (cl, w))
+
+    # conversation lạ không làm server lỗi
+    st, q2 = srv.get("/api/delegation/quota?conversationId=khong-co")
+    ctx.check("conversation lạ: vẫn 200 ok, coordinatorModel rỗng, không chặn", st == 200 and q2.get("ok") is True
+              and not q2.get("coordinatorModel") and not any(p.get("blockedByCeiling") for p in q2.get("providers", [])),
+              (st, q2))
+
+    # MCP stdio: tools/list có delegate_quota, tools/call trả đúng số seed
+    seed_claude_quota(srv, 90, weekly_used=40.0)
+    rc, out = mcp_stdio(srv, [("delegate_quota", {"parentConversationId": pm})])
+    ctx.check("MCP stdio thoát mã 0", rc == 0, rc)
+    names = [t["name"] for t in (out.get(2, {}).get("result", {}).get("tools") or [])]
+    ctx.check("tools/list có delegate_quota", "delegate_quota" in names, names)
+    tool = next((t for t in out.get(2, {}).get("result", {}).get("tools", []) if t["name"] == "delegate_quota"), {})
+    ctx.check("delegate_quota mô tả tiếng Việt, có tham số parentConversationId",
+              bool(tool.get("description")) and "parentConversationId" in json.dumps(tool.get("inputSchema", {})), tool)
+    call = out.get(3, {}).get("result", {})
+    body = {}
+    try:
+        body = json.loads(((call.get("content") or [{}])[0]).get("text", "{}"))
+    except ValueError:
+        pass
+    ctx.check("tools/call delegate_quota không lỗi và trả usedPct=90 của claude-cli", call.get("isError") is False
+              and next((p for p in body.get("providers", []) if p.get("provider") == "claude-cli"), {})
+              .get("fiveHour", {}).get("usedPct") == 90, call)
+
+    # khối <muop-pm-context> gửi tới CLI giả nhắc delegate_quota và bảng priority ghi trần
+    before = len(fake_turns(srv, pm))
+    st, res = srv.post("/api/chat/send", {"prompt": "hỏi tiến độ [[FAKE ok]]", "projectPath": srv.project,
+                                          "conversationId": pm, "agentName": "", "model": "claude-cli:fake-pm",
+                                          "images": [], "pmMode": True, "clientMessageId": "ae-ctx"})
+    ctx.need("gửi lượt PM mode", st == 200 and res.get("ok"), (st, res))
+    srv.wait_turn_done(pm, timeout=30)
+    turns = fake_turns(srv, pm)[before:]
+    full = "\n".join(t.get("prompt_full", "") for t in turns)
+    ctx.check("prompt tới CLI có khối <muop-pm-context>", "<muop-pm-context" in full, full[:300])
+    ctx.check("khối PM nhắc tool delegate_quota", "delegate_quota" in full)
+    ctx.check("khối PM là bản đầy đủ protocol 5", 'version="5"' in full, re.findall(r'<muop-pm-context[^>]*>', full))
+    ctx.info("bảng priority trong khối PM có dòng trần", "quota 5h đã dùng 90%" in full)
+    ctx.check("bảng priority ghi model bị trần chặn", "quota 5h đã dùng 90% >= trần 80%" in full)
+    ctx._add("KNOWN_GAP", "quotaHint của task_failed rate_limit và lời khuyên khi chạy agy/Codex thật",
+             "quotaHint chỉ có unit test (delegation::tests::rate_limit_failure_has_quota_hint...). Ca h chỉ kiểm "
+             "failureKind, không kiểm trường mới. agy/Codex thật không chạy trong bộ cô lập.")
+
+
 # ================================================================ danh sách
 
 SCENARIOS = [
@@ -1338,4 +1586,6 @@ SCENARIOS = [
     ("aa", 5, "chat_lock", "khóa chat khi plan chạy; pm-event vẫn giao; xong thì gửi được", 240, s_aa),
     ("ab", 5, "coordinator_switch", "đổi điều phối viên khi PM cũ đang chạy: chuyển giao + nhật ký", 240, s_ab),
     ("ac", 5, "coordinator_errors", "đổi điều phối viên: 409 không plan/đã đóng, 400 model sai", 240, s_ac),
+    ("ad", 5, "quota_ceiling", "trần quota 5h: 0 tắt; 80 chặn khi đã dùng 90; 70 hoặc không có dữ liệu thì không chặn", 300, s_ad),
+    ("ae", 5, "quota_tool", "GET /api/delegation/quota, MCP delegate_quota, khối PM nhắc delegate_quota", 240, s_ae),
 ]

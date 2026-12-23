@@ -41,6 +41,8 @@ ghi `{"takeover": true, ...}` vào $PM_INBOX rồi trả lời.
 Prompt không có đánh dấu nào: trả lời "FAKE-REPLY"; nếu prompt có chỉ dẫn <muop-report> (prompt worker) thì
 kèm báo cáo done.
 
+Mỗi bản ghi `turn` trong FAKE_LOG có `prompt` (400 ký tự đầu), `prompt_full` (nguyên văn phần chữ nhận được,
+gồm khối `[Tệp đính kèm]` nếu có) và `image_blocks` (số block image của dòng user).
 Biến môi trường: FAKE_LOG (nhật ký JSONL mọi lượt), PM_INBOX (JSONL phong bì PM đã nhận), PORT hoặc
 MUOP_API_BASE (địa chỉ REST của server để ack), FAKE_STATE_DIR.
 """
@@ -224,6 +226,13 @@ def user_text(message):
         if isinstance(block, dict) and block.get("type") == "text":
             parts.append(block.get("text", ""))
     return "\n".join(parts)
+
+
+def image_block_count(message):
+    content = (message or {}).get("content")
+    if not isinstance(content, list):
+        return 0
+    return sum(1 for b in content if isinstance(b, dict) and b.get("type") == "image")
 
 
 def safe_write_files(cwd, names):
@@ -412,7 +421,8 @@ def run_turn(session, message):
         handle_pm_envelope(session, text, noack=True)
         verbs.add("ratelimit")
     log("turn", sid=session.sid, model=session.model, turn=session.turns, cwd=session.cwd,
-        prompt=text[:400], verbs=sorted(verbs), kv=kv, envelope=envelope, takeover=bool(takeover))
+        prompt=text[:400], prompt_full=text, image_blocks=image_block_count(message),
+        verbs=sorted(verbs), kv=kv, envelope=envelope, takeover=bool(takeover))
 
     session.init_event()
     session.write_record("user", {"role": "user", "content": text})

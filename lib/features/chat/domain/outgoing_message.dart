@@ -2,13 +2,13 @@ import 'dart:math';
 
 import 'package:muop_agent/features/chat/domain/chat_entities.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
+import 'package:muop_agent/features/sessions/domain/step_merge.dart';
 
 /// Trạng thái của bong bóng tin nhắn tạm trong danh sách chat.
 ///
 /// Theo mục 5 của kế hoạch đồng bộ ChatView:
 /// - `sending`: vừa bấm gửi, hiện "Đang gửi…" và khóa bấm đúp ngay khung hình đầu.
-/// - `sent`: máy chủ đã xác nhận `accepted`; giữ tin hiện bên phía user cho tới khi nhận bất kỳ
-///   event nào cập nhật luồng tin mới (`conversation:update` / `conversation:stream` hoặc bước thật).
+/// - `sent`: đã được máy chủ nhận, chờ bước USER_INPUT thay thế.
 /// - `failed`: máy chủ xác nhận gửi thất bại; giữ nội dung, ảnh và nút "Thử lại" dùng lại [OutgoingMessage.id].
 ///
 /// Trạng thái `pending`/`unknown` (timeout hoặc mất ACK) được tách sang [OutgoingReconciliation].
@@ -26,6 +26,7 @@ class OutgoingMessage {
     required this.agentName,
     required this.createdAt,
     this.status = OutgoingStatus.sending,
+    this.afterStepKey = '',
     this.error = '',
     this.conversationId = '',
     this.rootId = '',
@@ -46,6 +47,9 @@ class OutgoingMessage {
   final String agentName;
   final DateTime createdAt;
   final OutgoingStatus status;
+
+  /// Bước cuối trước khi gửi, để tránh nhận nhầm lịch sử cũ khi bridge thiếu clientMessageId.
+  final String afterStepKey;
   final String error;
   final String conversationId;
   final String rootId;
@@ -61,12 +65,23 @@ class OutgoingMessage {
 
   int get imageCount => images.length;
 
+  int get imageAttachmentCount => images.where((a) => a.isImage).length;
+
+  int get fileAttachmentCount => images.where((a) => !a.isImage).length;
+
+  List<ChatImageAttachment> get imageAttachments =>
+      images.where((a) => a.isImage).toList(growable: false);
+
+  List<ChatImageAttachment> get fileAttachments =>
+      images.where((a) => !a.isImage).toList(growable: false);
+
   /// Room đích ưu tiên `rootId`, dự phòng `conversationId`.
   String get effectiveRoomId => rootId.isNotEmpty ? rootId : conversationId;
 
   OutgoingMessage copyWith({
     String? targetKey,
     OutgoingStatus? status,
+    String? afterStepKey,
     String? error,
     String? conversationId,
     String? rootId,
@@ -84,6 +99,7 @@ class OutgoingMessage {
       agentName: agentName,
       createdAt: createdAt,
       status: status ?? this.status,
+      afterStepKey: afterStepKey ?? this.afterStepKey,
       error: error ?? this.error,
       conversationId: conversationId ?? this.conversationId,
       rootId: rootId ?? this.rootId,
@@ -149,6 +165,7 @@ class OutgoingDispatchState {
     this.unconfirmedById = const {},
     this.settledIds = const {},
     this.inFlightIds = const {},
+    this.claimedStepKeys = const {},
   });
 
   /// Chỉ chứa tin `sending`, `sent` hoặc `failed`, khóa theo `targetKey`.
@@ -163,6 +180,10 @@ class OutgoingDispatchState {
 
   /// Các `clientMessageId` đang có lệnh gửi chạy, chặn bấm đúp ngay khung hình đầu.
   final Set<String> inFlightIds;
+
+  /// Các bước `USER_INPUT` không có `clientMessageId` đã được dùng để chốt một tin tạm
+  /// (khóa theo `roomId|stepKey`), tránh một bước làm mất hai tin giống nhau gửi kế tiếp.
+  final Set<String> claimedStepKeys;
 
   List<OutgoingMessage> visibleFor(String targetKey) =>
       visibleByKey[targetKey] ?? const [];
@@ -227,6 +248,7 @@ OutgoingDispatchState startOutgoing(
     unconfirmedById: nextUnconfirmed,
     settledIds: state.settledIds,
     inFlightIds: {...state.inFlightIds, id},
+    claimedStepKeys: state.claimedStepKeys,
   );
 }
 
@@ -236,8 +258,9 @@ OutgoingDispatchState startOutgoing(
 /// `pending`/`unknown` hoặc tin đã chốt.
 OutgoingDispatchState retryOutgoing(
   OutgoingDispatchState state,
-  String clientMessageId,
-) {
+  String clientMessageId, {
+  String? afterStepKey,
+}) {
   final id = clientMessageId.trim();
   if (id.isEmpty || state.isBlockedFromSubmit(id)) return state;
 
@@ -246,13 +269,18 @@ OutgoingDispatchState retryOutgoing(
 
   final nextVisible = _replaceVisibleMessage(
     state.visibleByKey,
-    failed.copyWith(status: OutgoingStatus.sending, error: ''),
+    failed.copyWith(
+      status: OutgoingStatus.sending,
+      error: '',
+      afterStepKey: afterStepKey,
+    ),
   );
   return OutgoingDispatchState(
     visibleByKey: nextVisible,
     unconfirmedById: state.unconfirmedById,
     settledIds: state.settledIds,
     inFlightIds: {...state.inFlightIds, id},
+    claimedStepKeys: state.claimedStepKeys,
   );
 }
 
@@ -260,9 +288,8 @@ OutgoingDispatchState retryOutgoing(
 ///
 /// - `accepted`: nếu widget đang hiện (`sending`) thì giữ lại ở trạng thái `sent` bên phía user
 ///   (chuyển `targetKey` sang `effectiveRoomId` nếu là tin đầu của chat mới) cho tới khi nhận
-///   event cập nhật luồng tin mới; đồng thời xóa bản ghi đối soát và đánh dấu đã chốt.
-///   Nếu bản ghi chỉ nằm trong `unconfirmedById` (tra cứu lại sau `unknown`/`pending`) thì không
-///   tự dựng lại bong bóng vào danh sách chat.
+///   bước người dùng tương ứng, đồng thời xóa bản ghi đối soát và đánh dấu đã chốt.
+///   Khi đối soát xác nhận gửi thành công, dùng lại nội dung còn giữ ở `unconfirmedById`.
 /// - `failed`: giữ/khôi phục widget lỗi kèm nội dung, ảnh và nút "Thử lại" (dùng lại cùng mã).
 /// - `pending`/`unknown`: gỡ widget tạm khỏi danh sách chat, giữ bản ghi đối soát ngoài danh sách.
 /// - Nếu mã đã được chốt trước đó (ví dụ socket đến trước ACK), ACK trễ không dựng lại widget.
@@ -275,25 +302,14 @@ OutgoingDispatchState settleOutgoingByResult(
   final id = (clientMessageId ?? result.clientMessageId).trim();
   if (id.isEmpty) return state;
 
+  // ACK lặp không được xóa tin sent đang chờ lịch sử hay dựng lại tin đã được thay thế.
+  if (state.settledIds.contains(id)) return state;
   final nextInFlight = Set<String>.from(state.inFlightIds)..remove(id);
-
-  // Socket đến trước hoặc lần gửi trước đã accepted: bỏ qua ACK muộn để không dựng lại widget.
-  if (state.settledIds.contains(id)) {
-    final cleanedVisible = _removeVisibleId(state.visibleByKey, id);
-    final cleanedUnconfirmed = Map<String, OutgoingReconciliation>.from(
-      state.unconfirmedById,
-    )..remove(id);
-    return OutgoingDispatchState(
-      visibleByKey: cleanedVisible,
-      unconfirmedById: cleanedUnconfirmed,
-      settledIds: state.settledIds,
-      inFlightIds: nextInFlight,
-    );
-  }
 
   switch (result.status) {
     case ChatSendStatus.accepted:
-      final current = state.findVisibleById(id);
+      final current =
+          state.findVisibleById(id) ?? state.unconfirmedById[id]?.message;
       final nextUnconfirmed = Map<String, OutgoingReconciliation>.from(
         state.unconfirmedById,
       )..remove(id);
@@ -316,6 +332,7 @@ OutgoingDispatchState settleOutgoingByResult(
           unconfirmedById: nextUnconfirmed,
           settledIds: {...state.settledIds, id},
           inFlightIds: nextInFlight,
+          claimedStepKeys: state.claimedStepKeys,
         );
       }
       return OutgoingDispatchState(
@@ -323,6 +340,7 @@ OutgoingDispatchState settleOutgoingByResult(
         unconfirmedById: nextUnconfirmed,
         settledIds: {...state.settledIds, id},
         inFlightIds: nextInFlight,
+        claimedStepKeys: state.claimedStepKeys,
       );
 
     case ChatSendStatus.failed:
@@ -337,6 +355,7 @@ OutgoingDispatchState settleOutgoingByResult(
           unconfirmedById: nextUnconfirmed,
           settledIds: state.settledIds,
           inFlightIds: nextInFlight,
+          claimedStepKeys: state.claimedStepKeys,
         );
       }
       final failed = source.copyWith(
@@ -356,6 +375,7 @@ OutgoingDispatchState settleOutgoingByResult(
         unconfirmedById: nextUnconfirmed,
         settledIds: state.settledIds,
         inFlightIds: nextInFlight,
+        claimedStepKeys: state.claimedStepKeys,
       );
 
     case ChatSendStatus.pending:
@@ -388,6 +408,7 @@ OutgoingDispatchState settleOutgoingByResult(
         unconfirmedById: nextUnconfirmed,
         settledIds: state.settledIds,
         inFlightIds: nextInFlight,
+        claimedStepKeys: state.claimedStepKeys,
       );
   }
 }
@@ -409,46 +430,65 @@ OutgoingDispatchState settleOutgoingFromSocket(
     )..remove(id),
     settledIds: {...state.settledIds, id},
     inFlightIds: Set<String>.from(state.inFlightIds)..remove(id),
+    claimedStepKeys: state.claimedStepKeys,
   );
 }
 
-/// Xóa toàn bộ bong bóng `sent` của [roomId] (và [extraTargetKeys] nếu có) ngay khi nhận bất kỳ
-/// event nào cập nhật luồng tin mới (`conversation:update`, `conversation:stream`, hoặc bản bridge).
-/// Giữ nguyên tin `sending` và `failed`.
-OutgoingDispatchState clearSentOutgoingForRoom(
+/// Đối soát các tin còn lại sau khi đã ghép theo clientMessageId.
+/// Một số máy phụ (hoặc bước trùng trong cùng cửa sổ thời gian) không trả mã tin.
+/// Chỉ dùng bước người dùng mới trong đúng room, khớp nội dung và số ảnh.
+/// Mỗi bước chỉ thay được đúng một tin đã gửi (lưu vĩnh viễn trong `claimedStepKeys`
+/// để tin gửi sau hoặc còn đang `sending` không ghép nhầm vào bước đã thuộc tin trước).
+OutgoingDispatchState reconcileUnlinkedOutgoing(
   OutgoingDispatchState state,
-  String roomId, {
-  Set<String> extraTargetKeys = const {},
+  String roomId,
+  List<AgentStep> steps, {
+  String? requestedId,
+  bool turnEnded = false,
 }) {
-  final target = roomId.trim();
-  if (target.isEmpty && extraTargetKeys.isEmpty) return state;
-
-  var changed = false;
-  final next = <String, List<OutgoingMessage>>{};
-  for (final entry in state.visibleByKey.entries) {
-    final keyMatches =
-        (target.isNotEmpty && entry.key == target) ||
-        extraTargetKeys.contains(entry.key);
-    final filtered = <OutgoingMessage>[];
-    for (final m in entry.value) {
-      final matchesRoom =
-          keyMatches || (target.isNotEmpty && m.effectiveRoomId == target);
-      if (m.status == OutgoingStatus.sent && matchesRoom) {
-        changed = true;
-      } else {
-        filtered.add(m);
+  if (roomId.isEmpty || state.visibleByKey.isEmpty) return state;
+  var next = state;
+  final claimed = Set<String>.from(state.claimedStepKeys);
+  var claimedChanged = false;
+  for (final key in {roomId, ?requestedId}) {
+    for (final message in state.visibleFor(key)) {
+      if (message.status != OutgoingStatus.sent) continue;
+      // Steer có thể chỉ chèn chỉ dẫn vào lượt đang chạy, không sinh bước riêng.
+      if (turnEnded && message.delivery == 'steer') {
+        next = settleOutgoingFromSocket(next, message.id);
+        continue;
+      }
+      final anchor = message.afterStepKey;
+      final start = anchor.isEmpty
+          ? 0
+          : steps.lastIndexWhere((s) => stepKey(s) == anchor) + 1;
+      if (start == 0 && anchor.isNotEmpty) continue;
+      for (var i = start; i < steps.length; i++) {
+        final step = steps[i];
+        if (step.type != 'USER_INPUT' ||
+            step.clientMessageId.isNotEmpty ||
+            step.imageCount != message.imageAttachmentCount ||
+            step.fileNames.length != message.fileAttachmentCount ||
+            (message.text.trim().isNotEmpty &&
+                step.content.trim() != message.text.trim())) {
+          continue;
+        }
+        final scopedStepKey = '$roomId|${stepKey(step)}';
+        if (claimed.add(scopedStepKey)) {
+          claimedChanged = true;
+          next = settleOutgoingFromSocket(next, message.id);
+          break;
+        }
       }
     }
-    if (filtered.isNotEmpty) {
-      next[entry.key] = filtered;
-    }
   }
-  if (!changed) return state;
+  if (!claimedChanged) return next;
   return OutgoingDispatchState(
-    visibleByKey: next,
-    unconfirmedById: state.unconfirmedById,
-    settledIds: state.settledIds,
-    inFlightIds: state.inFlightIds,
+    visibleByKey: next.visibleByKey,
+    unconfirmedById: next.unconfirmedById,
+    settledIds: next.settledIds,
+    inFlightIds: next.inFlightIds,
+    claimedStepKeys: claimed,
   );
 }
 
@@ -469,6 +509,7 @@ OutgoingDispatchState cancelOutgoing(
     unconfirmedById: state.unconfirmedById,
     settledIds: state.settledIds,
     inFlightIds: state.inFlightIds,
+    claimedStepKeys: state.claimedStepKeys,
   );
 }
 
@@ -486,12 +527,13 @@ OutgoingDispatchState removeUnconfirmedOutgoing(
     )..remove(id),
     settledIds: state.settledIds,
     inFlightIds: state.inFlightIds,
+    claimedStepKeys: state.claimedStepKeys,
   );
 }
 
 /// Tin tạm cần hiển thị trên khung chat: `sending`, `sent` và `failed`.
 /// Tin `sending`/`failed` đã nằm trong [settledClientMessageIds] bị ẩn; tin `sent` được giữ hiển thị
-/// cho tới khi nhận event cập nhật luồng tin mới.
+/// cho tới khi bước người dùng tương ứng xuất hiện.
 ///
 /// Không so khớp nội dung, không dùng `baselineCount`, và không ẩn `steer`
 /// theo trạng thái lượt. Tham số [steps], [now], [turnRunning] được giữ để tương thích chữ ký gọi cũ.

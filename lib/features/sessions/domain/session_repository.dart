@@ -5,6 +5,27 @@ import 'package:muop_agent/features/chat/domain/chat_entities.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 import 'package:muop_agent/features/sessions/domain/session_share.dart';
 
+/// Kết quả dọn các conversation cũ không ghim vào Thùng rác (`POST /api/conversation/clean`).
+class CleanOldConversationsResult {
+  const CleanOldConversationsResult({
+    required this.ok,
+    this.cleanedCount = 0,
+    this.cleanedIds = const [],
+    this.olderThanDays = 30,
+    this.dryRun = false,
+    this.message = '',
+    this.error = '',
+  });
+
+  final bool ok;
+  final int cleanedCount;
+  final List<String> cleanedIds;
+  final int olderThanDays;
+  final bool dryRun;
+  final String message;
+  final String error;
+}
+
 /// Interface (domain) của feature sessions. Presentation chỉ phụ thuộc interface này.
 abstract class SessionRepository {
   Stream<List<ConversationSession>> get sessionsListStream;
@@ -52,6 +73,16 @@ abstract class SessionRepository {
     required String address,
     required String conversationId,
   });
+
+  /// Dọn các conversation quá [olderThanDays] ngày không tương tác, không ghim vào Thùng rác.
+  Future<CleanOldConversationsResult> cleanOldConversations({
+    required String address,
+    int olderThanDays = 30,
+    bool dryRun = false,
+  }) async => const CleanOldConversationsResult(
+    ok: false,
+    error: 'Chưa hỗ trợ dọn conversation cũ',
+  );
 
   /// Ghim hoặc bỏ ghim conversation trong project (lưu trên máy chủ). Chỉ đổi trạng thái khi máy chủ xác nhận.
   Future<ServerActionResult> setConversationPinned({

@@ -103,12 +103,11 @@ void main() {
       expect(inputRect.right, lessThanOrEqualTo(frameRect.right));
       expect(controlsRect.bottom, lessThanOrEqualTo(inputRect.top));
 
-      // Các nút điều khiển nằm trong hàng trên
+      // Các nút điều khiển nằm trong hàng trên (không còn nút chọn project/agent)
       for (final finder in [
         find.byTooltip('Lệnh / & Kỹ năng'),
         find.byType(PermissionModeChip),
         find.byType(PmModeChip),
-        find.byIcon(Icons.tune_rounded),
         find.byTooltip('Hẹn giờ gửi'),
       ]) {
         expect(
@@ -117,6 +116,9 @@ void main() {
         );
         expect(find.descendant(of: inputRow, matching: finder), findsNothing);
       }
+      expect(find.byIcon(Icons.tune_rounded), findsNothing);
+      expect(find.byTooltip('Chọn Project Workspace'), findsNothing);
+      expect(find.byTooltip('Chọn Agent'), findsNothing);
 
       // Hàng dưới chỉ có ô nhập, nút đính kèm và nút gửi
       expect(
@@ -179,6 +181,9 @@ void main() {
       find.byKey(const Key('composer-compact-controls-row')),
       findsNothing,
     );
+    expect(find.byTooltip('Chọn Project Workspace'), findsNothing);
+    expect(find.byTooltip('Chọn Agent'), findsNothing);
+    expect(find.byIcon(Icons.tune_rounded), findsNothing);
     expect(find.byKey(const Key('composer-compact-input-row')), findsNothing);
     expect(find.byKey(const Key('composer-text-field')), findsOneWidget);
     expect(find.byTooltip('Lệnh / & Kỹ năng'), findsOneWidget);

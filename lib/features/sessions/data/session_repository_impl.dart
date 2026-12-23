@@ -243,6 +243,60 @@ class SessionRepositoryImpl implements SessionRepository {
   }
 
   @override
+  Future<CleanOldConversationsResult> cleanOldConversations({
+    required String address,
+    int olderThanDays = 30,
+    bool dryRun = false,
+  }) async {
+    const failureMessage = 'Không dọn được conversation cũ';
+    try {
+      final reply = await httpRequest(
+        'POST',
+        Uri.parse('${normalizeBaseUrl(address)}/api/conversation/clean'),
+        json: {'olderThanDays': olderThanDays, 'dryRun': dryRun},
+        timeout: const Duration(seconds: 25),
+      );
+      Map<String, dynamic>? map;
+      try {
+        final decoded = jsonDecode(reply.text);
+        if (decoded is Map<String, dynamic>) map = decoded;
+      } catch (_) {}
+      final ok =
+          reply.status >= 200 && reply.status < 300 && map?['ok'] == true;
+      if (ok) {
+        final rawIds = map?['cleanedIds'];
+        final ids = rawIds is List
+            ? rawIds.map((e) => '$e').where((e) => e.isNotEmpty).toList()
+            : const <String>[];
+        final count = (map?['cleanedCount'] as num?)?.toInt() ?? ids.length;
+        final days = (map?['olderThanDays'] as num?)?.toInt() ?? olderThanDays;
+        return CleanOldConversationsResult(
+          ok: true,
+          cleanedCount: count,
+          cleanedIds: ids,
+          olderThanDays: days,
+          dryRun: map?['dryRun'] == true || dryRun,
+          message: map?['message'] as String? ?? '',
+        );
+      }
+      final serverError = map?['error'] as String? ?? '';
+      return CleanOldConversationsResult(
+        ok: false,
+        olderThanDays: olderThanDays,
+        dryRun: dryRun,
+        error: serverError.isNotEmpty ? serverError : failureMessage,
+      );
+    } catch (_) {
+      return CleanOldConversationsResult(
+        ok: false,
+        olderThanDays: olderThanDays,
+        dryRun: dryRun,
+        error: '$failureMessage (không kết nối được máy chủ)',
+      );
+    }
+  }
+
+  @override
   Future<ServerActionResult> setConversationPinned({
     required String address,
     required String conversationId,

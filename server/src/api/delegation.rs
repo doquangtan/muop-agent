@@ -109,9 +109,24 @@ pub async fn handle_list_models() -> impl IntoResponse {
             "maxSubagents": settings.max_subagents,
             "maxConcurrentTotal": settings.max_concurrent_total,
             "autoFallbackOnError": settings.auto_fallback_on_error,
+            "coordinatorQuotaCeilingPct": settings.coordinator_quota_ceiling_pct,
             "models": items,
         })),
     )
+}
+
+/// `GET /api/delegation/quota?conversationId=...` — quota 5h/tuần từng CLI, task đang chạy và model khả dụng.
+/// Chỉ đọc quota đã lưu (DB), không gọi CLI.
+pub async fn handle_quota_get(Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
+    let cid = q
+        .get("conversationId")
+        .or_else(|| q.get("id"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let report = tokio::task::spawn_blocking(move || delegation::quota_guard::report_for(&cid))
+        .await
+        .unwrap_or_else(|_| json!({ "ok": false, "error": "Không đọc được quota" }));
+    (StatusCode::OK, Json(report))
 }
 
 /// `GET /api/delegation/pm-mode?conversationId=...`

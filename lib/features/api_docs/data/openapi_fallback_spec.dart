@@ -464,6 +464,14 @@ class OpenApiFallbackSpec {
       bodyExample: {'conversationId': 'conv-123'},
     );
     addOp(
+      '/api/conversation/clean',
+      'post',
+      'Projects & Trash',
+      'cleanOldConversations',
+      'Dọn conversation quá 1 tháng không tương tác, không ghim vào Thùng rác',
+      bodyExample: {'olderThanDays': 30, 'dryRun': false},
+    );
+    addOp(
       '/api/project/agents',
       'get',
       'Projects & Trash',

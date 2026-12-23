@@ -116,18 +116,22 @@ pub(super) fn parse_single_agent_step(
         describe_step_vietnamese(&step_type, &tool_calls, &content, &thinking);
     let step_agent = classify_step_agent(&step_type, &tool_calls, &content, &thinking);
     // Agy ghi khối ảnh đính kèm vào prompt: tách ra để hiển thị chữ sạch và đếm số ảnh
-    let (user_content, image_paths) = if step_type == "USER_INPUT" {
+    let (user_content, image_paths, file_names) = if step_type == "USER_INPUT" {
         let (text, paths) = crate::chat::attachments::split_agy_attachments(
             &clean_user_request_envelope(&step_type, &content),
         );
         let clean = crate::chat::attachments::strip_agy_workdir_note(&text);
+        // Khối `[Tệp đính kèm]` nằm trước ghi chú thư mục và khối ảnh nên còn lại sau hai bước trên
+        let (clean, files) = crate::chat::attachments::split_file_block(&clean);
         (
             crate::chat::attachments::strip_bridge_context(&clean),
             paths,
+            crate::chat::attachments::file_names_of(&files),
         )
     } else {
         (
             clean_user_request_envelope(&step_type, &content),
+            Vec::new(),
             Vec::new(),
         )
     };
@@ -146,6 +150,7 @@ pub(super) fn parse_single_agent_step(
         content: user_content,
         image_count,
         image_urls,
+        file_names,
         thinking,
         tool_calls,
         input_tokens: in_tok,
@@ -249,6 +254,42 @@ fn full_step_map(transcript: &Path, step_index: usize) -> Option<Value> {
         .rev()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .find(|v| v.get("step_index").and_then(|s| s.as_u64()) == Some(step_index as u64))
+}
+
+#[cfg(test)]
+mod file_block_tests {
+    use super::*;
+    use crate::chat::attachments::{agy_prompt, agy_workdir_note, FILE_BLOCK_HEADER};
+
+    #[test]
+    fn agy_user_step_hides_file_block_and_lists_file_names() {
+        let prompt = format!(
+            "Tóm tắt giúp{}\n\n{FILE_BLOCK_HEADER}\n- báo cáo.pdf (1.5 KB) -> /u/files/1/bao cao.pdf\n- ghi chú.txt (12 B) -> /u/files/2/ghi chu.txt\nHãy đọc các tệp trên bằng công cụ đọc file trước khi trả lời.{}",
+            "",
+            agy_workdir_note("/mnt/p")
+        );
+        let prompt = agy_prompt(&prompt, &[]);
+        let map = serde_json::json!({
+            "source": "USER",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": prompt,
+        });
+        let step = parse_single_agent_step(&map, 3, Utc::now());
+        assert_eq!(step.content, "Tóm tắt giúp");
+        assert_eq!(step.file_names, vec!["báo cáo.pdf", "ghi chú.txt"]);
+        assert_eq!(step.image_count, 0);
+    }
+
+    #[test]
+    fn agy_user_step_without_files_has_no_file_names() {
+        let map = serde_json::json!({
+            "source": "USER", "type": "USER_INPUT", "status": "DONE", "content": "Xin chào",
+        });
+        let step = parse_single_agent_step(&map, 0, Utc::now());
+        assert_eq!(step.content, "Xin chào");
+        assert!(step.file_names.is_empty());
+    }
 }
 
 #[cfg(test)]

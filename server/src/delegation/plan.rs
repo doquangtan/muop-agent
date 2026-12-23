@@ -236,6 +236,10 @@ fn prepare_task(
         "small" | "medium" | "large" => t.estimated_complexity.trim().to_ascii_lowercase(),
         _ => "medium".to_string(),
     };
+    // Model chỉ định rõ mà trần quota 5h của điều phối viên đang chặn: từ chối, không tạo task.
+    if let Some(error) = selector::explicit_block(ctx, &t.model) {
+        return Err((409, format!("Task '{id}': {error}")));
+    }
     let sel_ctx = selector::SelectionContext {
         requested_model: t.model.trim().to_string(),
         preferred_role_hint: hint.clone(),
@@ -286,12 +290,14 @@ fn prepare_task(
     })
 }
 
-fn selection_context(settings: &DelegationSettings) -> selector::SelectionContext {
-    selector::SelectionContext {
+fn selection_context(settings: &DelegationSettings, root: &str) -> selector::SelectionContext {
+    let mut ctx = selector::SelectionContext {
         running_by_model: running_by_model_map(settings),
         quota_pct_by_model: current_quota_pct_map(),
         ..Default::default()
-    }
+    };
+    super::quota_guard::apply_to_context(&mut ctx, settings, root);
+    ctx
 }
 
 fn set_waves(tasks: &mut [PmPlanTaskDto]) -> PlanResult<()> {
@@ -346,7 +352,7 @@ pub fn submit_plan(state: &AppState, req: PmPlanSubmitRequest) -> Result<PmPlanD
             .unwrap_or_default()
     };
 
-    let ctx = selection_context(&settings);
+    let ctx = selection_context(&settings, &root_id);
     let mut tasks = Vec::with_capacity(req.tasks.len());
     for (idx, t) in req.tasks.into_iter().enumerate() {
         let id = if t.id.trim().is_empty() {
@@ -806,6 +812,7 @@ pub async fn dispatch_ready_tasks(state: AppState, plan_id: &str) {
             let Ok(mut current) = load_plan(plan_id) else {
                 return;
             };
+            let root = current.root_conversation_id.clone();
             let slot = &mut current.tasks[idx];
             if slot.status == "running" && slot.task_id.is_empty() {
                 slot.status = "failed".to_string();
@@ -826,6 +833,7 @@ pub async fn dispatch_ready_tasks(state: AppState, plan_id: &str) {
                         slot.retries_used,
                         false,
                         &settings,
+                        &root,
                     ),
                 );
                 if save_plan(Some(&state), &mut current, vec![event]).is_err() {
@@ -1111,7 +1119,8 @@ pub async fn add_task(
             "Task thay thế không thể phụ thuộc vào task bị thay thế.".to_string(),
         ));
     }
-    let task = prepare_task(&settings, &selection_context(&settings), task, id)?;
+    let root = load_plan(plan_id)?.root_conversation_id;
+    let task = prepare_task(&settings, &selection_context(&settings, &root), task, id)?;
     {
         let _guard = lock_plans();
         let mut plan = load_plan(plan_id)?;
@@ -1660,5 +1669,63 @@ mod tests {
             ..settings
         };
         assert_eq!(check_retry_limit(0, &settings).unwrap_err().0, 409);
+    }
+
+    #[test]
+    fn prepare_task_rejects_explicit_models_blocked_by_the_quota_ceiling() {
+        use super::super::quota_guard::CeilingState;
+        let settings = DelegationSettings {
+            models: vec![
+                crate::models::DelegationModelRule {
+                    model: "claude-cli:claude-haiku-5-5-low".into(),
+                    enabled: true,
+                    role_hint: String::new(),
+                    max_concurrent: 2,
+                    skip_when_quota_below_pct: None,
+                    complexities: Vec::new(),
+                },
+                crate::models::DelegationModelRule {
+                    model: "codex:gpt-6-sol-low".into(),
+                    enabled: true,
+                    role_hint: String::new(),
+                    max_concurrent: 2,
+                    skip_when_quota_below_pct: None,
+                    complexities: Vec::new(),
+                },
+            ],
+            ..Default::default()
+        };
+        let ctx = selector::SelectionContext {
+            coordinator_model: "claude-cli:claude-opus-5-5-high".into(),
+            ceiling: CeilingState {
+                ceiling_pct: 80,
+                used_pct: Some(90),
+            },
+            ..Default::default()
+        };
+        let input = |model: &str| PmPlanSubmitTask {
+            id: "T1".into(),
+            title: "Việc".into(),
+            role: String::new(),
+            preferred_role_hint: String::new(),
+            model: model.into(),
+            scope_files: Vec::new(),
+            depends_on: Vec::new(),
+            prompt: "Làm".into(),
+            acceptance_criteria: Vec::new(),
+            estimated_complexity: String::new(),
+        };
+        let (code, error) = prepare_task(
+            &settings,
+            &ctx,
+            input("claude-cli:claude-haiku-5-5-low"),
+            "T1".into(),
+        )
+        .unwrap_err();
+        assert_eq!(code, 409);
+        assert!(error.contains("bị chặn") && error.contains("90% >= trần 80%"));
+        // Để trống: server tự chọn model của CLI khác
+        let task = prepare_task(&settings, &ctx, input(""), "T1".into()).unwrap();
+        assert_eq!(task.assigned_model, "codex:gpt-6-sol-low");
     }
 }

@@ -8,7 +8,7 @@ chuẩn.
 | :--- | :--- |
 | `fake_claude.py` | CLI `claude` giả (stream-json hai chiều, tiến trình sống nhiều lượt, ghi transcript) |
 | `harness.py` | Lớp `IsolatedServer`: dựng/dừng/kill/restart server cô lập, REST helper, helper kế hoạch PM |
-| `scenarios.py` | 29 kịch bản live (a-z, aa-ac), mỗi ca một server cô lập riêng |
+| `scenarios.py` | 31 kịch bản live (a-z, aa-ae), mỗi ca một server cô lập riêng |
 | `run_all.py` | Chạy các kịch bản, ghi kết quả, đối chiếu server gốc |
 | `README.md` | Tài liệu này |
 
@@ -22,8 +22,8 @@ make test-pm-isolated     # build-pm-test-server rồi python3 -I server/scripts
 
 Chạy riêng: `python3 -I server/scripts/pm_isolated/run_all.py --list`, `--only a,slots,3` (chữ cái, tên hoặc số nhóm),
 `--timeout N`. Trạng thái mỗi ca: `PASS`, `FAIL`, `KNOWN_GAP` (thiếu sót đã biết, chưa sửa), `KNOWN_BUG` (lỗi thật đã
-tái hiện). Lần chạy 2026-12-23 (29 ca): `PASS=27 FAIL=0 KNOWN_GAP=2 KNOWN_BUG=0` (`z` pm_ratelimit và `ac` coordinator_errors là
-KNOWN_GAP; `ab` coordinator_switch PASS sau khi sửa lỗi đổi điều phối viên lúc PM cũ đang bận); `cargo test` 972 passed. Ghi chú đầy đủ và giới hạn: mục 8.23 của `AGENTS.md`. Lưu ý: test Rust ghi vào DB thật của server (dọn dữ
+tái hiện). Lần chạy 2026-12-24 (31 ca): `PASS=27 FAIL=0 KNOWN_GAP=4 KNOWN_BUG=0` (`z` pm_ratelimit, `ac` coordinator_errors, `ad` quota_ceiling và
+`ae` quota_tool là KNOWN_GAP vì mỗi ca có một phần chỉ kiểm được bằng unit test; mọi kiểm tra còn lại của `ad`/`ae` PASS: 25 và 22); `ab` coordinator_switch PASS sau khi sửa lỗi đổi điều phối viên lúc PM cũ đang bận); `cargo test` 972 passed (lần chạy 2026-12-23, chưa chạy lại ở lượt này). Ghi chú đầy đủ và giới hạn: mục 8.23 của `AGENTS.md`. Lưu ý: test Rust ghi vào DB thật của server (dọn dữ
 liệu nhưng bộ đếm `seq` của `pm_events` nhảy), kịch bản live thì không.
 
 ## Chạy nhanh (smoke)
@@ -139,6 +139,17 @@ với danh sách model thật khi nhận lượt chat hay khi lưu cài đặt �
 `--effort` nên không có hậu tố mức. Ngoại lệ: `POST /api/delegation/coordinator/switch` CHỈ nhận model nằm trong danh sách
 model (`scanner::default_models`); server cô lập không có model Claude thật nên các ca nhóm 5 ghi khóa
 `claude_model_ids` vào `app_settings` của DB thử (`seed_models` trong `scenarios.py`).
+
+### Seed quota giả (nhóm 5, ca `ad` quota_ceiling và `ae` quota_tool)
+
+Trần quota 5h và `delegate_quota` chỉ đọc quota đã lưu. `seed_claude_quota(srv, five_hour_used, weekly_used)` trong
+`scenarios.py` DỪNG server, ghi JSON `{windows:[{key:"five_hour",window:"5h",utilization:<phần trăm đã dùng>,resetsAt,...}],...}`
+vào `app_settings.claude_usage_state` của DB thử rồi chạy lại server (trạng thái limit của Claude chỉ nạp từ DB một lần,
+nên phải restart; chế độ cô lập không có watcher quota nên số giả không bị ghi đè). `five_hour_used=None` = không có dữ liệu.
+Cấu hình `coordinatorQuotaCeilingPct` đổi bằng `PUT /api/delegation/settings` (không cần restart). Điều phối viên là
+`claude-cli:fake-pm`, nên mọi worker `claude-cli:*` dùng chung quota với nó; `codex:fake-codex` là model của CLI khác chỉ để
+chứng minh không bị chặn (không chạy worker codex). `ae` còn chạy `muop-agent-server mcp` qua stdio (helper `mcp_stdio`) và đọc
+`prompt_full` trong FAKE_LOG để kiểm khối `<muop-pm-context version="5">` có nhắc `delegate_quota`.
 
 ## Các bảo vệ an toàn
 

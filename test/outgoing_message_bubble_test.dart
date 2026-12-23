@@ -53,7 +53,6 @@ class _HarnessController {
   late void Function(OutgoingMessage) onStart;
   late void Function(ChatSendResult) onResult;
   late void Function(String) onSocketStep;
-  late void Function(String) onFlowEvent;
 }
 
 class _OutgoingHarnessState extends State<_OutgoingHarness> {
@@ -68,8 +67,6 @@ class _OutgoingHarnessState extends State<_OutgoingHarness> {
         setState(() => _state = settleOutgoingByResult(_state, r));
     widget.controller.onSocketStep = (id) =>
         setState(() => _state = settleOutgoingFromSocket(_state, id));
-    widget.controller.onFlowEvent = (roomId) =>
-        setState(() => _state = clearSentOutgoingForRoom(_state, roomId));
   }
 
   @override
@@ -155,7 +152,7 @@ void main() {
   );
 
   testWidgets(
-    'gửi thành công vẫn giữ widget bên phía user, nhận event luồng tin mới thì xóa luôn',
+    'giữ tin steer đã gửi cho tới khi nhận bước người dùng tương ứng',
     (tester) async {
       final ctrl = _HarnessController();
       await tester.pumpWidget(_host(_OutgoingHarness(controller: ctrl)));
@@ -165,7 +162,7 @@ void main() {
       expect(find.byType(OutgoingMessageBubble), findsOneWidget);
       expect(find.text('Đang gửi…'), findsOneWidget);
 
-      // Server xác nhận accepted -> vẫn giữ tin bên phía user cho tới khi có event luồng tin mới
+      // Server xác nhận accepted -> vẫn giữ tin bên phía user cho tới khi nhận bước thật
       ctrl.onResult(
         const ChatSendResult(
           ok: true,
@@ -183,66 +180,67 @@ void main() {
       expect(find.text('Đã chèn vào lượt đang chạy'), findsOneWidget);
       expect(find.byType(OutgoingStatusBanner), findsNothing);
 
-      // Nhận bất kỳ event nào cập nhật luồng tin mới -> xóa luôn widget
-      ctrl.onFlowEvent('c1');
+      // Bước thật thay thế tin tạm
+      ctrl.onSocketStep('m-ok');
       await tester.pump();
       expect(find.byType(OutgoingMessageBubble), findsNothing);
     },
   );
 
-  testWidgets('lỗi giữ nội dung & ảnh để retry, thành công giữ sent tới khi có event thì xóa', (
-    tester,
-  ) async {
-    final ctrl = _HarnessController();
-    await tester.pumpWidget(_host(_OutgoingHarness(controller: ctrl)));
+  testWidgets(
+    'lỗi giữ nội dung & ảnh để retry, thành công giữ sent tới khi có bước thật',
+    (tester) async {
+      final ctrl = _HarnessController();
+      await tester.pumpWidget(_host(_OutgoingHarness(controller: ctrl)));
 
-    ctrl.onStart(
-      _msg(
-        OutgoingStatus.sending,
-        id: 'm-retry',
-        text: 'Tin có ảnh',
-        images: [_img('1.png')],
-      ),
-    );
-    await tester.pump();
+      ctrl.onStart(
+        _msg(
+          OutgoingStatus.sending,
+          id: 'm-retry',
+          text: 'Tin có ảnh',
+          images: [_img('1.png')],
+        ),
+      );
+      await tester.pump();
 
-    ctrl.onResult(
-      const ChatSendResult(
-        ok: false,
-        status: ChatSendStatus.failed,
-        clientMessageId: 'm-retry',
-        conversationId: 'c1',
-        projectPath: '/p',
-        error: 'lỗi trước khi chạy',
-      ),
-    );
-    await tester.pump(const Duration(milliseconds: 250));
-    expect(find.text('Tin có ảnh'), findsOneWidget);
-    expect(find.text('1 ảnh đính kèm'), findsOneWidget);
-    expect(find.byKey(const Key('outgoing-retry')), findsOneWidget);
+      ctrl.onResult(
+        const ChatSendResult(
+          ok: false,
+          status: ChatSendStatus.failed,
+          clientMessageId: 'm-retry',
+          conversationId: 'c1',
+          projectPath: '/p',
+          error: 'lỗi trước khi chạy',
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('Tin có ảnh'), findsOneWidget);
+      expect(find.text('1 ảnh đính kèm'), findsOneWidget);
+      expect(find.byKey(const Key('outgoing-retry')), findsOneWidget);
 
-    await tester.tap(find.byKey(const Key('outgoing-retry')));
-    await tester.pump();
-    expect(find.text('Đang gửi…'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('outgoing-retry')));
+      await tester.pump();
+      expect(find.text('Đang gửi…'), findsOneWidget);
 
-    ctrl.onResult(
-      const ChatSendResult(
-        ok: true,
-        status: ChatSendStatus.accepted,
-        clientMessageId: 'm-retry',
-        conversationId: 'c1',
-        rootId: 'c1',
-        projectPath: '/p',
-      ),
-    );
-    await tester.pump();
-    expect(find.byType(OutgoingMessageBubble), findsOneWidget);
-    expect(find.text('Đã gửi'), findsOneWidget);
+      ctrl.onResult(
+        const ChatSendResult(
+          ok: true,
+          status: ChatSendStatus.accepted,
+          clientMessageId: 'm-retry',
+          conversationId: 'c1',
+          rootId: 'c1',
+          projectPath: '/p',
+        ),
+      );
+      await tester.pump();
+      expect(find.byType(OutgoingMessageBubble), findsOneWidget);
+      expect(find.text('Đã gửi'), findsOneWidget);
 
-    ctrl.onFlowEvent('c1');
-    await tester.pump();
-    expect(find.byType(OutgoingMessageBubble), findsNothing);
-  });
+      ctrl.onSocketStep('m-retry');
+      await tester.pump();
+      expect(find.byType(OutgoingMessageBubble), findsNothing);
+    },
+  );
 
   testWidgets('socket đến trước ACK: xóa ngay, ACK trễ không dựng lại widget', (
     tester,
@@ -331,8 +329,8 @@ void main() {
     expect(find.text('Đã gửi'), findsOneWidget);
     expect(find.text('Đang gửi…'), findsOneWidget);
 
-    // Event luồng tin mới chỉ xóa d1 (sent), giữ d2 (sending)
-    ctrl.onFlowEvent('c1');
+    // Bước d1 chỉ xóa d1 (sent), giữ d2 (sending)
+    ctrl.onSocketStep('d1');
     await tester.pump();
     expect(find.byType(OutgoingMessageBubble), findsOneWidget);
     expect(find.byKey(const ValueKey('outgoing_d1')), findsNothing);

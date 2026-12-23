@@ -243,6 +243,17 @@ impl ToolBackend for RestBackend {
                 .http
                 .get(format!("{}/api/delegation/models", self.base))
                 .send(),
+            "delegate_quota" => {
+                let cid = args
+                    .get("parentConversationId")
+                    .or_else(|| args.get("conversationId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                self.http
+                    .get(format!("{}/api/delegation/quota", self.base))
+                    .query(&[("conversationId", cid)])
+                    .send()
+            }
             "delegate_start" => self
                 .http
                 .post(format!("{}/api/delegation/start", self.base))
@@ -858,6 +869,17 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "delegate_quota",
+            "description": "Đọc quota từng CLI (Claude, Antigravity, Codex): quota 5h và tuần đã dùng, số task đang chạy, model khả dụng kèm lý do, trần quota của điều phối viên. Chỉ đọc, không gọi CLI. Gọi TRƯỚC khi nộp kế hoạch, trước khi giao việc hoặc đổi model, và trước khi xử lý task_failed (bắt buộc khi failureKind là rate_limit). Quota chỉ là cổng chặn: chọn model theo vai trò và độ khó, không dồn việc vào CLI chỉ vì còn nhiều quota.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "parentConversationId": { "type": "string", "description": "ID conversation PM đang gọi (bắt buộc)." }
+                },
+                "required": ["parentConversationId"]
+            }
+        },
+        {
             "name": "delegate_start",
             "description": "Giao một task cho sub-agent (Claude hoặc agy) theo thứ tự ưu tiên priority. Conversation con sẽ bị ẩn khỏi sidebar, không vào Thùng rác, và hiện trong Agent map của conversation cha.",
             "inputSchema": {
@@ -1371,6 +1393,7 @@ mod tests {
                 "desk_dialog",
                 "desk_media",
                 "delegate_list_models",
+                "delegate_quota",
                 "delegate_start",
                 "delegate_status",
                 "delegate_wait",
@@ -1384,6 +1407,19 @@ mod tests {
                 "pm_report_verification",
             ]
         );
+    }
+
+    #[test]
+    fn delegate_quota_is_listed_and_read_only() {
+        let tools = tool_definitions();
+        let tool = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "delegate_quota")
+            .expect("delegate_quota");
+        assert_eq!(tool["inputSchema"]["required"][0], "parentConversationId");
+        assert!(tool["description"].as_str().unwrap().contains("Chỉ đọc"));
     }
 
     #[test]
@@ -1566,6 +1602,7 @@ mod tests {
                 "mcp__muop-agent__desk_dialog",
                 "mcp__muop-agent__desk_media",
                 "mcp__muop-agent__delegate_list_models",
+                "mcp__muop-agent__delegate_quota",
                 "mcp__muop-agent__delegate_start",
                 "mcp__muop-agent__delegate_status",
                 "mcp__muop-agent__delegate_wait",

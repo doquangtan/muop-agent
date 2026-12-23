@@ -18,6 +18,10 @@ pub struct SelectionContext {
     pub preferred_role_hint: String,
     /// Độ khó của task/wave (`"small"` | `"medium"` | `"large"` | rỗng).
     pub complexity: String,
+    /// Model của điều phối viên (rỗng = không kiểm tra trần quota 5h).
+    pub coordinator_model: String,
+    /// Trần quota 5h và mức đã dùng của điều phối viên (`ceiling_pct == 0` = tắt).
+    pub ceiling: super::quota_guard::CeilingState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +72,20 @@ fn role_match_score(rule: &DelegationModelRule, hint: &str) -> u8 {
     best
 }
 
+/// Model bị chặn bởi trần quota 5h của điều phối viên (cùng CLI, đã dùng >= trần).
+fn ceiling_hit(model: &str, ctx: &SelectionContext) -> Option<super::quota_guard::CeilingHit> {
+    super::quota_guard::evaluate(&ctx.coordinator_model, &ctx.ceiling, model)
+}
+
+/// Lỗi từ chối khi caller chỉ định rõ `model` mà trần quota 5h đang chặn (`None` = được phép).
+pub fn explicit_block(ctx: &SelectionContext, model: &str) -> Option<String> {
+    let model = model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    ceiling_hit(model, ctx).map(|hit| hit.explicit_error(model))
+}
+
 fn check_rule_available(rule: &DelegationModelRule, ctx: &SelectionContext) -> Result<(), String> {
     if !rule.enabled {
         return Err("đang tắt".to_string());
@@ -79,6 +97,9 @@ fn check_rule_available(rule: &DelegationModelRule, ctx: &SelectionContext) -> R
     let max_c = rule.max_concurrent.max(1);
     if running >= max_c {
         return Err(format!("đang bận {running}/{max_c}"));
+    }
+    if let Some(hit) = ceiling_hit(&rule.model, ctx) {
+        return Err(hit.selection_reason());
     }
     if let Some(min_pct) = rule.skip_when_quota_below_pct {
         if let Some(cur_pct) = ctx.quota_pct_by_model.get(&rule.model).copied() {
@@ -122,7 +143,7 @@ pub fn select_next_model(
             if check_rule_available(rule, ctx).is_ok() {
                 return Ok(rule.model.clone());
             }
-        } else {
+        } else if ceiling_hit(req, ctx).is_none() {
             return Ok(req.to_string());
         }
     }
@@ -151,7 +172,7 @@ pub fn select_next_model(
                     if check_rule_available(rule, ctx).is_ok() {
                         return Ok(rule.model.clone());
                     }
-                } else {
+                } else if ceiling_hit(mapped, ctx).is_none() {
                     return Ok(mapped.to_string());
                 }
             }
@@ -188,16 +209,22 @@ pub fn select_next_model(
 }
 
 /// Các model còn khả dụng, giữ nguyên thứ tự priority của cấu hình.
-pub fn suggest_models(settings: &DelegationSettings, excluded: &HashSet<String>) -> Vec<String> {
+/// `root` là conversation gốc của cây: dùng để lọc model bị trần quota 5h của điều phối viên chặn.
+pub fn suggest_models(
+    settings: &DelegationSettings,
+    excluded: &HashSet<String>,
+    root: &str,
+) -> Vec<String> {
     if !settings.enabled || settings.models.is_empty() {
         return Vec::new();
     }
-    let ctx = SelectionContext {
+    let mut ctx = SelectionContext {
         running_by_model: super::running_by_model_map(settings),
         quota_pct_by_model: super::current_quota_pct_map(),
         attempted: excluded.clone(),
         ..SelectionContext::default()
     };
+    super::quota_guard::apply_to_context(&mut ctx, settings, root);
     available_models(settings, &ctx)
 }
 
@@ -533,5 +560,86 @@ mod tests {
             select_next_model(&s, &ctx_override).unwrap(),
             "agy:gemini-flash-low"
         );
+    }
+
+    fn ceiling_ctx(used: Option<u8>) -> SelectionContext {
+        SelectionContext {
+            coordinator_model: "claude-cli:claude-opus-5-5-high".into(),
+            ceiling: super::super::quota_guard::CeilingState {
+                ceiling_pct: 80,
+                used_pct: used,
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ceiling_skips_same_cli_models_and_picks_the_next_cli() {
+        let s = DelegationSettings {
+            models: vec![
+                rule("claude-cli:claude-haiku-5-5-low", true, "", 2, None),
+                rule("codex:gpt-6-sol-low", true, "", 2, None),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            select_next_model(&s, &ceiling_ctx(Some(90))).unwrap(),
+            "codex:gpt-6-sol-low"
+        );
+        // Dưới trần hoặc không có dữ liệu: giữ thứ tự priority
+        for used in [Some(70), None] {
+            assert_eq!(
+                select_next_model(&s, &ceiling_ctx(used)).unwrap(),
+                "claude-cli:claude-haiku-5-5-low"
+            );
+        }
+    }
+
+    #[test]
+    fn ceiling_applies_to_fallback_and_requested_models_outside_the_table() {
+        let s = DelegationSettings {
+            models: vec![rule("claude-cli:claude-haiku-5-5-low", true, "", 2, None)],
+            ..Default::default()
+        };
+        let mut ctx = ceiling_ctx(Some(95));
+        // Model chỉ định không có trong bảng cũng bị chặn, rồi không còn model nào khả dụng
+        ctx.requested_model = "claude-cli:claude-sonnet-5-5".into();
+        let err = select_next_model(&s, &ctx).unwrap_err();
+        assert!(matches!(&err, SelectionError::AllModelsUnavailable(r)
+            if r.contains("cùng CLI điều phối, quota 5h đã dùng 95% >= trần 80%")));
+        // Cùng model nhưng điều phối viên ở CLI khác thì không bị chặn
+        ctx.coordinator_model = "agy:gemini-4-neon-high".into();
+        assert_eq!(
+            select_next_model(&s, &ctx).unwrap(),
+            "claude-cli:claude-sonnet-5-5"
+        );
+    }
+
+    #[test]
+    fn suggestions_exclude_models_blocked_by_the_ceiling() {
+        let s = DelegationSettings {
+            models: vec![
+                rule("claude-cli:claude-haiku-5-5-low", true, "", 2, None),
+                rule("agy:gemini-flash-low", true, "", 2, None),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            available_models(&s, &ceiling_ctx(Some(85))),
+            ["agy:gemini-flash-low"]
+        );
+        assert_eq!(available_models(&s, &ceiling_ctx(Some(10))).len(), 2);
+    }
+
+    #[test]
+    fn explicit_blocked_model_is_rejected_with_a_vietnamese_error() {
+        let ctx = ceiling_ctx(Some(83));
+        let err = explicit_block(&ctx, "claude-cli:claude-haiku-5-5-low").unwrap();
+        assert!(err.starts_with("Model claude-cli:claude-haiku-5-5-low bị chặn"));
+        assert!(err.contains("83% >= trần 80%"));
+        assert!(explicit_block(&ctx, "codex:gpt-6-sol-low").is_none());
+        assert!(explicit_block(&ctx, "").is_none());
+        assert!(explicit_block(&ceiling_ctx(None), "claude-cli:x").is_none());
+        assert!(explicit_block(&SelectionContext::default(), "claude-cli:x").is_none());
     }
 }

@@ -146,6 +146,7 @@ class AgentStep {
     this.provider = '',
     this.imageCount = 0,
     this.imageUrls = const [],
+    this.fileNames = const [],
     this.pmMode = false,
     this.stepId = '',
     this.clientMessageId = '',
@@ -180,6 +181,9 @@ class AgentStep {
   /// Đường dẫn tương đối tới từng ảnh đính kèm (vd. `/api/chat/attachment?...`)
   final List<String> imageUrls;
 
+  /// Tên các tệp không phải ảnh đính kèm trong bước người dùng
+  final List<String> fileNames;
+
   /// `true` nếu tin nhắn người dùng này gửi ở chế độ Project Manager (PM Mode)
   final bool pmMode;
 
@@ -210,6 +214,7 @@ class AgentStep {
     String? provider,
     int? imageCount,
     List<String>? imageUrls,
+    List<String>? fileNames,
     bool? pmMode,
     String? stepId,
     String? clientMessageId,
@@ -235,6 +240,7 @@ class AgentStep {
       provider: provider ?? this.provider,
       imageCount: imageCount ?? this.imageCount,
       imageUrls: imageUrls ?? this.imageUrls,
+      fileNames: fileNames ?? this.fileNames,
       pmMode: pmMode ?? this.pmMode,
       stepId: stepId ?? this.stepId,
       clientMessageId: clientMessageId ?? this.clientMessageId,
@@ -262,6 +268,7 @@ class AgentStep {
     if (provider.isNotEmpty) 'provider': provider,
     'imageCount': imageCount,
     'imageUrls': imageUrls,
+    'fileNames': fileNames,
     if (pmMode) 'pmMode': pmMode,
     if (stepId.isNotEmpty) 'stepId': stepId,
     if (clientMessageId.isNotEmpty) 'clientMessageId': clientMessageId,
@@ -302,6 +309,12 @@ class AgentStep {
       imageCount: (json['imageCount'] as num?)?.toInt() ?? 0,
       imageUrls:
           (json['imageUrls'] as List?)?.map((e) => '$e').toList() ?? const [],
+      fileNames:
+          (json['fileNames'] as List?)
+              ?.map((e) => '$e'.trim())
+              .where((e) => e.isNotEmpty)
+              .toList() ??
+          const [],
       pmMode: json['pmMode'] == true,
       stepId: '${json['stepId'] ?? ''}',
       clientMessageId: '${json['clientMessageId'] ?? ''}',

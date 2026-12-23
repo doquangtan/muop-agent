@@ -1,7 +1,124 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
-/// Ảnh người dùng chọn để đính kèm vào tin nhắn (chưa gửi). Server kiểm tra lại nội dung thật của ảnh.
+/// Giới hạn đính kèm cho mỗi tin nhắn, khớp với server (`server/src/chat/attachments.rs`).
+const int kMaxChatAttachments = 10;
+const int kMaxChatImages = 6;
+const int kMaxChatAttachmentBytes = 20 * 1024 * 1024;
+
+const Set<String> _kSupportedImageMimes = {
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+};
+
+const Map<String, String> _kExtensionMimeMap = {
+  'png': 'image/png',
+  'jpg': 'image/jpeg',
+  'jpeg': 'image/jpeg',
+  'webp': 'image/webp',
+  'gif': 'image/gif',
+  'svg': 'image/svg+xml',
+  'bmp': 'image/bmp',
+  'ico': 'image/x-icon',
+  'heic': 'image/heic',
+  'pdf': 'application/pdf',
+  'txt': 'text/plain',
+  'log': 'text/plain',
+  'md': 'text/markdown',
+  'markdown': 'text/markdown',
+  'json': 'application/json',
+  'yaml': 'application/x-yaml',
+  'yml': 'application/x-yaml',
+  'xml': 'application/xml',
+  'html': 'text/html',
+  'htm': 'text/html',
+  'css': 'text/css',
+  'csv': 'text/csv',
+  'tsv': 'text/tab-separated-values',
+  'dart': 'text/x-dart',
+  'rs': 'text/x-rust',
+  'go': 'text/x-go',
+  'py': 'text/x-python',
+  'js': 'text/javascript',
+  'mjs': 'text/javascript',
+  'cjs': 'text/javascript',
+  'ts': 'text/typescript',
+  'tsx': 'text/typescript',
+  'jsx': 'text/jsx',
+  'sh': 'text/x-shellscript',
+  'bash': 'text/x-shellscript',
+  'zsh': 'text/x-shellscript',
+  'sql': 'application/sql',
+  'toml': 'application/toml',
+  'c': 'text/x-c',
+  'h': 'text/x-c',
+  'cpp': 'text/x-c++',
+  'hpp': 'text/x-c++',
+  'cc': 'text/x-c++',
+  'java': 'text/x-java-source',
+  'kt': 'text/x-kotlin',
+  'swift': 'text/x-swift',
+  'rb': 'text/x-ruby',
+  'php': 'text/x-php',
+  'zip': 'application/zip',
+  'gz': 'application/gzip',
+  'gzip': 'application/gzip',
+  'tar': 'application/x-tar',
+  '7z': 'application/x-7z-compressed',
+  'rar': 'application/vnd.rar',
+  'doc': 'application/msword',
+  'docx':
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'xls': 'application/vnd.ms-excel',
+  'xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'ppt': 'application/vnd.ms-powerpoint',
+  'pptx':
+      'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'mp3': 'audio/mpeg',
+  'wav': 'audio/wav',
+  'mp4': 'video/mp4',
+  'webm': 'video/webm',
+};
+
+/// `true` khi MIME thuộc nhóm ảnh được hỗ trợ hiển thị trực tiếp (PNG, JPEG, WebP).
+bool isSupportedChatImageMime(String mimeType) {
+  final normalized = mimeType.trim().toLowerCase().split(';').first.trim();
+  return normalized.startsWith('image/') &&
+      _kSupportedImageMimes.contains(normalized);
+}
+
+/// Đoán MIME theo đuôi tệp; không nhận ra thì dùng [fallbackMimeType] hoặc `application/octet-stream`.
+String guessAttachmentMimeType(String filename, {String? fallbackMimeType}) {
+  final normalizedPath = filename.replaceAll('\\', '/');
+  final slash = normalizedPath.lastIndexOf('/');
+  final base = slash >= 0 ? normalizedPath.substring(slash + 1) : normalizedPath;
+  final dot = base.lastIndexOf('.');
+  if (dot > 0 && dot < base.length - 1) {
+    final ext = base.substring(dot + 1).toLowerCase();
+    final mapped = _kExtensionMimeMap[ext];
+    if (mapped != null) return mapped;
+  }
+  final fallback = fallbackMimeType?.trim().toLowerCase() ?? '';
+  if (fallback.isNotEmpty) return fallback;
+  return 'application/octet-stream';
+}
+
+/// Định dạng dung lượng tệp gọn dễ đọc (B, KB, MB).
+String formatAttachmentSize(int bytes) {
+  if (bytes <= 0) return '0 B';
+  if (bytes < 1024) return '$bytes B';
+  if (bytes < 1024 * 1024) {
+    final kb = bytes / 1024;
+    return kb < 10 ? '${kb.toStringAsFixed(1)} KB' : '${kb.round()} KB';
+  }
+  final mb = bytes / (1024 * 1024);
+  return '${mb.toStringAsFixed(1)} MB';
+}
+
+/// Tệp hoặc ảnh người dùng chọn/dán/thả để đính kèm vào tin nhắn (chưa gửi).
+/// Server kiểm tra và phân loại lại theo nội dung thật; giữ nguyên wire format `toJson`.
 class ChatImageAttachment {
   const ChatImageAttachment({
     required this.name,
@@ -12,6 +129,12 @@ class ChatImageAttachment {
   final String name;
   final String mimeType;
   final Uint8List bytes;
+
+  /// `true` nếu là ảnh PNG, JPEG hoặc WebP.
+  bool get isImage => isSupportedChatImageMime(mimeType);
+
+  /// Nhãn dung lượng tệp (vd. `12 KB`, `1.4 MB`).
+  String get sizeLabel => formatAttachmentSize(bytes.length);
 
   Map<String, dynamic> toJson() => {
     'name': name,

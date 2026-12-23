@@ -441,7 +441,7 @@ void main() {
       addTearDown(tester.view.reset);
 
       String? syncBlockedReason;
-      final selectedAgents = <String>[];
+      final selectedModels = <String>[];
       late StateSetter outerSetState;
 
       await tester.pumpWidget(
@@ -462,7 +462,10 @@ void main() {
                   projects: const <ProjectWorkspace>[],
                   selectedProject: null,
                   availableAgents: const ['Coordinator', 'Reviewer'],
-                  availableModels: const ['claude-cli:claude-haiku-5-5-low'],
+                  availableModels: const [
+                    'claude-cli:claude-haiku-5-5-low',
+                    'claude-cli:claude-haiku-5-5-high',
+                  ],
                   quotaScope: 'claude',
                   quotaReports: const {},
                   selectedAgent: 'Coordinator',
@@ -472,8 +475,8 @@ void main() {
                   activeStream: null,
                   syncBlockedReason: syncBlockedReason,
                   onSelectProject: (_) {},
-                  onSelectAgent: selectedAgents.add,
-                  onSelectModel: (_) {},
+                  onSelectAgent: (_) {},
+                  onSelectModel: selectedModels.add,
                   onStartNewConversation: () {},
                   onSendMessage: (_, _) {},
                   onStopTurn: () {},
@@ -490,19 +493,19 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Mở menu Agent khi chat đang mở bình thường
-      await tester.tap(find.byTooltip('Chọn Agent'));
+      // Mở menu chọn mức suy luận khi chat đang mở bình thường
+      await tester.tap(find.byKey(const Key('model-effort-selector-button')));
       await tester.pumpAndSettle();
-      expect(find.text('Reviewer'), findsOneWidget);
+      expect(find.text('High'), findsOneWidget);
 
       // Trong lúc menu đang mở, hội thoại mất kết nối -> khóa đồng bộ
       outerSetState(() => syncBlockedReason = 'Mất kết nối');
       await tester.pump();
 
-      // Bấm mục trong menu đã mở -> bị chặn, không gọi onSelectAgent
-      await tester.tap(find.text('Reviewer'));
+      // Bấm mục trong menu đã mở -> bị chặn, không gọi onSelectModel
+      await tester.tap(find.text('High'));
       await tester.pumpAndSettle();
-      expect(selectedAgents, isEmpty);
+      expect(selectedModels, isEmpty);
     },
   );
 

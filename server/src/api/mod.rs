@@ -284,6 +284,7 @@ pub fn router() -> Router<AppState> {
             "/api/delegation/models",
             get(delegation::handle_list_models),
         )
+        .route("/api/delegation/quota", get(delegation::handle_quota_get))
         .route(
             "/api/delegation/pm-mode",
             get(delegation::handle_pm_mode_get).put(delegation::handle_pm_mode_set),
@@ -449,6 +450,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/conversation/delete",
             post(deletion::handle_conversation_delete),
+        )
+        .route(
+            "/api/conversation/clean",
+            post(deletion::handle_conversation_clean),
         )
         .route("/api/trash", get(trash::handle_trash_list))
         .route("/api/trash/restore", post(trash::handle_trash_restore))

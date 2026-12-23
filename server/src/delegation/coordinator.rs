@@ -455,7 +455,7 @@ pub fn strip_pm_takeover(input: &str) -> (String, Option<String>) {
 }
 
 /// Model đang dùng của điều phối viên (thành viên đang hoạt động, không thì root)
-fn current_model(root: &str) -> String {
+pub(super) fn current_model(root: &str) -> String {
     let active = store::thread_members(root)
         .into_iter()
         .find(|member| member.is_active)
