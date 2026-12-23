@@ -820,9 +820,14 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
                     .ok()
                     .flatten();
                     let result = match row {
-                        Some(row) => {
-                            crate::ssh::terminal::open(&st, &sid, &row, req.cols, req.rows)
-                        }
+                        Some(row) => crate::ssh::terminal::open(
+                            &st,
+                            &sid,
+                            &row,
+                            req.cols,
+                            req.rows,
+                            Some(&req.cwd),
+                        ),
                         None => Err("Không tìm thấy máy SSH".to_string()),
                     };
                     let res = match result {
@@ -870,6 +875,7 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
                         awaiting_password: info.awaiting_password,
                         password_wrong: info.password_wrong,
                         password_kind: info.password_kind.to_string(),
+                        cwd: info.cwd,
                     },
                     Err(e) => {
                         let _ = s.leave(room);
@@ -882,6 +888,7 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
                             awaiting_password: false,
                             password_wrong: false,
                             password_kind: String::new(),
+                            cwd: String::new(),
                         }
                     }
                 };

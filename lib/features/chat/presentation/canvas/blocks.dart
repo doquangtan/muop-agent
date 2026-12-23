@@ -384,6 +384,7 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
                                 context,
                                 serverAddress: widget.serverBaseUrl,
                                 command: block.text,
+                                workingDirectory: _resolveRunWorkingDirectory(),
                               ),
                         child: Padding(
                           padding: const EdgeInsets.symmetric(
@@ -1211,6 +1212,19 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
         ),
       ],
     );
+  }
+
+  /// Lấy thư mục làm việc của conversation cho nút Run trên khối lệnh shell.
+  String? _resolveRunWorkingDirectory() {
+    for (final candidate in [
+      widget.session?.projectPath,
+      widget.activeStream?.projectPath,
+      widget.selectedProject?.path,
+    ]) {
+      final trimmed = candidate?.trim();
+      if (trimmed != null && trimmed.isNotEmpty) return trimmed;
+    }
+    return null;
   }
 
   /// Nút chia sẻ lịch sử từ bước [stepIndex] tới tin mới nhất; ẩn khi chưa có session

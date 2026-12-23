@@ -1092,6 +1092,9 @@ pub struct SshTerminalOpenRequest {
     pub cols: u16,
     #[serde(default = "default_term_rows")]
     pub rows: u16,
+    /// Thư mục làm việc ban đầu cho phiên máy này (rỗng = mặc định `$HOME`)
+    #[serde(default)]
+    pub cwd: String,
 }
 
 fn default_term_cols() -> u16 {
@@ -1145,6 +1148,9 @@ pub struct SshTerminalAttachResponse {
     pub password_wrong: bool,
     /// Loại mật khẩu đang chờ (`ssh` | `sudo`)
     pub password_kind: String,
+    /// Thư mục làm việc ban đầu của phiên (rỗng với phiên SSH máy xa)
+    #[serde(default)]
+    pub cwd: String,
 }
 
 /// Mật khẩu người dùng nhập cho phiên terminal đang chờ (`ssh:password`)

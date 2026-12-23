@@ -41,6 +41,7 @@ abstract class SshRepository {
     int hostId, {
     int cols = 100,
     int rows = 30,
+    String? cwd,
   });
 
   Future<List<SshTerminalSession>> listSshTerminalSessions(

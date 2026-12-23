@@ -52,6 +52,10 @@ struct TermSession {
     prompt: PromptDetector,
     /// Đang chờ người dùng nhập mật khẩu (đã phát `ssh:password:request`)
     awaiting_password: bool,
+    /// Thư mục làm việc ban đầu của phiên (rỗng với phiên SSH máy xa)
+    cwd: String,
+    /// Kênh phát sự kiện tới room của phiên (đồng bộ trạng thái mật khẩu đa tab)
+    tx: mpsc::UnboundedSender<Event>,
 }
 
 /// Thông tin một phiên đang chạy (gửi xuống client)
@@ -62,6 +66,10 @@ pub struct SshSessionInfo {
     pub host_id: i64,
     pub host_name: String,
     pub started_at: String,
+    pub cwd: String,
+    pub awaiting_password: bool,
+    pub password_wrong: bool,
+    pub password_kind: String,
 }
 
 /// Danh sách phiên đang chạy
@@ -76,6 +84,10 @@ pub fn list() -> Vec<SshSessionInfo> {
             host_id: s.host_id,
             host_name: s.host_name.clone(),
             started_at: s.started_at.clone(),
+            cwd: s.cwd.clone(),
+            awaiting_password: s.awaiting_password,
+            password_wrong: s.prompt.rejected,
+            password_kind: s.prompt.kind().label().to_string(),
         })
         .collect();
     items.sort_by(|a, b| a.started_at.cmp(&b.started_at));
@@ -92,6 +104,8 @@ pub struct AttachInfo {
     pub password_wrong: bool,
     /// Loại prompt đang chờ (`ssh` | `sudo`)
     pub password_kind: &'static str,
+    /// Thư mục làm việc ban đầu của phiên
+    pub cwd: String,
 }
 
 /// Đầu ra đã đệm của phiên, để client vẽ lại màn hình khi gắn vào. Đánh dấu phiên còn được dùng.
@@ -105,6 +119,7 @@ pub fn attach(session_id: &str) -> Result<AttachInfo, String> {
         awaiting_password: s.awaiting_password,
         password_wrong: s.prompt.rejected,
         password_kind: s.prompt.kind().label(),
+        cwd: s.cwd.clone(),
     })
 }
 
@@ -130,10 +145,12 @@ fn sessions() -> &'static Mutex<HashMap<String, TermSession>> {
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Event {
     Data(Vec<u8>),
-    /// `ssh` cần mật khẩu mà server chưa có; `wrong`: lần trước bị từ chối
+    /// Trạng thái chờ mật khẩu thay đổi (`awaiting: true` khi cần nhập, `false` khi đã gửi/hủy)
     PasswordRequest {
+        awaiting: bool,
         wrong: bool,
         kind: PromptKind,
     },
@@ -179,6 +196,7 @@ pub fn open(
     row: &SshHostRow,
     cols: u16,
     rows: u16,
+    cwd: Option<&str>,
 ) -> Result<(), String> {
     // Máy này: shell của server trong PTY, không qua ssh
     if crate::ssh::hosts::is_local(row) {
@@ -192,6 +210,7 @@ pub fn open(
             rows,
             row.id,
             &row.name,
+            cwd,
         );
     }
     open_with(state.io.clone(), session_id, row, cols, rows, None)
@@ -267,6 +286,7 @@ pub fn open_with(
         row.id,
         row.name.clone(),
         Some(PromptKind::Ssh),
+        String::new(),
     )
 }
 
@@ -283,6 +303,7 @@ fn spawn_pty(
     host_id: i64,
     host_name: String,
     prompt_kind: Option<PromptKind>,
+    cwd: String,
 ) -> Result<(), String> {
     let cleanup = |dir: &PathBuf| {
         let _ = fs::remove_dir_all(dir);
@@ -353,6 +374,8 @@ fn spawn_pty(
 
     let room = room_for(session_id);
     let host_label = host_name.clone();
+    // Chuyển dữ liệu PTY và sự kiện đồng bộ mật khẩu tới client qua kênh bất đồng bộ
+    let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
     if let Ok(mut map) = sessions().lock() {
         map.insert(
             session_id.to_string(),
@@ -368,12 +391,12 @@ fn spawn_pty(
                 detect_password: prompt_kind.is_some(),
                 prompt: PromptDetector::new(prompt_kind.unwrap_or_default()),
                 awaiting_password: false,
+                cwd,
+                tx: tx.clone(),
             },
         );
     }
 
-    // Chuyển dữ liệu PTY tới client qua kênh bất đồng bộ
-    let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
     let sid_for_thread = session_id.to_string();
     std::thread::spawn(move || read_loop(sid_for_thread, reader, child, tx));
 
@@ -391,13 +414,18 @@ fn spawn_pty(
                         &json!({"sessionId": sid, "data": B64.encode(&bytes)}),
                     );
                 }
-                Event::PasswordRequest { wrong, kind } => {
+                Event::PasswordRequest {
+                    awaiting,
+                    wrong,
+                    kind,
+                } => {
                     let _ = ns.to(room.clone()).emit(
                         "ssh:password:request",
                         &json!({
                             "sessionId": sid,
                             "hostId": host_id,
                             "hostName": host_label,
+                            "awaiting": awaiting,
                             "wrong": wrong,
                             "kind": kind.label(),
                         }),
@@ -416,10 +444,26 @@ fn spawn_pty(
     Ok(())
 }
 
+/// Chọn thư mục làm việc thực tế cho phiên local: ưu tiên `cwd` nếu là đường dẫn tuyệt đối tồn tại,
+/// ngược lại fallback về `home` nếu là thư mục tồn tại.
+fn resolve_local_cwd(cwd: Option<&str>, home: Option<&std::path::Path>) -> Option<PathBuf> {
+    if let Some(raw) = cwd {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let path = std::path::Path::new(trimmed);
+            if path.is_absolute() && path.is_dir() {
+                return Some(path.to_path_buf());
+            }
+        }
+    }
+    home.filter(|p| p.is_dir()).map(|p| p.to_path_buf())
+}
+
 /// "SSH ảo": chạy `program` trực tiếp trong PTY của server, không qua `ssh`.
 /// Tiến trình kế thừa môi trường của server (cùng keyring với các lệnh agy khác). Biến `SSH_*`
 /// bị gỡ để agy không chuyển sang lưu token vào file ("file-based token storage because SSH session
 /// detected"), nên token đăng nhập nằm đúng chỗ server đọc.
+#[allow(clippy::too_many_arguments)]
 pub fn open_local(
     io: SocketIo,
     session_id: &str,
@@ -430,6 +474,7 @@ pub fn open_local(
     rows: u16,
     host_id: i64,
     host_name: &str,
+    cwd: Option<&str>,
 ) -> Result<(), String> {
     {
         let map = sessions().lock().map_err(|_| "Lỗi khóa phiên")?;
@@ -440,18 +485,20 @@ pub fn open_local(
     let tmp_dir = make_private_dir().ok_or("Không tạo được thư mục tạm")?;
     let mut cmd = Command::new(program);
     cmd.args(args)
+        .env("SUDO_PROMPT", "[sudo] password: ")
         .envs(envs.iter().copied())
         .env("TERM", "xterm-256color")
         .env_remove("SSH_CLIENT")
         .env_remove("SSH_CONNECTION")
         .env_remove("SSH_TTY");
-    if let Some(home) = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-    {
-        cmd.current_dir(home);
-    }
-    // Shell của máy này không phải ssh: không theo dõi prompt mật khẩu (sudo, passwd...)
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let effective_cwd = match resolve_local_cwd(cwd, home.as_deref()) {
+        Some(dir) => {
+            cmd.current_dir(&dir);
+            dir.to_string_lossy().into_owned()
+        }
+        None => String::new(),
+    };
     spawn_pty(
         io,
         session_id,
@@ -463,6 +510,7 @@ pub fn open_local(
         host_name.to_string(),
         // Shell của máy này: hỏi mật khẩu sudo (không hỏi ssh/passwd)
         Some(PromptKind::Sudo),
+        effective_cwd,
     )
 }
 
@@ -541,6 +589,7 @@ fn ingest_output(session_id: &str, bytes: &[u8]) -> Vec<Event> {
                 } else {
                     s.awaiting_password = true;
                     events.push(Event::PasswordRequest {
+                        awaiting: true,
                         wrong: s.prompt.rejected,
                         kind,
                     });
@@ -576,7 +625,35 @@ pub fn submit_password(session_id: &str, password: &str, save: bool) -> Result<(
     s.last_active = Instant::now();
     s.prompt
         .on_submit(if save { Source::Stored } else { Source::Typed });
+    let _ = s.tx.send(Event::PasswordRequest {
+        awaiting: false,
+        wrong: false,
+        kind: s.prompt.kind(),
+    });
     Ok(())
+}
+
+/// Xóa trạng thái chờ mật khẩu khi người dùng gõ trực tiếp Enter (`\r`/`\n`) hoặc `Ctrl+C` (`0x03`) vào PTY.
+fn maybe_clear_awaiting_on_input(s: &mut TermSession, bytes: &[u8]) {
+    if !s.awaiting_password {
+        return;
+    }
+    let has_ctrl_c = bytes.contains(&0x03);
+    let has_enter = bytes.contains(&b'\r') || bytes.contains(&b'\n');
+    if !has_ctrl_c && !has_enter {
+        return;
+    }
+    s.awaiting_password = false;
+    if has_ctrl_c {
+        s.prompt.rejected = false;
+    } else {
+        s.prompt.on_submit(Source::Typed);
+    }
+    let _ = s.tx.send(Event::PasswordRequest {
+        awaiting: false,
+        wrong: false,
+        kind: s.prompt.kind(),
+    });
 }
 
 /// Ghi dữ liệu bàn phím vào PTY
@@ -587,7 +664,9 @@ pub fn write_input(session_id: &str, data_b64: &str) -> Result<(), String> {
     s.last_active = Instant::now();
     s.master
         .write_all(&bytes)
-        .map_err(|e| format!("Không ghi được vào PTY: {e}"))
+        .map_err(|e| format!("Không ghi được vào PTY: {e}"))?;
+    maybe_clear_awaiting_on_input(s, &bytes);
+    Ok(())
 }
 
 /// Đổi kích thước terminal (gửi SIGWINCH cho ssh qua ioctl)
@@ -652,6 +731,182 @@ mod cleanup_tests {
         assert!(root.join("muop-sftp-sess-1").exists());
         assert!(root.join("muop-docker-x").exists());
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn make_test_session(
+        kind: PromptKind,
+        cwd: &str,
+        awaiting_password: bool,
+        rejected: bool,
+    ) -> (TermSession, mpsc::UnboundedReceiver<Event>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let master = File::options().write(true).open("/dev/null").unwrap();
+        let mut prompt = PromptDetector::new(kind);
+        prompt.rejected = rejected;
+        let session = TermSession {
+            master,
+            pid: 0,
+            tmp_dir: PathBuf::new(),
+            host_id: 1,
+            host_name: "Test".into(),
+            started_at: "2026-01-01T00:00:00Z".into(),
+            last_active: Instant::now(),
+            scrollback: VecDeque::new(),
+            detect_password: true,
+            prompt,
+            awaiting_password,
+            cwd: cwd.to_string(),
+            tx,
+        };
+        (session, rx)
+    }
+
+    #[test]
+    fn resolve_local_cwd_uses_valid_absolute_dir_or_falls_back_to_home() {
+        let root = std::env::temp_dir().join(format!("muop-cwd-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let project = root.join("project");
+        let home = root.join("home");
+        let file = root.join("not-a-dir.txt");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::write(&file, b"hi").unwrap();
+
+        let project_str = project.to_string_lossy().into_owned();
+        let padded = format!("  {project_str}  ");
+        assert_eq!(
+            resolve_local_cwd(Some(&padded), Some(&home)),
+            Some(project.clone())
+        );
+
+        // Đường dẫn không tồn tại -> fallback về home
+        let missing = root.join("missing").to_string_lossy().into_owned();
+        assert_eq!(resolve_local_cwd(Some(&missing), Some(&home)), Some(home.clone()));
+
+        // File thường (không phải thư mục) -> fallback về home
+        let file_str = file.to_string_lossy().into_owned();
+        assert_eq!(resolve_local_cwd(Some(&file_str), Some(&home)), Some(home.clone()));
+
+        // Đường dẫn tương đối -> fallback về home
+        assert_eq!(
+            resolve_local_cwd(Some("relative/path"), Some(&home)),
+            Some(home.clone())
+        );
+
+        // Rỗng / None -> fallback về home
+        assert_eq!(resolve_local_cwd(Some("   "), Some(&home)), Some(home.clone()));
+        assert_eq!(resolve_local_cwd(None, Some(&home)), Some(home.clone()));
+
+        // Cả cwd và home đều không hợp lệ -> None
+        let missing_home = root.join("no-home");
+        assert_eq!(resolve_local_cwd(Some(&missing), Some(&missing_home)), None);
+        assert_eq!(resolve_local_cwd(None, None), None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_input_clears_awaiting_password_on_enter_and_ctrl_c() {
+        // 1. Gửi ký tự thường: vẫn đang chờ, chưa phát sự kiện
+        let sid_enter = format!("test-enter-{}", std::process::id());
+        let (sess_enter, mut rx_enter) = make_test_session(PromptKind::Sudo, "/tmp", true, true);
+        sessions()
+            .lock()
+            .unwrap()
+            .insert(sid_enter.clone(), sess_enter);
+
+        write_input(&sid_enter, &B64.encode(b"abc")).unwrap();
+        {
+            let map = sessions().lock().unwrap();
+            let s = map.get(&sid_enter).unwrap();
+            assert!(s.awaiting_password);
+            assert!(s.prompt.rejected);
+        }
+        assert!(rx_enter.try_recv().is_err());
+
+        // Gửi \r -> tắt awaiting_password, gọi on_submit(Typed), phát awaiting=false
+        write_input(&sid_enter, &B64.encode(b"\r")).unwrap();
+        {
+            let map = sessions().lock().unwrap();
+            let s = map.get(&sid_enter).unwrap();
+            assert!(!s.awaiting_password);
+            assert!(!s.prompt.rejected);
+        }
+        assert_eq!(
+            rx_enter.try_recv().unwrap(),
+            Event::PasswordRequest {
+                awaiting: false,
+                wrong: false,
+                kind: PromptKind::Sudo,
+            }
+        );
+        sessions().lock().unwrap().remove(&sid_enter);
+
+        // 2. Gửi Ctrl+C (\x03) -> tắt awaiting_password, xóa rejected, phát awaiting=false
+        let sid_ctrlc = format!("test-ctrlc-{}", std::process::id());
+        let (sess_ctrlc, mut rx_ctrlc) = make_test_session(PromptKind::Ssh, "", true, true);
+        sessions()
+            .lock()
+            .unwrap()
+            .insert(sid_ctrlc.clone(), sess_ctrlc);
+
+        write_input(&sid_ctrlc, &B64.encode(b"\x03")).unwrap();
+        {
+            let map = sessions().lock().unwrap();
+            let s = map.get(&sid_ctrlc).unwrap();
+            assert!(!s.awaiting_password);
+            assert!(!s.prompt.rejected);
+        }
+        assert_eq!(
+            rx_ctrlc.try_recv().unwrap(),
+            Event::PasswordRequest {
+                awaiting: false,
+                wrong: false,
+                kind: PromptKind::Ssh,
+            }
+        );
+        sessions().lock().unwrap().remove(&sid_ctrlc);
+    }
+
+    #[test]
+    fn list_and_attach_report_cwd_and_password_state() {
+        let sid = format!("test-info-{}", std::process::id());
+        let (sess, mut rx) = make_test_session(PromptKind::Sudo, "/tmp", true, true);
+        sessions().lock().unwrap().insert(sid.clone(), sess);
+
+        let listed = list().into_iter().find(|i| i.session_id == sid).unwrap();
+        assert_eq!(listed.cwd, "/tmp");
+        assert!(listed.awaiting_password);
+        assert!(listed.password_wrong);
+        assert_eq!(listed.password_kind, "sudo");
+
+        let attached = attach(&sid).unwrap();
+        assert_eq!(attached.cwd, "/tmp");
+        assert!(attached.awaiting_password);
+        assert!(attached.password_wrong);
+        assert_eq!(attached.password_kind, "sudo");
+
+        submit_password(&sid, "secret", false).unwrap();
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Event::PasswordRequest {
+                awaiting: false,
+                wrong: false,
+                kind: PromptKind::Sudo,
+            }
+        );
+
+        let after = list().into_iter().find(|i| i.session_id == sid).unwrap();
+        assert!(!after.awaiting_password);
+        assert!(!after.password_wrong);
+
+        sessions().lock().unwrap().remove(&sid);
     }
 }
 

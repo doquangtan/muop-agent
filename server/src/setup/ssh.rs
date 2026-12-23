@@ -327,6 +327,7 @@ pub fn open_agy_terminal() -> Result<(String, i64), String> {
         40,
         0,
         "Agy (máy chủ)",
+        None,
     )?;
     Ok((sid, 0))
 }

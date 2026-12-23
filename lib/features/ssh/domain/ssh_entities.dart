@@ -94,6 +94,7 @@ class SshPasswordRequest {
     required this.hostName,
     required this.wrong,
     this.kind = 'ssh',
+    this.awaiting = true,
   });
 
   final String sessionId;
@@ -105,12 +106,16 @@ class SshPasswordRequest {
   /// `ssh` (mật khẩu đăng nhập máy khác) hoặc `sudo` (mật khẩu sudo trên máy này)
   final String kind;
 
+  /// Server đang chờ mật khẩu (false = prompt đã xong hoặc bị hủy)
+  final bool awaiting;
+
   factory SshPasswordRequest.fromJson(Map<String, dynamic> json) {
     return SshPasswordRequest(
       sessionId: '${json['sessionId'] ?? ''}',
       hostName: '${json['hostName'] ?? ''}',
       wrong: json['wrong'] == true,
       kind: '${json['kind'] ?? 'ssh'}',
+      awaiting: json['awaiting'] == null ? true : json['awaiting'] == true,
     );
   }
 }
@@ -151,6 +156,10 @@ class SshTerminalSession {
     required this.hostId,
     required this.hostName,
     required this.startedAt,
+    this.cwd = '',
+    this.awaitingPassword = false,
+    this.passwordWrong = false,
+    this.passwordKind = 'ssh',
   });
 
   final String sessionId;
@@ -158,12 +167,28 @@ class SshTerminalSession {
   final String hostName;
   final String startedAt;
 
+  /// Thư mục làm việc khởi tạo của phiên
+  final String cwd;
+
+  /// Phiên đang chờ mật khẩu
+  final bool awaitingPassword;
+
+  /// Lần nhập trước bị từ chối
+  final bool passwordWrong;
+
+  /// Loại mật khẩu đang chờ: `ssh` hoặc `sudo`
+  final String passwordKind;
+
   factory SshTerminalSession.fromJson(Map<String, dynamic> json) {
     return SshTerminalSession(
       sessionId: '${json['sessionId'] ?? ''}',
       hostId: (json['hostId'] as num?)?.toInt() ?? 0,
       hostName: '${json['hostName'] ?? ''}',
       startedAt: '${json['startedAt'] ?? ''}',
+      cwd: '${json['cwd'] ?? ''}',
+      awaitingPassword: json['awaitingPassword'] == true,
+      passwordWrong: json['passwordWrong'] == true,
+      passwordKind: '${json['passwordKind'] ?? 'ssh'}',
     );
   }
 }
@@ -176,6 +201,7 @@ class SshTerminalAttachResult {
     required this.hostName,
     required this.buffer,
     required this.error,
+    this.cwd = '',
     this.awaitingPassword = false,
     this.passwordWrong = false,
     this.passwordKind = 'ssh',
@@ -186,6 +212,9 @@ class SshTerminalAttachResult {
   final String hostName;
   final List<int> buffer;
   final String error;
+
+  /// Thư mục làm việc khởi tạo của phiên
+  final String cwd;
 
   /// Phiên đang chờ mật khẩu: hiện hộp thoại nhập
   final bool awaitingPassword;

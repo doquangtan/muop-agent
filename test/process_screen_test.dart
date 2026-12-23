@@ -195,7 +195,7 @@ void main() {
       'bi-mat',
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(FilledButton, 'Kết nối'));
+    await tester.tap(find.widgetWithText(FilledButton, 'Xác nhận'));
     await tester.pumpAndSettle();
 
     expect(repo.kills.length, 2);

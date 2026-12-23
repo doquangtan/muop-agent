@@ -2,9 +2,10 @@
 //!
 //! - [`PromptKind::Ssh`]: `ssh` in `user@host's password: ` (hoặc `Password: ` với keyboard-interactive)
 //!   và đọc mật khẩu từ chính PTY. Từ chối: `Permission denied, please try again.`.
-//! - [`PromptKind::Sudo`]: `sudo` trên máy này in `[sudo] password for <user>: ` (sudo cũ) hoặc
-//!   `[sudo: authenticate] Password: ` (sudo-rs, Ubuntu mới); bản địa hóa vẫn chứa `[sudo`. Từ chối:
-//!   `Sorry, try again.` / `sudo: Authentication failed, try again.`.
+//! - [`PromptKind::Sudo`]: `sudo` trên máy này in `[sudo] password for <user>: ` (sudo cũ),
+//!   `[sudo: authenticate] Password: ` (sudo-rs, Ubuntu mới), hoặc `Password:` / `Password🔑:`
+//!   (BSD/Apple `sudo` trên macOS khi bị ghi đè `-p` hoặc xóa `SUDO_PROMPT`); bản địa hóa vẫn
+//!   chứa `[sudo`. Từ chối: `Sorry, try again.` / `sudo: Authentication failed, try again.`.
 //!
 //! Bộ theo dõi báo khi đang chờ mật khẩu, và khi mật khẩu vừa gửi bị từ chối. Các prompt khác
 //! (`Enter passphrase ...`, `passwd`...) bị bỏ qua.
@@ -172,8 +173,22 @@ impl PromptDetector {
         let t = line.trim_end();
         match self.kind {
             PromptKind::Ssh => t.to_ascii_lowercase().ends_with("password:"),
-            // Có thể nằm sau chuỗi điều khiển của shell trên cùng dòng: chỉ cần chứa "[sudo"
-            PromptKind::Sudo => t.contains("[sudo") && t.ends_with(':'),
+            // Có thể nằm sau chuỗi điều khiển của shell trên cùng dòng: ưu tiên chứa "[sudo",
+            // và fallback cho BSD/Apple `sudo` trên macOS ("Password:" / "Password🔑:")
+            PromptKind::Sudo => {
+                if t.contains("[sudo") && t.ends_with(':') {
+                    return true;
+                }
+                let s = t.trim_start();
+                if let Some(before_colon) = s.strip_suffix(':') {
+                    let stripped = before_colon.trim_end_matches(|c: char| {
+                        c.is_whitespace() || c == '\u{1f511}' || c == '\u{fe0f}'
+                    });
+                    stripped == "Password"
+                } else {
+                    false
+                }
+            }
         }
     }
 
@@ -248,6 +263,55 @@ mod tests {
             .feed(b"\r\ncat: /root/x: Permission denied\r\n")
             .is_empty());
         assert!(!d.rejected);
+    }
+
+    #[test]
+    fn sudo_macos_fallback_prompts_detected() {
+        let mut d = PromptDetector::new(PromptKind::Sudo);
+        assert_eq!(d.feed(b"Password: "), vec![Signal::Prompt]);
+
+        let mut d_key = PromptDetector::new(PromptKind::Sudo);
+        assert_eq!(
+            d_key.feed("Password\u{1f511}: ".as_bytes()),
+            vec![Signal::Prompt]
+        );
+
+        let mut d_key_vs16 = PromptDetector::new(PromptKind::Sudo);
+        assert_eq!(
+            d_key_vs16.feed("  Password \u{1f511}\u{fe0f} : ".as_bytes()),
+            vec![Signal::Prompt]
+        );
+    }
+
+    #[test]
+    fn sudo_macos_prompt_after_osc_and_ansi_sequences() {
+        let mut d = PromptDetector::new(PromptKind::Sudo);
+        let out = "\x1b]3008;start=abc;cwd=/Users/john\x07john@mac ~ % sudo ls\r\n\x1b]3008;end\x1b\\\x1b[1mPassword\u{1f511}:\x1b[0m ";
+        assert_eq!(d.feed(out.as_bytes()), vec![Signal::Prompt]);
+
+        let mut d_same_line = PromptDetector::new(PromptKind::Sudo);
+        let out_same = "\x1b]133;C\x07\x1b[0mPassword: ";
+        assert_eq!(d_same_line.feed(out_same.as_bytes()), vec![Signal::Prompt]);
+    }
+
+    #[test]
+    fn sudo_rejects_non_sudo_password_prompts() {
+        let samples = [
+            "New password: ",
+            "Current password: ",
+            "Retype new password: ",
+            "Enter password: ",
+            "Enter passphrase for key '/Users/john/.ssh/id_ed25519': ",
+            "john@host's password: ",
+            "(john@host) Password: ",
+        ];
+        for sample in samples {
+            let mut d = PromptDetector::new(PromptKind::Sudo);
+            assert!(
+                d.feed(sample.as_bytes()).is_empty(),
+                "Không được phép khớp mẫu: {sample:?}"
+            );
+        }
     }
 
     #[test]

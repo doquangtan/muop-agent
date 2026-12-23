@@ -128,7 +128,7 @@ class _SshPasswordDialogState extends State<_SshPasswordDialog> {
         ),
         FilledButton(
           onPressed: _canSubmit ? _submit : null,
-          child: const Text('Kết nối'),
+          child: Text(widget.kind == 'sudo' ? 'Xác nhận' : 'Kết nối'),
         ),
       ],
     );

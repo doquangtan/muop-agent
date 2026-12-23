@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/features/ssh/domain/ssh_entities.dart';
+import 'package:muop_agent/features/ssh/domain/ssh_repository.dart';
 import 'package:muop_agent/features/ssh/presentation/ssh_terminal_panel.dart';
 
 const _shellLanguages = {
@@ -30,17 +31,20 @@ String _cleanCommand(String text) {
 }
 
 /// Mở terminal của "Máy này" (shell local của server) trong dialog và chạy [command].
-/// Người dùng theo dõi đầu ra và nhập mật khẩu sudo trực tiếp trong terminal.
+/// Người dùng theo dõi đầu ra và nhập mật khẩu sudo qua thanh nhập tại chỗ phía trên terminal.
 Future<void> showRunCommandDialog(
   BuildContext context, {
   required String serverAddress,
   required String command,
+  String? workingDirectory,
+  SshRepository? sshRepository,
 }) async {
+  final ssh = sshRepository ?? AppDependencies.ssh;
   final cmd = _cleanCommand(command);
   SshHost? local;
   String? error;
   try {
-    final hosts = await AppDependencies.ssh.fetchSshHosts(serverAddress);
+    final hosts = await ssh.fetchSshHosts(serverAddress);
     for (final h in hosts) {
       if (h.builtin) local = h;
     }
@@ -70,8 +74,12 @@ Future<void> showRunCommandDialog(
             hostId: host.id,
             hostName: host.name,
             hostAddress: host.address,
+            serverAddress: serverAddress,
+            workingDirectory: workingDirectory,
+            sshRepository: sshRepository,
             initialCommand: cmd,
-            hint: 'Đang chạy lệnh trên máy server. Nhập mật khẩu sudo ngay trong terminal nếu được hỏi.',
+            hint:
+                'Đang chạy lệnh trên máy server. Khi cần mật khẩu sudo, thanh nhập mật khẩu sẽ hiện ngay phía trên terminal.',
             onHide: () => Navigator.of(ctx).pop(),
             onEnded: () => Navigator.of(ctx).pop(),
           ),

@@ -57,5 +57,6 @@ void main() {
 
     expect(find.text('Nhập mật khẩu sudo'), findsOneWidget);
     expect(find.text('Lưu mật khẩu cho máy này (dùng cho sudo)'), findsOneWidget);
+    expect(find.text('Xác nhận'), findsOneWidget);
   });
 }

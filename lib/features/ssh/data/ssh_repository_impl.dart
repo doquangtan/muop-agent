@@ -197,6 +197,7 @@ class SshRepositoryImpl implements SshRepository {
     int hostId, {
     int cols = 100,
     int rows = 30,
+    String? cwd,
   }) async {
     if (!_gateway.connected) {
       return const SshTerminalOpenResult(
@@ -206,10 +207,12 @@ class SshRepositoryImpl implements SshRepository {
       );
     }
     try {
+      final trimmedCwd = cwd?.trim();
       final ack = await _ackWithRetry('ssh:open', {
         'hostId': hostId,
         'cols': cols,
         'rows': rows,
+        if (trimmedCwd != null && trimmedCwd.isNotEmpty) 'cwd': trimmedCwd,
       });
       final map = Map<String, dynamic>.from(
         (ack is List ? ack.first : ack) as Map,
@@ -272,6 +275,7 @@ class SshRepositoryImpl implements SshRepository {
             ? base64Decode(map['buffer'] as String)
             : const [],
         error: '${map['error'] ?? ''}',
+        cwd: '${map['cwd'] ?? ''}',
         awaitingPassword: map['awaitingPassword'] == true,
         passwordWrong: map['passwordWrong'] == true,
         passwordKind: '${map['passwordKind'] ?? 'ssh'}',

@@ -3,12 +3,14 @@ import 'dart:convert';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/widgets/throttled_linear_progress.dart';
+import 'package:muop_agent/core/widgets/throttled_spinner.dart';
+import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:xterm/xterm.dart';
 
 import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/features/ssh/domain/ssh_entities.dart';
-import 'package:muop_agent/features/ssh/presentation/ssh_password_dialog.dart';
+import 'package:muop_agent/features/ssh/domain/ssh_repository.dart';
 
 /// Terminal SSH tương tác dùng chung: đầu ra từ server được render bằng xterm, phím gõ gửi về PTY trên server.
 /// Dùng làm màn hình đầy đủ (`SshTerminalScreen`) hoặc khung nhỏ nhúng trong màn khác (wizard đồng ý điều khoản).
@@ -22,6 +24,9 @@ class SshTerminalPanel extends StatefulWidget {
     required this.hostName,
     required this.hostAddress,
     this.sessionId,
+    this.workingDirectory,
+    this.serverAddress,
+    this.sshRepository,
     this.height,
     this.hint,
     this.onHide,
@@ -37,6 +42,15 @@ class SshTerminalPanel extends StatefulWidget {
 
   /// Phiên đang chạy trên server cần gắn lại. Null = mở phiên shell mới.
   final String? sessionId;
+
+  /// Thư mục làm việc khởi tạo khi mở phiên mới (null = thư mục mặc định của shell).
+  final String? workingDirectory;
+
+  /// Địa chỉ máy chủ REST để đối soát trạng thái phiên sau khi gửi mật khẩu.
+  final String? serverAddress;
+
+  /// Cho phép tiêm repository giả trong widget test; mặc định dùng [AppDependencies.ssh].
+  final SshRepository? sshRepository;
 
   /// Chiều cao cố định (khung nhúng). Null = lấp đầy chỗ của widget cha.
   final double? height;
@@ -66,19 +80,29 @@ class SshTerminalPanel extends StatefulWidget {
 class _SshTerminalPanelState extends State<SshTerminalPanel> {
   final Terminal _terminal = Terminal(maxLines: 5000);
   final List<int> _utf8Pending = [];
+  final TextEditingController _passwordController = TextEditingController();
 
   StreamSubscription<SshTerminalData>? _dataSub;
   StreamSubscription<SshTerminalClosed>? _closedSub;
   StreamSubscription<SshPasswordRequest>? _passwordSub;
 
-  String? _sessionId;
+  SshRepository get _ssh => widget.sshRepository ?? AppDependencies.ssh;
 
-  /// `ssh` đang chờ mật khẩu (banner hiện để nhập lại nếu hộp thoại bị đóng)
+  String? _sessionId;
+  String? _cwd;
+
+  /// Phiên đang chờ mật khẩu (hiển thị thanh nhập mật khẩu tại chỗ phía trên terminal)
   bool _passwordPending = false;
-  bool _passwordDialogOpen = false;
+  bool _submittingPassword = false;
+  bool _savePassword = false;
+  bool _obscurePassword = true;
   String? _passwordHint;
+
   /// Loại mật khẩu đang hỏi: `ssh` hoặc `sudo`
   String _passwordKind = 'ssh';
+
+  /// Đếm sự kiện `ssh:password:request` để tránh ghi đè sự kiện mới hơn khi không đối soát được GET
+  int _passwordEventVersion = 0;
 
   /// Phiên sẽ gắn vào ở lần mở tiếp theo (null = mở phiên mới)
   String? _attachId;
@@ -95,14 +119,17 @@ class _SshTerminalPanelState extends State<SshTerminalPanel> {
   void initState() {
     super.initState();
     _attachId = widget.sessionId;
-    _dataSub = AppDependencies.ssh.sshDataStream.listen(_onData);
-    _closedSub = AppDependencies.ssh.sshClosedStream.listen(_onClosed);
-    _passwordSub = AppDependencies.ssh.sshPasswordRequestStream
-        .listen(_onPasswordRequest);
+    final initialCwd = widget.workingDirectory?.trim();
+    if (_attachId == null && initialCwd != null && initialCwd.isNotEmpty) {
+      _cwd = initialCwd;
+    }
+    _dataSub = _ssh.sshDataStream.listen(_onData);
+    _closedSub = _ssh.sshClosedStream.listen(_onClosed);
+    _passwordSub = _ssh.sshPasswordRequestStream.listen(_onPasswordRequest);
     _terminal.onOutput = (text) {
       final sid = _sessionId;
       if (sid != null && !_closed) {
-        AppDependencies.ssh.sendSshInput(sid, utf8.encode(text));
+        _ssh.sendSshInput(sid, utf8.encode(text));
       }
     };
     _terminal.onResize = (w, h, pixelWidth, pixelHeight) {
@@ -110,7 +137,7 @@ class _SshTerminalPanelState extends State<SshTerminalPanel> {
       _rows = h;
       final sid = _sessionId;
       if (sid != null && !_closed) {
-        AppDependencies.ssh.resizeSshTerminal(sid, w, h);
+        _ssh.resizeSshTerminal(sid, w, h);
       }
     };
     _open();
@@ -121,6 +148,7 @@ class _SshTerminalPanelState extends State<SshTerminalPanel> {
     _dataSub?.cancel();
     _closedSub?.cancel();
     _passwordSub?.cancel();
+    _passwordController.dispose();
     super.dispose();
   }
 
@@ -132,47 +160,136 @@ class _SshTerminalPanelState extends State<SshTerminalPanel> {
       return;
     }
     if (req.sessionId == sid) {
-      _requestPassword(wrong: req.wrong, kind: req.kind);
+      _applyPasswordRequest(
+        awaiting: req.awaiting,
+        wrong: req.wrong,
+        kind: req.kind,
+      );
     }
   }
 
-  /// `ssh` đang hỏi mật khẩu: hiện hộp thoại (nếu chưa mở) và banner chờ
-  void _requestPassword({required bool wrong, String kind = 'ssh'}) {
+  void _applyPasswordRequest({
+    required bool awaiting,
+    required bool wrong,
+    String kind = 'ssh',
+  }) {
     if (!mounted || _closed) return;
+    _passwordEventVersion++;
+    if (!awaiting) {
+      _passwordController.clear();
+      setState(() {
+        _passwordPending = false;
+        _submittingPassword = false;
+        _passwordHint = null;
+      });
+      return;
+    }
     setState(() {
       _passwordPending = true;
       _passwordKind = kind;
+      _submittingPassword = false;
       _passwordHint = wrong ? 'Mật khẩu không đúng, vui lòng nhập lại.' : null;
     });
-    _showPasswordDialog();
   }
 
-  Future<void> _showPasswordDialog() async {
+  void _cancelInlinePassword() {
+    if (_submittingPassword) return;
     final sid = _sessionId;
-    if (sid == null || _passwordDialogOpen || !mounted) return;
-    _passwordDialogOpen = true;
-    final input = await showSshPasswordDialog(
-      context,
-      hostName: widget.hostName,
-      address: widget.hostAddress,
-      hint: _passwordHint,
-      kind: _passwordKind,
-    );
-    _passwordDialogOpen = false;
-    if (!mounted || input == null) return;
-    final err = await AppDependencies.ssh.sendSshPassword(
-      sid,
-      password: input.password,
-      save: input.save,
-    );
-    if (!mounted) return;
+    if (sid != null && !_closed) {
+      _ssh.sendSshInput(sid, const [0x03]);
+    }
+    _passwordController.clear();
     setState(() {
-      if (err == null) {
-        _passwordPending = false;
-        _passwordHint = null;
-      } else {
-        _passwordHint = err;
+      _passwordPending = false;
+      _passwordHint = null;
+    });
+  }
+
+  Future<void> _submitInlinePassword() async {
+    final sid = _sessionId;
+    final pw = _passwordController.text;
+    if (sid == null || _closed || _submittingPassword || pw.isEmpty) return;
+
+    final eventVersionBefore = _passwordEventVersion;
+    setState(() {
+      _submittingPassword = true;
+      _passwordHint = null;
+    });
+
+    String? err;
+    try {
+      err = await _ssh.sendSshPassword(
+        sid,
+        password: pw,
+        save: _savePassword,
+      );
+    } catch (e) {
+      err = 'Không gửi được mật khẩu: $e';
+    }
+    if (!mounted || _closed) return;
+
+    SshTerminalSession? reconciled;
+    final serverAddr = (widget.serverAddress ?? '').trim();
+    if (serverAddr.isNotEmpty) {
+      try {
+        final sessions = await _ssh.listSshTerminalSessions(serverAddr);
+        for (final s in sessions) {
+          if (s.sessionId == sid) {
+            reconciled = s;
+            break;
+          }
+        }
+      } catch (_) {
+        // Lỗi mạng khi đối soát GET: không làm kẹt trạng thái bận
       }
+    }
+    if (!mounted || _closed) return;
+
+    if (err != null) {
+      final serverNoLongerAwaiting =
+          reconciled != null && !reconciled.awaitingPassword;
+      if (serverNoLongerAwaiting) {
+        _passwordController.clear();
+      }
+      setState(() {
+        _submittingPassword = false;
+        if (serverNoLongerAwaiting) {
+          _passwordPending = false;
+          _passwordHint = null;
+        } else {
+          _passwordHint = err;
+          if (reconciled != null) {
+            _passwordKind = reconciled.passwordKind;
+          }
+        }
+      });
+      return;
+    }
+
+    _passwordController.clear();
+    if (reconciled != null) {
+      setState(() {
+        _submittingPassword = false;
+        _passwordPending = reconciled!.awaitingPassword;
+        _passwordKind = reconciled.passwordKind;
+        _passwordHint =
+            (reconciled.awaitingPassword && reconciled.passwordWrong)
+            ? 'Mật khẩu không đúng, vui lòng nhập lại.'
+            : null;
+      });
+      return;
+    }
+
+    // Không có serverAddress hoặc đối soát GET không tìm thấy/lỗi mạng:
+    // chỉ thu gọn nếu trong lúc chờ không có sự kiện socket mới hơn đã cập nhật trạng thái.
+    if (_passwordEventVersion != eventVersionBefore) {
+      setState(() => _submittingPassword = false);
+      return;
+    }
+    setState(() {
+      _submittingPassword = false;
+      _passwordPending = false;
+      _passwordHint = null;
     });
   }
 
@@ -196,7 +313,7 @@ class _SshTerminalPanelState extends State<SshTerminalPanel> {
     );
     if (ok != true) return;
     final sid = _sessionId;
-    if (sid != null) AppDependencies.ssh.closeSshTerminal(sid);
+    if (sid != null) _ssh.closeSshTerminal(sid);
     widget.onEnded?.call();
   }
 
@@ -210,23 +327,34 @@ class _SshTerminalPanelState extends State<SshTerminalPanel> {
   }
 
   Future<void> _open() async {
+    final trimmedWorkDir = widget.workingDirectory?.trim();
+    final fallbackCwd =
+        (trimmedWorkDir != null && trimmedWorkDir.isNotEmpty)
+        ? trimmedWorkDir
+        : null;
+    _passwordController.clear();
     setState(() {
       _opening = true;
       _closed = false;
       _error = null;
       _sessionId = null;
+      _cwd = _attachId == null ? fallbackCwd : null;
       _passwordPending = false;
+      _submittingPassword = false;
+      _savePassword = false;
+      _obscurePassword = true;
       _passwordHint = null;
       _early.clear();
       _utf8Pending.clear();
     });
     final attachId = _attachId;
     final String sid;
+    var resolvedCwd = fallbackCwd;
     var attachAwaiting = false;
     var attachWrong = false;
     var attachKind = 'ssh';
     if (attachId != null) {
-      final att = await AppDependencies.ssh.attachSshTerminal(attachId);
+      final att = await _ssh.attachSshTerminal(attachId);
       if (!mounted) return;
       if (!att.ok) {
         setState(() {
@@ -239,14 +367,17 @@ class _SshTerminalPanelState extends State<SshTerminalPanel> {
       // Vẽ lại màn hình từ đầu ra đã đệm trên server
       _writeBytes(att.buffer);
       sid = att.sessionId;
+      final attCwd = att.cwd.trim();
+      resolvedCwd = attCwd.isNotEmpty ? attCwd : null;
       attachAwaiting = att.awaitingPassword;
       attachWrong = att.passwordWrong;
       attachKind = att.passwordKind;
     } else {
-      final res = await AppDependencies.ssh.openSshTerminal(
+      final res = await _ssh.openSshTerminal(
         widget.hostId,
         cols: _cols,
         rows: _rows,
+        cwd: widget.workingDirectory,
       );
       if (!mounted) return;
       if (!res.ok) {
@@ -261,27 +392,38 @@ class _SshTerminalPanelState extends State<SshTerminalPanel> {
       final cmd = widget.initialCommand;
       if (cmd != null && cmd.trim().isNotEmpty) {
         // PTY đệm đầu vào nên gửi sớm vẫn được shell đọc khi sẵn sàng
-        AppDependencies.ssh.sendSshInput(sid, utf8.encode('${cmd.trimRight()}\r'));
+        _ssh.sendSshInput(sid, utf8.encode('${cmd.trimRight()}\r'));
       }
     }
     setState(() {
       _sessionId = sid;
+      _cwd = resolvedCwd;
       _opening = false;
     });
     // Đồng bộ kích thước hiện tại và xử lý các sự kiện đã đệm
-    AppDependencies.ssh.resizeSshTerminal(sid, _cols, _rows);
+    _ssh.resizeSshTerminal(sid, _cols, _rows);
+    // Phiên đã đang chờ mật khẩu từ trước (app thoát rồi mở lại)
+    if (attachAwaiting) {
+      _applyPasswordRequest(
+        awaiting: true,
+        wrong: attachWrong,
+        kind: attachKind,
+      );
+    }
     for (final ev in _early) {
       if (ev is SshTerminalData && ev.sessionId == sid) {
         _writeBytes(ev.bytes);
       } else if (ev is SshTerminalClosed && ev.sessionId == sid) {
         _onClosed(ev);
       } else if (ev is SshPasswordRequest && ev.sessionId == sid) {
-        _requestPassword(wrong: ev.wrong, kind: ev.kind);
+        _applyPasswordRequest(
+          awaiting: ev.awaiting,
+          wrong: ev.wrong,
+          kind: ev.kind,
+        );
       }
     }
     _early.clear();
-    // Phiên đã đang chờ mật khẩu từ trước (app thoát rồi mở lại)
-    if (attachAwaiting) _requestPassword(wrong: attachWrong, kind: attachKind);
   }
 
   void _onData(SshTerminalData data) {
@@ -302,9 +444,12 @@ class _SshTerminalPanelState extends State<SshTerminalPanel> {
       return;
     }
     if (ev.sessionId != sid || _closed) return;
+    _passwordController.clear();
     setState(() {
       _closed = true;
       _passwordPending = false;
+      _submittingPassword = false;
+      _passwordHint = null;
     });
     final code = ev.exitCode;
     _terminal.write(
@@ -351,20 +496,50 @@ class _SshTerminalPanelState extends State<SshTerminalPanel> {
     final scheme = context.scheme;
     final textTheme = Theme.of(context).textTheme;
     final hint = widget.hint;
+    final reduceMotion = reduceMotionOf(context);
+    final animDuration = reduceMotion
+        ? Duration.zero
+        : const Duration(milliseconds: 180);
+    final showPasswordBar = _passwordPending && !_closed;
+    final passwordBarSwitcher = AnimatedSwitcher(
+      duration: animDuration,
+      switchInCurve: Curves.easeOutCubic,
+      switchOutCurve: Curves.easeInCubic,
+      child: showPasswordBar
+          ? _inlinePasswordBar(scheme, textTheme)
+          : const SizedBox.shrink(key: ValueKey('password-bar-empty')),
+    );
 
     final content = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Container(
           color: scheme.surface,
-          padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
+          padding: const EdgeInsets.fromLTRB(12, 6, 4, 6),
           child: Row(
             children: [
               Expanded(
-                child: Text(
-                  widget.hostName,
-                  style: textTheme.labelLarge,
-                  overflow: TextOverflow.ellipsis,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      widget.hostName,
+                      style: textTheme.labelLarge,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    if (_cwd != null && _cwd!.isNotEmpty)
+                      Text(
+                        _cwd!,
+                        key: const Key('terminal-cwd-label'),
+                        style: textTheme.bodySmall?.copyWith(
+                          fontFamily: 'monospace',
+                          color: scheme.onSurfaceVariant,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                  ],
                 ),
               ),
               if (_closed && !_opening)
@@ -388,7 +563,6 @@ class _SshTerminalPanelState extends State<SshTerminalPanel> {
             ],
           ),
         ),
-        if (_passwordPending && !_closed) _passwordBanner(scheme, textTheme),
         if (hint != null)
           Container(
             width: double.infinity,
@@ -410,6 +584,15 @@ class _SshTerminalPanelState extends State<SshTerminalPanel> {
               style: textTheme.bodySmall?.copyWith(color: scheme.onErrorContainer),
             ),
           ),
+        if (reduceMotion)
+          passwordBarSwitcher
+        else
+          AnimatedSize(
+            duration: animDuration,
+            curve: Curves.easeOutCubic,
+            alignment: Alignment.topCenter,
+            child: passwordBarSwitcher,
+          ),
         Expanded(child: _terminalView()),
         _keyBar(scheme),
       ],
@@ -424,26 +607,133 @@ class _SshTerminalPanelState extends State<SshTerminalPanel> {
     );
   }
 
-  /// Banner khi `ssh` đang chờ mật khẩu: bấm để mở lại hộp thoại đã đóng
-  Widget _passwordBanner(ColorScheme scheme, TextTheme textTheme) {
+  /// Thanh nhập mật khẩu tại chỗ ngay phía trên vùng terminal (không tự bật hộp thoại đè lên)
+  Widget _inlinePasswordBar(ColorScheme scheme, TextTheme textTheme) {
     final hint = _passwordHint;
+    final canSubmit = !_submittingPassword && _passwordController.text.isNotEmpty;
+    final title = _passwordKind == 'sudo'
+        ? 'Lệnh sudo đang chờ mật khẩu'
+        : 'Máy đang chờ mật khẩu SSH';
+    final saveLabel = _passwordKind == 'sudo'
+        ? 'Lưu mật khẩu cho máy này (dùng cho sudo)'
+        : 'Lưu mật khẩu cho máy này';
+
     return Container(
+      key: const Key('terminal-inline-password-bar'),
       width: double.infinity,
-      color: scheme.tertiaryContainer,
-      padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
-      child: Row(
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHigh,
+        border: Border(
+          top: BorderSide(color: scheme.outlineVariant, width: 0.8),
+          bottom: BorderSide(color: scheme.outlineVariant, width: 0.8),
+        ),
+      ),
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
         children: [
-          Expanded(
-            child: Text(
-              hint ?? (_passwordKind == 'sudo'
-                  ? 'Lệnh sudo đang chờ mật khẩu'
-                  : 'Máy đang chờ mật khẩu SSH'),
-              style: textTheme.bodySmall?.copyWith(color: scheme.onTertiaryContainer),
+          Row(
+            children: [
+              Icon(Icons.lock_outline_rounded, size: 16, color: scheme.primary),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  title,
+                  style: textTheme.labelLarge?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (hint != null && hint.trim().isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(
+              hint,
+              style: textTheme.bodySmall?.copyWith(color: scheme.error),
+            ),
+          ],
+          const SizedBox(height: 8),
+          TextField(
+            key: const Key('terminal-password-input'),
+            controller: _passwordController,
+            obscureText: _obscurePassword,
+            enabled: !_submittingPassword,
+            onChanged: (_) => setState(() {}),
+            onSubmitted: (_) => _submitInlinePassword(),
+            decoration: InputDecoration(
+              isDense: true,
+              hintText: 'Nhập mật khẩu',
+              suffixIcon: IconButton(
+                tooltip: _obscurePassword ? 'Hiện mật khẩu' : 'Ẩn mật khẩu',
+                icon: Icon(
+                  _obscurePassword
+                      ? Icons.visibility_rounded
+                      : Icons.visibility_off_rounded,
+                  size: 18,
+                ),
+                onPressed: _submittingPassword
+                    ? null
+                    : () => setState(() => _obscurePassword = !_obscurePassword),
+              ),
             ),
           ),
-          TextButton(
-            onPressed: _showPasswordDialog,
-            child: const Text('Nhập mật khẩu'),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Checkbox(
+                key: const Key('terminal-password-save'),
+                value: _savePassword,
+                visualDensity: VisualDensity.compact,
+                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                onChanged: _submittingPassword
+                    ? null
+                    : (v) => setState(() => _savePassword = v ?? false),
+              ),
+              const SizedBox(width: 4),
+              Expanded(
+                child: GestureDetector(
+                  onTap: _submittingPassword
+                      ? null
+                      : () => setState(() => _savePassword = !_savePassword),
+                  child: Text(
+                    saveLabel,
+                    style: textTheme.bodySmall?.copyWith(
+                      color: _submittingPassword
+                          ? scheme.onSurface.withValues(alpha: 0.45)
+                          : scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              TextButton(
+                key: const Key('terminal-password-cancel'),
+                onPressed: _submittingPassword ? null : _cancelInlinePassword,
+                child: const Text('Hủy'),
+              ),
+              const SizedBox(width: 8),
+              FilledButton(
+                key: const Key('terminal-password-submit'),
+                onPressed: canSubmit ? _submitInlinePassword : null,
+                child: _submittingPassword
+                    ? const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          ThrottledSpinner(size: 14, strokeWidth: 2),
+                          SizedBox(width: 8),
+                          Text('Đang gửi…'),
+                        ],
+                      )
+                    : const Text('Xác nhận'),
+              ),
+            ],
           ),
         ],
       ),
