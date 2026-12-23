@@ -192,6 +192,7 @@ class DelegationSettings {
     this.maxTaskRetries = 2,
     this.decisionTimeoutMins = 15,
     this.maxVerifyRounds = 3,
+    this.coordinatorQuotaCeilingPct = 0,
     this.complexityModels = const {},
   });
 
@@ -206,6 +207,11 @@ class DelegationSettings {
   final int maxTaskRetries;
   final int decisionTimeoutMins;
   final int maxVerifyRounds;
+
+  /// Trần mức đã dùng của quota 5 giờ (0..100, 0 = tắt). Khi quota 5h của CLI
+  /// cùng loại với điều phối viên đã dùng ≥ trần này thì không giao việc cho
+  /// model cùng CLI đó.
+  final int coordinatorQuotaCeilingPct;
 
   /// Ưu tiên model theo độ khó của task/wave (`'small'` | `'medium'` | `'large'` → model ID).
   final Map<String, String> complexityModels;
@@ -222,6 +228,7 @@ class DelegationSettings {
     int? maxTaskRetries,
     int? decisionTimeoutMins,
     int? maxVerifyRounds,
+    int? coordinatorQuotaCeilingPct,
     Map<String, String>? complexityModels,
   }) => DelegationSettings(
     enabled: enabled ?? this.enabled,
@@ -235,6 +242,8 @@ class DelegationSettings {
     maxTaskRetries: maxTaskRetries ?? this.maxTaskRetries,
     decisionTimeoutMins: decisionTimeoutMins ?? this.decisionTimeoutMins,
     maxVerifyRounds: maxVerifyRounds ?? this.maxVerifyRounds,
+    coordinatorQuotaCeilingPct:
+        coordinatorQuotaCeilingPct ?? this.coordinatorQuotaCeilingPct,
     complexityModels: complexityModels ?? this.complexityModels,
   );
 
@@ -250,6 +259,7 @@ class DelegationSettings {
     'maxTaskRetries': maxTaskRetries,
     'decisionTimeoutMins': decisionTimeoutMins,
     'maxVerifyRounds': maxVerifyRounds,
+    'coordinatorQuotaCeilingPct': coordinatorQuotaCeilingPct,
     'complexityModels': complexityModels,
   };
 
@@ -295,6 +305,10 @@ class DelegationSettings {
         json['maxVerifyRounds'],
         fallback: 3,
       ).clamp(1, 10),
+      coordinatorQuotaCeilingPct: _intOf(
+        json['coordinatorQuotaCeilingPct'],
+        fallback: 0,
+      ).clamp(0, 100),
       complexityModels: complexityModels,
     );
   }

@@ -3,11 +3,24 @@ use super::claude_session;
 use super::codex_session;
 use super::*;
 use crate::models::ChatImage;
-use attachments::PreparedImage;
+use attachments::{PreparedFile, PreparedImage};
 use tokio::io::AsyncWriteExt;
 
 /// Câu mặc định khi người dùng chỉ gửi ảnh mà không gõ chữ (để lượt chat luôn có nội dung trong lịch sử)
 const DEFAULT_IMAGE_PROMPT: &str = "Hãy mô tả các ảnh đính kèm.";
+/// Câu mặc định khi người dùng chỉ gửi tệp (không phải ảnh)
+const DEFAULT_FILE_PROMPT: &str = "Hãy đọc các tệp đính kèm.";
+/// Câu mặc định khi chỉ có ảnh và tệp, không có chữ
+const DEFAULT_MIXED_PROMPT: &str = "Hãy mô tả các ảnh và đọc các tệp đính kèm.";
+
+/// Câu mặc định cho tin không có chữ, theo loại đính kèm
+fn default_attachment_prompt(images: &[PreparedImage], files: &[PreparedFile]) -> &'static str {
+    match (images.is_empty(), files.is_empty()) {
+        (false, false) => DEFAULT_MIXED_PROMPT,
+        (true, false) => DEFAULT_FILE_PROMPT,
+        _ => DEFAULT_IMAGE_PROMPT,
+    }
+}
 /// Lượt chat agy đi qua hub (RPC Cascade) khi hub đang chạy, không chọn agent riêng. Lệnh shell của lượt hub
 /// chạy không sandbox (`send_cascade_config`). Đặt `false` để quay về `agy acp --dangerously-skip-permissions`.
 const AGY_CHAT_VIA_HUB: bool = true;
@@ -24,14 +37,16 @@ fn tool_missing_response(req: &ChatSendRequest, error: String) -> ChatSendRespon
     }
 }
 
-/// Kiểm tra và lưu ảnh đính kèm ngoài luồng async (giải mã/thu nhỏ ảnh tốn CPU)
-async fn prepare_images_blocking(images: Vec<ChatImage>) -> Result<Vec<PreparedImage>, String> {
-    if images.is_empty() {
-        return Ok(Vec::new());
+/// Kiểm tra và lưu đính kèm (ảnh và tệp) ngoài luồng async (giải mã/thu nhỏ ảnh, ghi tệp tốn thời gian)
+async fn prepare_attachments_blocking(
+    items: Vec<ChatImage>,
+) -> Result<(Vec<PreparedImage>, Vec<PreparedFile>), String> {
+    if items.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
     }
-    match tokio::task::spawn_blocking(move || attachments::prepare_images(&images)).await {
+    match tokio::task::spawn_blocking(move || attachments::prepare_attachments(&items)).await {
         Ok(result) => result,
-        Err(e) => Err(format!("Lỗi xử lý ảnh đính kèm: {e}")),
+        Err(e) => Err(format!("Lỗi xử lý đính kèm: {e}")),
     }
 }
 
@@ -531,8 +546,8 @@ async fn launch_turn(
             delivery: String::new(),
         };
     }
-    // Chuẩn bị ảnh trước khi hủy lịch tự gửi lại: gửi lỗi thì lịch đang chờ vẫn giữ nguyên
-    let images = match prepare_images_blocking(images_in).await {
+    // Chuẩn bị đính kèm trước khi hủy lịch tự gửi lại: gửi lỗi thì lịch đang chờ vẫn giữ nguyên
+    let (images, files) = match prepare_attachments_blocking(images_in).await {
         Ok(v) => v,
         Err(error) => {
             return ChatSendResponse {
@@ -546,7 +561,7 @@ async fn launch_turn(
         }
     };
     let user_text = if trimmed_prompt.is_empty() {
-        DEFAULT_IMAGE_PROMPT.to_string()
+        default_attachment_prompt(&images, &files).to_string()
     } else {
         trimmed_prompt
     };
@@ -623,6 +638,9 @@ async fn launch_turn(
     } else {
         user_text.clone()
     };
+    // Khối `[Tệp đính kèm]` (đường dẫn tuyệt đối trên máy chạy lượt) đi vào prompt của mọi provider:
+    // Claude (text của dòng user), agy (ACP và hub), Codex (text của lượt, kể cả steer)
+    let prompt_with_peer = format!("{prompt_with_peer}{}", attachments::file_block(&files));
     // Với cuộc hội thoại Claude mới ở PM Mode, cấp trước UUID (--session-id) để ngữ cảnh PM
     // ngay ở lượt đầu đã có `parentConversationId` thật (tránh model gửi kế hoạch với id "new").
     let pre_claude_sid = if provider == Provider::ClaudeCli && !is_resume && req.pm_mode {
@@ -712,13 +730,14 @@ async fn launch_turn(
     };
 
     eprintln!(
-        "[CHAT_SEND] provider={:?} bin={} conv='{}' model='{}' cwd='{}' images={} prompt='{}'",
+        "[CHAT_SEND] provider={:?} bin={} conv='{}' model='{}' cwd='{}' images={} files={} prompt='{}'",
         provider,
         bin,
         clean_conv_id,
         model,
         effective_cwd,
         images.len(),
+        files.len(),
         user_text
     );
 

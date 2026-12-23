@@ -335,6 +335,23 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
                   _draft = _draft.copyWith(maxVerifyRounds: v);
                 }),
               ),
+              const SizedBox(height: 12),
+              _StepperRow(
+                key: const Key('delegation-quota-ceiling'),
+                keyPrefix: 'delegation-quota-ceiling',
+                label: 'Trần quota 5h (%)',
+                helper: 'Khi quota 5h của CLI cùng loại với model điều phối đã dùng ≥ mức này, không giao việc cho model cùng CLI. Đặt 0 để tắt.',
+                value: _draft.coordinatorQuotaCeilingPct,
+                min: 0,
+                max: 100,
+                step: 5,
+                valueLabel: (v) => v == 0 ? 'Tắt' : '$v%',
+                enabled: !_saving,
+                onChanged: (v) => setState(() {
+                  _status = '';
+                  _draft = _draft.copyWith(coordinatorQuotaCeilingPct: v);
+                }),
+              ),
               const Divider(height: 20),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
@@ -829,6 +846,8 @@ class _StepperRow extends StatelessWidget {
     required this.max,
     required this.enabled,
     required this.onChanged,
+    this.step = 1,
+    this.valueLabel,
   });
 
   final String? keyPrefix;
@@ -839,6 +858,12 @@ class _StepperRow extends StatelessWidget {
   final int max;
   final bool enabled;
   final ValueChanged<int> onChanged;
+
+  /// Bước tăng/giảm (mặc định 1).
+  final int step;
+
+  /// Nhãn hiển thị giá trị (mặc định là số thường).
+  final String Function(int value)? valueLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -869,13 +894,15 @@ class _StepperRow extends StatelessWidget {
         ),
         IconButton.outlined(
           key: prefix == null ? null : Key('$prefix-dec'),
-          onPressed: enabled && value > min ? () => onChanged(value - 1) : null,
+          onPressed: enabled && value > min
+              ? () => onChanged((value - step).clamp(min, max))
+              : null,
           icon: const Icon(Icons.remove_rounded, size: 18),
         ),
-        SizedBox(
-          width: 40,
+        ConstrainedBox(
+          constraints: const BoxConstraints(minWidth: 40),
           child: Text(
-            '$value',
+            valueLabel?.call(value) ?? '$value',
             key: prefix == null ? null : Key('$prefix-value'),
             textAlign: TextAlign.center,
             style: textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
@@ -883,7 +910,9 @@ class _StepperRow extends StatelessWidget {
         ),
         IconButton.outlined(
           key: prefix == null ? null : Key('$prefix-inc'),
-          onPressed: enabled && value < max ? () => onChanged(value + 1) : null,
+          onPressed: enabled && value < max
+              ? () => onChanged((value + step).clamp(min, max))
+              : null,
           icon: const Icon(Icons.add_rounded, size: 18),
         ),
       ],

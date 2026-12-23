@@ -692,15 +692,16 @@ void main() {
     );
 
     test('KNOWN_GAP: xung đột mã (retryable=false, errorCode=clientMessageConflict) vẫn bị coi là lỗi thử lại được', () {
-      // Server báo `retryable:false` + `errorCode:clientMessageConflict` (phải dùng mã mới). `ChatSendResult` không có
-      // trường nào mang hai giá trị đó, nên UI chỉ thấy `failed` và nút "Thử lại" dùng lại cùng mã → luôn xung đột.
-      // Thực tế khó gặp (app sinh mã mới cho mỗi ý định gửi, retry giữ nguyên nội dung). Khi sửa, đổi test này.
+      // Server báo `retryable:false` + `errorCode:clientMessageConflict` (phải dùng mã mới). `ChatSendResult` đã giữ
+      // `errorCode` (thêm cho khóa chat PM) nhưng vẫn không có trường `retryable`, nên UI chỉ thấy `failed` và nút
+      // "Thử lại" dùng lại cùng mã → luôn xung đột. Thực tế khó gặp (app sinh mã mới cho mỗi ý định gửi, retry giữ
+      // nguyên nội dung). Khi thêm `retryable`, đổi test này.
       final raw = _fx('sendConflict');
       expect(raw['retryable'], isFalse);
       expect(raw['errorCode'], 'clientMessageConflict');
       final r = parse(raw, http: 400);
       expect(r.isDefinitiveFailure, isTrue);
-      expect(r.toJson().containsKey('errorCode'), isFalse);
+      expect(r.toJson()['errorCode'], 'clientMessageConflict');
       expect(r.toJson().containsKey('retryable'), isFalse);
     });
   });

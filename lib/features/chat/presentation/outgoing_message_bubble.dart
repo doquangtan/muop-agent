@@ -6,10 +6,10 @@ import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/chat/domain/outgoing_message.dart';
 import 'package:muop_agent/features/chat/presentation/chat_image_thumbs.dart';
 
-/// Bong bóng tin nhắn tạm (hiện khi đang gửi, đã gửi chờ event luồng tin mới, hoặc lỗi xác định).
+/// Bong bóng tin nhắn tạm (hiện khi đang gửi, đã gửi chờ đồng bộ, hoặc lỗi xác định).
 ///
 /// Khi máy chủ xác nhận `accepted`, bong bóng vẫn được giữ bên phía người dùng ở trạng thái `sent`
-/// cho tới khi nhận bất kỳ event nào cập nhật luồng tin mới (`conversation:update`/`conversation:stream`).
+/// cho tới khi nhận bước người dùng tương ứng trong lịch sử.
 /// Trạng thái `pending`/`unknown` dùng [OutgoingStatusBanner] ở thanh trạng thái ngoài danh sách chat.
 class OutgoingMessageBubble extends StatelessWidget {
   const OutgoingMessageBubble({
@@ -38,10 +38,20 @@ class OutgoingMessageBubble extends StatelessWidget {
       _ => 'Đã gửi',
     };
     final reduceMotion = reduceMotionOf(context);
+    final imgCount = message.imageAttachmentCount;
+    final fileCount = message.fileAttachmentCount;
     final text = message.text.isNotEmpty
         ? message.text
-        : 'Ảnh đính kèm (${message.imageCount})';
-    final showImageBadge = message.text.isNotEmpty && message.imageCount > 0;
+        : _emptyAttachmentSummary(imageCount: imgCount, fileCount: fileCount);
+    final showAttachmentBadge =
+        message.text.isNotEmpty && message.images.isNotEmpty;
+    final badgeLabel = _attachmentBadgeLabel(
+      imageCount: imgCount,
+      fileCount: fileCount,
+    );
+    final badgeIcon = fileCount > 0 && imgCount == 0
+        ? Icons.attach_file_rounded
+        : Icons.image_outlined;
 
     final bubble = Container(
       key: const Key('outgoing-user-bubble'),
@@ -83,20 +93,20 @@ class OutgoingMessageBubble extends StatelessWidget {
               fontWeight: FontWeight.w500,
             ),
           ),
-          if (showImageBadge) ...[
+          if (showAttachmentBadge) ...[
             const SizedBox(height: 6),
             Row(
               key: const Key('outgoing-image-count'),
               mainAxisSize: MainAxisSize.min,
               children: [
                 Icon(
-                  Icons.image_outlined,
+                  badgeIcon,
                   size: 13,
                   color: chatTheme.userBubbleText.withValues(alpha: 0.8),
                 ),
                 const SizedBox(width: 4),
                 Text(
-                  '${message.imageCount} ảnh đính kèm',
+                  badgeLabel,
                   style: TextStyle(
                     fontSize: 11.5,
                     color: chatTheme.userBubbleText.withValues(alpha: 0.8),
@@ -209,6 +219,28 @@ class OutgoingMessageBubble extends StatelessWidget {
         ],
       ),
     );
+  }
+
+  static String _emptyAttachmentSummary({
+    required int imageCount,
+    required int fileCount,
+  }) {
+    if (imageCount > 0 && fileCount > 0) {
+      return '$imageCount ảnh, $fileCount tệp đính kèm';
+    }
+    if (fileCount > 0) return 'Tệp đính kèm ($fileCount)';
+    return 'Ảnh đính kèm ($imageCount)';
+  }
+
+  static String _attachmentBadgeLabel({
+    required int imageCount,
+    required int fileCount,
+  }) {
+    if (imageCount > 0 && fileCount > 0) {
+      return '$imageCount ảnh, $fileCount tệp đính kèm';
+    }
+    if (fileCount > 0) return '$fileCount tệp đính kèm';
+    return '$imageCount ảnh đính kèm';
   }
 }
 

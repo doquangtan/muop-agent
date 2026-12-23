@@ -149,6 +149,9 @@ pub struct AgentStep {
     /// URL lấy từng ảnh đính kèm của bước (`/api/chat/attachment?...`)
     #[serde(default)]
     pub image_urls: Vec<String>,
+    /// Tên gốc các tệp (không phải ảnh) đính kèm trong tin người dùng; khối `[Tệp đính kèm]` trong prompt đã được gỡ
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1836,6 +1839,10 @@ pub struct DelegationSettings {
     /// Ưu tiên model theo độ khó của task/wave (`"small"` | `"medium"` | `"large"` → model ID).
     #[serde(default)]
     pub complexity_models: std::collections::BTreeMap<String, String>,
+    /// Trần MỨC ĐÃ DÙNG (%) của cửa sổ quota 5 giờ: model cùng CLI với điều phối viên bị chặn giao việc
+    /// khi quota 5h đã dùng đạt trần này (để dành quota cho điều phối viên). 0 = tắt (0..=100).
+    #[serde(default)]
+    pub coordinator_quota_ceiling_pct: u8,
 }
 
 impl Default for DelegationSettings {
@@ -1853,6 +1860,7 @@ impl Default for DelegationSettings {
             decision_timeout_mins: default_decision_timeout_mins(),
             max_verify_rounds: default_max_verify_rounds(),
             complexity_models: std::collections::BTreeMap::new(),
+            coordinator_quota_ceiling_pct: 0,
         }
     }
 }

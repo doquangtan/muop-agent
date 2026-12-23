@@ -199,6 +199,16 @@ class _FakeSessionRepo implements SessionRepository {
     required String conversationId,
   }) async => const ServerActionResult(ok: true);
   @override
+  Future<CleanOldConversationsResult> cleanOldConversations({
+    required String address,
+    int olderThanDays = 30,
+    bool dryRun = false,
+  }) async => CleanOldConversationsResult(
+    ok: true,
+    olderThanDays: olderThanDays,
+    dryRun: dryRun,
+  );
+  @override
   Future<ServerActionResult> setConversationPinned({
     required String address,
     required String conversationId,

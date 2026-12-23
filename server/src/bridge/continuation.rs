@@ -2,8 +2,8 @@
 //! và gộp ngữ cảnh/bước thực thi hai chiều để cuộc hội thoại liền mạch trong cùng một phiên.
 
 use crate::chat::attachments::{
-    split_agy_attachments, strip_agy_workdir_note, strip_bridge_context, BRIDGE_CONTEXT_END,
-    BRIDGE_CONTEXT_START,
+    file_names_of, split_agy_attachments, split_file_block, strip_agy_workdir_note,
+    strip_bridge_context, BRIDGE_CONTEXT_END, BRIDGE_CONTEXT_START,
 };
 use crate::infra::store::{self, BridgeContinuationRow};
 use crate::models::{
@@ -264,7 +264,7 @@ pub async fn continue_chat(req: BridgeContinueRequest) -> Result<Value, String> 
     });
 
     let display_prompt = if user_prompt.is_empty() {
-        format!("Ảnh đính kèm ({})", req.images.len())
+        format!("Đính kèm ({})", req.images.len())
     } else {
         user_prompt.clone()
     };
@@ -413,10 +413,22 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     format!("{head}…")
 }
 
-fn clean_user_display_text(raw: &str) -> String {
+/// Nội dung người dùng đã gỡ khối ảnh, ghi chú thư mục, khối tệp và khối ngữ cảnh bridge; kèm tên các tệp đính kèm
+fn clean_user_text_and_files(raw: &str) -> (String, Vec<String>) {
     let (without_img, _) = split_agy_attachments(raw);
     let without_wd = strip_agy_workdir_note(&without_img);
-    strip_bridge_context(&without_wd)
+    let (without_files, files) = split_file_block(&without_wd);
+    (strip_bridge_context(&without_files), file_names_of(&files))
+}
+
+/// Văn bản người dùng cho delta/bàn giao/mục lục: không lộ khối tệp thô, ghi `[kèm N tệp]` nếu có tệp
+fn clean_user_display_text(raw: &str) -> String {
+    let (text, files) = clean_user_text_and_files(raw);
+    match (files.len(), text.is_empty()) {
+        (0, _) => text,
+        (n, true) => format!("[kèm {n} tệp]"),
+        (n, false) => format!("{text} [kèm {n} tệp]"),
+    }
 }
 
 /// Phần cuối của văn bản, tối đa `max_chars` ký tự (giữ câu trả lời kết luận nằm cuối lượt)
@@ -899,7 +911,11 @@ fn normalize_peer_step(
     local_project_path: &str,
 ) -> AgentStep {
     if step.step_type == "USER_INPUT" {
-        step.content = clean_user_display_text(&step.content);
+        let (content, files) = clean_user_text_and_files(&step.content);
+        step.content = content;
+        if !files.is_empty() {
+            step.file_names = files;
+        }
     } else if step.step_type == "PLANNER_RESPONSE" {
         let base_provider = peer_source.strip_prefix("peer:").unwrap_or(peer_source);
         step.provider = format!("peer:{base_provider}");
@@ -1191,6 +1207,7 @@ mod tests {
             provider: String::new(),
             image_count: 0,
             image_urls: Vec::new(),
+            file_names: Vec::new(),
             pm_mode: false,
         }
     }
@@ -1233,6 +1250,24 @@ mod tests {
             pinned: false,
             merged_members: Vec::new(),
         }
+    }
+
+    #[test]
+    fn delta_and_peer_steps_never_show_the_raw_file_block() {
+        let raw = "Xem giúp\n\n[Tệp đính kèm]\n- a.pdf (2.0 KB) -> /u/files/1/a.pdf\n- b.txt (3 B) -> /u/files/2/b.txt\nHãy đọc các tệp trên bằng công cụ đọc file trước khi trả lời.";
+        let shown = clean_user_display_text(raw);
+        assert_eq!(shown, "Xem giúp [kèm 2 tệp]");
+        assert!(!shown.contains("/u/files"));
+        assert_eq!(
+            clean_user_display_text(
+                "[Tệp đính kèm]\n- a.pdf (2.0 KB) -> /u/files/1/a.pdf\nHãy đọc các tệp trên bằng công cụ đọc file trước khi trả lời."
+            ),
+            "[kèm 1 tệp]"
+        );
+        let mut step = sample_step(1, "USER_INPUT", raw, "2026-12-24T00:00:00Z", "");
+        step = normalize_peer_step(step, "claude-cli", "/p");
+        assert_eq!(step.content, "Xem giúp");
+        assert_eq!(step.file_names, vec!["a.pdf", "b.txt"]);
     }
 
     #[test]
@@ -1445,6 +1480,7 @@ mod delta_budget_tests {
             provider: String::new(),
             image_count: 0,
             image_urls: Vec::new(),
+            file_names: Vec::new(),
             pm_mode: false,
         }
     }

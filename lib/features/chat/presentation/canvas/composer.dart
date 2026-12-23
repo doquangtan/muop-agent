@@ -1,10 +1,6 @@
 part of '../chat_canvas_view.dart';
 
-/// Giới hạn ảnh đính kèm, khớp với server (`server/src/chat/attachments.rs`)
-const int _kMaxComposerImages = 6;
-const int _kMaxComposerImageBytes = 20 * 1024 * 1024;
-
-/// Thay hành động dán của TextField: gọi [_onPaste] (xử lý ảnh hoặc text).
+/// Thay hành động dán của TextField: gọi [_onPaste] (xử lý ảnh, tệp hoặc text).
 class _ComposerPasteAction extends Action<PasteTextIntent> {
   _ComposerPasteAction(this._onPaste);
 
@@ -179,9 +175,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     for (final plan in _pmPlans) {
       final matches =
           plan.parentConversationId == sid || plan.rootConversationId == sid;
-      if (matches &&
-          plan.isChatLocking &&
-          !unlockedIds.contains(plan.planId)) {
+      if (matches && plan.isChatLocking && !unlockedIds.contains(plan.planId)) {
         return PmModeLock(
           planId: plan.planId,
           status: plan.status,
@@ -287,10 +281,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
         ? msg.error.trim()
         : 'Kế hoạch PM đang chạy. Khung chat tạm khóa.';
     ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(
-        content: Text(message),
-        backgroundColor: context.scheme.error,
-      ),
+      SnackBar(content: Text(message), backgroundColor: context.scheme.error),
     );
     unawaited(_reconcilePmLockAfterSendError(sid, actionToken));
   }
@@ -369,7 +360,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     }
     if (text.isEmpty) return 'Nhập nội dung trước khi hẹn giờ gửi';
     if (_pendingImages.isNotEmpty) {
-      return 'Hẹn giờ chưa hỗ trợ ảnh đính kèm: bỏ ảnh hoặc gửi ngay';
+      return 'Hẹn giờ chưa hỗ trợ tệp hoặc ảnh đính kèm: bỏ đính kèm hoặc gửi ngay';
     }
     return null;
   }
@@ -434,14 +425,47 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
         ?.showSnackBar(SnackBar(content: Text(message)));
   }
 
+  bool get _isReadingAttachments =>
+      _readingAttachmentsCount > 0 &&
+      _readingAttachmentsToken == _conversationActionToken;
+
+  /// Lý do không cho nhận thêm tệp/ảnh đính kèm (khung chat đang khóa hoặc đang gửi).
+  String? _attachmentBlockedReason() {
+    final blocked = _composerBlockReason();
+    if (blocked != null) return blocked;
+    if (widget.isSending) return 'Đang gửi tin nhắn, vui lòng chờ.';
+    return null;
+  }
+
+  /// Xử lý tệp/ảnh được kéo thả vào khung chat.
+  Future<void> _handleDroppedFiles(List<XFile> files) async {
+    final blocked = _attachmentBlockedReason();
+    if (blocked != null) {
+      _showComposerNotice(blocked);
+      return;
+    }
+    if (files.isEmpty) return;
+    await _addAttachments(files);
+  }
+
   /// Chọn ảnh từ máy (desktop: hộp thoại file; iOS: Thư viện Ảnh; Android: trình chọn file/ảnh của hệ thống)
   Future<void> _pickComposerImages() async {
-    if (widget.isSending || _isComposerLocked) return;
+    final blocked = _attachmentBlockedReason();
+    if (blocked != null) {
+      _showComposerNotice(blocked);
+      return;
+    }
     final actionToken = _conversationActionToken;
     final startDraftKey = _draftKey(widget);
-    final remaining = _kMaxComposerImages - _pendingImages.length;
-    if (remaining <= 0) {
-      _showComposerNotice('Tối đa $_kMaxComposerImages ảnh cho mỗi tin nhắn');
+    if (_pendingImages.length >= kMaxChatAttachments) {
+      _showComposerNotice(
+        'Tối đa $kMaxChatAttachments đính kèm cho mỗi tin nhắn',
+      );
+      return;
+    }
+    final currentImages = _pendingImages.where((a) => a.isImage).length;
+    if (currentImages >= kMaxChatImages) {
+      _showComposerNotice('Tối đa $kMaxChatImages ảnh cho mỗi tin nhắn');
       return;
     }
     final List<PlatformFile> files;
@@ -461,63 +485,283 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
         files.isEmpty ||
         actionToken != _conversationActionToken ||
         _draftKey(widget) != startDraftKey ||
-        _isComposerLocked) {
+        _attachmentBlockedReason() != null) {
       return;
     }
 
-    final picked = <ChatImageAttachment>[];
-    String? problem;
-    for (final file in files) {
-      if (picked.length >= remaining) {
-        problem = 'Chỉ thêm tối đa $_kMaxComposerImages ảnh cho mỗi tin nhắn';
-        break;
-      }
-      final mime = _imageMimeFor(file.extension);
-      if (mime == null) {
-        problem = '${file.name}: chỉ hỗ trợ PNG, JPEG, WebP';
-        continue;
-      }
-      final size = await file.length();
-      if (size != null && size > _kMaxComposerImageBytes) {
-        problem = '${file.name}: vượt quá 20 MB';
-        continue;
-      }
-      final bytes = await file.readAsBytes();
-      if (bytes.length > _kMaxComposerImageBytes) {
-        problem = '${file.name}: vượt quá 20 MB';
-        continue;
-      }
-      picked.add(
-        ChatImageAttachment(name: file.name, mimeType: mime, bytes: bytes),
-      );
-    }
-    if (!mounted ||
-        actionToken != _conversationActionToken ||
-        _draftKey(widget) != startDraftKey ||
-        _isComposerLocked) {
+    await _addAttachments(
+      files,
+      actionToken: actionToken,
+      startDraftKey: startDraftKey,
+      imageOnly: true,
+    );
+  }
+
+  /// Hàm dùng chung nhận danh sách tệp/ảnh từ FilePicker ([PlatformFile]), kéo thả ([DropItem]/[XFile])
+  /// hoặc dán tệp từ clipboard ([XFile]). Bảo toàn thứ tự, bỏ qua thư mục, kiểm tra giới hạn
+  /// (10 đính kèm, 6 ảnh, 20 MB/tệp) và hiện trạng thái "Đang đọc tệp…" ngay trong khung hình đầu.
+  Future<void> _addAttachments(
+    Iterable<Object> files, {
+    int? actionToken,
+    String? startDraftKey,
+    bool imageOnly = false,
+  }) async {
+    final blocked = _attachmentBlockedReason();
+    if (blocked != null) {
+      _showComposerNotice(blocked);
       return;
     }
-    if (picked.isNotEmpty) {
-      _applyState(() => _pendingImages = [..._pendingImages, ...picked]);
+    final items = files.toList(growable: false);
+    if (items.isEmpty) return;
+
+    final token = actionToken ?? _conversationActionToken;
+    final draftKey = startDraftKey ?? _draftKey(widget);
+
+    // Phản hồi ngay trong khung hình đầu (quy tắc UI 1) trước khi đọc byte bất đồng bộ.
+    _applyState(() {
+      if (_readingAttachmentsToken != token) {
+        _readingAttachmentsToken = token;
+        _readingAttachmentsCount = 1;
+      } else {
+        _readingAttachmentsCount++;
+      }
+    });
+
+    final added = <ChatImageAttachment>[];
+    final errors = <String>[];
+    var skippedDirectories = 0;
+
+    try {
+      var totalCount = _pendingImages.length;
+      var imageCount = _pendingImages.where((a) => a.isImage).length;
+
+      for (final item in items) {
+        if (!mounted ||
+            token != _conversationActionToken ||
+            _draftKey(widget) != draftKey) {
+          return;
+        }
+        if (item is DropItemDirectory) {
+          skippedDirectories++;
+          continue;
+        }
+
+        final String name;
+        final String? fallbackMime;
+        Uint8List? appleBookmark;
+        Future<int?> Function() readLength;
+        Future<Uint8List> Function() readBytes;
+
+        if (item is PlatformFile) {
+          name = item.name.trim().isNotEmpty ? item.name.trim() : 'file';
+          fallbackMime = null;
+          readLength = item.length;
+          readBytes = item.readAsBytes;
+        } else if (item is XFile) {
+          final rawName = item.name.trim();
+          final fromPath = clipboardFileBaseName(item.path);
+          name = rawName.isNotEmpty
+              ? rawName
+              : (fromPath.isNotEmpty ? fromPath : 'file');
+          fallbackMime = item.mimeType;
+          if (item is DropItem) {
+            appleBookmark = item.extraAppleBookmark;
+          }
+          readLength = () async => await item.length();
+          readBytes = item.readAsBytes;
+        } else {
+          continue;
+        }
+
+        final mime = guessAttachmentMimeType(
+          name,
+          fallbackMimeType: fallbackMime,
+        );
+        final isImg = isSupportedChatImageMime(mime);
+
+        if (imageOnly && !isImg) {
+          errors.add('$name: chỉ hỗ trợ PNG, JPEG, WebP');
+          continue;
+        }
+        if (totalCount >= kMaxChatAttachments) {
+          errors.add('Tối đa $kMaxChatAttachments đính kèm cho mỗi tin nhắn');
+          break;
+        }
+        if (isImg && imageCount >= kMaxChatImages) {
+          errors.add('$name: tối đa $kMaxChatImages ảnh cho mỗi tin nhắn');
+          continue;
+        }
+
+        var accessedSecurityBookmark = false;
+        try {
+          if (appleBookmark != null && appleBookmark.isNotEmpty) {
+            try {
+              accessedSecurityBookmark = await DesktopDrop.instance
+                  .startAccessingSecurityScopedResource(
+                    bookmark: appleBookmark,
+                  );
+            } catch (_) {
+              accessedSecurityBookmark = false;
+            }
+          }
+
+          int? size;
+          try {
+            size = await readLength();
+          } catch (e) {
+            if (_isDirectoryReadError(e)) {
+              skippedDirectories++;
+              continue;
+            }
+            errors.add('$name: không đọc được tệp');
+            continue;
+          }
+          if (!mounted ||
+              token != _conversationActionToken ||
+              _draftKey(widget) != draftKey) {
+            return;
+          }
+          if (size != null && size > kMaxChatAttachmentBytes) {
+            errors.add('$name: vượt quá 20 MB');
+            continue;
+          }
+
+          final Uint8List bytes;
+          try {
+            bytes = await readBytes();
+          } catch (e) {
+            if (_isDirectoryReadError(e)) {
+              skippedDirectories++;
+              continue;
+            }
+            errors.add('$name: không đọc được tệp');
+            continue;
+          }
+          if (!mounted ||
+              token != _conversationActionToken ||
+              _draftKey(widget) != draftKey) {
+            return;
+          }
+          if (bytes.length > kMaxChatAttachmentBytes) {
+            errors.add('$name: vượt quá 20 MB');
+            continue;
+          }
+
+          added.add(
+            ChatImageAttachment(name: name, mimeType: mime, bytes: bytes),
+          );
+          totalCount++;
+          if (isImg) imageCount++;
+        } finally {
+          if (accessedSecurityBookmark &&
+              appleBookmark != null &&
+              appleBookmark.isNotEmpty) {
+            try {
+              await DesktopDrop.instance.stopAccessingSecurityScopedResource(
+                bookmark: appleBookmark,
+              );
+            } catch (_) {
+              // Bỏ qua nếu plugin không sẵn sàng khi đóng tài nguyên
+            }
+          }
+        }
+      }
+
+      if (!mounted ||
+          token != _conversationActionToken ||
+          _draftKey(widget) != draftKey) {
+        return;
+      }
+      final lockedAfter = _attachmentBlockedReason();
+      if (lockedAfter != null) {
+        _showComposerNotice(lockedAfter);
+        return;
+      }
+
+      if (added.isNotEmpty) {
+        var curTotal = _pendingImages.length;
+        var curImages = _pendingImages.where((a) => a.isImage).length;
+        final accepted = <ChatImageAttachment>[];
+        for (final att in added) {
+          if (curTotal >= kMaxChatAttachments) {
+            errors.add(
+              'Tối đa $kMaxChatAttachments đính kèm cho mỗi tin nhắn',
+            );
+            break;
+          }
+          if (att.isImage && curImages >= kMaxChatImages) {
+            errors.add(
+              '${att.name}: tối đa $kMaxChatImages ảnh cho mỗi tin nhắn',
+            );
+            continue;
+          }
+          accepted.add(att);
+          curTotal++;
+          if (att.isImage) curImages++;
+        }
+        if (accepted.isNotEmpty) {
+          _applyState(() => _pendingImages = [..._pendingImages, ...accepted]);
+        }
+      }
+
+      if (errors.isNotEmpty) {
+        final unique = <String>[];
+        for (final e in errors) {
+          if (!unique.contains(e)) unique.add(e);
+        }
+        _showComposerNotice(unique.join(' · '));
+      } else if (added.isEmpty && skippedDirectories > 0) {
+        _showComposerNotice('Bỏ qua thư mục: chỉ hỗ trợ đính kèm tệp');
+      }
+    } finally {
+      if (mounted && _readingAttachmentsToken == token) {
+        _applyState(() {
+          _readingAttachmentsCount = math.max(0, _readingAttachmentsCount - 1);
+        });
+      }
     }
-    if (problem != null) _showComposerNotice(problem);
   }
 
-  static String? _imageMimeFor(String? extension) {
-    switch (extension?.toLowerCase()) {
-      case 'png':
-        return 'image/png';
-      case 'jpg':
-      case 'jpeg':
-        return 'image/jpeg';
-      case 'webp':
-        return 'image/webp';
-      default:
-        return null;
-    }
+  static bool _isDirectoryReadError(Object error) {
+    final msg = error.toString().toLowerCase();
+    return msg.contains('is a directory') || msg.contains('eisdir');
   }
 
-  /// Dải ảnh đang chờ gửi, mỗi ảnh có nút bỏ
+  Widget _buildReadingAttachmentsRow(
+    ColorScheme colorScheme,
+    TextTheme textTheme,
+    bool isMobile,
+  ) {
+    return Padding(
+      key: const Key('composer-reading-attachments'),
+      padding: EdgeInsets.fromLTRB(
+        isMobile ? 12 : 16,
+        2,
+        isMobile ? 12 : 16,
+        6,
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ThrottledSpinner(
+            size: 13,
+            strokeWidth: 2,
+            color: colorScheme.primary,
+          ),
+          const SizedBox(width: 8),
+          Text(
+            'Đang đọc tệp…',
+            style: textTheme.labelSmall?.copyWith(
+              color: colorScheme.onSurfaceVariant,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Dải tệp và ảnh đang chờ gửi: ảnh giữ thumbnail, tệp hiện chip gọn cuộn ngang (không tràn ở 360 px)
   Widget _buildPendingImagesStrip(ColorScheme colorScheme, bool isMobile) {
     final size = isMobile ? 56.0 : 64.0;
     return Padding(
@@ -534,14 +778,34 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
           itemCount: _pendingImages.length,
           separatorBuilder: (context, index) => const SizedBox(width: 8),
           itemBuilder: (context, index) {
-            final image = _pendingImages[index];
+            final attachment = _pendingImages[index];
+            void removeAt() {
+              if (_isComposerLocked) return;
+              _applyState(() {
+                _pendingImages = [..._pendingImages]..removeAt(index);
+              });
+            }
+
+            if (!attachment.isImage) {
+              return Center(
+                child: ChatFileChip(
+                  key: ValueKey('pending-file-$index'),
+                  name: attachment.name,
+                  sizeLabel: attachment.sizeLabel,
+                  onUserBubble: false,
+                  maxWidth: isMobile ? 196 : 220,
+                  onRemove: _isComposerLocked ? null : removeAt,
+                ),
+              );
+            }
+
             return Stack(
               clipBehavior: Clip.none,
               children: [
                 ClipRRect(
                   borderRadius: BorderRadius.circular(10),
                   child: Image.memory(
-                    image.bytes,
+                    attachment.bytes,
                     width: size,
                     height: size,
                     fit: BoxFit.cover,
@@ -562,28 +826,26 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                   Positioned(
                     top: -6,
                     right: -6,
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: () {
-                        if (_isComposerLocked) return;
-                        _applyState(() {
-                          _pendingImages = [..._pendingImages]..removeAt(index);
-                        });
-                      },
-                      child: Container(
-                        padding: const EdgeInsets.all(3),
-                        decoration: BoxDecoration(
-                          color: colorScheme.surface,
-                          shape: BoxShape.circle,
-                          border: Border.all(
-                            color: colorScheme.outlineVariant,
-                            width: 0.8,
+                    child: Tooltip(
+                      message: 'Bỏ ${attachment.name}',
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: removeAt,
+                        child: Container(
+                          padding: const EdgeInsets.all(3),
+                          decoration: BoxDecoration(
+                            color: colorScheme.surface,
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: colorScheme.outlineVariant,
+                              width: 0.8,
+                            ),
                           ),
-                        ),
-                        child: Icon(
-                          Icons.close_rounded,
-                          size: 13,
-                          color: colorScheme.onSurface,
+                          child: Icon(
+                            Icons.close_rounded,
+                            size: 13,
+                            color: colorScheme.onSurface,
+                          ),
                         ),
                       ),
                     ),
@@ -623,8 +885,8 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     return KeyEventResult.handled;
   }
 
-  /// Ctrl+V / Cmd+V (và menu dán trên mobile). Clipboard có ảnh (ảnh copy hoặc
-  /// ảnh chụp màn hình) thì đính kèm ảnh; không có thì dán text vào vị trí con trỏ.
+  /// Ctrl+V / Cmd+V (và menu dán trên mobile). Thứ tự: ảnh clipboard (ảnh copy / ảnh chụp
+  /// màn hình) → tệp đã copy trong trình quản lý tệp → văn bản tại vị trí con trỏ.
   Future<void> _handleComposerPaste() async {
     if (_isComposerLocked) return;
     final actionToken = _conversationActionToken;
@@ -645,6 +907,28 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
       _attachPastedImage(image);
       return;
     }
+
+    List<XFile> pastedFiles;
+    try {
+      pastedFiles = await clipboardFilesReader();
+    } catch (_) {
+      pastedFiles = const [];
+    }
+    if (!mounted ||
+        _isComposerLocked ||
+        actionToken != _conversationActionToken ||
+        _draftKey(widget) != startDraftKey) {
+      return;
+    }
+    if (pastedFiles.isNotEmpty) {
+      await _addAttachments(
+        pastedFiles,
+        actionToken: actionToken,
+        startDraftKey: startDraftKey,
+      );
+      return;
+    }
+
     final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
     if (!mounted ||
         text == null ||
@@ -658,11 +942,23 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
   }
 
   void _attachPastedImage(ChatImageAttachment image) {
-    if (_pendingImages.length >= _kMaxComposerImages) {
-      _showComposerNotice('Tối đa $_kMaxComposerImages ảnh cho mỗi tin nhắn');
+    final blocked = _attachmentBlockedReason();
+    if (blocked != null) {
+      _showComposerNotice(blocked);
       return;
     }
-    if (image.bytes.length > _kMaxComposerImageBytes) {
+    if (_pendingImages.length >= kMaxChatAttachments) {
+      _showComposerNotice(
+        'Tối đa $kMaxChatAttachments đính kèm cho mỗi tin nhắn',
+      );
+      return;
+    }
+    final currentImages = _pendingImages.where((a) => a.isImage).length;
+    if (image.isImage && currentImages >= kMaxChatImages) {
+      _showComposerNotice('Tối đa $kMaxChatImages ảnh cho mỗi tin nhắn');
+      return;
+    }
+    if (image.bytes.length > kMaxChatAttachmentBytes) {
       _showComposerNotice('${image.name}: vượt quá 20 MB');
       return;
     }
@@ -747,7 +1043,10 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
       tooltip: _pendingImages.isEmpty
           ? 'Đính kèm ảnh'
           : 'Đính kèm ảnh (${_pendingImages.length})',
-      onPressed: widget.isSending || _composerBlockReason() != null
+      onPressed:
+          widget.isSending ||
+              _isReadingAttachments ||
+              _composerBlockReason() != null
           ? null
           : _pickComposerImages,
       icon: Badge(
@@ -782,10 +1081,8 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     BuildContext context,
     ColorScheme colorScheme, {
     required bool isMobile,
-    required bool compactControls,
     required bool composerLocked,
     required bool isTurnRunning,
-    required String activeProjectName,
   }) {
     return [
       // Nút Slash commands & Skills
@@ -810,7 +1107,8 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
             serverAddress: widget.serverBaseUrl,
             provider: provider,
             repository:
-                widget.permissionModeRepository ?? AppDependencies.permissionMode,
+                widget.permissionModeRepository ??
+                AppDependencies.permissionMode,
             connectEvents: widget.connectEvents,
           ),
         ),
@@ -826,14 +1124,6 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                 _handlePmModeStatusChanged(widget.session!.id, status),
           ),
         ),
-      // Màn hẹp / chia đôi: menu gọn project/agent; màn rộng: hai pill đầy đủ
-      if (compactControls)
-        _buildCompactContextMenuButton(context, colorScheme, activeProjectName)
-      else ...[
-        _buildProjectSelectorPill(context, colorScheme, activeProjectName),
-        const SizedBox(width: 4),
-        _buildAgentSelectorPill(context, colorScheme),
-      ],
     ];
   }
 
@@ -917,6 +1207,33 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
             alignment: Alignment.topCenter,
             child: lockBannerSwitcher,
           ),
+        if (reduceMotion)
+          AnimatedSwitcher(
+            duration: Duration.zero,
+            child: _isReadingAttachments
+                ? _buildReadingAttachmentsRow(colorScheme, textTheme, isMobile)
+                : const SizedBox.shrink(key: ValueKey('reading-idle')),
+          )
+        else
+          AnimatedSize(
+            duration: animDuration,
+            curve: Curves.easeOutCubic,
+            alignment: Alignment.topCenter,
+            child: AnimatedSwitcher(
+              duration: animDuration,
+              switchInCurve: Curves.easeOutCubic,
+              switchOutCurve: Curves.easeInCubic,
+              transitionBuilder: (child, anim) =>
+                  FadeTransition(opacity: anim, child: child),
+              child: _isReadingAttachments
+                  ? _buildReadingAttachmentsRow(
+                      colorScheme,
+                      textTheme,
+                      isMobile,
+                    )
+                  : const SizedBox.shrink(key: ValueKey('reading-idle')),
+            ),
+          ),
         if (_pendingImages.isNotEmpty)
           Padding(
             padding: const EdgeInsets.only(bottom: 6),
@@ -964,10 +1281,8 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                     context,
                     colorScheme,
                     isMobile: isMobile,
-                    compactControls: compactControls,
                     composerLocked: composerLocked,
                     isTurnRunning: isTurnRunning,
-                    activeProjectName: activeProjectName,
                   );
 
                   if (compactControls) {
@@ -1268,262 +1583,6 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
             ],
           ],
         ),
-      ),
-    );
-  }
-
-  Widget _buildProjectSelectorPill(
-    BuildContext context,
-    ColorScheme colorScheme,
-    String activeProjectName,
-  ) {
-    final locked = _isComposerLocked;
-    return Opacity(
-      opacity: locked ? 0.55 : 1.0,
-      child: PopupMenuButton<dynamic>(
-        enabled: !locked,
-        tooltip: 'Chọn Project Workspace',
-        onOpened: () => _openedMenuToken = _conversationActionToken,
-        onSelected: (val) {
-          if (_isComposerLocked ||
-              _openedMenuToken != _conversationActionToken) {
-            return;
-          }
-          if (val is ProjectWorkspace) {
-            widget.onSelectProject(val);
-          } else if (val == '__create_project__') {
-            widget.onOpenCreateProject?.call();
-          }
-        },
-        itemBuilder: (ctx) => [
-          if (widget.onOpenCreateProject != null)
-            PopupMenuItem<String>(
-              value: '__create_project__',
-              child: Row(
-                children: [
-                  Icon(
-                    Icons.create_new_folder_outlined,
-                    size: 16,
-                    color: colorScheme.primary,
-                  ),
-                  const SizedBox(width: 8),
-                  Text(
-                    '+ Tạo Project mới',
-                    style: TextStyle(
-                      fontWeight: FontWeight.w700,
-                      color: colorScheme.primary,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          for (final p in widget.projects)
-            PopupMenuItem<ProjectWorkspace>(
-              value: p,
-              child: Row(
-                children: [
-                  Icon(
-                    Icons.folder_outlined,
-                    size: 16,
-                    color: p.name == activeProjectName
-                        ? colorScheme.primary
-                        : colorScheme.onSurfaceVariant,
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      p.name,
-                      style: TextStyle(
-                        fontWeight: p.name == activeProjectName
-                            ? FontWeight.w700
-                            : FontWeight.w500,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-        ],
-        child: _ComposerPill(
-          icon: Icons.folder_outlined,
-          label: activeProjectName,
-          hasDropdown: true,
-          colorScheme: colorScheme,
-        ),
-      ),
-    );
-  }
-
-  Widget _buildAgentSelectorPill(
-    BuildContext context,
-    ColorScheme colorScheme,
-  ) {
-    final effectiveAgents =
-        (widget.session != null && widget.session!.availableAgents.isNotEmpty)
-        ? widget.session!.availableAgents
-        : (widget.selectedProject != null &&
-              widget.selectedProject!.availableAgents.isNotEmpty)
-        ? widget.selectedProject!.availableAgents
-        : widget.availableAgents;
-    final locked = _isComposerLocked;
-    return Opacity(
-      opacity: locked ? 0.55 : 1.0,
-      child: PopupMenuButton<String>(
-        enabled: !locked,
-        tooltip: 'Chọn Agent',
-        onOpened: () => _openedMenuToken = _conversationActionToken,
-        onSelected: (agent) {
-          if (_isComposerLocked ||
-              _openedMenuToken != _conversationActionToken) {
-            return;
-          }
-          widget.onSelectAgent(agent);
-        },
-        itemBuilder: (ctx) => [
-          for (final a in effectiveAgents)
-            PopupMenuItem<String>(
-              value: a,
-              child: Text(
-                a,
-                style: TextStyle(
-                  fontWeight: a == widget.selectedAgent
-                      ? FontWeight.w700
-                      : FontWeight.w500,
-                ),
-              ),
-            ),
-        ],
-        child: _ComposerPill(
-          icon: Icons.smart_toy_outlined,
-          label: widget.selectedAgent,
-          hasDropdown: true,
-          colorScheme: colorScheme,
-        ),
-      ),
-    );
-  }
-
-  Widget _buildCompactContextMenuButton(
-    BuildContext context,
-    ColorScheme colorScheme,
-    String activeProjectName,
-  ) {
-    final effectiveAgents =
-        (widget.session != null && widget.session!.availableAgents.isNotEmpty)
-        ? widget.session!.availableAgents
-        : (widget.selectedProject != null &&
-              widget.selectedProject!.availableAgents.isNotEmpty)
-        ? widget.selectedProject!.availableAgents
-        : widget.availableAgents;
-    final locked = _isComposerLocked;
-    return Opacity(
-      opacity: locked ? 0.55 : 1.0,
-      child: PopupMenuButton<Object>(
-        enabled: !locked,
-        tooltip:
-            'Project ($activeProjectName) • Agent (${widget.selectedAgent})',
-        borderRadius: BorderRadius.circular(16),
-        onOpened: () => _openedMenuToken = _conversationActionToken,
-        child: SizedBox(
-          width: 32,
-          height: 32,
-          child: Center(
-            child: Icon(
-              Icons.tune_rounded,
-              size: 18,
-              color: colorScheme.onSurfaceVariant,
-            ),
-          ),
-        ),
-        onSelected: (val) {
-          if (_isComposerLocked ||
-              _openedMenuToken != _conversationActionToken) {
-            return;
-          }
-          if (val is ProjectWorkspace) {
-            widget.onSelectProject(val);
-          } else if (val == '__create_project__') {
-            widget.onOpenCreateProject?.call();
-          } else if (val is String && val.startsWith('__agent__:')) {
-            widget.onSelectAgent(val.substring('__agent__:'.length));
-          }
-        },
-        itemBuilder: (ctx) => [
-          PopupMenuItem<Object>(
-            enabled: false,
-            height: 28,
-            child: Text(
-              'PROJECT ($activeProjectName)',
-              style: TextStyle(
-                fontSize: 10.5,
-                fontWeight: FontWeight.w800,
-                color: colorScheme.primary,
-              ),
-            ),
-          ),
-          if (widget.onOpenCreateProject != null)
-            PopupMenuItem<Object>(
-              value: '__create_project__',
-              child: Text(
-                '+ Tạo Project mới',
-                style: TextStyle(
-                  fontWeight: FontWeight.w700,
-                  color: colorScheme.primary,
-                ),
-              ),
-            ),
-          for (final p in widget.projects)
-            PopupMenuItem<Object>(
-              value: p,
-              child: Row(
-                children: [
-                  Icon(
-                    p.name == activeProjectName
-                        ? Icons.check_rounded
-                        : Icons.folder_outlined,
-                    size: 15,
-                    color: p.name == activeProjectName
-                        ? colorScheme.primary
-                        : colorScheme.onSurfaceVariant,
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(child: Text(p.name)),
-                ],
-              ),
-            ),
-          const PopupMenuDivider(),
-          PopupMenuItem<Object>(
-            enabled: false,
-            height: 28,
-            child: Text(
-              'AGENT (${widget.selectedAgent})',
-              style: TextStyle(
-                fontSize: 10.5,
-                fontWeight: FontWeight.w800,
-                color: colorScheme.primary,
-              ),
-            ),
-          ),
-          for (final a in effectiveAgents)
-            PopupMenuItem<Object>(
-              value: '__agent__:$a',
-              child: Row(
-                children: [
-                  Icon(
-                    a == widget.selectedAgent
-                        ? Icons.check_rounded
-                        : Icons.smart_toy_outlined,
-                    size: 15,
-                    color: a == widget.selectedAgent
-                        ? colorScheme.primary
-                        : colorScheme.onSurfaceVariant,
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(child: Text(a)),
-                ],
-              ),
-            ),
-        ],
       ),
     );
   }

@@ -56,6 +56,7 @@ import 'package:muop_agent/features/sessions/data/conversation_sync_controller.d
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 import 'package:muop_agent/features/sessions/domain/session_repository.dart';
 import 'package:muop_agent/features/sessions/domain/session_share.dart';
+import 'package:muop_agent/features/sessions/domain/step_merge.dart';
 import 'package:muop_agent/features/sessions/presentation/share_history_sheet.dart';
 import 'package:muop_agent/features/sessions/presentation/desktop_conversation_rail.dart';
 import 'package:muop_agent/features/setup/presentation/setup_flow.dart';
@@ -270,6 +271,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
   /// Đang gửi lệnh xóa: hiện "Đang xóa…" và khóa menu (chống bấm đúp)
   final Set<String> _deletingSessionIds = {};
   final Set<String> _deletingProjectNames = {};
+
+  /// Đang dọn các conversation cũ không ghim vào Thùng rác
+  bool _cleaningOldConversations = false;
+  String _cleaningStatusLabel = '';
 
   /// Đang gửi lệnh ghim/bỏ ghim: hiện "Đang ghim…" và khóa menu (chống bấm đúp)
   final Set<String> _pinningSessionIds = {};
@@ -705,21 +710,15 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     });
   }
 
-  /// Phản ứng với nguồn dữ liệu duy nhất của ChatView local ([ConversationSyncController]).
-  void _onSyncStateChanged() {
-    if (!mounted) return;
-    final sync = _syncController.state;
-    final prevPhase = _lastObservedSyncPhase;
-    final prevRoot = _lastObservedSyncRootId;
-    final hasNewFlowEvent =
-        sync.messageFlowEventSeq != _lastObservedSyncEventSeq;
-    _lastObservedSyncPhase = sync.phase;
-    _lastObservedSyncRootId = sync.rootId;
-    _lastObservedSyncEventSeq = sync.messageFlowEventSeq;
-
+  /// Stream có thể đến trước lịch sử cả trên máy chính lẫn máy phụ.
+  (OutgoingDispatchState, bool) _reconcileOutgoing(
+    ConversationSyncState sync,
+    bool hasNewFlowEvent,
+  ) {
     var persistedPendingChanged = false;
     var nextOutgoing = _outgoingState;
     for (final step in sync.steps) {
+      if (step.type != 'USER_INPUT') continue;
       final cmid = step.clientMessageId.trim();
       if (cmid.isEmpty) continue;
       if (nextOutgoing.containsId(cmid) ||
@@ -739,14 +738,38 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
         persistedPendingChanged = true;
       }
     }
-    if (hasNewFlowEvent && sync.rootId != null && sync.rootId!.isNotEmpty) {
-      final reqId = sync.requestedConversationId?.trim() ?? '';
-      nextOutgoing = clearSentOutgoingForRoom(
+    final room = sync.rootId ?? sync.requestedConversationId;
+    if (room != null) {
+      nextOutgoing = reconcileUnlinkedOutgoing(
         nextOutgoing,
-        sync.rootId!,
-        extraTargetKeys: {if (reqId.isNotEmpty) reqId},
+        room,
+        sync.steps,
+        requestedId: sync.requestedConversationId,
+        turnEnded:
+            hasNewFlowEvent &&
+            sync.activeStream?.isRunning != true &&
+            sync.session?.status != AgentStatus.running,
       );
     }
+    return (nextOutgoing, persistedPendingChanged);
+  }
+
+  /// Phản ứng với nguồn dữ liệu duy nhất của ChatView local ([ConversationSyncController]).
+  void _onSyncStateChanged() {
+    if (!mounted) return;
+    final sync = _syncController.state;
+    final prevPhase = _lastObservedSyncPhase;
+    final prevRoot = _lastObservedSyncRootId;
+    final hasNewFlowEvent =
+        sync.messageFlowEventSeq != _lastObservedSyncEventSeq;
+    _lastObservedSyncPhase = sync.phase;
+    _lastObservedSyncRootId = sync.rootId;
+    _lastObservedSyncEventSeq = sync.messageFlowEventSeq;
+
+    final (nextOutgoing, persistedPendingChanged) = _reconcileOutgoing(
+      sync,
+      hasNewFlowEvent,
+    );
 
     final enteredSynced =
         sync.phase == ConversationSyncPhase.synced &&
@@ -805,36 +828,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     _lastObservedPeerConvId = peerCid;
     _lastObservedPeerEventSeq = peerSync.messageFlowEventSeq;
 
-    var persistedPendingChanged = false;
-    var nextOutgoing = _outgoingState;
-    for (final step in peerSync.steps) {
-      final cmid = step.clientMessageId.trim();
-      if (cmid.isEmpty) continue;
-      if (nextOutgoing.containsId(cmid) ||
-          !nextOutgoing.settledIds.contains(cmid)) {
-        nextOutgoing = settleOutgoingFromSocket(nextOutgoing, cmid);
-      }
-      final removedDrafts = <String>[];
-      _pendingNewByDraft.forEach((draftKey, pending) {
-        if (pending.matchesClientMessageId(cmid)) {
-          removedDrafts.add(draftKey);
-        }
-      });
-      if (removedDrafts.isNotEmpty) {
-        for (final key in removedDrafts) {
-          _pendingNewByDraft.remove(key);
-        }
-        persistedPendingChanged = true;
-      }
-    }
-    if (hasNewFlowEvent && peerCid != null && peerCid.isNotEmpty) {
-      final reqId = peerSync.requestedConversationId?.trim() ?? '';
-      nextOutgoing = clearSentOutgoingForRoom(
-        nextOutgoing,
-        peerCid,
-        extraTargetKeys: {if (reqId.isNotEmpty) reqId},
-      );
-    }
+    final (nextOutgoing, persistedPendingChanged) = _reconcileOutgoing(
+      peerSync,
+      hasNewFlowEvent,
+    );
 
     final enteredSynced =
         peerSync.phase == ConversationSyncPhase.synced &&
@@ -1151,6 +1148,103 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     }
     await _reconcileAfterDelete(removedSessionId: session.id);
     _showDeleteMessage('Đã xóa conversation');
+  }
+
+  /// Dọn các conversation quá 30 ngày không tương tác và không ghim vào Thùng rác.
+  /// Phản hồi ngay trong khung hình đầu, kiểm tra số lượng thật từ máy chủ trước khi hỏi xác nhận,
+  /// rồi đối soát lại danh sách bằng GET sau khi máy chủ xác nhận.
+  Future<void> _cleanOldConversations() async {
+    if (_cleaningOldConversations) return;
+    setState(() {
+      _cleaningOldConversations = true;
+      _cleaningStatusLabel = 'Đang kiểm tra…';
+    });
+
+    final preview = await _sessionsRepo.cleanOldConversations(
+      address: _serverAddress,
+      olderThanDays: 30,
+      dryRun: true,
+    );
+    if (!mounted) return;
+    if (!preview.ok) {
+      setState(() {
+        _cleaningOldConversations = false;
+        _cleaningStatusLabel = '';
+      });
+      _showDeleteMessage(preview.error);
+      return;
+    }
+    if (preview.cleanedCount == 0) {
+      setState(() {
+        _cleaningOldConversations = false;
+        _cleaningStatusLabel = '';
+      });
+      _showDeleteMessage(
+        preview.message.isNotEmpty
+            ? preview.message
+            : 'Không có conversation nào quá 30 ngày không ghim cần dọn',
+      );
+      return;
+    }
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Dọn conversation cũ?'),
+        content: Text(
+          'Chuyển ${preview.cleanedCount} conversation quá 1 tháng (${preview.olderThanDays} ngày) '
+          'không tương tác, không ghim và không đang chạy vào Thùng rác?\n\n'
+          'Bạn có thể khôi phục lại trong Thùng rác.',
+        ),
+        actions: [
+          TextButton(
+            key: const Key('clean-old-cancel'),
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Hủy'),
+          ),
+          FilledButton(
+            key: const Key('clean-old-confirm'),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Chuyển vào Thùng rác'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted) return;
+    if (confirmed != true) {
+      setState(() {
+        _cleaningOldConversations = false;
+        _cleaningStatusLabel = '';
+      });
+      return;
+    }
+
+    setState(() => _cleaningStatusLabel = 'Đang dọn…');
+    final result = await _sessionsRepo.cleanOldConversations(
+      address: _serverAddress,
+      olderThanDays: preview.olderThanDays,
+      dryRun: false,
+    );
+    if (!mounted) return;
+    setState(() {
+      _cleaningOldConversations = false;
+      _cleaningStatusLabel = '';
+    });
+    if (!result.ok) {
+      _showDeleteMessage(result.error);
+      await _reconcileAfterDelete();
+      return;
+    }
+    if (_selectedSessionId != null &&
+        result.cleanedIds.contains(_selectedSessionId)) {
+      _startNewConversationInProject(_activeChatProject);
+    }
+    await _reconcileAfterDelete();
+    _showDeleteMessage(
+      result.message.isNotEmpty
+          ? result.message
+          : 'Đã chuyển ${result.cleanedCount} conversation vào Thùng rác',
+    );
   }
 
   /// Xóa (ẩn) project và mọi conversation của nó. Thư mục trên máy chủ không bị xóa.
@@ -2215,6 +2309,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
       model: effectiveModel,
       agentName: _selectedAgent,
       createdAt: now,
+      afterStepKey: !isNewChat && openConv != null && openConv.steps.isNotEmpty
+          ? stepKey(openConv.steps.last)
+          : '',
       draftId: isNewChat ? draftId : '',
       serverAddress: _serverAddress,
     );
@@ -2277,8 +2374,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
   /// Hợp nhất kết quả từ `POST /api/chat/send`, `POST /api/chat/handoff`, bridge, retry và
   /// `GET /api/chat/message-status` theo đúng `clientMessageId`.
   ///
-  /// - `accepted`: giữ widget tạm bên phía user ở trạng thái `sent` cho tới khi nhận bất kỳ
-  ///   event nào cập nhật luồng tin mới; mở room mới nếu là tin đầu và người dùng chưa chuyển màn.
+  /// - `accepted`: giữ widget tạm bên phía user ở trạng thái `sent` cho tới khi nhận
+  ///   bước người dùng tương ứng, mở room mới nếu là tin đầu và người dùng chưa chuyển màn.
   /// - `failed`: chỉ giữ widget lỗi kèm nội dung/ảnh và nút "Thử lại" dùng lại cùng `clientMessageId`.
   /// - `pending` / `unknown`: gỡ widget tạm khỏi danh sách chat, hiện trạng thái đối soát ngoài danh sách.
   void _applySendOrStatusResult(
@@ -2305,6 +2402,25 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
         result,
         clientMessageId: clientMessageId,
       );
+      if (result.isAccepted) {
+        final effectiveRoom = roomId.isNotEmpty ? roomId : sourceConvId;
+        if (effectiveRoom.isNotEmpty) {
+          final currentSync = _peerSessionIds.contains(effectiveRoom)
+              ? _peerWatchController.state
+              : _syncController.state;
+          final syncRoom =
+              currentSync.rootId ?? currentSync.requestedConversationId;
+          if (syncRoom == effectiveRoom ||
+              currentSync.requestedConversationId == effectiveRoom) {
+            final (reconciled, pendingChanged) = _reconcileOutgoing(
+              currentSync,
+              false,
+            );
+            _outgoingState = reconciled;
+            if (pendingChanged) persistPending = true;
+          }
+        }
+      }
 
       if (draftId != null && draftId.isNotEmpty) {
         final existingPending = _pendingNewByDraft[draftId];
@@ -2541,7 +2657,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
   }
 
   /// Gửi lại tin lỗi xác định với CÙNG `clientMessageId`, nội dung và ảnh.
-  /// Khi máy chủ xác nhận `accepted`, widget lỗi bị xóa ngay lập tức.
+  /// Khi máy chủ xác nhận `accepted`, chuyển sang trạng thái đã gửi chờ đồng bộ.
   Future<void> _retryOutgoing(OutgoingMessage failed) async {
     if (_sendDispatchBusy || _outgoingState.isBlockedFromSubmit(failed.id)) {
       return;
@@ -2563,7 +2679,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     _sendDispatchBusy = true;
     setState(() {
       _isSendingPrompt = true;
-      _outgoingState = retryOutgoing(_outgoingState, failed.id);
+      final steps = _openConversationExact?.steps;
+      _outgoingState = retryOutgoing(
+        _outgoingState,
+        failed.id,
+        afterStepKey: !isNewChat && steps != null && steps.isNotEmpty
+            ? stepKey(steps.last)
+            : '',
+      );
       if (isNewChat) {
         _pendingNewByDraft[failed.draftId] = PendingNewConversation(
           draftId: failed.draftId,
@@ -5357,53 +5480,125 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
           ),
         ),
 
-        // Tiêu đề phân mục Workspaces & Nút Tạo Project nhanh
+        // Tiêu đề phân mục Workspaces, Nút Clean & Nút Tạo Project nhanh
         Padding(
           padding: const EdgeInsets.fromLTRB(14, 2, 10, 4),
-          child: Row(
+          child: Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 6,
+            runSpacing: 2,
             children: [
-              Expanded(
-                child: Text(
-                  'WORKSPACES',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: textTheme.labelSmall?.copyWith(
-                    fontWeight: FontWeight.w800,
-                    fontSize: 10,
-                    letterSpacing: 0.8,
-                    color: colorScheme.onSurfaceVariant.withAlpha(160),
-                  ),
+              Text(
+                'WORKSPACES',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: textTheme.labelSmall?.copyWith(
+                  fontWeight: FontWeight.w800,
+                  fontSize: 10,
+                  letterSpacing: 0.8,
+                  color: colorScheme.onSurfaceVariant.withAlpha(160),
                 ),
               ),
-              const SizedBox(width: 6),
-              InkWell(
-                borderRadius: BorderRadius.circular(4),
-                onTap: () => _showCreateProjectDialog(context),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 2,
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        Icons.add_rounded,
-                        size: 13,
-                        color: colorScheme.primary,
-                      ),
-                      const SizedBox(width: 2),
-                      Text(
-                        'Tạo Project',
-                        style: textTheme.labelSmall?.copyWith(
-                          fontWeight: FontWeight.w700,
-                          fontSize: 10.5,
-                          color: colorScheme.primary,
+              Wrap(
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 2,
+                runSpacing: 2,
+                children: [
+                  Tooltip(
+                    message: 'Dọn conversation quá 1 tháng không tương tác, không ghim vào Thùng rác',
+                    child: InkWell(
+                      key: const Key('sidebar-clean-conversations'),
+                      borderRadius: BorderRadius.circular(4),
+                      onTap: _cleaningOldConversations
+                          ? null
+                          : _cleanOldConversations,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        child: AnimatedSwitcher(
+                          duration: reduceMotionOf(context)
+                              ? Duration.zero
+                              : const Duration(milliseconds: 160),
+                          child: _cleaningOldConversations
+                              ? Row(
+                                  key: ValueKey(
+                                    'clean-busy-$_cleaningStatusLabel',
+                                  ),
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    ThrottledSpinner(
+                                      size: 11,
+                                      strokeWidth: 1.6,
+                                      color: colorScheme.onSurfaceVariant,
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      _cleaningStatusLabel,
+                                      style: textTheme.labelSmall?.copyWith(
+                                        fontWeight: FontWeight.w600,
+                                        fontSize: 10.5,
+                                        color: colorScheme.onSurfaceVariant,
+                                      ),
+                                    ),
+                                  ],
+                                )
+                              : Row(
+                                  key: const ValueKey('clean-idle'),
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      Icons.cleaning_services_outlined,
+                                      size: 12.5,
+                                      color: colorScheme.onSurfaceVariant,
+                                    ),
+                                    const SizedBox(width: 3),
+                                    Text(
+                                      'Clean',
+                                      style: textTheme.labelSmall?.copyWith(
+                                        fontWeight: FontWeight.w700,
+                                        fontSize: 10.5,
+                                        color: colorScheme.onSurfaceVariant,
+                                      ),
+                                    ),
+                                  ],
+                                ),
                         ),
                       ),
-                    ],
+                    ),
                   ),
-                ),
+                  InkWell(
+                    borderRadius: BorderRadius.circular(4),
+                    onTap: () => _showCreateProjectDialog(context),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.add_rounded,
+                            size: 13,
+                            color: colorScheme.primary,
+                          ),
+                          const SizedBox(width: 2),
+                          Text(
+                            'Tạo Project',
+                            style: textTheme.labelSmall?.copyWith(
+                              fontWeight: FontWeight.w700,
+                              fontSize: 10.5,
+                              color: colorScheme.primary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ],
           ),

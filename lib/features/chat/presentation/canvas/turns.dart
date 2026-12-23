@@ -264,6 +264,21 @@ extension _CanvasExtTurns on _ChatCanvasViewState {
     return groups;
   }
 
+  bool _isWaitingForPrompt(
+    List<OutgoingMessage> outgoing,
+    ChatTurnStreamState? stream,
+  ) {
+    final streamPrompt = stream?.userPrompt.trim() ?? '';
+    return outgoing.any(
+      (m) =>
+          m.status != OutgoingStatus.failed &&
+          (m.delivery.isEmpty ||
+              (m.delivery == 'followUp' &&
+                  streamPrompt.isNotEmpty &&
+                  streamPrompt == m.text.trim())),
+    );
+  }
+
   /// Phân tách toàn bộ các lượt hội thoại thành danh sách phẳng (`List<_ChatFlatBlock>`)
   /// theo thứ tự từ dưới đáy đi lên (`reverse: true`) để ListView.builder chỉ render
   /// đúng những mảnh nhỏ đang nằm trong khung nhìn.
@@ -275,9 +290,18 @@ extension _CanvasExtTurns on _ChatCanvasViewState {
     final blocks = <_ChatFlatBlock>[];
     final stream = widget.activeStream;
     final streamRunning = stream != null && stream.isRunning;
-    // Khi session đang chạy, thinking của stream nằm bên trong thẻ AI của lượt mới nhất
+    final outgoingNow = visibleOutgoing(
+      widget.outgoingMessages,
+      widget.session?.steps ?? const <AgentStep>[],
+      DateTime.now(),
+      turnRunning: _isConversationTurnRunning,
+    );
+    // Khi bước người dùng chưa có trong lịch sử, lượt cuối vẫn là lượt cũ.
+    // Đặt stream dưới tin tạm thay vì ghi đè câu trả lời trước đó.
+    final waitingForPrompt = _isWaitingForPrompt(outgoingNow, stream);
     final liveAttached =
         streamRunning &&
+        !waitingForPrompt &&
         visibleTurns.isNotEmpty &&
         widget.session?.status == AgentStatus.running;
 
@@ -295,12 +319,6 @@ extension _CanvasExtTurns on _ChatCanvasViewState {
     }
 
     // Tin vừa gửi (chưa có trong lịch sử trên máy chủ) nằm ngay trên thẻ AI đang stream của nó
-    final outgoingNow = visibleOutgoing(
-      widget.outgoingMessages,
-      widget.session?.steps ?? const <AgentStep>[],
-      DateTime.now(),
-      turnRunning: _isConversationTurnRunning,
-    );
     for (final message in outgoingNow.reversed) {
       blocks.add(
         _ChatFlatBlock(
@@ -337,6 +355,8 @@ extension _CanvasExtTurns on _ChatCanvasViewState {
             keyId: 'ai_$turnKey',
             turn: turn,
             isLastTurn: isNewestTurn,
+            waitingForNewTurn: isNewestTurn && waitingForPrompt,
+            stream: isNewestTurn && liveAttached ? stream : null,
           ),
         );
       }

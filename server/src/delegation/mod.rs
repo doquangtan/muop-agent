@@ -12,6 +12,7 @@ pub(crate) mod knobs;
 pub mod lanes;
 pub mod lock;
 pub mod plan;
+pub mod quota_guard;
 pub mod report;
 pub mod selector;
 pub mod wake;
@@ -135,6 +136,7 @@ pub fn sanitize_settings(mut s: DelegationSettings) -> DelegationSettings {
     s.max_task_retries = s.max_task_retries.min(10);
     s.decision_timeout_mins = s.decision_timeout_mins.clamp(1, 240);
     s.max_verify_rounds = s.max_verify_rounds.clamp(1, 10);
+    s.coordinator_quota_ceiling_pct = s.coordinator_quota_ceiling_pct.min(100);
     let mut seen = HashSet::new();
     s.models.retain_mut(|r| {
         r.model = r.model.trim().to_string();
@@ -335,7 +337,8 @@ fn inject_pm_context_with(
         let running = store::count_delegated_running_by_root(&child_task.root_conversation_id);
         let running_map = running_by_model_map(&settings);
         let quota_map = current_quota_pct_map();
-        let snap = context::PmSnapshot::build(
+        let guard = quota_guard::view_for_root(&settings, &child_task.root_conversation_id);
+        let snap = context::PmSnapshot::build_with_guard(
             &settings,
             &child_task.root_conversation_id,
             clean_cid,
@@ -345,6 +348,7 @@ fn inject_pm_context_with(
             running,
             &running_map,
             &quota_map,
+            &guard,
         );
         let prev = store::pm_state(clean_cid);
         let (block, hash, snap_json) = context::render_pm_context(
@@ -406,7 +410,8 @@ fn inject_pm_context_with(
     } else {
         pm_parent_for_root(&root_id)
     };
-    let snap = context::PmSnapshot::build(
+    let guard = quota_guard::view_for_root(&settings, &root_id);
+    let snap = context::PmSnapshot::build_with_guard(
         &settings,
         if root_id.is_empty() {
             effective_id
@@ -420,6 +425,7 @@ fn inject_pm_context_with(
         running,
         &running_map,
         &quota_map,
+        &guard,
     );
     let (block, hash, snap_json) = context::render_pm_context(
         &snap,
@@ -779,7 +785,7 @@ async fn start_task_inner(
         return Err((400, "Thiếu projectPath hợp lệ".to_string()));
     }
 
-    let sel_ctx = selector::SelectionContext {
+    let mut sel_ctx = selector::SelectionContext {
         running_by_model: running_by_model_map(&settings),
         quota_pct_by_model: current_quota_pct_map(),
         attempted: HashSet::new(),
@@ -800,7 +806,16 @@ async fn start_task_inner(
                 })
             })
             .unwrap_or_default(),
+        ..selector::SelectionContext::default()
     };
+    quota_guard::apply_to_context(&mut sel_ctx, &settings, &root_id);
+    // Caller chỉ định rõ model bị trần quota 5h chặn: từ chối, không tạo task. Task của kế hoạch (đã gán model
+    // từ trước) thì không từ chối mà chọn lại theo priority như fallback.
+    if plan_task.is_none() {
+        if let Some(error) = selector::explicit_block(&sel_ctx, &sel_ctx.requested_model) {
+            return Err((409, error));
+        }
+    }
     let chosen_model =
         selector::select_next_model(&settings, &sel_ctx).map_err(|e| (409, e.message()))?;
 
@@ -925,6 +940,24 @@ pub async fn reply_task(
     let prompt = req.prompt.trim();
     if task_id.is_empty() || prompt.is_empty() {
         return Err((400, "Thiếu taskId hoặc prompt".to_string()));
+    }
+    if let Some(new_model) = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        if let Some(existing) = store::delegated_task_by_id(task_id) {
+            if new_model != existing.assigned_model {
+                if let Some(error) = quota_guard::explicit_model_error(
+                    &get_settings(),
+                    &existing.root_conversation_id,
+                    new_model,
+                ) {
+                    return Err((409, error));
+                }
+            }
+        }
     }
     let (row, original_child) = {
         let mut mapping = pending_child_roots()
@@ -1075,6 +1108,8 @@ fn failure_kind(error: &str, stopped: bool, report_status: Option<&str>) -> &'st
         "fallback_exhausted"
     } else if report_status == Some("blocked") {
         "worker_blocked"
+    } else if error.contains(quota_guard::CEILING_ERROR_MARK) {
+        "quota_ceiling"
     } else if chat::retry::is_rate_limit_error(error) {
         "rate_limit"
     } else {
@@ -1094,17 +1129,30 @@ fn failure_payload(
     retries_used: u32,
     can_resume: bool,
     settings: &DelegationSettings,
+    root: &str,
 ) -> Value {
     let mut excluded: HashSet<_> = history
         .iter()
         .filter_map(|entry| entry.split_once(" -> ").map(|(model, _)| model.to_string()))
         .collect();
     excluded.insert(model.to_string());
+    if kind == "rate_limit" {
+        // Hết quota thì mọi model cùng nhóm quota (cùng CLI, agy cùng họ) cũng hết: không gợi ý lại.
+        let failed: Vec<String> = excluded.iter().cloned().collect();
+        for rule in &settings.models {
+            if failed
+                .iter()
+                .any(|f| quota_guard::shares_quota_with_coordinator(f, &rule.model))
+            {
+                excluded.insert(rule.model.clone());
+            }
+        }
+    }
     let mut options = vec!["replace", "skip", "cancel"];
     if can_resume && retries_used < settings.max_task_retries {
         options.insert(0, "resume");
     }
-    json!({
+    let mut payload = json!({
         "title": title,
         "model": model,
         "failureKind": kind,
@@ -1115,8 +1163,19 @@ fn failure_payload(
         "retriesUsed": retries_used,
         "maxTaskRetries": settings.max_task_retries,
         "options": options,
-        "suggestedModels": selector::suggest_models(settings, &excluded),
-    })
+        "suggestedModels": selector::suggest_models(settings, &excluded, root),
+    });
+    if kind == "rate_limit" {
+        payload["quotaHint"] = json!(quota_hint(model));
+    }
+    payload
+}
+
+/// Gợi ý ngắn trong `task_failed` khi lỗi `rate_limit`.
+fn quota_hint(model: &str) -> String {
+    format!(
+        "CLI của {model} vừa hết quota. Gọi delegate_quota để xem CLI còn dư, rồi đổi sang CLI KHÁC bằng pm_add_task (replaces); không resume cùng CLI và không chọn lại model cùng nhóm quota."
+    )
 }
 
 fn task_failed_payload(
@@ -1145,6 +1204,7 @@ fn task_failed_payload(
         row.retries_used,
         !row.child_conversation_id.is_empty(),
         &get_settings(),
+        &row.root_conversation_id,
     );
     if let Some(report) = report {
         payload["reportParsed"] = json!(true);
@@ -1316,14 +1376,16 @@ fn finish_worker(state: &AppState, row: &DelegatedTaskRow, finish: WorkerFinish)
             .filter_map(|h| h.split(" -> ").next().map(str::to_string))
             .collect();
         attempted.insert(row.assigned_model.clone());
-        let sel_ctx = selector::SelectionContext {
+        let mut sel_ctx = selector::SelectionContext {
             running_by_model: running_by_model_map(&settings),
             quota_pct_by_model: current_quota_pct_map(),
             attempted,
             requested_model: String::new(),
             preferred_role_hint: row.role.clone(),
             complexity: String::new(),
+            ..selector::SelectionContext::default()
         };
+        quota_guard::apply_to_context(&mut sel_ctx, &settings, &row.root_conversation_id);
         if let Ok(next_model) = selector::select_next_model(&settings, &sel_ctx) {
             let st = state.clone();
             let row_clone = row.clone();
@@ -1615,6 +1677,7 @@ mod tests {
                 retries_used,
                 can_resume,
                 &settings,
+                "root",
             )
         };
         assert_eq!(
@@ -1789,5 +1852,105 @@ mod tests {
         let p = child_stream_payload("r", "t", &child_stream("xong", false), 1500);
         assert_eq!(p["isRunning"], false);
         assert_eq!(p["streamingText"], "xong");
+    }
+
+    #[test]
+    fn rate_limit_failure_has_quota_hint_and_drops_same_quota_group_models() {
+        let settings = DelegationSettings {
+            enabled: true,
+            models: ["claude-cli:a", "claude-cli:b", "codex:gpt-x"]
+                .iter()
+                .map(|m| crate::models::DelegationModelRule {
+                    model: m.to_string(),
+                    enabled: true,
+                    role_hint: String::new(),
+                    max_concurrent: 2,
+                    skip_when_quota_below_pct: None,
+                    complexities: Vec::new(),
+                })
+                .collect(),
+            ..DelegationSettings::default()
+        };
+        let payload = failure_payload(
+            "T",
+            "claude-cli:a",
+            "rate_limit",
+            "hit your limit",
+            "",
+            &[],
+            Vec::new(),
+            0,
+            true,
+            &settings,
+            "",
+        );
+        assert!(payload["quotaHint"]
+            .as_str()
+            .unwrap()
+            .contains("delegate_quota"));
+        let suggested: Vec<_> = payload["suggestedModels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m.as_str())
+            .collect();
+        assert!(!suggested.contains(&"claude-cli:b"), "{suggested:?}");
+        let other = failure_payload(
+            "T",
+            "claude-cli:a",
+            "cli_error",
+            "boom",
+            "",
+            &[],
+            Vec::new(),
+            0,
+            true,
+            &settings,
+            "",
+        );
+        assert!(other.get("quotaHint").is_none());
+    }
+
+    #[test]
+    fn coordinator_quota_ceiling_is_clamped_and_round_trips_as_camel_case() {
+        let clamp = |v: u8| {
+            sanitize_settings(DelegationSettings {
+                coordinator_quota_ceiling_pct: v,
+                ..Default::default()
+            })
+            .coordinator_quota_ceiling_pct
+        };
+        assert_eq!(
+            (clamp(0), clamp(80), clamp(100), clamp(150)),
+            (0, 80, 100, 100)
+        );
+        assert_eq!(
+            DelegationSettings::default().coordinator_quota_ceiling_pct,
+            0
+        );
+
+        let saved = DelegationSettings {
+            coordinator_quota_ceiling_pct: 80,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&saved).unwrap();
+        assert_eq!(json["coordinatorQuotaCeilingPct"], 80);
+        let back: DelegationSettings = serde_json::from_value(json).unwrap();
+        assert_eq!(back, saved);
+        // Cấu hình cũ chưa có trường: mặc định tắt
+        let old: DelegationSettings = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert_eq!(old.coordinator_quota_ceiling_pct, 0);
+    }
+
+    #[test]
+    fn ceiling_errors_map_to_their_own_failure_kind() {
+        let reason = quota_guard::CeilingHit {
+            used: 90,
+            ceiling: 80,
+        }
+        .selection_reason();
+        let error = selector::SelectionError::AllModelsUnavailable(format!("m: {reason}"));
+        assert_eq!(failure_kind(&error.message(), false, None), "quota_ceiling");
+        assert_eq!(failure_kind("API Error: 429", false, None), "rate_limit");
     }
 }

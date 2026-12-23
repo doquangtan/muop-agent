@@ -230,6 +230,15 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
                               ),
                               const SizedBox(height: 6),
                             ],
+                            if (userStep.fileNames.isNotEmpty) ...[
+                              ChatFileChips.names(
+                                key: ValueKey('user_files_$turnIndex'),
+                                fileNames: userStep.fileNames,
+                                alignEnd: true,
+                                onUserBubble: true,
+                              ),
+                              const SizedBox(height: 8),
+                            ],
                             // Thu gọn: hiện 5 dòng cuối; mở rộng: toàn bộ nội dung
                             Text(
                               (isExpanded || !exceedsFiveLines)
@@ -280,15 +289,8 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
 
       case _ChatBlockKind.aiTurnCard:
         final turn = block.turn!;
-        // Lấy nội dung đang stream cho thẻ AI cuối khi lượt còn chạy. Không phụ thuộc
-        // session.status: agy chỉ ghi transcript khi bước xong nên status có thể chưa
-        // kịp là running, khi đó thẻ hiện trống dù streamingText đã có nội dung.
-        final liveStream =
-            (block.isLastTurn &&
-                widget.activeStream != null &&
-                widget.activeStream!.isRunning)
-            ? widget.activeStream
-            : null;
+        // Block chỉ đánh dấu vị trí, luôn đọc token mới nhất từ widget.
+        final liveStream = block.stream == null ? null : widget.activeStream;
         return Padding(
           padding: const EdgeInsets.only(bottom: 8),
           child: _buildAiTurnCard(
@@ -296,6 +298,7 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
             turn,
             isMobile: isMobile,
             isLastTurn: block.isLastTurn,
+            waitingForNewTurn: block.waitingForNewTurn,
             liveStream: liveStream,
           ),
         );
@@ -820,6 +823,7 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
     _ChatTurnGroup turn, {
     required bool isMobile,
     required bool isLastTurn,
+    required bool waitingForNewTurn,
     required ChatTurnStreamState? liveStream,
   }) {
     final colorScheme = Theme.of(context).colorScheme;
@@ -844,7 +848,10 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
     final hasAgentMap = turnLaneCount > 0 && widget.onOpenTurnAgentMap != null;
     final checklistSteps = turn.latestChecklistSteps;
     final isSessionRunning = widget.session?.status == AgentStatus.running;
-    final isTurnActive = isLastTurn && (liveStream != null || isSessionRunning);
+    final isTurnActive =
+        isLastTurn &&
+        !waitingForNewTurn &&
+        (liveStream != null || isSessionRunning);
     final lastStep = turn.agentSteps.isNotEmpty ? turn.agentSteps.last : null;
 
     final allLines = responseText.trimRight().split('\n');
@@ -1071,7 +1078,7 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
             textTheme,
             _liveRunningTitle(liveStream, lastStep?.vietnameseTitle),
           ),
-        ] else if (isLastTurn && isSessionRunning && responseText.isEmpty)
+        ] else if (isTurnActive && responseText.isEmpty)
           _buildRunningStatusRow(
             colorScheme,
             textTheme,

@@ -16,6 +16,7 @@ import 'package:muop_agent/features/bridge/domain/bridge_repository.dart';
 import 'package:muop_agent/features/chat/domain/chat_entities.dart';
 import 'package:muop_agent/features/chat/domain/chat_repository.dart';
 import 'package:muop_agent/features/chat/domain/pending_new_conversation.dart';
+import 'package:muop_agent/features/chat/presentation/chat_canvas_view.dart';
 import 'package:muop_agent/features/chat/presentation/outgoing_message_bubble.dart';
 import 'package:muop_agent/features/connection/domain/connection_repository.dart';
 import 'package:muop_agent/features/dashboard/presentation/dashboard_screen.dart';
@@ -197,10 +198,22 @@ class _FakeSessionRepo implements SessionRepository {
     String address,
   ) async => const [];
 
+  int fetchRemoteSummariesCalls = 0;
+  List<SessionSummary> remoteSummariesToReturn = const [];
+  final List<({int olderThanDays, bool dryRun})> cleanCalls = [];
+  Future<CleanOldConversationsResult> Function({
+    required int olderThanDays,
+    required bool dryRun,
+  })?
+  onCleanOldConversations;
+
   @override
   Future<List<SessionSummary>?> fetchRemoteSessionSummaries(
     String address,
-  ) async => const [];
+  ) async {
+    fetchRemoteSummariesCalls++;
+    return remoteSummariesToReturn;
+  }
 
   @override
   Future<ConversationSyncPage?> fetchConversationSyncPage({
@@ -218,6 +231,24 @@ class _FakeSessionRepo implements SessionRepository {
     required String address,
     required String conversationId,
   }) async => const ServerActionResult(ok: true);
+
+  @override
+  Future<CleanOldConversationsResult> cleanOldConversations({
+    required String address,
+    int olderThanDays = 30,
+    bool dryRun = false,
+  }) async {
+    cleanCalls.add((olderThanDays: olderThanDays, dryRun: dryRun));
+    final fn = onCleanOldConversations;
+    if (fn != null) {
+      return fn(olderThanDays: olderThanDays, dryRun: dryRun);
+    }
+    return CleanOldConversationsResult(
+      ok: true,
+      olderThanDays: olderThanDays,
+      dryRun: dryRun,
+    );
+  }
 
   @override
   Future<ServerActionResult> setConversationPinned({
@@ -1085,7 +1116,7 @@ void main() {
   );
 
   testWidgets(
-    'chat trắng không đăng ký room, không chọn room theo prompt, xóa widget tạm ngay khi accepted và chỉ giữ lỗi để retry',
+    'chat mới giữ bong bóng khi AI stream trước bước USER_INPUT, kể cả sau retry',
     (tester) async {
       final env = await pumpDashboard(tester);
 
@@ -1115,14 +1146,7 @@ void main() {
               rootId: root,
               mode: 'latest',
               throughCursor: '1',
-              upserts: [
-                _step(
-                  0,
-                  stepId: '$root-u0',
-                  type: 'USER_INPUT',
-                  content: 'Xin chào từ chat trắng',
-                ),
-              ],
+              upserts: const [],
               session: _metaSession(root, 'Chat mới'),
               hasMore: false,
             );
@@ -1195,7 +1219,7 @@ void main() {
       expect(find.byType(OutgoingMessageBubble), findsOneWidget);
       expect(find.byKey(const Key('outgoing-retry')), findsOneWidget);
 
-      // Bấm Thử lại: dùng lại ĐÚNG clientMessageId, khi accepted xóa widget tạm NGAY lập tức
+      // Bấm Thử lại: dùng lại ĐÚNG clientMessageId, giữ tin tới khi có bước thật
       final sendCompleter2 = Completer<ChatSendResult>();
       env.chatRepo.onSend = ({
         required prompt,
@@ -1230,7 +1254,7 @@ void main() {
       expect(env.syncController.rootId, 'root-created');
       expect(env.syncController.canInteract, isTrue);
 
-      // Khi nhận bất kỳ event nào cập nhật luồng tin mới -> xóa luôn widget tạm
+      // Stream đến trước bước người dùng trong lịch sử.
       env.transport.dispatch('conversation:stream', {
         'rootId': 'root-created',
         'turnId': 'turn-1',
@@ -1244,7 +1268,164 @@ void main() {
       });
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
+      expect(find.byType(OutgoingMessageBubble), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(ChatCanvasView),
+          matching: find.text('Xin chào từ chat trắng'),
+        ),
+        findsOneWidget,
+      );
+      env.transport.dispatch('conversation:update', {
+        'rootId': 'root-created',
+        'fromCursor': '1',
+        'toCursor': '2',
+        'upserts': [
+          _step(
+            0,
+            stepId: 'old',
+            type: 'USER_INPUT',
+            content: 'Khác',
+            clientMessageId: 'other',
+          ).toJson(),
+        ],
+      });
+      await tester.pump();
+      expect(find.byType(OutgoingMessageBubble), findsOneWidget);
+
+      env.transport.dispatch('conversation:update', {
+        'rootId': 'root-created',
+        'fromCursor': '2',
+        'toCursor': '3',
+        'upserts': [
+          _step(
+            1,
+            stepId: 'new',
+            type: 'USER_INPUT',
+            content: 'Xin chào từ chat trắng',
+            clientMessageId: firstClientId,
+          ).toJson(),
+        ],
+      });
+      await tester.pump();
+      expect(
+        find.descendant(
+          of: find.byType(ChatCanvasView),
+          matching: find.text('Xin chào từ chat trắng'),
+        ),
+        findsOneWidget,
+      );
       expect(find.byType(OutgoingMessageBubble), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'bước USER_INPUT thiếu mã tin đến trước HTTP accepted không tạo bong bóng trùng sau ACK',
+    (tester) async {
+      final env = await pumpDashboard(tester);
+
+      env.transport.onAck = (event, data) async {
+        final req = Map<String, dynamic>.from(data as Map);
+        if (event == 'conversation:watch') {
+          return {
+            'ok': true,
+            'rootId': req['conversationId'],
+            'viewId': req['viewId'],
+            'mode': 'latest',
+            'throughCursor': '1',
+            'syncId': 'sync-${req['conversationId']}',
+          };
+        }
+        if (event == 'conversation:head') {
+          return {'ok': true, 'rootId': req['rootId'], 'throughCursor': '1'};
+        }
+        return {'ok': true};
+      };
+
+      env.sessionsRepo.onFetchSyncPage =
+          ({required address, required syncId, String? pageToken}) async {
+            final root = syncId.replaceFirst('sync-', '');
+            return ConversationSyncPage(
+              ok: true,
+              rootId: root,
+              mode: 'latest',
+              throughCursor: '1',
+              upserts: [
+                _step(0, stepId: 's0', type: 'USER_INPUT', content: 'Tin cũ'),
+                _step(
+                  1,
+                  stepId: 's1',
+                  type: 'PLANNER_RESPONSE',
+                  content: 'Trả lời cũ',
+                ),
+              ],
+              session: _metaSession(root, 'Hội thoại A'),
+              hasMore: false,
+            );
+          };
+
+      env.sessionsRepo.emitSummaries([_summary('conv-A', 'Hội thoại A')]);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(env.syncController.rootId, 'conv-A');
+
+      final sendCompleter = Completer<ChatSendResult>();
+      env.chatRepo.onSend = ({
+        required prompt,
+        required projectPath,
+        required conversationId,
+        required clientMessageId,
+      }) => sendCompleter.future;
+
+      await tester.enterText(
+        find.byKey(const Key('composer-text-field')),
+        'Tin mới thiếu mã',
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('composer-send-button')));
+      await tester.pump();
+      expect(find.byType(OutgoingMessageBubble), findsOneWidget);
+      final clientId = env.chatRepo.sendCalls.single.clientMessageId;
+
+      // Bước USER_INPUT thật đến qua socket nhưng không có clientMessageId trước khi HTTP trả ACK.
+      env.transport.dispatch('conversation:update', {
+        'rootId': 'conv-A',
+        'fromCursor': '1',
+        'toCursor': '2',
+        'upserts': [
+          _step(
+            2,
+            stepId: 's2',
+            type: 'USER_INPUT',
+            content: 'Tin mới thiếu mã',
+          ).toJson(),
+        ],
+      });
+      await tester.pump();
+
+      // Khi HTTP trả accepted, đối soát ngay với bước đã có để không còn bong bóng tạm trùng.
+      sendCompleter.complete(
+        ChatSendResult(
+          ok: true,
+          status: ChatSendStatus.accepted,
+          clientMessageId: clientId,
+          conversationId: 'conv-A',
+          rootId: 'conv-A',
+          projectPath: '/ws/proj-1',
+          source: 'claude-cli',
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+
+      expect(find.byType(OutgoingMessageBubble), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byType(ChatCanvasView),
+          matching: find.text('Tin mới thiếu mã'),
+        ),
+        findsOneWidget,
+      );
     },
   );
 
@@ -1362,7 +1543,8 @@ void main() {
 
       expect(env.chatRepo.statusLookupIds, contains(sentCmid));
       expect(find.byKey(const Key('outgoing-status-banner')), findsNothing);
-      expect(find.byType(OutgoingMessageBubble), findsNothing);
+      expect(find.byType(OutgoingMessageBubble), findsOneWidget);
+      expect(find.text('Đã gửi'), findsOneWidget);
     },
   );
 
@@ -1442,6 +1624,7 @@ void main() {
         'removedStepIds': const <String>[],
       });
       await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
 
       expect(find.byType(OutgoingMessageBubble), findsNothing);
       expect(find.text('Tin đến sớm qua socket'), findsOneWidget);
@@ -1730,6 +1913,150 @@ void main() {
       expect(receivedStreams.first.conversationId, 'root-42');
       expect(receivedStreams.first.streamingText, 'Hello');
       expect(receivedIds, ['root-42']);
+    },
+  );
+
+  testWidgets(
+    'nút Clean trên sidebar kiểm tra, hỏi xác nhận, dọn vào Thùng rác và đối soát GET (không kẹt khi lỗi)',
+    (tester) async {
+      final env = await pumpDashboard(tester);
+      final oldSummary = _summary(
+        'conv-old',
+        'Hội thoại cũ hơn 1 tháng',
+        updatedAt: _t0.subtract(const Duration(days: 45)),
+      );
+      final pinnedSummary = _summary(
+        'conv-pinned',
+        'Hội thoại đã ghim',
+        updatedAt: _t0.subtract(const Duration(days: 60)),
+      );
+      env.sessionsRepo.remoteSummariesToReturn = [pinnedSummary];
+      env.sessionsRepo.emitSummaries([oldSummary, pinnedSummary]);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+
+      final cleanBtn = find.byKey(const Key('sidebar-clean-conversations'));
+      expect(cleanBtn, findsOneWidget);
+
+      // 1. Khi không có conversation cũ cần dọn -> báo ngay, không mở hộp xác nhận
+      final previewEmpty = Completer<CleanOldConversationsResult>();
+      env.sessionsRepo.onCleanOldConversations = ({
+        required olderThanDays,
+        required dryRun,
+      }) => previewEmpty.future;
+
+      await tester.tap(cleanBtn);
+      await tester.pump();
+      // Phản hồi ngay trong khung hình đầu + chống bấm đúp
+      expect(find.text('Đang kiểm tra…'), findsOneWidget);
+      await tester.tap(cleanBtn);
+      await tester.pump();
+      expect(env.sessionsRepo.cleanCalls, hasLength(1));
+      expect(env.sessionsRepo.cleanCalls.single.dryRun, isTrue);
+      expect(env.sessionsRepo.cleanCalls.single.olderThanDays, 30);
+
+      previewEmpty.complete(
+        const CleanOldConversationsResult(
+          ok: true,
+          cleanedCount: 0,
+          dryRun: true,
+          message: 'Không có conversation nào quá 30 ngày không ghim cần dọn',
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.text('Clean'), findsOneWidget);
+      expect(find.byKey(const Key('clean-old-confirm')), findsNothing);
+
+      // 2. Có 1 conversation cũ -> mở hộp xác nhận, bấm Hủy không gọi dọn thật
+      env.sessionsRepo.cleanCalls.clear();
+      env.sessionsRepo.onCleanOldConversations =
+          ({
+            required olderThanDays,
+            required dryRun,
+          }) async => CleanOldConversationsResult(
+            ok: true,
+            cleanedCount: 1,
+            cleanedIds: const ['conv-old'],
+            olderThanDays: olderThanDays,
+            dryRun: dryRun,
+            message: dryRun
+                ? 'Tìm thấy 1 conversation quá 30 ngày không ghim có thể dọn'
+                : 'Đã chuyển 1 conversation quá 30 ngày vào Thùng rác',
+          );
+
+      await tester.tap(cleanBtn);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.text('Dọn conversation cũ?'), findsOneWidget);
+      expect(find.byKey(const Key('clean-old-confirm')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('clean-old-cancel')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(env.sessionsRepo.cleanCalls, hasLength(1));
+      expect(find.text('Clean'), findsOneWidget);
+
+      // 3. Bấm xác nhận -> hiện "Đang dọn…", chờ máy chủ xác nhận rồi đối soát GET
+      env.sessionsRepo.cleanCalls.clear();
+      final execCompleter = Completer<CleanOldConversationsResult>();
+      env.sessionsRepo.onCleanOldConversations =
+          ({required olderThanDays, required dryRun}) {
+            if (dryRun) {
+              return Future.value(
+                CleanOldConversationsResult(
+                  ok: true,
+                  cleanedCount: 1,
+                  cleanedIds: const ['conv-old'],
+                  olderThanDays: olderThanDays,
+                  dryRun: true,
+                ),
+              );
+            }
+            return execCompleter.future;
+          };
+
+      await tester.tap(cleanBtn);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      final beforeSummariesCalls = env.sessionsRepo.fetchRemoteSummariesCalls;
+      await tester.tap(find.byKey(const Key('clean-old-confirm')));
+      await tester.pump();
+      expect(find.text('Đang dọn…'), findsOneWidget);
+
+      execCompleter.complete(
+        const CleanOldConversationsResult(
+          ok: true,
+          cleanedCount: 1,
+          cleanedIds: ['conv-old'],
+          olderThanDays: 30,
+          dryRun: false,
+          message: 'Đã chuyển 1 conversation quá 30 ngày vào Thùng rác',
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('Clean'), findsOneWidget);
+      expect(env.sessionsRepo.cleanCalls.map((c) => c.dryRun).toList(), [
+        true,
+        false,
+      ]);
+      expect(
+        env.sessionsRepo.fetchRemoteSummariesCalls,
+        greaterThan(beforeSummariesCalls),
+      );
+
+      // 4. Lỗi máy chủ không làm kẹt trạng thái bận
+      env.sessionsRepo.onCleanOldConversations =
+          ({required olderThanDays, required dryRun}) async =>
+              const CleanOldConversationsResult(
+                ok: false,
+                error: 'Không kết nối được máy chủ',
+              );
+      await tester.tap(cleanBtn);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.text('Clean'), findsOneWidget);
     },
   );
 }

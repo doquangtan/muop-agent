@@ -474,7 +474,6 @@ void main() {
     // Icon nằm trong khung ô nhập (quy ước giao diện chat), kể cả trên mobile
     for (final icon in [
       Icons.terminal_rounded,
-      Icons.tune_rounded,
       Icons.schedule_send_rounded,
       Icons.attach_file_rounded,
       Icons.arrow_upward_rounded,
@@ -485,6 +484,7 @@ void main() {
         reason: '$icon phải nằm trong khung ô nhập',
       );
     }
+    expect(find.byIcon(Icons.tune_rounded), findsNothing);
     // Ô chữ còn đủ chỗ để gõ (360pt, icon 28pt)
     expect(tester.getSize(fieldFinder).width, greaterThan(120));
     expect(tester.takeException(), isNull);

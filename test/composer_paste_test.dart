@@ -77,13 +77,18 @@ void _useLinuxShortcuts() {
 
 void main() {
   late ClipboardImageReader originalReader;
+  late ClipboardFilesReader originalFilesReader;
 
   setUp(() {
     originalReader = clipboardImageReader;
+    originalFilesReader = clipboardFilesReader;
+    // Không gọi plugin pasteboard thật trong test: clipboard không có tệp.
+    clipboardFilesReader = () async => const [];
   });
 
   tearDown(() {
     clipboardImageReader = originalReader;
+    clipboardFilesReader = originalFilesReader;
   });
 
   testWidgets('Ctrl+V khi clipboard có ảnh thì đính kèm ảnh vào composer', (

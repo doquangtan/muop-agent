@@ -153,7 +153,7 @@ Gửi một prompt tới agent. Body `ChatSendRequest`:
 | `conversationId` | string | Để trống để tạo conversation mới. |
 | `agentName` | string | Ví dụ `Coordinator`. |
 | `model` | string | `claude-cli:<model-id>` hoặc `agy:<model>`. |
-| `images` | array | Tối đa 6 ảnh: `[{ "name", "mimeType", "dataBase64" }]`. Mỗi ảnh tối đa 20MB trước khi thu nhỏ. |
+| `images` | array | Đính kèm (ảnh và tệp bất kỳ): `[{ "name", "mimeType", "dataBase64" }]`. Tối đa 10 đính kèm mỗi tin, trong đó tối đa 6 ảnh; mỗi ảnh và mỗi tệp tối đa 20MB (ảnh tính trước khi thu nhỏ). Server phân loại theo NỘI DUNG THẬT (PNG/JPEG/WebP là ảnh, mọi thứ khác là tệp), không tin `mimeType`. Vượt giới hạn: HTTP 400 với lỗi tiếng Việt, không lưu gì. Tin chỉ có tệp mà không có chữ dùng câu mặc định "Hãy đọc các tệp đính kèm.". |
 | `clientMessageId` | string | Mã do app cấp, MỖI ý định gửi một mã (nút gửi, Enter và thử lại cùng một ý định dùng chung mã; hai tin giống hệt do người dùng chủ động gửi có hai mã khác nhau). Server đăng ký mã trước khi chạy provider: gửi lại cùng mã và cùng nội dung trả kết quả cũ, không chạy lượt thứ hai; cùng mã khác nội dung trả lỗi `clientMessageConflict`. Khóa giữ 7 ngày. |
 
 Phản hồi (dùng chung cho `POST /api/chat/send`, ack của socket `chat:send` và `GET /api/chat/message-status`):
@@ -174,6 +174,18 @@ Phản hồi (dùng chung cho `POST /api/chat/send`, ack của socket `chat:send
 Lượt chat chạy bất đồng bộ. Tiến độ (`conversation:stream`) và bước thật (`conversation:update`) chỉ phát vào room `conversation:<rootId>` của socket đã `conversation:watch` (mục 17.5); `chat:stream`, `session:update`, `streams:update` và `fileschange` không còn phát chung. Phản hồi gửi KHÔNG tự tạo bong bóng lịch sử: bước người dùng thật đến qua `conversation:update` và mang `clientMessageId` (server gắn theo sổ gửi, khớp nội dung và thời điểm; không gắn khi không chắc chắn).
 
 Ảnh được server nhận diện định dạng từ nội dung (PNG/JPEG/WebP), thu nhỏ cạnh dài về 1568px, lưu vào `~/.local/share/muop-agent/uploads/`. Claude CLI nhận ảnh qua `stream-json`; agy nhận prompt có khối `[Ảnh đính kèm]` liệt kê đường dẫn file.
+
+**Tệp không phải ảnh** (PDF, txt, zip...) đi chung trường `images`. Server lưu vào `~/.local/share/muop-agent/uploads/files/<id duy nhất>/<tên đã làm sạch>` trên máy chạy lượt (quyền `0600`, không bit thực thi, không ghi đè; tên bỏ đường dẫn, `..`, ký tự điều khiển và `/ \ : * ? " < > |`, tối đa 120 ký tự, tên rỗng thành `tep-<n>`). Mọi provider (Claude, agy qua hub và ACP, Codex) nhận thêm khối cuối prompt, mỗi dòng một tệp, để agent đọc bằng tool đọc file:
+
+```
+[Tệp đính kèm]
+- <tên gốc> (<kích thước>) -> <đường dẫn tuyệt đối>
+Hãy đọc các tệp trên bằng công cụ đọc file trước khi trả lời.
+```
+
+Tin gửi tới máy phụ qua bridge mang cùng trường `images`, nên tệp được lưu và đường dẫn trong prompt là đường dẫn trên máy chạy lượt.
+
+Trong lịch sử, bước `USER_INPUT` KHÔNG hiện khối này: nội dung đã gỡ khối và `steps[].fileNames` là danh sách tên gốc các tệp đính kèm (bỏ trống khi không có). Tệp chỉ có tên, không có URL tải về (`imageUrls` chỉ cho ảnh). Delta/bàn giao giữa các máy ghi `[kèm N tệp]` thay cho khối thô.
 
 Nếu lượt lỗi khớp mẫu rate limit, server tự xếp lịch gửi lại (xem `retry:update`).
 
@@ -309,6 +321,34 @@ Body `PlanActionRequest`:
 
 ## 6b. Điều phối PM theo sự kiện
 
+### `GET /api/delegation/settings`, `PUT /api/delegation/settings`
+
+`GET` trả `{ok, settings}`; `PUT` nhận cùng dạng `settings` và trả `{ok, settings}` đã được kẹp giới hạn. Ngoài các trường cũ (`enabled`, `models`, `maxDepth`, `maxSubagents`, `maxConcurrentTotal`, `autoFallbackOnError`, `autoApprovePlan`, `defaultTimeoutSecs`, `maxTaskRetries`, `decisionTimeoutMins`, `maxVerifyRounds`, `complexityModels`) có:
+
+- `coordinatorQuotaCeilingPct` (số nguyên 0..=100, mặc định 0, thiếu thì coi là 0; ngoài khoảng bị kẹp về 0..=100): **trần mức đã dùng** của cửa sổ quota 5 giờ. `0` = tắt, mọi kiểm tra dưới đây bị bỏ qua. `> 0`: model dùng chung quota với điều phối viên (cùng CLI: tiền tố `claude-cli:`, `agy:` hoặc `codex:`; với agy chỉ khi cùng nhóm quota Gemini hoặc Claude/GPT) bị chặn giao việc khi quota 5h của CLI đó đã dùng `>=` trần, để dành quota cho điều phối viên. Model điều phối viên là model hiện tại của conversation gốc. Quota đọc từ dữ liệu đã lưu (không gọi CLI); cửa sổ đã qua `resets_at` coi như 0% đã dùng; **không có dữ liệu quota thì không chặn**. Model của CLI khác không bị ảnh hưởng.
+
+Hiệu lực khi trần > 0:
+
+| Đường giao việc | Hành vi |
+| :--- | :--- |
+| Chọn model tự động, fallback khi lỗi, task theo `dependsOn` có model gán sẵn | Model bị chặn bị bỏ qua, chọn model kế tiếp theo Priority. Không còn model khả dụng: `delegate_start` trả 409, task của kế hoạch chuyển `failed` với `failureKind: "quota_ceiling"` và lỗi tiếng Việt để PM xử lý (`replace`, `skip`, `cancel`) |
+| `suggestedModels` của `task_failed` | Đã loại model bị chặn |
+| `POST /api/delegation/start`, `POST /api/delegation/plan` (task có `model`), `POST /api/delegation/plan/add-task` (kể cả `replaces`), `POST /api/delegation/reply` đổi `model` | Chỉ định rõ model bị chặn thì từ chối bằng HTTP 409 và KHÔNG tạo task: `Model <id> bị chặn: cùng CLI với điều phối viên và quota 5h đã dùng X% >= trần Y%. Chọn model của CLI khác hoặc để trống để server tự chọn.` |
+| Bảng Priority trong `<muop-pm-context>` | Dòng model bị chặn ghi `Bỏ qua (cùng CLI điều phối, quota 5h đã dùng X% >= trần Y%)` |
+
+`GET /api/delegation/models` trả thêm `coordinatorQuotaCeilingPct`.
+
+### `GET /api/delegation/quota?conversationId=<id>` (tool MCP `delegate_quota`)
+
+Chỉ đọc quota đã lưu (DB), không gọi CLI. `conversationId` là root hoặc thành viên của chuỗi (tool MCP nhận `parentConversationId`). Phản hồi `{ok, coordinatorModel, ceilingPct, providers, models, advice}`:
+
+- `coordinatorModel`, `ceilingPct`: điều phối viên hiện tại của cây và trần quota 5h (`coordinatorQuotaCeilingPct`, 0 = tắt).
+- `providers[]`: gộp theo nhóm quota thực (`claude-cli`, `agy-gemini`, `agy-claude-gpt`, `codex`; chỉ có khi đã có dữ liệu quota hoặc có model của CLI đó trong bảng Priority). Mỗi mục: `provider`, `label`, `sharedWithCoordinator`, `runningTasks` (task `queued`/`running` của cây dùng nhóm quota này), `fiveHour` và `weekly` (`{usedPct, remainingPct, resetsAt}` hoặc `null` khi không có dữ liệu; cửa sổ đã qua `resetsAt` coi như 0% đã dùng và `resetsAt: null`), `blockedByCeiling`, `reason` (rỗng khi không bị chặn).
+- `models[]`: bảng Priority hiện hành: `model`, `available`, `reason` (rỗng khi khả dụng; gồm lý do trần quota), `running`, `maxConcurrent`, `quotaPct` (quota còn lại, hoặc `null`).
+- `advice[]`: câu khuyên tiếng Việt (CLI của điều phối viên đang bị chặn, CLI hết quota, CLI ít việc nhất không phải của điều phối viên, và nhắc quota chỉ là cổng chặn, không dồn việc vào một CLI chỉ vì còn nhiều quota).
+
+Khối `<muop-pm-context>` (`PM_PROTOCOL` 5) hướng dẫn model chính gọi `delegate_quota` trước khi nộp kế hoạch, trước khi đổi model (`pm_add_task`/`delegate_reply`) và trước khi xử lý `task_failed`/`decision_required`. Sự kiện `task_failed` với `failureKind: "rate_limit"` có thêm `quotaHint` (chuỗi tiếng Việt: CLI vừa hết quota, gọi `delegate_quota`, đổi sang CLI khác bằng `pm_add_task` với `replaces`) và `suggestedModels` đã bỏ mọi model cùng nhóm quota với model vừa lỗi.
+
 ### `GET /api/delegation/pm-mode?conversationId=<id>`
 
 Trả `{ ok, status }` (`PUT` cùng route nhận `{ conversationId, enabled }` và trả cùng dạng). `status` gồm `conversationId`, `rootConversationId`, `enabled`, `featureEnabled`, `depth`, `maxDepth`, `usedSubagents`, `maxSubagents`, `remainingSubagents`, `runningSubagents`, `maxConcurrentTotal` và `lock`.
@@ -383,7 +423,7 @@ Mỗi sự kiện gồm `{seq, parentConversationId, planId, kind, taskId, creat
 | `plan_rejected` | `reason`. |
 | `task_started` | `planTaskId`, `title`, `model`. Khi tiếp tục task có thêm `retriesUsed`. |
 | `task_completed` | `planTaskId`, `title`, `model`, `summary`, `filesModified`, `durationSecs`, `reportParsed` và `report` gồm `status`, `summary`, `filesChanged`, `checks`, `issues`. |
-| `task_failed` | `planTaskId`, `title`, `model`, `failureKind`, `error`, `fallbackHistory`, `partial: {summary, filesModified}`, `retriesUsed`, `maxTaskRetries`, `options` (có thể gồm `resume`, `replace`, `skip`, `cancel`), `suggestedModels` và `reportParsed` (boolean). Khi đọc được báo cáo, `reportParsed=true` và `report` là object gồm `status`, `summary`, `filesChanged`, `checks`, `issues` như trong `task_completed`. Khi báo cáo thiếu hoặc không hợp lệ, `reportParsed=false` và payload không có trường `report`. |
+| `task_failed` | `planTaskId`, `title`, `model`, `failureKind`, `error`, `fallbackHistory`, `partial: {summary, filesModified}`, `retriesUsed`, `maxTaskRetries`, `options` (có thể gồm `resume`, `replace`, `skip`, `cancel`), `suggestedModels`, `quotaHint` (chỉ khi `failureKind` là `rate_limit`) và `reportParsed` (boolean). Khi đọc được báo cáo, `reportParsed=true` và `report` là object gồm `status`, `summary`, `filesChanged`, `checks`, `issues` như trong `task_completed`. Khi báo cáo thiếu hoặc không hợp lệ, `reportParsed=false` và payload không có trường `report`. |
 | `task_blocked` | `planTaskId`, `error` và `dependsOn` nếu bị chặn bởi task khác, hoặc `failureKind` nếu worker báo bị chặn. |
 | `task_fallback` | `from`, `to` là hai model và `reason` là lý do đổi. |
 | `task_cancelled` | `planTaskId`, `error`. Sự kiện từ worker có thêm `title`, `model`, `summary`. |

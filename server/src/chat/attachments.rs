@@ -6,6 +6,10 @@
 //! 2. Thu nhỏ ảnh quá lớn (cạnh dài > [`MAX_LONG_SIDE`]) và chuyển WebP/ảnh có alpha về PNG/JPEG.
 //! 3. Lưu vào `~/.local/share/muop-agent/uploads/` để agy đọc được bằng đường dẫn.
 //!
+//! Tệp không phải ảnh (PDF, txt, zip...) đi chung kênh `images`: server phân loại theo nội dung thật, lưu vào
+//! `uploads/files/<id>/<tên đã làm sạch>` (quyền 0600) và đưa đường dẫn vào prompt của mọi provider bằng khối
+//! `[Tệp đính kèm]` ([`file_block`]); agent đọc bằng tool đọc file.
+//!
 //! Cách đưa ảnh vào CLI:
 //! - Claude CLI: stream-json trên stdin, mỗi ảnh là một block `image` base64 ([`claude_stream_input_line`]).
 //! - agy: không có cờ ảnh, nên đường dẫn file được ghi vào prompt ([`agy_prompt`]) và agent đọc bằng tool.
@@ -17,7 +21,7 @@ use image::imageops::FilterType;
 use image::{GenericImageView, ImageFormat};
 use serde_json::{json, Value};
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Số ảnh tối đa trong một tin nhắn
 pub const MAX_IMAGES: usize = 6;
@@ -40,41 +44,322 @@ fn uploads_dir() -> PathBuf {
     crate::infra::paths::app_data_dir().join("uploads")
 }
 
-/// Kiểm tra, chuẩn hoá và lưu toàn bộ ảnh của một tin nhắn.
-/// Gọi trong `spawn_blocking` vì giải mã/thu nhỏ ảnh tốn CPU.
-pub fn prepare_images(images: &[ChatImage]) -> Result<Vec<PreparedImage>, String> {
-    if images.len() > MAX_IMAGES {
-        return Err(format!("Tối đa {MAX_IMAGES} ảnh cho mỗi tin nhắn"));
-    }
-    if images.is_empty() {
-        return Ok(Vec::new());
-    }
-    let dir = uploads_dir();
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("Không tạo được thư mục ảnh đính kèm: {e}"))?;
+/// Tệp (không phải ảnh) đã kiểm tra và lưu xuống đĩa trên máy chạy lượt
+#[derive(Debug, Clone)]
+pub struct PreparedFile {
+    /// Tên gốc người dùng đặt (chỉ bỏ ký tự điều khiển, dùng để hiển thị)
+    pub name: String,
+    /// MIME client khai báo (chỉ để tham khảo, server không tin)
+    #[allow(dead_code)]
+    pub mime: String,
+    pub bytes_len: usize,
+    /// Đường dẫn tuyệt đối của bản đã lưu
+    pub path: PathBuf,
+}
 
-    let mut out = Vec::with_capacity(images.len());
-    for (i, img) in images.iter().enumerate() {
-        let name = img.name.trim().to_string();
+/// Số đính kèm (ảnh + tệp) tối đa trong một tin nhắn
+pub const MAX_ATTACHMENTS: usize = 10;
+/// Dung lượng tối đa của một tệp không phải ảnh
+pub const MAX_FILE_BYTES: usize = 20 * 1024 * 1024;
+/// Độ dài tối đa (ký tự) của tên tệp đã làm sạch
+const MAX_FILE_NAME_CHARS: usize = 120;
+/// Dòng mở đầu khối tệp trong prompt (mọi provider). Scanner dùng chuỗi này để tách khối khỏi nội dung hiển thị.
+pub const FILE_BLOCK_HEADER: &str = "[Tệp đính kèm]";
+/// Dòng cuối khối tệp
+const FILE_BLOCK_FOOTER: &str = "Hãy đọc các tệp trên bằng công cụ đọc file trước khi trả lời.";
+
+/// Kiểm tra, chuẩn hoá và lưu toàn bộ đính kèm của một tin nhắn.
+/// Phân loại theo NỘI DUNG THẬT (không tin MIME): PNG/JPEG/WebP đi đường ảnh, mọi thứ khác là tệp.
+/// Gọi trong `spawn_blocking` vì giải mã/thu nhỏ ảnh và ghi đĩa tốn thời gian.
+pub fn prepare_attachments(
+    items: &[ChatImage],
+) -> Result<(Vec<PreparedImage>, Vec<PreparedFile>), String> {
+    prepare_attachments_in(items, &uploads_dir())
+}
+
+/// [`prepare_attachments`] với thư mục uploads chỉ định (test dùng thư mục tạm, không ghi vào HOME thật)
+fn prepare_attachments_in(
+    items: &[ChatImage],
+    uploads: &Path,
+) -> Result<(Vec<PreparedImage>, Vec<PreparedFile>), String> {
+    if items.len() > MAX_ATTACHMENTS {
+        return Err(format!(
+            "Tối đa {MAX_ATTACHMENTS} tệp đính kèm cho mỗi tin nhắn"
+        ));
+    }
+    if items.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    // Giải mã và phân loại trước khi ghi gì xuống đĩa: tin bị từ chối không để lại tệp
+    enum Kind {
+        Image,
+        File,
+    }
+    let mut decoded: Vec<(String, Kind, Vec<u8>, &ChatImage)> = Vec::with_capacity(items.len());
+    let mut image_count = 0usize;
+    for (i, item) in items.iter().enumerate() {
+        let name = display_name(&item.name);
         let label = if name.is_empty() {
-            format!("ảnh {}", i + 1)
+            format!("tệp {}", i + 1)
         } else {
             name.clone()
         };
-        let raw = decode_payload(&img.data_base64).map_err(|e| format!("{label}: {e}"))?;
-        if raw.len() > MAX_IMAGE_BYTES {
+        // Chặn sớm theo độ dài base64 để không giải mã chuỗi khổng lồ
+        if item.data_base64.len() / 4 * 3 > MAX_FILE_BYTES.max(MAX_IMAGE_BYTES) + 8 {
             return Err(format!(
                 "{label}: vượt quá {} MB",
-                MAX_IMAGE_BYTES / (1024 * 1024)
+                MAX_FILE_BYTES / (1024 * 1024)
             ));
         }
-        let (bytes, mime, ext) = normalize(&raw).map_err(|e| format!("{label}: {e}"))?;
-        let stamp = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
-        let path = dir.join(format!("{stamp}-{i}.{ext}"));
-        std::fs::write(&path, &bytes).map_err(|e| format!("{label}: không ghi được file: {e}"))?;
-        out.push(PreparedImage { mime, bytes, path });
+        let raw = decode_payload(&item.data_base64).map_err(|e| format!("{label}: {e}"))?;
+        let is_image = matches!(
+            image::guess_format(&raw),
+            Ok(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP)
+        );
+        let limit = if is_image {
+            MAX_IMAGE_BYTES
+        } else {
+            MAX_FILE_BYTES
+        };
+        if raw.len() > limit {
+            return Err(format!("{label}: vượt quá {} MB", limit / (1024 * 1024)));
+        }
+        if is_image {
+            image_count += 1;
+            if image_count > MAX_IMAGES {
+                return Err(format!("Tối đa {MAX_IMAGES} ảnh cho mỗi tin nhắn"));
+            }
+        }
+        decoded.push((
+            label,
+            if is_image { Kind::Image } else { Kind::File },
+            raw,
+            item,
+        ));
     }
-    Ok(out)
+
+    let mut images = Vec::new();
+    let mut files = Vec::new();
+    for (i, (label, kind, raw, item)) in decoded.into_iter().enumerate() {
+        match kind {
+            Kind::Image => {
+                let dir = uploads;
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| format!("Không tạo được thư mục ảnh đính kèm: {e}"))?;
+                let (bytes, mime, ext) = normalize(&raw).map_err(|e| format!("{label}: {e}"))?;
+                let stamp = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+                let path = dir.join(format!("{stamp}-{i}.{ext}"));
+                std::fs::write(&path, &bytes)
+                    .map_err(|e| format!("{label}: không ghi được file: {e}"))?;
+                images.push(PreparedImage { mime, bytes, path });
+            }
+            Kind::File => {
+                let path = store_file(uploads, &item.name, i + 1, &raw)
+                    .map_err(|e| format!("{label}: không lưu được tệp: {e}"))?;
+                let shown = display_name(&item.name);
+                files.push(PreparedFile {
+                    name: if shown.is_empty() {
+                        sanitize_file_name("", i + 1)
+                    } else {
+                        shown
+                    },
+                    mime: item.mime_type.trim().to_string(),
+                    bytes_len: raw.len(),
+                    path,
+                });
+            }
+        }
+    }
+    Ok((images, files))
+}
+
+/// Tên hiển thị: bỏ ký tự điều khiển, cắt khoảng trắng, giới hạn độ dài. Không đụng tới dấu `/`
+/// vì chỉ dùng để in ra (đường dẫn thật dùng [`sanitize_file_name`]).
+fn display_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
+    cleaned.chars().take(MAX_FILE_NAME_CHARS).collect()
+}
+
+/// Làm sạch tên tệp để đặt vào đường dẫn: lấy phần cuối của đường dẫn, bỏ `..`, ký tự điều khiển và
+/// `/ \ : * ? " < > |`, cắt 120 ký tự (giữ phần mở rộng). Tên rỗng thì `tep-<n>`.
+pub fn sanitize_file_name(raw: &str, ordinal: usize) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').trim().to_string();
+    // `..` nằm giữa tên (ví dụ `a..b`) vô hại nhưng không có lý do giữ
+    let cleaned = cleaned.replace("..", ".");
+    if cleaned.is_empty() {
+        return format!("tep-{ordinal}");
+    }
+    if cleaned.chars().count() <= MAX_FILE_NAME_CHARS {
+        return cleaned;
+    }
+    // Cắt phần tên, giữ phần mở rộng (tối đa 16 ký tự)
+    let (stem, ext) = match cleaned.rfind('.') {
+        Some(p) if cleaned.chars().count() - cleaned[..p].chars().count() <= 17 => {
+            (&cleaned[..p], &cleaned[p..])
+        }
+        _ => (cleaned.as_str(), ""),
+    };
+    let keep = MAX_FILE_NAME_CHARS.saturating_sub(ext.chars().count());
+    let stem: String = stem.chars().take(keep).collect();
+    format!("{stem}{ext}")
+}
+
+/// Ghi tệp vào `uploads/files/<id duy nhất>/<tên đã làm sạch>` với quyền 0600, không ghi đè.
+fn store_file(
+    uploads: &Path,
+    raw_name: &str,
+    ordinal: usize,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let root = uploads.join("files");
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let name = sanitize_file_name(raw_name, ordinal);
+    for _ in 0..8 {
+        let stamp = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+        let id = format!(
+            "{stamp}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let dir = root.join(id);
+        // `create_dir` (không `_all`) báo lỗi nếu thư mục đã có: không bao giờ dùng lại thư mục của tệp khác
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+        let path = dir.join(&name);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&path).map_err(|e| e.to_string())?;
+        file.write_all(bytes).map_err(|e| e.to_string())?;
+        return Ok(path);
+    }
+    Err("không tạo được thư mục duy nhất".to_string())
+}
+
+/// Kích thước dễ đọc (`512 B`, `1.5 KB`, `2.0 MB`)
+pub fn human_size(bytes: usize) -> String {
+    const KB: f64 = 1024.0;
+    let b = bytes as f64;
+    if b < KB {
+        format!("{bytes} B")
+    } else if b < KB * KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{:.1} MB", b / (KB * KB))
+    }
+}
+
+/// Khối `[Tệp đính kèm]` nối vào cuối prompt (mọi provider). Rỗng khi không có tệp.
+/// Mỗi dòng: `- <tên gốc> (<kích thước>) -> <đường dẫn tuyệt đối>`.
+pub fn file_block(files: &[PreparedFile]) -> String {
+    if files.is_empty() {
+        return String::new();
+    }
+    let mut s = format!("\n\n{FILE_BLOCK_HEADER}\n");
+    for f in files {
+        s.push_str(&format!(
+            "- {} ({}) -> {}\n",
+            f.name,
+            human_size(f.bytes_len),
+            f.path.display()
+        ));
+    }
+    s.push_str(FILE_BLOCK_FOOTER);
+    s
+}
+
+/// Tên gốc của các tệp trong khối (dùng cho `AgentStep.file_names`)
+pub fn file_names_of(refs: &[FileRef]) -> Vec<String> {
+    refs.iter().map(|r| r.name.clone()).collect()
+}
+
+/// Một tệp đính kèm đọc lại từ khối prompt
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileRef {
+    pub name: String,
+    pub path: String,
+}
+
+/// Tách khối do [`file_block`] tạo khỏi nội dung người dùng.
+/// Phần chữ đứng sau khối (ví dụ ghi chú thư mục làm việc) được giữ lại, nối sau phần chữ trước khối.
+pub fn split_file_block(text: &str) -> (String, Vec<FileRef>) {
+    let marker = format!("\n\n{FILE_BLOCK_HEADER}\n");
+    let (start, body_start) = match text.find(&marker) {
+        Some(p) => (p, p + marker.len()),
+        None if text.starts_with(&format!("{FILE_BLOCK_HEADER}\n")) => {
+            (0, FILE_BLOCK_HEADER.len() + 1)
+        }
+        None => return (text.to_string(), Vec::new()),
+    };
+    let mut refs = Vec::new();
+    let mut consumed = body_start;
+    let mut rest = &text[body_start..];
+    loop {
+        let (line, after) = match rest.find('\n') {
+            Some(p) => (&rest[..p], Some(&rest[p + 1..])),
+            None => (rest, None),
+        };
+        if let Some(entry) = line.strip_prefix("- ") {
+            // `<tên> (<kích thước>) -> <đường dẫn>`: dấu ` -> ` cuối cùng là dấu phân tách thật
+            if let Some(sep) = entry.rfind(" -> ") {
+                let head = &entry[..sep];
+                let name = match head.rfind(" (") {
+                    Some(p) if head.ends_with(')') => &head[..p],
+                    _ => head,
+                };
+                refs.push(FileRef {
+                    name: name.trim().to_string(),
+                    path: entry[sep + 4..].trim().to_string(),
+                });
+                consumed += line.len() + usize::from(after.is_some());
+                match after {
+                    Some(a) => {
+                        rest = a;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+        }
+        if line == FILE_BLOCK_FOOTER {
+            consumed += line.len() + usize::from(after.is_some());
+        }
+        break;
+    }
+    if refs.is_empty() {
+        return (text.to_string(), Vec::new());
+    }
+    let head = text[..start].trim_end();
+    let tail = text[consumed.min(text.len())..].trim();
+    let clean = match (head.is_empty(), tail.is_empty()) {
+        (_, true) => head.to_string(),
+        (true, false) => tail.to_string(),
+        (false, false) => format!("{head}\n\n{tail}"),
+    };
+    (clean, refs)
 }
 
 /// Giải base64, chấp nhận cả dạng `data:<mime>;base64,<dữ liệu>`
@@ -402,7 +687,7 @@ mod tests {
             mime_type: String::new(),
             data_base64: "!!!not-base64!!!".into(),
         };
-        assert!(prepare_images(&[img]).is_err());
+        assert!(prepare_attachments(&[img]).is_err());
     }
 
     #[test]
@@ -416,7 +701,251 @@ mod tests {
     fn too_many_images_is_rejected() {
         let raw = png_bytes(4, 4, false);
         let imgs: Vec<ChatImage> = (0..=MAX_IMAGES).map(|_| chat_image(&raw)).collect();
-        assert!(prepare_images(&imgs).unwrap_err().contains("Tối đa"));
+        let tmp = temp_uploads("too-many-images");
+        let err = prepare_attachments_in(&imgs, &tmp).unwrap_err();
+        assert!(err.contains("Tối đa 6 ảnh"), "{err}");
+        // Tin bị từ chối không để lại tệp nào
+        assert!(!tmp.exists());
+    }
+
+    fn temp_uploads(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        std::env::temp_dir().join(format!(
+            "muop-att-{tag}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    fn chat_file(name: &str, raw: &[u8]) -> ChatImage {
+        ChatImage {
+            name: name.into(),
+            mime_type: "application/octet-stream".into(),
+            data_base64: STANDARD.encode(raw),
+        }
+    }
+
+    #[test]
+    fn txt_and_pdf_are_stored_as_files_with_absolute_paths() {
+        let tmp = temp_uploads("files");
+        let items = vec![
+            chat_file("ghi chú.txt", b"xin chao\n"),
+            chat_file("bao-cao.pdf", b"%PDF-1.4\n%fake\n"),
+        ];
+        let (images, files) = prepare_attachments_in(&items, &tmp).unwrap();
+        assert!(images.is_empty());
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].name, "ghi chú.txt");
+        assert_eq!(files[1].name, "bao-cao.pdf");
+        for (f, content) in files
+            .iter()
+            .zip([&b"xin chao\n"[..], &b"%PDF-1.4\n%fake\n"[..]])
+        {
+            assert!(f.path.is_absolute());
+            assert!(f.path.starts_with(tmp.join("files")));
+            assert_eq!(std::fs::read(&f.path).unwrap(), content);
+            assert_eq!(f.bytes_len, content.len());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&f.path).unwrap().permissions().mode();
+                assert_eq!(mode & 0o111, 0, "tệp không được có bit thực thi");
+                assert_eq!(mode & 0o777, 0o600);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn images_keep_old_path_and_mixed_message_splits_correctly() {
+        let tmp = temp_uploads("mixed");
+        let png = png_bytes(16, 16, false);
+        // MIME khai báo sai: server vẫn nhận ra ảnh theo nội dung, và tệp "x.png" không phải ảnh là tệp
+        let items = vec![
+            chat_image(&png),
+            chat_file("ghi-chu.txt", b"abc"),
+            chat_file("gia-anh.png", b"day khong phai anh"),
+        ];
+        let (images, files) = prepare_attachments_in(&items, &tmp).unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].mime, "image/png");
+        assert_eq!(images[0].path.parent().unwrap(), tmp.as_path());
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[1].name, "gia-anh.png");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn more_than_ten_attachments_is_rejected() {
+        let tmp = temp_uploads("ten");
+        let items: Vec<ChatImage> = (0..=MAX_ATTACHMENTS)
+            .map(|i| chat_file(&format!("f{i}.txt"), b"x"))
+            .collect();
+        let err = prepare_attachments_in(&items, &tmp).unwrap_err();
+        assert!(err.contains("Tối đa 10"), "{err}");
+        assert!(!tmp.exists());
+        // Đúng 10 thì được
+        let ok: Vec<ChatImage> = items.into_iter().take(MAX_ATTACHMENTS).collect();
+        assert_eq!(prepare_attachments_in(&ok, &tmp).unwrap().1.len(), 10);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn file_over_20_mb_is_rejected_and_nothing_is_written() {
+        let tmp = temp_uploads("big");
+        let big = vec![7u8; MAX_FILE_BYTES + 1];
+        let items = vec![chat_file("nho.txt", b"ok"), chat_file("to.bin", &big)];
+        let err = prepare_attachments_in(&items, &tmp).unwrap_err();
+        assert!(err.contains("to.bin") && err.contains("20 MB"), "{err}");
+        assert!(!tmp.exists(), "tin bị từ chối không được để lại tệp");
+        // Đúng giới hạn thì được
+        let edge = vec![chat_file("vua.bin", &vec![7u8; MAX_FILE_BYTES])];
+        assert_eq!(prepare_attachments_in(&edge, &tmp).unwrap().1.len(), 1);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dangerous_names_are_sanitized_and_stay_inside_uploads() {
+        let tmp = temp_uploads("names");
+        let names = [
+            "../../etc/passwd",
+            "..\\..\\windows\\system32\\x.dll",
+            "",
+            "   ",
+            "..",
+            "a/b/c.txt",
+            "tên:tệp*lạ?.txt",
+            "日本語のファイル.md",
+            "ctrl\u{0007}\nchar.txt",
+        ];
+        let items: Vec<ChatImage> = names.iter().map(|n| chat_file(n, b"data")).collect();
+        let (_, files) = prepare_attachments_in(&items, &tmp).unwrap();
+        let root = tmp.join("files").canonicalize().unwrap();
+        for f in &files {
+            let real = f.path.canonicalize().unwrap();
+            assert!(
+                real.starts_with(&root),
+                "{} thoát khỏi uploads",
+                real.display()
+            );
+            let name = f.path.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(!name.contains(['/', '\\', ':', '*', '?']), "{name}");
+            assert!(!name.contains(".."), "{name}");
+            assert!(!name.is_empty());
+            // Mỗi tệp nằm trong thư mục riêng: một cấp dưới `files/`
+            assert_eq!(real.parent().unwrap().parent().unwrap(), root);
+        }
+        assert_eq!(files[0].path.file_name().unwrap(), "passwd");
+        assert_eq!(files[2].path.file_name().unwrap(), "tep-3");
+        assert_eq!(files[4].path.file_name().unwrap(), "tep-5");
+        assert_eq!(files[7].path.file_name().unwrap(), "日本語のファイル.md");
+        // Không có gì được ghi ngoài `files/`
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn same_name_never_overwrites() {
+        let tmp = temp_uploads("same");
+        let items = vec![chat_file("a.txt", b"mot"), chat_file("a.txt", b"hai")];
+        let (_, files) = prepare_attachments_in(&items, &tmp).unwrap();
+        assert_ne!(files[0].path, files[1].path);
+        assert_eq!(std::fs::read(&files[0].path).unwrap(), b"mot");
+        assert_eq!(std::fs::read(&files[1].path).unwrap(), b"hai");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn long_name_is_truncated_but_keeps_extension() {
+        let name = format!("{}.pdf", "x".repeat(300));
+        let out = sanitize_file_name(&name, 1);
+        assert_eq!(out.chars().count(), MAX_FILE_NAME_CHARS);
+        assert!(out.ends_with(".pdf"));
+    }
+
+    fn sample_files() -> Vec<PreparedFile> {
+        vec![
+            PreparedFile {
+                name: "báo cáo (v2).pdf".into(),
+                mime: "application/pdf".into(),
+                bytes_len: 1536,
+                path: PathBuf::from("/u/files/1/bao cao.pdf"),
+            },
+            PreparedFile {
+                name: "a -> b.txt".into(),
+                mime: String::new(),
+                bytes_len: 12,
+                path: PathBuf::from("/u/files/2/a b.txt"),
+            },
+        ]
+    }
+
+    #[test]
+    fn file_block_round_trips_for_claude_text() {
+        let text = format!("Đọc giúp tôi{}", file_block(&sample_files()));
+        assert!(text.contains("- báo cáo (v2).pdf (1.5 KB) -> /u/files/1/bao cao.pdf"));
+        let (clean, refs) = split_file_block(&text);
+        assert_eq!(clean, "Đọc giúp tôi");
+        assert_eq!(
+            refs,
+            vec![
+                FileRef {
+                    name: "báo cáo (v2).pdf".into(),
+                    path: "/u/files/1/bao cao.pdf".into()
+                },
+                FileRef {
+                    name: "a -> b.txt".into(),
+                    path: "/u/files/2/a b.txt".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn file_block_round_trips_for_agy_with_images_and_workdir() {
+        let imgs = vec![PreparedImage {
+            mime: "image/png",
+            bytes: vec![],
+            path: PathBuf::from("/x/a.png"),
+        }];
+        let with_files = format!("So sánh{}", file_block(&sample_files()));
+        let text = format!("{with_files}{}", agy_workdir_note("/mnt/p"));
+        let prompt = agy_prompt(&text, &imgs);
+        // Thứ tự scanner agy: ảnh, rồi ghi chú thư mục, rồi khối tệp
+        let (t, paths) = split_agy_attachments(&prompt);
+        assert_eq!(paths, vec!["/x/a.png".to_string()]);
+        let t = strip_agy_workdir_note(&t);
+        let (clean, refs) = split_file_block(&t);
+        assert_eq!(clean, "So sánh");
+        assert_eq!(refs.len(), 2);
+        // Thứ tự ngược: khối tệp tách trước, phần chữ sau khối được giữ để các bước sau cắt tiếp
+        let (mid, refs2) = split_file_block(&prompt);
+        assert_eq!(refs2.len(), 2);
+        assert!(mid.starts_with("So sánh"));
+        assert!(!mid.contains(FILE_BLOCK_HEADER));
+    }
+
+    #[test]
+    fn split_file_block_without_block_or_entries_keeps_text() {
+        assert_eq!(
+            split_file_block("Chỉ có chữ"),
+            ("Chỉ có chữ".to_string(), Vec::new())
+        );
+        let fake = format!("Hỏi về \"{FILE_BLOCK_HEADER}\" trong prompt");
+        assert_eq!(split_file_block(&fake), (fake.clone(), Vec::new()));
+        assert_eq!(file_block(&[]), "");
+    }
+
+    #[test]
+    fn file_only_message_has_no_leftover_text() {
+        let text = format!(
+            "Hãy đọc các tệp đính kèm.{}",
+            file_block(&sample_files()[..1])
+        );
+        let (clean, refs) = split_file_block(&text);
+        assert_eq!(clean, "Hãy đọc các tệp đính kèm.");
+        assert_eq!(refs.len(), 1);
     }
 
     #[test]

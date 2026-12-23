@@ -828,6 +828,39 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
     );
     add_path(
         &mut paths,
+        "/api/conversation/clean",
+        "post",
+        op(
+            "Projects & Trash",
+            "cleanOldConversations",
+            "Dọn conversation cũ không ghim vào Thùng rác",
+            "Chuyển các conversation quá số ngày không tương tác (mặc định 30 ngày), không ghim và không đang chạy vào Thùng rác. Dùng dryRun=true để chỉ đếm trước.",
+            vec![],
+            Some(json_body(
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "olderThanDays": { "type": "integer", "default": 30 },
+                        "dryRun": { "type": "boolean", "default": false }
+                    }
+                }),
+                json!({ "olderThanDays": 30, "dryRun": false }),
+            )),
+            json_ok_schema(json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "cleanedCount": { "type": "integer" },
+                    "cleanedIds": { "type": "array", "items": { "type": "string" } },
+                    "olderThanDays": { "type": "integer" },
+                    "dryRun": { "type": "boolean" },
+                    "message": { "type": "string" }
+                }
+            })),
+        ),
+    );
+    add_path(
+        &mut paths,
         "/api/project/agents",
         "get",
         op(
@@ -2822,6 +2855,31 @@ fn add_pm_delegation_paths(paths: &mut Map<String, Value>) {
             vec![q_param("parentId", "string", true, "ID conversation hoặc root"), after_seq, timeout],
             None,
             json_ok_schema(schema_ref("PmEventsResponse")),
+        ),
+    );
+    add_path(
+        paths,
+        "/api/delegation/quota",
+        "get",
+        op(
+            "Plans & Interactions",
+            "getDelegationQuota",
+            "Quota từng CLI cho điều phối viên",
+            "Chỉ đọc quota đã lưu (không gọi CLI): điều phối viên, trần quota 5h, quota 5h/tuần từng provider, số task đang chạy, model khả dụng kèm lý do và lời khuyên cân bằng tải. Tool MCP: delegate_quota.",
+            vec![q_param("conversationId", "string", true, "ID conversation PM (root hoặc thành viên chuỗi)")],
+            None,
+            json_ok_schema(json!({
+                "type": "object",
+                "required": ["ok", "coordinatorModel", "ceilingPct", "providers", "models", "advice"],
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "coordinatorModel": { "type": "string" },
+                    "ceilingPct": { "type": "integer" },
+                    "providers": { "type": "array", "items": { "type": "object" } },
+                    "models": { "type": "array", "items": { "type": "object" } },
+                    "advice": { "type": "array", "items": { "type": "string" } }
+                }
+            })),
         ),
     );
     let plan_response = json!({

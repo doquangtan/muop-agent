@@ -3,6 +3,7 @@
 //! và các MCP tool `delegate_*` (gọi qua API của `muop-agent`).
 //! Đồng thời cung cấp hàm `strip_pm_context` để ẩn khối này khỏi bong bóng chat người dùng.
 
+use super::quota_guard::CeilingView;
 use crate::models::{DelegationModelRule, DelegationSettings};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,7 +13,7 @@ use std::hash::{Hash, Hasher};
 
 pub const PM_TAG_OPEN: &str = "<muop-pm-context";
 pub const PM_TAG_CLOSE: &str = "</muop-pm-context>";
-const PM_PROTOCOL: u8 = 4;
+const PM_PROTOCOL: u8 = 5;
 pub(super) const PM_EVENT_OPEN: &str = "<muop-pm-event ";
 pub(super) const PM_EVENT_CLOSE: &str = "</muop-pm-event>";
 
@@ -41,6 +42,9 @@ pub struct PmSnapshot {
 }
 
 impl PmSnapshot {
+    /// Bản không có trần quota (dùng trong kiểm thử; đường chạy thật dùng `build_with_guard`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
     pub fn build(
         settings: &DelegationSettings,
         root_conversation_id: &str,
@@ -52,12 +56,40 @@ impl PmSnapshot {
         running_by_model: &HashMap<String, u32>,
         quota_pct_by_model: &HashMap<String, u8>,
     ) -> Self {
+        Self::build_with_guard(
+            settings,
+            root_conversation_id,
+            parent_conversation_id,
+            project_path,
+            depth,
+            used_subagents,
+            running_subagents,
+            running_by_model,
+            quota_pct_by_model,
+            &CeilingView::default(),
+        )
+    }
+
+    /// Như `build`, kèm trần quota 5h của điều phối viên: dòng model bị chặn ghi lý do trong bảng priority.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_guard(
+        settings: &DelegationSettings,
+        root_conversation_id: &str,
+        parent_conversation_id: &str,
+        project_path: &str,
+        depth: u8,
+        used_subagents: u32,
+        running_subagents: u32,
+        running_by_model: &HashMap<String, u32>,
+        quota_pct_by_model: &HashMap<String, u8>,
+        guard: &CeilingView,
+    ) -> Self {
         let models_summary = settings
             .models
             .iter()
             .enumerate()
             .filter(|(_, r)| r.enabled)
-            .map(|(i, r)| format_model_line(i + 1, r, running_by_model, quota_pct_by_model))
+            .map(|(i, r)| format_model_line(i + 1, r, running_by_model, quota_pct_by_model, guard))
             .collect();
         let complexity_summary = ["large", "medium", "small"]
             .into_iter()
@@ -104,6 +136,7 @@ fn format_model_line(
     r: &DelegationModelRule,
     running_by_model: &HashMap<String, u32>,
     quota_pct_by_model: &HashMap<String, u8>,
+    guard: &CeilingView,
 ) -> String {
     let running = running_by_model.get(&r.model).copied().unwrap_or(0);
     let quota = quota_pct_by_model
@@ -122,6 +155,8 @@ fn format_model_line(
     };
     let status = if running >= r.max_concurrent.max(1) {
         format!("Bận ({running}/{})", r.max_concurrent.max(1))
+    } else if let Some(hit) = guard.hit(&r.model) {
+        hit.table_status()
     } else if let Some(min_q) = r.skip_when_quota_below_pct {
         if let Some(cur_q) = quota_pct_by_model.get(&r.model).copied() {
             if cur_q < min_q {
@@ -240,7 +275,14 @@ Trước khi giao bất kỳ sub-agent nào, hãy **luôn gọi MCP tool `delega
 4. `pm_add_task`: bổ sung task vào kế hoạch. Đặt `replaces` khi thay task cũ.\n\
 5. `pm_skip_task`: bỏ qua task trong kế hoạch. `delegate_cancel`: dừng task đã giao.\n\
 6. `pm_report_verification`: báo kết quả kiểm chứng của `planId` với `verdict: pass | fail`, ghi chú và các task chưa đạt khi có.\n\
-7. `delegate_plan_status` / `delegate_list_models`: tra cứu bổ sung. `delegate_start` / `delegate_status` / `delegate_wait` chỉ dùng khi giao lẻ ngoài kế hoạch.\n\
+7. `delegate_quota`: chỉ đọc, trả điều phối viên, trần quota, quota 5h/tuần và số task đang chạy của từng CLI, model khả dụng kèm lý do.\n\
+8. `delegate_plan_status` / `delegate_list_models`: tra cứu bổ sung. `delegate_start` / `delegate_status` / `delegate_wait` chỉ dùng khi giao lẻ ngoài kế hoạch.\n\
+\n\
+## Quota và cân bằng tải giữa các CLI\n\
+- Gọi `delegate_quota` (với `parentConversationId` của bạn) TRƯỚC khi nộp kế hoạch bằng `delegate_submit_plan`, trước `pm_add_task` hoặc `delegate_reply` có đổi model, và trước khi xử lý `task_failed` / `decision_required` (bắt buộc khi `failureKind` là `rate_limit`).\n\
+- Quota chỉ là CỔNG CHẶN, không phải bảng xếp hạng. Chọn model theo vai trò và độ khó trước. Trong các model phù hợp, ưu tiên CLI đang chạy ít task nhất và KHÔNG phải CLI của điều phối viên. KHÔNG dồn việc vào một CLI chỉ vì CLI đó còn nhiều quota; các wave chạy song song nên rải ra nhiều CLI.\n\
+- Giữ quota cho điều phối viên: khi trần quota > 0, server chặn model cùng CLI với điều phối viên nếu quota 5h đã dùng đạt trần (dòng bảng Priority ghi `Bỏ qua`). Đừng cố ép model đó.\n\
+- Task lỗi `rate_limit`: đổi sang CLI KHÁC còn dư bằng `pm_add_task` với `replaces`. Không resume cùng CLI vừa hết, không chọn lại model cùng nhóm quota đã hết (xem `quotaHint` và `suggestedModels` của `task_failed`).\n\
 \n\
 ## Quy trình PM bắt buộc\n\
 1. Hiểu yêu cầu, phân rã công việc và gọi `delegate_submit_plan`. Nếu `status=pending_approval`, nhả lượt bằng một dòng trạng thái chờ duyệt. Server sẽ đánh thức bằng sự kiện `plan_approved` khi người dùng duyệt trên app. Nếu tự duyệt, vào ngay vòng lặp sự kiện.\n\
@@ -317,11 +359,20 @@ Trước khi giao bất kỳ sub-agent nào, hãy **luôn gọi MCP tool `delega
         }
     }
 
+    // Nhắc đọc quota ở MỌI delta: model chính chỉ giao việc/xử lý lỗi sau khi xem `delegate_quota`,
+    // và coi quota là cổng chặn chứ không phải bảng xếp hạng (tránh dồn việc vào CLI còn nhiều quota).
+    let quota_note = if snap.depth < snap.max_depth {
+        "Quota: gọi `delegate_quota` trước khi giao việc và trước khi xử lý `task_failed` / `decision_required`. \
+Quota chỉ là cổng chặn, không phải bảng xếp hạng: chọn theo vai trò và độ khó, rải việc cho CLI đang chạy ít task nhất, \
+không dồn vào CLI chỉ vì còn nhiều quota, và không giao cho CLI cùng loại với điều phối viên khi đã chạm trần.\n"
+    } else {
+        ""
+    };
     let block = if changes.is_empty() {
         format!(
             "<muop-pm-context version=\"1\" mode=\"delta\">\n\
 [PM active | depth={}/{} | subagents={}/{} (còn {remaining}) | running={}/{} | config=unchanged]\n\
-</muop-pm-context>\n\n",
+{quota_note}</muop-pm-context>\n\n",
             snap.depth,
             snap.max_depth,
             snap.used_subagents,
@@ -333,7 +384,7 @@ Trước khi giao bất kỳ sub-agent nào, hãy **luôn gọi MCP tool `delega
         format!(
             "<muop-pm-context version=\"1\" mode=\"delta\">\n\
 Cập nhật ngữ cảnh PM Mode:\n{}\n\
-</muop-pm-context>\n\n",
+{quota_note}</muop-pm-context>\n\n",
             changes.join("\n")
         )
     };
@@ -494,6 +545,10 @@ mod tests {
         assert!(full.contains("claude-cli:sonnet"));
         assert!(full.contains(&format!("version=\"{PM_PROTOCOL}\"")));
         assert!(full.contains("pm_report_verification"));
+        assert_eq!(PM_PROTOCOL, 5);
+        assert!(full.contains("delegate_quota"));
+        assert!(full.contains("CỔNG CHẶN"));
+        assert!(full.contains("KHÔNG dồn việc"));
         assert_eq!(
             serde_json::from_str::<PmSnapshot>(&json1).unwrap().protocol,
             PM_PROTOCOL
@@ -519,6 +574,8 @@ mod tests {
         let (unchanged, _, _) = render_pm_context(&snap1, Some(&json1), "claude-cli", "claude-cli");
         assert!(unchanged.contains("mode=\"delta\""));
         assert!(unchanged.contains("config=unchanged"));
+        assert!(unchanged.contains("delegate_quota"));
+        assert!(unchanged.contains("không phải bảng xếp hạng"));
 
         let snap2 = PmSnapshot::build(
             &settings,
@@ -534,6 +591,7 @@ mod tests {
         let (changed, _, _) = render_pm_context(&snap2, Some(&json1), "claude-cli", "claude-cli");
         assert!(changed.contains("mode=\"delta\""));
         assert!(changed.contains("đang giữ `2/5`"));
+        assert!(changed.contains("delegate_quota"));
     }
 
     #[test]
@@ -555,5 +613,58 @@ mod tests {
         let (leaf, _, _) = render_pm_context(&snap, None, "", "agy");
         assert!(leaf.contains("mode=\"leaf\""));
         assert!(leaf.contains("không"));
+    }
+
+    #[test]
+    fn priority_table_marks_models_blocked_by_the_ceiling() {
+        use super::super::quota_guard::{CeilingState, CeilingView};
+        let rule = |model: &str| DelegationModelRule {
+            model: model.into(),
+            enabled: true,
+            role_hint: String::new(),
+            max_concurrent: 2,
+            skip_when_quota_below_pct: None,
+            complexities: Vec::new(),
+        };
+        let settings = DelegationSettings {
+            models: vec![rule("claude-cli:claude-haiku-5-5-low"), rule("codex:gpt-6")],
+            ..Default::default()
+        };
+        let guard = CeilingView {
+            coordinator_model: "claude-cli:claude-opus-5-5-high".into(),
+            state: CeilingState {
+                ceiling_pct: 80,
+                used_pct: Some(83),
+            },
+        };
+        let snap = PmSnapshot::build_with_guard(
+            &settings,
+            "root",
+            "root",
+            "/tmp/p",
+            0,
+            0,
+            0,
+            &HashMap::new(),
+            &HashMap::new(),
+            &guard,
+        );
+        assert!(snap.models_summary[0]
+            .contains("Bỏ qua (cùng CLI điều phối, quota 5h đã dùng 83% >= trần 80%)"));
+        assert!(snap.models_summary[1].contains("Sẵn sàng"));
+        // Trần tắt: bảng không đổi
+        let plain = PmSnapshot::build(
+            &settings,
+            "root",
+            "root",
+            "/tmp/p",
+            0,
+            0,
+            0,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert!(plain.models_summary[0].contains("Sẵn sàng"));
+        assert_ne!(snap.hash_hex(), plain.hash_hex());
     }
 }

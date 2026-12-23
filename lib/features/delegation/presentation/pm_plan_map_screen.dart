@@ -219,7 +219,11 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
     }
   }
 
-  PmEvent? _activeDecisionEvent() {
+  /// Sự kiện `decision_required` cuối cùng còn hiệu lực, kèm các mục vẫn cần quyết định.
+  /// Mục chỉ còn tính khi task tương ứng trong plan vẫn `failed`/`interrupted`/`blocked`
+  /// (hoặc không tìm thấy task, để không giấu nhầm); task đã `superseded`/`skipped`/`running`...
+  /// thì bỏ. Không còn mục nào thì thẻ ẩn.
+  ({PmEvent event, List<PmEventPendingDecision> pending})? _activeDecision() {
     if (!_plan.isActive && _plan.status != 'executing') return null;
     for (var i = _events.length - 1; i >= 0; i--) {
       final e = _events[i];
@@ -229,10 +233,30 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
         return null;
       }
       if (e.kind == 'decision_required') {
-        return e;
+        final byId = {for (final t in _plan.tasks) t.id: t};
+        final remaining = [
+          for (final item in e.decisionRequired.pending)
+            if (_stillNeedsDecision(item, byId)) item,
+        ];
+        if (remaining.isEmpty) return null;
+        return (event: e, pending: remaining);
       }
     }
     return null;
+  }
+
+  static bool _stillNeedsDecision(
+    PmEventPendingDecision item,
+    Map<String, PmPlanTask> byId,
+  ) {
+    final task = byId[item.planTaskId];
+    if (task == null) {
+      // Có planTaskId nhưng plan không còn task đó: coi như đã xử lý
+      return item.planTaskId.isEmpty;
+    }
+    return task.status == 'failed' ||
+        task.status == 'interrupted' ||
+        task.status == 'blocked';
   }
 
   void _openEventLog() {
@@ -452,7 +476,7 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
     final animDuration = reduceMotion
         ? Duration.zero
         : const Duration(milliseconds: 220);
-    final decisionEvent = _activeDecisionEvent();
+    final decision = _activeDecision();
 
     final layout = PmPlanLayout(_plan, _events);
     final verifyColor = switch (_plan.status) {
@@ -541,23 +565,38 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
                 ),
               ),
             ),
-          AnimatedSize(
-            duration: animDuration,
-            curve: Curves.easeOutCubic,
-            alignment: Alignment.topCenter,
-            child: AnimatedSwitcher(
+          // Giảm chuyển động: đổi ngay, không dùng AnimatedSize/AnimatedSwitcher
+          // (AnimatedSize với Duration.zero tự làm bẩn layout của chính nó).
+          if (reduceMotion)
+            decision == null
+                ? const SizedBox.shrink(key: ValueKey('pm-decision-empty'))
+                : _DecisionRequiredCard(
+                    key: ValueKey('pm-decision-${decision.event.seq}'),
+                    event: decision.event,
+                    pending: decision.pending,
+                    busy: _busy,
+                    busyLabel: _busyLabel,
+                    onCancelPlan: _reject,
+                  )
+          else
+            AnimatedSize(
               duration: animDuration,
-              child: decisionEvent == null
-                  ? const SizedBox.shrink(key: ValueKey('pm-decision-empty'))
-                  : _DecisionRequiredCard(
-                      key: ValueKey('pm-decision-${decisionEvent.seq}'),
-                      event: decisionEvent,
-                      busy: _busy,
-                      busyLabel: _busyLabel,
-                      onCancelPlan: _reject,
-                    ),
+              curve: Curves.easeOutCubic,
+              alignment: Alignment.topCenter,
+              child: AnimatedSwitcher(
+                duration: animDuration,
+                child: decision == null
+                    ? const SizedBox.shrink(key: ValueKey('pm-decision-empty'))
+                    : _DecisionRequiredCard(
+                        key: ValueKey('pm-decision-${decision.event.seq}'),
+                        event: decision.event,
+                        pending: decision.pending,
+                        busy: _busy,
+                        busyLabel: _busyLabel,
+                        onCancelPlan: _reject,
+                      ),
+              ),
             ),
-          ),
           Expanded(
             child: LayoutBuilder(
               builder: (context, constraints) {
@@ -734,135 +773,252 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
   }
 }
 
-/// Thẻ **Cần quyết định**: chỉ hiển thị để người dùng theo dõi (model chính là bên quyết định),
-/// kèm danh sách task lỗi, đồng hồ đếm ngược bằng [ThrottledTicker], và nút Hủy plan dùng API hiện có.
-class _DecisionRequiredCard extends StatelessWidget {
+/// Thẻ **Cần quyết định** (gọn): mặc định một hàng ~48 px gồm tóm tắt, đồng hồ đếm ngược bằng
+/// [ThrottledTicker] và nút Hủy plan. Bấm vào hàng thì mở rộng tại chỗ để xem lời giải thích và
+/// danh sách lỗi. Chỉ để người dùng theo dõi (model chính là bên quyết định).
+class _DecisionRequiredCard extends StatefulWidget {
   const _DecisionRequiredCard({
     super.key,
     required this.event,
+    required this.pending,
     required this.busy,
     required this.busyLabel,
     required this.onCancelPlan,
   });
 
   final PmEvent event;
+
+  /// Các mục còn cần quyết định (đã lọc theo trạng thái task hiện tại).
+  final List<PmEventPendingDecision> pending;
   final bool busy;
   final String busyLabel;
   final VoidCallback onCancelPlan;
+
+  @override
+  State<_DecisionRequiredCard> createState() => _DecisionRequiredCardState();
+}
+
+class _DecisionRequiredCardState extends State<_DecisionRequiredCard> {
+  bool _expanded = false;
+
+  static String _idOf(PmEventPendingDecision item) =>
+      item.planTaskId.isNotEmpty ? item.planTaskId : item.taskId;
+
+  String _summary() {
+    final items = widget.pending;
+    if (items.length == 1) {
+      final item = items.first;
+      final id = _idOf(item);
+      final kind = pmFailureKindLabel(item.failureKind);
+      return id.isEmpty ? kind : '$id $kind';
+    }
+    return '${items.length} task cần quyết định';
+  }
 
   @override
   Widget build(BuildContext context) {
     final scheme = context.scheme;
     final status = context.status;
     final textTheme = Theme.of(context).textTheme;
-    final payload = event.decisionRequired;
-    final deadline = payload.deadlineTime;
+    final deadline = widget.event.decisionRequired.deadlineTime;
+    final reduceMotion = reduceMotionOf(context);
+    final dur = reduceMotion
+        ? Duration.zero
+        : const Duration(milliseconds: 200);
+    final maxListHeight = MediaQuery.sizeOf(context).height * 0.35;
+    final busy = widget.busy;
+
+    final headline = busy && widget.busyLabel.isNotEmpty
+        ? widget.busyLabel
+        : 'Cần quyết định · ${_summary()}';
+
+    final Widget details = !_expanded
+        ? const SizedBox(width: double.infinity)
+        : ConstrainedBox(
+            key: const Key('pm-decision-details'),
+            constraints: BoxConstraints(maxHeight: maxListHeight),
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Model chính đang quyết định; bạn chỉ xem — có thể hủy plan nếu cần.',
+                    style: textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  for (final item in widget.pending)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 4),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Icon(
+                            Icons.error_outline_rounded,
+                            size: 14,
+                            color: scheme.error,
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              [
+                                if (_idOf(item).isNotEmpty) _idOf(item),
+                                pmFailureKindLabel(item.failureKind),
+                                if (item.error.trim().isNotEmpty)
+                                  item.error.trim(),
+                              ].join(' · '),
+                              maxLines: 3,
+                              overflow: TextOverflow.ellipsis,
+                              style: textTheme.bodySmall?.copyWith(
+                                color: scheme.onSurface,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          );
 
     return Container(
       key: const Key('pm-decision-card'),
       width: double.infinity,
-      margin: const EdgeInsets.fromLTRB(12, 10, 12, 4),
-      padding: const EdgeInsets.all(12),
+      margin: const EdgeInsets.fromLTRB(12, 8, 12, 4),
       decoration: BoxDecoration(
         color: status.warning.withValues(alpha: 0.12),
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(12),
         border: Border.all(
           color: status.warning.withValues(alpha: 0.55),
           width: 1.1,
         ),
       ),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Row(
-            children: [
-              Icon(Icons.gavel_rounded, size: 18, color: status.warning),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  'Cần quyết định',
-                  style: textTheme.titleSmall?.copyWith(
-                    fontWeight: FontWeight.w700,
-                    color: scheme.onSurface,
-                  ),
-                ),
-              ),
-              if (deadline != null)
-                _DecisionDeadlineCountdown(
-                  key: const Key('pm-decision-countdown'),
-                  deadlineAt: deadline,
-                ),
-            ],
-          ),
-          const SizedBox(height: 4),
-          Text(
-            'Đang chờ model chính quyết định. Người dùng chỉ xem — có thể hủy plan nếu cần.',
-            style: textTheme.bodySmall?.copyWith(
-              color: scheme.onSurfaceVariant,
-            ),
-          ),
-          if (payload.pending.isNotEmpty) ...[
-            const SizedBox(height: 8),
-            for (final item in payload.pending)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 4),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+          SizedBox(
+            height: 44,
+            child: LayoutBuilder(
+              builder: (context, c) {
+                final wide = c.maxWidth >= 520;
+                final cancelIcon = busy
+                    ? const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: ThrottledSpinner(strokeWidth: 2),
+                      )
+                    : Icon(
+                        Icons.stop_circle_outlined,
+                        size: 18,
+                        color: scheme.error,
+                      );
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Icon(
-                      Icons.error_outline_rounded,
-                      size: 14,
-                      color: scheme.error,
-                    ),
-                    const SizedBox(width: 6),
                     Expanded(
-                      child: Text(
-                        [
-                          if (item.planTaskId.isNotEmpty)
-                            item.planTaskId
-                          else if (item.taskId.isNotEmpty)
-                            item.taskId,
-                          pmFailureKindLabel(item.failureKind),
-                          if (item.error.trim().isNotEmpty) item.error.trim(),
-                        ].join(' · '),
-                        style: textTheme.bodySmall?.copyWith(
-                          color: scheme.onSurface,
+                      child: InkWell(
+                        key: const Key('pm-decision-toggle'),
+                        borderRadius: const BorderRadius.horizontal(
+                          left: Radius.circular(12),
+                        ),
+                        onTap: () => setState(() => _expanded = !_expanded),
+                        child: Padding(
+                          padding: const EdgeInsets.only(left: 10, right: 4),
+                          child: Row(
+                            children: [
+                              Icon(
+                                Icons.gavel_rounded,
+                                size: 18,
+                                color: status.warning,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  headline,
+                                  key: const Key('pm-decision-summary'),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: textTheme.labelLarge?.copyWith(
+                                    fontWeight: FontWeight.w700,
+                                    color: scheme.onSurface,
+                                  ),
+                                ),
+                              ),
+                              if (deadline != null && !busy) ...[
+                                const SizedBox(width: 6),
+                                ConstrainedBox(
+                                  constraints: const BoxConstraints(
+                                    maxWidth: 140,
+                                  ),
+                                  child: _DecisionDeadlineCountdown(
+                                    key: const Key('pm-decision-countdown'),
+                                    deadlineAt: deadline,
+                                  ),
+                                ),
+                              ],
+                              AnimatedRotation(
+                                turns: _expanded ? 0.5 : 0,
+                                duration: dur,
+                                child: Icon(
+                                  Icons.expand_more_rounded,
+                                  size: 20,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
-                  ],
-                ),
-              ),
-          ],
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              const Spacer(),
-              Flexible(
-                child: OutlinedButton.icon(
-                  key: const Key('pm-decision-cancel-plan'),
-                  onPressed: busy ? null : onCancelPlan,
-                  icon: busy
-                      ? const SizedBox(
-                          width: 14,
-                          height: 14,
-                          child: ThrottledSpinner(strokeWidth: 2),
-                        )
-                      : Icon(
-                          Icons.stop_circle_outlined,
-                          size: 16,
-                          color: scheme.error,
+                    if (wide)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 6),
+                        child: TextButton.icon(
+                          key: const Key('pm-decision-cancel-plan'),
+                          onPressed: busy ? null : widget.onCancelPlan,
+                          icon: cancelIcon,
+                          label: const Text(
+                            'Hủy plan',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            softWrap: false,
+                          ),
+                          style: TextButton.styleFrom(
+                            foregroundColor: scheme.error,
+                            visualDensity: VisualDensity.compact,
+                          ),
                         ),
-                  label: Text(
-                    busy && busyLabel.isNotEmpty ? busyLabel : 'Hủy plan',
-                    overflow: TextOverflow.ellipsis,
-                    softWrap: false,
-                  ),
-                ),
-              ),
-            ],
+                      )
+                    else
+                      IconButton(
+                        key: const Key('pm-decision-cancel-plan'),
+                        tooltip: 'Hủy plan',
+                        onPressed: busy ? null : widget.onCancelPlan,
+                        icon: cancelIcon,
+                        visualDensity: VisualDensity.compact,
+                        constraints: const BoxConstraints(
+                          minWidth: 36,
+                          minHeight: 36,
+                        ),
+                      ),
+                  ],
+                );
+              },
+            ),
           ),
+          if (reduceMotion)
+            details
+          else
+            AnimatedSize(
+              duration: dur,
+              curve: Curves.easeOutCubic,
+              alignment: Alignment.topCenter,
+              child: details,
+            ),
         ],
       ),
     );
@@ -962,6 +1118,9 @@ class _DecisionDeadlineCountdownState
           ),
           child: Text(
             _format(secs),
+            maxLines: 1,
+            softWrap: false,
+            overflow: TextOverflow.ellipsis,
             style: textTheme.labelSmall?.copyWith(
               fontWeight: FontWeight.w700,
               color: color,
@@ -1132,18 +1291,23 @@ class _TaskNodeCard extends StatelessWidget {
                   else
                     Icon(statusStyle.icon, size: 12, color: dotColor),
                   const SizedBox(width: 4),
-                  AnimatedSize(
-                    duration: reduceMotionOf(context)
-                        ? Duration.zero
-                        : const Duration(milliseconds: 160),
-                    child: Text(
-                      pmTaskStatusLabel(task.status, planStatus: planStatus),
-                      key: ValueKey('pm-plan-node-status-${task.id}'),
-                      style: textTheme.labelSmall?.copyWith(
-                        color: dotColor,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
+                  Builder(
+                    builder: (context) {
+                      final label = Text(
+                        pmTaskStatusLabel(task.status, planStatus: planStatus),
+                        key: ValueKey('pm-plan-node-status-${task.id}'),
+                        style: textTheme.labelSmall?.copyWith(
+                          color: dotColor,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      );
+                      // Giảm chuyển động: đổi nhãn ngay (AnimatedSize Duration.zero gây lỗi layout)
+                      if (reduceMotionOf(context)) return label;
+                      return AnimatedSize(
+                        duration: const Duration(milliseconds: 160),
+                        child: label,
+                      );
+                    },
                   ),
                 ],
               ),

@@ -1345,6 +1345,7 @@ mod tool_result_tests {
             model_effort: String::new(),
             image_count: 0,
             image_urls: Vec::new(),
+            file_names: Vec::new(),
             pm_mode: false,
         }];
         attach_tool_results(&mut steps, &results);

@@ -40,6 +40,12 @@ pub(crate) fn strip_pm_context_in_steps(steps: &mut Vec<AgentStep>) {
     steps.reserve(original.len());
     for mut step in original {
         if step.step_type == "USER_INPUT" || step.source == "USER" {
+            // Khối `[Tệp đính kèm]` có ở mọi provider (Claude, Codex lưu thẳng trong tin người dùng)
+            let (no_files, files) = crate::chat::attachments::split_file_block(&step.content);
+            if !files.is_empty() {
+                step.content = no_files;
+                step.file_names = crate::chat::attachments::file_names_of(&files);
+            }
             let (clean, events) = crate::delegation::strip_pm_event(&step.content);
             let (clean, takeover) = crate::delegation::strip_pm_takeover(&clean);
             let (clean, had_context) = crate::delegation::strip_pm_context(&clean);
@@ -72,7 +78,11 @@ pub(crate) fn strip_pm_context_in_steps(steps: &mut Vec<AgentStep>) {
                     })
                     .collect();
                 // Các bước cùng thuộc một dòng transcript, nên phân trang lấy cả hai cùng lúc.
-                if !step.content.is_empty() || step.image_count > 0 || !step.image_urls.is_empty() {
+                if !step.content.is_empty()
+                    || step.image_count > 0
+                    || !step.image_urls.is_empty()
+                    || !step.file_names.is_empty()
+                {
                     step.vietnamese_detail = extract_user_request(&step.content);
                     steps.push(step);
                 }
@@ -130,6 +140,42 @@ mod pm_event_tests {
         assert_eq!(steps[1].step_type, "PM_EVENT");
         assert_eq!(steps[1].step_index, steps[0].step_index);
         assert_eq!(steps[1].image_count, 0);
+    }
+
+    #[test]
+    fn file_block_is_hidden_for_every_provider_and_lists_file_names() {
+        let block = "\n\n[Tệp đính kèm]\n- a.pdf (2.0 KB) -> /u/files/1/a.pdf\nHãy đọc các tệp trên bằng công cụ đọc file trước khi trả lời.";
+        for provider in ["agy", "claude-cli", "codex-cli"] {
+            let mut steps = vec![AgentStep {
+                step_type: "USER_INPUT".to_string(),
+                source: "USER".to_string(),
+                provider: provider.to_string(),
+                content: format!("Đọc file này{block}"),
+                ..Default::default()
+            }];
+            strip_pm_context_in_steps(&mut steps);
+            assert_eq!(steps.len(), 1);
+            assert_eq!(steps[0].content, "Đọc file này");
+            assert_eq!(steps[0].file_names, vec!["a.pdf"]);
+        }
+        // Tin chỉ có tệp (câu mặc định) vẫn còn bước người dùng, không bị bỏ
+        let mut steps = vec![AgentStep {
+            step_type: "USER_INPUT".to_string(),
+            content: format!("Hãy đọc các tệp đính kèm.{block}"),
+            ..Default::default()
+        }];
+        strip_pm_context_in_steps(&mut steps);
+        assert_eq!(steps[0].content, "Hãy đọc các tệp đính kèm.");
+        // Bước không phải của người dùng không bị đụng tới
+        let mut steps = vec![AgentStep {
+            step_type: "PLANNER_RESPONSE".to_string(),
+            source: "MODEL".to_string(),
+            content: format!("Trích dẫn{block}"),
+            ..Default::default()
+        }];
+        strip_pm_context_in_steps(&mut steps);
+        assert!(steps[0].content.contains("[Tệp đính kèm]"));
+        assert!(steps[0].file_names.is_empty());
     }
 
     const TAKEOVER: &str = "<muop-pm-coordinator-takeover version=\"1\" planId=\"pl-1\" from=\"codex:gpt-x-high\" to=\"claude-cli:claude-haiku-5-5\" reason=\"hết &quot;quota&quot;\">\n\
@@ -327,6 +373,7 @@ pub(super) fn get_single_session_inner(
                     provider: String::new(),
                     image_count: 0,
                     image_urls: Vec::new(),
+                    file_names: Vec::new(),
                     pm_mode: false,
                 });
             }

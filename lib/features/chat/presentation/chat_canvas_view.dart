@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:cross_file/cross_file.dart';
+import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/rendering.dart' show RenderProxyBox, ScrollCacheExtent;
@@ -33,6 +35,7 @@ import 'package:muop_agent/features/chat/domain/model_groups.dart';
 import 'package:muop_agent/features/chat/domain/outgoing_message.dart';
 import 'package:muop_agent/features/chat/domain/turn_actions.dart';
 import 'package:muop_agent/features/chat/domain/turn_duration.dart';
+import 'package:muop_agent/features/chat/presentation/composer_attachment_drop.dart';
 import 'package:muop_agent/features/chat/presentation/composer_clipboard_image.dart';
 import 'package:muop_agent/features/chat/presentation/composer_image_picker.dart';
 import 'package:muop_agent/features/chat/presentation/outgoing_message_bubble.dart';
@@ -72,7 +75,6 @@ part 'canvas/canvas_models.dart';
 part 'canvas/chat_wallpaper.dart';
 part 'canvas/checklist_card.dart';
 part 'canvas/composer.dart';
-part 'canvas/composer_pill.dart';
 part 'canvas/dialogs.dart';
 part 'canvas/dock.dart';
 part 'canvas/files_changed_card.dart';
@@ -395,9 +397,13 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
   /// Nội dung đang gõ dở của từng conversation (khóa theo [_draftKey]); chuyển conversation thì đổi nội dung ô nhập
   final Map<String, String> _drafts = {};
 
-  /// Ảnh đính kèm đang chọn cho conversation hiện tại (chưa gửi), và ảnh của các nháp khác
+  /// Tệp hoặc ảnh đính kèm đang chờ gửi cho conversation hiện tại, và của các nháp khác
   List<ChatImageAttachment> _pendingImages = const [];
   final Map<String, List<ChatImageAttachment>> _draftImages = {};
+
+  /// Bộ đếm tác vụ đang đọc byte tệp/ảnh theo ngữ cảnh hội thoại hiện tại (hiện "Đang đọc tệp…")
+  int _readingAttachmentsCount = 0;
+  int _readingAttachmentsToken = -1;
   final ScrollController _scrollController = ScrollController();
   final FocusNode _inputFocusNode = FocusNode();
 
@@ -539,6 +545,8 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
         oldWidget.serverBaseUrl != widget.serverBaseUrl) {
       _conversationActionToken++;
       _stopRequested = false;
+      _readingAttachmentsCount = 0;
+      _readingAttachmentsToken = _conversationActionToken;
       _switchDraft(oldWidget);
       _loadedTurnCount = _pageSize;
       _isLoadingMoreTurns = false;
@@ -727,14 +735,23 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
     );
     final stream = widget.activeStream;
     final streamRunning = stream != null && stream.isRunning;
+    final outgoingNow = visibleOutgoing(
+      widget.outgoingMessages,
+      steps,
+      DateTime.now(),
+      turnRunning: isTurnRunning,
+    );
+    final waitingForPrompt = _isWaitingForPrompt(outgoingNow, stream);
     final liveAttached =
         streamRunning &&
+        !waitingForPrompt &&
         _cachedAllTurns.isNotEmpty &&
         session?.status == AgentStatus.running;
     final currentStreamLayoutSignature = Object.hash(
       stream?.conversationId,
       streamRunning,
       stream?.error.isNotEmpty ?? false,
+      waitingForPrompt,
       liveAttached,
       widget.onLoadOlderHistory != null,
     );
@@ -890,14 +907,17 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
       ),
     );
 
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        backdropLayer,
-        Stack(
-          fit: StackFit.expand,
-          children: [
-            topOverlay,
+    return ComposerAttachmentDrop(
+      blockedReason: _attachmentBlockedReason(),
+      onDropFiles: _handleDroppedFiles,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          backdropLayer,
+          Stack(
+            fit: StackFit.expand,
+            children: [
+              topOverlay,
             if (flatBlocks.isNotEmpty)
               ListenableBuilder(
                 listenable: _dockVisibilityAndIndicatorListenable,
@@ -908,7 +928,8 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
                   final reduceMotion = reduceMotionOf(context);
                   final highContrast = MediaQuery.highContrastOf(context);
                   final dockHeight = _dockHeightNotifier.value;
-                  final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
+                  final keyboardOpen =
+                      MediaQuery.viewInsetsOf(context).bottom > 0;
                   final dockHidden =
                       isMobile &&
                       !keyboardOpen &&
@@ -1067,6 +1088,7 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
           ],
         ),
       ],
+      ),
     );
   }
 

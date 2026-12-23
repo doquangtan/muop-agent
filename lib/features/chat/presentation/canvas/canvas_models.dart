@@ -152,6 +152,7 @@ class _ChatFlatBlock {
     this.stream,
     this.outgoing,
     this.isLastTurn = false,
+    this.waitingForNewTurn = false,
     this.remainingCount = 0,
     this.loadedCount = 0,
     this.totalTurnsCount = 0,
@@ -163,6 +164,7 @@ class _ChatFlatBlock {
   final ChatTurnStreamState? stream;
   final OutgoingMessage? outgoing;
   final bool isLastTurn;
+  final bool waitingForNewTurn;
   final int remainingCount;
   final int loadedCount;
   final int totalTurnsCount;

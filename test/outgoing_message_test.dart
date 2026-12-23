@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:muop_agent/features/chat/domain/chat_entities.dart';
 import 'package:muop_agent/features/chat/domain/outgoing_message.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
+import 'package:muop_agent/features/sessions/domain/step_merge.dart';
 
 AgentStep _userStep(int index, String content) => AgentStep(
   stepIndex: index,
@@ -83,7 +84,7 @@ void main() {
     expect(state.isBlockedFromSubmit('m1'), isTrue);
   });
 
-  test('accepted giữ widget ở trạng thái sent bên phía user (kể cả steer/followUp và chưa có ID room) tới khi có event luồng tin mới', () {
+  test('accepted giữ widget ở trạng thái sent bên phía user (kể cả steer/followUp và chưa có ID room) tới khi có bước thật', () {
     for (final delivery in const ['', 'steer', 'followUp']) {
       final m = _msg('xin chào', id: 'id-$delivery', targetKey: 'draft-1');
       var state = startOutgoing(const OutgoingDispatchState(), m);
@@ -107,18 +108,102 @@ void main() {
       expect(state.settledIds.contains(m.id), isTrue);
       expect(state.inFlightIds, isEmpty);
 
-      // Khi nhận event luồng tin mới của room/draft -> xóa luôn bong bóng sent
-      state = clearSentOutgoingForRoom(
-        state,
-        'room-new',
-        extraTargetKeys: const {'draft-1'},
-      );
+      state = settleOutgoingFromSocket(state, m.id);
       expect(state.visibleFor('draft-1'), isEmpty);
     }
   });
 
+  test('Máy phụ thiếu mã tin chỉ ghép mỗi bước mới với một tin đã gửi', () {
+    final old = _userStep(0, 'Trùng');
+    final first = _userStep(1, 'Trùng');
+    final second = _userStep(2, 'Trùng');
+    var state = const OutgoingDispatchState();
+    for (final id in ['a', 'b']) {
+      final m = _msg('Trùng', id: id).copyWith(afterStepKey: stepKey(old));
+      state = startOutgoing(state, m);
+      final ack = _res(
+        id,
+        status: ChatSendStatus.accepted,
+        conversationId: 'room-1',
+      );
+      state = settleOutgoingByResult(state, ack);
+      state = settleOutgoingByResult(state, ack);
+    }
+    state = reconcileUnlinkedOutgoing(state, 'other', [old, first]);
+    state = reconcileUnlinkedOutgoing(state, 'room-1', [
+      old,
+      first.copyWith(clientMessageId: 'other-id'),
+      second.copyWith(type: 'PLANNER_RESPONSE'),
+    ]);
+    expect(state.visibleFor('room-1'), hasLength(2));
+    for (var i = 0; i < 2; i++) {
+      state = reconcileUnlinkedOutgoing(state, 'room-1', [old, first]);
+      expect(state.visibleFor('room-1').single.id, 'b');
+    }
+    state = reconcileUnlinkedOutgoing(state, 'room-1', [old, first, second]);
+    expect(state.visibleFor('room-1'), isEmpty);
+  });
+
+  test('Máy phụ thiếu mã tin: bước đã ghép cho tin 1 không làm mất tin 2 vẫn đang sending', () {
+    final old = _userStep(0, 'Trùng');
+    final first = _userStep(1, 'Trùng');
+    final second = _userStep(2, 'Trùng');
+    var state = const OutgoingDispatchState();
+    final m1 = _msg('Trùng', id: 'a').copyWith(afterStepKey: stepKey(old));
+    final m2 = _msg('Trùng', id: 'b').copyWith(afterStepKey: stepKey(old));
+    state = startOutgoing(state, m1);
+    state = startOutgoing(state, m2);
+    state = settleOutgoingByResult(
+      state,
+      _res('a', status: ChatSendStatus.accepted, conversationId: 'room-1'),
+    );
+
+    // Bước first đến khi b vẫn đang sending: chỉ a được thay thế, first được đánh dấu đã dùng.
+    state = reconcileUnlinkedOutgoing(state, 'room-1', [old, first]);
+    expect(state.visibleFor('room-1').single.id, 'b');
+    expect(state.visibleFor('room-1').single.status, OutgoingStatus.sending);
+
+    // b nhận accepted và có đợt đồng bộ mới nhưng vẫn chỉ có [old, first]: b phải được giữ lại.
+    state = settleOutgoingByResult(
+      state,
+      _res('b', status: ChatSendStatus.accepted, conversationId: 'room-1'),
+    );
+    state = reconcileUnlinkedOutgoing(state, 'room-1', [old, first]);
+    expect(state.visibleFor('room-1').single.id, 'b');
+    expect(state.visibleFor('room-1').single.status, OutgoingStatus.sent);
+
+    // Khi bước second thực sự về: b mới được gỡ.
+    state = reconcileUnlinkedOutgoing(state, 'room-1', [old, first, second]);
+    expect(state.visibleFor('room-1'), isEmpty);
+  });
+
+  test('Kết thúc lượt chỉ dọn steer không có bước riêng, giữ tin xếp hàng', () {
+    var state = const OutgoingDispatchState();
+    for (final id in ['steer', 'followUp']) {
+      state = startOutgoing(state, _msg(id, id: id));
+      state = settleOutgoingByResult(
+        state,
+        _res(
+          id,
+          status: ChatSendStatus.accepted,
+          conversationId: 'room-1',
+          delivery: id,
+        ),
+      );
+    }
+    state = reconcileUnlinkedOutgoing(state, 'room-1', []);
+    expect(state.visibleFor('room-1'), hasLength(2));
+    state = reconcileUnlinkedOutgoing(state, 'room-1', [], turnEnded: true);
+    expect(state.visibleFor('room-1').single.id, 'followUp');
+  });
+
   test('accepted có roomId mới chuyển targetKey sang roomId để không mất tin khi mở room', () {
-    final m = _msg('tin đầu', id: 'm-first', targetKey: 'draft-1', draftId: 'draft-1');
+    final m = _msg(
+      'tin đầu',
+      id: 'm-first',
+      targetKey: 'draft-1',
+      draftId: 'draft-1',
+    );
     var state = startOutgoing(const OutgoingDispatchState(), m);
     state = settleOutgoingByResult(
       state,
@@ -133,11 +218,11 @@ void main() {
     expect(state.visibleFor('room-created'), hasLength(1));
     expect(state.visibleFor('room-created').first.status, OutgoingStatus.sent);
 
-    state = clearSentOutgoingForRoom(state, 'room-created');
+    state = settleOutgoingFromSocket(state, m.id);
     expect(state.visibleFor('room-created'), isEmpty);
   });
 
-  test('failed giữ đúng nội dung và ảnh, retry dùng lại cùng ID, thành công chuyển sang sent rồi xóa khi có event', () {
+  test('failed giữ đúng nội dung và ảnh, retry dùng lại cùng ID, thành công chuyển sang sent rồi xóa khi có bước thật', () {
     final image = _img('a.png');
     final m = _msg('xem ảnh', id: 'm-fail', images: [image]);
     var state = startOutgoing(const OutgoingDispatchState(), m);
@@ -174,7 +259,7 @@ void main() {
     expect(state.visibleFor('c1').first.status, OutgoingStatus.sent);
     expect(state.settledIds, {'m-fail'});
 
-    state = clearSentOutgoingForRoom(state, 'c1');
+    state = settleOutgoingFromSocket(state, m.id);
     expect(state.visibleFor('c1'), isEmpty);
   });
 
@@ -272,13 +357,13 @@ void main() {
         conversationId: 'room-1',
       ),
     );
-    expect(
-      state.visibleFor('room-1').map((e) => (e.id, e.status)),
-      [('m-dup-1', OutgoingStatus.sent), ('m-dup-2', OutgoingStatus.sending)],
-    );
+    expect(state.visibleFor('room-1').map((e) => (e.id, e.status)), [
+      ('m-dup-1', OutgoingStatus.sent),
+      ('m-dup-2', OutgoingStatus.sending),
+    ]);
 
-    // Event luồng tin mới xóa chỉ tin sent (m-dup-1), không đụng tin sending (m-dup-2)
-    state = clearSentOutgoingForRoom(state, 'room-1');
+    // Bước có mã m-dup-1 chỉ thay thế tin thứ nhất.
+    state = settleOutgoingFromSocket(state, m1.id);
     expect(state.visibleFor('room-1').map((e) => e.id), ['m-dup-2']);
 
     // Tin 2 failed: chỉ tin 2 giữ để retry
