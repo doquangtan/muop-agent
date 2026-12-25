@@ -34,6 +34,8 @@ HEALTH_LAST_SEEN=""
 
 HEALTH_TIMEOUT="${MUOP_HEALTH_TIMEOUT:-90}"
 HEALTH_INTERVAL="${MUOP_HEALTH_INTERVAL:-2}"
+UI_BIN="${MUOP_UI_BIN:-/usr/lib/muop-agent/muop_agent}"
+UI_LAUNCH="${MUOP_UI_LAUNCH:-/usr/bin/muop-agent}"
 CR_CHAR="$(printf '\r')"
 
 # ---------------------------------------------------------------------------
@@ -237,6 +239,152 @@ if [ -z "$RESULT_FILE" ]; then
   log_msg "ERROR: Thiếu tham số bắt buộc --result-file"
   exit 2
 fi
+
+find_running_ui_pids() {
+  _my_uid="$(id -u)"
+  _found=""
+  for _proc in /proc/[0-9]*; do
+    [ -d "$_proc" ] || continue
+    _pid="${_proc#/proc/}"
+    if [ "$_my_uid" -ne 0 ]; then
+      [ -O "$_proc/exe" ] || continue
+    fi
+    _exe="$(readlink "$_proc/exe" 2>/dev/null || true)"
+    case "$_exe" in
+      "$UI_BIN"|"$UI_BIN (deleted)")
+        _found="${_found:+$_found }$_pid"
+        ;;
+    esac
+  done
+  printf '%s' "$_found"
+}
+
+ui_pid_is_deleted() {
+  _pid="$1"
+  _exe="$(readlink "/proc/$_pid/exe" 2>/dev/null || true)"
+  case "$_exe" in
+    "$UI_BIN (deleted)") return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+read_proc_env_var() {
+  _pid="$1"
+  _key="$2"
+  [ -r "/proc/$_pid/environ" ] || return 0
+  tr '\0' '\n' < "/proc/$_pid/environ" 2>/dev/null | \
+    sed -n "s/^${_key}=//p" | head -n 1 || true
+}
+
+restart_running_ui() {
+  [ "$WANT_UI" = 1 ] || return 0
+  _ui_pids="$(find_running_ui_pids)"
+  if [ -z "$_ui_pids" ]; then
+    log_msg "Ứng dụng giao diện (UI) không đang mở, không cần khởi động lại."
+    return 0
+  fi
+
+  _new_ui_ver="$(get_installed_deb_version muop-agent-ui)"
+  _need_restart=0
+  if [ -n "$_new_ui_ver" ] && [ "$_new_ui_ver" != "${PREV_UI_VERSION:-}" ]; then
+    _need_restart=1
+  else
+    for _p in $_ui_pids; do
+      if ui_pid_is_deleted "$_p"; then
+        _need_restart=1
+        break
+      fi
+    done
+  fi
+  if [ "$_need_restart" = 0 ]; then
+    log_msg "Ứng dụng giao diện đang chạy đúng bản hiện tại (${_new_ui_ver:-n/a}), không khởi động lại."
+    return 0
+  fi
+
+  # Chụp biến môi trường hiển thị từ tiến trình UI đầu tiên để mở lại đúng phiên Wayland/X11.
+  _first_pid=""
+  for _p in $_ui_pids; do _first_pid="$_p"; break; done
+  _ui_display="$(read_proc_env_var "$_first_pid" DISPLAY)"
+  _ui_wayland="$(read_proc_env_var "$_first_pid" WAYLAND_DISPLAY)"
+  _ui_runtime="$(read_proc_env_var "$_first_pid" XDG_RUNTIME_DIR)"
+  _ui_dbus="$(read_proc_env_var "$_first_pid" DBUS_SESSION_BUS_ADDRESS)"
+  _ui_xauth="$(read_proc_env_var "$_first_pid" XAUTHORITY)"
+  _ui_session="$(read_proc_env_var "$_first_pid" XDG_SESSION_TYPE)"
+  _ui_desktop="$(read_proc_env_var "$_first_pid" DESKTOP_SESSION)"
+  : "${_ui_display:=${DISPLAY:-}}"
+  : "${_ui_wayland:=${WAYLAND_DISPLAY:-}}"
+  : "${_ui_runtime:=${XDG_RUNTIME_DIR:-}}"
+  : "${_ui_dbus:=${DBUS_SESSION_BUS_ADDRESS:-}}"
+  : "${_ui_xauth:=${XAUTHORITY:-}}"
+  : "${_ui_session:=${XDG_SESSION_TYPE:-}}"
+  : "${_ui_desktop:=${DESKTOP_SESSION:-}}"
+
+  log_msg "Đang tắt giao diện cũ (PID: $_ui_pids) để mở lại bản mới (${_new_ui_ver:-$TARGET_VERSION})..."
+  # shellcheck disable=SC2086
+  kill -TERM $_ui_pids 2>/dev/null || true
+  _i=0
+  while [ "$_i" -lt 10 ]; do
+    _alive=""
+    for _p in $_ui_pids; do
+      if kill -0 "$_p" 2>/dev/null; then
+        _alive="${_alive:+$_alive }$_p"
+      fi
+    done
+    [ -z "$_alive" ] && break
+    sleep 0.5
+    _i=$(( _i + 1 ))
+  done
+  if [ -n "${_alive:-}" ]; then
+    log_msg "Giao diện cũ chưa thoát hẳn (PID: $_alive), buộc dừng (SIGKILL)."
+    # shellcheck disable=SC2086
+    kill -KILL $_alive 2>/dev/null || true
+    sleep 0.2
+  fi
+
+  _launch="$UI_LAUNCH"
+  if [ ! -x "$_launch" ]; then
+    _launch="$UI_BIN"
+  fi
+  if [ ! -x "$_launch" ]; then
+    log_msg "WARN: Không tìm thấy tệp thực thi giao diện để mở lại: $UI_LAUNCH / $UI_BIN"
+    return 0
+  fi
+
+  log_msg "Đang mở lại giao diện bản mới: $_launch"
+  if command -v systemd-run >/dev/null 2>&1; then
+    _unit="muop-agent-ui-restart-$(date +%s)-$$"
+    set -- --user --collect "--unit=$_unit"
+    [ -n "$_ui_display" ] && set -- "$@" "--setenv=DISPLAY=$_ui_display"
+    [ -n "$_ui_wayland" ] && set -- "$@" "--setenv=WAYLAND_DISPLAY=$_ui_wayland"
+    [ -n "$_ui_runtime" ] && set -- "$@" "--setenv=XDG_RUNTIME_DIR=$_ui_runtime"
+    [ -n "$_ui_dbus" ] && set -- "$@" "--setenv=DBUS_SESSION_BUS_ADDRESS=$_ui_dbus"
+    [ -n "$_ui_xauth" ] && set -- "$@" "--setenv=XAUTHORITY=$_ui_xauth"
+    [ -n "$_ui_session" ] && set -- "$@" "--setenv=XDG_SESSION_TYPE=$_ui_session"
+    [ -n "$_ui_desktop" ] && set -- "$@" "--setenv=DESKTOP_SESSION=$_ui_desktop"
+    if systemd-run "$@" "$_launch" >/dev/null 2>&1; then
+      log_msg "Đã mở lại giao diện qua systemd-run ($_unit)."
+      return 0
+    fi
+    log_msg "systemd-run không mở được giao diện, chuyển sang setsid dự phòng."
+  fi
+
+  (
+    [ -n "$_ui_display" ] && export DISPLAY="$_ui_display"
+    [ -n "$_ui_wayland" ] && export WAYLAND_DISPLAY="$_ui_wayland"
+    [ -n "$_ui_runtime" ] && export XDG_RUNTIME_DIR="$_ui_runtime"
+    [ -n "$_ui_dbus" ] && export DBUS_SESSION_BUS_ADDRESS="$_ui_dbus"
+    [ -n "$_ui_xauth" ] && export XAUTHORITY="$_ui_xauth"
+    [ -n "$_ui_session" ] && export XDG_SESSION_TYPE="$_ui_session"
+    [ -n "$_ui_desktop" ] && export DESKTOP_SESSION="$_ui_desktop"
+    if command -v setsid >/dev/null 2>&1; then
+      exec setsid "$_launch" </dev/null >/dev/null 2>&1
+    else
+      exec nohup "$_launch" </dev/null >/dev/null 2>&1
+    fi
+  ) &
+  log_msg "Đã mở lại giao diện ở tiến trình nền."
+  return 0
+}
 
 log_msg "=== Bắt đầu áp dụng bản cập nhật Linux (target=${TARGET_VERSION:-n/a}, components=${COMPONENTS:-auto}) ==="
 
@@ -566,6 +714,7 @@ do_rollback() {
   _rb_msg="${_reason}. Đã khôi phục thành công về phiên bản ${_rb_expected:-trước đó}."
   log_msg "ROLLBACK THÀNH CÔNG: $_rb_msg"
   write_result "rolledback" "$_rb_msg"
+  restart_running_ui || log_msg "WARN: Không mở lại được giao diện sau rollback."
   exit 1
 }
 
@@ -606,4 +755,5 @@ fi
 
 log_msg "=== Cập nhật thành công lên phiên bản $TARGET_VERSION ==="
 write_result "success" ""
+restart_running_ui || log_msg "WARN: Không mở lại được giao diện sau khi cập nhật."
 exit 0

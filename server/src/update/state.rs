@@ -334,6 +334,17 @@ pub fn detect_installed_components(knobs: &UpdateKnobs) -> InstalledComponents {
     }
 }
 
+pub fn is_dpkg_status_installed(raw: &str) -> bool {
+    let status = raw.trim();
+    matches!(
+        status,
+        "install ok installed"
+            | "install ok half-configured"
+            | "install ok triggers-pending"
+            | "install ok triggers-awaited"
+    )
+}
+
 fn dpkg_installed(pkg: &str) -> bool {
     Command::new("dpkg-query")
         .args(["-W", "-f=${Status}", pkg])
@@ -342,11 +353,7 @@ fn dpkg_installed(pkg: &str) -> bool {
         .output()
         .ok()
         .filter(|out| out.status.success())
-        .is_some_and(|out| {
-            String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .contains("install ok installed")
-        })
+        .is_some_and(|out| is_dpkg_status_installed(&String::from_utf8_lossy(&out.stdout)))
 }
 
 fn pkgutil_installed(pkg_id: &str) -> bool {
@@ -423,6 +430,24 @@ pub fn build_apk_url(base_url: &str, manifest: Option<&Manifest>) -> Option<Stri
 /// Thư mục gốc chứa các gói cập nhật (`<app_data_dir>/updates`).
 pub fn updates_dir() -> PathBuf {
     crate::infra::paths::app_data_dir().join("updates")
+}
+
+/// Kiểm tra danh sách gói đã tải có phủ đủ mọi thành phần bắt buộc hiện tại hay không.
+/// Trả về danh sách khóa asset còn thiếu (rỗng nghĩa là đủ).
+pub fn missing_required_assets(
+    platform_name: &str,
+    components: InstalledComponents,
+    manifest: &Manifest,
+    downloaded: &[DownloadedAsset],
+) -> Vec<String> {
+    let Ok(required) = select_required_assets(platform_name, components, manifest) else {
+        return Vec::new();
+    };
+    required
+        .into_iter()
+        .map(|(k, _)| k)
+        .filter(|k| !downloaded.iter().any(|d| d.key == *k))
+        .collect()
 }
 
 /// Kiểm tra toàn bộ file đã tải còn tồn tại và khớp kích thước trên đĩa hay không.
@@ -799,5 +824,84 @@ mod tests {
         ] {
             assert!(v.get(key).is_some(), "thiếu trường JSON: {key}");
         }
+    }
+
+    #[test]
+    fn dpkg_status_recognizes_installed_and_half_configured_only() {
+        for ok in [
+            "install ok installed",
+            "install ok half-configured",
+            "install ok triggers-pending",
+            "install ok triggers-awaited",
+            "  install ok half-configured\n",
+        ] {
+            assert!(is_dpkg_status_installed(ok), "phải coi là đã cài: {ok:?}");
+        }
+        for bad in [
+            "",
+            "unknown ok not-installed",
+            "deinstall ok config-files",
+            "purge ok not-installed",
+            "install ok half-installed",
+            "install ok unpacked",
+            "hold ok not-installed",
+        ] {
+            assert!(
+                !is_dpkg_status_installed(bad),
+                "không được coi là đã cài: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_required_assets_catches_ui_only_download_when_server_is_installed() {
+        let m = sample_manifest();
+        let ui_only = vec![DownloadedAsset {
+            key: "linux-amd64-ui".to_string(),
+            file: "muop-agent-ui_1.2.0-1_amd64.deb".to_string(),
+            size: 2000,
+            sha256: "b".repeat(64),
+        }];
+        let both = vec![
+            DownloadedAsset {
+                key: "linux-amd64-server".to_string(),
+                file: "muop-agent-server_1.2.0-1_amd64.deb".to_string(),
+                size: 1000,
+                sha256: "a".repeat(64),
+            },
+            ui_only[0].clone(),
+        ];
+        assert_eq!(
+            missing_required_assets(
+                "linux",
+                InstalledComponents {
+                    server: true,
+                    ui: true,
+                },
+                &m,
+                &ui_only,
+            ),
+            vec!["linux-amd64-server".to_string()]
+        );
+        assert!(missing_required_assets(
+            "linux",
+            InstalledComponents {
+                server: true,
+                ui: true,
+            },
+            &m,
+            &both,
+        )
+        .is_empty());
+        assert!(missing_required_assets(
+            "linux",
+            InstalledComponents {
+                server: false,
+                ui: true,
+            },
+            &m,
+            &ui_only,
+        )
+        .is_empty());
     }
 }

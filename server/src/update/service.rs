@@ -1,6 +1,7 @@
 //! Dịch vụ cập nhật OTA phía máy chủ: máy trạng thái, kiểm tra định kỳ, tải nền,
 //! áp dụng tách rời và đồng bộ thời gian thực qua Socket.IO (`update:status`).
 
+use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -11,6 +12,7 @@ use socketioxide::extract::SocketRef;
 use socketioxide::SocketIo;
 
 use crate::chat::AppState;
+use crate::infra::app_version::compare_versions;
 use crate::infra::platform;
 use crate::update::apply::{
     self, ApplyInvocation, ApplyRequest, ApplyResponse, ApplyResultFile, PasswordPlan,
@@ -22,9 +24,10 @@ use crate::update::download::{
 use crate::update::manifest::{active_pubkey, is_mandatory, is_newer, parse_and_verify, Manifest};
 use crate::update::state::{
     build_status, detect_installed_components, downloaded_files_present, load_config,
-    load_persisted_state, save_config, save_persisted_state, select_required_assets, updates_dir,
-    DownloadProgress, InstalledComponents, PersistedUpdateState, UpdateConfig, UpdateKnobs,
-    UpdatePhase, UpdateStatus, ERR_NO_COMPONENTS, ERR_UNCONFIGURED_URL,
+    load_persisted_state, missing_required_assets, save_config, save_persisted_state,
+    select_required_assets, updates_dir, DownloadProgress, InstalledComponents,
+    PersistedUpdateState, UpdateConfig, UpdateKnobs, UpdatePhase, UpdateStatus, ERR_NO_COMPONENTS,
+    ERR_UNCONFIGURED_URL,
 };
 
 static SERVICE: OnceLock<Arc<UpdateService>> = OnceLock::new();
@@ -107,7 +110,14 @@ pub fn apply_manifest_to_state(
     }
 
     let already_ready = persisted.downloaded_version.as_deref() == Some(version.as_str())
-        && downloaded_files_present(updates_root, persisted);
+        && downloaded_files_present(updates_root, persisted)
+        && missing_required_assets(
+            platform_name,
+            components,
+            &manifest,
+            &persisted.downloaded_assets,
+        )
+        .is_empty();
 
     persisted.state = if already_ready {
         UpdatePhase::Ready
@@ -129,6 +139,7 @@ pub fn reconcile_apply_result_into_state(
     persisted: &mut PersistedUpdateState,
     result: &ApplyResultFile,
     current_version: &str,
+    components: InstalledComponents,
     updates_root: &Path,
 ) -> ReconcileOutcome {
     match result.status.as_str() {
@@ -138,6 +149,27 @@ pub fn reconcile_apply_result_into_state(
                 .clone()
                 .filter(|s| !s.is_empty())
                 .or_else(|| (!result.version.is_empty()).then(|| result.version.clone()));
+            let server_mismatch = components.server
+                && !current_version.is_empty()
+                && target
+                    .as_deref()
+                    .is_some_and(|t| compare_versions(current_version, t) == Ordering::Less);
+            if server_mismatch {
+                let target_ver = target.unwrap_or_default();
+                persisted.state = UpdatePhase::Failed;
+                persisted.latest_version = Some(target_ver.clone());
+                persisted.error = Some(format!(
+                    "Cập nhật chưa hoàn tất: máy chủ vẫn ở phiên bản {current_version} thay vì {target_ver}. Vui lòng tải và cập nhật lại."
+                ));
+                persisted.downloaded_version = None;
+                persisted.downloaded_assets.clear();
+                persisted.apply_target_version = None;
+                persisted.apply_result_file = None;
+                persisted.apply_used_saved_password = false;
+                return ReconcileOutcome::Failed {
+                    clear_saved_password: false,
+                };
+            }
             if let Some(ref ver) = target {
                 if let Err(e) = apply::promote_to_current(updates_root, ver) {
                     tracing::warn!("Không chuyển được thư mục gói sang current/: {e}");
@@ -189,6 +221,8 @@ pub fn reconcile_apply_result_into_state(
 pub fn reconcile_startup_state(
     persisted: &mut PersistedUpdateState,
     current_version: &str,
+    platform_name: &str,
+    components: InstalledComponents,
     updates_root: &Path,
 ) -> (bool, bool) {
     let mut clear_saved_password = false;
@@ -206,6 +240,7 @@ pub fn reconcile_startup_state(
                     persisted,
                     &res,
                     current_version,
+                    components,
                     updates_root,
                 );
                 let _ = fs::remove_file(&result_path);
@@ -228,13 +263,17 @@ pub fn reconcile_startup_state(
                 .manifest
                 .as_ref()
                 .is_some_and(|m| is_newer(current_version, m));
+            let assets_complete = persisted.manifest.as_ref().is_none_or(|m| {
+                missing_required_assets(platform_name, components, m, &persisted.downloaded_assets)
+                    .is_empty()
+            });
             if !still_newer {
                 persisted.state = UpdatePhase::Idle;
                 persisted.latest_version = Some(current_version.to_string());
                 persisted.mandatory = false;
                 persisted.downloaded_version = None;
                 persisted.downloaded_assets.clear();
-            } else if !downloaded_files_present(updates_root, persisted) {
+            } else if !downloaded_files_present(updates_root, persisted) || !assets_complete {
                 persisted.state = UpdatePhase::Available;
                 persisted.downloaded_version = None;
                 persisted.downloaded_assets.clear();
@@ -303,8 +342,13 @@ pub fn get_or_init() -> Arc<UpdateService> {
             let mut persisted = load_persisted_state();
             let current_ver = knobs.current_version();
 
-            let (_needs_watch, clear_pw) =
-                reconcile_startup_state(&mut persisted, &current_ver, &updates_root);
+            let (_needs_watch, clear_pw) = reconcile_startup_state(
+                &mut persisted,
+                &current_ver,
+                &platform_name,
+                components,
+                &updates_root,
+            );
             if clear_pw {
                 apply::clear_local_sudo_password();
             }
@@ -440,6 +484,30 @@ impl UpdateService {
         cloned.as_ref().and_then(apply::collect_blocked_reason)
     }
 
+    /// Quét lại các thành phần đã cài trên hệ thống (tránh cache sai khi server khởi động lại
+    /// ngay trong lúc `postinst` của dpkg chưa chuyển trạng thái sang `installed`).
+    /// Gọi ngoài mutex để không giữ lock khi chạy `dpkg-query`/`pkgutil`.
+    fn refresh_components(&self) -> InstalledComponents {
+        let knobs = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.knobs.isolated {
+                return g.knobs.fake_components.unwrap_or(g.components);
+            }
+            g.knobs.clone()
+        };
+        let fresh = detect_installed_components(&knobs);
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.components != fresh {
+            tracing::info!(
+                "update: cập nhật thành phần đã cài {:?} -> {:?}",
+                g.components,
+                fresh
+            );
+            g.components = fresh;
+        }
+        fresh
+    }
+
     pub fn broadcast(&self, status: &UpdateStatus) {
         let io = self.io.lock().ok().and_then(|g| g.clone());
         if let Some(io) = io {
@@ -452,6 +520,7 @@ impl UpdateService {
     /// Đọc trạng thái đã lưu (không gọi mạng). Gọi trong `spawn_blocking`.
     pub fn status_blocking(&self, state_override: Option<&AppState>) -> UpdateStatus {
         let blocked = self.blocked_reason(state_override);
+        let _ = self.refresh_components();
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let ver = g.knobs.current_version();
         build_status(
@@ -518,6 +587,7 @@ impl UpdateService {
     /// Kiểm tra bản cập nhật trên VPS (`latest.json` + `latest.json.sig`). Gọi trong `spawn_blocking`.
     pub fn check_now_blocking(&self) -> UpdateStatus {
         let blocked = self.blocked_reason(None);
+        let _ = self.refresh_components();
 
         let (
             base_url,
@@ -667,6 +737,7 @@ impl UpdateService {
         state_override: Option<&AppState>,
     ) -> Result<UpdateStatus, UpdateStatus> {
         let blocked = self.blocked_reason(state_override);
+        let _ = self.refresh_components();
 
         let (base_url, version, assets, updates_root, handle, status_now) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -968,10 +1039,11 @@ impl UpdateService {
         use axum::http::StatusCode;
 
         let blocked = apply::collect_blocked_reason(state);
+        let _ = self.refresh_components();
 
         // 1. Kiểm tra trạng thái hiện tại & gói sẵn sàng trên đĩa.
         let (target_version, assets, updates_root, base_url, platform_name, components, knobs) = {
-            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let ver = g.knobs.current_version();
 
             if matches!(
@@ -1028,6 +1100,49 @@ impl UpdateService {
                         status: st,
                     },
                 );
+            }
+
+            if let Some(ref manifest) = g.persisted.manifest {
+                let missing = missing_required_assets(
+                    &g.platform,
+                    g.components,
+                    manifest,
+                    &g.persisted.downloaded_assets,
+                );
+                if !missing.is_empty() {
+                    let msg = format!(
+                        "Gói đã tải thiếu thành phần cần cập nhật ({}). Vui lòng tải lại bản cập nhật.",
+                        missing.join(", ")
+                    );
+                    g.persisted.state = fallback_phase_for_manifest(&g.persisted, &ver);
+                    g.persisted.downloaded_version = None;
+                    g.persisted.downloaded_assets.clear();
+                    g.persisted.error = Some(msg.clone());
+                    persist_if_enabled(&g);
+                    let st = build_status(
+                        &g.persisted,
+                        None,
+                        &g.config,
+                        &ver,
+                        &g.platform,
+                        g.components,
+                        blocked,
+                        Some(false),
+                    );
+                    drop(g);
+                    self.broadcast(&st);
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        ApplyResponse {
+                            ok: false,
+                            needs_password: None,
+                            password_kind: None,
+                            blocked_reason: None,
+                            error: Some(msg),
+                            status: st,
+                        },
+                    );
+                }
             }
 
             // 2. Kiểm tra điều kiện chặn (lượt chat / kế hoạch PM đang chạy) trừ khi `force = true`.
@@ -1304,6 +1419,7 @@ impl UpdateService {
                 if let Some(res) = parsed {
                     let s = svc.clone();
                     let _ = tokio::task::spawn_blocking(move || {
+                        let fresh_components = s.refresh_components();
                         let status = {
                             let mut g = s.inner.lock().unwrap_or_else(|e| e.into_inner());
                             let ver = g.knobs.current_version();
@@ -1312,6 +1428,7 @@ impl UpdateService {
                                 &mut g.persisted,
                                 &res,
                                 &ver,
+                                fresh_components,
                                 &root,
                             );
                             let _ = fs::remove_file(&result_path);
@@ -1342,6 +1459,7 @@ impl UpdateService {
                 if tokio::time::Instant::now() >= deadline {
                     let s = svc.clone();
                     let _ = tokio::task::spawn_blocking(move || {
+                        let fresh_components = s.refresh_components();
                         let status = {
                             let mut g = s.inner.lock().unwrap_or_else(|e| e.into_inner());
                             let ver = g.knobs.current_version();
@@ -1357,6 +1475,7 @@ impl UpdateService {
                                     &mut g.persisted,
                                     &fake_ok,
                                     &ver,
+                                    fresh_components,
                                     &root,
                                 );
                             } else {
@@ -1539,7 +1658,16 @@ mod tests {
             ..Default::default()
         };
 
-        let (needs_watch, clear_pw) = reconcile_startup_state(&mut st, "1.2.0-1", &tmp.0);
+        let (needs_watch, clear_pw) = reconcile_startup_state(
+            &mut st,
+            "1.2.0-1",
+            "linux",
+            InstalledComponents {
+                server: true,
+                ui: false,
+            },
+            &tmp.0,
+        );
         assert!(!needs_watch);
         assert!(!clear_pw);
         assert_eq!(st.state, UpdatePhase::Idle);
@@ -1567,8 +1695,16 @@ mod tests {
             downloaded_version: Some("1.2.0-1".to_string()),
             ..Default::default()
         };
-        let (needs_watch2, clear_pw2) =
-            reconcile_startup_state(&mut st_bad_pw, "1.1.22-22", &tmp.0);
+        let (needs_watch2, clear_pw2) = reconcile_startup_state(
+            &mut st_bad_pw,
+            "1.1.22-22",
+            "linux",
+            InstalledComponents {
+                server: true,
+                ui: false,
+            },
+            &tmp.0,
+        );
         assert!(!needs_watch2);
         assert!(clear_pw2, "mật khẩu đã lưu sai phải bị yêu cầu xóa");
         assert_eq!(st_bad_pw.state, UpdatePhase::Failed);
@@ -1589,10 +1725,146 @@ mod tests {
             apply_result_file: Some(tmp.0.join(RESULT_FILE_NAME).to_string_lossy().into_owned()),
             ..Default::default()
         };
-        let (needs_watch, clear_pw) = reconcile_startup_state(&mut st, "1.2.0-1", &tmp.0);
+        let (needs_watch, clear_pw) = reconcile_startup_state(
+            &mut st,
+            "1.2.0-1",
+            "linux",
+            InstalledComponents {
+                server: true,
+                ui: false,
+            },
+            &tmp.0,
+        );
         assert!(needs_watch);
         assert!(!clear_pw);
         assert_eq!(st.state, UpdatePhase::Restarting);
+    }
+
+    #[test]
+    fn reconcile_success_rejects_stale_server_version_and_downgrades_incomplete_ready() {
+        let tmp = TempDir::new("muop-upd-mismatch");
+        fs::create_dir_all(tmp.0.join("1.1.25-25")).unwrap();
+        fs::write(
+            tmp.0.join("1.1.25-25/muop-agent-ui_1.1.25-25_amd64.deb"),
+            b"ui",
+        )
+        .unwrap();
+
+        let mut assets = BTreeMap::new();
+        assets.insert(
+            "linux-amd64-server".to_string(),
+            Asset {
+                file: "muop-agent-server_1.1.25-25_amd64.deb".to_string(),
+                size: 128,
+                sha256: "a".repeat(64),
+            },
+        );
+        assets.insert(
+            "linux-amd64-ui".to_string(),
+            Asset {
+                file: "muop-agent-ui_1.1.25-25_amd64.deb".to_string(),
+                size: 2,
+                sha256: "b".repeat(64),
+            },
+        );
+        let manifest = Manifest {
+            schema: 1,
+            version: "1.1.25-25".to_string(),
+            published_at: "2026-12-25T15:00:00Z".to_string(),
+            notes: "1.1.25".to_string(),
+            mandatory: false,
+            min_supported_version: None,
+            assets,
+        };
+        let ui_only = vec![crate::update::state::DownloadedAsset {
+            key: "linux-amd64-ui".to_string(),
+            file: "muop-agent-ui_1.1.25-25_amd64.deb".to_string(),
+            size: 2,
+            sha256: "b".repeat(64),
+        }];
+
+        // 1. Khi startup thấy Ready nhưng thiếu gói server -> hạ về Available và xóa tải dở
+        let mut st_ready = PersistedUpdateState {
+            state: UpdatePhase::Ready,
+            manifest: Some(manifest.clone()),
+            downloaded_version: Some("1.1.25-25".to_string()),
+            downloaded_assets: ui_only.clone(),
+            ..Default::default()
+        };
+        reconcile_startup_state(
+            &mut st_ready,
+            "1.1.24-24",
+            "linux",
+            InstalledComponents {
+                server: true,
+                ui: true,
+            },
+            &tmp.0,
+        );
+        assert_eq!(st_ready.state, UpdatePhase::Available);
+        assert!(st_ready.downloaded_version.is_none());
+        assert!(st_ready.downloaded_assets.is_empty());
+
+        // 2. Khi apply.sh trả success nhưng server vẫn 1.1.24-24 < 1.1.25-25 -> báo Failed, không promote
+        let mut st_apply = PersistedUpdateState {
+            state: UpdatePhase::Installing,
+            apply_target_version: Some("1.1.25-25".to_string()),
+            downloaded_version: Some("1.1.25-25".to_string()),
+            downloaded_assets: ui_only,
+            ..Default::default()
+        };
+        let res = ApplyResultFile {
+            status: "success".to_string(),
+            version: "1.1.25-25".to_string(),
+            error: String::new(),
+            finished_at: "2026-12-25T15:25:00Z".to_string(),
+        };
+        let outcome = reconcile_apply_result_into_state(
+            &mut st_apply,
+            &res,
+            "1.1.24-24",
+            InstalledComponents {
+                server: true,
+                ui: true,
+            },
+            &tmp.0,
+        );
+        assert_eq!(
+            outcome,
+            ReconcileOutcome::Failed {
+                clear_saved_password: false
+            }
+        );
+        assert_eq!(st_apply.state, UpdatePhase::Failed);
+        assert_eq!(st_apply.latest_version.as_deref(), Some("1.1.25-25"));
+        assert!(
+            st_apply
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("1.1.24-24") && e.contains("1.1.25-25")),
+            "{:?}",
+            st_apply.error
+        );
+        assert!(!tmp.0.join("current").exists());
+
+        // 3. Máy chỉ cài UI (server=false) -> success vẫn về Idle như cũ
+        let mut st_ui_only = PersistedUpdateState {
+            state: UpdatePhase::Installing,
+            apply_target_version: Some("1.1.25-25".to_string()),
+            ..Default::default()
+        };
+        let outcome_ui = reconcile_apply_result_into_state(
+            &mut st_ui_only,
+            &res,
+            "1.1.24-24",
+            InstalledComponents {
+                server: false,
+                ui: true,
+            },
+            &tmp.0,
+        );
+        assert_eq!(outcome_ui, ReconcileOutcome::Success);
+        assert_eq!(st_ui_only.state, UpdatePhase::Idle);
     }
 
     #[test]

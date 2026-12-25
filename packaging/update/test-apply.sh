@@ -960,6 +960,168 @@ echo "==> Kiểm thử apply-macos.sh"
 ) && pass_case "macOS: khóa chống chạy đôi giữ nguyên lock, ghi failed, xóa pw" \
   || fail_case "macOS: khóa chống chạy đôi"
 
+# 18. Linux: cập nhật UI khi app đang chạy bản cũ -> tắt app cũ, mở lại bản mới với đúng env
+(
+  C="$(make_case_dir linux-ui-restart)" || exit 1
+  echo "ui-new" > "$C/pkgs/muop-agent-ui_1.2.0-1_amd64.deb"
+  printf '%s' "$TEST_SECRET" > "$C/run/pw"
+  printf '%s' "$TEST_SECRET" > "$C/state/expected-pass"
+  echo "1.1.0-1" > "$C/state/current-ui-ver"
+
+  # Tạo binary UI giả giữ tên sleep (coreutils multicall dựa vào argv[0]) để có /proc/<pid>/exe thật
+  mkdir -p "$C/ui" "$C/extra-bin"
+  cp /bin/sleep "$C/ui/sleep"
+  chmod +x "$C/ui/sleep"
+  cat > "$C/fake-ui-launch" <<'EOF'
+#!/bin/sh
+printf '%s\n' "launched display=${DISPLAY:-} wayland=${WAYLAND_DISPLAY:-}" >> "${MOCK_STATE:?}/ui-launch.log"
+EOF
+  chmod +x "$C/fake-ui-launch"
+
+  cat > "$C/extra-bin/systemd-run" <<'EOF'
+#!/bin/sh
+set -eu
+STATE="${MOCK_STATE:?}"
+printf '%s\n' "$*" >> "$STATE/systemd-run.log"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --user|--collect|--unit=*) shift ;;
+    --setenv=*)
+      kv="${1#--setenv=}"
+      export "$kv"
+      shift
+      ;;
+    *) break ;;
+  esac
+done
+[ "$#" -gt 0 ] && exec "$@"
+EOF
+  chmod +x "$C/extra-bin/systemd-run"
+
+  cat > "$C/extra-bin/dpkg-query" <<'EOF'
+#!/bin/sh
+set -eu
+STATE="${MOCK_STATE:?}"
+pkg=""
+for a in "$@"; do pkg="$a"; done
+case "$pkg" in
+  muop-agent-ui)
+    [ -f "$STATE/current-ui-ver" ] || exit 1
+    tr -d '\r\n' < "$STATE/current-ui-ver"
+    ;;
+  *) exit 1 ;;
+esac
+EOF
+  chmod +x "$C/extra-bin/dpkg-query"
+
+  cat > "$C/extra-bin/apt-get" <<'EOF'
+#!/bin/sh
+set -eu
+STATE="${MOCK_STATE:?}"
+printf '%s\n' "$*" >> "$STATE/apt.log"
+deb=""
+for a in "$@"; do deb="$a"; done
+base="$(basename "$deb")"
+case "$base" in
+  muop-agent-ui_*.deb)
+    rest="${base#muop-agent-ui_}"
+    ver="${rest%_*.deb}"
+    printf '%s\n' "$ver" > "$STATE/current-ui-ver"
+    ;;
+esac
+echo "Setting up $base ..."
+exit 0
+EOF
+  chmod +x "$C/extra-bin/apt-get"
+
+  DISPLAY=":99" WAYLAND_DISPLAY="wayland-99" "$C/ui/sleep" 30 >/dev/null 2>&1 &
+  OLD_UI_PID=$!
+  sleep 0.1
+  kill -0 "$OLD_UI_PID" 2>/dev/null || exit 1
+
+  # Thay thế binary trên đĩa để exe của tiến trình đang chạy thành "(deleted)"
+  rm -f "$C/ui/sleep"
+  cp /bin/sleep "$C/ui/sleep"
+  chmod +x "$C/ui/sleep"
+
+  rc=0
+  PATH="$C/extra-bin:$MOCK_BIN:$PATH" \
+  MOCK_STATE="$C/state" \
+  MUOP_UI_BIN="$C/ui/sleep" \
+  MUOP_UI_LAUNCH="$C/fake-ui-launch" \
+    sh "$APPLY_LINUX" \
+      --result-file "$C/run/result.json" \
+      --log-file "$C/run/apply.log" \
+      --prev-dir "$C/prev" \
+      --target-version "1.2.0-1" \
+      --base-url "https://agents.muop.vn" \
+      --health-url "http://127.0.0.1:8787/health" \
+      --password-file "$C/run/pw" \
+      --ui "$C/pkgs/muop-agent-ui_1.2.0-1_amd64.deb" \
+      --components "ui" || rc=$?
+
+  if kill -0 "$OLD_UI_PID" 2>/dev/null; then
+    kill -KILL "$OLD_UI_PID" 2>/dev/null || true
+    echo "UI cũ chưa bị tắt!" >&2
+    exit 1
+  fi
+  [ "$rc" -eq 0 ] || exit 1
+  check_result_json "$C/run/result.json" "success" "1.2.0-1" "" || exit 1
+  [ -f "$C/state/ui-launch.log" ] || exit 1
+  grep -F "display=:99" "$C/state/ui-launch.log" >/dev/null || exit 1
+  grep -F "wayland=wayland-99" "$C/state/ui-launch.log" >/dev/null || exit 1
+  check_no_secret_leak "$C/run/pw" "$C/run/apply.log" "$C/run/result.json" "$C/state" "$TEST_SECRET" || exit 1
+) && pass_case "Linux: cập nhật UI khi app đang mở -> tắt bản cũ, mở lại bản mới" \
+  || fail_case "Linux: tắt/mở lại UI khi cập nhật"
+
+# 19. Linux: cập nhật UI khi app đang chạy đúng bản (không deleted, không đổi version) -> không tắt/mở lại
+(
+  C="$(make_case_dir linux-ui-same)" || exit 1
+  echo "ui-same" > "$C/pkgs/muop-agent-ui_1.2.0-1_amd64.deb"
+  printf '%s' "$TEST_SECRET" > "$C/run/pw"
+  printf '%s' "$TEST_SECRET" > "$C/state/expected-pass"
+
+  mkdir -p "$C/ui"
+  cp /bin/sleep "$C/ui/sleep"
+  chmod +x "$C/ui/sleep"
+  cat > "$C/fake-ui-launch" <<'EOF'
+#!/bin/sh
+echo "should-not-launch" >> "${MOCK_STATE:?}/ui-launch.log"
+EOF
+  chmod +x "$C/fake-ui-launch"
+
+  "$C/ui/sleep" 30 >/dev/null 2>&1 &
+  UI_PID=$!
+  sleep 0.1
+  kill -0 "$UI_PID" 2>/dev/null || exit 1
+
+  rc=0
+  PATH="$MOCK_BIN:$PATH" \
+  MOCK_STATE="$C/state" \
+  MOCK_DPKG_UI_VER="1.2.0-1" \
+  MUOP_UI_BIN="$C/ui/sleep" \
+  MUOP_UI_LAUNCH="$C/fake-ui-launch" \
+    sh "$APPLY_LINUX" \
+      --result-file "$C/run/result.json" \
+      --log-file "$C/run/apply.log" \
+      --prev-dir "$C/prev" \
+      --target-version "1.2.0-1" \
+      --base-url "https://agents.muop.vn" \
+      --health-url "http://127.0.0.1:8787/health" \
+      --password-file "$C/run/pw" \
+      --ui "$C/pkgs/muop-agent-ui_1.2.0-1_amd64.deb" \
+      --components "ui" || rc=$?
+
+  alive=0
+  kill -0 "$UI_PID" 2>/dev/null && alive=1
+  kill -KILL "$UI_PID" 2>/dev/null || true
+  [ "$rc" -eq 0 ] || exit 1
+  [ "$alive" -eq 1 ] || exit 1
+  [ ! -f "$C/state/ui-launch.log" ] || exit 1
+  check_result_json "$C/run/result.json" "success" "1.2.0-1" "" || exit 1
+) && pass_case "Linux: UI đang chạy đúng bản -> giữ nguyên, không khởi động lại" \
+  || fail_case "Linux: giữ nguyên UI khi đúng bản"
+
 echo ""
 echo "Tổng kết: $PASS_COUNT pass, $FAIL_COUNT fail"
 [ "$FAIL_COUNT" -eq 0 ]
