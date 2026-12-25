@@ -238,7 +238,7 @@ class ServerFilesRepositoryImpl implements ServerFilesRepository {
   static const MethodChannel _fileOpenerChannel =
       MethodChannel('vn.muop.agents/file_opener');
 
-  /// Mở trực tiếp tệp vừa tải về trên thiết bị (Android FileProvider Intent hoặc Linux xdg-open)
+  /// Mở tệp đã tải trên thiết bị. Android chuyển APK sang bảng chia sẻ.
   @override
   Future<({bool ok, String error})> openDownloadedFile(String savedPath) async {
     final cleanPath = savedPath.trim();

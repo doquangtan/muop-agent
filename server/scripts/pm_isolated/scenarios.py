@@ -6,8 +6,8 @@ in PASS/FAIL từng kiểm tra. Không chạy trực tiếp: dùng `run_all.py`.
 
 Nhóm 1 (a-c) luồng thường, nhóm 2 (d-j) lỗi do model quyết, nhóm 3 (k-q) NGƯNG NGANG (kill -9, SIGTERM, restart),
 nhóm 4 (r-z) ngưng ngang khác (crash worker, dừng/hủy/xóa, đường đánh thức, idle polling),
-nhóm 5 (aa-ae) khóa chat khi plan chạy, đổi điều phối viên (`delegation/lock.rs`, `delegation/coordinator.rs`),
-trần quota 5h và `delegate_quota` (`delegation/quota_guard.rs`).
+nhóm 5 (aa-ah) khóa chat khi plan chạy, đổi điều phối viên (`delegation/lock.rs`, `delegation/coordinator.rs`),
+quota 5h còn lại tối thiểu và `delegate_quota` (`delegation/quota_guard.rs`), vòng tester báo lỗi rồi test lại (`ag`), sửa kế hoạch chờ duyệt (`ah`).
 
 Quy ước kiểm tra: `ctx.check` (PASS/FAIL), `ctx.known(...)` (KNOWN_BUG khi một lỗi THẬT của server đã được xác
 nhận bằng chạy thật: kịch bản được giữ nguyên, lỗi ghi rõ ở mô tả), `ctx.info` ghi kết quả quan sát thật.
@@ -513,6 +513,11 @@ def s_h(ctx):
     p = evs(srv, "task_failed", "T1")[0]["payload"]
     ctx.check("task trong plan: failureKind = rate_limit", p.get("failureKind") == "rate_limit", p.get("failureKind"))
     ctx.check("task trong plan: không tự fallback", n_ev(srv, "task_fallback", "T1") == 0)
+    qh = str(p.get("quotaHint") or "")
+    ctx.check("task trong plan: task_failed có quotaHint nhắc delegate_quota và pm_add_task",
+              "delegate_quota" in qh and "pm_add_task" in qh and WORKER in qh, qh)
+    ctx.check("task trong plan: suggestedModels loại hết model cùng CLI bị rate_limit",
+              all(not m.startswith("claude-cli:") for m in p.get("suggestedModels", [])), p.get("suggestedModels"))
     ctx.check("task trong plan: decision_required được phát", ctx.until(lambda: [e for e in srv.events() if e["kind"] == "decision_required" and e["planId"] == pid], 30, "decision_required của plan", fatal=False) is not None)
 
 
@@ -1345,6 +1350,12 @@ def delegated_task_count(srv):
         return db.execute("SELECT COUNT(*) FROM delegated_tasks").fetchone()[0]
 
 
+def delegated_task_rows(srv):
+    with closing(sqlite3.connect(f"file:{db_path(srv)}?mode=ro", uri=True, timeout=5)) as db:
+        return [{"taskId": r[0], "title": r[1], "assignedModel": r[2], "status": r[3]}
+                for r in db.execute("SELECT task_id, title, assigned_model, status FROM delegated_tasks")]
+
+
 def reject_plan(srv, plan_id):
     return srv.post("/api/delegation/plan/reject", {"planId": plan_id, "reason": "dọn"})
 
@@ -1362,29 +1373,29 @@ def set_ceiling(srv, ceiling):
 
 
 def s_ad(ctx):
-    """Trần quota 5h: 0 = tắt; 80 + đã dùng >= 80 chặn model cùng CLI điều phối (409, không tạo task); 70 và không có
-    dữ liệu thì không chặn; CLI khác không bị chặn; task đang chạy không bị trần dừng."""
+    """Quota 5h còn lại tối thiểu: 0 = tắt; mức 20 + còn lại < 20% chặn model cùng CLI điều phối (409, không tạo task);
+    còn 72% hoặc đúng 20% hoặc không có dữ liệu thì không chặn; CLI khác không bị chặn; task đang chạy không bị dừng."""
     srv = quota_server(ctx, 0)
     pm = srv.pm_conversation
 
-    # ---- 1. trần 0, đã dùng 95%: giao việc cho Claude cùng CLI vẫn chạy bình thường
-    seed_claude_quota(srv, 95)
-    ctx.check("điều kiện: quota giả 5h đã dùng 95% đọc được qua API",
+    # ---- 1. mức 0 (tắt), còn lại 15%: giao việc cho Claude cùng CLI vẫn chạy bình thường
+    seed_claude_quota(srv, 85)
+    ctx.check("điều kiện: quota giả 5h còn lại 15% (đã dùng 85%) đọc được qua API",
               bool(srv.get("/api/quota/claude")[1].get("groups")), srv.get("/api/quota/claude")[1])
     pid1 = new_plan(srv, [T(srv, "T1", fk("sleep=6", "ok"))])
-    ctx.check("trần 0: task gán đúng model Claude cùng CLI điều phối",
+    ctx.check("mức 0 (tắt): task gán đúng model Claude cùng CLI điều phối",
               ptask(plan_of(srv, pid1), "T1").get("assignedModel") == WORKER, ptask(plan_of(srv, pid1), "T1"))
-    ctx.until(lambda: pstatus(srv, pid1, "T1") == "running", 20, "T1 chạy dù quota 95% (trần 0)")
+    ctx.until(lambda: pstatus(srv, pid1, "T1") == "running", 20, "T1 chạy dù quota còn 15% (mức tối thiểu 0 = tắt)")
 
-    # ---- 2. bật trần 80 khi quota 95% và task đang chạy: chặn việc MỚI, không đụng việc đang chạy
-    set_ceiling(srv, 80)
-    ctx.check("trần 80 lưu được, không cần restart",
-              srv.get("/api/delegation/models")[1].get("coordinatorQuotaCeilingPct") == 80)
+    # ---- 2. bật mức tối thiểu 20 khi quota còn 15% và task đang chạy: chặn việc MỚI, không đụng việc đang chạy
+    set_ceiling(srv, 20)
+    ctx.check("mức tối thiểu 20 lưu được, không cần restart",
+              srv.get("/api/delegation/models")[1].get("coordinatorQuotaCeilingPct") == 20)
     n_plan_tasks = len(plan_of(srv, pid1).get("tasks", []))
     st, res = add_task(srv, pid1, T(srv, "T2", fk("ok")))
     err = str(res.get("error", ""))
-    ctx.check("pm_add_task chỉ định Claude bị từ chối 409, lỗi tiếng Việt nêu model, mức đã dùng và trần",
-              st == 409 and res.get("ok") is False and "bị chặn" in err and "95% >= trần 80%" in err and WORKER in err,
+    ctx.check("pm_add_task chỉ định Claude bị từ chối 409, lỗi tiếng Việt nêu model, quota còn lại và mức tối thiểu",
+              st == 409 and res.get("ok") is False and "bị chặn" in err and "quota 5h còn lại 15% < mức tối thiểu 20%" in err and WORKER in err,
               (st, res))
     ctx.check("add-task bị chặn không thêm task vào kế hoạch",
               len(plan_of(srv, pid1).get("tasks", [])) == n_plan_tasks and not ptask(plan_of(srv, pid1), "T2"))
@@ -1396,24 +1407,24 @@ def s_ad(ctx):
     ctx.check("task T1 đang chạy không bị trần dừng", pstatus(srv, pid1, "T1") in ("running", "completed")
               and n_ev(srv, "task_failed") == 0 and n_ev(srv, "task_cancelled") == 0, kinds_counter(srv))
     run_to_verify(srv, ctx, pid1, timeout=60)
-    ctx.check("T1 (giao khi trần 0) hoàn tất bình thường dù quota 95%", n_ev(srv, "task_completed", "T1") == 1,
+    ctx.check("T1 (giao khi trần 0) hoàn tất bình thường dù quota còn 15%", n_ev(srv, "task_completed", "T1") == 1,
               kinds_counter(srv))
     ctx.check("PM pass", pm_report(srv, pid1, "pass")[0] == 200)
     ctx.until(lambda: plan_of(srv, pid1).get("status") == "completed", 20, "plan 1 completed")
     ctx.until(lambda: not srv.streams().get(pm, {}).get("isRunning"), 30, "PM nhả lượt", fatal=False)
 
-    # ---- 3. trần 80, đã dùng 90%: nộp kế hoạch chỉ định Claude bị chặn, không tạo gì
-    seed_claude_quota(srv, 90)
-    ctx.check("điều kiện: trần 80 giữ qua restart",
-              srv.get("/api/delegation/models")[1].get("coordinatorQuotaCeilingPct") == 80)
+    # ---- 3. mức 20, còn lại 15%: nộp kế hoạch chỉ định Claude bị chặn, không tạo gì
+    seed_claude_quota(srv, 85)
+    ctx.check("điều kiện: mức tối thiểu 20 giữ qua restart",
+              srv.get("/api/delegation/models")[1].get("coordinatorQuotaCeilingPct") == 20)
     tasks_before = delegated_task_count(srv)
     st, res = srv.post("/api/delegation/plan", {
         "parentConversationId": pm, "projectPath": srv.project, "goal": "bị chặn", "assumptions": [],
         "verificationSteps": ["x"], "tasks": [T(srv, "T1", fk("ok"))]})
     err = str(res.get("error", ""))
     ctx.check("nộp kế hoạch chỉ định Claude bị từ chối 409, ok=false", st == 409 and res.get("ok") is False, (st, res))
-    ctx.check("lỗi tiếng Việt nêu model, mức đã dùng 90% và trần 80%",
-              "bị chặn" in err and "90% >= trần 80%" in err and WORKER in err, err)
+    ctx.check("lỗi tiếng Việt nêu model, quota còn lại 15% và mức tối thiểu 20%",
+              "bị chặn" in err and "quota 5h còn lại 15% < mức tối thiểu 20%" in err and WORKER in err, err)
     ctx.check("không tạo kế hoạch mới", (srv.plan() or {}).get("planId") == pid1, srv.plan())
     ctx.check("không tạo task nào", delegated_task_count(srv) == tasks_before, (tasks_before, delegated_task_count(srv)))
     # model để trống: server tự chọn model của CLI khác (codex)
@@ -1422,17 +1433,26 @@ def s_ad(ctx):
               ptask(plan_of(srv, pid2), "T1").get("assignedModel") == CODEX_WORKER, ptask(plan_of(srv, pid2), "T1"))
     ctx.check("dọn: reject plan chờ duyệt", reject_plan(srv, pid2)[0] == 200)
 
-    # ---- 4. trần 80, đã dùng 70%: không chặn
-    seed_claude_quota(srv, 70)
+    # ---- 4a. mức 20, còn đúng 20%: không chặn (chỉ chặn khi còn lại thấp hơn mức)
+    seed_claude_quota(srv, 80)
     st, res = srv.post("/api/delegation/plan", {
-        "parentConversationId": pm, "projectPath": srv.project, "goal": "dưới trần", "assumptions": [],
+        "parentConversationId": pm, "projectPath": srv.project, "goal": "đúng mức", "assumptions": [],
         "verificationSteps": ["x"], "tasks": [T(srv, "T1", fk("ok"))]})
-    ctx.check("đã dùng 70% < trần 80%: nộp kế hoạch với Claude được (200)", st == 200 and res.get("ok"), (st, res))
+    ctx.check("còn đúng 20% = mức tối thiểu 20%: không chặn (200)", st == 200 and res.get("ok"), (st, res))
+    pid5 = res.get("planId")
+    ctx.check("dọn: reject plan 5", reject_plan(srv, pid5)[0] == 200)
+
+    # ---- 4b. mức 20, còn lại 72%: không chặn
+    seed_claude_quota(srv, 28)
+    st, res = srv.post("/api/delegation/plan", {
+        "parentConversationId": pm, "projectPath": srv.project, "goal": "còn nhiều quota", "assumptions": [],
+        "verificationSteps": ["x"], "tasks": [T(srv, "T1", fk("ok"))]})
+    ctx.check("còn lại 72% >= mức tối thiểu 20%: nộp kế hoạch với Claude được (200)", st == 200 and res.get("ok"), (st, res))
     pid3 = res.get("planId")
     ctx.check("task gán đúng model Claude", ptask(plan_of(srv, pid3), "T1").get("assignedModel") == WORKER, plan_of(srv, pid3))
     ctx.check("dọn: reject plan 3", reject_plan(srv, pid3)[0] == 200)
 
-    # ---- 5. trần 80, không có dữ liệu quota: không chặn
+    # ---- 5. mức 20, không có dữ liệu quota: không chặn
     seed_claude_quota(srv, None)
     st, res = srv.post("/api/delegation/plan", {
         "parentConversationId": pm, "projectPath": srv.project, "goal": "không có số", "assumptions": [],
@@ -1471,42 +1491,44 @@ def mcp_stdio(srv, calls):
 
 def s_ae(ctx):
     """GET /api/delegation/quota, tool MCP delegate_quota và khối <muop-pm-context> nhắc delegate_quota."""
-    srv = quota_server(ctx, 80)
+    srv = quota_server(ctx, 20)
     pm = srv.pm_conversation
-    seed_claude_quota(srv, 90, weekly_used=40.0)
+    seed_claude_quota(srv, 85, weekly_used=40.0)
     st, q = srv.get(f"/api/delegation/quota?conversationId={pm}")
     ctx.need("GET /api/delegation/quota trả 200, ok", st == 200 and q.get("ok") is True, (st, q))
-    ctx.check("coordinatorModel và ceilingPct đúng", q.get("coordinatorModel") == "claude-cli:fake-pm"
-              and q.get("ceilingPct") == 80, (q.get("coordinatorModel"), q.get("ceilingPct")))
+    ctx.check("coordinatorModel và ceilingPct (mức tối thiểu) đúng", q.get("coordinatorModel") == "claude-cli:fake-pm"
+              and q.get("ceilingPct") == 20, (q.get("coordinatorModel"), q.get("ceilingPct")))
     prov = {p["provider"]: p for p in q.get("providers", [])}
     cl = prov.get("claude-cli", {})
-    ctx.check("provider claude-cli: fiveHour.usedPct=90, weekly.usedPct=40",
-              (cl.get("fiveHour") or {}).get("usedPct") == 90 and (cl.get("weekly") or {}).get("usedPct") == 40, cl)
-    ctx.check("claude-cli: dùng chung quota với điều phối viên và bị trần chặn",
+    ctx.check("provider claude-cli: remainingPct=15, fiveHour.usedPct=85/remainingPct=15, weekly.usedPct=40",
+              (cl.get("fiveHour") or {}).get("usedPct") == 85 and (cl.get("fiveHour") or {}).get("remainingPct") == 15
+              and cl.get("remainingPct") == 15 and (cl.get("weekly") or {}).get("usedPct") == 40, cl)
+    ctx.check("claude-cli: dùng chung quota với điều phối viên và bị chặn vì còn lại < mức tối thiểu",
               cl.get("sharedWithCoordinator") is True and cl.get("blockedByCeiling") is True
-              and "quota 5h đã dùng 90%" in str(cl.get("reason")), cl)
+              and "quota 5h còn lại 15% < mức tối thiểu 20%" in str(cl.get("reason")), cl)
     cx = prov.get("codex", {})
     ctx.check("provider codex: không dùng chung quota, không bị chặn, chưa có số 5h",
               cx.get("sharedWithCoordinator") is False and cx.get("blockedByCeiling") is False
               and cx.get("fiveHour") is None, cx)
     models = {m["model"]: m for m in q.get("models", [])}
     w, c = models.get(WORKER, {}), models.get(CODEX_WORKER, {})
-    ctx.check("models: Claude không khả dụng kèm lý do trần", w.get("available") is False
-              and "quota 5h đã dùng 90%" in str(w.get("reason")) and "trần 80%" in str(w.get("reason")), w)
+    ctx.check("models: Claude không khả dụng kèm lý do quota còn lại", w.get("available") is False
+              and "quota 5h còn lại 15%" in str(w.get("reason")) and "mức tối thiểu 20%" in str(w.get("reason")), w)
     ctx.check("models: Codex khả dụng, không có lý do", c.get("available") is True and not c.get("reason"), c)
-    ctx.check("advice là danh sách có lời khuyên trần và cân bằng tải",
-              any("trần 80%" in a for a in q.get("advice", [])) and any("cổng chặn" in a for a in q.get("advice", [])),
+    ctx.check("advice là danh sách có lời khuyên theo quota còn lại và cân bằng tải",
+              any("còn lại 15% < mức tối thiểu 20%" in a for a in q.get("advice", [])) and any("cổng chặn" in a for a in q.get("advice", [])),
               q.get("advice"))
     ctx.check("không đọc từ CLI: server không gọi CLI claude để lấy quota",
               not [r for r in srv.fake_log_records() if r.get("event") == "turn" and "usage" in (r.get("prompt") or "")])
 
-    # đã dùng 70%: không chặn
-    seed_claude_quota(srv, 70, weekly_used=40.0)
+    # còn lại 72%: không chặn
+    seed_claude_quota(srv, 28, weekly_used=40.0)
     q = srv.get(f"/api/delegation/quota?conversationId={pm}")[1]
     cl = {p["provider"]: p for p in q.get("providers", [])}.get("claude-cli", {})
     w = {m["model"]: m for m in q.get("models", [])}.get(WORKER, {})
-    ctx.check("70% < trần: fiveHour.usedPct=70, không bị chặn, model khả dụng",
-              (cl.get("fiveHour") or {}).get("usedPct") == 70 and cl.get("blockedByCeiling") is False
+    ctx.check("còn 72% >= mức tối thiểu: fiveHour.usedPct=28, remainingPct=72, không bị chặn, model khả dụng",
+              (cl.get("fiveHour") or {}).get("usedPct") == 28 and cl.get("remainingPct") == 72
+              and cl.get("blockedByCeiling") is False
               and w.get("available") is True, (cl, w))
 
     # conversation lạ không làm server lỗi
@@ -1516,7 +1538,7 @@ def s_ae(ctx):
               (st, q2))
 
     # MCP stdio: tools/list có delegate_quota, tools/call trả đúng số seed
-    seed_claude_quota(srv, 90, weekly_used=40.0)
+    seed_claude_quota(srv, 85, weekly_used=40.0)
     rc, out = mcp_stdio(srv, [("delegate_quota", {"parentConversationId": pm})])
     ctx.check("MCP stdio thoát mã 0", rc == 0, rc)
     names = [t["name"] for t in (out.get(2, {}).get("result", {}).get("tools") or [])]
@@ -1530,11 +1552,11 @@ def s_ae(ctx):
         body = json.loads(((call.get("content") or [{}])[0]).get("text", "{}"))
     except ValueError:
         pass
-    ctx.check("tools/call delegate_quota không lỗi và trả usedPct=90 của claude-cli", call.get("isError") is False
+    ctx.check("tools/call delegate_quota không lỗi và trả remainingPct=15 của claude-cli", call.get("isError") is False
               and next((p for p in body.get("providers", []) if p.get("provider") == "claude-cli"), {})
-              .get("fiveHour", {}).get("usedPct") == 90, call)
+              .get("fiveHour", {}).get("remainingPct") == 15, call)
 
-    # khối <muop-pm-context> gửi tới CLI giả nhắc delegate_quota và bảng priority ghi trần
+    # khối <muop-pm-context> gửi tới CLI giả nhắc delegate_quota và bảng priority ghi mức còn lại tối thiểu
     before = len(fake_turns(srv, pm))
     st, res = srv.post("/api/chat/send", {"prompt": "hỏi tiến độ [[FAKE ok]]", "projectPath": srv.project,
                                           "conversationId": pm, "agentName": "", "model": "claude-cli:fake-pm",
@@ -1545,15 +1567,532 @@ def s_ae(ctx):
     full = "\n".join(t.get("prompt_full", "") for t in turns)
     ctx.check("prompt tới CLI có khối <muop-pm-context>", "<muop-pm-context" in full, full[:300])
     ctx.check("khối PM nhắc tool delegate_quota", "delegate_quota" in full)
-    ctx.check("khối PM là bản đầy đủ protocol 5", 'version="5"' in full, re.findall(r'<muop-pm-context[^>]*>', full))
-    ctx.info("bảng priority trong khối PM có dòng trần", "quota 5h đã dùng 90%" in full)
-    ctx.check("bảng priority ghi model bị trần chặn", "quota 5h đã dùng 90% >= trần 80%" in full)
-    ctx._add("KNOWN_GAP", "quotaHint của task_failed rate_limit và lời khuyên khi chạy agy/Codex thật",
-             "quotaHint chỉ có unit test (delegation::tests::rate_limit_failure_has_quota_hint...). Ca h chỉ kiểm "
-             "failureKind, không kiểm trường mới. agy/Codex thật không chạy trong bộ cô lập.")
+    ctx.check("khối PM là bản đầy đủ protocol 7", 'version="7"' in full, re.findall(r'<muop-pm-context[^>]*>', full))
+    ctx.check("khối PM hướng dẫn xử lý quota_ceiling", "quota_ceiling" in full)
+    ctx.info("bảng priority trong khối PM có dòng quota còn lại", "quota 5h còn lại 15%" in full)
+    ctx.check("bảng priority ghi model bị chặn do quota còn lại thấp", "quota 5h còn lại 15% < mức tối thiểu 20%" in full)
+    ctx._add("KNOWN_GAP", "quota và lời khuyên khi chạy agy/Codex thật",
+             "agy/Codex thật không chạy trong bộ cô lập; nhánh agy (bucket theo họ model) và Codex của delegate_quota "
+             "chỉ có unit test trong delegation::quota_guard (quotaHint của rate_limit đã kiểm ở ca h, quota_ceiling ở ca af).")
+
+
+def s_af(ctx):
+    """Task kế hoạch bị chặn bởi mức quota 5h còn lại tối thiểu lúc khởi chạy: failed quota_ceiling, không tạo worker,
+    không tự đổi model, T3 blocked, decision_required; hạ mức + replaces -> plan_closed pass; pha đối chứng mức 0."""
+    srv = quota_server(ctx, 0)
+    pm = srv.pm_conversation
+
+    # Seed ĐẦU ca (mức 0): đã dùng 90% -> còn lại 10% (không restart giữa lúc worker đang chạy).
+    seed_claude_quota(srv, 90, weekly_used=40.0)
+    st, q = srv.get(f"/api/delegation/quota?conversationId={pm}")
+    cl = next((p for p in q.get("providers", []) if p.get("provider") == "claude-cli"), {})
+    ctx.need("điều kiện: quota giả 5h còn lại 10% (đã dùng 90%), mức tối thiểu 0",
+             st == 200 and q.get("ceilingPct") == 0 and (cl.get("fiveHour") or {}).get("remainingPct") == 10, (st, q))
+
+    # ---- Pha 1: T1 chạy sleep, bật mức 20 khi T1 đang running -> T2 bị chặn lúc khởi chạy
+    pid = new_plan(srv, [
+        T(srv, "T1", fk("sleep=5", "ok"), model=WORKER),
+        T(srv, "T2", fk("ok"), deps=["T1"], model=WORKER),
+        T(srv, "T3", fk("ok"), deps=["T2"], model=WORKER),
+    ])
+    ctx.check("điều kiện: T1, T2, T3 đều gán model Claude",
+              all(ptask(plan_of(srv, pid), tid).get("assignedModel") == WORKER for tid in ("T1", "T2", "T3")),
+              plan_of(srv, pid).get("tasks"))
+    ctx.until(lambda: pstatus(srv, pid, "T1") == "running" and n_ev(srv, "task_started", "T1") >= 1
+              and bool(ptask(plan_of(srv, pid), "T1").get("taskId")), 20, "T1 đang running và đã tạo worker")
+    tasks_after_t1 = delegated_task_count(srv)
+    ctx.check("điều kiện: mới có đúng 1 dòng delegated_tasks (T1)", tasks_after_t1 == 1, delegated_task_rows(srv))
+
+    # Bật mức tối thiểu 20 bằng PUT settings (không restart) trong lúc T1 đang chạy
+    set_ceiling(srv, 20)
+    ctx.check("bật mức tối thiểu 20 khi T1 đang chạy (không restart)",
+              srv.get("/api/delegation/models")[1].get("coordinatorQuotaCeilingPct") == 20
+              and n_ev(srv, "task_completed", "T1") == 0,
+              (srv.get("/api/delegation/models")[1].get("coordinatorQuotaCeilingPct"), kinds_counter(srv)))
+
+    # Chờ T1 xong -> T2 dispatch bị chặn quota_ceiling -> T3 blocked -> decision_required
+    ctx.until(lambda: n_ev(srv, "task_completed", "T1") >= 1 and n_ev(srv, "task_failed", "T2") >= 1
+              and n_ev(srv, "decision_required") >= 1, 60, "T1 xong, T2 failed quota_ceiling và có decision_required")
+
+    plan = plan_of(srv, pid)
+    t1, t2, t3 = ptask(plan, "T1"), ptask(plan, "T2"), ptask(plan, "T3")
+    ctx.check("T1 hoàn tất bình thường", t1.get("status") == "completed" and n_ev(srv, "task_failed", "T1") == 0, t1)
+    t2_err = str(t2.get("error") or "")
+    ctx.check("T2 failed với failureKind=quota_ceiling và lỗi tiếng Việt nêu còn lại 10% < mức tối thiểu 20%",
+              t2.get("status") == "failed" and t2.get("failureKind") == "quota_ceiling"
+              and "còn lại 10%" in t2_err and "mức tối thiểu 20%" in t2_err and WORKER in t2_err, t2)
+    ctx.check("T2 không bị tự đổi model (giữ nguyên assignedModel đã gán)",
+              t2.get("assignedModel") == WORKER and n_ev(srv, "task_fallback", "T2") == 0, t2)
+
+    tf_list = evs(srv, "task_failed", "T2")
+    ctx.need("đúng một sự kiện task_failed cho T2", len(tf_list) == 1, tf_list)
+    tf_ev = tf_list[0]
+    tf = tf_ev.get("payload") or {}
+    tf_err = str(tf.get("error") or "")
+    tf_hint = str(tf.get("quotaHint") or "")
+    tf_opts = tf.get("options") or []
+    tf_sugg = tf.get("suggestedModels") or []
+    ctx.check("sự kiện task_failed: failureKind=quota_ceiling, lỗi nêu còn lại 10% và mức tối thiểu 20%",
+              tf.get("failureKind") == "quota_ceiling" and "còn lại 10%" in tf_err and "mức tối thiểu 20%" in tf_err, tf)
+    ctx.check("sự kiện task_failed: có quotaHint nêu còn lại 10% < mức tối thiểu 20% và hướng xử lý",
+              "còn lại 10% < mức tối thiểu 20%" in tf_hint and "delegate_quota" in tf_hint and "pm_add_task" in tf_hint,
+              tf_hint)
+    ctx.check("sự kiện task_failed: options KHÔNG chứa resume và đủ replace/skip/cancel",
+              "resume" not in tf_opts and {"replace", "skip", "cancel"} <= set(tf_opts), tf_opts)
+    ctx.check("sự kiện task_failed: suggestedModels loại hết model claude-cli: và gợi ý CLI khác",
+              all(not m.startswith("claude-cli:") for m in tf_sugg) and CODEX_WORKER in tf_sugg, tf_sugg)
+
+    rows = delegated_task_rows(srv)
+    ctx.check("không tạo worker cho T2: bảng delegated_tasks không có dòng cho T2, taskId/childConversationId rỗng, không task_started",
+              delegated_task_count(srv) == tasks_after_t1
+              and all(not r["title"].startswith("T2 ") for r in rows)
+              and not t2.get("taskId") and not t2.get("childConversationId")
+              and not tf_ev.get("taskId") and n_ev(srv, "task_started", "T2") == 0,
+              (rows, t2, tf_ev.get("taskId")))
+
+    ctx.check("T3 chuyển blocked và có sự kiện task_blocked",
+              t3.get("status") == "blocked" and n_ev(srv, "task_blocked", "T3") >= 1, (t3, kinds_counter(srv)))
+    dr_list = [e for e in evs(srv, "decision_required") if e.get("planId") == pid]
+    dr_pending = (dr_list[-1].get("payload") or {}).get("pending") or [] if dr_list else []
+    ctx.check("có decision_required liệt kê T2 (quota_ceiling) trong pending",
+              len(dr_list) == 1
+              and any(x.get("planTaskId") == "T2" and x.get("failureKind") == "quota_ceiling" for x in dr_pending),
+              dr_list)
+    ctx.check("kế hoạch không unresolved trước hạn",
+              plan.get("status") == "executing" and n_ev(srv, "plan_closed") == 0,
+              (plan.get("status"), kinds_counter(srv)))
+
+    # Khi mức vẫn là 20, cố replaces bằng cùng CLI vẫn bị từ chối 409
+    st_blk, res_blk = add_task(srv, pid, T(srv, "T2x", fk("ok"), model=WORKER), replaces="T2")
+    ctx.check("mức vẫn 20: pm_add_task replaces cùng CLI Claude bị từ chối 409",
+              st_blk == 409 and res_blk.get("ok") is False and "bị chặn" in str(res_blk.get("error")), (st_blk, res_blk))
+
+    # Mô phỏng điều phối viên: hạ mức về 0 rồi thay T2 bằng T2b qua pm_add_task(replaces)
+    set_ceiling(srv, 0)
+    st_rep, res_rep = add_task(srv, pid, T(srv, "T2b", fk("ok"), model=WORKER), replaces="T2")
+    ctx.check("hạ mức về 0 và pm_add_task(replaces=T2) trả 200", st_rep == 200 and res_rep.get("ok"), (st_rep, res_rep))
+    run_to_verify(srv, ctx, pid, timeout=60)
+    plan = plan_of(srv, pid)
+    ctx.check("T2 cũ thành superseded, phụ thuộc T3 chuyển sang T2b",
+              ptask(plan, "T2").get("status") == "superseded"
+              and "T2b" in ptask(plan, "T3").get("dependsOn", [])
+              and "T2" not in ptask(plan, "T3").get("dependsOn", []),
+              (ptask(plan, "T2"), ptask(plan, "T3")))
+    sup = evs(srv, "task_superseded", "T2")
+    ctx.check("có task_superseded cho T2 trỏ sang T2b",
+              len(sup) == 1 and (sup[0].get("payload") or {}).get("replacementPlanTaskId") == "T2b", sup)
+    ctx.check("T2b và T3 đều completed",
+              ptask(plan, "T2b").get("status") == "completed" and ptask(plan, "T3").get("status") == "completed",
+              (ptask(plan, "T2b").get("status"), ptask(plan, "T3").get("status")))
+    ctx.check("PM báo pass đóng kế hoạch 1", pm_report(srv, pid, "pass")[0] == 200)
+    ctx.until(lambda: any(e.get("planId") == pid for e in evs(srv, "plan_closed")), 20, "plan 1 closed")
+    closed1 = [e for e in evs(srv, "plan_closed") if e.get("planId") == pid][-1]
+    ctx.check("plan 1 đóng plan_closed verdict=pass, status=completed",
+              (closed1.get("payload") or {}).get("verdict") == "pass" and plan_of(srv, pid).get("status") == "completed",
+              (closed1, plan_of(srv, pid).get("status")))
+    ctx.until(lambda: not srv.streams().get(pm, {}).get("isRunning"), 30, "PM nhả lượt sau plan 1", fatal=False)
+
+    # ---- Pha 2 (đối chứng): mức 0 từ đầu, quota vẫn còn 10% -> T2 chạy đúng model đã gán (không bị đổi)
+    q2 = srv.get(f"/api/delegation/quota?conversationId={pm}")[1]
+    cl2 = next((p for p in q2.get("providers", []) if p.get("provider") == "claude-cli"), {})
+    ctx.check("đối chứng: quota vẫn còn 10%, mức tối thiểu 0, không bị chặn",
+              q2.get("ceilingPct") == 0 and (cl2.get("fiveHour") or {}).get("remainingPct") == 10
+              and cl2.get("blockedByCeiling") is False, (q2.get("ceilingPct"), cl2))
+    pid2 = new_plan(srv, [
+        T(srv, "T1", fk("ok"), model=WORKER),
+        T(srv, "T2", fk("ok"), deps=["T1"], model=WORKER),
+        T(srv, "T3", fk("ok"), deps=["T2"], model=WORKER),
+    ])
+    run_to_verify(srv, ctx, pid2, timeout=60)
+    plan2 = plan_of(srv, pid2)
+    t2_ctrl = ptask(plan2, "T2")
+    rows2 = {r["taskId"]: r for r in delegated_task_rows(srv)}
+    ctx.check("đối chứng mức 0: T1, T2, T3 đều completed",
+              all(ptask(plan2, tid).get("status") == "completed" for tid in ("T1", "T2", "T3")),
+              [(t["id"], t["status"]) for t in plan2.get("tasks", [])])
+    ctx.check("đối chứng mức 0: T2 chạy bằng đúng model đã gán (không bị đổi), có dòng delegated_tasks thật",
+              t2_ctrl.get("assignedModel") == WORKER and bool(t2_ctrl.get("taskId"))
+              and rows2.get(t2_ctrl.get("taskId"), {}).get("assignedModel") == WORKER,
+              (t2_ctrl, rows2.get(t2_ctrl.get("taskId"))))
+    pid2_errs = [e for e in srv.events() if e.get("planId") == pid2 and e["kind"] in ("task_failed", "task_fallback")]
+    ctx.check("đối chứng mức 0: không có task_failed hay task_fallback", not pid2_errs, pid2_errs)
+    ctx.check("đối chứng mức 0: PM báo pass đóng kế hoạch 2", pm_report(srv, pid2, "pass")[0] == 200)
+    ctx.until(lambda: any(e.get("planId") == pid2 for e in evs(srv, "plan_closed")), 20, "plan 2 closed")
+    closed2 = [e for e in evs(srv, "plan_closed") if e.get("planId") == pid2][-1]
+    ctx.check("đối chứng mức 0: plan_closed verdict=pass",
+              (closed2.get("payload") or {}).get("verdict") == "pass" and plan_of(srv, pid2).get("status") == "completed",
+              (closed2, plan_of(srv, pid2).get("status")))
+    sequential(srv, ctx)
+    ctx.info("phạm vi cô lập",
+             "Ca af dùng CLI claude giả nên pha phục hồi hạ mức về 0 rồi replaces; thay sang worker thật của CLI khác "
+             "(agy/codex) không chạy được trong bộ cô lập (xem KNOWN_GAP ở ad/ae).")
+
+
+def s_ag(ctx):
+    """Vòng tester báo lỗi rồi test lại: tester failed (test_failed, recommendations, fixHint, options có resume),
+    prompt worker tester chứa quy tắc không sửa mã nguồn sản xuất, T-doc blocked, decision_required;
+    PM thêm T-fix rồi T-retest (dependsOn T-fix, replaces T-test) -> T-retest sau T-fix, T-doc sau T-retest,
+    plan_closed pass; pha đối chứng delegate_reply tester cũ chạy lại tới task_completed."""
+    srv = ctx.server()
+    pm = srv.pm_conversation
+    issue = "src/calc.rs:12 expected 4 got 5"
+    rec1 = "Sửa hàm add trong src/calc.rs"
+    rec2 = "Giao coder sửa rồi chạy lại test"
+    checks_ok = "cargo test: 12 passed"
+
+    # ---- Pha 1: T-impl (coder) -> T-test (tester, testfail) -> T-doc (dependsOn T-test)
+    pid = new_plan(srv, [
+        T(srv, "T-impl", fk("files=src/calc.rs", "ok"), role="coder", scopeFiles=["src/calc.rs"]),
+        T(srv, "T-test", fk(f"testfail issue={issue} recommend={rec1}|{rec2}"),
+          deps=["T-impl"], role="tester", scopeFiles=["tests/calc_test.rs"]),
+        T(srv, "T-doc", fk("ok"), deps=["T-test"], role="docs", scopeFiles=["README.md"]),
+    ])
+    ctx.until(lambda: n_ev(srv, "task_completed", "T-impl") >= 1
+              and n_ev(srv, "task_failed", "T-test") >= 1
+              and any(e.get("planId") == pid for e in evs(srv, "decision_required")),
+              90, "T-impl xong, T-test failed test_failed và có decision_required")
+
+    plan = plan_of(srv, pid)
+    t_impl, t_test, t_doc = ptask(plan, "T-impl"), ptask(plan, "T-test"), ptask(plan, "T-doc")
+    ctx.check("T-impl completed và đã ghi file src/calc.rs",
+              t_impl.get("status") == "completed"
+              and os.path.isfile(os.path.join(srv.project, "src", "calc.rs")), t_impl)
+    ctx.check("T-test failed với failureKind=test_failed",
+              t_test.get("status") == "failed" and t_test.get("failureKind") == "test_failed", t_test)
+
+    tf_list = evs(srv, "task_failed", "T-test")
+    ctx.need("đúng một sự kiện task_failed cho T-test", len(tf_list) == 1, tf_list)
+    tf = tf_list[0].get("payload") or {}
+    tf_recs = tf.get("recommendations") or []
+    tf_hint = str(tf.get("fixHint") or "")
+    tf_opts = tf.get("options") or []
+    ctx.check("task_failed: failureKind=test_failed, reportParsed=true, lỗi mang nội dung issue",
+              tf.get("failureKind") == "test_failed" and tf.get("reportParsed") is True
+              and (tf.get("report") or {}).get("status") == "failed"
+              and issue in str(tf.get("error") or ""), tf)
+    ctx.check("task_failed: recommendations khớp đúng nội dung tester báo",
+              tf_recs == [rec1, rec2] and (tf.get("report") or {}).get("recommendations") == [rec1, rec2],
+              (tf_recs, (tf.get("report") or {}).get("recommendations")))
+    ctx.check("task_failed: có fixHint hướng dẫn tạo task sửa và giao lại test",
+              bool(tf_hint) and "pm_add_task" in tf_hint and "replaces" in tf_hint and "delegate_reply" in tf_hint,
+              tf_hint)
+    ctx.check("task_failed: options CÓ resume và đủ replace/skip/cancel",
+              "resume" in tf_opts and {"resume", "replace", "skip", "cancel"} <= set(tf_opts), tf_opts)
+
+    test_turns = fake_turns(srv, t_test.get("childConversationId"))
+    impl_turns = fake_turns(srv, t_impl.get("childConversationId"))
+    test_prompt = "\n".join(r.get("prompt_full") or "" for r in test_turns)
+    impl_prompt = "\n".join(r.get("prompt_full") or "" for r in impl_turns)
+    ctx.check("prompt gửi tới worker T-test chứa quy tắc 'KHÔNG sửa mã nguồn sản xuất' và recommendations",
+              "KHÔNG sửa mã nguồn sản xuất" in test_prompt and "recommendations" in test_prompt, test_prompt[:400])
+    ctx.check("prompt gửi tới worker T-impl (coder) KHÔNG chèn quy tắc tester",
+              bool(impl_prompt) and "KHÔNG sửa mã nguồn sản xuất" not in impl_prompt, impl_prompt[:300])
+
+    ctx.check("T-doc blocked vì phụ thuộc T-test và chưa từng khởi chạy",
+              t_doc.get("status") == "blocked" and n_ev(srv, "task_blocked", "T-doc") >= 1
+              and n_ev(srv, "task_started", "T-doc") == 0, (t_doc, kinds_counter(srv)))
+    dr_list = [e for e in evs(srv, "decision_required") if e.get("planId") == pid]
+    dr_pending = (dr_list[-1].get("payload") or {}).get("pending") or [] if dr_list else []
+    ctx.check("có decision_required liệt kê T-test (test_failed) trong pending",
+              len(dr_list) == 1
+              and any(x.get("planTaskId") == "T-test" and x.get("failureKind") == "test_failed" for x in dr_pending),
+              dr_list)
+
+    # Mô phỏng PM: tạo T-fix (coder, sleep để T-retest phải chờ phụ thuộc) rồi T-retest (tester, dependsOn T-fix, replaces T-test)
+    st_fix, res_fix = add_task(srv, pid, T(srv, "T-fix", fk("sleep=1.5", "files=src/calc.rs", "ok"),
+                                           role="coder", scopeFiles=["src/calc.rs"]))
+    ctx.check("pm_add_task T-fix (coder) trả 200", st_fix == 200 and res_fix.get("ok"), (st_fix, res_fix))
+    st_ret, res_ret = add_task(srv, pid, T(srv, "T-retest", fk(f"testok checks={checks_ok}"),
+                                           deps=["T-fix"], role="tester", scopeFiles=["tests/calc_test.rs"]),
+                               replaces="T-test")
+    ctx.check("pm_add_task T-retest (tester, dependsOn T-fix, replaces T-test) trả 200",
+              st_ret == 200 and res_ret.get("ok"), (st_ret, res_ret))
+
+    run_to_verify(srv, ctx, pid, timeout=90)
+    plan = plan_of(srv, pid)
+    t_fix, t_retest = ptask(plan, "T-fix"), ptask(plan, "T-retest")
+    ctx.check("T-test chuyển superseded, task_superseded trỏ sang T-retest",
+              ptask(plan, "T-test").get("status") == "superseded"
+              and len(evs(srv, "task_superseded", "T-test")) == 1
+              and (evs(srv, "task_superseded", "T-test")[0].get("payload") or {}).get("replacementPlanTaskId") == "T-retest",
+              (ptask(plan, "T-test"), evs(srv, "task_superseded", "T-test")))
+    ctx.check("T-doc chuyển dependsOn sang T-retest (không còn T-test)",
+              "T-retest" in ptask(plan, "T-doc").get("dependsOn", [])
+              and "T-test" not in ptask(plan, "T-doc").get("dependsOn", []),
+              ptask(plan, "T-doc").get("dependsOn"))
+    ctx.check("T-fix, T-retest và T-doc đều completed",
+              t_fix.get("status") == "completed" and t_retest.get("status") == "completed"
+              and ptask(plan, "T-doc").get("status") == "completed",
+              [(t["id"], t["status"]) for t in plan.get("tasks", [])])
+
+    retest_prompt = "\n".join(r.get("prompt_full") or "" for r in fake_turns(srv, t_retest.get("childConversationId")))
+    ctx.check("prompt gửi tới worker T-retest cũng chứa quy tắc 'KHÔNG sửa mã nguồn sản xuất'",
+              "KHÔNG sửa mã nguồn sản xuất" in retest_prompt, retest_prompt[:300])
+    retest_done_evs = evs(srv, "task_completed", "T-retest")
+    retest_rep = ((retest_done_evs[0].get("payload") or {}).get("report") or {}) if retest_done_evs else {}
+    ctx.check("T-retest báo done kèm checks trong task_completed",
+              len(retest_done_evs) == 1 and retest_rep.get("status") == "done"
+              and checks_ok in (retest_rep.get("checks") or []), retest_rep)
+
+    fix_done_ev = evs(srv, "task_completed", "T-fix")[0]
+    retest_start_ev = evs(srv, "task_started", "T-retest")[0]
+    retest_done_ev = retest_done_evs[0]
+    doc_start_ev = evs(srv, "task_started", "T-doc")[0]
+    ctx.check("T-retest chỉ bắt đầu SAU khi T-fix completed (theo seq và thời điểm sự kiện)",
+              fix_done_ev["seq"] < retest_start_ev["seq"]
+              and parse_ts(fix_done_ev["createdAt"]) <= parse_ts(retest_start_ev["createdAt"]),
+              (fix_done_ev["seq"], fix_done_ev["createdAt"], retest_start_ev["seq"], retest_start_ev["createdAt"]))
+    ctx.check("T-doc chỉ bắt đầu SAU khi T-retest completed (theo seq và thời điểm sự kiện)",
+              retest_done_ev["seq"] < doc_start_ev["seq"]
+              and parse_ts(retest_done_ev["createdAt"]) <= parse_ts(doc_start_ev["createdAt"]),
+              (retest_done_ev["seq"], retest_done_ev["createdAt"], doc_start_ev["seq"], doc_start_ev["createdAt"]))
+
+    iv_fix = worker_intervals(srv, {t_fix.get("childConversationId")})
+    iv_retest = worker_intervals(srv, {t_retest.get("childConversationId")})
+    iv_doc = worker_intervals(srv, {ptask(plan, "T-doc").get("childConversationId")})
+    ctx.check("khoảng chạy thật trong fake_claude: T-retest sau T-fix, T-doc sau T-retest",
+              len(iv_fix) == len(iv_retest) == len(iv_doc) == 1
+              and iv_fix[0]["end"] is not None and iv_retest[0]["end"] is not None
+              and iv_retest[0]["start"] >= iv_fix[0]["end"]
+              and iv_doc[0]["start"] >= iv_retest[0]["end"],
+              (iv_fix, iv_retest, iv_doc))
+
+    st_rep, res_rep = pm_report(srv, pid, "pass", "đã sửa và kiểm tra lại đạt")
+    ctx.check("PM báo pass đóng kế hoạch 1", st_rep == 200 and res_rep.get("ok"), (st_rep, res_rep))
+    ctx.until(lambda: any(e.get("planId") == pid for e in evs(srv, "plan_closed")), 20, "plan 1 closed")
+    closed1 = [e for e in evs(srv, "plan_closed") if e.get("planId") == pid][-1]
+    ctx.check("kế hoạch 1 đóng plan_closed verdict=pass, status=completed",
+              (closed1.get("payload") or {}).get("verdict") == "pass" and plan_of(srv, pid).get("status") == "completed",
+              (closed1, plan_of(srv, pid).get("status")))
+    ctx.until(lambda: not srv.streams().get(pm, {}).get("isRunning"), 30, "PM nhả lượt sau plan 1", fatal=False)
+    pm_prompts = [r.get("prompt_full") or "" for r in fake_turns(srv, pm)]
+    ctx.check("khối <muop-pm-context> gửi tới PM hướng dẫn xử lý test_failed",
+              any("<muop-pm-context" in p and "test_failed" in p and "recommendations" in p for p in pm_prompts),
+              [p[:200] for p in pm_prompts])
+
+    # ---- Pha 2 (đối chứng): delegate_reply chạy lại chính tester cũ với [[FAKE testok]] -> task_completed
+    pid2 = new_plan(srv, [
+        T(srv, "T-test2", fk(f"testfail issue={issue} recommend={rec1}"),
+          role="tester", scopeFiles=["tests/calc_test.rs"]),
+        T(srv, "T-doc2", fk("ok"), deps=["T-test2"], role="docs"),
+    ])
+    ctx.until(lambda: n_ev(srv, "task_failed", "T-test2") >= 1
+              and any(e.get("planId") == pid2 for e in evs(srv, "decision_required")),
+              90, "pha đối chứng: T-test2 failed test_failed và decision_required")
+    t_test2 = ptask(plan_of(srv, pid2), "T-test2")
+    tf2 = evs(srv, "task_failed", "T-test2")[0].get("payload") or {}
+    ctx.check("đối chứng delegate_reply: T-test2 failed test_failed, có recommendations/fixHint và options có resume",
+              t_test2.get("status") == "failed" and t_test2.get("failureKind") == "test_failed"
+              and tf2.get("recommendations") == [rec1] and bool(tf2.get("fixHint"))
+              and "resume" in (tf2.get("options") or [])
+              and pstatus(srv, pid2, "T-doc2") == "blocked", (t_test2, tf2))
+
+    st_r, res_r = reply(srv, t_test2["taskId"], fk(f"testok checks={checks_ok}"))
+    ctx.check("đối chứng delegate_reply: gọi lại tester cũ với [[FAKE testok]] trả 200",
+              st_r == 200 and res_r.get("ok"), (st_r, res_r))
+    run_to_verify(srv, ctx, pid2, timeout=60)
+    ts2 = evs(srv, "task_started", "T-test2")
+    tc2 = evs(srv, "task_completed", "T-test2")
+    tc2_rep = ((tc2[0].get("payload") or {}).get("report") or {}) if tc2 else {}
+    ctx.check("đối chứng delegate_reply: T-test2 có task_started lần hai (retriesUsed=1) và task_completed status=done kèm checks",
+              len(ts2) == 2 and (ts2[-1].get("payload") or {}).get("retriesUsed") == 1
+              and len(tc2) == 1 and tc2_rep.get("status") == "done" and checks_ok in (tc2_rep.get("checks") or []),
+              (ts2, tc2_rep))
+    ctx.check("đối chứng delegate_reply: T-test2 và T-doc2 đều completed",
+              pstatus(srv, pid2, "T-test2") == "completed" and pstatus(srv, pid2, "T-doc2") == "completed",
+              (pstatus(srv, pid2, "T-test2"), pstatus(srv, pid2, "T-doc2")))
+    ctx.check("đối chứng delegate_reply: PM pass đóng kế hoạch 2", pm_report(srv, pid2, "pass")[0] == 200)
+    ctx.until(lambda: any(e.get("planId") == pid2 for e in evs(srv, "plan_closed")), 20, "plan 2 closed")
+    closed2 = [e for e in evs(srv, "plan_closed") if e.get("planId") == pid2][-1]
+    ctx.check("đối chứng delegate_reply: plan_closed verdict=pass",
+              (closed2.get("payload") or {}).get("verdict") == "pass" and plan_of(srv, pid2).get("status") == "completed",
+              (closed2, plan_of(srv, pid2).get("status")))
+    sequential(srv, ctx)
+    ctx._add("KNOWN_GAP", "vòng tester với agy/Codex/model thật và giao diện Flutter",
+             "Bộ cô lập dùng CLI claude giả và kịch bản mô phỏng PM gọi REST (pm_add_task/delegate_reply); "
+             "không kiểm chứng được agy/Codex thật, việc model tester thật tuân thủ quy tắc không sửa mã sản xuất và "
+             "điền recommendations chất lượng, việc model PM thật tự tạo task sửa rồi test lại, hay hiển thị "
+             "recommendations/fixHint trên giao diện Flutter.")
 
 
 # ================================================================ danh sách
+
+# ================================================================ NHÓM 5c: sửa kế hoạch đang chờ duyệt
+
+
+def edit_file(srv):
+    return os.path.join(srv.home, ".fake_claude", "plan_edit.json")
+
+
+def plan_view(plan):
+    """Ảnh chụp các trường người dùng/điều phối viên có thể đổi: dùng để so sánh trước/sau lệnh bị từ chối."""
+    return json.dumps({k: plan.get(k) for k in ("status", "goal", "assumptions", "verificationSteps", "revision",
+                                                "revisionRequested")}
+                      | {"tasks": [{k: t.get(k) for k in ("id", "title", "prompt", "dependsOn", "status", "assignedModel",
+                                                          "requestedModel", "userNote", "noteStatus", "coordinatorReply")}
+                                   for t in plan.get("tasks", [])]}, sort_keys=True, ensure_ascii=False)
+
+
+def worker_turn_count(srv):
+    pm = srv.pm_conversation
+    return len([r for r in fake_turns(srv) if r.get("sid") != pm])
+
+
+def s_ah(ctx):
+    """Sửa kế hoạch chờ duyệt: ghi chú theo bước + yêu cầu sửa -> điều phối viên giả được đánh thức và sửa tại chỗ
+    (sửa/thêm/xóa task + replies); plan giữ pending_approval, revision tăng, không plan mới, không task chạy trước khi duyệt;
+    các nhánh lỗi không đổi dữ liệu; duyệt xong chạy các task đã sửa đến plan_closed pass."""
+    srv = quota_server(ctx, 0, pm_flag="editplan", pm_env={"MUOP_PM_WAKE_DEBOUNCE_MS": "300"})
+    pm = srv.pm_conversation
+    os.makedirs(os.path.dirname(edit_file(srv)), exist_ok=True)
+    note_url, rev_url, edit_url = ("/api/delegation/plan/task-note", "/api/delegation/plan/request-revision",
+                                   "/api/delegation/plan/edit")
+
+    # ---- 1. nộp plan 3 task, giữ pending_approval
+    pid = new_plan(srv, [T(srv, "T1", fk("ok")), T(srv, "T2", fk("ok"), deps=["T1"]),
+                         T(srv, "T4", fk("ok"), deps=["T1"])], approve=False)
+    plan = plan_of(srv, pid)
+    ctx.check("điều kiện: plan pending_approval, revision 0, 3 task, chưa ghi chú",
+              plan.get("status") == "pending_approval" and plan.get("revision") == 0
+              and [t["id"] for t in plan["tasks"]] == ["T1", "T2", "T4"]
+              and all(not t.get("userNote") and not t.get("noteStatus") for t in plan["tasks"]), plan)
+    workers_before = worker_turn_count(srv)
+
+    # ---- 2. ghi chú và yêu cầu sửa
+    st, res = srv.post(rev_url, {"planId": pid})
+    ctx.check("request-revision không có ghi chú và không có generalNote: 400, ok=false, không có sự kiện",
+              st == 400 and res.get("ok") is False and "ghi chú" in str(res.get("error")) and n_ev(srv, "plan_revision_requested") == 0,
+              (st, res))
+    st, res = srv.post(note_url, {"planId": pid, "planTaskId": "T9", "note": "x"})
+    ctx.check("task-note cho task không có: 404", st == 404 and res.get("ok") is False, (st, res))
+    NOTE = "Thêm bước kiểm tra lại đầu ra"
+    st, res = srv.post(note_url, {"planId": pid, "planTaskId": "T2", "note": NOTE})
+    t2 = ptask(res.get("plan") or {}, "T2")
+    ctx.check("task-note T2: 200, userNote lưu đúng, noteStatus=open, chưa có sự kiện",
+              st == 200 and t2.get("userNote") == NOTE and t2.get("noteStatus") == "open"
+              and n_ev(srv, "plan_revision_requested") == 0, (st, t2))
+    ctx.check("ghi chú được lưu bền (GET plan)", ptask(plan_of(srv, pid), "T2").get("userNote") == NOTE)
+
+    GENERAL = "Nhớ kiểm tra lại toàn bộ"
+    body = {"planId": pid, "tasks": [
+        {"id": "T2", "title": "T2 đã sửa", "prompt": fk("ok"), "dependsOn": ["T1"]},
+        {"id": "T3", "title": "T3 mới", "prompt": fk("ok"), "dependsOn": ["T2"]}],
+        "removeTaskIds": ["T4"], "goal": "Mục tiêu đã sửa",
+        "replies": [{"planTaskId": "T2", "reply": "Đã thêm T3 kiểm tra lại đầu ra của T2"}]}
+    with open(edit_file(srv), "w", encoding="utf-8") as f:
+        json.dump(body, f)
+    st, res = srv.post(rev_url, {"planId": pid, "generalNote": GENERAL})
+    ctx.check("request-revision: 200 và revisionRequested=true", st == 200 and (res.get("plan") or {}).get("revisionRequested") is True,
+              (st, res))
+    req_ev = evs(srv, "plan_revision_requested")
+    ctx.check("đúng một sự kiện plan_revision_requested", len(req_ev) == 1, kinds_counter(srv))
+    pl = (req_ev[0].get("payload") if req_ev else {}) or {}
+    ctx.check("payload mang đúng ghi chú của T2, ghi chú chung và revision hiện tại",
+              pl.get("generalNote") == GENERAL and pl.get("revision") == 0
+              and [(n.get("planTaskId"), n.get("note")) for n in pl.get("notes", [])] == [("T2", NOTE)], pl)
+
+    # ---- 3. điều phối viên giả được đánh thức và sửa
+    rec = ctx.until(lambda: next((r for r in wake_envelopes(srv) if "plan_revision_requested" in r["kinds"]), None),
+                    30, "điều phối viên giả nhận phong bì plan_revision_requested")
+    ctx.check("phong bì đánh thức mang plan_revision_requested", "plan_revision_requested" in rec["kinds"], rec)
+    edit = ctx.until(lambda: next((r for r in wake_envelopes(srv) if r.get("edit")), None), 30,
+                     "điều phối viên giả gọi edit")["edit"]
+    wake_prompts = [r.get("prompt_full") or "" for r in fake_turns(srv, pm) if r.get("envelope")]
+    ctx.check("lượt đánh thức tới CLI mang khối <muop-pm-context> nhắc tool pm_edit_plan và sự kiện plan_revision_requested",
+              any("<muop-pm-context" in p and "pm_edit_plan" in p and "plan_revision_requested" in p for p in wake_prompts),
+              [p[:200] for p in wake_prompts])
+    ctx.check("điều phối viên giả nhận đúng ghi chú và ghi chú chung (từ phong bì)",
+              edit.get("generalNote") == GENERAL and (edit.get("requestedNotes") or [{}])[0].get("note") == NOTE, edit)
+    ctx.check("edit trả 200, ok, revision=1", edit.get("status") == 200 and edit.get("ok") is True and edit.get("revision") == 1, edit)
+    ctx.until(lambda: n_ev(srv, "plan_revised") == 1, 15, "có sự kiện plan_revised")
+    ctx.until(lambda: not srv.streams().get(pm, {}).get("isRunning"), 30, "PM nhả lượt", fatal=False)
+
+    plan = plan_of(srv, pid)
+    t = {x["id"]: x for x in plan["tasks"]}
+    ctx.check("plan vẫn pending_approval, revision=1, revisionRequested=false",
+              plan.get("status") == "pending_approval" and plan.get("revision") == 1
+              and plan.get("revisionRequested") is False, plan_view(plan))
+    ctx.check("mục tiêu được sửa; task: T2 sửa, T3 thêm, T4 xóa",
+              plan.get("goal") == "Mục tiêu đã sửa" and sorted(t) == ["T1", "T2", "T3"]
+              and t["T2"]["title"] == "T2 đã sửa" and t["T3"]["dependsOn"] == ["T2"], plan_view(plan))
+    ctx.check("ghi chú T2: noteStatus=addressed, coordinatorReply đúng, userNote giữ nguyên",
+              t["T2"].get("noteStatus") == "addressed" and "Đã thêm T3" in t["T2"].get("coordinatorReply", "")
+              and t["T2"].get("userNote") == NOTE, t["T2"])
+    ctx.check("không tạo plan mới (plan hiện tại vẫn là plan cũ)", (srv.plan() or {}).get("planId") == pid, srv.plan())
+    ctx.check("không task nào chạy trước khi duyệt: trạng thái planned/queued, không lượt worker, không task_started",
+              all(x["status"] in ("planned", "queued") for x in plan["tasks"])
+              and worker_turn_count(srv) == workers_before and n_ev(srv, "task_started") == 0,
+              (workers_before, worker_turn_count(srv), kinds_counter(srv)))
+    revised = (evs(srv, "plan_revised")[0].get("payload") or {}) if evs(srv, "plan_revised") else {}
+    ctx.check("plan_revised ghi revision=1 và danh sách thay đổi (goal, task:T2, task+:T3, task-:T4, reply:T2)",
+              revised.get("revision") == 1 and {"goal", "task:T2", "task+:T3", "task-:T4", "reply:T2"} <= set(revised.get("changed", [])),
+              revised)
+    ctx.check("điều phối viên không bị khóa chat khi plan chờ duyệt (lock rỗng)", lock_of(srv) is None, lock_of(srv))
+
+    # ---- 4. nhánh lỗi: dữ liệu không đổi
+    def rejected(label, body, codes, expect=""):
+        before, ev_before = plan_view(plan_of(srv, pid)), len(srv.events())
+        st, res = srv.post(edit_url, body)
+        after = plan_view(plan_of(srv, pid))
+        ctx.check(f"{label}: bị từ chối ({'/'.join(map(str, codes))}), ok=false"
+                  + (f", lỗi nêu '{expect}'" if expect else ""),
+                  st in codes and res.get("ok") is False and expect in str(res.get("error")), (st, res))
+        ctx.check(f"{label}: GET plan trước/sau giống hệt, không thêm sự kiện",
+                  before == after and len(srv.events()) == ev_before, (before, after))
+
+    rejected("edit tạo vòng dependsOn", {"planId": pid, "tasks": [{"id": "T1", "dependsOn": ["T3"]}]}, (400, 409))
+    rejected("edit không có thay đổi nào", {"planId": pid}, (400,))
+    rejected("edit xóa task không có", {"planId": pid, "removeTaskIds": ["T9"]}, (404,))
+    rejected("edit xóa task còn có task khác phụ thuộc", {"planId": pid, "removeTaskIds": ["T2"]}, (400,), "T2")
+    rejected("edit trả lời cho task không có", {"planId": pid, "replies": [{"planTaskId": "T9", "reply": "x"}]}, (404,))
+    rejected("edit thêm task thiếu prompt", {"planId": pid, "tasks": [{"id": "T7", "title": "x"}]}, (400, 409))
+    st, res = srv.post(rev_url, {"planId": pid})
+    ctx.check("request-revision khi ghi chú đã addressed và không có generalNote: 400, plan không đổi",
+              st == 400 and res.get("ok") is False and plan_of(srv, pid).get("revision") == 1
+              and plan_of(srv, pid).get("revisionRequested") is False, (st, res))
+
+    # model bị chặn bởi mức quota 5h còn lại tối thiểu (ngưỡng còn lại)
+    set_ceiling(srv, 20)
+    seed_claude_quota(srv, 85)  # còn lại 15% < 20% (khởi động lại server; plan nằm trong DB)
+    ctx.until(lambda: plan_of(srv, pid).get("status") == "pending_approval", 20, "plan còn nguyên sau restart")
+    rejected("edit chỉ định model Claude khi quota còn 15% < mức tối thiểu 20%",
+             {"planId": pid, "tasks": [{"id": "T3", "model": WORKER}]}, (409,), "quota 5h còn lại 15% < mức tối thiểu 20%")
+    rejected("edit THÊM task chỉ định model Claude bị chặn",
+             {"planId": pid, "tasks": [{"id": "T8", "title": "t8", "prompt": fk("ok"), "model": WORKER}]}, (409,), "bị chặn")
+    set_ceiling(srv, 0)  # tắt mức tối thiểu để các task đã sửa chạy được
+    ctx.check("điều kiện: mức tối thiểu 0 đã tắt", srv.get("/api/delegation/models")[1].get("coordinatorQuotaCeilingPct") == 0)
+    ctx.check("không worker nào chạy trong các bước lỗi", worker_turn_count(srv) == workers_before, worker_turn_count(srv))
+
+    # ---- 5. duyệt, chạy các task đã sửa, plan_closed pass
+    srv.approve(pid)
+    ctx.until(lambda: plan_of(srv, pid).get("status") in ("executing", "verifying"), 15, "plan chạy sau khi duyệt")
+    st, res = srv.post(edit_url, {"planId": pid, "goal": "sau khi duyệt"})
+    ctx.check("edit sau khi duyệt: 409, ok=false, lỗi nêu trạng thái hiện tại",
+              st == 409 and res.get("ok") is False and "chờ duyệt" in str(res.get("error")), (st, res))
+    ctx.check("edit sau khi duyệt không đổi mục tiêu và revision", plan_of(srv, pid).get("goal") == "Mục tiêu đã sửa"
+              and plan_of(srv, pid).get("revision") == 1, plan_of(srv, pid))
+    st, res = srv.post(note_url, {"planId": pid, "planTaskId": "T1", "note": "muộn"})
+    ctx.check("task-note sau khi duyệt: 409", st == 409 and res.get("ok") is False, (st, res))
+    run_to_verify(srv, ctx, pid, timeout=90)
+    ctx.check("T1, T2, T3 completed; T4 không từng chạy",
+              all(n_ev(srv, "task_completed", x) == 1 for x in ("T1", "T2", "T3")) and n_ev(srv, "task_started", "T4") == 0
+              and n_ev(srv, "task_completed", "T4") == 0, kinds_counter(srv))
+    ctx.check("T3 (task thêm khi sửa) completed và bắt đầu sau khi T2 completed",
+              ptask(plan_of(srv, pid), "T3").get("status") == "completed"
+              and evs(srv, "task_completed", "T2")[0]["seq"] < evs(srv, "task_started", "T3")[0]["seq"],
+              kinds_counter(srv))
+    ctx.check("PM pass", pm_report(srv, pid, "pass")[0] == 200)
+    ctx.until(lambda: plan_of(srv, pid).get("status") == "completed", 20, "plan completed")
+    closed = evs(srv, "plan_closed")
+    ctx.check("plan_closed verdict=pass", bool(closed) and (closed[-1].get("payload") or {}).get("verdict") == "pass", closed)
+    ctx.check("chỉ có một plan_revised và một plan_revision_requested trong cả vòng đời",
+              n_ev(srv, "plan_revised") == 1 and n_ev(srv, "plan_revision_requested") == 1, kinds_counter(srv))
+    sequential(srv, ctx)
+    ctx._add("KNOWN_GAP", "model thật gọi pm_edit_plan đúng và trả lời từng ghi chú; giao diện ghi chú/yêu cầu sửa",
+             "Điều phối viên là CLI giả: fake_claude.py gọi POST /api/delegation/plan/edit với body kịch bản ghi sẵn "
+             "(tương đương tool MCP pm_edit_plan). Chất lượng sửa của model thật, tool MCP pm_edit_plan qua stdio và "
+             "giao diện Flutter (ghi chú theo bước, nút yêu cầu sửa) không nằm trong ca này.")
+
 
 SCENARIOS = [
     # (chữ, nhóm, tên, tiêu đề, timeout giây, hàm)
@@ -1586,6 +2125,9 @@ SCENARIOS = [
     ("aa", 5, "chat_lock", "khóa chat khi plan chạy; pm-event vẫn giao; xong thì gửi được", 240, s_aa),
     ("ab", 5, "coordinator_switch", "đổi điều phối viên khi PM cũ đang chạy: chuyển giao + nhật ký", 240, s_ab),
     ("ac", 5, "coordinator_errors", "đổi điều phối viên: 409 không plan/đã đóng, 400 model sai", 240, s_ac),
-    ("ad", 5, "quota_ceiling", "trần quota 5h: 0 tắt; 80 chặn khi đã dùng 90; 70 hoặc không có dữ liệu thì không chặn", 300, s_ad),
+    ("ad", 5, "quota_ceiling", "quota 5h còn lại tối thiểu: 0 tắt; mức 20 chặn khi còn 15%; còn 20%/72% hoặc không có dữ liệu thì không chặn", 300, s_ad),
     ("ae", 5, "quota_tool", "GET /api/delegation/quota, MCP delegate_quota, khối PM nhắc delegate_quota", 240, s_ae),
+    ("af", 5, "quota_ceiling_dispatch", "task kế hoạch bị chặn quota lúc khởi chạy: failed quota_ceiling, không worker, không tự đổi model; replaces -> pass; đối chứng mức 0", 300, s_af),
+    ("ag", 5, "tester_failure_loop", "tester báo lỗi kèm khuyến nghị -> T-fix + T-retest (replaces) -> pass; đối chứng delegate_reply", 300, s_ag),
+    ("ah", 5, "plan_edit_pending", "sửa plan chờ duyệt: ghi chú + yêu cầu sửa, điều phối viên giả sửa; lỗi không đổi dữ liệu; duyệt chạy đến pass", 300, s_ah),
 ]

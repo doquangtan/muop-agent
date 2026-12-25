@@ -64,3 +64,4 @@ proxy/client_secret_*.json
 proxy/*.key
 proxy/*.pem
 proxy/*.jsonl
+/key

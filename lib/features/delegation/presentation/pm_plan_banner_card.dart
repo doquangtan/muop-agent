@@ -265,6 +265,48 @@ class _PmPlanBannerCardState extends State<PmPlanBannerCard> {
     }
   }
 
+  void _onNotePlan(PmPlan plan) {
+    if (!mounted) return;
+    setState(() {
+      _plan = plan;
+      _error = '';
+    });
+    widget.onChanged?.call();
+  }
+
+  Future<void> _requestRevision() async {
+    final plan = _plan;
+    if (_busy || plan == null || plan.revisionRequested) return;
+    setState(() {
+      _busy = true;
+      _busyLabel = 'Đang gửi…';
+      _error = '';
+    });
+    final res = await widget.repository.requestRevision(
+      widget.serverAddress,
+      planId: plan.planId,
+    );
+    if (!mounted) return;
+    final fresh = await widget.repository.fetchLatestPlan(
+      widget.serverAddress,
+      planId: plan.planId,
+    );
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _busyLabel = '';
+      if (fresh != null) {
+        _plan = fresh;
+      } else if (res.plan != null) {
+        _plan = res.plan;
+      }
+      if (res.error != null) _error = res.error!;
+    });
+    if (fresh != null || res.plan != null) {
+      widget.onChanged?.call();
+    }
+  }
+
   void _openMap() {
     final plan = _plan;
     if (plan == null) return;
@@ -336,20 +378,15 @@ class _PmPlanBannerCardState extends State<PmPlanBannerCard> {
     // Xong thì chip ở lượt đã lập kế hoạch thay thế (xem canvas/pm_plans.dart).
     final show = plan != null && plan.isActive;
 
-    return AnimatedSize(
-      duration: dur,
-      curve: Curves.easeOutCubic,
-      alignment: Alignment.topCenter,
-      child: AnimatedSwitcher(
-        duration: dur,
-        child: !show
-            ? const SizedBox.shrink(key: ValueKey('pm-plan-empty'))
-            : Padding(
-                key: ValueKey('pm-plan-${plan.planId}'),
-                padding: const EdgeInsets.only(bottom: 6),
-                child: _buildCard(context, plan, dur),
-              ),
-      ),
+    return pmAnimatedSwap(
+      context,
+      !show
+          ? const SizedBox.shrink(key: ValueKey('pm-plan-empty'))
+          : Padding(
+              key: ValueKey('pm-plan-${plan.planId}'),
+              padding: const EdgeInsets.only(bottom: 6),
+              child: _buildCard(context, plan, dur),
+            ),
     );
   }
 
@@ -500,6 +537,13 @@ class _PmPlanBannerCardState extends State<PmPlanBannerCard> {
                   ),
               ],
             ),
+            PmStepNotesSection(
+              serverAddress: widget.serverAddress,
+              plan: plan,
+              repository: widget.repository,
+              enabled: !_busy,
+              onPlan: _onNotePlan,
+            ),
             if (_error.isNotEmpty) ...[
               const SizedBox(height: 6),
               Text(
@@ -507,52 +551,78 @@ class _PmPlanBannerCardState extends State<PmPlanBannerCard> {
                 style: textTheme.bodySmall?.copyWith(color: scheme.error),
               ),
             ],
-            AnimatedSize(
-              duration: animDur,
-              curve: Curves.easeOutCubic,
-              alignment: Alignment.topCenter,
-              child: AnimatedSwitcher(
-                duration: animDur,
-                child: (plan.isPendingApproval || _busy)
-                    ? Padding(
-                        key: ValueKey(
-                          'pm-plan-actions-${_busy ? 'busy' : 'idle'}',
-                        ),
-                        padding: const EdgeInsets.only(top: 8),
-                        child: Row(
-                          children: [
-                            if (_busy) ...[
-                              const SizedBox(
-                                width: 14,
-                                height: 14,
-                                child: ThrottledSpinner(strokeWidth: 2),
-                              ),
-                              const SizedBox(width: 8),
-                              Text(_busyLabel, style: textTheme.bodySmall),
-                            ] else ...[
-                              FilledButton.icon(
-                                key: const Key('pm-plan-approve-btn'),
-                                onPressed: _approve,
-                                icon: const Icon(
-                                  Icons.play_arrow_rounded,
-                                  size: 17,
-                                ),
-                                label: const Text('Duyệt & Chạy'),
-                              ),
-                              const SizedBox(width: 8),
-                              OutlinedButton(
-                                key: const Key('pm-plan-reject-btn'),
-                                onPressed: _reject,
-                                child: const Text('Từ chối'),
-                              ),
-                            ],
-                          ],
-                        ),
-                      )
-                    : const SizedBox.shrink(
-                        key: ValueKey('pm-plan-actions-none'),
+            pmAnimatedSwap(
+              context,
+              (plan.isPendingApproval || _busy)
+                  ? Padding(
+                      key: ValueKey(
+                        'pm-plan-actions-${_busy ? 'busy' : 'idle'}',
                       ),
-              ),
+                      padding: const EdgeInsets.only(top: 8),
+                      child: _busy
+                          ? Row(
+                              children: [
+                                const SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: ThrottledSpinner(strokeWidth: 2),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    _busyLabel,
+                                    style: textTheme.bodySmall,
+                                  ),
+                                ),
+                              ],
+                            )
+                          : Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                PmRevisionInfo(plan: plan),
+                                const SizedBox(height: 4),
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 6,
+                                  children: [
+                                    FilledButton.icon(
+                                      key: const Key('pm-plan-approve-btn'),
+                                      onPressed: _approve,
+                                      icon: const Icon(
+                                        Icons.play_arrow_rounded,
+                                        size: 17,
+                                      ),
+                                      label: const Text('Duyệt & Chạy'),
+                                    ),
+                                    OutlinedButton(
+                                      key: const Key('pm-plan-reject-btn'),
+                                      onPressed: _reject,
+                                      child: const Text('Từ chối'),
+                                    ),
+                                    if (plan.openNotes.isNotEmpty &&
+                                        !plan.revisionRequested)
+                                      OutlinedButton.icon(
+                                        key: const Key(
+                                          'pm-plan-send-notes-btn',
+                                        ),
+                                        onPressed: _requestRevision,
+                                        icon: const Icon(
+                                          Icons.rate_review_outlined,
+                                          size: 16,
+                                        ),
+                                        label: const Text(
+                                          'Gửi ghi chú cho điều phối viên',
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                    )
+                  : const SizedBox.shrink(
+                      key: ValueKey('pm-plan-actions-none'),
+                    ),
             ),
           ],
         ),

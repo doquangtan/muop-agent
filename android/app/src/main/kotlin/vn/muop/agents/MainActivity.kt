@@ -1,5 +1,6 @@
 package vn.muop.agents
 
+import android.content.ClipData
 import android.content.ContentValues
 import android.content.Intent
 import android.net.Uri
@@ -7,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.view.WindowManager
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
@@ -17,6 +19,7 @@ import java.io.File
 import java.io.IOException
 
 class MainActivity : FlutterActivity() {
+    private val apkMimeType = "application/vnd.android.package-archive"
     private val channelName = "vn.muop.agents/file_opener"
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -45,7 +48,7 @@ class MainActivity : FlutterActivity() {
     private fun mimeFor(fileName: String): String {
         val ext = fileName.substringAfterLast('.', "").lowercase()
         return when (ext) {
-            "apk" -> "application/vnd.android.package-archive"
+            "apk" -> apkMimeType
             "pdf" -> "application/pdf"
             "json", "yaml", "yml", "toml", "md", "txt", "log",
             "dart", "rs", "go", "py", "js", "ts", "html", "css", "sh", "xml" -> "text/plain"
@@ -103,39 +106,46 @@ class MainActivity : FlutterActivity() {
             return
         }
         try {
-            // Tệp đã nằm trong Downloads (MediaStore): mở bằng content URI có sẵn
+            val uri: Uri
+            val mimeType: String
             if (filePath.startsWith("content://")) {
-                val contentUri = Uri.parse(filePath)
-                val mimeType = contentResolver.getType(contentUri) ?: "*/*"
-                val intent = Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(contentUri, mimeType)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                uri = Uri.parse(filePath)
+                val storedType = contentResolver.getType(uri)
+                // URI MediaStore chỉ chứa ID. Tên gốc phân biệt APK khi MIME thiếu hoặc quá chung.
+                mimeType = when (storedType) {
+                    null, "application/octet-stream", "*/*" -> {
+                        val name = contentResolver.query(
+                            uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null
+                        )?.use { if (it.moveToFirst()) it.getString(0) else null }
+                        name?.let(::mimeFor) ?: storedType ?: "*/*"
+                    }
+                    else -> storedType
                 }
-                startActivity(Intent.createChooser(intent, "Mở tệp"))
-                result.success(true)
-                return
+            } else {
+                val file = File(filePath)
+                if (!file.exists()) {
+                    result.error("NOT_FOUND", "Tệp không tồn tại: $filePath", null)
+                    return
+                }
+                uri = FileProvider.getUriForFile(this, "${applicationContext.packageName}.fileprovider", file)
+                mimeType = mimeFor(file.name)
             }
 
-            val file = File(filePath)
-            if (!file.exists()) {
-                result.error("NOT_FOUND", "Tệp không tồn tại: $filePath", null)
-                return
+            val sharingApk = mimeType == apkMimeType
+            val intent = if (sharingApk) {
+                Intent(Intent.ACTION_SEND).apply {
+                    type = apkMimeType
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    clipData = ClipData.newRawUri("APK", uri)
+                }
+            } else {
+                Intent(Intent.ACTION_VIEW).apply { setDataAndType(uri, mimeType) }
             }
-            val uri = FileProvider.getUriForFile(
-                this,
-                "${applicationContext.packageName}.fileprovider",
-                file
-            )
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, mimeFor(file.name))
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            startActivity(Intent.createChooser(intent, "Mở tệp ${file.name}"))
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            startActivity(Intent.createChooser(intent, if (sharingApk) "Chia sẻ APK" else "Mở tệp"))
             result.success(true)
         } catch (e: Exception) {
-            result.error("OPEN_ERROR", e.message ?: "Không thể mở tệp", null)
+            result.error("OPEN_ERROR", e.message ?: "Không thể chuyển tệp sang ứng dụng khác", null)
         }
     }
 }

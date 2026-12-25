@@ -130,7 +130,9 @@ class _DelegationModelPickerSheetState
   void _selectCli(_CliProvider cli, {bool notify = true}) {
     final groups = _groupsByCli[cli] ?? const [];
     final firstGroup = groups.isNotEmpty ? groups.first : null;
-    final defaultOpt = firstGroup != null ? _pickDefaultOption(firstGroup) : null;
+    final defaultOpt = firstGroup != null
+        ? _pickDefaultOption(firstGroup)
+        : null;
     void apply() {
       _selectedCli = cli;
       _selectedGroupId = firstGroup?.id;

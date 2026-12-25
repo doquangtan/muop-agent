@@ -14,6 +14,10 @@ Iterable<String> _actionImageUrls(AgentStep step) sync* {
     return;
   }
   for (final call in step.toolCalls) {
+    if (call.imageUrls.isNotEmpty) {
+      yield* call.imageUrls;
+      continue;
+    }
     final url = _toolImageUrl(call);
     if (url != null) yield url;
   }

@@ -14,8 +14,8 @@ use super::{
 use crate::chat::{self, AppState};
 use crate::infra::store;
 use crate::models::{
-    DelegatedTaskDto, DelegationSettings, DelegationStartRequest, PmPlanDto, PmPlanSubmitRequest,
-    PmPlanSubmitTask, PmPlanTaskDto,
+    DelegatedTaskDto, DelegationSettings, DelegationStartRequest, PmPlanDto, PmPlanEditRequest,
+    PmPlanSubmitRequest, PmPlanSubmitTask, PmPlanTaskDto,
 };
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
@@ -197,15 +197,30 @@ fn build_task_prompt(plan: &PmPlanDto, task: &PmPlanTaskDto) -> String {
             .collect::<Vec<_>>()
             .join("\n")
     };
+    let tester_rules = if super::report::is_tester_role(&task.role, &task.preferred_role_hint) {
+        "\n\n## Quy tắc bắt buộc cho worker tester\n\
+         - Bạn KHÔNG sửa mã nguồn sản xuất; chỉ được tạo/sửa file test và tài liệu trong phạm vi file được phép.\n\
+         - Khi một bước kiểm tra thất bại hoặc phát hiện lỗi: dừng ngay, KHÔNG tự vá; báo `status: \"failed\"`, ghi từng lỗi cụ thể trong `issues` (lệnh đã chạy, đầu ra rút gọn, `file:dòng` nếu có) và ghi khuyến nghị giải quyết trong `recommendations` (file/hàm cần sửa, hướng sửa, loại worker nên giao, lệnh chạy lại kiểm tra).\n\
+         - Nếu mọi kiểm tra đạt: báo `status: \"done\"` với `checks` ghi kết quả kiểm tra thật."
+    } else {
+        ""
+    };
     super::report::worker_prompt(&format!(
         "## Mục tiêu chung\n{}\n\n\
 ## Task {} — {} (role: {})\n{}\n\n\
 ## Phạm vi file được phép sửa\n{files}\n\n\
-## Tiêu chí nghiệm thu\n{criteria}\n\n\
+## Tiêu chí nghiệm thu\n{criteria}{tester_rules}\n\n\
 Chỉ sửa trong phạm vi file trên. Khi xong báo cáo ngắn gọn file đã tạo/sửa và kết quả kiểm tra.\n\
 Nếu không thể tiếp tục, hãy báo status=blocked và ghi lý do trong issues.",
         plan.goal, task.id, task.title, task.role, task.prompt
     ))
+}
+
+fn normalize_complexity(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        c @ ("small" | "medium" | "large") => c.to_string(),
+        _ => "medium".to_string(),
+    }
 }
 
 fn prepare_task(
@@ -232,11 +247,8 @@ fn prepare_task(
     } else {
         role.clone()
     };
-    let complexity = match t.estimated_complexity.trim().to_ascii_lowercase().as_str() {
-        "small" | "medium" | "large" => t.estimated_complexity.trim().to_ascii_lowercase(),
-        _ => "medium".to_string(),
-    };
-    // Model chỉ định rõ mà trần quota 5h của điều phối viên đang chặn: từ chối, không tạo task.
+    let complexity = normalize_complexity(&t.estimated_complexity);
+    // Model chỉ định rõ mà ngưỡng quota 5h còn lại tối thiểu của điều phối viên đang chặn: từ chối, không tạo task.
     if let Some(error) = selector::explicit_block(ctx, &t.model) {
         return Err((409, format!("Task '{id}': {error}")));
     }
@@ -287,6 +299,9 @@ fn prepare_task(
         retries_used: 0,
         failure_kind: String::new(),
         files_modified: Vec::new(),
+        user_note: String::new(),
+        note_status: String::new(),
+        coordinator_reply: String::new(),
     })
 }
 
@@ -393,6 +408,8 @@ pub fn submit_plan(state: &AppState, req: PmPlanSubmitRequest) -> Result<PmPlanD
         reject_reason: String::new(),
         tasks,
         verify_round: 0,
+        revision: 0,
+        revision_requested: false,
         decision_deadline_at: None,
         created_at: now.clone(),
         updated_at: now,
@@ -472,6 +489,7 @@ pub async fn approve_plan(
         let _ = super::save_settings(settings);
     }
     plan.status = "executing".to_string();
+    plan.revision_requested = false;
     save_plan(
         Some(&state),
         &mut plan,
@@ -496,6 +514,7 @@ pub fn reject_plan(
         return Err((409, "Chỉ từ chối được kế hoạch đang chờ duyệt.".to_string()));
     }
     plan.reject_reason = reason.trim().to_string();
+    plan.revision_requested = false;
     let mut events = vec![(
         "plan_rejected",
         String::new(),
@@ -505,6 +524,340 @@ pub fn reject_plan(
     close_plan(&mut plan, &mut events, "rejected", reason, Vec::new());
     save_plan(Some(state), &mut plan, events)?;
     Ok(plan)
+}
+
+const MAX_NOTE_CHARS: usize = 2000;
+
+fn clip_note(raw: &str) -> String {
+    raw.trim().chars().take(MAX_NOTE_CHARS).collect()
+}
+
+fn require_pending(plan: &PmPlanDto) -> PlanResult<()> {
+    if plan.status == "pending_approval" {
+        Ok(())
+    } else {
+        Err((
+            409,
+            format!(
+                "Chỉ sửa được kế hoạch đang chờ duyệt (hiện là '{}').",
+                plan.status
+            ),
+        ))
+    }
+}
+
+fn clean_list(items: &[String]) -> Vec<String> {
+    items
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Đặt hoặc xóa (note rỗng) ghi chú của người dùng cho một task của kế hoạch chờ duyệt.
+fn apply_note(plan: &mut PmPlanDto, plan_task_id: &str, note: &str) -> PlanResult<()> {
+    require_pending(plan)?;
+    let idx = task_index(plan, plan_task_id)?;
+    let task = &mut plan.tasks[idx];
+    let note = clip_note(note);
+    task.note_status = if note.is_empty() {
+        String::new()
+    } else {
+        "open".to_string()
+    };
+    task.user_note = note;
+    task.coordinator_reply.clear();
+    Ok(())
+}
+
+pub fn set_task_note(
+    state: &AppState,
+    plan_id: &str,
+    plan_task_id: &str,
+    note: &str,
+) -> PlanResult<PmPlanDto> {
+    let _guard = lock_plans();
+    let mut plan = load_plan(plan_id)?;
+    apply_note(&mut plan, plan_task_id, note)?;
+    save_plan(Some(state), &mut plan, Vec::new())?;
+    Ok(plan)
+}
+
+/// Dựng sự kiện `plan_revision_requested` từ các ghi chú đang mở và ghi chú chung.
+fn revision_event(plan: &mut PmPlanDto, general_note: &str) -> PlanResult<PlanEvent> {
+    require_pending(plan)?;
+    let general = clip_note(general_note);
+    let notes: Vec<Value> = plan
+        .tasks
+        .iter()
+        .filter(|t| t.note_status == "open" && !t.user_note.is_empty())
+        .map(|t| json!({ "planTaskId": t.id, "title": t.title, "note": t.user_note }))
+        .collect();
+    if notes.is_empty() && general.is_empty() {
+        return Err((
+            400,
+            "Chưa có ghi chú nào để gửi. Hãy ghi chú ít nhất một bước hoặc nhập yêu cầu chung."
+                .to_string(),
+        ));
+    }
+    plan.revision_requested = true;
+    Ok((
+        "plan_revision_requested",
+        String::new(),
+        json!({
+            "planId": plan.plan_id,
+            "revision": plan.revision,
+            "notes": notes,
+            "generalNote": general,
+        }),
+    ))
+}
+
+/// Gửi yêu cầu sửa kế hoạch (các ghi chú đang mở + ghi chú chung) cho điều phối viên.
+pub fn request_revision(
+    state: &AppState,
+    plan_id: &str,
+    general_note: &str,
+) -> PlanResult<PmPlanDto> {
+    let _guard = lock_plans();
+    let mut plan = load_plan(plan_id)?;
+    let event = revision_event(&mut plan, general_note)?;
+    save_plan(Some(state), &mut plan, vec![event])?;
+    Ok(plan)
+}
+
+fn text_field(value: &str, label: &str, id: &str) -> PlanResult<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        Err((400, format!("Task '{id}': {label} không được để trống.")))
+    } else {
+        Ok(value.to_string())
+    }
+}
+
+fn apply_task_edit(
+    task: &mut PmPlanTaskDto,
+    edit: &crate::models::PmPlanTaskEdit,
+    settings: &DelegationSettings,
+    ctx: &selector::SelectionContext,
+) -> PlanResult<()> {
+    let id = task.id.clone();
+    if !matches!(task.status.as_str(), "planned" | "queued") {
+        return Err((409, format!("Task '{id}' đã bắt đầu chạy, không thể sửa.")));
+    }
+    if let Some(title) = &edit.title {
+        task.title = text_field(title, "title", &id)?;
+    }
+    if let Some(prompt) = &edit.prompt {
+        task.prompt = text_field(prompt, "prompt", &id)?;
+    }
+    if let Some(role) = &edit.role {
+        let role = role.trim();
+        task.role = if role.is_empty() { "worker" } else { role }.to_string();
+        task.preferred_role_hint = task.role.clone();
+    }
+    if let Some(files) = &edit.scope_files {
+        task.scope_files = clean_list(files);
+    }
+    if let Some(deps) = &edit.depends_on {
+        task.depends_on = clean_list(deps);
+    }
+    if let Some(criteria) = &edit.acceptance_criteria {
+        task.acceptance_criteria = clean_list(criteria);
+    }
+    if let Some(complexity) = &edit.estimated_complexity {
+        task.estimated_complexity = normalize_complexity(complexity);
+    }
+    if let Some(model) = &edit.model {
+        let model = model.trim();
+        if let Some(error) = selector::explicit_block(ctx, model) {
+            return Err((409, format!("Task '{id}': {error}")));
+        }
+        let assigned = if model.is_empty() {
+            let sel_ctx = selector::SelectionContext {
+                requested_model: String::new(),
+                preferred_role_hint: task.preferred_role_hint.clone(),
+                complexity: task.estimated_complexity.clone(),
+                ..ctx.clone()
+            };
+            selector::select_next_model(settings, &sel_ctx)
+                .map_err(|e| (409, format!("Task '{id}': {}", e.message())))?
+        } else {
+            model.to_string()
+        };
+        task.requested_model = model.to_string();
+        task.priority_rank = priority_rank_of(settings, &assigned);
+        task.assigned_model = assigned;
+    }
+    Ok(())
+}
+
+/// Áp dụng một yêu cầu sửa lên bản sao của kế hoạch. Validate toàn bộ; lỗi thì không trả bản sao nào.
+fn apply_edit(
+    plan: &PmPlanDto,
+    req: &PmPlanEditRequest,
+    settings: &DelegationSettings,
+    ctx: &selector::SelectionContext,
+) -> PlanResult<(PmPlanDto, Vec<String>)> {
+    require_pending(plan)?;
+    if req.goal.is_none()
+        && req.assumptions.is_none()
+        && req.verification_steps.is_none()
+        && req.tasks.is_empty()
+        && req.remove_task_ids.is_empty()
+        && req.replies.is_empty()
+    {
+        return Err((400, "Yêu cầu sửa không có thay đổi nào.".to_string()));
+    }
+    let mut work = plan.clone();
+    let mut changed: Vec<String> = Vec::new();
+
+    if let Some(goal) = &req.goal {
+        let goal = goal.trim();
+        if goal.is_empty() {
+            return Err((
+                400,
+                "Mục tiêu chung (goal) không được để trống.".to_string(),
+            ));
+        }
+        if goal != work.goal {
+            work.goal = goal.to_string();
+            changed.push("goal".to_string());
+        }
+    }
+    if let Some(items) = &req.assumptions {
+        let items = clean_list(items);
+        if items != work.assumptions {
+            work.assumptions = items;
+            changed.push("assumptions".to_string());
+        }
+    }
+    if let Some(items) = &req.verification_steps {
+        let items = clean_list(items);
+        if items != work.verification_steps {
+            work.verification_steps = items;
+            changed.push("verificationSteps".to_string());
+        }
+    }
+
+    let removed: BTreeSet<String> = req
+        .remove_task_ids
+        .iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    for id in &removed {
+        let idx = task_index(&work, id)?;
+        if !matches!(work.tasks[idx].status.as_str(), "planned" | "queued") {
+            return Err((409, format!("Task '{id}' đã bắt đầu chạy, không thể xóa.")));
+        }
+    }
+
+    let mut seen = BTreeSet::new();
+    for edit in &req.tasks {
+        let id = edit.id.trim().to_string();
+        if id.is_empty() {
+            return Err((400, "Task trong yêu cầu sửa thiếu id.".to_string()));
+        }
+        if !seen.insert(id.clone()) {
+            return Err((
+                400,
+                format!("Task '{id}' xuất hiện nhiều lần trong yêu cầu sửa."),
+            ));
+        }
+        if removed.contains(&id) {
+            return Err((400, format!("Task '{id}' vừa bị xóa vừa được sửa.")));
+        }
+        if let Some(idx) = work.tasks.iter().position(|t| t.id == id) {
+            let before = serde_json::to_value(&work.tasks[idx]).unwrap_or(Value::Null);
+            apply_task_edit(&mut work.tasks[idx], edit, settings, ctx)?;
+            if serde_json::to_value(&work.tasks[idx]).unwrap_or(Value::Null) != before {
+                changed.push(format!("task:{id}"));
+            }
+        } else {
+            let input = PmPlanSubmitTask {
+                id: id.clone(),
+                title: edit.title.clone().unwrap_or_default(),
+                role: edit.role.clone().unwrap_or_default(),
+                preferred_role_hint: String::new(),
+                model: edit.model.clone().unwrap_or_default(),
+                scope_files: edit.scope_files.clone().unwrap_or_default(),
+                depends_on: edit.depends_on.clone().unwrap_or_default(),
+                prompt: edit.prompt.clone().unwrap_or_default(),
+                acceptance_criteria: edit.acceptance_criteria.clone().unwrap_or_default(),
+                estimated_complexity: edit.estimated_complexity.clone().unwrap_or_default(),
+            };
+            work.tasks
+                .push(prepare_task(settings, ctx, input, id.clone())?);
+            changed.push(format!("task+:{id}"));
+        }
+    }
+    for id in &removed {
+        changed.push(format!("task-:{id}"));
+    }
+    work.tasks.retain(|t| !removed.contains(&t.id));
+
+    for task in &work.tasks {
+        if let Some(dep) = task.depends_on.iter().find(|dep| removed.contains(*dep)) {
+            return Err((
+                400,
+                format!(
+                    "Task '{}' còn phụ thuộc vào task '{dep}' đang bị xóa. Hãy sửa dependsOn của nó trong cùng yêu cầu.",
+                    task.id
+                ),
+            ));
+        }
+    }
+    if work.tasks.is_empty() {
+        return Err((400, "Kế hoạch phải còn ít nhất 1 task.".to_string()));
+    }
+    if work.tasks.len() > super::MAX_PLAN_TASKS {
+        return Err((
+            409,
+            format!(
+                "Kế hoạch sau khi sửa có {} task, vượt giới hạn {} task mỗi kế hoạch.",
+                work.tasks.len(),
+                super::MAX_PLAN_TASKS
+            ),
+        ));
+    }
+    set_waves(&mut work.tasks)?;
+
+    for reply in &req.replies {
+        let id = reply.plan_task_id.trim();
+        let text = clip_note(&reply.reply);
+        if text.is_empty() {
+            return Err((400, format!("Phản hồi cho task '{id}' đang trống.")));
+        }
+        let idx = task_index(&work, id)?;
+        let task = &mut work.tasks[idx];
+        task.coordinator_reply = text;
+        if !task.user_note.is_empty() {
+            task.note_status = "addressed".to_string();
+        }
+        changed.push(format!("reply:{id}"));
+    }
+
+    work.revision += 1;
+    work.revision_requested = false;
+    Ok((work, changed))
+}
+
+/// Điều phối viên sửa kế hoạch đang chờ duyệt (nguyên tử: lỗi thì không ghi gì).
+pub fn edit_plan(state: &AppState, req: PmPlanEditRequest) -> PlanResult<PmPlanDto> {
+    let settings = get_settings();
+    let root = load_plan(&req.plan_id)?.root_conversation_id;
+    let ctx = selection_context(&settings, &root);
+    let _guard = lock_plans();
+    let plan = load_plan(&req.plan_id)?;
+    let (mut next, changed) = apply_edit(&plan, &req, &settings, &ctx)?;
+    let event = (
+        "plan_revised",
+        String::new(),
+        json!({ "planId": next.plan_id, "revision": next.revision, "changed": changed }),
+    );
+    save_plan(Some(state), &mut next, vec![event])?;
+    Ok(next)
 }
 
 fn is_waiting(task: &PmPlanTaskDto) -> bool {
@@ -785,6 +1138,37 @@ fn reserve_task(state: &AppState, plan_id: &str) -> PlanResult<Option<(PmPlanDto
     Ok(launch.map(|idx| (plan, idx)))
 }
 
+/// Task đã được giữ chỗ (`running`, chưa có worker) nhưng khởi chạy lỗi (kể cả bị trần quota 5h chặn): đánh dấu
+/// `failed` kèm lý do và trả sự kiện `task_failed` cho điều phối viên. `None` nếu task không còn ở trạng thái đó.
+fn record_launch_failure(
+    slot: &mut PmPlanTaskDto,
+    error: String,
+    settings: &DelegationSettings,
+    root: &str,
+) -> Option<PlanEvent> {
+    if slot.status != "running" || !slot.task_id.is_empty() {
+        return None;
+    }
+    slot.status = "failed".to_string();
+    slot.failure_kind = super::failure_kind(&error, false, None).to_string();
+    slot.error = error;
+    let payload = super::failure_payload(
+        &slot.title,
+        &slot.assigned_model,
+        &slot.failure_kind,
+        &slot.error,
+        &slot.summary,
+        &slot.files_modified,
+        Vec::new(),
+        slot.retries_used,
+        false,
+        &[],
+        settings,
+        root,
+    );
+    Some(task_event("task_failed", slot, payload))
+}
+
 pub async fn dispatch_ready_tasks(state: AppState, plan_id: &str) {
     loop {
         let (plan, idx) = match reserve_task(&state, plan_id) {
@@ -813,29 +1197,10 @@ pub async fn dispatch_ready_tasks(state: AppState, plan_id: &str) {
                 return;
             };
             let root = current.root_conversation_id.clone();
-            let slot = &mut current.tasks[idx];
-            if slot.status == "running" && slot.task_id.is_empty() {
-                slot.status = "failed".to_string();
-                slot.failure_kind = super::failure_kind(&error, false, None).to_string();
-                slot.error = error;
-                let settings = get_settings();
-                let event = task_event(
-                    "task_failed",
-                    slot,
-                    super::failure_payload(
-                        &slot.title,
-                        &slot.assigned_model,
-                        &slot.failure_kind,
-                        &slot.error,
-                        &slot.summary,
-                        &slot.files_modified,
-                        Vec::new(),
-                        slot.retries_used,
-                        false,
-                        &settings,
-                        &root,
-                    ),
-                );
+            let settings = get_settings();
+            if let Some(event) =
+                record_launch_failure(&mut current.tasks[idx], error, &settings, &root)
+            {
                 if save_plan(Some(&state), &mut current, vec![event]).is_err() {
                     return;
                 }
@@ -1056,7 +1421,7 @@ fn insert_task(
     }
     let mut tasks = plan.tasks.clone();
     let mut events = Vec::new();
-    if let Some(id) = replaces {
+    if let Some(id) = replaces.map(str::trim).filter(|id| !id.is_empty()) {
         let idx = task_index(plan, id)?;
         if !needs_decision(&tasks[idx]) && tasks[idx].status != "blocked" {
             return Err((
@@ -1074,7 +1439,7 @@ fn insert_task(
         ));
         for existing in &mut tasks {
             for dep in &mut existing.depends_on {
-                if dep == id.trim() {
+                if dep == id {
                     dep.clone_from(&task.id);
                 }
             }
@@ -1113,7 +1478,8 @@ pub async fn add_task(
 ) -> PlanResult<PmPlanDto> {
     let settings = get_settings();
     let id = task.id.trim().to_string();
-    if replaces.is_some_and(|old| task.depends_on.iter().any(|dep| dep.trim() == old.trim())) {
+    let replaces = replaces.map(str::trim).filter(|old| !old.is_empty());
+    if replaces.is_some_and(|old| task.depends_on.iter().any(|dep| dep.trim() == old)) {
         return Err((
             400,
             "Task thay thế không thể phụ thuộc vào task bị thay thế.".to_string(),
@@ -1368,6 +1734,9 @@ mod tests {
             retries_used: 0,
             failure_kind: String::new(),
             files_modified: vec![],
+            user_note: String::new(),
+            note_status: String::new(),
+            coordinator_reply: String::new(),
         }
     }
 
@@ -1671,6 +2040,91 @@ mod tests {
         assert_eq!(check_retry_limit(0, &settings).unwrap_err().0, 409);
     }
 
+    fn ceiling_rule(model: &str) -> crate::models::DelegationModelRule {
+        crate::models::DelegationModelRule {
+            model: model.into(),
+            enabled: true,
+            role_hint: String::new(),
+            max_concurrent: 2,
+            skip_when_quota_below_pct: None,
+            complexities: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn launch_blocked_by_quota_ceiling_fails_task_blocks_dependents_and_requests_decision() {
+        use super::super::quota_guard::{CeilingState, CEILING_ERROR_MARK};
+        let settings = DelegationSettings {
+            enabled: true,
+            models: vec![
+                ceiling_rule("claude-cli:claude-haiku-5-5-low"),
+                ceiling_rule("claude-cli:claude-sonnet-5-5-low"),
+                ceiling_rule("codex:gpt-6-sol-low"),
+            ],
+            ..Default::default()
+        };
+        let ctx = selector::SelectionContext {
+            coordinator_model: "claude-cli:claude-opus-5-5-high".into(),
+            requested_model: "claude-cli:claude-haiku-5-5-low".into(),
+            ceiling: CeilingState {
+                ceiling_pct: 20,
+                remaining_pct: Some(15),
+            },
+            ..Default::default()
+        };
+        // Bước khởi chạy: model đã gán bị chặn -> 409, không chọn lại model.
+        let (code, error) = super::super::reject_blocked_requested_model(&ctx).unwrap_err();
+        assert_eq!(code, 409);
+        assert!(error.contains(CEILING_ERROR_MARK), "{error}");
+
+        // Task đã được giữ chỗ (running, chưa có worker) rồi khởi chạy lỗi.
+        let mut a = mk_task("a", &[]);
+        a.assigned_model = "claude-cli:claude-haiku-5-5-low".into();
+        a.status = "running".into();
+        let mut plan = mk_plan(vec![a, mk_task("b", &["a"]), mk_task("c", &["b"])]);
+        plan.status = "executing".into();
+        let event =
+            record_launch_failure(&mut plan.tasks[0], error.clone(), &settings, "").unwrap();
+        assert_eq!(event.0, "task_failed");
+        assert!(
+            event.1.is_empty(),
+            "task chưa có worker nên không có taskId"
+        );
+        let payload = &event.2;
+        assert_eq!(payload["failureKind"], "quota_ceiling");
+        assert_eq!(payload["error"], json!(error));
+        assert_eq!(payload["options"], json!(["replace", "skip", "cancel"]));
+        assert!(payload["quotaHint"]
+            .as_str()
+            .unwrap()
+            .contains("delegate_quota"));
+        assert_eq!(payload["suggestedModels"], json!(["codex:gpt-6-sol-low"]));
+        assert_eq!(plan.tasks[0].status, "failed");
+        assert_eq!(plan.tasks[0].failure_kind, "quota_ceiling");
+        assert!(plan.tasks[0].task_id.is_empty());
+        // Gọi lần hai (task không còn running) thì bỏ qua, không phát thêm sự kiện.
+        assert!(record_launch_failure(&mut plan.tasks[0], "x".into(), &settings, "").is_none());
+
+        // Phụ thuộc chuyển blocked, rồi kế hoạch xin quyết định (không bị treo).
+        let mut events = Vec::new();
+        assert!(ready_tasks(&mut plan, &mut events).is_empty());
+        assert_eq!(plan.tasks[1].status, "blocked");
+        assert_eq!(plan.tasks[2].status, "blocked");
+        assert_eq!(
+            events.iter().map(|e| e.0).collect::<Vec<_>>(),
+            ["task_blocked", "task_blocked"]
+        );
+        events.clear();
+        check_plan_completion(&mut plan, &settings, Utc::now(), &mut events);
+        assert_eq!(events[0].0, "decision_required");
+        assert_eq!(
+            events[0].2["pending"],
+            json!([{
+                "planTaskId": "a", "taskId": "", "failureKind": "quota_ceiling", "error": error,
+            }])
+        );
+    }
+
     #[test]
     fn prepare_task_rejects_explicit_models_blocked_by_the_quota_ceiling() {
         use super::super::quota_guard::CeilingState;
@@ -1698,8 +2152,8 @@ mod tests {
         let ctx = selector::SelectionContext {
             coordinator_model: "claude-cli:claude-opus-5-5-high".into(),
             ceiling: CeilingState {
-                ceiling_pct: 80,
-                used_pct: Some(90),
+                ceiling_pct: 20,
+                remaining_pct: Some(15),
             },
             ..Default::default()
         };
@@ -1723,9 +2177,407 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(code, 409);
-        assert!(error.contains("bị chặn") && error.contains("90% >= trần 80%"));
+        assert!(
+            error.contains("bị chặn") && error.contains("quota 5h còn lại 15% < mức tối thiểu 20%")
+        );
         // Để trống: server tự chọn model của CLI khác
         let task = prepare_task(&settings, &ctx, input(""), "T1".into()).unwrap();
         assert_eq!(task.assigned_model, "codex:gpt-6-sol-low");
+        // Còn 72% >= mức tối thiểu 20%: chỉ định rõ model cùng CLI không bị chặn
+        let ctx_ok = selector::SelectionContext {
+            ceiling: CeilingState {
+                ceiling_pct: 20,
+                remaining_pct: Some(72),
+            },
+            ..ctx
+        };
+        let task_ok = prepare_task(
+            &settings,
+            &ctx_ok,
+            input("claude-cli:claude-haiku-5-5-low"),
+            "T1".into(),
+        )
+        .unwrap();
+        assert_eq!(task_ok.assigned_model, "claude-cli:claude-haiku-5-5-low");
+    }
+
+    fn pending_plan() -> PmPlanDto {
+        let mut plan = mk_plan(vec![
+            mk_task("T1", &[]),
+            mk_task("T2", &["T1"]),
+            mk_task("T3", &["T2"]),
+        ]);
+        plan.status = "pending_approval".to_string();
+        plan
+    }
+
+    fn edit(json: Value) -> PmPlanEditRequest {
+        let mut value = json;
+        value["planId"] = json!("plan-test");
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn open_settings() -> DelegationSettings {
+        DelegationSettings {
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    fn snapshot(plan: &PmPlanDto) -> Value {
+        serde_json::to_value(plan).unwrap()
+    }
+
+    #[test]
+    fn legacy_plan_json_defaults_the_revision_fields() {
+        let plan = mk_plan(vec![mk_task("T1", &[])]);
+        assert_eq!(plan.revision, 0);
+        assert!(!plan.revision_requested);
+        assert!(plan.tasks[0].user_note.is_empty());
+        assert!(plan.tasks[0].note_status.is_empty());
+        assert!(plan.tasks[0].coordinator_reply.is_empty());
+    }
+
+    #[test]
+    fn notes_are_set_trimmed_clipped_and_cleared() {
+        let mut plan = pending_plan();
+        apply_note(&mut plan, "T2", "  Dùng sqlx  ").unwrap();
+        assert_eq!(plan.tasks[1].user_note, "Dùng sqlx");
+        assert_eq!(plan.tasks[1].note_status, "open");
+
+        apply_note(&mut plan, "T2", &"ế".repeat(MAX_NOTE_CHARS + 50)).unwrap();
+        assert_eq!(plan.tasks[1].user_note.chars().count(), MAX_NOTE_CHARS);
+
+        plan.tasks[1].coordinator_reply = "Đã sửa".to_string();
+        apply_note(&mut plan, "T2", "   ").unwrap();
+        assert!(plan.tasks[1].user_note.is_empty());
+        assert!(plan.tasks[1].note_status.is_empty());
+        assert!(plan.tasks[1].coordinator_reply.is_empty());
+
+        assert_eq!(apply_note(&mut plan, "nope", "x").unwrap_err().0, 404);
+        plan.status = "executing".to_string();
+        assert_eq!(apply_note(&mut plan, "T1", "x").unwrap_err().0, 409);
+    }
+
+    #[test]
+    fn revision_request_needs_a_note_and_collects_open_notes() {
+        let mut plan = pending_plan();
+        let before = snapshot(&plan);
+        assert_eq!(revision_event(&mut plan, "  ").unwrap_err().0, 400);
+        assert_eq!(snapshot(&plan), before, "lỗi không được đổi dữ liệu");
+
+        apply_note(&mut plan, "T3", "Thêm bước kiểm thử").unwrap();
+        let (kind, task_id, payload) = revision_event(&mut plan, "Rút gọn").unwrap();
+        assert_eq!(kind, "plan_revision_requested");
+        assert!(task_id.is_empty());
+        assert!(plan.revision_requested);
+        assert_eq!(payload["revision"], 0);
+        assert_eq!(payload["generalNote"], "Rút gọn");
+        assert_eq!(payload["notes"][0]["planTaskId"], "T3");
+        assert_eq!(payload["notes"][0]["note"], "Thêm bước kiểm thử");
+
+        let mut only_general = pending_plan();
+        assert!(revision_event(&mut only_general, "Làm gọn hơn").is_ok());
+        let mut running = pending_plan();
+        running.status = "executing".to_string();
+        assert_eq!(revision_event(&mut running, "x").unwrap_err().0, 409);
+    }
+
+    #[test]
+    fn valid_edit_updates_adds_removes_and_answers_notes() {
+        let mut plan = pending_plan();
+        apply_note(&mut plan, "T2", "Đừng đụng vào schema").unwrap();
+        plan.revision_requested = true;
+        let req = edit(json!({
+            "goal": "Mục tiêu mới",
+            "verificationSteps": ["cargo test"],
+            "tasks": [
+                {"id": "T2", "title": "Sửa T2", "dependsOn": [], "model": "codex:x-low"},
+                {"id": "T4", "title": "Mới", "prompt": "Làm T4", "dependsOn": ["T2"], "model": "codex:x-low"},
+                {"id": "T3", "dependsOn": ["T4"]},
+            ],
+            "removeTaskIds": ["T1"],
+            "replies": [{"planTaskId": "T2", "reply": "Giữ nguyên schema"}],
+        }));
+        let (next, changed) =
+            apply_edit(&plan, &req, &open_settings(), &Default::default()).unwrap();
+        assert_eq!(next.revision, 1);
+        assert!(!next.revision_requested);
+        assert_eq!(next.goal, "Mục tiêu mới");
+        let ids: Vec<_> = next.tasks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["T2", "T3", "T4"]);
+        let t2 = &next.tasks[0];
+        assert_eq!(t2.title, "Sửa T2");
+        assert_eq!(t2.assigned_model, "codex:x-low");
+        assert_eq!(t2.note_status, "addressed");
+        assert_eq!(t2.coordinator_reply, "Giữ nguyên schema");
+        assert_eq!(t2.user_note, "Đừng đụng vào schema");
+        assert_eq!(
+            next.tasks.iter().map(|t| t.wave).collect::<Vec<_>>(),
+            [0, 2, 1]
+        );
+        for expected in [
+            "goal",
+            "verificationSteps",
+            "task:T2",
+            "task+:T4",
+            "task:T3",
+            "task-:T1",
+            "reply:T2",
+        ] {
+            assert!(
+                changed.iter().any(|c| c == expected),
+                "thiếu {expected}: {changed:?}"
+            );
+        }
+        // Bản gốc không bị đổi.
+        assert_eq!(plan.revision, 0);
+        assert_eq!(plan.tasks.len(), 3);
+    }
+
+    #[test]
+    fn invalid_edits_are_rejected_and_leave_the_plan_untouched() {
+        let plan = pending_plan();
+        let before = snapshot(&plan);
+        let settings = open_settings();
+        let ctx = Default::default();
+        let cases = [
+            (json!({}), 400),
+            (json!({"goal": " "}), 400),
+            // vòng phụ thuộc
+            (json!({"tasks": [{"id": "T1", "dependsOn": ["T3"]}]}), 400),
+            // phụ thuộc không tồn tại
+            (json!({"tasks": [{"id": "T1", "dependsOn": ["T99"]}]}), 400),
+            // task mới thiếu title/prompt
+            (json!({"tasks": [{"id": "T9"}]}), 400),
+            // trùng id trong yêu cầu
+            (
+                json!({"tasks": [{"id": "T1", "title": "a"}, {"id": "T1", "title": "b"}]}),
+                400,
+            ),
+            // xóa task còn bị phụ thuộc
+            (json!({"removeTaskIds": ["T2"]}), 400),
+            // xóa task không tồn tại
+            (json!({"removeTaskIds": ["T9"]}), 404),
+            // vừa xóa vừa sửa
+            (
+                json!({"removeTaskIds": ["T3"], "tasks": [{"id": "T3", "title": "x"}]}),
+                400,
+            ),
+            // xóa hết
+            (json!({"removeTaskIds": ["T1", "T2", "T3"]}), 400),
+            // phản hồi cho task không có / rỗng
+            (
+                json!({"replies": [{"planTaskId": "T9", "reply": "x"}]}),
+                404,
+            ),
+            (
+                json!({"replies": [{"planTaskId": "T1", "reply": " "}]}),
+                400,
+            ),
+            // một thay đổi hợp lệ đi kèm một thay đổi lỗi: không được ghi nửa chừng
+            (
+                json!({"goal": "Mới", "tasks": [{"id": "T1", "dependsOn": ["T3"]}]}),
+                400,
+            ),
+        ];
+        for (body, code) in cases {
+            let err = apply_edit(&plan, &edit(body.clone()), &settings, &ctx).unwrap_err();
+            assert_eq!(err.0, code, "{body}: {}", err.1);
+            assert_eq!(snapshot(&plan), before);
+        }
+
+        let mut running = pending_plan();
+        running.status = "executing".to_string();
+        let err = apply_edit(&running, &edit(json!({"goal": "x"})), &settings, &ctx).unwrap_err();
+        assert_eq!(err.0, 409);
+
+        let mut started = pending_plan();
+        started.tasks[0].status = "running".to_string();
+        let err = apply_edit(
+            &started,
+            &edit(json!({"tasks": [{"id": "T1", "title": "x"}]})),
+            &settings,
+            &ctx,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, 409);
+    }
+
+    #[test]
+    fn edit_rejects_more_tasks_than_the_plan_limit() {
+        let plan = pending_plan();
+        let tasks: Vec<_> = (0..super::super::MAX_PLAN_TASKS)
+            .map(|i| json!({"id": format!("N{i}"), "title": "n", "prompt": "p", "model": "codex:x-low"}))
+            .collect();
+        let err = apply_edit(
+            &plan,
+            &edit(json!({"tasks": tasks})),
+            &open_settings(),
+            &Default::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err.0, 409);
+        assert!(err.1.contains("vượt giới hạn"));
+    }
+
+    #[test]
+    fn edit_blocked_by_the_quota_floor_is_a_409_and_changes_nothing() {
+        use super::super::quota_guard::CeilingState;
+        let plan = pending_plan();
+        let before = snapshot(&plan);
+        let ctx = selector::SelectionContext {
+            coordinator_model: "claude-cli:claude-haiku-5-5-low".to_string(),
+            ceiling: CeilingState {
+                ceiling_pct: 20,
+                remaining_pct: Some(15),
+            },
+            ..Default::default()
+        };
+        let settings = open_settings();
+        for body in [
+            json!({"tasks": [{"id": "T1", "model": "claude-cli:claude-sonnet-5-5"}]}),
+            json!({"tasks": [{"id": "T5", "title": "m", "prompt": "p", "model": "claude-cli:claude-sonnet-5-5"}]}),
+        ] {
+            let err = apply_edit(&plan, &edit(body), &settings, &ctx).unwrap_err();
+            assert_eq!(err.0, 409);
+            assert!(err.1.contains("bị chặn"), "{}", err.1);
+        }
+        assert_eq!(snapshot(&plan), before);
+        // Model của CLI khác không bị chặn.
+        let ok = edit(json!({"tasks": [{"id": "T1", "model": "codex:gpt-6-low"}]}));
+        assert!(apply_edit(&plan, &ok, &settings, &ctx).is_ok());
+    }
+
+    #[test]
+    fn revision_events_have_the_right_wake_semantics() {
+        // Danh sách kind hợp lệ của nhật ký phải có hai loại mới; chỉ yêu cầu sửa mới đánh thức.
+        let parent = format!("rev-parent-{}", Uuid::new_v4());
+        let _cleanup = Cleanup(parent.clone());
+        for kind in ["plan_revision_requested", "plan_revised"] {
+            assert!(
+                store::pm_event_append(&parent, "plan-x", kind, "", json!({})).is_some(),
+                "{kind} bị nhật ký từ chối"
+            );
+        }
+        let kinds: Vec<_> = store::pm_events_after(&parent, 0, 10)
+            .into_iter()
+            .map(|e| e.kind)
+            .collect();
+        assert_eq!(kinds, ["plan_revision_requested", "plan_revised"]);
+    }
+
+    struct Cleanup(String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = store::delete_pm_data_for_root(&self.0, &[]);
+        }
+    }
+
+    #[test]
+    fn tester_prompt_includes_tester_rules_and_coder_prompt_stays_standard() {
+        let plan = mk_plan(vec![mk_task("T1", &[])]);
+        for (role, hint) in [
+            ("tester", ""),
+            ("TEST", ""),
+            ("qa", ""),
+            ("Review", ""),
+            ("worker", "api-tester"),
+        ] {
+            let mut task = mk_task("T-test", &[]);
+            task.role = role.to_string();
+            task.preferred_role_hint = hint.to_string();
+            let prompt = build_task_prompt(&plan, &task);
+            assert!(
+                prompt.contains("KHÔNG sửa mã nguồn sản xuất"),
+                "role={role}, hint={hint}: {prompt}"
+            );
+            assert!(prompt.contains("KHÔNG tự vá"), "{prompt}");
+            assert!(prompt.contains("status: \"failed\""), "{prompt}");
+            assert!(prompt.contains("recommendations"), "{prompt}");
+            assert!(prompt.contains("checks"), "{prompt}");
+            assert!(prompt.contains("\"recommendations\":[]"), "{prompt}");
+        }
+
+        for (role, hint) in [("coder", "coder"), ("backend", "backend")] {
+            let mut task = mk_task("T-code", &[]);
+            task.role = role.to_string();
+            task.preferred_role_hint = hint.to_string();
+            let prompt = build_task_prompt(&plan, &task);
+            assert!(
+                !prompt.contains("KHÔNG sửa mã nguồn sản xuất"),
+                "role={role} không được có quy tắc tester: {prompt}"
+            );
+            assert!(!prompt.contains("KHÔNG tự vá"), "{prompt}");
+            assert!(prompt.contains("Chỉ sửa trong phạm vi file trên."));
+        }
+    }
+
+    #[test]
+    fn fix_and_retest_replaces_failed_tester_in_dependency_order() {
+        let mut tester = mk_task("T-test", &[]);
+        tester.role = "tester".to_string();
+        tester.status = "failed".to_string();
+        tester.failure_kind = "test_failed".to_string();
+        tester.task_id = "dt-tester-1".to_string();
+        tester.error = "src/calc.rs:12 expected 4 got 5".to_string();
+        let dep = mk_task("T-dep", &["T-test"]);
+        let mut plan = mk_plan(vec![tester, dep]);
+
+        let mut events = Vec::new();
+        assert!(ready_tasks(&mut plan, &mut events).is_empty());
+        assert_eq!(plan.tasks[1].status, "blocked");
+        assert_eq!(events[0].0, "task_blocked");
+
+        events.clear();
+        let settings = DelegationSettings::default();
+        check_plan_completion(&mut plan, &settings, Utc::now(), &mut events);
+        assert_eq!(events[0].0, "decision_required");
+        assert_eq!(events[0].2["pending"][0]["failureKind"], "test_failed");
+
+        // Thêm task sửa lỗi trước, rồi thêm tester mới phụ thuộc task sửa lỗi và thay T-test.
+        let mut fix = mk_task("T-fix", &[]);
+        fix.role = "coder".to_string();
+        assert!(insert_task(&mut plan, fix, None).unwrap().is_empty());
+
+        // Tạo vòng lặp phụ thuộc (T-bad phụ thuộc T-dep, thay T-test): từ chối, không sửa plan.
+        let before = snapshot(&plan);
+        let cycle = mk_task("T-bad", &["T-dep"]);
+        assert_eq!(
+            insert_task(&mut plan, cycle, Some("T-test")).unwrap_err().0,
+            400
+        );
+        assert_eq!(snapshot(&plan), before);
+
+        let mut retest = mk_task("T-retest", &["T-fix"]);
+        retest.role = "tester".to_string();
+        let ev = insert_task(&mut plan, retest, Some("T-test")).unwrap();
+        assert_eq!(ev[0].0, "task_superseded");
+        assert_eq!(ev[0].2["replacementPlanTaskId"], "T-retest");
+        assert_eq!(plan.tasks[0].status, "superseded");
+        assert_eq!(plan.tasks[1].depends_on, ["T-retest"]);
+        assert_eq!(
+            plan.tasks
+                .iter()
+                .map(|t| (t.id.as_str(), t.wave))
+                .collect::<Vec<_>>(),
+            [("T-test", 0), ("T-dep", 2), ("T-fix", 0), ("T-retest", 1)]
+        );
+
+        // Chỉ T-fix sẵn sàng trước; T-retest chỉ chạy sau khi T-fix xong; T-dep chỉ chạy sau T-retest.
+        events.clear();
+        assert_eq!(ready_tasks(&mut plan, &mut events), [2]);
+        plan.tasks[2].status = "running".to_string();
+        assert!(ready_tasks(&mut plan, &mut events).is_empty());
+        plan.tasks[2].status = "completed".to_string();
+        assert_eq!(ready_tasks(&mut plan, &mut events), [3]);
+        plan.tasks[3].status = "completed".to_string();
+        assert_eq!(ready_tasks(&mut plan, &mut events), [1]);
+        plan.tasks[1].status = "completed".to_string();
+
+        events.clear();
+        check_plan_completion(&mut plan, &settings, Utc::now(), &mut events);
+        assert_eq!(plan.status, "verifying");
+        assert_eq!(events[0].0, "verify_requested");
     }
 }

@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/features/chat/presentation/chat_canvas_view.dart';
+import 'package:muop_agent/features/chat/presentation/quota_detail_sheet.dart';
 import 'package:muop_agent/features/projects/domain/project_entities.dart';
 import 'package:muop_agent/features/quota/domain/quota_entities.dart';
 
@@ -85,13 +86,25 @@ QuotaReport report(
   int? weekly, {
   int? fiveHour = 99,
   int? thirdParty,
+  String weeklyReset = '',
+  String fiveHourReset = '',
 }) => QuotaReport.fromJson(provider, {
   'groups': [
     {
       'displayName': provider == 'agy' ? 'Gemini Models' : provider,
       'buckets': [
-        if (fiveHour != null) {'window': '5h', 'remainingPercent': fiveHour},
-        if (weekly != null) {'window': 'weekly', 'remainingPercent': weekly},
+        if (fiveHour != null)
+          {
+            'window': '5h',
+            'remainingPercent': fiveHour,
+            'resetTime': fiveHourReset,
+          },
+        if (weekly != null)
+          {
+            'window': 'weekly',
+            'remainingPercent': weekly,
+            'resetTime': weeklyReset,
+          },
       ],
     },
     if (thirdParty != null)
@@ -166,104 +179,129 @@ void main() {
     }, () => client);
   });
 
-  testWidgets(
-    'Nửa trên tuần, nửa dưới 5h theo từng máy và giữ khoảng cách trên mobile',
-    (tester) async {
-      tester.view.physicalSize = const Size(360, 780);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-      await pumpCanvas(
-        tester,
-        brightness: Brightness.dark,
-        selectedModel: 'agy:claude-sonnet-medium',
-        peerHost: 'Johns-Mac-Mini-654.local',
-        extraModels: const [
-          'agy:claude-sonnet-medium',
-          'codex:gpt-5-high',
-          'peer:codex:gpt-5-high',
-        ],
-        reports: {
-          'claude': report('claude', 75, fiveHour: 10),
-          'agy': report('agy', 92, fiveHour: 83, thirdParty: 34),
-          'codex': report('codex', 12, fiveHour: 54),
-          'peer:claude': report('claude', 0, fiveHour: 0),
-          'peer:agy': report('agy', 100, fiveHour: null, thirdParty: 22),
-          'peer:codex': report('codex', null, fiveHour: 40),
-        },
-      );
-      await tester.tap(find.byKey(const Key('model-selector-button')));
-      await tester.pumpAndSettle();
-      expect(find.text('Quota còn lại'), findsOneWidget);
-      Rect? previous;
-      for (final entry in const <String, List<int?>>{
-        'local:claude': [75, 10],
-        'local:agy': [34, 83],
-        'local:codex': [12, 54],
-        'peer:claude': [0, 0],
-        'peer:agy': [100, null],
-        'peer:codex': [null, 40],
-      }.entries) {
-        final row = cli(entry.key);
-        final rect = tester.getRect(row);
+  testWidgets('Hai vòng quota có giờ reset theo từng máy trong menu mobile', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final now = DateTime.now();
+    final weeklyReset = DateTime(
+      now.year,
+      now.month,
+      now.day + 5,
+      12,
+      30,
+    ).toIso8601String();
+    final fiveHourReset = now.add(const Duration(hours: 4)).toIso8601String();
+    await pumpCanvas(
+      tester,
+      brightness: Brightness.dark,
+      selectedModel: 'agy:claude-sonnet-medium',
+      peerHost: 'Johns-Mac-Mini-654.local',
+      extraModels: const [
+        'agy:claude-sonnet-medium',
+        'codex:gpt-5-high',
+        'peer:codex:gpt-5-high',
+      ],
+      reports: {
+        'claude': report(
+          'claude',
+          75,
+          fiveHour: 10,
+          weeklyReset: weeklyReset,
+          fiveHourReset: fiveHourReset,
+        ),
+        'agy': report('agy', 92, fiveHour: 83, thirdParty: 34),
+        'codex': report('codex', 12, fiveHour: 54),
+        'peer:claude': report('claude', 0, fiveHour: 0),
+        'peer:agy': report('agy', 100, fiveHour: null, thirdParty: 22),
+        'peer:codex': report('codex', null, fiveHour: 40),
+      },
+    );
+    await tester.tap(find.byKey(const Key('model-selector-button')));
+    await tester.pumpAndSettle();
+    expect(find.text('Quota còn lại'), findsOneWidget);
+    Rect? previous;
+    for (final entry in const <String, List<int?>>{
+      'local:claude': [75, 10],
+      'local:agy': [34, 83],
+      'local:codex': [12, 54],
+      'peer:claude': [0, 0],
+      'peer:agy': [100, null],
+      'peer:codex': [null, 40],
+    }.entries) {
+      final row = cli(entry.key);
+      final rect = tester.getRect(row);
+      if (entry.key != 'local:claude') {
         expect(rect.height, closeTo(36, 0.01));
-        if (previous != null) {
-          expect(rect.top - previous.bottom, closeTo(5, 0.01));
-        }
-        previous = rect;
-        final fills = find.descendant(
-          of: find.descendant(
-            of: row,
-            matching: find.byType(AnimatedFractionallySizedBox),
-          ),
-          matching: find.byType(ColoredBox),
+      }
+      if (previous != null) {
+        expect(rect.top - previous.bottom, closeTo(5, 0.01));
+      }
+      previous = rect;
+      expect(tester.widget<Material>(row).type, MaterialType.transparency);
+      final rings = find.descendant(
+        of: row,
+        matching: find.byWidgetPredicate(
+          (widget) =>
+              widget is CustomPaint &&
+              '${widget.painter.runtimeType}' == '_QuotaRingPainter',
+        ),
+      );
+      expect(rings, findsNWidgets(2));
+      for (final (i, pct) in entry.value.indexed) {
+        final ring = rings.at(i);
+        final value = find.descendant(
+          of: ring,
+          matching: find.text(pct == null ? '—' : '$pct%'),
         );
-        expect(fills, findsNWidgets(2));
-        for (final (i, pct) in entry.value.indexed) {
-          final window = i == 0 ? 'Tuần' : '5h';
-          final label = find.descendant(of: row, matching: find.text(window));
-          final line = find
-              .ancestor(of: label, matching: find.byType(Row))
-              .first;
-          expect(
-            find.descendant(
-              of: line,
-              matching: find.text(pct == null ? '—' : '$pct%'),
-            ),
-            findsOneWidget,
-          );
-          final fill = tester.getRect(fills.at(i));
-          expect(fill.left, closeTo(rect.left, 0.01));
-          expect(fill.top, closeTo(rect.top + i * rect.height / 2, 0.01));
-          expect(fill.height, closeTo(rect.height / 2, 0.01));
-          expect(fill.width, closeTo(rect.width * (pct ?? 0) / 100, 0.01));
-          expect(tester.getCenter(label).dy, closeTo(fill.center.dy, 2));
-        }
-        if (entry.key == 'local:claude') {
-          expect(
-            tester.widget<ColoredBox>(fills.first).color,
-            isNot(tester.widget<ColoredBox>(fills.last).color),
-          );
-        }
+        expect(value, findsOneWidget);
+        expect(tester.getSize(ring), const Size.square(24));
+        expect(
+          (tester.getCenter(value) - tester.getCenter(ring)).distance,
+          lessThan(0.01),
+        );
+        expect(
+          find.descendant(of: row, matching: find.text(i == 0 ? 'Tuần' : '5h')),
+          findsOneWidget,
+        );
       }
       expect(
+        tester.getCenter(rings.first).dx,
+        lessThan(tester.getCenter(rings.last).dx),
+      );
+    }
+    for (final raw in [weeklyReset, fiveHourReset]) {
+      expect(
         find.descendant(
-          of: cli('local:agy'),
-          matching: find.byIcon(Icons.check_rounded),
+          of: cli('local:claude'),
+          matching: find.text(formatQuotaResetCompact(raw)!),
         ),
         findsOneWidget,
       );
-      tester.platformDispatcher.textScaleFactorTestValue = 1.4;
-      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-      await tester.pumpAndSettle();
-      expect(tester.getSize(cli('local:agy')).height, greaterThan(36));
-      expect(tester.takeException(), isNull);
-      await tester.tap(cli('peer:codex'));
-      await tester.pumpAndSettle();
-      expect(find.byKey(const Key('model-step-peer:codex')), findsOneWidget);
-      expect(tester.takeException(), isNull);
-    },
-  );
+    }
+    expect(
+      find.descendant(
+        of: cli('local:agy'),
+        matching: find.byIcon(Icons.check_rounded),
+      ),
+      findsOneWidget,
+    );
+    tester.platformDispatcher.textScaleFactorTestValue = 1.4;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await tester.pumpAndSettle();
+    expect(
+      tester.getSize(cli('local:claude')).height,
+      greaterThanOrEqualTo(36),
+    );
+    expect(tester.takeException(), isNull);
+    await tester.tap(cli('peer:codex'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('model-step-peer:codex')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets(
     'chọn model 2 bậc: bậc 1 chọn CLI (Claude, Agy, Claude - host, Agy - host), bậc 2 chọn model và có thể quay lại',

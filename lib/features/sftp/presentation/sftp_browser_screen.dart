@@ -1,5 +1,5 @@
+import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
@@ -13,20 +13,17 @@ import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/core/state/server_address_provider.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/glass_scaffold.dart';
+import 'package:muop_agent/features/server_files/domain/server_file_entities.dart';
+import 'package:muop_agent/features/sftp/data/download_queue.dart';
+import 'package:muop_agent/features/sftp/data/download_saver.dart';
 import 'package:muop_agent/features/sftp/data/sftp_transfers.dart';
 import 'package:muop_agent/features/sftp/domain/sftp_entities.dart';
 import 'package:muop_agent/features/sftp/domain/sftp_repository.dart';
-import 'package:muop_agent/features/sftp/presentation/download_progress.dart';
+import 'package:muop_agent/features/sftp/presentation/download_queue_view.dart';
 import 'package:muop_agent/features/ssh/presentation/ssh_password_dialog.dart';
 
-/// Lưu file tải về (file tạm đã tải xong) qua hộp thoại của hệ điều hành. Trả về false nếu người dùng hủy.
+/// Cho phép test thay việc lưu tệp trên thiết bị.
 typedef SaveFileFn = Future<bool> Function(DownloadedFile file);
-
-Future<bool> _defaultSaveFile(DownloadedFile file) async {
-  final bytes = await File(file.tempPath).readAsBytes();
-  final uri = await FilePicker.saveFile(fileName: file.name, bytes: bytes);
-  return uri != null;
-}
 
 /// Cách sắp xếp danh sách (thư mục luôn đứng trước)
 enum _SortKey { name, size }
@@ -75,6 +72,7 @@ class SftpBrowserScreenView extends StatefulWidget {
     required this.repository,
     this.saveFile,
     this.transfers,
+    this.downloadQueue,
   });
 
   final String serverAddress;
@@ -83,11 +81,12 @@ class SftpBrowserScreenView extends StatefulWidget {
   final String hostAddress;
   final SftpRepository repository;
 
-  /// Mặc định dùng hộp thoại lưu của hệ điều hành; test có thể thay
+  /// Mặc định lưu vào nơi tải xuống trên thiết bị.
   final SaveFileFn? saveFile;
 
   /// Luồng tải xuống (mặc định tải từ [repository]); test có thể thay
   final SftpTransfers? transfers;
+  final DownloadQueue? downloadQueue;
 
   @override
   State<SftpBrowserScreenView> createState() => _SftpBrowserScreenState();
@@ -95,6 +94,12 @@ class SftpBrowserScreenView extends StatefulWidget {
 
 class _SftpBrowserScreenState extends State<SftpBrowserScreenView> {
   String? _sessionId;
+  final _downloadsBySession = <String, Set<Future<FileDownloadResult>>>{};
+  DownloadQueue get _downloads => widget.downloadQueue ?? AppDependencies.downloads;
+
+  DownloadKey _downloadKey(String path) =>
+      (address: _addr, hostId: widget.hostId, path: path);
+
   String _path = '/';
   List<SftpEntry> _entries = const [];
   /// Đường dẫn các mục đang được chọn (trong thư mục hiện tại)
@@ -118,15 +123,18 @@ class _SftpBrowserScreenState extends State<SftpBrowserScreenView> {
   void dispose() {
     final sid = _sessionId;
     if (sid != null) {
-      widget.repository.close(widget.serverAddress, sid);
+      final repository = widget.repository;
+      final address = _addr;
+      final pending = _downloadsBySession[sid]?.toList() ?? [];
+      // Tệp do phiên tạo trên server bị thu hồi khi đóng, nên giữ phiên tới khi tải xong.
+      unawaited(Future.wait(pending).then((_) => repository.close(address, sid)));
+
     }
     _searchController.dispose();
     super.dispose();
   }
 
   String get _addr => widget.serverAddress;
-
-  SaveFileFn get _save => widget.saveFile ?? _defaultSaveFile;
 
   SftpTransfers get _transfers =>
       widget.transfers ?? SftpTransfers(widget.repository);
@@ -162,8 +170,11 @@ class _SftpBrowserScreenState extends State<SftpBrowserScreenView> {
         password: password,
         savePassword: save,
       );
-      if (!mounted) return false;
       final session = reply.session;
+      if (!mounted) {
+        if (session != null) unawaited(widget.repository.close(_addr, session.sessionId));
+        return false;
+      }
       if (reply.ok && session != null) {
         _sessionId = session.sessionId;
         _path = session.home;
@@ -287,51 +298,65 @@ class _SftpBrowserScreenState extends State<SftpBrowserScreenView> {
 
   // ---- tải xuống ----
 
-  /// Chuẩn bị các mục trên máy đích, tải về file tạm (hiện % tiến trình), rồi lưu bằng hộp thoại
-  Future<void> _downloadPaths(List<String> paths) async {
-    if (paths.isEmpty) return;
-    setState(() => _busy = true);
-    final prepared = await _call(
-        (sid) => widget.repository.prepareDownload(_addr, sid, paths));
-    if (!mounted) return;
-    if (prepared == null || !prepared.ok || prepared.downloadId.isEmpty) {
-      setState(() => _busy = false);
-      _showMessage(
-        prepared != null && prepared.error.isNotEmpty
-            ? prepared.error
-            : 'Không chuẩn bị được file tải xuống',
+  void _downloadPaths(List<String> paths) {
+    final sid = _sessionId;
+    if (sid == null || paths.isEmpty) return;
+    final repository = widget.repository;
+    final address = _addr;
+    final transfers = _transfers;
+    final save = widget.saveFile;
+    for (final path in paths) {
+      final key = _downloadKey(path);
+      if (_downloads.isBusy(key)) continue;
+      final entry = _entries.where((item) => item.path == path).firstOrNull;
+      final baseName = entry?.name ?? path.split('/').last;
+      final name = entry?.isDir == true ? '$baseName.zip' : baseName;
+      final job = _downloads.enqueue(
+        key: key,
+        name: name,
+        work: (onProgress) async {
+          final prepared = await repository.prepareDownload(address, sid, [path]);
+          if (!prepared.ok || prepared.downloadId.isEmpty) {
+            return FileDownloadResult(
+              ok: false, savedPath: '', sizeBytes: 0,
+              error: prepared.error.isEmpty
+                  ? 'Không chuẩn bị được tệp tải xuống'
+                  : prepared.error,
+            );
+          }
+          final file = await transfers.fetchToTemp(
+            address: address,
+            downloadId: prepared.downloadId,
+            name: prepared.downloadName,
+            expectedSize: prepared.size,
+            onProgress: onProgress,
+          );
+          if (save == null) {
+            final savedPath = await saveToDownloads(file);
+            return FileDownloadResult(ok: true, savedPath: savedPath, sizeBytes: file.size);
+          }
+          try {
+            final saved = await save(file);
+            return FileDownloadResult(
+              ok: saved, savedPath: '', sizeBytes: file.size,
+              error: saved ? '' : 'Đã hủy lưu tệp',
+            );
+          } finally {
+            await transfers.discard(file);
+          }
+        },
       );
-      return;
-    }
-    setState(() => _busy = false);
-    final DownloadedFile file;
-    try {
-      file = await runWithDownloadProgress(
-        context,
-        name: prepared.downloadName,
-        run: (onProgress) => _transfers.fetchToTemp(
-          address: _addr,
-          downloadId: prepared.downloadId,
-          name: prepared.downloadName,
-          expectedSize: prepared.size,
-          onProgress: onProgress,
-        ),
-      );
-    } catch (e) {
-      if (!mounted) return;
-      _showMessage('Không tải được: $e');
-      return;
-    }
-    final saved = await _save(file);
-    await _transfers.discard(file);
-    if (!mounted) return;
-    if (saved) {
-      _showMessage('Đã tải ${file.name} (${_fmtSize(file.size)})');
+      final pending = _downloadsBySession.putIfAbsent(sid, () => {});
+      pending.add(job.done);
+      unawaited(job.done.then((_) => pending.remove(job.done)));
     }
   }
 
-  Future<void> _downloadSelected() => _downloadPaths(
-      _entries.where((e) => _selected.contains(e.path)).map((e) => e.path).toList());
+  void _downloadSelected() {
+    final paths = _entries.where((e) => _selected.contains(e.path)).map((e) => e.path).toList();
+    _clearSelection();
+    _downloadPaths(paths);
+  }
 
   // ---- xóa nhiều ----
 
@@ -601,7 +626,12 @@ class _SftpBrowserScreenState extends State<SftpBrowserScreenView> {
   // ---- giao diện ----
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: _downloads,
+    builder: (context, _) => _buildScreen(context),
+  );
+
+  Widget _buildScreen(BuildContext context) {
     final scheme = context.scheme;
     final textTheme = Theme.of(context).textTheme;
     final visible = _visible;
@@ -669,6 +699,11 @@ class _SftpBrowserScreenState extends State<SftpBrowserScreenView> {
           if (_busy) const ThrottledLinearProgress(minHeight: 2),
           _pathBar(scheme, textTheme),
           _searchBar(scheme, textTheme, compact),
+          DownloadQueueBanner(
+            queue: _downloads,
+            files: AppDependencies.serverFiles,
+            address: _addr,
+          ),
           if (_selected.isNotEmpty) _selectionBar(scheme, textTheme),
           Expanded(child: _body(scheme, textTheme, visible, compact)),
         ],
@@ -1016,7 +1051,9 @@ class _SftpBrowserScreenState extends State<SftpBrowserScreenView> {
                       IconButton.filledTonal(
                         tooltip: 'Tải về',
                         icon: const Icon(Icons.download_rounded, size: 18),
-                        onPressed: _busy ? null : () => _downloadPaths([entry.path]),
+                        onPressed: _busy || _downloads.isBusy(_downloadKey(entry.path))
+                            ? null
+                            : () => _downloadPaths([entry.path]),
                       ),
                     ],
                   ),
@@ -1126,7 +1163,9 @@ class _SftpBrowserScreenState extends State<SftpBrowserScreenView> {
                     onPressed: _busy ? null : () => _preview(entry),
                   ),
                 FilledButton.tonalIcon(
-                  onPressed: _busy ? null : () => _downloadPaths([entry.path]),
+                  onPressed: _busy || _downloads.isBusy(_downloadKey(entry.path))
+                            ? null
+                            : () => _downloadPaths([entry.path]),
                   icon: const Icon(Icons.download_rounded, size: 18),
                   label: const Text('Tải về'),
                 ),

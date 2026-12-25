@@ -89,6 +89,7 @@ class ToolCallInfo {
     this.targetPath,
     required this.repoTag,
     this.resultBrief = '',
+    this.imageUrls = const [],
   });
 
   final String name;
@@ -98,6 +99,9 @@ class ToolCallInfo {
   final String repoTag;
   final String resultBrief;
 
+  /// Ảnh trong kết quả tool (server đọc từ transcript, còn xem được khi tệp gốc đã xóa).
+  final List<String> imageUrls;
+
   Map<String, dynamic> toJson() => {
     'name': name,
     'args': args,
@@ -105,6 +109,7 @@ class ToolCallInfo {
     'targetPath': targetPath,
     'repoTag': repoTag,
     if (resultBrief.isNotEmpty) 'resultBrief': resultBrief,
+    if (imageUrls.isNotEmpty) 'imageUrls': imageUrls,
   };
 
   factory ToolCallInfo.fromJson(Map<String, dynamic> json) {
@@ -120,6 +125,8 @@ class ToolCallInfo {
       targetPath: json['targetPath'] as String?,
       repoTag: '${json['repoTag'] ?? 'system'}',
       resultBrief: '${json['resultBrief'] ?? ''}',
+      imageUrls:
+          (json['imageUrls'] as List?)?.map((e) => '$e').toList() ?? const [],
     );
   }
 }

@@ -23,6 +23,7 @@ pub const CLAUDE_LIMIT_GROUP_PREFIX: &str = "Claude Code CLI";
 
 mod cache;
 mod cli;
+mod context;
 mod control;
 mod extensions;
 mod file_changes;
@@ -40,6 +41,7 @@ mod watch;
 
 use cache::*;
 pub use cli::*;
+pub use context::context_usage_raw;
 pub use extensions::*;
 use file_changes::*;
 pub use lanes::claude_subagent_detail;

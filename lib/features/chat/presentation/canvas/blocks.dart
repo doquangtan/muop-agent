@@ -1094,7 +1094,7 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
           ),
         ],
         () {
-          final pmPlans = _pmPlansOfTurn(turn);
+          final pmPlans = _pmPlanChipsOfTurn(turn);
           final hasTokens =
               turn.totalInputTokens > 0 || turn.totalOutputTokens > 0;
           if (!hasActions &&

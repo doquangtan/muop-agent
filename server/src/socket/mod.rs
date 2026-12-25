@@ -301,6 +301,7 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
     crate::explore::init(io.clone());
     crate::docker::watch::init(io.clone());
     crate::processes::watch::init(io.clone());
+    crate::update::attach_socket(io.clone());
     io.ns("/", move |socket: SocketRef| {
         tracing::info!("⚡ Socket.IO Client connected: {}", socket.id);
         // Chỉ socket cục bộ (không đi qua Proxy/LAN xa) mới vào room `local-only` để nhận `proxy:status` & mã 6 số OTP local
@@ -478,6 +479,9 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
         if let Ok(val) = serde_json::to_value(crate::bridge::status()) {
             let _ = socket.emit("bridge:status", &val);
         }
+
+        // Trạng thái cập nhật OTA hiện tại cho client vừa kết nối (không polling)
+        crate::update::emit_status_to_socket(socket.clone());
 
         // Quota hiện tại cho client vừa kết nối: server chỉ phát `quotas:update` khi số liệu thay đổi,
         // nên nếu không gửi ngay, client mới (hoặc app mở lại) sẽ không thấy quota cho tới lần đổi kế tiếp.

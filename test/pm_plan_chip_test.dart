@@ -316,4 +316,58 @@ void main() {
     expect(find.byKey(const Key('pm-plan-open-map')), findsNothing);
     expect(changed, 1, reason: 'canvas phải được báo để tải lại chip');
   });
+
+  ToolCallInfo mcpCall(String tool, Map<String, dynamic> args) => ToolCallInfo(
+    name: 'call_mcp_tool',
+    args: {'ServerName': 'muop-agent', 'ToolName': tool, 'Arguments': args},
+    summaryLabel: tool,
+    repoTag: '',
+  );
+
+  testWidgets('tool PM trong lượt tác động tới kế hoạch cũ: chip hiện ở đúng bong bóng đó', (
+    tester,
+  ) async {
+    // Kế hoạch lập trước mọi lượt; lượt 2 (bước 2-3) gọi pm_add_task với planId của nó
+    final touched = session.copyWith(
+      steps: [
+        session.steps[0],
+        session.steps[1],
+        session.steps[2],
+        session.steps[3].copyWith(
+          toolCalls: [
+            mcpCall('pm_add_task', {'planId': 'plan-old', 'task': {}}),
+          ],
+        ),
+      ],
+    );
+    await pumpCanvas(
+      tester,
+      _PlanRepo(plans: [_plan(status: 'executing', id: 'plan-old', createdAt: '2026-12-22T08:00:00.000Z')]),
+      conversation: touched,
+    );
+    expect(find.byKey(const Key('chat-turn-pm-plan-plan-old')), findsOneWidget);
+    // Kế hoạch đang chạy chỉ được chạm bởi tool, nên không có banner trong bong bóng
+    expect(find.byKey(const ValueKey('pm-plan-banner-plan-old')), findsNothing);
+  });
+
+  testWidgets('tool PM chỉ đọc không làm hiện chip Sơ đồ phân rã', (tester) async {
+    final readOnly = session.copyWith(
+      steps: [
+        session.steps[0],
+        session.steps[1],
+        session.steps[2],
+        session.steps[3].copyWith(
+          toolCalls: [
+            mcpCall('delegate_plan_status', {'planId': 'plan-old'}),
+          ],
+        ),
+      ],
+    );
+    await pumpCanvas(
+      tester,
+      _PlanRepo(plans: [_plan(status: 'executing', id: 'plan-old', createdAt: '2026-12-22T08:00:00.000Z')]),
+      conversation: readOnly,
+    );
+    expect(find.byKey(const Key('chat-turn-pm-plan-plan-old')), findsNothing);
+  });
 }

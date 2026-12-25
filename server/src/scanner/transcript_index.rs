@@ -682,6 +682,7 @@ mod agy_tool_result_tests {
                 repo_tag: String::new(),
                 tool_use_id: String::new(),
                 result_brief: String::new(),
+                image_urls: Vec::new(),
             })
             .collect();
         s

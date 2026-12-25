@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -11,14 +12,18 @@ import 'package:muop_agent/features/server_files/domain/server_file_entities.dar
 import 'package:muop_agent/features/server_files/domain/server_files_repository.dart';
 import 'package:muop_agent/features/server_files/presentation/server_file_browser_sheet.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
+import 'package:muop_agent/features/sftp/data/download_queue.dart';
 
 class _FakeServerFilesRepo implements ServerFilesRepository {
   _FakeServerFilesRepo({
     required this.gitStatus,
     this.commitCompleter,
     this.commitResponse,
+    this.entries = const [],
   });
 
+  final List<ServerFileEntry> entries;
+  final List<String> openedDownloads = [];
   ServerGitStatus gitStatus;
   Completer<GitCommitCreateResponse>? commitCompleter;
   GitCommitCreateResponse? commitResponse;
@@ -35,7 +40,7 @@ class _FakeServerFilesRepo implements ServerFilesRepository {
       ok: true,
       currentPath: path,
       parentPath: '/',
-      entries: const [],
+      entries: entries,
     );
   }
 
@@ -74,7 +79,11 @@ class _FakeServerFilesRepo implements ServerFilesRepository {
     required String address,
     required String remotePath,
     void Function(int receivedBytes, int totalBytes)? onProgress,
-  }) async => const FileDownloadResult(ok: true, savedPath: '', sizeBytes: 0);
+  }) async => const FileDownloadResult(
+    ok: true,
+    savedPath: 'content://media/external/downloads/42',
+    sizeBytes: 100,
+  );
 
   @override
   Future<ServerFileLinesResponse> fetchServerFileLines({
@@ -91,8 +100,10 @@ class _FakeServerFilesRepo implements ServerFilesRepository {
   }) => '';
 
   @override
-  Future<({bool ok, String error})> openDownloadedFile(String savedPath) async =>
-      (ok: true, error: '');
+  Future<({bool ok, String error})> openDownloadedFile(String savedPath) async {
+    openedDownloads.add(savedPath);
+    return (ok: true, error: '');
+  }
 
   @override
   Future<ServerFileReadResponse> readServerFile({
@@ -151,6 +162,64 @@ ChatCanvasView _buildCanvas({
 }
 
 void main() {
+  for (final (name, button, hidden) in [
+    ('release.APK', 'Chia sẻ', 'Mở tệp'),
+    ('readme.pdf', 'Mở tệp', 'Chia sẻ'),
+  ]) {
+    testWidgets('Android hiển thị $button cho tệp $name đã lưu vào Downloads', (
+      tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      tester.view.physicalSize = const Size(390, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final queue = DownloadQueue();
+      addTearDown(queue.dispose);
+      final repository = _FakeServerFilesRepo(
+        gitStatus: const ServerGitStatus(ok: true, isRepo: false, kinds: {}),
+        entries: [
+          ServerFileEntry(
+            name: name,
+            path: '/downloads/$name',
+            isDir: false,
+            size: 100,
+            modifiedAt: DateTime(2026),
+          ),
+        ],
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ServerFileBrowserSheetView(
+              serverAddress: 'http://127.0.0.1:8787',
+              initialPath: '/downloads',
+              projects: const [],
+              sessionFiles: const [],
+              repository: repository,
+              downloadQueue: queue,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Tải về'));
+      await tester.pumpAndSettle();
+      expect(find.text('Đã lưu $name'), findsOneWidget);
+      expect(find.text(hidden), findsNothing);
+      final action = find.widgetWithText(FilledButton, button);
+      expect(action, findsOneWidget);
+      await tester.tap(action);
+      await tester.pump();
+      expect(
+        repository.openedDownloads,
+        ['content://media/external/downloads/42'],
+      );
+    });
+  }
+
+
   group('TokenPairChips & Chat Bubbles & Task Banner', () {
     test('formatCompactTokenCount và estimatePromptTokens định dạng chính xác', () {
       expect(formatCompactTokenCount(0), '0');

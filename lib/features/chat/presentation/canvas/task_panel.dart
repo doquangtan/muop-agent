@@ -15,6 +15,9 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
     final session = widget.session;
     final stream = widget.activeStream;
     final lastDownloaded = widget.lastDownloadedFilePath;
+    final downloadedName =
+        widget.lastDownloadedFileName ?? lastDownloaded?.split('/').last ?? '';
+    final downloadAction = DownloadedFileAction.forName(downloadedName);
 
     final currentFilesSignature = _filesTouchedSignature(
       session?.filesTouched ?? const <FileTouchRecord>[],
@@ -195,7 +198,7 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
                       borderRadius: BorderRadius.circular(8),
                     ),
                     child: Text(
-                      'Mở tệp',
+                      downloadAction.label,
                       style: TextStyle(
                         fontSize: 11,
                         fontWeight: FontWeight.w700,
@@ -550,12 +553,13 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
                             ),
                     ),
                     const SizedBox(width: 6),
-                    // Nút Mở tệp vừa tải về (nếu có)
+                    // Hành động cho tệp vừa tải về
                     if (lastDownloaded != null &&
                         lastDownloaded.trim().isNotEmpty) ...[
                       InkWell(
                         borderRadius: BorderRadius.circular(6),
-                        onTap: () => widget.onOpenDownloadedFile(lastDownloaded),
+                        onTap: () =>
+                            widget.onOpenDownloadedFile(lastDownloaded),
                         child: Container(
                           padding: const EdgeInsets.symmetric(
                             horizontal: 6,
@@ -572,15 +576,17 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Icon(
-                                Icons.open_in_new_rounded,
+                                downloadAction.icon,
                                 size: 11,
                                 color: context.status.success,
                               ),
                               const SizedBox(width: 3),
                               Text(
-                                isMobile
+                                downloadAction == DownloadedFileAction.share
+                                    ? downloadAction.label
+                                    : isMobile
                                     ? 'Tệp'
-                                    : 'Mở: ${lastDownloaded.split('/').last}',
+                                    : 'Mở: $downloadedName',
                                 style: textTheme.labelSmall?.copyWith(
                                   fontSize: 9.5,
                                   fontWeight: FontWeight.w700,

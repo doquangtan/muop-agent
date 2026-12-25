@@ -1,4 +1,5 @@
 use crate::chat::AppState;
+use crate::infra::app_version::app_version;
 use crate::local_auth::verify::ProxyActorContext;
 use crate::scanner;
 use axum::{extract::State, response::IntoResponse, Extension, Json};
@@ -15,6 +16,7 @@ pub async fn handle_ping(actor: Option<Extension<ProxyActorContext>>) -> impl In
             "status": "ok",
             "app": "muop-agent-rust-server",
             "engine": "rust-axum-socketio",
+            "serverVersion": app_version(),
             "timestamp": Utc::now().to_rfc3339(),
         }));
     }
@@ -24,6 +26,7 @@ pub async fn handle_ping(actor: Option<Extension<ProxyActorContext>>) -> impl In
         "status": "ok",
         "app": "muop-agent-rust-server",
         "engine": "rust-axum-socketio",
+        "serverVersion": app_version(),
         "hostname": hostname,
         "ips": ips,
         "port": scanner::DEFAULT_PORT,

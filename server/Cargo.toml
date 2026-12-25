@@ -1,6 +1,6 @@
 [package]
 name = "muop-agent-server"
-version = "1.0.0"
+version = "1.1.22"
 edition = "2021"
 description = "Mướp Agent Monitor Rust Backend Server (REST + Socket.IO Realtime)"
 

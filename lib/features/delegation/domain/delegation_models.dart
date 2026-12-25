@@ -33,6 +33,8 @@ String pmFailureKindLabel(String failureKind) => switch (failureKind) {
   'fallback_exhausted' => 'hết model dự phòng',
   'cli_error' => 'lỗi CLI',
   'worker_blocked' => 'worker bị chặn',
+  'quota_ceiling' => 'Quota CLI điều phối dưới mức tối thiểu',
+  'test_failed' => 'Tester phát hiện lỗi',
   'interrupted' => 'gián đoạn',
   '' => 'không rõ nguyên nhân',
   _ => failureKind,
@@ -81,6 +83,8 @@ String pmEventKindLabel(String kind) => switch (kind) {
   'verify_requested' => 'Đang kiểm chứng',
   'plan_closed' => 'Đã đóng kế hoạch',
   'coordinator_changed' => 'Đổi điều phối viên',
+  'plan_revision_requested' => 'Đã yêu cầu sửa kế hoạch',
+  'plan_revised' => 'Đã sửa kế hoạch',
   '' => 'Sự kiện PM',
   _ => 'Sự kiện PM ($kind)',
 };
@@ -88,6 +92,14 @@ String pmEventKindLabel(String kind) => switch (kind) {
 List<String> _stringListOf(Object? raw) {
   if (raw is! List) return const <String>[];
   return [for (final item in raw) '$item'];
+}
+
+List<String> _strictStringListOf(Object? raw) {
+  if (raw is! List) return const <String>[];
+  return [
+    for (final item in raw)
+      if (item is String && item.trim().isNotEmpty) item.trim(),
+  ];
 }
 
 Map<String, dynamic> _mapOf(Object? raw) {
@@ -208,9 +220,9 @@ class DelegationSettings {
   final int decisionTimeoutMins;
   final int maxVerifyRounds;
 
-  /// Trần mức đã dùng của quota 5 giờ (0..100, 0 = tắt). Khi quota 5h của CLI
-  /// cùng loại với điều phối viên đã dùng ≥ trần này thì không giao việc cho
-  /// model cùng CLI đó.
+  /// Mức quota 5 giờ CÒN LẠI tối thiểu (0..100, 0 = tắt). Khi quota 5h còn lại
+  /// của CLI cùng loại với điều phối viên thấp hơn mức này thì không giao việc
+  /// cho model cùng CLI đó.
   final int coordinatorQuotaCeilingPct;
 
   /// Ưu tiên model theo độ khó của task/wave (`'small'` | `'medium'` | `'large'` → model ID).
@@ -438,6 +450,9 @@ class PmPlanTask {
     this.fallbackAttempts = 0,
     this.retriesUsed = 0,
     this.filesModified = const [],
+    this.userNote = '',
+    this.noteStatus = '',
+    this.coordinatorReply = '',
   });
 
   final String id;
@@ -461,6 +476,18 @@ class PmPlanTask {
   final int fallbackAttempts;
   final int retriesUsed;
   final List<String> filesModified;
+
+  /// Ghi chú của người dùng cho bước này khi kế hoạch đang chờ duyệt (rỗng = không có).
+  final String userNote;
+
+  /// `''` (không có ghi chú) | `open` (chờ điều phối viên xử lý) | `addressed` (đã trả lời/sửa).
+  final String noteStatus;
+
+  /// Phản hồi của điều phối viên cho ghi chú.
+  final String coordinatorReply;
+
+  /// Ghi chú đang chờ điều phối viên xử lý (khớp điều kiện `revision_event` phía server).
+  bool get hasOpenNote => noteStatus == 'open' && userNote.isNotEmpty;
 
   String get providerLabel => pmProviderLabel(assignedModel);
 
@@ -501,6 +528,9 @@ class PmPlanTask {
     fallbackAttempts: _intOf(json['fallbackAttempts']),
     retriesUsed: _intOf(json['retriesUsed']),
     filesModified: _stringListOf(json['filesModified']),
+    userNote: _strOf(json['userNote']),
+    noteStatus: _strOf(json['noteStatus']),
+    coordinatorReply: _strOf(json['coordinatorReply']),
   );
 }
 
@@ -519,6 +549,8 @@ class PmPlan {
     this.autoApproved = false,
     this.rejectReason = '',
     this.verifyRound = 0,
+    this.revision = 0,
+    this.revisionRequested = false,
     this.createdAt = '',
     this.updatedAt = '',
   });
@@ -534,9 +566,19 @@ class PmPlan {
   final bool autoApproved;
   final String rejectReason;
   final int verifyRound;
+
+  /// Số lần kế hoạch đã được điều phối viên sửa khi chờ duyệt.
+  final int revision;
+
+  /// Người dùng đã yêu cầu điều phối viên sửa và chưa có bản sửa mới.
+  final bool revisionRequested;
   final List<PmPlanTask> tasks;
   final String createdAt;
   final String updatedAt;
+
+  /// Các bước đang có ghi chú chờ điều phối viên xử lý, theo thứ tự trong kế hoạch.
+  List<PmPlanTask> get openNotes =>
+      tasks.where((t) => t.hasOpenNote).toList(growable: false);
 
   bool get isPendingApproval => status == 'pending_approval';
   bool get isExecuting => status == 'executing' || status == 'approved';
@@ -613,6 +655,8 @@ class PmPlan {
       autoApproved: json['autoApproved'] == true,
       rejectReason: _strOf(json['rejectReason']),
       verifyRound: _intOf(json['verifyRound']),
+      revision: _intOf(json['revision']),
+      revisionRequested: json['revisionRequested'] == true,
       tasks: tasks,
       createdAt: _strOf(json['createdAt']),
       updatedAt: _strOf(json['updatedAt']),
@@ -764,6 +808,9 @@ class PmEventTaskFailedPayload {
     this.maxTaskRetries = 0,
     this.options = const [],
     this.suggestedModels = const [],
+    this.quotaHint = '',
+    this.recommendations = const [],
+    this.fixHint = '',
   });
 
   final String planTaskId;
@@ -777,6 +824,15 @@ class PmEventTaskFailedPayload {
   final int maxTaskRetries;
   final List<String> options;
   final List<String> suggestedModels;
+
+  /// Gợi ý tiếng Việt của server khi lỗi liên quan quota (rỗng nếu không có).
+  final String quotaHint;
+
+  /// Danh sách khuyến nghị sửa lỗi do worker tester trả về (rỗng nếu không có).
+  final List<String> recommendations;
+
+  /// Gợi ý hướng xử lý ngắn do server gắn cho lỗi kiểm thử (rỗng nếu không có).
+  final String fixHint;
 
   factory PmEventTaskFailedPayload.fromJson(Map<String, dynamic> json) {
     final rawPartial = json['partial'];
@@ -794,6 +850,11 @@ class PmEventTaskFailedPayload {
       maxTaskRetries: _intOf(json['maxTaskRetries']),
       options: _stringListOf(json['options']),
       suggestedModels: _stringListOf(json['suggestedModels']),
+      quotaHint: _strOf(json['quotaHint']).trim(),
+      recommendations: _strictStringListOf(json['recommendations']),
+      fixHint: json['fixHint'] is String
+          ? (json['fixHint'] as String).trim()
+          : '',
     );
   }
 }

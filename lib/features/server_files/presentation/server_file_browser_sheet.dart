@@ -18,9 +18,11 @@ import 'package:muop_agent/features/lsp/domain/lsp_entities.dart';
 import 'package:muop_agent/features/lsp/presentation/lsp_settings_screen.dart';
 import 'package:muop_agent/features/projects/domain/project_entities.dart';
 import 'package:muop_agent/features/projects/presentation/project_git_history_sheet.dart';
-import 'package:muop_agent/features/sftp/presentation/download_progress.dart';
+import 'package:muop_agent/features/sftp/data/download_queue.dart';
+import 'package:muop_agent/features/sftp/presentation/download_queue_view.dart';
 import 'package:muop_agent/features/server_files/domain/server_file_entities.dart';
 import 'package:muop_agent/features/server_files/domain/server_files_repository.dart';
+import 'package:muop_agent/features/server_files/presentation/downloaded_file_action.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:muop_agent/core/state/server_address_provider.dart';
@@ -311,6 +313,7 @@ class ServerFileBrowserSheetView extends StatefulWidget {
     this.initialGitStatus,
     this.onGitCommitted,
     this.repository,
+    this.downloadQueue,
   });
   final String serverAddress;
   final String initialPath;
@@ -324,6 +327,7 @@ class ServerFileBrowserSheetView extends StatefulWidget {
   final ServerGitStatus? initialGitStatus;
   final VoidCallback? onGitCommitted;
   final ServerFilesRepository? repository;
+  final DownloadQueue? downloadQueue;
 
   @override
   State<ServerFileBrowserSheetView> createState() => _ServerFileBrowserSheetState();
@@ -352,19 +356,18 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
   String _commitSuccess = '';
 
   final Set<String> _selectedFilePaths = {};
-  bool _isBatchDownloading = false;
-
-  String? _downloadingPath;
-  int _receivedBytes = 0;
-  int _totalBytes = 0;
-  String? _lastSavedPath;
-  String? _downloadError;
   /// Thư mục đang hiển thị và đang được server theo dõi (`explore:`)
   String? _watchedDir;
   StreamSubscription<String>? _changedSub;
 
   ServerFilesRepository get _repo =>
       widget.repository ?? AppDependencies.serverFiles;
+
+  DownloadQueue get _downloads => widget.downloadQueue ?? AppDependencies.downloads;
+
+  DownloadJob? _downloadFor(String path) => _downloads.jobFor(
+    (address: widget.serverAddress, hostId: 0, path: path),
+  );
 
   String get _gitProjectPath {
     final p = widget.initialPath.trim();
@@ -529,115 +532,40 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
     if (res.ok) _setWatch(res.currentPath);
   }
 
-  Future<void> _downloadFile(String remotePath) async {
-    if (_downloadingPath != null) return;
-    setState(() {
-      _downloadingPath = remotePath;
-      _receivedBytes = 0;
-      _totalBytes = 0;
-      _lastSavedPath = null;
-      _downloadError = null;
-    });
-
-    final res = await AppDependencies.serverFiles.downloadFileFromServer(
-      address: widget.serverAddress,
-      remotePath: remotePath,
-      onProgress: (received, total) {
-        if (!mounted) return;
-        setState(() {
-          _receivedBytes = received;
-          _totalBytes = total;
-        });
-      },
+  void _downloadFile(String remotePath) {
+    _downloads.enqueueServerFile(
+      _repo, address: widget.serverAddress, path: remotePath,
     );
-
-    if (!mounted) return;
-    setState(() {
-      _downloadingPath = null;
-      if (res.ok) {
-        _lastSavedPath = res.savedPath;
-      } else {
-        _downloadError = res.error;
-      }
-    });
-
-    if (res.ok) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Đã tải file về máy: ${res.savedPath}'),
-          duration: const Duration(seconds: 5),
-          action: SnackBarAction(
-            label: 'Mở tệp',
-            onPressed: () {
-              AppDependencies.serverFiles.openDownloadedFile(res.savedPath);
-            },
-          ),
-        ),
-      );
-    }
   }
 
-  Future<void> _downloadSelectedBatch() async {
-    if (_selectedFilePaths.isEmpty || _isBatchDownloading) return;
-    final targets = _selectedFilePaths.toList();
-    setState(() {
-      _isBatchDownloading = true;
-      _downloadError = null;
-    });
-
-    int successCount = 0;
-    String lastPath = '';
-    for (final remotePath in targets) {
-      if (!mounted) break;
-      setState(() {
-        _downloadingPath = remotePath;
-        _receivedBytes = 0;
-        _totalBytes = 0;
-      });
-      final res = await AppDependencies.serverFiles.downloadFileFromServer(
-        address: widget.serverAddress,
-        remotePath: remotePath,
-        onProgress: (r, t) {
-          if (!mounted) return;
-          setState(() {
-            _receivedBytes = r;
-            _totalBytes = t;
-          });
-        },
-      );
-      if (res.ok) {
-        successCount++;
-        lastPath = res.savedPath;
-      }
+  void _downloadSelectedBatch() {
+    final paths = _selectedFilePaths.toList();
+    setState(_selectedFilePaths.clear);
+    for (final path in paths) {
+      _downloadFile(path);
     }
-
-    if (!mounted) return;
-    setState(() {
-      _isBatchDownloading = false;
-      _downloadingPath = null;
-      _selectedFilePaths.clear();
-      if (lastPath.isNotEmpty) {
-        _lastSavedPath = lastPath;
-      }
-    });
-
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          'Đã tải hàng loạt $successCount/${targets.length} tệp về thiết bị!',
-        ),
-      ),
-    );
   }
 
   List<GroupedFileChange> get _groupedSessionFiles =>
       GroupedFileChange.groupRecords(widget.sessionFiles);
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: _downloads,
+    builder: (context, _) => _buildBrowser(context),
+  );
+
+  Widget _buildBrowser(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
     final isMobile = MediaQuery.sizeOf(context).width < 680;
+    final lastSaved = _downloads.jobs.where((job) =>
+      job.key.address == widget.serverAddress &&
+      job.key.hostId == 0 &&
+      job.result?.ok == true &&
+      job.result!.savedPath.isNotEmpty
+    ).lastOrNull;
+    final fileAction = DownloadedFileAction.forName(lastSaved?.name ?? '');
     final groupedFiles = _groupedSessionFiles;
     final bool hasGitRepo = _gitStatus != null && _gitStatus!.ok && _gitStatus!.isRepo;
     final int changesBadgeCount =
@@ -808,8 +736,7 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
                 ),
                 const SizedBox(width: 6),
                 FilledButton.icon(
-                  onPressed:
-                      _isBatchDownloading ? null : _downloadSelectedBatch,
+                  onPressed: _downloadSelectedBatch,
                   style: FilledButton.styleFrom(
                     visualDensity: VisualDensity.compact,
                   ),
@@ -820,47 +747,13 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
             ),
           ),
 
-        if (_downloadingPath != null)
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            color: colorScheme.primaryContainer.withAlpha(110),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    const ThrottledSpinner(size: 13, strokeWidth: 2),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        'Đang tải qua SFTP/HTTP: ${_downloadingPath!.split('/').last}...',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: textTheme.labelSmall?.copyWith(
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                    Text(
-                      _totalBytes > 0
-                          ? '${((_receivedBytes * 100) / _totalBytes).clamp(0, 100).toStringAsFixed(0)}% · ${formatDownloadSize(_receivedBytes)} / ${formatDownloadSize(_totalBytes)}'
-                          : formatDownloadSize(_receivedBytes),
-                      style: textTheme.labelSmall?.copyWith(
-                        fontFamily: 'monospace',
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 5),
-                LinearProgressIndicator(
-                  value: _totalBytes > 0 ? _receivedBytes / _totalBytes : null,
-                  borderRadius: BorderRadius.circular(4),
-                ),
-              ],
-            ),
-          ),
+        DownloadQueueBanner(
+          queue: _downloads,
+          files: _repo,
+          address: widget.serverAddress,
+        ),
 
-        if (_lastSavedPath != null)
+        if (lastSaved != null)
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
             color: context.status.success.withAlpha(30),
@@ -874,7 +767,7 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: SelectableText(
-                    'Đã lưu: $_lastSavedPath',
+                    'Đã lưu ${lastSaved.name}',
                     style: textTheme.labelSmall?.copyWith(
                       color: context.status.success,
                       fontWeight: FontWeight.w700,
@@ -884,18 +777,11 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
                 ),
                 const SizedBox(width: 6),
                 FilledButton.tonalIcon(
-                  onPressed: () async {
-                    final openRes = await AppDependencies.serverFiles.openDownloadedFile(_lastSavedPath!);
-                    if (!openRes.ok && context.mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text(
-                            'Không thể mở bằng ứng dụng ngoài: ${openRes.error}',
-                          ),
-                        ),
-                      );
-                    }
-                  },
+                  onPressed: () => fileAction.launch(
+                    context,
+                    _repo,
+                    lastSaved.result!.savedPath,
+                  ),
                   style: FilledButton.styleFrom(
                     visualDensity: VisualDensity.compact,
                     padding: const EdgeInsets.symmetric(
@@ -903,10 +789,10 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
                       vertical: 4,
                     ),
                   ),
-                  icon: const Icon(Icons.open_in_new_rounded, size: 14),
-                  label: const Text(
-                    'Mở tệp',
-                    style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
+                  icon: Icon(fileAction.icon, size: 14),
+                  label: Text(
+                    fileAction.label,
+                    style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
                   ),
                 ),
                 IconButton(
@@ -914,7 +800,7 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
                   visualDensity: VisualDensity.compact,
                   icon: const Icon(Icons.copy_rounded, size: 14),
                   onPressed: () {
-                    Clipboard.setData(ClipboardData(text: _lastSavedPath!));
+                    Clipboard.setData(ClipboardData(text: lastSaved.result!.savedPath));
                     ScaffoldMessenger.of(context).showSnackBar(
                       const SnackBar(
                         content: Text('Đã sao chép đường dẫn tệp vừa tải'),
@@ -922,31 +808,6 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
                       ),
                     );
                   },
-                ),
-              ],
-            ),
-          ),
-
-        if (_downloadError != null)
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-            color: context.scheme.error.withAlpha(30),
-            child: Row(
-              children: [
-                Icon(
-                  Icons.error_outline_rounded,
-                  size: 15,
-                  color: context.scheme.error,
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    'Lỗi tải tệp: $_downloadError',
-                    style: textTheme.labelSmall?.copyWith(
-                      color: context.scheme.error,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
                 ),
               ],
             ),
@@ -1253,8 +1114,8 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
                               const SizedBox(height: 4),
                           itemBuilder: (context, idx) {
                             final entry = filtered[idx];
-                            final isDownloadingThis =
-                                _downloadingPath == entry.path;
+                            final download = _downloadFor(entry.path);
+                            final isDownloadingThis = download?.busy == true;
                             final isSelected =
                                 _selectedFilePaths.contains(entry.path);
 
@@ -1291,7 +1152,7 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
                                         colorScheme,
                                         textTheme,
                                         isSelected: isSelected,
-                                        isDownloadingThis: isDownloadingThis,
+                                        download: download,
                                       )
                                     : Row(
                                   children: [
@@ -1435,7 +1296,9 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
                                                 size: 14,
                                               ),
                                         label: Text(
-                                          isMobile ? 'Tải' : 'Tải về',
+                                          isDownloadingThis
+                                              ? downloadStatusText(download!)
+                                              : 'Tải về',
                                           style: const TextStyle(fontSize: 11.5),
                                         ),
                                       ),
@@ -1458,8 +1321,9 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
     ColorScheme colorScheme,
     TextTheme textTheme, {
     required bool isSelected,
-    required bool isDownloadingThis,
+    required DownloadJob? download,
   }) {
+    final isDownloadingThis = download?.busy == true;
     final meta = [
       entry.permissions,
       if (!entry.isDir) entry.formattedSize,
@@ -1516,12 +1380,16 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
               )
             else
               IconButton.filledTonal(
-                tooltip: 'Tải về',
+                tooltip: isDownloadingThis
+                    ? downloadStatusText(download!)
+                    : 'Tải về',
                 visualDensity: VisualDensity.compact,
                 onPressed:
                     isDownloadingThis ? null : () => _downloadFile(entry.path),
                 icon: isDownloadingThis
-                    ? const ThrottledSpinner(size: 14, strokeWidth: 2)
+                    ? (download!.percent == null
+                        ? const ThrottledSpinner(size: 14, strokeWidth: 2)
+                        : Text('${download.percent}%'))
                     : const Icon(Icons.download_rounded, size: 18),
               ),
           ],
@@ -2225,7 +2093,7 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
                 IconButton.filledTonal(
                   tooltip: 'Tải file về máy',
                   visualDensity: VisualDensity.compact,
-                  onPressed: _downloadingPath == change.path
+                  onPressed: _downloadFor(change.path)?.busy == true
                       ? null
                       : () => _downloadFile(change.path),
                   icon: const Icon(Icons.download_rounded, size: 15),
@@ -2362,7 +2230,7 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
                     IconButton.filledTonal(
                       tooltip: 'Tải file về máy',
                       visualDensity: VisualDensity.compact,
-                      onPressed: _downloadingPath == f.path
+                      onPressed: _downloadFor(f.path)?.busy == true
                           ? null
                           : () => _downloadFile(f.path),
                       icon: const Icon(Icons.download_rounded, size: 15),
@@ -2598,9 +2466,13 @@ class _FileDiffAndContentPaneState extends State<FileDiffAndContentPane> {
   ServerFileReadResponse? _readResponse;
   int _selectedTab = 0; // 0 = Changes (Diff), 1 = Full File Content
   int _markdownViewMode = 0; // 0 = Preview (Bản xem trước), 1 = Raw Source (Mã nguồn)
-  bool _isDownloading = false;
-  double _downloadProgress = 0.0;
-  String? _downloadedLocalPath;
+  DownloadQueue get _downloads => AppDependencies.downloads;
+  DownloadJob? get _fileDownload => _downloads.jobFor(
+    (address: widget.serverAddress, hostId: 0, path: _currentFilePath),
+  );
+  bool get _isDownloading => _fileDownload?.busy == true;
+  String? get _downloadedLocalPath =>
+      _fileDownload?.result?.ok == true ? _fileDownload!.result!.savedPath : null;
   final TransformationController _imageTransformController =
       TransformationController();
   double _currentImageScale = 1.0;
@@ -3094,7 +2966,6 @@ class _FileDiffAndContentPaneState extends State<FileDiffAndContentPane> {
   void didUpdateWidget(covariant FileDiffAndContentPane oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.filePath != widget.filePath) {
-      _downloadedLocalPath = null;
       _currentPath = null;
       _navStack.clear();
       _fetchFileDetail();
@@ -3251,52 +3122,25 @@ class _FileDiffAndContentPaneState extends State<FileDiffAndContentPane> {
     }
   }
 
-  Future<void> _downloadAndTrack() async {
-    if (_isDownloading) return;
-    setState(() {
-      _isDownloading = true;
-      _downloadProgress = 0.0;
-    });
-    final res = await AppDependencies.serverFiles.downloadFileFromServer(
+  void _downloadAndTrack() {
+    _downloads.enqueueServerFile(
+      AppDependencies.serverFiles,
       address: widget.serverAddress,
-      remotePath: _currentFilePath,
-      onProgress: (received, total) {
-        if (!mounted) return;
-        setState(() {
-          if (total > 0) {
-            _downloadProgress = (received / total).clamp(0.0, 1.0);
-          } else {
-            _downloadProgress = (_downloadProgress + 0.08).clamp(0.0, 0.95);
-          }
-        });
-      },
+      path: _currentFilePath,
     );
-    if (!mounted) return;
-    setState(() {
-      _isDownloading = false;
-      if (res.ok) {
-        _downloadProgress = 1.0;
-        _downloadedLocalPath = res.savedPath;
-      }
-    });
-    if (res.ok) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Đã tải xong: ${res.savedPath}'),
-          action: SnackBarAction(
-            label: 'Mở tệp',
-            onPressed: () => AppDependencies.serverFiles.openDownloadedFile(res.savedPath),
-          ),
-        ),
-      );
-    }
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: _downloads,
+    builder: (context, _) => _buildPreview(context),
+  );
+
+  Widget _buildPreview(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
     final filename = _currentFilePath.split('/').last;
+    final fileAction = DownloadedFileAction.forName(filename);
     final agentDiff = widget.groupedChange?.diffPreview.trim() ?? '';
     final gitDiff = _readResponse?.gitDiff.trim() ?? '';
     final combinedDiff = agentDiff.isNotEmpty
@@ -3345,11 +3189,14 @@ class _FileDiffAndContentPaneState extends State<FileDiffAndContentPane> {
                 ),
               ),
               ..._buildCodeToolButtons(context),
-              // Khi tải về xong: Thay thế hoàn toàn bằng nút Mở tệp
+              // Khi tải về xong, hiện hành động phù hợp với kiểu tệp.
               if (_downloadedLocalPath != null) ...[
                 FilledButton.icon(
-                  onPressed: () =>
-                      AppDependencies.serverFiles.openDownloadedFile(_downloadedLocalPath!),
+                  onPressed: () => fileAction.launch(
+                    context,
+                    AppDependencies.serverFiles,
+                    _downloadedLocalPath!,
+                  ),
                   style: FilledButton.styleFrom(
                     visualDensity: VisualDensity.compact,
                     backgroundColor: context.status.success,
@@ -3358,10 +3205,10 @@ class _FileDiffAndContentPaneState extends State<FileDiffAndContentPane> {
                       borderRadius: BorderRadius.circular(10),
                     ),
                   ),
-                  icon: const Icon(Icons.open_in_new_rounded, size: 15),
-                  label: const Text(
-                    'Mở tệp',
-                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                  icon: Icon(fileAction.icon, size: 15),
+                  label: Text(
+                    fileAction.label,
+                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
                   ),
                 ),
                 const SizedBox(width: 2),
@@ -3583,6 +3430,10 @@ class _FileDiffAndContentPaneState extends State<FileDiffAndContentPane> {
     }
 
     if (resp.isBinary) {
+      final fileAction = DownloadedFileAction.forName(_currentFilePath);
+      final instructions = fileAction == DownloadedFileAction.share
+          ? 'Tải tệp về máy để chia sẻ.'
+          : 'Tải tệp về máy để mở.';
       return Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -3594,14 +3445,17 @@ class _FileDiffAndContentPaneState extends State<FileDiffAndContentPane> {
             ),
             const SizedBox(height: 10),
             Text(
-              'Đây là tệp nhị phân (${(resp.size / 1024).toStringAsFixed(1)} KB). Hãy tải về máy để mở.',
+              'Đây là tệp nhị phân (${(resp.size / 1024).toStringAsFixed(1)} KB). $instructions',
               style: textTheme.bodySmall,
             ),
             const SizedBox(height: 14),
             if (_downloadedLocalPath != null)
               FilledButton.icon(
-                onPressed: () =>
-                    AppDependencies.serverFiles.openDownloadedFile(_downloadedLocalPath!),
+                onPressed: () => fileAction.launch(
+                  context,
+                  AppDependencies.serverFiles,
+                  _downloadedLocalPath!,
+                ),
                 style: FilledButton.styleFrom(
                   backgroundColor: context.status.success,
                   foregroundColor: context.scheme.onPrimary,
@@ -3611,10 +3465,10 @@ class _FileDiffAndContentPaneState extends State<FileDiffAndContentPane> {
                     borderRadius: BorderRadius.circular(10),
                   ),
                 ),
-                icon: const Icon(Icons.open_in_new_rounded, size: 16),
-                label: const Text(
-                  'Mở tệp đã tải',
-                  style: TextStyle(fontWeight: FontWeight.w700),
+                icon: Icon(fileAction.icon, size: 16),
+                label: Text(
+                  fileAction.label,
+                  style: const TextStyle(fontWeight: FontWeight.w700),
                 ),
               )
             else
@@ -4228,107 +4082,17 @@ class _FileDiffAndContentPaneState extends State<FileDiffAndContentPane> {
     );
   }
 
-  /// Nút tải về có hiệu ứng đổ màu từ trái sang phải theo % tiến độ tải về
   Widget _buildProgressDownloadButton(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final int percent = (_downloadProgress * 100).toInt().clamp(0, 100);
-
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(10),
-        onTap: _isDownloading ? null : _downloadAndTrack,
-        child: Container(
-          height: 32,
-          constraints: const BoxConstraints(minWidth: 86),
-          decoration: BoxDecoration(
-            color: colorScheme.surfaceContainerHighest,
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-              color: _isDownloading
-                  ? colorScheme.primary
-                  : colorScheme.outlineVariant.withAlpha(140),
-              width: 1,
-            ),
-          ),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(9),
-            child: Stack(
-              children: [
-                // Layer 1: Đổ màu từ trái qua phải theo % tiến độ tải về
-                if (_isDownloading)
-                  Positioned.fill(
-                    child: FractionallySizedBox(
-                      alignment: Alignment.centerLeft,
-                      widthFactor: _downloadProgress > 0
-                          ? _downloadProgress.clamp(0.06, 1.0)
-                          : 0.06,
-                      child: Container(
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.centerLeft,
-                            end: Alignment.centerRight,
-                            colors: [
-                              colorScheme.primary.withAlpha(150),
-                              colorScheme.primary,
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-
-                // Layer 2: Icon và nhãn hiển thị bên trên lớp đổ màu
-                Center(
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 10),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        if (_isDownloading) ...[
-                          Text(
-                            '$percent%',
-                            style: TextStyle(
-                              fontFamily: 'monospace',
-                              fontSize: 11,
-                              fontWeight: FontWeight.w800,
-                              color: _downloadProgress > 0.45
-                                  ? colorScheme.onPrimary
-                                  : colorScheme.primary,
-                            ),
-                          ),
-                          const SizedBox(width: 4),
-                          ThrottledSpinner(
-                            size: 10,
-                            strokeWidth: 1.6,
-                            color: _downloadProgress > 0.45
-                                ? colorScheme.onPrimary
-                                : colorScheme.primary,
-                          ),
-                        ] else ...[
-                          Icon(
-                            Icons.download_rounded,
-                            size: 15,
-                            color: colorScheme.primary,
-                          ),
-                          const SizedBox(width: 4),
-                          Text(
-                            'Tải về',
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w700,
-                              color: colorScheme.primary,
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
+    final job = _fileDownload;
+    final isBusy = job?.busy == true;
+    return FilledButton.tonalIcon(
+      onPressed: isBusy ? null : _downloadAndTrack,
+      icon: isBusy
+          ? const ThrottledSpinner(size: 12, strokeWidth: 1.6)
+          : const Icon(Icons.download_rounded, size: 15),
+      label: Text(
+        isBusy ? downloadStatusText(job!) : 'Tải về',
+        style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
       ),
     );
   }

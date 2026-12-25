@@ -393,6 +393,43 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
     });
   }
 
+  void _onNotePlan(PmPlan plan) {
+    if (!mounted) return;
+    setState(() {
+      _plan = plan;
+      _error = '';
+    });
+  }
+
+  Future<void> _requestRevision() async {
+    if (_busy || !_plan.isPendingApproval || _plan.revisionRequested) return;
+    setState(() {
+      _busy = true;
+      _busyLabel = 'Đang gửi ghi chú…';
+      _error = '';
+    });
+    final res = await widget.repository.requestRevision(
+      widget.serverAddress,
+      planId: _plan.planId,
+    );
+    if (!mounted) return;
+    final fresh = await widget.repository.fetchLatestPlan(
+      widget.serverAddress,
+      planId: _plan.planId,
+    );
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _busyLabel = '';
+      if (fresh != null) {
+        _plan = fresh;
+      } else if (res.plan != null) {
+        _plan = res.plan!;
+      }
+      if (res.error != null) _error = res.error!;
+    });
+  }
+
   Future<String?> _overrideModel(PmPlanTask task, String newModel) async {
     if (_busy || newModel == task.assignedModel) return null;
     setState(() {
@@ -707,64 +744,98 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
               ),
               child: SafeArea(
                 top: false,
-                child: _busy
-                    ? Row(
-                        children: [
-                          const SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: ThrottledSpinner(strokeWidth: 2),
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(child: Text(_busyLabel)),
-                        ],
-                      )
-                    : Wrap(
-                        alignment: WrapAlignment.spaceBetween,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        spacing: 12,
-                        runSpacing: 6,
-                        children: [
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (_plan.isPendingApproval) ...[
+                      PmStepNotesSection(
+                        serverAddress: widget.serverAddress,
+                        plan: _plan,
+                        repository: widget.repository,
+                        enabled: !_busy,
+                        onPlan: _onNotePlan,
+                        maxListHeight: math.min(
+                          240,
+                          MediaQuery.sizeOf(context).height * 0.28,
+                        ),
+                      ),
+                      PmRevisionInfo(plan: _plan),
+                      const SizedBox(height: 4),
+                    ],
+                    _busy
+                        ? Row(
                             children: [
-                              Checkbox(
-                                value: _autoApproveNext,
-                                onChanged: (v) => setState(
-                                  () => _autoApproveNext = v ?? false,
-                                ),
+                              const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: ThrottledSpinner(strokeWidth: 2),
                               ),
-                              Flexible(
-                                child: Text(
-                                  'Tự duyệt các kế hoạch sau',
-                                  style: textTheme.bodySmall,
-                                ),
-                              ),
+                              const SizedBox(width: 8),
+                              Expanded(child: Text(_busyLabel)),
                             ],
-                          ),
-                          Wrap(
-                            alignment: WrapAlignment.end,
-                            spacing: 10,
+                          )
+                        : Wrap(
+                            alignment: WrapAlignment.spaceBetween,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            spacing: 12,
                             runSpacing: 6,
                             children: [
-                              OutlinedButton(
-                                key: const Key('pm-plan-map-reject'),
-                                onPressed: _reject,
-                                child: const Text('Từ chối'),
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Checkbox(
+                                    value: _autoApproveNext,
+                                    onChanged: (v) => setState(
+                                      () => _autoApproveNext = v ?? false,
+                                    ),
+                                  ),
+                                  Flexible(
+                                    child: Text(
+                                      'Tự duyệt các kế hoạch sau',
+                                      style: textTheme.bodySmall,
+                                    ),
+                                  ),
+                                ],
                               ),
-                              FilledButton.icon(
-                                key: const Key('pm-plan-map-approve'),
-                                onPressed: _approve,
-                                icon: const Icon(
-                                  Icons.play_arrow_rounded,
-                                  size: 18,
-                                ),
-                                label: const Text('Duyệt & Chạy'),
+                              Wrap(
+                                alignment: WrapAlignment.end,
+                                spacing: 10,
+                                runSpacing: 6,
+                                children: [
+                                  if (_plan.openNotes.isNotEmpty &&
+                                      !_plan.revisionRequested)
+                                    OutlinedButton.icon(
+                                      key: const Key('pm-plan-map-send-notes'),
+                                      onPressed: _requestRevision,
+                                      icon: const Icon(
+                                        Icons.rate_review_outlined,
+                                        size: 17,
+                                      ),
+                                      label: const Text(
+                                        'Gửi ghi chú cho điều phối viên',
+                                      ),
+                                    ),
+                                  OutlinedButton(
+                                    key: const Key('pm-plan-map-reject'),
+                                    onPressed: _reject,
+                                    child: const Text('Từ chối'),
+                                  ),
+                                  FilledButton.icon(
+                                    key: const Key('pm-plan-map-approve'),
+                                    onPressed: _approve,
+                                    icon: const Icon(
+                                      Icons.play_arrow_rounded,
+                                      size: 18,
+                                    ),
+                                    label: const Text('Duyệt & Chạy'),
+                                  ),
+                                ],
                               ),
                             ],
                           ),
-                        ],
-                      ),
+                  ],
+                ),
               ),
             ),
         ],
@@ -1390,6 +1461,489 @@ class _TaskNodeCard extends StatelessWidget {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// Đổi trạng thái tại chỗ có animation (bỏ animation khi bật giảm chuyển động).
+/// `AnimatedSize` với `Duration.zero` tự làm bẩn layout nên không dùng khi giảm chuyển động.
+Widget pmAnimatedSwap(BuildContext context, Widget child) {
+  if (reduceMotionOf(context)) return child;
+  return AnimatedSize(
+    duration: const Duration(milliseconds: 200),
+    curve: Curves.easeOutCubic,
+    alignment: Alignment.topCenter,
+    child: AnimatedSwitcher(
+      duration: const Duration(milliseconds: 200),
+      child: child,
+    ),
+  );
+}
+
+/// Trạng thái yêu cầu sửa kế hoạch (chỉ khi chờ duyệt): đã sửa lần N, đang chờ điều phối viên,
+/// hoặc cảnh báo còn ghi chú mở (không chặn việc duyệt).
+class PmRevisionInfo extends StatelessWidget {
+  const PmRevisionInfo({super.key, required this.plan});
+
+  final PmPlan plan;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = context.scheme;
+    final textTheme = Theme.of(context).textTheme;
+    final open = plan.openNotes.length;
+    final lines = <Widget>[
+      if (plan.isPendingApproval && plan.revision > 0)
+        Padding(
+          padding: const EdgeInsets.only(top: 4),
+          child: Text(
+            'Đã sửa lần ${plan.revision}',
+            key: const Key('pm-revision-count'),
+            style: textTheme.labelSmall?.copyWith(
+              color: context.status.success,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        ),
+      if (plan.isPendingApproval && plan.revisionRequested)
+        Padding(
+          key: const Key('pm-revision-waiting'),
+          padding: const EdgeInsets.only(top: 4),
+          child: Row(
+            children: [
+              const SizedBox(
+                width: 12,
+                height: 12,
+                child: ThrottledSpinner(strokeWidth: 1.8),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Đang chờ điều phối viên sửa kế hoạch…',
+                  style: textTheme.bodySmall?.copyWith(color: scheme.primary),
+                ),
+              ),
+            ],
+          ),
+        )
+      else if (plan.isPendingApproval && open > 0)
+        Padding(
+          key: const Key('pm-notes-warning'),
+          padding: const EdgeInsets.only(top: 4),
+          child: Text(
+            'Còn $open ghi chú chưa được xử lý. Vẫn có thể duyệt ngay.',
+            style: textTheme.bodySmall?.copyWith(color: context.status.warning),
+          ),
+        ),
+    ];
+    return pmAnimatedSwap(
+      context,
+      Column(
+        key: ValueKey(
+          'pm-revision-${plan.revision}-${plan.revisionRequested}-$open',
+        ),
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: lines,
+      ),
+    );
+  }
+}
+
+/// Danh sách bước kèm ghi chú của người dùng. Thu gọn mặc định; mỗi bước có nút **Ghi chú**
+/// (chỉ khi kế hoạch đang chờ duyệt) mở ô nhập tại chỗ. Trạng thái chỉ đổi khi máy chủ xác nhận.
+class PmStepNotesSection extends StatefulWidget {
+  const PmStepNotesSection({
+    super.key,
+    required this.serverAddress,
+    required this.plan,
+    required this.repository,
+    required this.onPlan,
+    this.enabled = true,
+    this.maxListHeight = 240,
+  });
+
+  final String serverAddress;
+  final PmPlan plan;
+  final DelegationRepository repository;
+  final ValueChanged<PmPlan> onPlan;
+
+  /// `false` khi thao tác khác (duyệt, từ chối, gửi yêu cầu) đang chạy: khóa nút lưu.
+  final bool enabled;
+  final double maxListHeight;
+
+  @override
+  State<PmStepNotesSection> createState() => _PmStepNotesSectionState();
+}
+
+class _PmStepNotesSectionState extends State<PmStepNotesSection> {
+  bool _open = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final plan = widget.plan;
+    final tasks = [
+      for (final t in plan.tasks)
+        if (t.status != 'superseded') t,
+    ];
+    final withNotes = tasks.where((t) => t.userNote.isNotEmpty).length;
+    final show = tasks.isNotEmpty && (plan.isPendingApproval || withNotes > 0);
+    if (!show) return const SizedBox.shrink(key: Key('pm-notes-none'));
+
+    final scheme = context.scheme;
+    final textTheme = Theme.of(context).textTheme;
+    final header = InkWell(
+      key: const Key('pm-notes-toggle'),
+      borderRadius: BorderRadius.circular(8),
+      onTap: () => setState(() => _open = !_open),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        child: Row(
+          children: [
+            Icon(
+              Icons.sticky_note_2_outlined,
+              size: 16,
+              color: scheme.onSurfaceVariant,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                withNotes > 0
+                    ? 'Ghi chú theo bước ($withNotes)'
+                    : 'Ghi chú theo bước',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: textTheme.labelLarge?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            Icon(
+              _open ? Icons.expand_less_rounded : Icons.expand_more_rounded,
+              size: 18,
+              color: scheme.onSurfaceVariant,
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final body = _open
+        ? ConstrainedBox(
+            key: const Key('pm-notes-list'),
+            constraints: BoxConstraints(maxHeight: widget.maxListHeight),
+            child: SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  for (final t in tasks)
+                    _PmStepNoteTile(
+                      key: ValueKey('pm-note-tile-${t.id}'),
+                      serverAddress: widget.serverAddress,
+                      plan: plan,
+                      task: t,
+                      repository: widget.repository,
+                      enabled: widget.enabled,
+                      onPlan: widget.onPlan,
+                    ),
+                ],
+              ),
+            ),
+          )
+        : const SizedBox.shrink(key: Key('pm-notes-closed'));
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [header, pmAnimatedSwap(context, body)],
+    );
+  }
+}
+
+class _PmStepNoteTile extends StatefulWidget {
+  const _PmStepNoteTile({
+    super.key,
+    required this.serverAddress,
+    required this.plan,
+    required this.task,
+    required this.repository,
+    required this.enabled,
+    required this.onPlan,
+  });
+
+  final String serverAddress;
+  final PmPlan plan;
+  final PmPlanTask task;
+  final DelegationRepository repository;
+  final bool enabled;
+  final ValueChanged<PmPlan> onPlan;
+
+  @override
+  State<_PmStepNoteTile> createState() => _PmStepNoteTileState();
+}
+
+class _PmStepNoteTileState extends State<_PmStepNoteTile> {
+  final TextEditingController _ctrl = TextEditingController();
+  bool _editing = false;
+  bool _saving = false;
+  String _error = '';
+
+  String get _existing => widget.task.userNote.trim();
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _startEdit() {
+    setState(() {
+      _editing = true;
+      _error = '';
+      _ctrl.text = widget.task.userNote;
+      _ctrl.selection = TextSelection.collapsed(offset: _ctrl.text.length);
+    });
+  }
+
+  void _cancelEdit() {
+    if (_saving) return;
+    setState(() {
+      _editing = false;
+      _error = '';
+    });
+  }
+
+  Future<void> _save({required bool clear}) async {
+    if (_saving) return;
+    final note = clear ? '' : _ctrl.text.trim();
+    setState(() {
+      _saving = true;
+      _error = '';
+    });
+    final res = await widget.repository.setTaskNote(
+      widget.serverAddress,
+      planId: widget.plan.planId,
+      planTaskId: widget.task.id,
+      note: note,
+    );
+    if (!mounted) return;
+    // Đối soát bằng GET: không dựa riêng vào phản hồi của thao tác ghi.
+    final fresh = await widget.repository.fetchLatestPlan(
+      widget.serverAddress,
+      planId: widget.plan.planId,
+    );
+    if (!mounted) return;
+    final plan = fresh ?? res.plan;
+    setState(() {
+      _saving = false;
+      if (res.error != null) {
+        _error = res.error!;
+      } else {
+        _editing = false;
+      }
+    });
+    if (plan != null) widget.onPlan(plan);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = context.scheme;
+    final textTheme = Theme.of(context).textTheme;
+    final task = widget.task;
+    final canEdit = widget.plan.isPendingApproval;
+    final locked = _saving || !widget.enabled;
+    final dirty = _ctrl.text.trim() != _existing;
+
+    Widget content;
+    if (_editing && canEdit) {
+      content = Padding(
+        key: ValueKey('pm-note-editor-${task.id}'),
+        padding: const EdgeInsets.only(top: 6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              key: ValueKey('pm-note-field-${task.id}'),
+              controller: _ctrl,
+              readOnly: _saving,
+              minLines: 1,
+              maxLines: 4,
+              textInputAction: TextInputAction.newline,
+              onChanged: (_) => setState(() {}),
+              style: textTheme.bodySmall,
+              decoration: InputDecoration(
+                isDense: true,
+                hintText: 'Ghi chú cho bước ${task.id}',
+                border: const OutlineInputBorder(),
+              ),
+            ),
+            if (_error.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(
+                  _error,
+                  key: ValueKey('pm-note-error-${task.id}'),
+                  style: textTheme.bodySmall?.copyWith(color: scheme.error),
+                ),
+              ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                FilledButton.tonal(
+                  key: ValueKey('pm-note-save-${task.id}'),
+                  onPressed: (locked || !dirty || (_ctrl.text.trim().isEmpty))
+                      ? null
+                      : () => unawaited(_save(clear: false)),
+                  child: _saving
+                      ? const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            SizedBox(
+                              width: 12,
+                              height: 12,
+                              child: ThrottledSpinner(strokeWidth: 1.8),
+                            ),
+                            SizedBox(width: 8),
+                            Text('Đang lưu…'),
+                          ],
+                        )
+                      : const Text('Lưu'),
+                ),
+                TextButton(
+                  key: ValueKey('pm-note-cancel-${task.id}'),
+                  onPressed: locked ? null : _cancelEdit,
+                  child: const Text('Hủy'),
+                ),
+                if (_existing.isNotEmpty)
+                  TextButton(
+                    key: ValueKey('pm-note-clear-${task.id}'),
+                    onPressed: locked
+                        ? null
+                        : () => unawaited(_save(clear: true)),
+                    child: const Text('Xóa ghi chú'),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      );
+    } else if (_existing.isNotEmpty) {
+      final addressed = task.noteStatus == 'addressed';
+      final tone = addressed ? context.status.success : context.status.warning;
+      final reply = task.coordinatorReply.trim();
+      content = Padding(
+        key: ValueKey('pm-note-view-${task.id}-${task.noteStatus}-$reply'),
+        padding: const EdgeInsets.only(top: 6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Container(
+                  key: ValueKey('pm-note-chip-${task.id}'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: tone.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    'Ghi chú',
+                    style: textTheme.labelSmall?.copyWith(
+                      color: tone,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+                Text(
+                  addressed ? 'Đã xử lý' : 'Chờ điều phối viên',
+                  style: textTheme.labelSmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 3),
+            Text(
+              task.userNote.trim(),
+              key: ValueKey('pm-note-text-${task.id}'),
+              style: textTheme.bodySmall,
+            ),
+            if (addressed)
+              Padding(
+                padding: const EdgeInsets.only(top: 3),
+                child: Text(
+                  reply.isEmpty
+                      ? 'Điều phối viên đã xử lý ghi chú này.'
+                      : 'Điều phối viên đã sửa: $reply',
+                  key: ValueKey('pm-note-reply-${task.id}'),
+                  style: textTheme.bodySmall?.copyWith(
+                    color: context.status.success,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      );
+    } else {
+      content = SizedBox.shrink(key: ValueKey('pm-note-empty-${task.id}'));
+    }
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: BoxDecoration(
+                  color: scheme.primaryContainer,
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Text(
+                  task.id,
+                  style: textTheme.labelSmall?.copyWith(
+                    fontWeight: FontWeight.w800,
+                    color: scheme.onPrimaryContainer,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  task.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: textTheme.bodySmall?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              if (canEdit && !_editing)
+                TextButton(
+                  key: ValueKey('pm-note-btn-${task.id}'),
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                  onPressed: locked ? null : _startEdit,
+                  child: Text(_existing.isEmpty ? 'Ghi chú' : 'Sửa ghi chú'),
+                ),
+            ],
+          ),
+          pmAnimatedSwap(context, content),
+        ],
       ),
     );
   }

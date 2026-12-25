@@ -310,6 +310,71 @@ class DelegationRepository {
     }
   }
 
+  /// Ghi chú của người dùng cho một bước khi kế hoạch đang chờ duyệt.
+  /// `note` rỗng = xóa ghi chú. Trạng thái chỉ đổi theo phản hồi máy chủ (không lạc quan).
+  Future<({PmPlan? plan, String? error})> setTaskNote(
+    String address, {
+    required String planId,
+    required String planTaskId,
+    required String note,
+  }) async {
+    final baseUrl = normalizeBaseUrl(address);
+    try {
+      final reply = await httpRequest(
+        'POST',
+        Uri.parse('$baseUrl/api/delegation/plan/task-note'),
+        json: {'planId': planId, 'planTaskId': planTaskId, 'note': note},
+        timeout: const Duration(seconds: 12),
+      );
+      final body = reply.text.isEmpty ? null : jsonDecode(reply.text);
+      if (reply.status == 200 && body is Map && body['ok'] == true) {
+        final plan = body['plan'] is Map
+            ? PmPlan.fromJson(Map<String, dynamic>.from(body['plan'] as Map))
+            : null;
+        return (plan: plan, error: null);
+      }
+      final err = body is Map ? '${body['error'] ?? ''}'.trim() : '';
+      return (
+        plan: null,
+        error: err.isNotEmpty ? err : 'Không lưu được ghi chú cho bước này.',
+      );
+    } catch (_) {
+      return (plan: null, error: 'Không kết nối được máy chủ. Thử lại sau.');
+    }
+  }
+
+  /// Yêu cầu điều phối viên sửa kế hoạch đang chờ duyệt, kèm các ghi chú đang mở.
+  /// `generalNote` là yêu cầu chung (có thể rỗng nếu đã có ghi chú theo bước).
+  Future<({PmPlan? plan, String? error})> requestRevision(
+    String address, {
+    required String planId,
+    String generalNote = '',
+  }) async {
+    final baseUrl = normalizeBaseUrl(address);
+    try {
+      final reply = await httpRequest(
+        'POST',
+        Uri.parse('$baseUrl/api/delegation/plan/request-revision'),
+        json: {'planId': planId, 'generalNote': generalNote},
+        timeout: const Duration(seconds: 12),
+      );
+      final body = reply.text.isEmpty ? null : jsonDecode(reply.text);
+      if (reply.status == 200 && body is Map && body['ok'] == true) {
+        final plan = body['plan'] is Map
+            ? PmPlan.fromJson(Map<String, dynamic>.from(body['plan'] as Map))
+            : null;
+        return (plan: plan, error: null);
+      }
+      final err = body is Map ? '${body['error'] ?? ''}'.trim() : '';
+      return (
+        plan: null,
+        error: err.isNotEmpty ? err : 'Không gửi được yêu cầu sửa kế hoạch.',
+      );
+    } catch (_) {
+      return (plan: null, error: 'Không kết nối được máy chủ. Thử lại sau.');
+    }
+  }
+
   Future<({PmPlan? plan, String? error})> overridePlanTaskModel(
     String address, {
     required String planId,

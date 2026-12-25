@@ -25,9 +25,12 @@ import 'package:muop_agent/features/fsmount/domain/fsmount_entities.dart';
 import 'package:muop_agent/features/fsmount/domain/fsmount_repository.dart';
 import 'package:muop_agent/features/proxy_auth/presentation/proxy_global_banner.dart';
 import 'package:muop_agent/features/settings/presentation/settings_screen.dart';
+import 'package:muop_agent/features/update/presentation/update_banner.dart';
 import 'package:muop_agent/features/chat/domain/chat_entities.dart';
 import 'package:muop_agent/features/chat/domain/chat_repository.dart';
 import 'package:muop_agent/features/chat/domain/model_groups.dart';
+import 'package:muop_agent/features/context_usage/presentation/context_usage_panel.dart';
+import 'package:muop_agent/features/context_usage/presentation/context_usage_screen.dart';
 import 'package:muop_agent/features/chat/domain/outgoing_message.dart';
 import 'package:muop_agent/features/chat/domain/pending_new_conversation.dart';
 import 'package:muop_agent/features/chat/presentation/chat_canvas_view.dart';
@@ -48,9 +51,10 @@ import 'package:muop_agent/features/quota/domain/quota_entities.dart';
 import 'package:muop_agent/features/projects/presentation/explore_panel_screen.dart';
 import 'package:muop_agent/features/projects/presentation/project_git_history_sheet.dart';
 import 'package:muop_agent/features/projects/presentation/project_tree_explorer.dart';
-import 'package:muop_agent/features/sftp/presentation/download_progress.dart';
+import 'package:muop_agent/features/sftp/presentation/download_queue_view.dart';
 import 'package:muop_agent/features/server_files/domain/server_file_entities.dart';
 import 'package:muop_agent/features/server_files/domain/server_files_repository.dart';
+import 'package:muop_agent/features/server_files/presentation/downloaded_file_action.dart';
 import 'package:muop_agent/features/server_files/presentation/server_file_browser_sheet.dart';
 import 'package:muop_agent/features/sessions/data/conversation_sync_controller.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
@@ -257,11 +261,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
 
   /// Rail hội thoại được ghim (mở rộng hẳn) trên desktop; mặc định hiện sidebar
   bool _showDesktopSidebar = true;
+
+  /// Cột "Cửa sổ ngữ cảnh" bên phải (desktop). Mobile mở màn hình riêng nên không dùng cờ này.
+  bool _showContextPanel = false;
   bool _railHovered = false;
 
   /// File đang mở ở vùng xem file bên trái của chế độ split
   String? _viewerFilePath;
-  String? _lastDownloadedFilePath;
+  ({String path, String name})? _lastDownloadedFile;
 
   String? _selectedSessionId;
   bool _isLoading = true;
@@ -1770,16 +1777,35 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     // Đồng bộ agent dựa trên session
     _selectedAgent = _getAgentForSession(currentSess);
 
-    if (_activeChatProject == null && _projects.isNotEmpty) {
-      if (currentSess != null) {
-        _activeChatProject = _projects.firstWhere(
-          (p) => p.name == currentSess.projectName,
-          orElse: () => _projects.first,
-        );
-      } else {
-        _activeChatProject = _projects.first;
-      }
+    // Conversation đang mở quyết định project đang hiển thị (header, git, file...).
+    // Trước đây chỉ gán khi `_activeChatProject == null`, nên mở conversation bằng
+    // đường khác ngoài `_selectConversation` (khôi phục, đổi rootId, gửi xong...)
+    // giữ nguyên project cũ và header báo sai project.
+    if (!_isNewConversationMode && currentSess != null) {
+      final sessProject = _projectOfSession(currentSess);
+      if (sessProject != null) _activeChatProject = sessProject;
+    } else if (_activeChatProject == null && _projects.isNotEmpty) {
+      _activeChatProject = _projects.first;
     }
+  }
+
+  /// Project của conversation: khớp theo đường dẫn rồi theo tên; không có trong
+  /// danh sách thì dựng từ chính conversation (không đoán project đầu tiên).
+  ProjectWorkspace? _projectOfSession(ConversationSession s) {
+    if (s.projectName.isEmpty && s.projectPath.isEmpty) return null;
+    for (final p in _projects) {
+      if (s.projectPath.isNotEmpty && p.path == s.projectPath) return p;
+    }
+    for (final p in _projects) {
+      if (s.projectName.isNotEmpty && p.name == s.projectName) return p;
+    }
+    return ProjectWorkspace(
+      id: s.projectName,
+      name: s.projectName,
+      path: s.projectPath,
+      sessionCount: 1,
+      runningCount: 0,
+    );
   }
 
   // ───── Máy phụ qua cầu nối ─────
@@ -3290,6 +3316,46 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     return state.hasMoreOlderSteps;
   }
 
+  /// Conversation để đo context: không có khi đang soạn conversation mới (chưa có lịch sử để đo).
+  String? get _contextTargetId {
+    if (_isNewConversationMode) return null;
+    final sid = _selectedSessionId;
+    return (sid == null || sid.isEmpty) ? null : sid;
+  }
+
+  /// Conversation của máy phụ nằm trên máy kia, máy chủ này không đo được.
+  String? get _contextUnavailableReason {
+    final sid = _contextTargetId;
+    if (sid != null && _peerSessionIds.contains(sid)) {
+      return 'Conversation của máy phụ chưa hỗ trợ xem cửa sổ ngữ cảnh.';
+    }
+    return null;
+  }
+
+  /// Khóa làm mới: đổi khi lượt vừa xong (không đổi trong lúc đang chạy), để tải lại mà không polling.
+  Object? get _contextRefreshKey {
+    final s = _activeSession;
+    if (s == null || s.status == AgentStatus.running) return null;
+    return '${s.id}|${s.updatedAt.microsecondsSinceEpoch}';
+  }
+
+  /// Desktop: bật/tắt cột bên phải. Mobile: đẩy màn hình riêng.
+  void _toggleContextUsage() {
+    if (MediaQuery.sizeOf(context).width < 760) {
+      Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => ContextUsageScreen(
+            serverAddress: _serverAddress,
+            conversationId: _contextTargetId,
+            unavailableReason: _contextUnavailableReason,
+          ),
+        ),
+      );
+      return;
+    }
+    setState(() => _showContextPanel = !_showContextPanel);
+  }
+
   void _openAgentMapScreen() {
     // Dùng chung đăng ký room với ConversationSyncController và BridgePeerWatchController.
     Navigator.of(context).push(
@@ -3398,44 +3464,41 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     );
   }
 
-  /// Tải file từ khung chat qua luồng SFTP chung, có thanh % tiến trình
+  /// Theo dõi lượt của chat, để có thể hiện lại thao tác mở hoặc chia sẻ khi đã tải xong.
   Future<void> _downloadFileDirectly(String remotePath) async {
-    final filename = remotePath.split('/').last;
-    final res = await runWithDownloadProgress(
-      context,
-      name: filename,
-      run: (onProgress) => _serverFilesRepo.downloadFileFromServer(
-        address: _serverAddress,
-        remotePath: remotePath,
-        onProgress: onProgress,
+    final queue = AppDependencies.downloads;
+    final key = (address: _serverAddress, hostId: 0, path: remotePath);
+    if (queue.isBusy(key)) {
+      _showDownloads();
+      return;
+    }
+    final job = queue.enqueueServerFile(
+      _serverFilesRepo,
+      address: key.address,
+      path: key.path,
+    );
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(
+        content: Text('Đã thêm ${job.name} vào hàng đợi tải xuống'),
+        action: SnackBarAction(label: 'Xem tiến độ', onPressed: _showDownloads),
       ),
     );
-
-    if (!mounted) return;
-    if (res.ok) {
+    final result = await job.done;
+    if (!mounted || key.address != _serverAddress) return;
+    if (result.ok) {
       setState(() {
-        _lastDownloadedFilePath = res.savedPath;
+        _lastDownloadedFile = (path: result.savedPath, name: job.name);
       });
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Đã tải xong: ${res.savedPath}'),
-          duration: const Duration(seconds: 5),
-          action: SnackBarAction(
-            label: 'Mở tệp',
-            onPressed: () {
-              _serverFilesRepo.openDownloadedFile(res.savedPath);
-            },
-          ),
-        ),
-      );
-    } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Không thể tải file: ${res.error}'),
-          backgroundColor: context.scheme.error,
-        ),
-      );
     }
+  }
+
+  void _showDownloads() {
+    showDownloadQueue(
+      context,
+      AppDependencies.downloads,
+      _serverFilesRepo,
+      address: _serverAddress,
+    );
   }
 
   Future<void> _showCreateProjectDialog(BuildContext context) async {
@@ -3794,6 +3857,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
 
   /// Lý do khóa đồng bộ/kết nối cho ChatView (dùng chung cho UI lẫn hàm thực thi).
   String? _computeSyncBlockedReason() {
+    final updatingRestart =
+        !_isSocketLive &&
+        AppDependencies.update.statusFor(_serverAddress)?.isUpdating == true;
+    if (updatingRestart) return 'Đang cập nhật máy chủ…';
     if (_isNewConversationMode) {
       if (!_isSocketLive) return 'Mất kết nối';
       final pending = _pendingNewByDraft[_currentDraftId];
@@ -4287,6 +4354,25 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     setState(_completeAndClearPanels);
   }
 
+  /// Đặt cột "Cửa sổ ngữ cảnh" bên phải vùng nội dung. Luôn bọc bằng Row + Expanded (kể cả khi đóng)
+  /// để cây chat giữ nguyên vị trí, không mất state khi bật/tắt cột.
+  Widget _withContextPanel(Widget content) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Expanded(child: content),
+        ContextUsageSlot(
+          open: _showContextPanel,
+          serverAddress: _serverAddress,
+          conversationId: _contextTargetId,
+          unavailableReason: _contextUnavailableReason,
+          refreshKey: _contextRefreshKey,
+          onClose: () => setState(() => _showContextPanel = false),
+        ),
+      ],
+    );
+  }
+
   /// Vùng content desktop:
   /// - Không có panel: hiện chat (hoặc split FileViewer | Chat).
   /// - Có panel và bật chia đôi: hiện split Panel | Chat bằng [ResizableSplitView].
@@ -4411,24 +4497,26 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
               panelSplit: panelSplit,
               activeTool: _activePanelTool,
               // Header chat chỉ dùng header nổi khi ở màn chat thuần; khi chia đôi dùng chung 1 AppBar ở trên.
-              content: _buildDesktopContent(
-                viewerOpen: viewerOpen,
-                panelSplit: panelSplit,
-                chat: KeyedSubtree(
-                  key: _chatHostKey,
-                  child: _buildChatArea(
-                    context,
-                    activeSession,
-                    desktopLeftInset: useFloatingHeader
-                        ? leftOverlayWidth
-                        : 0.0,
-                    floatingHeader: useFloatingHeader
-                        ? _buildFloatingGlassTopHeader(
-                            context,
-                            activeSession,
-                            isMobile: false,
-                          )
-                        : null,
+              content: _withContextPanel(
+                _buildDesktopContent(
+                  viewerOpen: viewerOpen,
+                  panelSplit: panelSplit,
+                  chat: KeyedSubtree(
+                    key: _chatHostKey,
+                    child: _buildChatArea(
+                      context,
+                      activeSession,
+                      desktopLeftInset: useFloatingHeader
+                          ? leftOverlayWidth
+                          : 0.0,
+                      floatingHeader: useFloatingHeader
+                          ? _buildFloatingGlassTopHeader(
+                              context,
+                              activeSession,
+                              isMobile: false,
+                            )
+                          : null,
+                    ),
                   ),
                 ),
               ),
@@ -4587,8 +4675,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
           case 'agent_map':
             _openAgentMapScreen();
             break;
+          case 'context':
+            _toggleContextUsage();
+            break;
           case 'sftp':
             _openServerFileBrowser(initialTab: 0);
+            break;
+          case 'downloads':
+            _showDownloads();
             break;
           case 'git':
             _openActiveGitHistory();
@@ -4624,12 +4718,30 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
           ),
         ),
         const PopupMenuItem(
+          value: 'context',
+          child: ListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            leading: Icon(Icons.data_usage_rounded, size: 19),
+            title: Text('Cửa sổ ngữ cảnh'),
+          ),
+        ),
+        const PopupMenuItem(
           value: 'sftp',
           child: ListTile(
             dense: true,
             contentPadding: EdgeInsets.zero,
             leading: Icon(Icons.folder_special_outlined, size: 19),
             title: Text('Duyệt SFTP Server'),
+          ),
+        ),
+        const PopupMenuItem(
+          value: 'downloads',
+          child: ListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            leading: Icon(Icons.download_for_offline_outlined, size: 19),
+            title: Text('Tải xuống'),
           ),
         ),
         const PopupMenuItem(
@@ -4696,10 +4808,28 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
             icon: const Icon(Icons.add_rounded, size: 20),
           ),
           IconButton(
+            key: const Key('header-context-usage'),
+            tooltip: 'Cửa sổ ngữ cảnh (token theo thành phần)',
+            visualDensity: VisualDensity.compact,
+            isSelected: _showContextPanel,
+            onPressed: _toggleContextUsage,
+            icon: Icon(
+              Icons.data_usage_rounded,
+              size: 18,
+              color: _showContextPanel ? context.scheme.primary : null,
+            ),
+          ),
+          IconButton(
             tooltip: 'Duyệt SFTP & Tải File từ Rust Server',
             visualDensity: VisualDensity.compact,
             onPressed: () => _openServerFileBrowser(initialTab: 0),
             icon: const Icon(Icons.folder_special_outlined, size: 18),
+          ),
+          IconButton(
+            tooltip: 'Tải xuống',
+            visualDensity: VisualDensity.compact,
+            onPressed: _showDownloads,
+            icon: const Icon(Icons.download_for_offline_outlined, size: 18),
           ),
           IconButton(
             tooltip: 'Xem Git Tree & Lịch sử Commit',
@@ -5000,7 +5130,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
       isNewConversationMode: _isNewConversationMode,
       isSending: _isSendingPrompt,
       activeStream: _currentSessionStream,
-      lastDownloadedFilePath: _lastDownloadedFilePath,
+      lastDownloadedFilePath: _lastDownloadedFile?.path,
+      lastDownloadedFileName: _lastDownloadedFile?.name,
       pendingClaudeInteraction: _pendingClaudeInteraction,
       onRespondClaudeInteraction: _respondClaudeInteraction,
       onSelectProject: (p) {
@@ -5063,7 +5194,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
       onOpenChangesTab: () => _openServerFileBrowser(initialTab: 1),
       onInspectFileChange: _inspectFileChange,
       onDownloadFile: _downloadFileDirectly,
-      onOpenDownloadedFile: (path) => _serverFilesRepo.openDownloadedFile(path),
+      onOpenDownloadedFile: (path) =>
+          DownloadedFileAction.forName(_lastDownloadedFile?.name ?? path)
+              .launch(context, _serverFilesRepo, path),
       onApprovePlan: _handleApprovePlan,
       onRejectPlan: _handleRejectPlan,
       onCancelPlan: _handleCancelPlan,
@@ -5639,6 +5772,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
         ),
 
         // 4. Footer trạng thái Rust Server & Tải File
+        UpdateBanner(
+          serverAddress: _serverAddress,
+          onTap: () {
+            if (isMobileDrawer) Navigator.of(context).pop();
+            unawaited(_openSettings());
+          },
+        ),
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
           decoration: BoxDecoration(

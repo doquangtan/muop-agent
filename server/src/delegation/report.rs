@@ -1,12 +1,63 @@
-use crate::models::TaskReport;
+use serde::{Deserialize, Serialize};
+use std::ops::{Deref, DerefMut};
 
 const OPEN: &str = "<muop-report>";
 const CLOSE: &str = "</muop-report>";
 
+/// Báo cáo cấu trúc từ `<muop-report>...</muop-report>`, mở rộng từ `models::TaskReport`
+/// với danh sách khuyến nghị (`recommendations`, mặc định rỗng để tương thích báo cáo cũ).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskReport {
+    #[serde(flatten)]
+    pub core: crate::models::TaskReport,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recommendations: Vec<String>,
+}
+
+impl TaskReport {
+    pub fn fallback_done(summary: String, files_changed: Vec<String>) -> Self {
+        Self {
+            core: crate::models::TaskReport {
+                status: "done".to_string(),
+                summary,
+                files_changed,
+                checks: Vec::new(),
+                issues: Vec::new(),
+            },
+            recommendations: Vec::new(),
+        }
+    }
+}
+
+impl Deref for TaskReport {
+    type Target = crate::models::TaskReport;
+
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+impl DerefMut for TaskReport {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.core
+    }
+}
+
+/// Xác định task có phải vai trò kiểm thử (tester/test/qa/review hoặc gợi ý vai trò chứa `tester`).
+pub(super) fn is_tester_role(role: &str, preferred_role_hint: &str) -> bool {
+    let normalized = role.trim().to_ascii_lowercase();
+    matches!(normalized.as_str(), "tester" | "test" | "qa" | "review")
+        || preferred_role_hint
+            .trim()
+            .to_ascii_lowercase()
+            .contains("tester")
+}
+
 pub(super) fn worker_prompt(prompt: &str) -> String {
     format!(
         "{prompt}\n\nKết thúc câu trả lời bằng một khối báo cáo JSON theo mẫu sau:\n\
-         <muop-report>{{\"status\":\"done\",\"summary\":\"\",\"filesChanged\":[],\"checks\":[],\"issues\":[]}}</muop-report>\n\
+         <muop-report>{{\"status\":\"done\",\"summary\":\"\",\"filesChanged\":[],\"checks\":[],\"issues\":[],\"recommendations\":[]}}</muop-report>\n\
          Chọn status: done nếu đã xong, blocked nếu cần gỡ vướng, failed nếu không hoàn thành."
     )
 }
@@ -109,5 +160,71 @@ mod tests {
         ))
         .is_none());
         assert_eq!(strip_report(&format!("{text}{broken}")), text);
+    }
+
+    #[test]
+    fn parses_report_with_and_without_recommendations_and_updates_worker_prompt() {
+        let with_recs = concat!(
+            "<muop-report>{\"status\":\"failed\",\"summary\":\"1 test fail\",",
+            "\"filesChanged\":[],\"checks\":[\"cargo test -> 1 failed\"],",
+            "\"issues\":[\"src/calc.rs:12 expected 4 got 5\"],",
+            "\"recommendations\":[\"Sửa hàm add trong src/calc.rs\",\"Giao coder sửa rồi test lại\"]}",
+            "</muop-report>"
+        );
+        let parsed = parse_report(with_recs).unwrap();
+        assert_eq!(parsed.status, "failed");
+        assert_eq!(
+            parsed.recommendations,
+            [
+                "Sửa hàm add trong src/calc.rs",
+                "Giao coder sửa rồi test lại"
+            ]
+        );
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(
+            serialized["recommendations"],
+            serde_json::json!([
+                "Sửa hàm add trong src/calc.rs",
+                "Giao coder sửa rồi test lại"
+            ])
+        );
+
+        let legacy = "<muop-report>{\"status\":\"done\",\"summary\":\"Xong\",\"checks\":[\"ok\"]}</muop-report>";
+        let legacy_parsed = parse_report(legacy).unwrap();
+        assert!(legacy_parsed.recommendations.is_empty());
+        let legacy_json = serde_json::to_value(&legacy_parsed).unwrap();
+        assert!(legacy_json.get("recommendations").is_none());
+
+        let prompt = worker_prompt("Làm việc");
+        assert!(prompt.contains("\"recommendations\":[]"), "{prompt}");
+    }
+
+    #[test]
+    fn detects_tester_roles_case_insensitively_and_via_hint() {
+        for (role, hint) in [
+            ("tester", ""),
+            ("TESTER", ""),
+            ("test", ""),
+            ("QA", ""),
+            ("Review", ""),
+            ("worker", "ui-tester"),
+            ("frontend", "QA Tester"),
+        ] {
+            assert!(
+                is_tester_role(role, hint),
+                "expected tester for ({role}, {hint})"
+            );
+        }
+        for (role, hint) in [
+            ("coder", "coder"),
+            ("backend", "backend"),
+            ("worker", ""),
+            ("docs", "documentation"),
+        ] {
+            assert!(
+                !is_tester_role(role, hint),
+                "expected non-tester for ({role}, {hint})"
+            );
+        }
     }
 }

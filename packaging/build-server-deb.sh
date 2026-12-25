@@ -34,6 +34,8 @@ echo "==> Build server (musl, tĩnh, bundled-sqlite) trong container $IMAGE"
 # Mã nguồn mount chỉ đọc và copy vào /work (bỏ target/ của máy dev) để cargo có thể
 # ghi Cargo.lock trong container mà không chạm vào repo. Thư mục target nằm trong volume để build lại nhanh.
 docker run --rm \
+    -e MUOP_APP_VERSION="$DEB_VERSION" \
+    -e MUOP_UPDATE_URL="${MUOP_UPDATE_URL:-https://agents.muop.vn}" \
     -v "$ROOT/server:/src:ro" \
     -v muop-agent-nas-target:/target \
     -v muop-agent-cargo-registry:/root/.cargo/registry \
@@ -63,8 +65,10 @@ fi
 
 echo "==> Chuẩn bị thư mục đóng gói"
 rm -rf "$STAGE"
-mkdir -p "$STAGE/DEBIAN" "$STAGE/usr/bin"
+mkdir -p "$STAGE/DEBIAN" "$STAGE/usr/bin" "$STAGE/usr/lib/muop-agent/update"
 install -m 0755 "$BIN" "$STAGE/usr/bin/muop-agent-server"
+install -m 0755 "$ROOT/packaging/update/apply-linux.sh" \
+    "$STAGE/usr/lib/muop-agent/update/apply.sh"
 
 INSTALLED_SIZE="$(du -sk "$STAGE" | cut -f1)"
 cat > "$STAGE/DEBIAN/control" <<EOF

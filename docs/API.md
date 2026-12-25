@@ -30,6 +30,7 @@ Tài liệu này mô tả toàn bộ REST API và sự kiện Socket.IO do Rust 
 16. [Docker qua SSH](#16-docker-qua-ssh)
 17. [Socket.IO](#17-socketio)
 18. [Bridge (máy B điều khiển máy A)](#18-bridge-máy-b-điều-khiển-máy-a)
+26. [Cập nhật OTA (`/api/update/*` & `release-*` CLI)](#26-cập-nhật-ota-apiupdate--release--cli)
 
 ---
 
@@ -58,6 +59,7 @@ Kiểm tra server sống:
   "status": "ok",
   "app": "muop-agent-rust-server",
   "engine": "rust-axum-socketio",
+  "serverVersion": "1.1.22-22",
   "hostname": "...",
   "ips": ["192.168.x.x"],
   "port": 8787,
@@ -137,6 +139,80 @@ Lịch sử chia sẻ, đi **tiến** từ `from_step` (mặc định 0) tới t
 ```
 
 App dùng link này cho nút chia sẻ trên mỗi đoạn chat: gửi prompt kèm link vào conversation có sẵn hoặc mới (cùng project) để agent tự đọc lại từng trang.
+
+### `GET /api/session/context?id=<sessionId>[&refresh=true]`
+
+Phân rã cửa sổ ngữ cảnh của conversation (giống lệnh `/context`): tổng token, giới hạn và token của từng thành phần. Với chuỗi bàn giao, đo thành viên đang hoạt động. Thiếu `id` trả 400; lỗi nghiệp vụ (không tìm thấy, CLI lỗi, chưa có số liệu) trả HTTP 200 với `ok: false` và `error` tiếng Việt. Kết quả được nhớ 120 giây theo (conversation, `updatedAt`, model); `refresh=true` bỏ qua bộ nhớ đệm.
+
+- **Claude (`provider: "claude-cli"`, `estimated: false`)**: server nạp lại conversation bằng `claude --resume` rồi gửi control request `get_context_usage` (cùng giao thức SDK của extension). Không gọi model, không ghi transcript, mất ~2 giây. `categories` là các nhóm của CLI (`System prompt`, `System tools`, `MCP server instructions`, `Memory files`, `Skills`, `Messages`, `Autocompact buffer`, `Free space`...), `kind` là `used` (tính vào `totalTokens`), `deferred` (chưa nạp, không tính), `buffer` hoặc `free`. `messages` tách phần tin nhắn (người dùng, phản hồi, lệnh gọi tool, kết quả tool, tệp đính kèm/nhắc nhở hệ thống, chưa phân loại, theo từng tool). `sections` liệt kê file bộ nhớ, tool MCP (kèm cờ `deferred`), skill, slash command.
+- **agy và Codex (`estimated: true`)**: không có API phân rã. `totalTokens` là số đo thật của provider; thành phần tin nhắn được ước tính (≈ 4 byte UTF-8 mỗi token) từ các bước đang tải, phần còn lại gộp vào `rest`. `sections` rỗng, `sourceNote` giải thích giới hạn.
+
+```json
+{
+  "ok": true, "error": "", "conversationId": "...", "provider": "claude-cli",
+  "model": "claude-haiku-5-5", "estimated": false, "sourceNote": "...",
+  "totalTokens": 202550, "maxTokens": 1000000, "percentage": 20.255,
+  "autoCompactThreshold": 967000,
+  "categories": [{"id": "system_prompt", "name": "System prompt", "tokens": 3703, "kind": "used"}],
+  "messages": {"userTokens": 15, "assistantTokens": 2006, "thinkingTokens": 0, "toolCallTokens": 521,
+               "toolResultTokens": 7263, "attachmentTokens": 102602, "otherTokens": 76494,
+               "tools": [{"name": "Bash", "callTokens": 521, "resultTokens": 7263}], "attachments": []},
+  "sections": [{"id": "skills", "title": "Skills", "totalTokens": 6530,
+                "items": [{"name": "loop", "detail": "built-in", "tokens": 115, "deferred": false}]}],
+  "fetchedAt": "2026-12-24T00:00:00Z"
+}
+```
+
+Conversation của máy phụ (bridge) không có trên máy chủ này nên trả `ok: false`; app không gọi API này cho chúng.
+
+**`sources` và `hints` (chỉ Claude)**: `sources` liệt kê token theo từng file hoặc thành phần (file hướng dẫn như AGENTS.md/CLAUDE.md, file bộ nhớ, skill, MCP server, tool, system prompt...), sắp giảm dần theo `tokens`. Mục có `tokens` = 0 không được liệt kê. `hints` là gợi ý tối ưu tiếng Việt cho các file lớn, tối đa 5, cảnh báo (`warn`) đứng trước. agy và Codex luôn trả `sources: []` và `hints: []`. Mỗi `ContextSource` có:
+
+| Trường | Ý nghĩa |
+| :--- | :--- |
+| `id` | Khóa ổn định, ví dụ `instruction:<đường dẫn>`, `memory:<đường dẫn>`, `skill:<tên>`, `instructions_rendered`. |
+| `group` | `instructions` (file hướng dẫn project), `memory`, `skill`, `mcp`, `system`, `attachment`, `message`. |
+| `label` | Tên hiển thị, ví dụ `AGENTS.md`, `MEMORY.md`. |
+| `path` | Đường dẫn file; rỗng nếu không phải file. |
+| `bytes` | Số byte UTF-8 của file (lấy từ transcript); 0 nếu không biết. |
+| `tokens` | Số token ước tính (hoặc đo được) của nguồn. |
+| `percent` | `tokens * 100 / totalTokens`, giá trị thô (số thực, app tự làm tròn khi hiển thị); 0 nếu `deferred` hoặc `totalTokens` = 0. |
+| `estimated` | `true` nếu token được chia theo tỉ lệ ký tự hoặc là phần CLI không phân loại được. |
+| `deferred` | `true` nếu nguồn chưa nạp vào context (tool MCP trì hoãn). Không cộng vào phần đang dùng, `percent` luôn 0. |
+| `note` | Chú thích ngắn (loại memory, nguồn skill, lý do ước tính...). |
+
+Mỗi `ContextHint` có `severity` (`warn` khi nguồn ≥ 10% cửa sổ, `info` khi ≥ 3%), `sourceId` (trỏ tới `ContextSource.id`), `title` và `detail`. Chỉ nguồn thuộc nhóm `instructions` và `memory` mới sinh gợi ý.
+
+Cách tính token: CLI chỉ báo một số gộp cho attachment `instructions`. Server đọc tối đa 400 dòng hoặc 4 MB đầu transcript để tìm attachment này, lấy độ dài từng file (không giữ nội dung) rồi chia số token gộp theo tỉ lệ số ký tự. Vì vậy kết quả là ƯỚC TÍNH theo từng file, tổng vẫn khớp với số CLI đếm.
+
+Nguồn `instructions_rendered` xuất hiện khi CLI đếm thêm một bản render của chính nội dung attachment `instructions`. Khi đó API tính khoảng 2 bản của cùng nội dung. Đã đo: conversation `hi` trong project muop-agent khoảng 203K token, trong khi thư mục rỗng chỉ khoảng 22,6K token. Phần chênh lệch đến từ attachment hướng dẫn (nội dung các file) và bản render của nó. Nếu các file không đổi, mỗi lượt vẫn tốn khoảng đó.
+
+Ví dụ `sources` và `hints` (cắt bớt, số liệu minh họa theo AGENTS.md của project):
+
+```json
+{
+  "totalTokens": 203268,
+  "sources": [
+    {"id": "instruction:/home/u/proj/AGENTS.md", "group": "instructions", "label": "AGENTS.md",
+     "path": "/home/u/proj/AGENTS.md", "bytes": 387147, "tokens": 84498, "percent": 41.57,
+     "estimated": true, "deferred": false,
+     "note": "Ước tính theo tỉ lệ số ký tự trong attachment hướng dẫn project."},
+    {"id": "instructions_rendered", "group": "instructions",
+     "label": "Bản render của hướng dẫn project (CLI đếm trùng nội dung)", "path": "", "bytes": 0,
+     "tokens": 80816, "percent": 39.76, "estimated": true, "deferred": false,
+     "note": "Có vẻ cùng nội dung với các file hướng dẫn ở trên; API thật cũng tính khoảng này nên mỗi lượt vẫn tốn token."}
+  ],
+  "hints": [
+    {"severity": "warn", "sourceId": "instruction:/home/u/proj/AGENTS.md",
+     "title": "Tổng token liên quan đến AGENTS.md ≈ 165K (81% cửa sổ)",
+     "detail": "Gồm nội dung các file hướng dẫn và bản render mà CLI đếm thêm; cả hai đều được nạp mỗi lượt. Rút gọn file lớn nhất sẽ giảm cả hai phần."},
+    {"severity": "warn", "sourceId": "instruction:/home/u/proj/AGENTS.md",
+     "title": "AGENTS.md chiếm 42% cửa sổ ngữ cảnh",
+     "detail": "378 KB ≈ 84K token và được nạp MỖI lượt. Gợi ý: rút gọn, tách phần chi tiết sang docs/ và chỉ giữ mục lục trong file này."}
+  ]
+}
+```
+
+Lưu ý khi đọc ví dụ: `hints` gộp `AGENTS.md` và `instructions_rendered` thành một cảnh báo tổng (165K ≈ 81%), nên tổng các `percent` của `sources` có thể vượt 100% khi cộng các nguồn trùng nội dung. Đây là chủ đích để phản ánh đúng số token thật mỗi lượt.
 
 ---
 
@@ -325,16 +401,17 @@ Body `PlanActionRequest`:
 
 `GET` trả `{ok, settings}`; `PUT` nhận cùng dạng `settings` và trả `{ok, settings}` đã được kẹp giới hạn. Ngoài các trường cũ (`enabled`, `models`, `maxDepth`, `maxSubagents`, `maxConcurrentTotal`, `autoFallbackOnError`, `autoApprovePlan`, `defaultTimeoutSecs`, `maxTaskRetries`, `decisionTimeoutMins`, `maxVerifyRounds`, `complexityModels`) có:
 
-- `coordinatorQuotaCeilingPct` (số nguyên 0..=100, mặc định 0, thiếu thì coi là 0; ngoài khoảng bị kẹp về 0..=100): **trần mức đã dùng** của cửa sổ quota 5 giờ. `0` = tắt, mọi kiểm tra dưới đây bị bỏ qua. `> 0`: model dùng chung quota với điều phối viên (cùng CLI: tiền tố `claude-cli:`, `agy:` hoặc `codex:`; với agy chỉ khi cùng nhóm quota Gemini hoặc Claude/GPT) bị chặn giao việc khi quota 5h của CLI đó đã dùng `>=` trần, để dành quota cho điều phối viên. Model điều phối viên là model hiện tại của conversation gốc. Quota đọc từ dữ liệu đã lưu (không gọi CLI); cửa sổ đã qua `resets_at` coi như 0% đã dùng; **không có dữ liệu quota thì không chặn**. Model của CLI khác không bị ảnh hưởng.
+- `coordinatorQuotaCeilingPct` (số nguyên 0..=100, mặc định 0, thiếu thì coi là 0; ngoài khoảng bị kẹp về 0..=100): **mức quota 5 giờ CÒN LẠI tối thiểu** (%, giữ tên trường cũ). `0` = tắt, mọi kiểm tra dưới đây bị bỏ qua. `> 0`: model dùng chung quota với điều phối viên (cùng CLI: tiền tố `claude-cli:`, `agy:` hoặc `codex:`; với agy chỉ khi cùng nhóm quota Gemini hoặc Claude/GPT) bị chặn giao việc khi quota 5h của CLI đó CÒN LẠI thấp hơn (`<`) mức này, để dành quota cho điều phối viên (ví dụ mức 20: còn 72% thì giao được, còn 15% bị chặn, còn đúng 20% vẫn giao được). Model điều phối viên là model hiện tại của conversation gốc. Quota đọc từ dữ liệu đã lưu (không gọi CLI); cửa sổ đã qua `resets_at` coi như còn 100%; **không có dữ liệu quota thì không chặn**. Model của CLI khác không bị ảnh hưởng.
 
-Hiệu lực khi trần > 0:
+Hiệu lực khi mức quota 5h còn lại tối thiểu > 0:
 
 | Đường giao việc | Hành vi |
 | :--- | :--- |
-| Chọn model tự động, fallback khi lỗi, task theo `dependsOn` có model gán sẵn | Model bị chặn bị bỏ qua, chọn model kế tiếp theo Priority. Không còn model khả dụng: `delegate_start` trả 409, task của kế hoạch chuyển `failed` với `failureKind: "quota_ceiling"` và lỗi tiếng Việt để PM xử lý (`replace`, `skip`, `cancel`) |
-| `suggestedModels` của `task_failed` | Đã loại model bị chặn |
-| `POST /api/delegation/start`, `POST /api/delegation/plan` (task có `model`), `POST /api/delegation/plan/add-task` (kể cả `replaces`), `POST /api/delegation/reply` đổi `model` | Chỉ định rõ model bị chặn thì từ chối bằng HTTP 409 và KHÔNG tạo task: `Model <id> bị chặn: cùng CLI với điều phối viên và quota 5h đã dùng X% >= trần Y%. Chọn model của CLI khác hoặc để trống để server tự chọn.` |
-| Bảng Priority trong `<muop-pm-context>` | Dòng model bị chặn ghi `Bỏ qua (cùng CLI điều phối, quota 5h đã dùng X% >= trần Y%)` |
+| Chọn model tự động (để trống `model`), fallback khi lỗi | Model bị chặn bị bỏ qua, chọn model kế tiếp theo Priority. Không còn model khả dụng: `delegate_start` trả 409, task của kế hoạch chuyển `failed` với `failureKind: "quota_ceiling"` (`options` không có `resume`, có `quotaHint` và `suggestedModels` đã loại nhóm quota bị chặn) rồi phát `decision_required` để PM xử lý (`replace`, `skip`, `cancel`) |
+| Khởi chạy task của kế hoạch đã gán `model` (kể cả sau `dependsOn`) | **Không** tự chọn lại model và không tạo worker: server trả lỗi `quota_ceiling` ngay, đánh dấu task `failed` với `failureKind: "quota_ceiling"`, `options` chỉ gồm `replace`, `skip`, `cancel` (không có `resume`), kèm `quotaHint` tiếng Việt và `suggestedModels` đã loại CLI/nhóm quota bị chặn, rồi phát `decision_required` để PM xử lý (gọi `delegate_quota`, rồi `pm_add_task` với `replaces` và model CLI khác, hoặc `pm_skip_task`, hoặc chờ quota hồi / hạ mức tối thiểu) |
+| `suggestedModels` của `task_failed` | Đã loại model bị chặn; với `rate_limit` và `quota_ceiling`, loại thêm mọi model cùng nhóm quota với model lỗi |
+| `POST /api/delegation/start`, `POST /api/delegation/plan` (task có `model`), `POST /api/delegation/plan/add-task` (kể cả `replaces`), `POST /api/delegation/plan/edit` (sửa/thêm task có `model`), `POST /api/delegation/reply` đổi `model` | Chỉ định rõ model bị chặn thì từ chối bằng HTTP 409 và KHÔNG tạo task: `Model <id> bị chặn: cùng CLI với điều phối viên và quota 5h còn lại X% < mức tối thiểu Y%. Chọn model của CLI khác hoặc để trống để server tự chọn.` |
+| Bảng Priority trong `<muop-pm-context>` | Dòng model bị chặn ghi `Bỏ qua (cùng CLI điều phối, quota 5h còn lại X% < mức tối thiểu Y%)` |
 
 `GET /api/delegation/models` trả thêm `coordinatorQuotaCeilingPct`.
 
@@ -342,12 +419,12 @@ Hiệu lực khi trần > 0:
 
 Chỉ đọc quota đã lưu (DB), không gọi CLI. `conversationId` là root hoặc thành viên của chuỗi (tool MCP nhận `parentConversationId`). Phản hồi `{ok, coordinatorModel, ceilingPct, providers, models, advice}`:
 
-- `coordinatorModel`, `ceilingPct`: điều phối viên hiện tại của cây và trần quota 5h (`coordinatorQuotaCeilingPct`, 0 = tắt).
-- `providers[]`: gộp theo nhóm quota thực (`claude-cli`, `agy-gemini`, `agy-claude-gpt`, `codex`; chỉ có khi đã có dữ liệu quota hoặc có model của CLI đó trong bảng Priority). Mỗi mục: `provider`, `label`, `sharedWithCoordinator`, `runningTasks` (task `queued`/`running` của cây dùng nhóm quota này), `fiveHour` và `weekly` (`{usedPct, remainingPct, resetsAt}` hoặc `null` khi không có dữ liệu; cửa sổ đã qua `resetsAt` coi như 0% đã dùng và `resetsAt: null`), `blockedByCeiling`, `reason` (rỗng khi không bị chặn).
-- `models[]`: bảng Priority hiện hành: `model`, `available`, `reason` (rỗng khi khả dụng; gồm lý do trần quota), `running`, `maxConcurrent`, `quotaPct` (quota còn lại, hoặc `null`).
-- `advice[]`: câu khuyên tiếng Việt (CLI của điều phối viên đang bị chặn, CLI hết quota, CLI ít việc nhất không phải của điều phối viên, và nhắc quota chỉ là cổng chặn, không dồn việc vào một CLI chỉ vì còn nhiều quota).
+- `coordinatorModel`, `ceilingPct`: điều phối viên hiện tại của cây và mức quota 5h còn lại tối thiểu (`coordinatorQuotaCeilingPct`, 0 = tắt).
+- `providers[]`: gộp theo nhóm quota thực (`claude-cli`, `agy-gemini`, `agy-claude-gpt`, `codex`; chỉ có khi đã có dữ liệu quota hoặc có model của CLI đó trong bảng Priority). Mỗi mục: `provider`, `label`, `sharedWithCoordinator`, `runningTasks` (task `queued`/`running` của cây dùng nhóm quota này), `remainingPct` (quota 5h còn lại, hoặc `null`), `fiveHour` và `weekly` (`{usedPct, remainingPct, resetsAt}` hoặc `null` khi không có dữ liệu; cửa sổ đã qua `resetsAt` coi như còn 100% và `resetsAt: null`), `blockedByCeiling` (quota 5h còn lại < mức tối thiểu), `reason` (rỗng khi không bị chặn).
+- `models[]`: bảng Priority hiện hành: `model`, `available`, `reason` (rỗng khi khả dụng; gồm lý do quota 5h còn lại dưới mức tối thiểu), `running`, `maxConcurrent`, `quotaPct` (quota còn lại, hoặc `null`), `remainingPct` (quota 5h còn lại, hoặc `null`).
+- `advice[]`: câu khuyên tiếng Việt (CLI của điều phối viên đang bị chặn do quota 5h còn lại thấp, CLI hết quota, CLI ít việc nhất không phải của điều phối viên, và nhắc quota chỉ là cổng chặn, không dồn việc vào một CLI chỉ vì còn nhiều quota).
 
-Khối `<muop-pm-context>` (`PM_PROTOCOL` 5) hướng dẫn model chính gọi `delegate_quota` trước khi nộp kế hoạch, trước khi đổi model (`pm_add_task`/`delegate_reply`) và trước khi xử lý `task_failed`/`decision_required`. Sự kiện `task_failed` với `failureKind: "rate_limit"` có thêm `quotaHint` (chuỗi tiếng Việt: CLI vừa hết quota, gọi `delegate_quota`, đổi sang CLI khác bằng `pm_add_task` với `replaces`) và `suggestedModels` đã bỏ mọi model cùng nhóm quota với model vừa lỗi.
+Khối `<muop-pm-context>` (`PM_PROTOCOL` 7, bổ sung hướng dẫn xử lý `quota_ceiling` và `test_failed` sau `pm_edit_plan` ở protocol 6) hướng dẫn model chính gọi `delegate_quota` trước khi nộp kế hoạch, trước khi đổi model (`pm_add_task`/`delegate_reply`) và trước khi xử lý `task_failed`/`decision_required`. Sự kiện `task_failed` với `failureKind: "rate_limit"` hoặc `"quota_ceiling"` có thêm `quotaHint` (chuỗi tiếng Việt: nhắc gọi `delegate_quota`, đổi sang CLI khác bằng `pm_add_task` với `replaces`; riêng `quota_ceiling` nói rõ task chưa khởi chạy, không có `resume`, có thể `pm_skip_task` hoặc chờ quota reset / hạ mức tối thiểu) và `suggestedModels` đã bỏ mọi model cùng nhóm quota bị ảnh hưởng. Với `quota_ceiling`, PM KHÔNG dùng `delegate_reply` và không ép model cùng CLI; với `test_failed`, PM đọc `issues`/`recommendations`/`fixHint`, tạo worker sửa lỗi (`role: coder`) rồi giao lại kiểm tra, không tự sửa mã sản xuất trong lượt PM.
 
 ### `GET /api/delegation/pm-mode?conversationId=<id>`
 
@@ -397,6 +474,34 @@ Body `{planId, planTaskId, reason, unblockDependents}`. Bỏ qua task lỗi ho�
 
 Body `{planId, verdict, notes, failedTasks}`. Gửi sau khi thực hiện các bước trong `verify_requested`. `verdict` nhận `pass` hoặc `fail`. `notes` ghi kết quả kiểm chứng và `failedTasks` là mảng ID task trong kế hoạch. Khi `pass`, `failedTasks` phải rỗng và kế hoạch đóng. Khi `fail`, kế hoạch chuyển sang `needs_fix` để sửa tiếp, hoặc đóng với `unresolved` nếu đã hết số vòng kiểm chứng. Trả `{ok, plan}`.
 
+### `POST /api/delegation/plan/task-note`
+
+Body `{planId, planTaskId, note}`. Đặt ghi chú của người dùng cho một bước của kế hoạch đang chờ duyệt (`pending_approval`; kế hoạch khác trả 409). `note` rỗng là xóa ghi chú. Ghi chú mới đặt `noteStatus` = `open` và xóa `coordinatorReply` cũ của bước đó. Trả `{ok, plan}`. Không phát sự kiện; người dùng gửi yêu cầu sửa bằng `plan/request-revision`.
+
+### `POST /api/delegation/plan/request-revision`
+
+Body `{planId, generalNote?}`. Người dùng yêu cầu điều phối viên sửa kế hoạch đang chờ duyệt. Cần ít nhất một bước có `noteStatus` = `open` hoặc `generalNote` không rỗng; không có thì trả 400. Kế hoạch không ở `pending_approval` thì trả 409. Thành công đặt `revisionRequested` = `true` và phát `plan_revision_requested` (đánh thức điều phối viên). Trả `{ok, plan}`.
+
+### `POST /api/delegation/plan/edit`
+
+Body `{planId, goal?, assumptions?, verificationSteps?, tasks?, removeTaskIds?, replies?}` (cùng dạng với tool MCP `pm_edit_plan`; `parentConversationId` được server bỏ qua):
+
+- Chỉ dùng khi kế hoạch ở `pending_approval`; trạng thái khác trả 409. Kế hoạch vẫn ở `pending_approval` sau khi sửa, không cần reject rồi nộp lại.
+- Trường không gửi thì giữ nguyên. `tasks[]` có `id` đã tồn tại thì chỉ đổi các trường được gửi (`title`, `role`, `model`, `scopeFiles`, `dependsOn`, `prompt`, `acceptanceCriteria`, `estimatedComplexity`); `id` mới thì thêm task và bắt buộc có `title` và `prompt`. Model rỗng để server tự chọn lại theo Priority.
+- `removeTaskIds`: chỉ xóa task đang `planned` hoặc `queued`; xóa task còn phụ thuộc vào task bị xóa thì phải sửa `dependsOn` trong cùng yêu cầu.
+- `replies[]` `{planTaskId, reply}`: ghi `coordinatorReply` của từng bước. Bước có ghi chú đang mở chuyển `noteStatus` = `addressed`. Mỗi `planTaskId` chỉ nên xuất hiện một lần.
+- Yêu cầu không có thay đổi nào trả 400. Sau khi sửa, số `revision` tăng thêm 1 và `revisionRequested` về `false`.
+- Thao tác nguyên tử: lỗi kiểm tra thì không ghi gì. Tối đa 100 task mỗi kế hoạch (409 nếu vượt).
+- Thành công phát `plan_revised` và trả `{ok, plan, revision}`.
+
+Trường mới trong DTO kế hoạch:
+
+- `PmPlanDto.revision`: số lần kế hoạch đã được sửa khi chờ duyệt.
+- `PmPlanDto.revisionRequested`: người dùng đã yêu cầu sửa và chưa có bản sửa mới.
+- Mỗi phần tử `PmPlanDto.tasks[]`: `userNote` (ghi chú của người dùng), `noteStatus` (`""` không có ghi chú, `open` đang chờ, `addressed` đã trả lời) và `coordinatorReply` (phản hồi của điều phối viên).
+
+`GET /api/delegation/plan` và tool MCP `delegate_plan_status` trả đủ các trường trên.
+
 ### `POST /api/delegation/coordinator/switch`
 
 Đổi điều phối viên (PM) của kế hoạch đang chạy, ví dụ khi model điều phối bị giới hạn. Body `{conversationId, model, reason?, clientMessageId?}`. `conversationId` là root hoặc một thành viên của chuỗi conversation; `model` phải có trong danh sách model hiện có (`GET /api/meta`); `reason` mặc định là "không còn phản hồi / hết quota"; `clientMessageId` khử trùng khi gửi lại cùng yêu cầu.
@@ -422,8 +527,8 @@ Mỗi sự kiện gồm `{seq, parentConversationId, planId, kind, taskId, creat
 | `plan_approved` | `autoApproved`. |
 | `plan_rejected` | `reason`. |
 | `task_started` | `planTaskId`, `title`, `model`. Khi tiếp tục task có thêm `retriesUsed`. |
-| `task_completed` | `planTaskId`, `title`, `model`, `summary`, `filesModified`, `durationSecs`, `reportParsed` và `report` gồm `status`, `summary`, `filesChanged`, `checks`, `issues`. |
-| `task_failed` | `planTaskId`, `title`, `model`, `failureKind`, `error`, `fallbackHistory`, `partial: {summary, filesModified}`, `retriesUsed`, `maxTaskRetries`, `options` (có thể gồm `resume`, `replace`, `skip`, `cancel`), `suggestedModels`, `quotaHint` (chỉ khi `failureKind` là `rate_limit`) và `reportParsed` (boolean). Khi đọc được báo cáo, `reportParsed=true` và `report` là object gồm `status`, `summary`, `filesChanged`, `checks`, `issues` như trong `task_completed`. Khi báo cáo thiếu hoặc không hợp lệ, `reportParsed=false` và payload không có trường `report`. |
+| `task_completed` | `planTaskId`, `title`, `model`, `summary`, `filesModified`, `durationSecs`, `reportParsed` và `report` gồm `status`, `summary`, `filesChanged`, `checks`, `issues` (và `recommendations` nếu có). |
+| `task_failed` | `planTaskId`, `title`, `model`, `failureKind`, `error`, `fallbackHistory`, `partial: {summary, filesModified}`, `retriesUsed`, `maxTaskRetries`, `options` (có thể gồm `resume`, `replace`, `skip`, `cancel`; riêng `quota_ceiling` không có `resume` vì task chưa có worker; `test_failed` có `resume` nếu chưa chạm `maxTaskRetries`), `suggestedModels` (với `rate_limit` và `quota_ceiling` đã loại mọi model cùng nhóm quota bị ảnh hưởng), `quotaHint` (chỉ khi `failureKind` là `rate_limit` hoặc `quota_ceiling`), `recommendations` (mảng khuyến nghị từ báo cáo tester, chỉ khi `failureKind` là `test_failed`), `fixHint` (gợi ý tiếng Việt cho PM sửa rồi test lại, chỉ khi `failureKind` là `test_failed`) và `reportParsed` (boolean). Khi đọc được báo cáo, `reportParsed=true` và `report` là object gồm `status`, `summary`, `filesChanged`, `checks`, `issues` (và `recommendations` nếu có) như trong `task_completed`. Khi báo cáo thiếu hoặc không hợp lệ, `reportParsed=false` và payload không có trường `report`. |
 | `task_blocked` | `planTaskId`, `error` và `dependsOn` nếu bị chặn bởi task khác, hoặc `failureKind` nếu worker báo bị chặn. |
 | `task_fallback` | `from`, `to` là hai model và `reason` là lý do đổi. |
 | `task_cancelled` | `planTaskId`, `error`. Sự kiện từ worker có thêm `title`, `model`, `summary`. |
@@ -433,14 +538,28 @@ Mỗi sự kiện gồm `{seq, parentConversationId, planId, kind, taskId, creat
 | `verify_requested` | `round`, `maxVerifyRounds`, `tasks: [{planTaskId, title, status, summary, filesModified}]`, `filesModified`, `verificationSteps`, `failedTasks`. |
 | `plan_closed` | `verdict` (`pass`, `unresolved`, `rejected`, `cancelled`), `notes`, `failedTasks`. |
 | `coordinator_changed` | `from`, `to` (model điều phối trước và sau), `reason`. Không đánh thức. |
+| `plan_revision_requested` | `planId`, `revision`, `notes: [{planTaskId, title, note}]` (các ghi chú đang mở) và `generalNote`. Đánh thức điều phối viên. |
+| `plan_revised` | `planId`, `revision` (sau khi tăng), `changed`: danh sách như `goal`, `assumptions`, `verificationSteps`, `task:<id>` (sửa), `task+:<id>` (thêm), `task-:<id>` (xóa), `reply:<id>`. Không đánh thức. |
 
 Socket.IO phát `pm:event` với `{parentConversationId, event}` sau khi ghi sự kiện. Dùng REST để đọc lại sự kiện khi kết nối lại và xác nhận bằng `afterSeq`.
+
+### Báo cáo worker và quy tắc tester (`test_failed`)
+
+- **Báo cáo `<muop-report>`**: worker kết thúc lượt bằng khối JSON `{"status":"done|blocked|failed","summary":"","filesChanged":[],"checks":[],"issues":[],"recommendations":[]}`. Trường `recommendations` (`Vec<String>`, mặc định rỗng) tùy chọn để tương thích với báo cáo cũ; khi có nội dung, trường này xuất hiện trong `report` của `task_completed` và `task_failed`.
+- **Quy tắc riêng cho worker tester**: task trong kế hoạch có `role` (không phân biệt hoa thường) thuộc `tester`, `test`, `qa`, `review` hoặc `preferredRoleHint` chứa `tester` được chèn khối quy tắc trong prompt:
+  1. Không sửa mã nguồn sản xuất; chỉ được tạo/sửa file test và tài liệu trong `scopeFiles`.
+  2. Khi kiểm tra thất bại hoặc phát hiện lỗi: dừng ngay, không tự vá; báo `status: "failed"`, ghi từng lỗi cụ thể vào `issues` (lệnh đã chạy, đầu ra rút gọn, `file:dòng` nếu có) và ghi khuyến nghị giải quyết vào `recommendations` (file/hàm cần sửa, hướng sửa, loại worker nên giao, lệnh chạy lại kiểm tra).
+  3. Khi mọi kiểm tra đạt: báo `status: "done"` với `checks` ghi kết quả thật.
+- **Phân loại `failureKind: "test_failed"`**: khi báo cáo của worker tester có `status: "failed"` hoặc `status: "blocked"` kèm cả `issues` lẫn `recommendations`, task chuyển `failed` với `failureKind: "test_failed"` (không gộp vào `cli_error`/`worker_blocked`). Payload `task_failed` có `options` gồm `resume` (khi còn lượt `maxTaskRetries`), `replace`, `skip`, `cancel`, kèm `recommendations` (từ báo cáo) và `fixHint`: *"Tester phát hiện lỗi. Tạo task sửa lỗi bằng pm_add_task (role coder, scopeFiles theo khuyến nghị), rồi giao lại việc kiểm tra: pm_add_task task tester mới có dependsOn là task sửa lỗi và replaces là task tester này (hoặc delegate_reply để tester cũ chạy lại)."*
+- **Quy trình PM sửa lỗi rồi test lại**: khi nhận `task_failed` (`failureKind: "test_failed"`) và `decision_required`, PM gọi `delegate_quota` chọn CLI, tạo task sửa lỗi bằng `pm_add_task` (`role: "coder"`, `scopeFiles` theo `recommendations`), rồi giao lại việc kiểm tra bằng `pm_add_task` tạo task tester mới với `dependsOn: ["<task sửa lỗi>"]` và `replaces: "<task tester lỗi>"` (task tester cũ chuyển `superseded`, các task phụ thuộc chuyển sang tester mới và chỉ chạy sau khi cả task sửa lỗi lẫn tester mới xong; kế hoạch không đóng `unresolved`), hoặc gọi `delegate_reply` để tester cũ chạy lại sau khi sửa xong.
 
 ### Vòng lặp MCP
 
 Sau `delegate_submit_plan` hoặc sau khi kế hoạch được duyệt, gọi `pm_next_event({parentConversationId, afterSeq, timeoutSecs})`. Tool mặc định chờ 25 giây và kẹp `timeoutSecs` trong khoảng 1–25 giây. Xử lý hết lô rồi gọi lại với `afterSeq = nextSeq`. Nếu `suggestion="yield"` trước khi kế hoạch đóng, kết thúc lượt bằng một dòng trạng thái để server đánh thức khi có sự kiện. Các lần `idle=true` còn lại thì gọi lại ngay và giữ im lặng. Khi nhận `plan_closed`, xác nhận lô với `afterSeq = nextSeq` và `timeoutSecs=1` rồi gửi tổng kết cho người dùng.
 
 `pm_add_task`, `pm_skip_task`, `pm_report_verification` và `delegate_reply` dùng cùng tham số với các body REST tương ứng. Tiếp tục gọi `pm_next_event` sau khi xử lý task hoặc gửi kết quả kiểm chứng.
+
+`pm_edit_plan` gọi `POST /api/delegation/plan/edit` và nhận `parentConversationId`, `planId` (bắt buộc), các trường sửa, `removeTaskIds` và `replies`. Dùng khi nhận `plan_revision_requested` hoặc khi tự thấy cần chỉnh kế hoạch đang chờ duyệt: đọc `notes` và `generalNote`, rồi trả lời từng ghi chú đang mở trong `replies`. Không nộp lại bằng `delegate_submit_plan` và không reject rồi nộp lại. Sau khi sửa, nhả lượt bằng một dòng trạng thái chờ duyệt; server đánh thức bằng `plan_approved`. `delegate_plan_status` trả nguyên kế hoạch, gồm `revision`, `revisionRequested` và các trường ghi chú của từng task.
 
 ## 7. Tương tác Claude Code
 
@@ -799,6 +918,7 @@ Ngay khi kết nối, server gửi: `retry:update`, `screen:status`, `setup:upda
 | `screen:input-blocked` | Khi socket từ xa gửi sự kiện con trỏ trong `screen:input` nhưng bị chính sách chuột chặn (tối đa 1 lần/giây mỗi socket) | `{ "policy": "deny" \| "confirm", "error": "<thông báo tiếng Việt>" }` (mục 25.3). |
 | `desktop:policy` | Sau `request-screen-status` và broadcast toàn namespace `/` khi `POST /api/desktop/policy` lưu thành công | `{ "policy": "allow" \| "confirm" \| "deny", "pointerEventsLast10Min": <int> }` (mục 25.2). |
 | `setup:update` | Khi kết nối và khi tiến trình cài đổi | `SetupStatus`, kèm `job.log` 300 dòng cuối. |
+| `update:status` | Khi kết nối và mỗi khi cấu hình, trạng thái hoặc tiến độ cập nhật OTA đổi | `UpdateStatus` (mục 26.1). |
 | `agy:auth:update` | Khi kết nối và khi trạng thái đăng nhập agy đổi (chỉ phát khi nội dung đổi) | `AgyAuthEvent`. |
 | `claude:auth:update` | Khi kết nối và khi trạng thái đăng nhập Claude đổi | `ClaudeAuthResponse`. |
 | `ssh:data` | Đầu ra terminal SSH | `{ sessionId, data (base64) }`, phát vào room `ssh:<sessionId>`. |
@@ -1434,3 +1554,115 @@ Kiểm tra chính sách dùng chuột trên máy chủ trước khi bật điề
 - **`deny` (Không cho dùng chuột):** từ chối ngay với `"Chính sách đang chặn dùng chuột. Hãy dùng các công cụ desk_* để thao tác trực tiếp."` (không ghi sổ).
 
 Lớp bọc MCP (`muop-agent-server mcp`, stdio) cung cấp 11 tool `desk_*` tương ứng và trường `reason` cho 4 tool chuột (`screen_click`, `screen_move`, `screen_scroll`, `screen_input`); xem `AGENTS.md` mục 8.25.
+
+---
+
+## 26. Cập nhật OTA (`/api/update/*` & `release-*` CLI)
+
+Dịch vụ kiểm tra manifest đã ký Ed25519 trên VPS, tải nền và xác minh SHA-256 gói cài đặt (`.deb` / `.pkg`), chạy script cài tách rời có cơ chế rollback và đồng bộ trạng thái thời gian thực tới Flutter. Nguồn: `server/src/api/update.rs`, `server/src/update/{sign,manifest,state,download,apply,service}.rs`, `packaging/update/apply-{linux,macos}.sh`.
+
+### 26.1. Đối tượng `UpdateStatus` và sự kiện Socket.IO `update:status`
+
+Mọi endpoint trạng thái và sự kiện Socket.IO **`update:status`** (server → client trên namespace `/`, gửi ngay khi kết nối và broadcast mỗi khi cấu hình, pha hoặc tiến độ tải đổi) đều dùng chung cấu trúc JSON camelCase `UpdateStatus`:
+
+```json
+{
+  "ok": true,
+  "currentVersion": "1.1.22-22",
+  "platform": "linux",
+  "components": { "server": true, "ui": true },
+  "state": "available",
+  "latestVersion": "1.2.0-1",
+  "notes": "## Có gì mới\n- Cập nhật OTA",
+  "publishedAt": "2026-12-25T10:00:00Z",
+  "mandatory": false,
+  "checkedAt": "2026-12-25T10:05:00Z",
+  "progress": null,
+  "error": null,
+  "blockedReason": null,
+  "apkUrl": "https://agents.muop.vn/assets/downloads/muop-agent-1.2.0-1.apk",
+  "installCommand": "curl -fsSL https://agents.muop.vn/install.sh | sh",
+  "config": {
+    "url": "https://agents.muop.vn",
+    "autoCheck": true
+  }
+}
+```
+
+| Trường | Kiểu | Ý nghĩa |
+| :--- | :--- | :--- |
+| `ok` | `bool` | `false` khi `state == "failed"` hoặc thao tác vừa thực hiện bị từ chối/lỗi; `true` trong các trường hợp còn lại. |
+| `currentVersion` | `string` | Phiên bản máy chủ hiện tại (`MAJOR.MINOR.PATCH-BUILD`, lấy từ `infra::app_version::app_version()`; trong chế độ `MUOP_ISOLATED=1` có thể ghi đè qua `MUOP_UPDATE_FAKE_VERSION`). |
+| `platform` | `string` | `"linux"` hoặc `"macos"` (theo nền tảng máy chủ). |
+| `components` | `{ server: bool, ui: bool }` | Các thành phần đã cài bằng gói hệ thống trên máy chủ (`dpkg-query` với `muop-agent-server` / `muop-agent-ui` trên Linux; `pkgutil --pkg-info` với `vn.muop.agents.server` / `vn.muop.agents.ui` trên macOS). |
+| `state` | `string` | Một trong 8 pha: `"idle"` \| `"checking"` \| `"available"` \| `"downloading"` \| `"ready"` \| `"installing"` \| `"restarting"` \| `"failed"`. |
+| `latestVersion` | `string \| null` | Phiên bản mới nhất đã xác minh chữ ký. Nếu manifest có phiên bản cũ hơn hoặc bằng `currentVersion`, server từ chối hạ cấp, giữ `state: "idle"` và đặt `latestVersion = currentVersion`. |
+| `notes` | `string` | Ghi chú phát hành (Markdown) từ manifest; chuỗi rỗng nếu không có. |
+| `publishedAt` | `string \| null` | Thời điểm phát hành trên manifest (RFC 3339), hoặc `null` nếu rỗng. |
+| `mandatory` | `bool` | `true` khi có bản mới hơn và `manifest.mandatory == true` hoặc `manifest.minSupportedVersion > currentVersion`. |
+| `checkedAt` | `string \| null` | Thời điểm kiểm tra manifest hợp lệ gần nhất (RFC 3339). |
+| `progress` | `{ downloadedBytes: int, totalBytes: int } \| null` | Tiến độ tải tính theo byte thực tế trên đĩa (chỉ khác `null` khi `state == "downloading"`, phát tối đa ~4 lần/giây; giữ ở RAM, không ghi SQLite). |
+| `error` | `string \| null` | Thông báo lỗi tiếng Việt. Khi `state == "idle"` và `config.url` rỗng thì trả `"Chưa cấu hình địa chỉ cập nhật"`. |
+| `blockedReason` | `string \| null` | Lý do tiếng Việt chặn cài đặt khi đang có lượt chat hoặc kế hoạch PM ở trạng thái khóa đang chạy; `null` khi rảnh. |
+| `apkUrl` | `string \| null` | `<config.url>/assets/downloads/<file>` khi manifest khai báo asset `android-apk`; ngược lại `null`. |
+| `installCommand` | `string \| null` | `curl -fsSL <config.url>/install.sh | sh` cho máy khách cài thủ công; `null` khi `config.url` rỗng. |
+| `config` | `{ url: string, autoCheck: bool }` | `url` CỐ ĐỊNH theo bản build: `https://agents.muop.vn`, chỉ đổi khi biên dịch với biến môi trường `MUOP_UPDATE_URL` (không đọc từ DB, app không sửa được). `autoCheck` lưu trong `app_settings` (`update.auto_check`). |
+
+### 26.2. Phân quyền và mã lỗi chung
+
+- Gắn trên `api::router()` (`server/src/api/mod.rs`).
+- **Vai trò `viewer`** (`ProxyActorContext.role == "viewer"` qua Reverse Tunnel / proxy):
+  - Được phép đọc `GET /api/update/status`, `GET /api/update/config` và gọi `POST /api/update/check`.
+  - Bị chặn bằng HTTP `403` `{"ok": false, "error": "Vai trò viewer không được phép thay đổi hoặc cài đặt bản cập nhật."}` trên `POST /api/update/download`, `POST /api/update/cancel`, `POST /api/update/apply` và `POST /api/update/config`.
+
+### 26.3. Danh sách route `/api/update/*`
+
+| Method | Path | Body | Mã HTTP & Phản hồi |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/update/status` | | `200`: `UpdateStatus` từ trạng thái đã lưu (không gọi mạng). |
+| `POST` | `/api/update/check` | `{}` | `200`: tải `<url>/assets/downloads/latest.json` (≤ 1 MiB) và `latest.json.sig` (≤ 4 KiB), xác minh chữ ký Ed25519 và schema = `1`, trả `UpdateStatus`. Nếu chưa cấu hình URL, lỗi mạng, chữ ký sai hoặc manifest sai hợp đồng: vẫn trả `200` với `ok: false`, **giữ nguyên `state` trước đó** (`idle`/`available`/`ready`) và ghi `error` tiếng Việt. Nếu đang `downloading`/`installing`/`restarting` thì trả `200` với `ok: false` và trạng thái hiện tại. |
+| `POST` | `/api/update/download` | `{}` | `200`: bắt đầu tải nền các gói theo `(platform, components)` vào `<app_data_dir>/updates/<ver>/<file>.part` (`curl -fL -sS -C -`), trả ngay `UpdateStatus` (`state: "downloading"`). Khi tải xong xác minh kích thước + SHA-256 (sai thì xóa file và chuyển `state: "failed"`), đúng thì đổi tên sang `<file>`, dọn thư mục bản cũ (giữ `current/`) và phát `state: "ready"`.<br>`400`: `UpdateStatus` (`ok: false`, `error` tiếng Việt) khi chưa cấu hình URL, chưa có manifest mới hơn, hoặc đang `installing`/`restarting`.<br>`403`: vai trò `viewer`. |
+| `POST` | `/api/update/cancel` | `{}` | `200`: dừng `curl` đang tải (xóa `.part`) hoặc xóa gói ở trạng thái `ready`, đưa `state` về `available` (hoặc `idle`), trả `UpdateStatus` (`ok: true`).<br>`409`: `UpdateStatus` (`ok: false`, `error: "Đang cài đặt bản cập nhật, không thể hủy."`) khi đang `installing` hoặc `restarting`.<br>`403`: vai trò `viewer`. |
+| `POST` | `/api/update/apply` | `{ "password"?, "savePassword"?, "force"? }` | Xem chi tiết phản hồi `ApplyResponse` bên dưới (`200`, `400`, `403`, `409`, `500`). |
+| `GET` | `/api/update/config` | | `200`: `{ "ok": true, "url": "<string>", "autoCheck": <bool> }` (`url` là địa chỉ cố định của bản build). |
+| `POST` | `/api/update/config` | `{ "autoCheck"? }` | `200`: `{ "ok": true, "url": "<URL cố định>", "autoCheck": <bool>, "status": UpdateStatus }`. Trường `url` gửi lên (nếu có) bị BỎ QUA: URL cập nhật không đổi được qua API hay app.<br>`403`: vai trò `viewer`. |
+
+#### Chi tiết `POST /api/update/apply`
+
+- **Body (tùy chọn, mặc định `{}`):**
+  - `password` (`string`, tùy chọn): mật khẩu `sudo` / quản trị viên cho lần cài đặt này.
+  - `savePassword` (`bool`, mặc định `false`): nếu `true`, lưu mật khẩu vào cột mật khẩu của mục `"Máy này"` trong bảng `ssh_hosts`. Nếu sau đó `apply.sh` báo lỗi `"Mật khẩu không đúng"` khi dùng mật khẩu đã lưu, server tự xóa mật khẩu đã lưu này.
+  - `force` (`bool`, mặc định `false`): nếu `true`, bỏ qua điều kiện chặn khi đang có lượt chat hoặc kế hoạch PM hoạt động.
+- **Phản hồi `ApplyResponse`:** `{ ok, needsPassword?, passwordKind?, blockedReason?, error?, status: UpdateStatus }`:
+  - **HTTP `400`** (`ok: false`, `error: "Chưa có gói cập nhật nào sẵn sàng để cài đặt."`): khi trạng thái không phải `ready` (hoặc `failed` còn đủ gói đã tải trên đĩa) hay tệp gói trên đĩa bị thiếu/lệch kích thước.
+  - **HTTP `403`** (`ok: false`, `error`): vai trò `viewer`.
+  - **HTTP `409` — Đang cài đặt** (`ok: false`, `error: "Đang cài đặt bản cập nhật."`): khi `state` đang là `installing` hoặc `restarting`.
+  - **HTTP `409` — Đang bận lượt chat / PM** (`ok: false`, `blockedReason: "Đang có N lượt chat đang chạy..."`, `error` cùng nội dung): khi có lượt chat hoặc kế hoạch PM đang khóa và `force` là `false`. Client hiển thị lý do và chỉ gửi lại với `force: true` khi người dùng xác nhận cài bắt buộc.
+  - **HTTP `200` — Cần mật khẩu (`needsPassword`)**: khi máy cần mật khẩu `sudo` (`geteuid() != 0` và `sudo -n true` thất bại), chưa có mật khẩu lưu ở `"Máy này"` và request không kèm `password`:
+    ```json
+    {
+      "ok": false,
+      "needsPassword": true,
+      "passwordKind": "sudo",
+      "error": "Cần mật khẩu sudo để cài đặt bản cập nhật.",
+      "status": { /* UpdateStatus ở state "ready" hoặc "failed" */ }
+    }
+    ```
+  - **HTTP `200` — Đã khởi chạy cài đặt tách rời**: ghi mật khẩu vào tệp tạm quyền `0600` (`<updates_dir>/.pw-<uuid>`, tuyệt đối không truyền mật khẩu qua `argv` hay biến môi trường), chép `apply.sh` vào `<updates_dir>/<ver>/apply.sh` (`0700`), lưu `state: "installing"` vào SQLite rồi khởi chạy tách rời (`systemd-run --user --collect` trên Linux, `launchctl submit` trên macOS, dự phòng `setsid`). Trả `{ "ok": true, "status": { ..., "state": "installing" } }`.
+  - **HTTP `500`** (`ok: false`, `error`): lỗi lưu mật khẩu, tạo file tạm hoặc không khởi chạy được tiến trình cài đặt.
+
+### 26.4. Subcommand CLI ký và xác minh phát hành (`release-*`)
+
+Binary `muop-agent-server` tích hợp 3 lệnh con chạy độc lập (thoát ngay trước khi mở cổng HTTP/DB; mã thoát `0` khi hợp lệ, `1` khi lỗi kèm thông báo tiếng Việt trên `stderr`):
+
+```bash
+# 1. Sinh cặp khóa Ed25519 (muop-update-ed25519.key quyền 0600 + muop-update-ed25519.pub quyền 0644; không ghi đè file cũ)
+muop-agent-server release-keygen --out <thư-mục>
+
+# 2. Kiểm tra hợp đồng JSON manifest (schema=1, version, tên file an toàn, size>0, sha256 64 hex) rồi ký Ed25519 ra base64
+muop-agent-server release-sign --key <muop-update-ed25519.key> --manifest <latest.json> --out <latest.json.sig>
+
+# 3. Xác minh chữ ký Ed25519 (verify_strict) và cấu trúc manifest bằng khóa nhúng sẵn (builtin) hoặc file khóa công khai
+muop-agent-server release-verify --pub builtin --manifest <latest.json> --sig <latest.json.sig>
+muop-agent-server release-verify --pub <muop-update-ed25519.pub> --manifest <latest.json> --sig <latest.json.sig>
+```

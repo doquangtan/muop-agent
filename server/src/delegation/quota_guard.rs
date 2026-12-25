@@ -1,30 +1,32 @@
-//! Trần quota 5 giờ cho PM mode: để dành quota cho điều phối viên.
+//! Ngưỡng quota 5 giờ còn lại tối thiểu cho PM mode: để dành quota cho điều phối viên.
 //!
 //! Điều phối viên và worker cùng CLI dùng chung hạn mức tài khoản (đã gặp: model PM và worker cùng tài khoản
 //! Claude cùng chạm giới hạn 5 giờ, sau đó PM không chạy tiếp được). Khi `coordinatorQuotaCeilingPct > 0`,
-//! model dùng chung quota với điều phối viên bị chặn giao việc nếu quota 5h đã dùng đạt trần.
+//! model dùng chung quota với điều phối viên bị chặn giao việc nếu quota 5h còn lại thấp hơn mức tối thiểu này
+//! (`remaining_pct < ceiling_pct`; giữ tên trường `coordinatorQuotaCeilingPct` / `ceiling_pct` để không phá API).
 //!
-//! Phần quyết định là hàm thuần (`evaluate`, `five_hour_used_in`); chỉ `five_hour_used_pct` đọc quota đã lưu
-//! (DB, không gọi CLI). Không có dữ liệu quota thì KHÔNG chặn.
+//! Phần quyết định là hàm thuần (`evaluate`, `five_hour_remaining_in`); chỉ `five_hour_remaining_pct` đọc quota đã lưu
+//! (DB, không gọi CLI). Không có dữ liệu quota thì KHÔNG chặn; cửa sổ đã qua thời điểm reset tính còn 100%.
 
 use super::selector::SelectionContext;
 use crate::chat::retry::agy_family_keywords;
 use crate::models::{DelegationSettings, ModelQuotaGroup, QuotaReport};
 use chrono::{DateTime, Utc};
 
-/// Đoạn văn bản có trong mọi lý do bị trần chặn; `failure_kind` dùng để nhận ra `quota_ceiling`.
-pub const CEILING_ERROR_MARK: &str = "quota 5h đã dùng";
+/// Đoạn văn bản có trong mọi lý do bị chặn bởi ngưỡng quota 5h còn lại tối thiểu;
+/// `failure_kind` dùng để nhận ra `quota_ceiling`.
+pub const CEILING_ERROR_MARK: &str = "quota 5h còn lại";
 
-/// Trạng thái trần của một lần chọn: `ceiling_pct == 0` là tắt.
-/// `used_pct` là quota 5h đã dùng của điều phối viên. Mọi model dùng chung quota với điều phối viên có cùng
+/// Trạng thái ngưỡng quota 5h còn lại tối thiểu của một lần chọn: `ceiling_pct == 0` là tắt.
+/// `remaining_pct` là quota 5h còn lại (%) của điều phối viên. Mọi model dùng chung quota với điều phối viên có cùng
 /// cửa sổ 5h (cùng tài khoản; với agy là cùng nhóm họ model), nên một số liệu dùng cho mọi ứng viên.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CeilingState {
     pub ceiling_pct: u8,
-    pub used_pct: Option<u8>,
+    pub remaining_pct: Option<u8>,
 }
 
-/// Điều phối viên và trần của một cây, dùng khi dựng bảng priority gửi cho model chính.
+/// Điều phối viên và ngưỡng quota 5h còn lại tối thiểu của một cây, dùng khi dựng bảng priority gửi cho model chính.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CeilingView {
     pub coordinator_model: String,
@@ -32,35 +34,32 @@ pub struct CeilingView {
 }
 
 impl CeilingView {
-    /// Model bị trần chặn (`None` khi tắt hoặc không có dữ liệu).
+    /// Model bị chặn do quota 5h còn lại dưới mức tối thiểu (`None` khi tắt hoặc không có dữ liệu).
     pub fn hit(&self, candidate: &str) -> Option<CeilingHit> {
         evaluate(&self.coordinator_model, &self.state, candidate)
     }
 }
 
-/// Model bị chặn: quota 5h đã dùng `used` >= trần `ceiling`.
+/// Model bị chặn: quota 5h còn lại `remaining` < mức tối thiểu `ceiling`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CeilingHit {
-    pub used: u8,
+    pub remaining: u8,
     pub ceiling: u8,
 }
 
 impl CeilingHit {
-    /// Lý do khi bộ chọn bỏ qua model (`check_rule_available`).
+    /// Lý do thống nhất khi bộ chọn bỏ qua model (`check_rule_available`) và trong `delegate_quota`.
     pub fn selection_reason(&self) -> String {
         format!(
-            "cùng CLI điều phối, quota 5h đã dùng {}% >= trần {}%",
-            self.used, self.ceiling
+            "cùng CLI điều phối, quota 5h còn lại {}% < mức tối thiểu {}%",
+            self.remaining, self.ceiling
         )
     }
 
-    /// Lý do trả cho người gọi khi tự chọn/gợi ý.
+    /// Lý do trả cho người gọi khi tự chọn/gợi ý (nhất quán với `selection_reason`).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn reason(&self) -> String {
-        format!(
-            "cùng CLI với điều phối viên, quota 5h đã dùng {}% ≥ trần {}%",
-            self.used, self.ceiling
-        )
+        self.selection_reason()
     }
 
     /// Dòng trạng thái trong bảng priority gửi cho model chính.
@@ -68,12 +67,12 @@ impl CeilingHit {
         format!("Bỏ qua ({})", self.selection_reason())
     }
 
-    /// Lỗi khi caller chỉ định rõ một model bị chặn.
+    /// Lỗi 409 khi caller chỉ định rõ một model bị chặn.
     pub fn explicit_error(&self, model: &str) -> String {
         format!(
-            "Model {model} bị chặn: cùng CLI với điều phối viên và quota 5h đã dùng {}% >= trần {}%. \
+            "Model {model} bị chặn: cùng CLI với điều phối viên và quota 5h còn lại {}% < mức tối thiểu {}%. \
 Chọn model của CLI khác hoặc để trống để server tự chọn.",
-            self.used, self.ceiling
+            self.remaining, self.ceiling
         )
     }
 }
@@ -108,29 +107,27 @@ pub fn shares_quota_with_coordinator(coordinator_model: &str, candidate_model: &
     true
 }
 
-/// Quyết định thuần: model `candidate` có bị chặn không.
+/// Quyết định thuần: model `candidate` có bị chặn do quota 5h còn lại < mức tối thiểu không.
 pub fn evaluate(
     coordinator_model: &str,
     state: &CeilingState,
     candidate: &str,
 ) -> Option<CeilingHit> {
-    if state.ceiling_pct == 0 || coordinator_model.trim().is_empty() {
+    let ceiling = state.ceiling_pct.min(100);
+    if ceiling == 0 || coordinator_model.trim().is_empty() {
         return None;
     }
-    let used = state.used_pct?;
-    if used < state.ceiling_pct || !shares_quota_with_coordinator(coordinator_model, candidate) {
+    let remaining = state.remaining_pct?.min(100);
+    if remaining >= ceiling || !shares_quota_with_coordinator(coordinator_model, candidate) {
         return None;
     }
-    Some(CeilingHit {
-        used,
-        ceiling: state.ceiling_pct,
-    })
+    Some(CeilingHit { remaining, ceiling })
 }
 
-/// Mức đã dùng (%) của cửa sổ 5h cho `model` từ các nhóm quota đã có (hàm thuần, kiểm thử được).
+/// Phần trăm quota 5h còn lại (`100 - used_pct`) cho `model` từ các nhóm quota đã có (hàm thuần, kiểm thử được).
 /// Claude/Codex: bucket `five_hour`. agy: bucket `window == "5h"` trong nhóm đúng họ model (không khớp thì mọi nhóm).
-/// Nhiều bucket khớp thì lấy mức dùng cao nhất. Cửa sổ có `reset_time` đã qua coi như 0% dùng.
-pub fn five_hour_used_in(
+/// Nhiều bucket khớp thì lấy mức còn lại thấp nhất. Cửa sổ có `reset_time` đã qua tính còn 100%.
+pub fn five_hour_remaining_in(
     groups: &[ModelQuotaGroup],
     model: &str,
     now: DateTime<Utc>,
@@ -166,13 +163,14 @@ pub fn five_hour_used_in(
         .map(|b| {
             let expired = DateTime::parse_from_rfc3339(b.reset_time.trim())
                 .is_ok_and(|t| t.with_timezone(&Utc) <= now);
-            if expired {
+            let used = if expired {
                 0
             } else {
                 (100.0 - b.remaining_percent.clamp(0.0, 100.0)).round() as u8
-            }
+            };
+            100u8.saturating_sub(used)
         })
-        .max()
+        .min()
 }
 
 fn report_of(model: &str) -> Option<QuotaReport> {
@@ -188,17 +186,18 @@ fn report_of(model: &str) -> Option<QuotaReport> {
     }
 }
 
-/// Quota 5h đã dùng (%) của `model`, đọc từ báo cáo đã lưu. `None` khi không có dữ liệu.
-pub fn five_hour_used_pct(model: &str) -> Option<u8> {
+/// Quota 5h còn lại (%) của `model`, đọc từ báo cáo đã lưu. `None` khi không có dữ liệu.
+pub fn five_hour_remaining_pct(model: &str) -> Option<u8> {
     #[cfg(test)]
     if super::recovery_tests::settings().is_some() {
         return None;
     }
     let report = report_of(model)?;
-    five_hour_used_in(&report.groups, model, Utc::now())
+    five_hour_remaining_in(&report.groups, model, Utc::now())
 }
 
-/// Trạng thái trần theo cài đặt + quota thật. Trần 0 hoặc không rõ điều phối viên thì không đọc quota.
+/// Trạng thái ngưỡng quota 5h còn lại tối thiểu theo cài đặt + quota thật.
+/// Ngưỡng 0 hoặc không rõ điều phối viên thì không đọc quota.
 pub fn state_for(settings: &DelegationSettings, coordinator_model: &str) -> CeilingState {
     let ceiling_pct = settings.coordinator_quota_ceiling_pct.min(100);
     if ceiling_pct == 0 || coordinator_model.trim().is_empty() {
@@ -206,12 +205,12 @@ pub fn state_for(settings: &DelegationSettings, coordinator_model: &str) -> Ceil
     }
     CeilingState {
         ceiling_pct,
-        used_pct: five_hour_used_pct(coordinator_model),
+        remaining_pct: five_hour_remaining_pct(coordinator_model),
     }
 }
 
-/// Lý do (tiếng Việt) khi `candidate_model` bị chặn bởi trần; `None` khi trần = 0, không dùng chung quota,
-/// chưa đạt trần hoặc không có dữ liệu quota.
+/// Lý do (tiếng Việt) khi `candidate_model` bị chặn do quota 5h còn lại dưới mức tối thiểu;
+/// `None` khi mức tối thiểu = 0, không dùng chung quota, còn đủ quota hoặc không có dữ liệu quota.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn ceiling_block(
     settings: &DelegationSettings,
@@ -230,7 +229,8 @@ pub fn coordinator_model_for_root(root: &str) -> String {
     super::coordinator::current_model(root)
 }
 
-/// Điền thông tin trần vào ngữ cảnh chọn model của cây `root`. Trần = 0 thì để nguyên (không kiểm tra).
+/// Điền thông tin ngưỡng quota 5h còn lại tối thiểu vào ngữ cảnh chọn model của cây `root`.
+/// Mức tối thiểu = 0 thì để nguyên (không kiểm tra).
 pub fn apply_to_context(ctx: &mut SelectionContext, settings: &DelegationSettings, root: &str) {
     if settings.coordinator_quota_ceiling_pct == 0 {
         return;
@@ -240,7 +240,8 @@ pub fn apply_to_context(ctx: &mut SelectionContext, settings: &DelegationSetting
     ctx.coordinator_model = model;
 }
 
-/// Trần của cây `root` để hiển thị trong bảng priority. Trần 0 hoặc chưa có `root` thì rỗng (không đọc quota).
+/// Ngưỡng quota 5h còn lại tối thiểu của cây `root` để hiển thị trong bảng priority.
+/// Mức tối thiểu = 0 hoặc chưa có `root` thì rỗng (không đọc quota).
 pub fn view_for_root(settings: &DelegationSettings, root: &str) -> CeilingView {
     if settings.coordinator_quota_ceiling_pct == 0 || root.trim().is_empty() {
         return CeilingView::default();
@@ -253,7 +254,7 @@ pub fn view_for_root(settings: &DelegationSettings, root: &str) -> CeilingView {
     }
 }
 
-/// Lỗi từ chối khi caller CHỈ ĐỊNH RÕ một model bị chặn bởi trần (`None` = được phép).
+/// Lỗi từ chối khi caller CHỈ ĐỊNH RÕ một model bị chặn bởi ngưỡng quota 5h còn lại tối thiểu (`None` = được phép).
 pub fn explicit_model_error(
     settings: &DelegationSettings,
     root: &str,
@@ -423,6 +424,26 @@ fn unavailable_reason(
     "không khả dụng".into()
 }
 
+fn model_remaining_pct(
+    reports: &ProviderReports,
+    inputs: &ReportInputs,
+    model: &str,
+    now: DateTime<Utc>,
+) -> Option<u8> {
+    let m = model.trim();
+    let rep = if m.starts_with("claude-cli:") {
+        reports.claude.as_ref()
+    } else if m.starts_with("agy:") {
+        reports.agy.as_ref()
+    } else if m.starts_with("codex:") {
+        reports.codex.as_ref()
+    } else {
+        None
+    };
+    rep.and_then(|r| five_hour_remaining_in(&r.groups, m, now))
+        .or_else(|| inputs.quota_pct_by_model.get(model).copied())
+}
+
 /// Dựng phản hồi `delegate_quota` (hàm thuần).
 pub fn build_report(
     settings: &DelegationSettings,
@@ -437,7 +458,7 @@ pub fn build_report(
 
     let mut providers = Vec::new();
     let mut advice: Vec<String> = Vec::new();
-    // (nhãn, số task chạy) của CLI không phải điều phối viên và không bị trần chặn.
+    // (nhãn, số task chạy) của CLI không phải điều phối viên và còn quota 5h.
     let mut free_choices: Vec<(String, usize)> = Vec::new();
     for e in &entries {
         let five = window_json(
@@ -450,14 +471,14 @@ pub fn build_report(
             |b| b.window == "weekly" || b.bucket_id == "seven_day",
             now,
         );
-        let used5 = five
+        let rem5 = five
             .as_ref()
-            .and_then(|w| w["usedPct"].as_u64())
+            .and_then(|w| w["remainingPct"].as_u64())
             .map(|v| v as u8);
         let shared = !coordinator.is_empty() && shares_quota_with_coordinator(coordinator, e.probe);
         let state = CeilingState {
             ceiling_pct: ceiling,
-            used_pct: used5,
+            remaining_pct: rem5,
         };
         let hit = evaluate(coordinator, &state, e.probe);
         let running = inputs
@@ -466,23 +487,23 @@ pub fn build_report(
             .filter(|m| shares_quota_with_coordinator(e.probe, m))
             .count();
         if shared {
-            match (&hit, used5) {
+            match (&hit, rem5) {
                 (Some(h), _) => advice.push(format!(
-                    "{}: CLI của điều phối viên, quota 5h đã dùng {}% >= trần {}%. Không giao thêm việc cho CLI này; chọn CLI khác.",
-                    e.label, h.used, h.ceiling
+                    "{}: CLI của điều phối viên, quota 5h còn lại {}% < mức tối thiểu {}%: không giao thêm việc cho CLI này; chọn CLI khác.",
+                    e.label, h.remaining, h.ceiling
                 )),
-                (None, Some(u)) if ceiling > 0 => advice.push(format!(
-                    "{}: CLI của điều phối viên, quota 5h đã dùng {u}% (trần {ceiling}%). Giữ quota cho điều phối viên.",
+                (None, Some(rem)) if ceiling > 0 => advice.push(format!(
+                    "{}: CLI của điều phối viên, quota 5h còn lại {rem}% (mức tối thiểu {ceiling}%): còn dùng được, ưu tiên giữ quota cho điều phối viên.",
                     e.label
                 )),
                 _ => {}
             }
-        } else if hit.is_none() && used5.is_none_or(|u| u < 100) {
+        } else if hit.is_none() && rem5.is_none_or(|r| r > 0) {
             free_choices.push((e.label.clone(), running));
         }
-        if used5.is_some_and(|u| u >= 100) && !shared {
+        if rem5 == Some(0) && !shared {
             advice.push(format!(
-                "{}: đã hết quota 5h, tránh giao việc tới khi reset.",
+                "{}: quota 5h còn lại 0% (đã hết), tránh giao việc tới khi reset.",
                 e.label
             ));
         }
@@ -497,6 +518,7 @@ pub fn build_report(
             "label": e.label,
             "sharedWithCoordinator": shared,
             "runningTasks": running,
+            "remainingPct": rem5,
             "fiveHour": five,
             "weekly": weekly,
             "blockedByCeiling": hit.is_some(),
@@ -517,7 +539,7 @@ pub fn build_report(
         coordinator_model: coordinator.to_string(),
         state: CeilingState {
             ceiling_pct: ceiling,
-            used_pct: if ceiling == 0 || coordinator.is_empty() {
+            remaining_pct: if ceiling == 0 || coordinator.is_empty() {
                 None
             } else {
                 entries
@@ -530,7 +552,7 @@ pub fn build_report(
                             now,
                         )
                     })
-                    .and_then(|w| w["usedPct"].as_u64())
+                    .and_then(|w| w["remainingPct"].as_u64())
                     .map(|v| v as u8)
             },
         },
@@ -540,13 +562,16 @@ pub fn build_report(
         .iter()
         .map(|rule| {
             let available = inputs.available.contains(&rule.model);
+            let quota_pct = inputs.quota_pct_by_model.get(&rule.model).copied();
+            let remaining_pct = model_remaining_pct(reports, inputs, &rule.model, now);
             json!({
                 "model": rule.model,
                 "available": available,
                 "reason": if available { String::new() } else { unavailable_reason(rule, inputs, &view) },
                 "running": inputs.running_by_model.get(&rule.model).copied().unwrap_or(0),
                 "maxConcurrent": rule.max_concurrent.max(1),
-                "quotaPct": inputs.quota_pct_by_model.get(&rule.model).copied(),
+                "quotaPct": quota_pct,
+                "remainingPct": remaining_pct,
             })
         })
         .collect();
@@ -617,35 +642,39 @@ mod tests {
         }
     }
 
-    fn state(ceiling: u8, used: Option<u8>) -> CeilingState {
+    fn state(ceiling: u8, remaining: Option<u8>) -> CeilingState {
         CeilingState {
             ceiling_pct: ceiling,
-            used_pct: used,
+            remaining_pct: remaining,
         }
     }
 
     #[test]
-    fn ceiling_zero_never_blocks_even_at_full_usage() {
-        assert!(evaluate(CLAUDE, &state(0, Some(100)), CLAUDE_WORKER).is_none());
+    fn ceiling_zero_never_blocks_even_when_depleted() {
+        assert!(evaluate(CLAUDE, &state(0, Some(0)), CLAUDE_WORKER).is_none());
+        assert!(evaluate(CLAUDE, &state(0, Some(15)), CLAUDE_WORKER).is_none());
     }
 
     #[test]
-    fn same_cli_blocks_at_or_above_ceiling_only() {
-        let hit = evaluate(CLAUDE, &state(80, Some(90)), CLAUDE_WORKER).unwrap();
-        assert_eq!((hit.used, hit.ceiling), (90, 80));
-        assert!(evaluate(CLAUDE, &state(80, Some(80)), CLAUDE_WORKER).is_some());
-        assert!(evaluate(CLAUDE, &state(80, Some(70)), CLAUDE_WORKER).is_none());
+    fn same_cli_blocks_strictly_below_minimum_remaining_pct() {
+        // Còn 72% với mức tối thiểu 20%: không chặn
+        assert!(evaluate(CLAUDE, &state(20, Some(72)), CLAUDE_WORKER).is_none());
+        // Còn đúng 20% với mức tối thiểu 20%: không chặn
+        assert!(evaluate(CLAUDE, &state(20, Some(20)), CLAUDE_WORKER).is_none());
+        // Còn 15% < mức tối thiểu 20%: chặn
+        let hit = evaluate(CLAUDE, &state(20, Some(15)), CLAUDE_WORKER).unwrap();
+        assert_eq!((hit.remaining, hit.ceiling), (15, 20));
     }
 
     #[test]
     fn other_cli_or_missing_data_never_blocks() {
-        assert!(evaluate(CLAUDE, &state(80, Some(99)), "codex:gpt-6-sol-high").is_none());
-        assert!(evaluate(CLAUDE, &state(80, Some(99)), "agy:gemini-4-neon-high").is_none());
-        assert!(evaluate(CLAUDE, &state(80, Some(99)), "peer:claude-cli:x").is_none());
+        assert!(evaluate(CLAUDE, &state(20, Some(1)), "codex:gpt-6-sol-high").is_none());
+        assert!(evaluate(CLAUDE, &state(20, Some(1)), "agy:gemini-4-neon-high").is_none());
+        assert!(evaluate(CLAUDE, &state(20, Some(1)), "peer:claude-cli:x").is_none());
         // Không có dữ liệu quota: không chặn
-        assert!(evaluate(CLAUDE, &state(80, None), CLAUDE_WORKER).is_none());
+        assert!(evaluate(CLAUDE, &state(20, None), CLAUDE_WORKER).is_none());
         // Không rõ điều phối viên: không kiểm tra
-        assert!(evaluate("", &state(80, Some(99)), CLAUDE_WORKER).is_none());
+        assert!(evaluate("", &state(20, Some(1)), CLAUDE_WORKER).is_none());
     }
 
     #[test]
@@ -674,16 +703,16 @@ mod tests {
     }
 
     #[test]
-    fn five_hour_window_is_read_per_provider() {
+    fn five_hour_window_remaining_is_read_per_provider() {
         let now = Utc::now();
         let claude = vec![group(
             "Claude Code",
             vec![
                 bucket("seven_day", "weekly", 10.0, ""),
-                bucket("five_hour", "5h", 17.0, ""),
+                bucket("five_hour", "5h", 72.0, ""),
             ],
         )];
-        assert_eq!(five_hour_used_in(&claude, CLAUDE, now), Some(83));
+        assert_eq!(five_hour_remaining_in(&claude, CLAUDE, now), Some(72));
 
         let agy = vec![
             group(
@@ -696,58 +725,86 @@ mod tests {
             group("Claude and GPT models", vec![bucket("c5", "5h", 90.0, "")]),
         ];
         assert_eq!(
-            five_hour_used_in(&agy, "agy:gemini-4-neon-high", now),
-            Some(60)
+            five_hour_remaining_in(&agy, "agy:gemini-4-neon-high", now),
+            Some(40)
         );
         assert_eq!(
-            five_hour_used_in(&agy, "agy:claude-sonnet-5-5", now),
-            Some(10)
+            five_hour_remaining_in(&agy, "agy:claude-sonnet-5-5", now),
+            Some(90)
         );
-        assert_eq!(five_hour_used_in(&[], CLAUDE, now), None);
+        assert_eq!(five_hour_remaining_in(&[], CLAUDE, now), None);
         let only_weekly = vec![group("x", vec![bucket("seven_day", "weekly", 1.0, "")])];
-        assert_eq!(five_hour_used_in(&only_weekly, CLAUDE, now), None);
+        assert_eq!(five_hour_remaining_in(&only_weekly, CLAUDE, now), None);
     }
 
     #[test]
-    fn window_past_its_reset_counts_as_unused() {
+    fn window_past_its_reset_counts_as_full_remaining() {
         let now = Utc::now();
         let past = (now - chrono::Duration::minutes(5)).to_rfc3339();
         let future = (now + chrono::Duration::minutes(5)).to_rfc3339();
         let groups =
             |reset: &str| vec![group("Gemini Models", vec![bucket("g5", "5h", 0.0, reset)])];
         assert_eq!(
-            five_hour_used_in(&groups(&past), "agy:gemini-4-neon-high", now),
-            Some(0)
-        );
-        assert_eq!(
-            five_hour_used_in(&groups(&future), "agy:gemini-4-neon-high", now),
+            five_hour_remaining_in(&groups(&past), "agy:gemini-4-neon-high", now),
             Some(100)
         );
-        let state = state(
-            80,
-            five_hour_used_in(&groups(&past), "agy:gemini-4-neon-high", now),
+        assert_eq!(
+            five_hour_remaining_in(&groups(&future), "agy:gemini-4-neon-high", now),
+            Some(0)
         );
-        assert!(evaluate("agy:gemini-4-neon-high", &state, "agy:gemini-flash-low").is_none());
+        let reset_state = state(
+            20,
+            five_hour_remaining_in(&groups(&past), "agy:gemini-4-neon-high", now),
+        );
+        assert!(evaluate(
+            "agy:gemini-4-neon-high",
+            &reset_state,
+            "agy:gemini-flash-low"
+        )
+        .is_none());
+        let active_state = state(
+            20,
+            five_hour_remaining_in(&groups(&future), "agy:gemini-4-neon-high", now),
+        );
+        assert_eq!(
+            evaluate(
+                "agy:gemini-4-neon-high",
+                &active_state,
+                "agy:gemini-flash-low"
+            ),
+            Some(CeilingHit {
+                remaining: 0,
+                ceiling: 20
+            })
+        );
     }
 
     #[test]
-    fn messages_are_vietnamese_and_name_the_numbers() {
+    fn messages_are_vietnamese_and_consistent_in_remaining_semantics() {
         let hit = CeilingHit {
-            used: 83,
-            ceiling: 80,
+            remaining: 15,
+            ceiling: 20,
         };
         assert_eq!(
+            hit.selection_reason(),
+            "cùng CLI điều phối, quota 5h còn lại 15% < mức tối thiểu 20%"
+        );
+        assert_eq!(
             hit.reason(),
-            "cùng CLI với điều phối viên, quota 5h đã dùng 83% ≥ trần 80%"
+            "cùng CLI điều phối, quota 5h còn lại 15% < mức tối thiểu 20%"
         );
         assert_eq!(
             hit.table_status(),
-            "Bỏ qua (cùng CLI điều phối, quota 5h đã dùng 83% >= trần 80%)"
+            "Bỏ qua (cùng CLI điều phối, quota 5h còn lại 15% < mức tối thiểu 20%)"
         );
         let err = hit.explicit_error("claude-cli:x");
-        assert!(err.starts_with("Model claude-cli:x bị chặn: cùng CLI với điều phối viên"));
-        assert!(err.contains("83% >= trần 80%"));
-        assert!(err.ends_with("để trống để server tự chọn."));
+        assert_eq!(
+            err,
+            "Model claude-cli:x bị chặn: cùng CLI với điều phối viên và quota 5h còn lại 15% < mức tối thiểu 20%. \
+Chọn model của CLI khác hoặc để trống để server tự chọn."
+        );
+        assert!(hit.selection_reason().contains(CEILING_ERROR_MARK));
+        assert!(err.contains(CEILING_ERROR_MARK));
     }
 
     #[test]
@@ -839,24 +896,34 @@ mod tests {
         assert_eq!(v["coordinatorModel"], CLAUDE);
         let claude = provider(&v, "claude-cli");
         assert_eq!(claude["blockedByCeiling"], false);
+        assert_eq!(claude["remainingPct"], 2);
+        assert_eq!(claude["fiveHour"]["remainingPct"], 2);
         assert_eq!(claude["fiveHour"]["usedPct"], 98);
         assert_eq!(claude["weekly"]["usedPct"], 50);
         assert_eq!(claude["sharedWithCoordinator"], true);
         assert_eq!(claude["runningTasks"], 1);
         assert_eq!(provider(&v, "agy-gemini")["runningTasks"], 0);
+        assert_eq!(provider(&v, "agy-gemini")["remainingPct"], 90);
         assert_eq!(v["models"][0]["available"], true);
+        assert_eq!(v["models"][0]["remainingPct"], 2);
     }
 
     #[test]
     fn report_with_ceiling_blocks_only_coordinator_cli_and_explains_models() {
+        // Còn 15% < mức tối thiểu 20%: chặn CLI điều phối
         let v = build_report(
-            &report_settings(80),
-            &report_reports(10.0),
+            &report_settings(20),
+            &report_reports(15.0),
             &report_inputs(&["agy:gemini-4-neon-high"]),
             Utc::now(),
         );
         let claude = provider(&v, "claude-cli");
         assert_eq!(claude["blockedByCeiling"], true);
+        assert_eq!(claude["remainingPct"], 15);
+        assert_eq!(
+            claude["reason"].as_str().unwrap(),
+            "cùng CLI điều phối, quota 5h còn lại 15% < mức tối thiểu 20%"
+        );
         assert!(claude["reason"]
             .as_str()
             .unwrap()
@@ -864,25 +931,46 @@ mod tests {
         let agy = provider(&v, "agy-gemini");
         assert_eq!(agy["blockedByCeiling"], false);
         assert_eq!(agy["sharedWithCoordinator"], false);
+        assert_eq!(agy["remainingPct"], 90);
         assert_eq!(v["models"][0]["available"], false);
+        assert_eq!(v["models"][0]["remainingPct"], 15);
         assert!(v["models"][0]["reason"]
             .as_str()
             .unwrap()
             .contains(CEILING_ERROR_MARK));
         assert_eq!(v["models"][1]["available"], true);
+        assert_eq!(v["models"][1]["remainingPct"], 90);
         let advice = v["advice"].as_array().unwrap();
-        assert!(advice
-            .iter()
-            .any(|a| a.as_str().unwrap().contains("trần 80%")));
+        assert!(advice.iter().any(|a| a
+            .as_str()
+            .unwrap()
+            .contains("còn lại 15% < mức tối thiểu 20%")));
         assert!(advice
             .iter()
             .any(|a| a.as_str().unwrap().contains("cổng chặn")));
+
+        // Còn 72% >= mức tối thiểu 20%: không chặn, advice báo còn dùng được
+        let ok = build_report(
+            &report_settings(20),
+            &report_reports(72.0),
+            &report_inputs(&[CLAUDE_WORKER, "agy:gemini-4-neon-high"]),
+            Utc::now(),
+        );
+        let claude_ok = provider(&ok, "claude-cli");
+        assert_eq!(claude_ok["blockedByCeiling"], false);
+        assert_eq!(claude_ok["remainingPct"], 72);
+        assert_eq!(ok["models"][0]["available"], true);
+        assert_eq!(ok["models"][0]["remainingPct"], 72);
+        assert!(ok["advice"].as_array().unwrap().iter().any(|a| {
+            let s = a.as_str().unwrap();
+            s.contains("còn lại 72% (mức tối thiểu 20%): còn dùng được")
+        }));
     }
 
     #[test]
     fn report_without_quota_data_has_null_windows_and_never_blocks() {
         let v = build_report(
-            &report_settings(80),
+            &report_settings(20),
             &ProviderReports::default(),
             &report_inputs(&[CLAUDE_WORKER]),
             Utc::now(),
@@ -890,7 +978,9 @@ mod tests {
         let claude = provider(&v, "claude-cli");
         assert!(claude["fiveHour"].is_null());
         assert!(claude["weekly"].is_null());
+        assert!(claude["remainingPct"].is_null());
         assert_eq!(claude["blockedByCeiling"], false);
         assert!(v["models"][0]["quotaPct"].is_null());
+        assert!(v["models"][0]["remainingPct"].is_null());
     }
 }

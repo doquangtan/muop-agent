@@ -31,6 +31,7 @@ pub mod sftp;
 pub mod ssh;
 pub mod telegram;
 pub mod trash;
+pub mod update;
 pub mod verify_job;
 pub mod zalobot;
 
@@ -111,6 +112,15 @@ pub fn router() -> Router<AppState> {
         .route("/api/screen/tiles", get(screen::handle_screen_tiles))
         .route("/api/server/shutdown", post(screen::handle_server_shutdown))
         .route("/api/server/restart", post(screen::handle_server_restart))
+        .route("/api/update/status", get(update::handle_update_status))
+        .route("/api/update/check", post(update::handle_update_check))
+        .route("/api/update/download", post(update::handle_update_download))
+        .route("/api/update/cancel", post(update::handle_update_cancel))
+        .route("/api/update/apply", post(update::handle_update_apply))
+        .route(
+            "/api/update/config",
+            get(update::handle_update_config_get).post(update::handle_update_config_set),
+        )
         .route("/api/streams", get(meta::handle_streams))
         .route("/api/quota", get(quota::handle_quota_all))
         .route("/api/quota/agy", get(quota::handle_quota_agy))
@@ -145,6 +155,10 @@ pub fn router() -> Router<AppState> {
         )
         .route("/api/session/steps", get(sessions::handle_session_steps))
         .route("/api/session/share", get(sessions::handle_session_share))
+        .route(
+            "/api/session/context",
+            get(sessions::handle_session_context),
+        )
         .route("/ping", get(meta::handle_ping))
         .route("/health", get(meta::handle_ping))
         .route("/api/ping", get(meta::handle_ping))
@@ -315,6 +329,18 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/delegation/plan/task-model",
             put(delegation::handle_plan_task_model),
+        )
+        .route(
+            "/api/delegation/plan/task-note",
+            post(delegation::handle_plan_task_note),
+        )
+        .route(
+            "/api/delegation/plan/request-revision",
+            post(delegation::handle_plan_request_revision),
+        )
+        .route(
+            "/api/delegation/plan/edit",
+            post(delegation::handle_plan_edit),
         )
         .route(
             "/api/delegation/plan/add-task",

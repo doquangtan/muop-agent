@@ -100,6 +100,16 @@ mkdir -p "$SERVER_ROOT/Library/Application Support/MuopAgent"
 cp "$HERE/install-deps.command" "$SERVER_ROOT/Library/Application Support/MuopAgent/install-deps.command"
 chmod 755 "$SERVER_ROOT/Library/Application Support/MuopAgent/install-deps.command"
 
+# Script cài cập nhật OTA tách rời (ngoài bundle đã ký để không phá chữ ký; chạy qua launchctl submit)
+APPLY_SCRIPT="$HERE/../update/apply-macos.sh"
+if [ ! -f "$APPLY_SCRIPT" ]; then
+  echo "Thiếu script cập nhật OTA: $APPLY_SCRIPT" >&2
+  exit 2
+fi
+mkdir -p "$SERVER_ROOT/Library/Application Support/MuopAgent/update"
+cp "$APPLY_SCRIPT" "$SERVER_ROOT/Library/Application Support/MuopAgent/update/apply.sh"
+chmod 755 "$SERVER_ROOT/Library/Application Support/MuopAgent/update/apply.sh"
+
 # ---------------------------------------------------------------------------
 # Thành phần ỨNG DỤNG
 # ---------------------------------------------------------------------------

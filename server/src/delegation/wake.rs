@@ -48,7 +48,7 @@ fn read_pending_parents(db: &Connection) -> rusqlite::Result<Vec<(String, i64, i
          WHERE e.seq > COALESCE(c.acked_seq, 0)
            AND e.kind IN ('task_completed', 'task_failed', 'task_blocked', 'task_cancelled',
                           'decision_required', 'verify_requested', 'plan_approved',
-                          'plan_rejected', 'plan_closed')
+                          'plan_rejected', 'plan_closed', 'plan_revision_requested')
          GROUP BY e.parent_conversation_id",
     )?;
     let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
@@ -560,13 +560,16 @@ mod tests {
              INSERT INTO pm_events VALUES
                 (1, 'info', 'task_started'), (2, 'info', 'task_fallback'),
                 (3, 'acked', 'task_completed'), (4, 'pending', 'task_started'),
-                (5, 'pending', 'plan_approved'), (6, 'pending', 'task_completed');
+                (5, 'pending', 'plan_approved'), (6, 'pending', 'task_completed'),
+                (7, 'revised', 'plan_revised'), (8, 'asked', 'plan_revision_requested');
              INSERT INTO pm_event_cursor VALUES ('acked', 3), ('pending', 4);",
         )
         .unwrap();
+        let mut pending = read_pending_parents(&db).unwrap();
+        pending.sort();
         assert_eq!(
-            read_pending_parents(&db).unwrap(),
-            [("pending".to_string(), 6, 4)]
+            pending,
+            [("asked".to_string(), 8, 0), ("pending".to_string(), 6, 4)]
         );
     }
 }

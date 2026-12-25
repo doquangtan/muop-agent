@@ -18,6 +18,10 @@ Giao thức giả (đủ để một lượt chat Claude của server chạy h�
   [[FAKE ok]]                       trả lời kèm <muop-report> status=done
   [[FAKE blocked reason=...]]       báo cáo status=blocked, summary/issues = reason
   [[FAKE failed]]                   báo cáo status=failed (lượt vẫn thành công ở mức CLI)
+  [[FAKE testfail issue=... recommend=...]]
+                                    báo cáo tester thất bại: status=failed, issues, recommendations, checks
+                                    (nhiều mục ngăn bằng `|`; nhận thêm checks=..., summary=...)
+  [[FAKE testok]]                   báo cáo tester đạt: status=done với checks (nhận thêm checks=..., summary=...)
   [[FAKE fail]]                     result is_error=true (lượt lỗi ở mức CLI)
   [[FAKE crash code=N]]             thoát đột ngột mã N giữa lượt (không có result)
   [[FAKE ratelimit]]                rate_limit_event rejected + result lỗi 429 "You've hit your limit"
@@ -34,6 +38,11 @@ Giao thức giả (đủ để một lượt chat Claude của server chạy h�
   [[FAKE pm ratelimit]]             PM-READY bình thường, ghi phong bì nhưng trả 429 và không tự ack.
   [[FAKE pm slowwake=SECS]]         lượt đánh thức (phong bì) ack xong rồi giữ lượt SECS giây (vẫn phản hồi interrupt):
                                     mô phỏng điều phối viên đang bận khi người dùng đổi điều phối viên.
+  [[FAKE pm editplan]]              conversation PM: khi phong bì có sự kiện `plan_revision_requested`, fake đọc body JSON
+                                    từ `$FAKE_STATE_DIR/plan_edit.json` (do kịch bản ghi trước), điền `planId` của sự kiện
+                                    nếu body chưa có, POST /api/delegation/plan/edit (như tool MCP `pm_edit_plan`), rồi
+                                    đổi tên file thành `plan_edit.json.done` (mỗi file chỉ dùng một lần). Kết quả (HTTP,
+                                    ok, revision, error) ghi vào bản ghi $PM_INBOX ở khóa `edit`. Sửa xong mới ack.
 Lượt chuyển giao điều phối viên (khối <muop-pm-coordinator-takeover>, mã tin `pm-coordinator:`): fake đọc
 parentConversationId, planId, afterSeq và danh sách task trong khối, gọi GET /api/delegation/events (giống
 pm_next_event: afterSeq ack tới mốc đó), rồi gọi lần nữa với afterSeq=nextSeq để ack sự kiện vừa nhận, ghi một bản
@@ -55,6 +64,7 @@ import signal
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 from datetime import datetime, timezone
@@ -71,7 +81,8 @@ ENVELOPE = re.compile(r'<muop-pm-event\b([^>]*\btoSeq="\d+"[^>]*)>(.*?)</muop-pm
 TAKEOVER = re.compile(r"<muop-pm-coordinator-takeover\b([^>]*)>(.*?)</muop-pm-coordinator-takeover>", re.S)
 VERBS = {
     "ok", "blocked", "failed", "fail", "crash", "ratelimit", "sleep", "nomarker",
-    "badreport", "files", "pm", "noack", "failfirst", "slowwake",
+    "badreport", "files", "pm", "noack", "failfirst", "slowwake", "editplan",
+    "testfail", "testok",
 }
 
 
@@ -255,8 +266,22 @@ def safe_write_files(cwd, names):
     return written
 
 
-def build_report(status, summary, files, issues):
-    return {"status": status, "summary": summary, "filesChanged": files, "checks": ["fake"], "issues": issues}
+def split_items(raw, default):
+    items = [s.strip() for s in (raw or "").split("|") if s.strip()]
+    return items or list(default)
+
+
+def build_report(status, summary, files, issues, checks=None, recommendations=None):
+    report = {
+        "status": status,
+        "summary": summary,
+        "filesChanged": files,
+        "checks": checks if checks is not None else ["fake"],
+        "issues": issues,
+    }
+    if recommendations:
+        report["recommendations"] = recommendations
+    return report
 
 
 def wrap_report(text, report):
@@ -274,9 +299,39 @@ def pm_ack(session, to_seq):
         return -1
 
 
+def pm_edit_plan(session, events):
+    """Như model gọi `pm_edit_plan`: với sự kiện plan_revision_requested thì POST body trong plan_edit.json."""
+    revision = next((e for e in events if e.get("kind") == "plan_revision_requested"), None)
+    path = os.path.join(session.state_dir, "plan_edit.json")
+    if not revision or not os.path.exists(path):
+        return None
+    base = os.environ.get("MUOP_API_BASE") or "http://127.0.0.1:%s" % os.environ.get("PORT", "")
+    out = {"requestedNotes": (revision.get("payload") or {}).get("notes"),
+           "generalNote": (revision.get("payload") or {}).get("generalNote"),
+           "revisionAtRequest": (revision.get("payload") or {}).get("revision")}
+    try:
+        with open(path, encoding="utf-8") as f:
+            body = json.load(f)
+        body.setdefault("planId", revision.get("planId") or (revision.get("payload") or {}).get("planId"))
+        req = urllib.request.Request(f"{base}/api/delegation/plan/edit", data=json.dumps(body).encode("utf-8"),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                out["status"], data = resp.status, json.loads(resp.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            out["status"], data = e.code, json.loads(e.read() or b"{}")
+        out["ok"], out["revision"], out["error"] = data.get("ok"), data.get("revision"), data.get("error")
+        os.replace(path, path + ".done")
+    except Exception as e:  # noqa: BLE001 - ghi nhận mọi lỗi, không làm hỏng lượt
+        out["exception"] = str(e)
+        log("pm_edit_error", error=str(e))
+    return out
+
+
 def handle_pm_envelope(session, text, noack):
     """Ghi phong bì vào $PM_INBOX rồi ack như model thật. Trả (số phong bì, toSeq cuối)."""
     count, last_to = 0, None
+    state = session.load_state()
     for m in ENVELOPE.finditer(text):
         attrs = dict(re.findall(r'(\w+)="([^"]*)"', m.group(1)))
         events = json.loads(m.group(2))
@@ -286,6 +341,10 @@ def handle_pm_envelope(session, text, noack):
             "toSeq": to_seq, "kinds": [e["kind"] for e in events],
             "seqs": [e["seq"] for e in events], "acked": False,
         }
+        if state.get("edit_plan"):
+            edit = pm_edit_plan(session, events)
+            if edit is not None:
+                rec["edit"] = edit
         if not noack and to_seq:
             rec["acked"] = pm_ack(session, to_seq) == 200
         inbox = os.environ.get("PM_INBOX")
@@ -411,6 +470,7 @@ def run_turn(session, message):
         state["pm"] = True
         state["noack"] = bool({"noack", "failfirst"} & verbs)
         state["pm_ratelimit"] = "ratelimit" in verbs
+        state["edit_plan"] = "editplan" in verbs
         try:
             state["slow_wake"] = float(kv.get("slowwake") or 0)
         except ValueError:
@@ -503,7 +563,7 @@ def run_turn(session, message):
         log("turn_end", outcome="pm_envelope", envelopes=count, toSeq=last_to, noack=noack)
         return
 
-    wants_report = bool(verbs & {"ok", "blocked", "failed", "badreport"}) or (
+    wants_report = bool(verbs & {"ok", "blocked", "failed", "badreport", "testfail", "testok"}) or (
         "muop-report" in text and "nomarker" not in verbs)
     if "pm" in verbs:
         reply = "PM-READY"
@@ -521,6 +581,24 @@ def run_turn(session, message):
             why = kv.get("reason") or "fake blocked"
             reply = wrap_report(f"{reply} blocked", build_report("blocked", why, files, [why]))
             outcome = "blocked"
+        elif "testfail" in verbs:
+            issues = split_items(kv.get("issue") or kv.get("issues"), ["fake test failed"])
+            recs = split_items(kv.get("recommend") or kv.get("recommendations"), ["fake recommend fix"])
+            checks = split_items(kv.get("checks"), ["fake test: failed"])
+            summary = kv.get("summary") or issues[0]
+            reply = wrap_report(
+                f"{reply} testfail",
+                build_report("failed", summary, files, issues, checks=checks, recommendations=recs),
+            )
+            outcome = "testfail"
+        elif "testok" in verbs:
+            checks = split_items(kv.get("checks"), ["fake test: passed"])
+            summary = kv.get("summary") or "fake test ok"
+            reply = wrap_report(
+                f"{reply} testok",
+                build_report("done", summary, files, [], checks=checks),
+            )
+            outcome = "testok"
         elif "failed" in verbs:
             reply = wrap_report(f"{reply} failed", build_report("failed", "fake failed", files, ["fake failed"]))
             outcome = "failed"

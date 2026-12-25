@@ -122,7 +122,10 @@ class _TurnActionsSectionState extends State<_TurnActionsSection> {
       case TurnActionKind.tool:
         final call = action.toolCall!;
         final row = _buildToolActionRow(context, call, colorScheme, textTheme);
-        final urls = action.step.imageUrls.isNotEmpty
+        // Ảnh của chính tool call (đọc từ transcript) trước, tệp theo đường dẫn là dự phòng
+        final urls = call.imageUrls.isNotEmpty
+            ? call.imageUrls
+            : action.step.imageUrls.isNotEmpty
             ? action.step.imageUrls
             : <String>[?_toolImageUrl(call)];
         if (urls.isEmpty) return row;

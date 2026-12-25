@@ -18,9 +18,9 @@ pub struct SelectionContext {
     pub preferred_role_hint: String,
     /// Độ khó của task/wave (`"small"` | `"medium"` | `"large"` | rỗng).
     pub complexity: String,
-    /// Model của điều phối viên (rỗng = không kiểm tra trần quota 5h).
+    /// Model của điều phối viên (rỗng = không kiểm tra ngưỡng quota 5h còn lại tối thiểu).
     pub coordinator_model: String,
-    /// Trần quota 5h và mức đã dùng của điều phối viên (`ceiling_pct == 0` = tắt).
+    /// Mức quota 5h còn lại tối thiểu và quota 5h còn lại hiện tại của điều phối viên (`ceiling_pct == 0` = tắt).
     pub ceiling: super::quota_guard::CeilingState,
 }
 
@@ -72,12 +72,12 @@ fn role_match_score(rule: &DelegationModelRule, hint: &str) -> u8 {
     best
 }
 
-/// Model bị chặn bởi trần quota 5h của điều phối viên (cùng CLI, đã dùng >= trần).
+/// Model bị chặn do quota 5h còn lại của điều phối viên thấp hơn mức tối thiểu (cùng CLI, còn lại < mức tối thiểu).
 fn ceiling_hit(model: &str, ctx: &SelectionContext) -> Option<super::quota_guard::CeilingHit> {
     super::quota_guard::evaluate(&ctx.coordinator_model, &ctx.ceiling, model)
 }
 
-/// Lỗi từ chối khi caller chỉ định rõ `model` mà trần quota 5h đang chặn (`None` = được phép).
+/// Lỗi từ chối khi caller chỉ định rõ `model` mà ngưỡng quota 5h còn lại tối thiểu đang chặn (`None` = được phép).
 pub fn explicit_block(ctx: &SelectionContext, model: &str) -> Option<String> {
     let model = model.trim();
     if model.is_empty() {
@@ -209,7 +209,7 @@ pub fn select_next_model(
 }
 
 /// Các model còn khả dụng, giữ nguyên thứ tự priority của cấu hình.
-/// `root` là conversation gốc của cây: dùng để lọc model bị trần quota 5h của điều phối viên chặn.
+/// `root` là conversation gốc của cây: dùng để lọc model bị ngưỡng quota 5h còn lại tối thiểu của điều phối viên chặn.
 pub fn suggest_models(
     settings: &DelegationSettings,
     excluded: &HashSet<String>,
@@ -562,12 +562,12 @@ mod tests {
         );
     }
 
-    fn ceiling_ctx(used: Option<u8>) -> SelectionContext {
+    fn ceiling_ctx(remaining: Option<u8>) -> SelectionContext {
         SelectionContext {
             coordinator_model: "claude-cli:claude-opus-5-5-high".into(),
             ceiling: super::super::quota_guard::CeilingState {
-                ceiling_pct: 80,
-                used_pct: used,
+                ceiling_pct: 20,
+                remaining_pct: remaining,
             },
             ..Default::default()
         }
@@ -582,14 +582,15 @@ mod tests {
             ],
             ..Default::default()
         };
+        // Còn 15% < mức tối thiểu 20%: bỏ qua Claude, chọn Codex
         assert_eq!(
-            select_next_model(&s, &ceiling_ctx(Some(90))).unwrap(),
+            select_next_model(&s, &ceiling_ctx(Some(15))).unwrap(),
             "codex:gpt-6-sol-low"
         );
-        // Dưới trần hoặc không có dữ liệu: giữ thứ tự priority
-        for used in [Some(70), None] {
+        // Còn 72%, còn đúng 20% hoặc không có dữ liệu: giữ thứ tự priority
+        for rem in [Some(72), Some(20), None] {
             assert_eq!(
-                select_next_model(&s, &ceiling_ctx(used)).unwrap(),
+                select_next_model(&s, &ceiling_ctx(rem)).unwrap(),
                 "claude-cli:claude-haiku-5-5-low"
             );
         }
@@ -601,12 +602,12 @@ mod tests {
             models: vec![rule("claude-cli:claude-haiku-5-5-low", true, "", 2, None)],
             ..Default::default()
         };
-        let mut ctx = ceiling_ctx(Some(95));
+        let mut ctx = ceiling_ctx(Some(15));
         // Model chỉ định không có trong bảng cũng bị chặn, rồi không còn model nào khả dụng
         ctx.requested_model = "claude-cli:claude-sonnet-5-5".into();
         let err = select_next_model(&s, &ctx).unwrap_err();
         assert!(matches!(&err, SelectionError::AllModelsUnavailable(r)
-            if r.contains("cùng CLI điều phối, quota 5h đã dùng 95% >= trần 80%")));
+            if r.contains("cùng CLI điều phối, quota 5h còn lại 15% < mức tối thiểu 20%")));
         // Cùng model nhưng điều phối viên ở CLI khác thì không bị chặn
         ctx.coordinator_model = "agy:gemini-4-neon-high".into();
         assert_eq!(
@@ -625,18 +626,25 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            available_models(&s, &ceiling_ctx(Some(85))),
+            available_models(&s, &ceiling_ctx(Some(15))),
             ["agy:gemini-flash-low"]
         );
-        assert_eq!(available_models(&s, &ceiling_ctx(Some(10))).len(), 2);
+        assert_eq!(available_models(&s, &ceiling_ctx(Some(72))).len(), 2);
+        assert_eq!(available_models(&s, &ceiling_ctx(Some(20))).len(), 2);
     }
 
     #[test]
     fn explicit_blocked_model_is_rejected_with_a_vietnamese_error() {
-        let ctx = ceiling_ctx(Some(83));
+        let ctx = ceiling_ctx(Some(15));
         let err = explicit_block(&ctx, "claude-cli:claude-haiku-5-5-low").unwrap();
         assert!(err.starts_with("Model claude-cli:claude-haiku-5-5-low bị chặn"));
-        assert!(err.contains("83% >= trần 80%"));
+        assert!(err.contains("quota 5h còn lại 15% < mức tối thiểu 20%"));
+        assert!(
+            explicit_block(&ceiling_ctx(Some(72)), "claude-cli:claude-haiku-5-5-low").is_none()
+        );
+        assert!(
+            explicit_block(&ceiling_ctx(Some(20)), "claude-cli:claude-haiku-5-5-low").is_none()
+        );
         assert!(explicit_block(&ctx, "codex:gpt-6-sol-low").is_none());
         assert!(explicit_block(&ctx, "").is_none());
         assert!(explicit_block(&ceiling_ctx(None), "claude-cli:x").is_none());

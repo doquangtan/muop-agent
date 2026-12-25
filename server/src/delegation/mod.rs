@@ -24,7 +24,7 @@ use crate::chat::{self, AppState};
 use crate::infra::store::{self, DelegatedTaskRow};
 use crate::models::{
     ChatSendRequest, DelegatedTaskDto, DelegationCancelRequest, DelegationReplyRequest,
-    DelegationSettings, DelegationStartRequest, PmModeStatusDto, TaskReport,
+    DelegationSettings, DelegationStartRequest, PmModeStatusDto,
 };
 use chrono::Utc;
 use serde_json::{json, Value};
@@ -168,7 +168,7 @@ pub fn sanitize_settings(mut s: DelegationSettings) -> DelegationSettings {
 
 pub fn get_settings() -> DelegationSettings {
     #[cfg(test)]
-    if let Some(settings) = recovery_tests::settings() {
+    if let Some(settings) = recovery_tests::settings().or_else(tests::local_worker_settings) {
         return settings;
     }
     sanitize_settings(store::delegation_settings())
@@ -185,7 +185,7 @@ pub fn save_settings(settings: DelegationSettings) -> Result<DelegationSettings,
 /// Phần trăm quota còn lại theo model, lấy cửa sổ có ít quota nhất áp dụng cho model đó.
 pub fn current_quota_pct_map() -> HashMap<String, u8> {
     #[cfg(test)]
-    if recovery_tests::settings().is_some() {
+    if recovery_tests::settings().is_some() || tests::local_worker_settings().is_some() {
         return HashMap::new();
     }
     use chat::provider::Provider;
@@ -694,10 +694,20 @@ async fn launch_worker(
     request: ChatSendRequest,
     root: String,
 ) -> crate::models::ChatSendResponse {
-    if let Some(response) = recovery_tests::launch(&root, &request) {
+    if let Some(response) = recovery_tests::launch(&root, &request)
+        .or_else(|| tests::local_worker_launch(&root, &request))
+    {
         return response;
     }
     chat::start_chat_turn_delegated(state, request, root).await
+}
+
+/// Model được chỉ định rõ bị trần quota 5h chặn thì 409 ngay (lỗi chứa `CEILING_ERROR_MARK`), không chọn lại model.
+fn reject_blocked_requested_model(ctx: &selector::SelectionContext) -> Result<(), (u16, String)> {
+    match selector::explicit_block(ctx, &ctx.requested_model) {
+        Some(error) => Err((409, error)),
+        None => Ok(()),
+    }
 }
 
 async fn start_task_inner(
@@ -809,13 +819,10 @@ async fn start_task_inner(
         ..selector::SelectionContext::default()
     };
     quota_guard::apply_to_context(&mut sel_ctx, &settings, &root_id);
-    // Caller chỉ định rõ model bị trần quota 5h chặn: từ chối, không tạo task. Task của kế hoạch (đã gán model
-    // từ trước) thì không từ chối mà chọn lại theo priority như fallback.
-    if plan_task.is_none() {
-        if let Some(error) = selector::explicit_block(&sel_ctx, &sel_ctx.requested_model) {
-            return Err((409, error));
-        }
-    }
+    // Model được chỉ định rõ (tham số `model` của caller, hoặc model đã gán cho task của kế hoạch) bị ngưỡng quota 5h
+    // còn lại tối thiểu chặn: trả lỗi `quota_ceiling` NGAY, không tạo worker và không tự đổi model. Với task của kế
+    // hoạch, lỗi này thành `task_failed` để điều phối viên tự quyết định (đổi CLI, bỏ qua hoặc chờ quota).
+    reject_blocked_requested_model(&sel_ctx)?;
     let chosen_model =
         selector::select_next_model(&settings, &sel_ctx).map_err(|e| (409, e.message()))?;
 
@@ -1101,6 +1108,54 @@ fn emit_task_cancelled(state: &AppState, row: &DelegatedTaskRow, summary: &str, 
     emit_parent_update(state, &row.root_conversation_id, &row.task_id, "cancelled");
 }
 
+const TEST_FAILED_FIX_HINT: &str = "Tester phát hiện lỗi. Tạo task sửa lỗi bằng pm_add_task (role coder, scopeFiles theo khuyến nghị), rồi giao lại việc kiểm tra: pm_add_task task tester mới có dependsOn là task sửa lỗi và replaces là task tester này (hoặc delegate_reply để tester cũ chạy lại).";
+
+fn is_tester_task(row: &DelegatedTaskRow) -> bool {
+    if report::is_tester_role(&row.role, "") {
+        return true;
+    }
+    store::list_pm_plans_for_root(&row.root_conversation_id)
+        .into_iter()
+        .find_map(|plan| {
+            plan.tasks
+                .into_iter()
+                .find(|task| task.task_id == row.task_id)
+                .map(|task| report::is_tester_role(&task.role, &task.preferred_role_hint))
+        })
+        .unwrap_or(false)
+}
+
+fn is_tester_failure_report(report: Option<&report::TaskReport>) -> bool {
+    let Some(report) = report else {
+        return false;
+    };
+    match report.status.as_str() {
+        "failed" => true,
+        "blocked" => {
+            report.issues.iter().any(|s| !s.trim().is_empty())
+                && report.recommendations.iter().any(|s| !s.trim().is_empty())
+        }
+        _ => false,
+    }
+}
+
+fn failure_kind_for_worker(
+    error: &str,
+    stopped: bool,
+    report: Option<&report::TaskReport>,
+    is_tester: bool,
+) -> &'static str {
+    if stopped || error == store::DELEGATED_TASK_RESTART_ERROR {
+        "interrupted"
+    } else if error == "fallback_exhausted" {
+        "fallback_exhausted"
+    } else if is_tester && is_tester_failure_report(report) {
+        "test_failed"
+    } else {
+        failure_kind(error, stopped, report.map(|r| r.status.as_str()))
+    }
+}
+
 fn failure_kind(error: &str, stopped: bool, report_status: Option<&str>) -> &'static str {
     if stopped || error == store::DELEGATED_TASK_RESTART_ERROR {
         "interrupted"
@@ -1128,6 +1183,7 @@ fn failure_payload(
     history: Vec<String>,
     retries_used: u32,
     can_resume: bool,
+    recommendations: &[String],
     settings: &DelegationSettings,
     root: &str,
 ) -> Value {
@@ -1136,8 +1192,9 @@ fn failure_payload(
         .filter_map(|entry| entry.split_once(" -> ").map(|(model, _)| model.to_string()))
         .collect();
     excluded.insert(model.to_string());
-    if kind == "rate_limit" {
-        // Hết quota thì mọi model cùng nhóm quota (cùng CLI, agy cùng họ) cũng hết: không gợi ý lại.
+    if kind == "rate_limit" || kind == "quota_ceiling" {
+        // Hết quota (hoặc chạm mức tối thiểu của điều phối viên) thì mọi model cùng nhóm quota (cùng CLI, agy cùng
+        // họ) cũng bị ảnh hưởng: không gợi ý lại.
         let failed: Vec<String> = excluded.iter().cloned().collect();
         for rule in &settings.models {
             if failed
@@ -1149,7 +1206,8 @@ fn failure_payload(
         }
     }
     let mut options = vec!["replace", "skip", "cancel"];
-    if can_resume && retries_used < settings.max_task_retries {
+    // `quota_ceiling`: task chưa từng có worker (bị chặn lúc khởi chạy) nên không có gì để resume.
+    if can_resume && kind != "quota_ceiling" && retries_used < settings.max_task_retries {
         options.insert(0, "resume");
     }
     let mut payload = json!({
@@ -1165,10 +1223,31 @@ fn failure_payload(
         "options": options,
         "suggestedModels": selector::suggest_models(settings, &excluded, root),
     });
-    if kind == "rate_limit" {
-        payload["quotaHint"] = json!(quota_hint(model));
+    match kind {
+        "rate_limit" => payload["quotaHint"] = json!(quota_hint(model)),
+        "quota_ceiling" => payload["quotaHint"] = json!(ceiling_hint(model, settings, root)),
+        "test_failed" => {
+            payload["recommendations"] = json!(recommendations);
+            payload["fixHint"] = json!(TEST_FAILED_FIX_HINT);
+        }
+        _ => {}
     }
     payload
+}
+
+/// Gợi ý trong `task_failed` khi lỗi `quota_ceiling`: task bị chặn lúc khởi chạy, chưa có worker.
+fn ceiling_hint(model: &str, settings: &DelegationSettings, root: &str) -> String {
+    let state = quota_guard::view_for_root(settings, root).state;
+    let detail = match state.remaining_pct {
+        Some(remaining) => format!(
+            " (quota 5h còn lại {remaining}% < mức tối thiểu {}%)",
+            state.ceiling_pct
+        ),
+        None => String::new(),
+    };
+    format!(
+        "CLI của điều phối viên đã chạm mức quota 5h còn lại tối thiểu{detail} nên {model} chưa được khởi chạy. Gọi delegate_quota, đổi sang CLI KHÁC bằng pm_add_task (replaces), hoặc pm_skip_task, hoặc chờ quota reset / hạ mức tối thiểu rồi nộp lại."
+    )
 }
 
 /// Gợi ý ngắn trong `task_failed` khi lỗi `rate_limit`.
@@ -1184,7 +1263,7 @@ fn task_failed_payload(
     error: &str,
     summary: &str,
     history: Vec<String>,
-    report: Option<&TaskReport>,
+    report: Option<&report::TaskReport>,
 ) -> Value {
     let dto = row_to_dto(row.clone());
     let mut partial_files = dto.files_modified;
@@ -1193,6 +1272,7 @@ fn task_failed_payload(
     }
     partial_files.sort();
     partial_files.dedup();
+    let recommendations = report.map_or(&[][..], |r| r.recommendations.as_slice());
     let mut payload = failure_payload(
         &row.title,
         &row.assigned_model,
@@ -1203,6 +1283,7 @@ fn task_failed_payload(
         history,
         row.retries_used,
         !row.child_conversation_id.is_empty(),
+        recommendations,
         &get_settings(),
         &row.root_conversation_id,
     );
@@ -1220,7 +1301,7 @@ fn finish_failed_task(
     error: &str,
     summary: &str,
     fallback_history: Vec<String>,
-    report: Option<&TaskReport>,
+    report: Option<&report::TaskReport>,
 ) {
     let now = Utc::now().to_rfc3339();
     let status = if kind == "worker_blocked" {
@@ -1329,12 +1410,8 @@ fn finish_worker(state: &AppState, row: &DelegatedTaskRow, finish: WorkerFinish)
                 .map(|start| (now - start.with_timezone(&Utc)).num_seconds().max(0))
                 .unwrap_or(0);
             let report_parsed = report.is_some();
-            let report = report.unwrap_or_else(|| TaskReport {
-                status: "done".to_string(),
-                summary: summary.clone(),
-                files_changed: dto.files_modified.clone(),
-                checks: Vec::new(),
-                issues: Vec::new(),
+            let report = report.unwrap_or_else(|| {
+                report::TaskReport::fallback_done(summary.clone(), dto.files_modified.clone())
             });
             emit_task_event(
                 state,
@@ -1364,9 +1441,11 @@ fn finish_worker(state: &AppState, row: &DelegatedTaskRow, finish: WorkerFinish)
 
     let mut history: Vec<String> =
         serde_json::from_str(&row.fallback_history_json).unwrap_or_default();
-    let mut kind = failure_kind(error, false, report_status);
+    let is_tester = is_tester_task(row);
+    let mut kind = failure_kind_for_worker(error, false, report.as_ref(), is_tester);
     let settings = get_settings();
     if kind != "worker_blocked"
+        && kind != "test_failed"
         && settings.auto_fallback_on_error
         && selector::is_fallback_error(error)
         && task_plan_ids(row).0.is_empty()
@@ -1476,17 +1555,17 @@ fn finish_worker(state: &AppState, row: &DelegatedTaskRow, finish: WorkerFinish)
         .as_ref()
         .map(|report| report.issues.join("; "))
         .unwrap_or_default();
-    let error = if kind == "worker_blocked" && !issues.trim().is_empty() {
+    let error = if matches!(kind, "worker_blocked" | "test_failed") && !issues.trim().is_empty() {
         &issues
     } else if error.trim().is_empty() {
         report
             .as_ref()
             .map(|report| report.summary.trim())
             .filter(|summary| !summary.is_empty())
-            .unwrap_or(if kind == "worker_blocked" {
-                "Worker báo đang vướng"
-            } else {
-                "Worker không hoàn thành task"
+            .unwrap_or(match kind {
+                "worker_blocked" => "Worker báo đang vướng",
+                "test_failed" => "Tester phát hiện lỗi",
+                _ => "Worker không hoàn thành task",
             })
     } else {
         error
@@ -1676,6 +1755,7 @@ mod tests {
                 Vec::new(),
                 retries_used,
                 can_resume,
+                &[],
                 &settings,
                 "root",
             )
@@ -1881,6 +1961,7 @@ mod tests {
             Vec::new(),
             0,
             true,
+            &[],
             &settings,
             "",
         );
@@ -1905,10 +1986,98 @@ mod tests {
             Vec::new(),
             0,
             true,
+            &[],
             &settings,
             "",
         );
         assert!(other.get("quotaHint").is_none());
+    }
+
+    #[test]
+    fn quota_ceiling_failure_has_no_resume_and_filters_the_blocked_cli() {
+        let settings = DelegationSettings {
+            enabled: true,
+            models: ["claude-cli:a", "claude-cli:b", "codex:gpt-x"]
+                .iter()
+                .map(|m| crate::models::DelegationModelRule {
+                    model: m.to_string(),
+                    enabled: true,
+                    role_hint: String::new(),
+                    max_concurrent: 2,
+                    skip_when_quota_below_pct: None,
+                    complexities: Vec::new(),
+                })
+                .collect(),
+            ..DelegationSettings::default()
+        };
+        let payload = |can_resume| {
+            failure_payload(
+                "T",
+                "claude-cli:a",
+                "quota_ceiling",
+                "Model claude-cli:a bị chặn: quota 5h còn lại 15% < mức tối thiểu 20%.",
+                "",
+                &[],
+                Vec::new(),
+                0,
+                can_resume,
+                &[],
+                &settings,
+                "",
+            )
+        };
+        // Dù có thể resume thì task bị chặn lúc khởi chạy cũng không có tuỳ chọn resume.
+        for can_resume in [false, true] {
+            let p = payload(can_resume);
+            assert_eq!(p["options"], json!(["replace", "skip", "cancel"]));
+            assert_eq!(p["suggestedModels"], json!(["codex:gpt-x"]));
+            let hint = p["quotaHint"].as_str().unwrap();
+            assert!(hint.contains("delegate_quota") && hint.contains("pm_add_task"));
+            assert!(hint.contains("claude-cli:a"));
+        }
+        // Các loại lỗi khác không bị ảnh hưởng.
+        let other = failure_payload(
+            "T",
+            "claude-cli:a",
+            "cli_error",
+            "boom",
+            "",
+            &[],
+            Vec::new(),
+            0,
+            true,
+            &[],
+            &settings,
+            "",
+        );
+        assert_eq!(
+            other["options"],
+            json!(["resume", "replace", "skip", "cancel"])
+        );
+        assert!(other.get("quotaHint").is_none());
+    }
+
+    #[test]
+    fn requested_model_is_only_blocked_when_ceiling_applies_to_its_cli() {
+        let ctx = |ceiling_pct, remaining_pct, model: &str| selector::SelectionContext {
+            coordinator_model: "claude-cli:claude-opus-5-5-high".into(),
+            requested_model: model.into(),
+            ceiling: quota_guard::CeilingState {
+                ceiling_pct,
+                remaining_pct,
+            },
+            ..Default::default()
+        };
+        let claude = "claude-cli:claude-haiku-5-5-low";
+        let err = reject_blocked_requested_model(&ctx(20, Some(15), claude)).unwrap_err();
+        assert_eq!(err.0, 409);
+        assert_eq!(failure_kind(&err.1, false, None), "quota_ceiling");
+        // Trần 0, không có dữ liệu quota, còn đúng bằng mức, CLI khác, model để trống: không chặn.
+        assert!(reject_blocked_requested_model(&ctx(0, Some(5), claude)).is_ok());
+        assert!(reject_blocked_requested_model(&ctx(20, None, claude)).is_ok());
+        assert!(reject_blocked_requested_model(&ctx(20, Some(20), claude)).is_ok());
+        assert!(reject_blocked_requested_model(&ctx(20, Some(15), "codex:gpt-6-sol-low")).is_ok());
+        assert!(reject_blocked_requested_model(&ctx(20, Some(15), "")).is_ok());
     }
 
     #[test]
@@ -1945,12 +2114,570 @@ mod tests {
     #[test]
     fn ceiling_errors_map_to_their_own_failure_kind() {
         let reason = quota_guard::CeilingHit {
-            used: 90,
-            ceiling: 80,
+            remaining: 15,
+            ceiling: 20,
         }
         .selection_reason();
         let error = selector::SelectionError::AllModelsUnavailable(format!("m: {reason}"));
         assert_eq!(failure_kind(&error.message(), false, None), "quota_ceiling");
         assert_eq!(failure_kind("API Error: 429", false, None), "rate_limit");
+    }
+
+    #[test]
+    fn classifies_test_failed_distinct_from_cli_error_and_worker_blocked() {
+        let mk_report = |status: &str, issues: &[&str], recs: &[&str]| report::TaskReport {
+            core: crate::models::TaskReport {
+                status: status.to_string(),
+                summary: "Kết quả".to_string(),
+                files_changed: Vec::new(),
+                checks: Vec::new(),
+                issues: issues.iter().map(|s| s.to_string()).collect(),
+            },
+            recommendations: recs.iter().map(|s| s.to_string()).collect(),
+        };
+
+        let failed_rep = mk_report("failed", &["cargo test fail"], &["Sửa src/a.rs"]);
+        let blocked_with_both = mk_report("blocked", &["lỗi assert"], &["Sửa hàm foo"]);
+        let blocked_no_recs = mk_report("blocked", &["thiếu env"], &[]);
+        let blocked_no_issues = mk_report("blocked", &[], &["gợi ý"]);
+
+        assert_eq!(
+            failure_kind_for_worker("", false, Some(&failed_rep), true),
+            "test_failed"
+        );
+        assert_eq!(
+            failure_kind_for_worker("", false, Some(&blocked_with_both), true),
+            "test_failed"
+        );
+        assert_eq!(
+            failure_kind_for_worker("", false, Some(&blocked_no_recs), true),
+            "worker_blocked"
+        );
+        assert_eq!(
+            failure_kind_for_worker("", false, Some(&blocked_no_issues), true),
+            "worker_blocked"
+        );
+        assert_eq!(
+            failure_kind_for_worker("CLI thoát với mã 1", false, None, true),
+            "cli_error"
+        );
+        // Không phải tester thì giữ phân loại cũ.
+        assert_eq!(
+            failure_kind_for_worker("", false, Some(&failed_rep), false),
+            "cli_error"
+        );
+        assert_eq!(
+            failure_kind_for_worker("", false, Some(&blocked_with_both), false),
+            "worker_blocked"
+        );
+    }
+
+    #[test]
+    fn test_failed_payload_includes_resume_recommendations_and_fix_hint() {
+        let settings = DelegationSettings::default();
+        let recs = vec![
+            "Sửa hàm add trong src/calc.rs".to_string(),
+            "Giao coder rồi chạy lại cargo test".to_string(),
+        ];
+        let payload = failure_payload(
+            "T-test",
+            "claude-cli:sonnet",
+            "test_failed",
+            "src/calc.rs:12 expected 4 got 5",
+            "1 test fail",
+            &[],
+            Vec::new(),
+            0,
+            true,
+            &recs,
+            &settings,
+            "root",
+        );
+        assert_eq!(payload["failureKind"], "test_failed");
+        assert_eq!(
+            payload["options"],
+            json!(["resume", "replace", "skip", "cancel"])
+        );
+        assert_eq!(payload["recommendations"], json!(recs));
+        assert_eq!(payload["fixHint"], TEST_FAILED_FIX_HINT);
+        assert!(payload.get("quotaHint").is_none());
+
+        // Hết lượt thử lại thì bỏ resume nhưng vẫn giữ recommendations và fixHint.
+        let capped = failure_payload(
+            "T-test",
+            "claude-cli:sonnet",
+            "test_failed",
+            "vẫn lỗi",
+            "",
+            &[],
+            Vec::new(),
+            settings.max_task_retries,
+            true,
+            &recs,
+            &settings,
+            "root",
+        );
+        assert_eq!(capped["options"], json!(["replace", "skip", "cancel"]));
+        assert_eq!(capped["recommendations"], json!(recs));
+        assert_eq!(capped["fixHint"], TEST_FAILED_FIX_HINT);
+
+        // Loại lỗi khác không thêm recommendations hay fixHint.
+        let other = failure_payload(
+            "T-code",
+            "claude-cli:sonnet",
+            "cli_error",
+            "boom",
+            "",
+            &[],
+            Vec::new(),
+            0,
+            true,
+            &recs,
+            &settings,
+            "root",
+        );
+        assert!(other.get("recommendations").is_none());
+        assert!(other.get("fixHint").is_none());
+    }
+
+    struct LocalWorker {
+        root: String,
+        settings: DelegationSettings,
+        children: Vec<String>,
+    }
+
+    thread_local! {
+        static LOCAL_WORKER: std::cell::RefCell<Option<LocalWorker>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn local_worker_settings() -> Option<DelegationSettings> {
+        LOCAL_WORKER.with(|slot| slot.borrow().as_ref().map(|w| w.settings.clone()))
+    }
+
+    pub(super) fn local_worker_launch(
+        root: &str,
+        request: &ChatSendRequest,
+    ) -> Option<crate::models::ChatSendResponse> {
+        LOCAL_WORKER.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let worker = slot.as_mut()?;
+            if worker.root != root {
+                return None;
+            }
+            let child = if request.conversation_id.is_empty() {
+                let child = format!("{root}-worker-{}", Uuid::new_v4());
+                worker.children.push(child.clone());
+                child
+            } else {
+                request.conversation_id.clone()
+            };
+            register_child_mapping(&child, root);
+            Some(crate::models::ChatSendResponse {
+                ok: true,
+                conversation_id: child,
+                project_path: request.project_path.clone(),
+                error: String::new(),
+                source: provider_source_of_model(&request.model).into(),
+                delivery: String::new(),
+            })
+        })
+    }
+
+    struct LocalPlanFixture {
+        root: String,
+        plan_id: String,
+        state: AppState,
+    }
+
+    impl LocalPlanFixture {
+        fn new() -> Self {
+            let (_, io) = socketioxide::SocketIo::new_layer();
+            io.ns("/", || {});
+            let root = format!("test-pm-tester-loop-{}", Uuid::new_v4());
+            let model = format!("claude-cli:{root}-worker");
+            let settings = DelegationSettings {
+                enabled: true,
+                models: vec![crate::models::DelegationModelRule {
+                    model,
+                    enabled: true,
+                    role_hint: String::new(),
+                    max_concurrent: 4,
+                    skip_when_quota_below_pct: None,
+                    complexities: Vec::new(),
+                }],
+                max_subagents: 4,
+                max_concurrent_total: 2,
+                ..DelegationSettings::default()
+            };
+            assert!(LOCAL_WORKER
+                .replace(Some(LocalWorker {
+                    root: root.clone(),
+                    settings,
+                    children: Vec::new(),
+                }))
+                .is_none());
+            Self {
+                plan_id: format!("{root}-plan"),
+                root,
+                state: AppState::new(io),
+            }
+        }
+
+        fn model(&self) -> String {
+            local_worker_settings().unwrap().models[0].model.clone()
+        }
+
+        fn register_child(&self, child: &str) {
+            LOCAL_WORKER.with(|slot| {
+                slot.borrow_mut()
+                    .as_mut()
+                    .unwrap()
+                    .children
+                    .push(child.to_string())
+            });
+        }
+
+        fn read_plan(&self) -> crate::models::PmPlanDto {
+            store::pm_plan_by_id(&self.plan_id).unwrap()
+        }
+
+        fn events(&self, kind: &str) -> Vec<crate::models::PmEventDto> {
+            store::pm_events_after(&self.root, 0, usize::MAX)
+                .into_iter()
+                .filter(|e| e.kind == kind)
+                .collect()
+        }
+    }
+
+    impl Drop for LocalPlanFixture {
+        fn drop(&mut self) {
+            let worker = LOCAL_WORKER.take().unwrap();
+            pending_child_roots()
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .retain(|_, entry| entry.root_id != self.root);
+            store::cleanup_pm_recovery_test(&self.root, &worker.children);
+        }
+    }
+
+    #[tokio::test]
+    async fn tester_failure_fix_and_retest_loop_runs_in_order_and_reaches_verifying() {
+        let f = LocalPlanFixture::new();
+        let now = Utc::now().to_rfc3339();
+        let child_id = format!("{}-tester-1", f.root);
+        f.register_child(&child_id);
+        let tester_row = DelegatedTaskRow {
+            task_id: format!("{}-dt-test", f.root),
+            root_conversation_id: f.root.clone(),
+            parent_conversation_id: f.root.clone(),
+            parent_member_source: String::new(),
+            parent_step_index: 0,
+            depth: 1,
+            child_conversation_id: child_id.clone(),
+            child_provider: "claude-cli".into(),
+            requested_model: String::new(),
+            assigned_model: f.model(),
+            title: "T-test · Kiểm thử".into(),
+            // Dùng role=worker + preferredRoleHint chứa tester để kiểm chứng nhận diện qua hint.
+            role: "worker".into(),
+            prompt_brief: "Chạy kiểm thử".into(),
+            project_path: "/tmp".into(),
+            status: "running".into(),
+            summary: String::new(),
+            error: String::new(),
+            fallback_attempts: 0,
+            fallback_history_json: "[]".into(),
+            retries_used: 0,
+            spawned_at: now.clone(),
+            finished_at: None,
+            updated_at: now.clone(),
+        };
+        assert!(store::insert_delegated_task(&tester_row));
+
+        let plan: crate::models::PmPlanDto = serde_json::from_value(json!({
+            "planId": f.plan_id,
+            "rootConversationId": f.root,
+            "parentConversationId": f.root,
+            "projectPath": "/tmp",
+            "goal": "Kiểm chứng vòng tester -> sửa -> test lại",
+            "status": "executing",
+            "tasks": [
+                {
+                    "id": "T-test",
+                    "title": "Kiểm thử",
+                    "role": "worker",
+                    "preferredRoleHint": "qa-tester",
+                    "assignedModel": f.model(),
+                    "wave": 0,
+                    "dependsOn": [],
+                    "prompt": "Chạy cargo test",
+                    "estimatedComplexity": "small",
+                    "status": "running",
+                    "taskId": tester_row.task_id,
+                    "childConversationId": child_id
+                },
+                {
+                    "id": "T-dep",
+                    "title": "Đóng gói sau test",
+                    "role": "worker",
+                    "assignedModel": f.model(),
+                    "wave": 1,
+                    "dependsOn": ["T-test"],
+                    "prompt": "Hoàn tất sau khi test đạt",
+                    "estimatedComplexity": "small",
+                    "status": "planned"
+                }
+            ],
+            "createdAt": now,
+            "updatedAt": now
+        }))
+        .unwrap();
+        assert!(store::upsert_pm_plan(&plan, None, &[]));
+
+        // 1. Tester báo lỗi kèm khuyến nghị.
+        let recs = json!([
+            "Sửa hàm add trong src/calc.rs để trả về a + b",
+            "Giao worker coder sửa rồi chạy lại cargo test"
+        ]);
+        let report_json = json!({
+            "status": "failed",
+            "summary": "1 ca kiểm thử thất bại",
+            "filesChanged": [],
+            "checks": ["cargo test -> 1 failed"],
+            "issues": ["src/calc.rs:12 expected 4 got 5"],
+            "recommendations": recs
+        });
+        finish_worker(
+            &f.state,
+            &tester_row,
+            WorkerFinish {
+                is_ok: true,
+                stopped: false,
+                streaming_text: format!("<muop-report>{report_json}</muop-report>"),
+                error: String::new(),
+            },
+        );
+        plan::dispatch_ready_tasks(f.state.clone(), &f.plan_id).await;
+
+        let failed = f.events("task_failed");
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].payload["failureKind"], "test_failed");
+        assert_eq!(failed[0].payload["recommendations"], recs);
+        assert_eq!(failed[0].payload["fixHint"], TEST_FAILED_FIX_HINT);
+        assert_eq!(
+            failed[0].payload["options"],
+            json!(["resume", "replace", "skip", "cancel"])
+        );
+        assert_eq!(failed[0].payload["reportParsed"], true);
+        assert_eq!(failed[0].payload["report"]["recommendations"], recs);
+
+        let after_fail = f.read_plan();
+        assert_eq!(after_fail.tasks[0].status, "failed");
+        assert_eq!(after_fail.tasks[0].failure_kind, "test_failed");
+        assert_eq!(after_fail.tasks[1].status, "blocked");
+        assert_eq!(f.events("task_blocked").len(), 1);
+        let decisions = f.events("decision_required");
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(
+            decisions[0].payload["pending"][0]["failureKind"],
+            "test_failed"
+        );
+
+        // 2. PM thêm task sửa lỗi T-fix.
+        let fix_input: crate::models::PmPlanSubmitTask = serde_json::from_value(json!({
+            "id": "T-fix",
+            "title": "Sửa hàm add",
+            "role": "coder",
+            "scopeFiles": ["src/calc.rs"],
+            "dependsOn": [],
+            "prompt": "Sửa hàm add trả về a + b"
+        }))
+        .unwrap();
+        let after_fix_add = plan::add_task(&f.state, &f.plan_id, fix_input, None)
+            .await
+            .unwrap();
+        let fix_task = after_fix_add
+            .tasks
+            .iter()
+            .find(|t| t.id == "T-fix")
+            .unwrap();
+        assert_eq!(fix_task.status, "running");
+        assert!(!fix_task.task_id.is_empty());
+
+        // 3. Thử tạo vòng phụ thuộc khi replaces: bị 400 và không thay đổi kế hoạch.
+        let bad_cycle: crate::models::PmPlanSubmitTask = serde_json::from_value(json!({
+            "id": "T-cycle",
+            "title": "Vòng lặp",
+            "role": "tester",
+            "dependsOn": ["T-dep"],
+            "prompt": "Không hợp lệ"
+        }))
+        .unwrap();
+        assert_eq!(
+            plan::add_task(&f.state, &f.plan_id, bad_cycle, Some("T-test"))
+                .await
+                .unwrap_err()
+                .0,
+            400
+        );
+        let unchanged = f.read_plan();
+        assert_eq!(unchanged.tasks[0].status, "failed");
+        assert_eq!(unchanged.tasks[1].depends_on, ["T-test"]);
+        assert!(unchanged.tasks.iter().all(|t| t.id != "T-cycle"));
+
+        // 4. PM thêm tester mới T-retest phụ thuộc T-fix và replaces T-test.
+        let retest_input: crate::models::PmPlanSubmitTask = serde_json::from_value(json!({
+            "id": "T-retest",
+            "title": "Kiểm thử lại",
+            "role": "tester",
+            "dependsOn": ["T-fix"],
+            "prompt": "Chạy lại cargo test"
+        }))
+        .unwrap();
+        let after_retest_add = plan::add_task(&f.state, &f.plan_id, retest_input, Some("T-test"))
+            .await
+            .unwrap();
+        assert_eq!(after_retest_add.tasks[0].status, "superseded");
+        assert_eq!(after_retest_add.tasks[1].depends_on, ["T-retest"]);
+        let retest_task = after_retest_add
+            .tasks
+            .iter()
+            .find(|t| t.id == "T-retest")
+            .unwrap();
+        // T-retest CHƯA được chạy vì T-fix đang chạy.
+        assert_eq!(retest_task.status, "planned");
+        assert!(retest_task.task_id.is_empty());
+        assert_eq!(
+            f.events("task_superseded")[0].payload["replacementPlanTaskId"],
+            "T-retest"
+        );
+
+        // 5. T-fix hoàn tất -> T-retest mới bắt đầu chạy.
+        let fix_row = store::delegated_task_by_id(&fix_task.task_id).unwrap();
+        finish_worker(
+            &f.state,
+            &fix_row,
+            WorkerFinish {
+                is_ok: true,
+                stopped: false,
+                streaming_text: "<muop-report>{\"status\":\"done\",\"summary\":\"Đã sửa add\",\"filesChanged\":[\"src/calc.rs\"]}</muop-report>".into(),
+                error: String::new(),
+            },
+        );
+        plan::dispatch_ready_tasks(f.state.clone(), &f.plan_id).await;
+        let after_fix_done = f.read_plan();
+        let retest_running = after_fix_done
+            .tasks
+            .iter()
+            .find(|t| t.id == "T-retest")
+            .unwrap();
+        assert_eq!(retest_running.status, "running");
+        assert!(!retest_running.task_id.is_empty());
+        assert_ne!(after_fix_done.tasks[1].status, "running");
+
+        // 6. T-retest đạt (kèm khuyến nghị tùy chọn) -> T-dep bắt đầu chạy.
+        let retest_row = store::delegated_task_by_id(&retest_running.task_id).unwrap();
+        finish_worker(
+            &f.state,
+            &retest_row,
+            WorkerFinish {
+                is_ok: true,
+                stopped: false,
+                streaming_text: "<muop-report>{\"status\":\"done\",\"summary\":\"Tất cả test đạt\",\"checks\":[\"cargo test -> 1 passed\"],\"recommendations\":[\"Có thể thêm test số âm\"]}</muop-report>".into(),
+                error: String::new(),
+            },
+        );
+        plan::dispatch_ready_tasks(f.state.clone(), &f.plan_id).await;
+        let completed_retest = f
+            .events("task_completed")
+            .into_iter()
+            .find(|e| e.task_id == retest_row.task_id)
+            .unwrap();
+        assert_eq!(
+            completed_retest.payload["report"]["recommendations"],
+            json!(["Có thể thêm test số âm"])
+        );
+
+        let after_retest_done = f.read_plan();
+        assert_eq!(after_retest_done.tasks[1].status, "running");
+        let dep_row = store::delegated_task_by_id(&after_retest_done.tasks[1].task_id).unwrap();
+        finish_worker(
+            &f.state,
+            &dep_row,
+            WorkerFinish {
+                is_ok: true,
+                stopped: false,
+                streaming_text:
+                    "<muop-report>{\"status\":\"done\",\"summary\":\"Đã đóng gói\"}</muop-report>"
+                        .into(),
+                error: String::new(),
+            },
+        );
+        plan::dispatch_ready_tasks(f.state.clone(), &f.plan_id).await;
+
+        let final_plan = f.read_plan();
+        assert_eq!(final_plan.status, "verifying");
+        assert_ne!(final_plan.status, "unresolved");
+        assert_eq!(f.events("verify_requested").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tester_blocked_with_issues_and_recommendations_maps_to_test_failed() {
+        let f = LocalPlanFixture::new();
+        let now = Utc::now().to_rfc3339();
+        let child_id = format!("{}-tester-blocked", f.root);
+        f.register_child(&child_id);
+        let row = DelegatedTaskRow {
+            task_id: format!("{}-dt-blocked-tester", f.root),
+            root_conversation_id: f.root.clone(),
+            parent_conversation_id: f.root.clone(),
+            parent_member_source: String::new(),
+            parent_step_index: 0,
+            depth: 1,
+            child_conversation_id: child_id,
+            child_provider: "claude-cli".into(),
+            requested_model: String::new(),
+            assigned_model: f.model(),
+            title: "QA".into(),
+            role: "QA".into(),
+            prompt_brief: "Kiểm thử".into(),
+            project_path: "/tmp".into(),
+            status: "running".into(),
+            summary: String::new(),
+            error: String::new(),
+            fallback_attempts: 0,
+            fallback_history_json: "[]".into(),
+            retries_used: 0,
+            spawned_at: now.clone(),
+            finished_at: None,
+            updated_at: now,
+        };
+        assert!(store::insert_delegated_task(&row));
+
+        finish_worker(
+            &f.state,
+            &row,
+            WorkerFinish {
+                is_ok: true,
+                stopped: false,
+                streaming_text: "<muop-report>{\"status\":\"blocked\",\"summary\":\"Không vượt qua kiểm thử\",\"issues\":[\"HTTP 500 ở /api/items\"],\"recommendations\":[\"Sửa handler items trong server/src/api/items.rs\"]}</muop-report>".into(),
+                error: String::new(),
+            },
+        );
+
+        assert_eq!(
+            store::delegated_task_by_id(&row.task_id).unwrap().status,
+            "failed"
+        );
+        let failed = f.events("task_failed");
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].payload["failureKind"], "test_failed");
+        assert_eq!(
+            failed[0].payload["recommendations"],
+            json!(["Sửa handler items trong server/src/api/items.rs"])
+        );
+        assert_eq!(failed[0].payload["fixHint"], TEST_FAILED_FIX_HINT);
+        assert!(f.events("task_blocked").is_empty());
     }
 }

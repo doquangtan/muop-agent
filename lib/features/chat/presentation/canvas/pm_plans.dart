@@ -41,6 +41,21 @@ extension _CanvasExtPmPlans on _ChatCanvasViewState {
     ];
   }
 
+  /// Kế hoạch hiện chip Sơ đồ phân rã ở hàng actions của lượt: kế hoạch lập trong lượt, cộng kế hoạch mà
+  /// tool PM trong lượt đã tác động tới (`pm_add_task`, `delegate_reply`... theo `planId`/`taskId`). Kế hoạch
+  /// đã từ chối không hiện. Banner không dùng danh sách này (tránh thẻ duyệt lặp lại ở mọi lượt).
+  List<PmPlan> _pmPlanChipsOfTurn(_ChatTurnGroup turn) {
+    if (_pmPlans.isEmpty) return const <PmPlan>[];
+    final createdIds = {for (final plan in _pmPlansOfTurn(turn)) plan.planId};
+    final touch = pmTouchOfActions(turn.actions);
+    return [
+      for (final plan in _pmPlans)
+        if (plan.status != 'rejected' &&
+            (createdIds.contains(plan.planId) || touch.matches(plan)))
+          plan,
+    ];
+  }
+
   /// Banner của kế hoạch (agy, Claude, PM) nằm TRONG bong bóng lượt AI, không ở thanh ghim trên cùng:
   /// - agy: plan đang chờ phản hồi (`requestFeedback`) và Claude: plan/câu hỏi đang chờ, chỉ ở lượt cuối
   /// - PM: kế hoạch còn đang chạy (chờ duyệt, đã duyệt, đang thực thi) thuộc lượt đã lập kế hoạch

@@ -129,6 +129,8 @@ mod tests {
             reject_reason: String::new(),
             tasks,
             verify_round: 0,
+            revision: 0,
+            revision_requested: false,
             decision_deadline_at: None,
             created_at: now.clone(),
             updated_at: now,

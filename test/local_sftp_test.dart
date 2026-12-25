@@ -76,6 +76,17 @@ void main() {
     expect(repo.lists, 2);
   });
 
+  test('các lượt đồng thời cùng dùng một phiên SFTP của máy này', () async {
+    final repo = _FakeRepo();
+    final local = LocalSftp(repo);
+    await Future.wait([
+      for (var i = 0; i < 3; i++)
+        local.run('http://x', (sid) => repo.list('http://x', sid, '/')),
+    ]);
+    expect(repo.opens, 1);
+    expect(repo.lists, 3);
+  });
+
   test('danh sách thư mục: ánh xạ entry, ẩn file ẩn, cha của thư mục', () async {
     final repo = _FakeRepo()
       ..entries = [

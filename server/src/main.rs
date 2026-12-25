@@ -10,6 +10,7 @@ mod claude;
 mod claude_auth;
 mod codex;
 mod codex_auth;
+mod context_usage;
 mod conversation_sync;
 mod delegation;
 mod desktop;
@@ -35,6 +36,7 @@ mod ssh;
 mod telegram;
 mod tool_brief;
 mod trash;
+mod update;
 mod verify_job;
 mod web;
 mod zalobot;
@@ -66,6 +68,17 @@ fn main() {
     // và không ghi gì ra stdout ngoài khung JSON-RPC.
     if std::env::args().nth(1).as_deref() == Some("mcp") {
         mcp::run_stdio();
+        return;
+    }
+    if matches!(
+        std::env::args().nth(1).as_deref(),
+        Some("release-keygen" | "release-sign" | "release-verify")
+    ) {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if let Err(error) = update::sign::run_cli(&args) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
         return;
     }
     if matches!(
@@ -155,6 +168,9 @@ async fn serve() {
         .max_payload(MAX_REQUEST_BODY_BYTES as u64)
         .build_layer();
     let app_state = AppState::new(io.clone());
+    // Khởi tạo trạng thái cập nhật OTA từ DB, dò thành phần đã cài và đối soát result-file (nếu vừa restart)
+    let update_init_state = app_state.clone();
+    let _ = tokio::task::spawn_blocking(move || update::init_on_startup(update_init_state)).await;
     // Chuỗi conversation (bàn giao cũ): dựng từ local_handoffs nếu chưa có bảng conversation_threads
     chat::thread::backfill();
     if isolated {
@@ -402,6 +418,7 @@ async fn serve() {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .unwrap_or_else(|error| panic!("Không thể mở cổng {addr}: {error}"));
+    update::spawn_background_tasks(app_state.clone());
     delegation::wake::spawn_loop(app_state);
     tokio::task::spawn_blocking(delegation::wake::kick_pending);
     // Đồng bộ danh sách lệnh slash của Telegram Bot ở nền sau khi máy chủ sẵn sàng
@@ -417,6 +434,7 @@ async fn serve() {
     tokio::select! {
         res = server => res.unwrap(),
         _ = shutdown_signal() => {
+            update::on_server_shutdown();
             tracing::info!("🛑 Nhận tín hiệu dừng, máy chủ đang thoát");
         }
     }

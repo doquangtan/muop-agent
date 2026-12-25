@@ -2,8 +2,14 @@
 # Flutter 3.50.1 (~/flutter, checkout tag 3.50.1); không có thì dùng flutter trong PATH
 FLUTTER ?= $(shell if [ -x $(HOME)/flutter/bin/flutter ]; then echo $(HOME)/flutter/bin/flutter; elif command -v flutter >/dev/null 2>&1; then command -v flutter; else echo flutter; fi)
 CARGO ?= $(HOME)/.cargo/bin/cargo
+APP_VERSION := $(shell sed -n 's/^version: *\([0-9][0-9.]*\(+[0-9]*\)\?\).*/\1/p' pubspec.yaml | head -n1 | tr '+' '-')
+MUOP_APP_VERSION ?= $(APP_VERSION)
+export MUOP_APP_VERSION
+# URL cập nhật cố định theo bản build (app không sửa được). Chỉ đổi khi đặt MUOP_UPDATE_URL.
+MUOP_UPDATE_URL ?= https://agents.muop.vn
+export MUOP_UPDATE_URL
 
-.PHONY: mac-import-signing install-desktop-entry run server build-server build-server-mac build build-linux build-apk build-all analyze restart-linux clean start-daemon stop-daemon restart-daemon status-daemon deb deb-server appimage build-web test-pm build-pm-test-server test-pm-isolated install-gnome-extension
+.PHONY: mac-import-signing install-desktop-entry run server build-server build-server-mac build build-linux build-apk build-all analyze restart-linux clean start-daemon stop-daemon restart-daemon status-daemon deb deb-server appimage build-web publish-web release-sign-check test-pm build-pm-test-server test-pm-isolated install-gnome-extension
 
 ## Chạy ứng dụng giao diện Flutter trên Linux Desktop
 run:
@@ -11,7 +17,7 @@ run:
 
 ## Build và khởi chạy Rust Backend Server (Axum + Socket.IO) trên cổng 8787
 server:
-	cd server && $(CARGO) run --release
+	cd server && MUOP_APP_VERSION=$(MUOP_APP_VERSION) MUOP_UPDATE_URL=$(MUOP_UPDATE_URL) $(CARGO) run --release
 
 ## Quản lý Daemon Rust Server qua systemd user service
 install-service:
@@ -39,7 +45,7 @@ status-daemon:
 
 ## Build binary release cho Rust Backend Server
 build-server:
-	cd server && $(CARGO) build --release
+	cd server && MUOP_APP_VERSION=$(MUOP_APP_VERSION) MUOP_UPDATE_URL=$(MUOP_UPDATE_URL) $(CARGO) build --release
 
 ## Test Rust của PM mode (trong tiến trình, DB thử riêng của từng test)
 test-pm:
@@ -47,7 +53,7 @@ test-pm:
 
 ## Build server thử (debug) vào server/target-pmtest. KHÔNG động tới server/target/release, KHÔNG restart daemon
 build-pm-test-server:
-	cd server && CARGO_TARGET_DIR=$(CURDIR)/server/target-pmtest $(CARGO) build
+	cd server && MUOP_APP_VERSION=$(MUOP_APP_VERSION) MUOP_UPDATE_URL=$(MUOP_UPDATE_URL) CARGO_TARGET_DIR=$(CURDIR)/server/target-pmtest $(CARGO) build
 
 ## Chạy bộ kịch bản live PM mode trên server cô lập (cổng riêng, HOME/TMPDIR tạm, CLI claude giả)
 test-pm-isolated: build-pm-test-server
@@ -74,7 +80,10 @@ MAC_SSH = ssh -o BatchMode=yes -o ConnectTimeout=8 $(if $(MAC_SSH_KEY),-i $(MAC_
 build-server-mac:
 	@test -n "$(MAC_HOST)" || (echo "Thiếu MAC_HOST, ví dụ: make build-server-mac MAC_HOST=user@192.168.1.10" && exit 1)
 	rsync -az --delete --exclude 'target/' --exclude '__pycache__/' -e "$(MAC_SSH)" server/ $(MAC_HOST):$(MAC_BUILD_DIR)/server/
-	$(MAC_SSH) $(MAC_HOST) 'export PATH="/opt/homebrew/bin:$$PATH"; $(if $(findstring mac-fuse,$(MAC_FEATURES)),mkdir -p $(MAC_PKG_CONFIG_PATH) && printf "Name: fuse\nDescription: alias của FUSE-T\nVersion: 2.9.9\nLibs: -L$(MAC_FUSE_LIBDIR) -lfuse-t\nCflags: -D_FILE_OFFSET_BITS=64\n" > $(MAC_PKG_CONFIG_PATH)/fuse.pc && ,)cd $(MAC_BUILD_DIR)/server && . "$$HOME/.cargo/env" && $(if $(MAC_PKG_CONFIG_PATH),PKG_CONFIG_PATH=$(MAC_PKG_CONFIG_PATH) ,)$(if $(findstring mac-fuse,$(MAC_FEATURES)),RUSTFLAGS="-C link-arg=-L$(MAC_FUSE_LIBDIR) -C link-arg=-Wl$(comma)-rpath$(comma)$(MAC_FUSE_LIBDIR) -C link-arg=-Wl$(comma)-weak-lfuse-t" ,)cargo build --release $(if $(MAC_FEATURES),--features $(MAC_FEATURES),)'
+	# server/src/update nhúng packaging/update/apply-*.sh bằng include_str! (../../../packaging/update): phải có cả thư mục này trên Mac
+	$(MAC_SSH) $(MAC_HOST) 'mkdir -p $(MAC_BUILD_DIR)/packaging/update'
+	rsync -az -e "$(MAC_SSH)" packaging/update/ $(MAC_HOST):$(MAC_BUILD_DIR)/packaging/update/
+	$(MAC_SSH) $(MAC_HOST) 'export PATH="/opt/homebrew/bin:$$PATH"; $(if $(findstring mac-fuse,$(MAC_FEATURES)),mkdir -p $(MAC_PKG_CONFIG_PATH) && printf "Name: fuse\nDescription: alias của FUSE-T\nVersion: 2.9.9\nLibs: -L$(MAC_FUSE_LIBDIR) -lfuse-t\nCflags: -D_FILE_OFFSET_BITS=64\n" > $(MAC_PKG_CONFIG_PATH)/fuse.pc && ,)cd $(MAC_BUILD_DIR)/server && . "$$HOME/.cargo/env" && MUOP_APP_VERSION=$(MUOP_APP_VERSION) MUOP_UPDATE_URL=$(MUOP_UPDATE_URL) $(if $(MAC_PKG_CONFIG_PATH),PKG_CONFIG_PATH=$(MAC_PKG_CONFIG_PATH) ,)$(if $(findstring mac-fuse,$(MAC_FEATURES)),RUSTFLAGS="-C link-arg=-L$(MAC_FUSE_LIBDIR) -C link-arg=-Wl$(comma)-rpath$(comma)$(MAC_FUSE_LIBDIR) -C link-arg=-Wl$(comma)-weak-lfuse-t" ,)cargo build --release $(if $(MAC_FEATURES),--features $(MAC_FEATURES),)'
 	@echo "✅ Binary macOS: $(MAC_HOST):$(MAC_BUILD_DIR)/server/target/release/muop-agent-server"
 
 # Gói cài đặt macOS (.pkg): app Flutter + máy chủ + tray menu bar, ký ad-hoc. Build trên Mac, kết quả kéo về thư mục gốc.
@@ -89,7 +98,6 @@ mac-import-signing:
 	$(MAC_SCP) $(SIGN_CONFIG)/muop-agent-signing.p12 $(SIGN_CONFIG)/p12.pw $(MAC_HOST):/tmp/
 	$(MAC_SSH) $(MAC_HOST) 'sh -s' < packaging/macos/import-signing-identity.sh
 MAC_SCP = scp -o BatchMode=yes -o ConnectTimeout=8 $(if $(MAC_SSH_KEY),-i $(MAC_SSH_KEY) -o IdentitiesOnly=yes)
-APP_VERSION := $(shell sed -n 's/^version: *//p' pubspec.yaml | tr '+' '-')
 build-macos-app: build-server-mac mac-import-signing
 	rsync -az --exclude='.git/' --exclude='build/' --exclude='.dart_tool/' --exclude='server/target/' --exclude='macos/Pods/' --exclude='*.ipa' --exclude='*.pkg' -e "$(MAC_SSH)" ./ $(MAC_HOST):$(MAC_APP_DIR)/
 	$(MAC_SSH) $(MAC_HOST) 'export PATH="/opt/homebrew/bin:$$HOME/flutter/bin:$$PATH"; cd $(MAC_APP_DIR) && flutter pub get && flutter build macos --release && flutter build web --release && APP=build/macos/Build/Products/Release/muop_agent.app && SIGN="-"; if [ -f "$$HOME/muop-install/signing/pw" ] && security unlock-keychain -p "$$(cat $$HOME/muop-install/signing/pw)" "$$HOME/Library/Keychains/muop-signing.keychain-db" 2>/dev/null; then security list-keychains -d user -s "$$HOME/Library/Keychains/muop-signing.keychain-db" "$$HOME/Library/Keychains/login.keychain-db"; SIGN="Muop Agents Local Signing"; fi && codesign --force --deep --sign "$$SIGN" --entitlements macos/Runner/Release.entitlements "$$APP" && echo "signed: $$SIGN" && (cd macos/menubar && swiftc -O -framework AppKit -o "$$HOME/$(MAC_BUILD_DIR)/muop-agent-tray" main.swift) && (cd macos/capture && swiftc -O -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework Accelerate -framework AppKit -o "$$HOME/$(MAC_BUILD_DIR)/muop-agent-capture" main.swift) && MUOP_SIGN_ID="$$SIGN" sh packaging/macos/build-pkg.sh "$$APP" "$$HOME/$(MAC_BUILD_DIR)/server/target/release/muop-agent-server" "$$HOME/$(MAC_BUILD_DIR)/muop-agent-tray" "$(APP_VERSION)" "$(MAC_APP_DIR)/build/macos-pkg/muop-agent-macos-$(APP_VERSION).pkg" "$(MAC_APP_DIR)/build/web" "$$HOME/$(MAC_BUILD_DIR)/muop-agent-capture" && echo "PKG_BUILT_OK"'
@@ -115,11 +123,11 @@ macos-autostart-off:
 
 ## Đóng gói hai gói .deb: muop-agent-server + muop-agent-ui, kèm install-muop-agent.sh (chọn cài) trong build/deb/
 deb:
-	FLUTTER=$(FLUTTER) CARGO=$(CARGO) bash packaging/build-deb.sh
+	MUOP_APP_VERSION=$(MUOP_APP_VERSION) FLUTTER=$(FLUTTER) CARGO=$(CARGO) bash packaging/build-deb.sh
 
 ## Đóng gói CHỈ server thành .deb tĩnh (musl, qua Docker) cho máy không có GUI, ví dụ NAS (build/deb-server/)
 deb-server:
-	bash packaging/build-server-deb.sh
+	MUOP_APP_VERSION=$(MUOP_APP_VERSION) bash packaging/build-server-deb.sh
 
 ## Đóng gói CHỈ ứng dụng Linux (Flutter, không kèm server) thành file .AppImage (build/appimage/)
 appimage:
@@ -133,13 +141,23 @@ build-web:
 	@tmp=$$(mktemp -d) && { [ -d "$(WEB_DIR)/assets/downloads" ] && mkdir -p "$$tmp/assets" && mv "$(WEB_DIR)/assets/downloads" "$$tmp/assets/" || true; [ -f "$(WEB_DIR)/install.sh" ] && mv "$(WEB_DIR)/install.sh" "$$tmp/" || true; } && rm -rf "$(WEB_DIR)" && mkdir -p "$(WEB_DIR)" && cp -r build/web/. "$(WEB_DIR)/" && { [ -d "$$tmp/assets/downloads" ] && mkdir -p "$(WEB_DIR)/assets" && mv "$$tmp/assets/downloads" "$(WEB_DIR)/assets/" || true; [ -f "$$tmp/install.sh" ] && mv "$$tmp/install.sh" "$(WEB_DIR)/" || true; } && rm -rf "$$tmp"
 	@echo "✅ Bản web đã cập nhật: $(WEB_DIR) (mở http://<IP máy chủ>:8788)"
 
-## Đăng install.sh + gói cài (deb, pkg) lên thư mục web để cài bằng curl. Cần make deb trước (và pkg macOS nếu muốn).
-## Ví dụ: make publish-web PUBLIC_URL=http://192.168.31.96:8788 MAC_PKG=muop-agent-macos-1.1.0-12.pkg
+## Đăng install.sh + gói cài (deb, pkg) + manifest OTA đã ký lên thư mục web để cài bằng curl.
+## Cần make deb trước (và pkg macOS nếu muốn), cùng biến MUOP_UPDATE_KEY trỏ tới khóa riêng Ed25519.
+## Ví dụ: make publish-web PUBLIC_URL=http://192.168.31.96:8788 MUOP_UPDATE_KEY=/duong/dan/muop-update-ed25519.key MAC_PKG=muop-agent-macos-1.1.0-12.pkg
 PUBLIC_URL ?=
 MAC_PKG ?=
+MUOP_UPDATE_KEY ?=
+MUOP_SERVER_BIN ?= $(CURDIR)/server/target/release/muop-agent-server
 publish-web:
-	@test -n "$(PUBLIC_URL)" || (echo "Thiếu PUBLIC_URL, ví dụ: make publish-web PUBLIC_URL=http://192.168.31.96:8788" && exit 1)
-	sh packaging/publish-web.sh "$(PUBLIC_URL)" "$(WEB_DIR)" "$(APP_VERSION)" "$(MAC_PKG)"
+	@test -n "$(PUBLIC_URL)" || (echo "Thiếu PUBLIC_URL, ví dụ: make publish-web PUBLIC_URL=http://192.168.31.96:8788 MUOP_UPDATE_KEY=/duong/dan/muop-update-ed25519.key" && exit 1)
+	@test -n "$(MUOP_UPDATE_KEY)" || (echo "Thiếu MUOP_UPDATE_KEY, ví dụ: make publish-web PUBLIC_URL=$(PUBLIC_URL) MUOP_UPDATE_KEY=/duong/dan/muop-update-ed25519.key" && exit 1)
+	MUOP_UPDATE_KEY="$(MUOP_UPDATE_KEY)" MUOP_SERVER_BIN="$(MUOP_SERVER_BIN)" $(if $(MANDATORY),MANDATORY="$(MANDATORY)" ,)$(if $(MIN_SUPPORTED_VERSION),MIN_SUPPORTED_VERSION="$(MIN_SUPPORTED_VERSION)" ,)sh packaging/publish-web.sh "$(PUBLIC_URL)" "$(WEB_DIR)" "$(APP_VERSION)" "$(MAC_PKG)"
+
+## Kiểm tra chữ ký manifest OTA đã đăng trong $(WEB_DIR)/assets/downloads/ bằng khóa công khai nhúng sẵn.
+release-sign-check:
+	@test -x "$(MUOP_SERVER_BIN)" || (echo "Không tìm thấy binary $(MUOP_SERVER_BIN). Chạy 'make build-server' hoặc đặt MUOP_SERVER_BIN=..." && exit 1)
+	@test -f "$(WEB_DIR)/assets/downloads/latest.json" -a -f "$(WEB_DIR)/assets/downloads/latest.json.sig" || (echo "Thiếu latest.json hoặc latest.json.sig trong $(WEB_DIR)/assets/downloads/" && exit 1)
+	"$(MUOP_SERVER_BIN)" release-verify --pub builtin --manifest "$(WEB_DIR)/assets/downloads/latest.json" --sig "$(WEB_DIR)/assets/downloads/latest.json.sig"
 
 ## Cài desktop entry + icon cho người dùng hiện tại để dock hiện đúng tên "Mướp Agents" và icon
 install-desktop-entry:

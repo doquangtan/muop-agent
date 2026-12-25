@@ -122,6 +122,29 @@ pub fn set_claude_full_access(full: bool) -> bool {
     crate::infra::store::set_app_setting(CLAUDE_PERMISSION_KEY, mode)
 }
 
+/// System prompt thêm vào mọi lượt Claude: đường dẫn project và cách theo dõi tác vụ nhiều bước.
+fn claude_cwd_prompt(cwd: &str) -> String {
+    format!(
+        "Thư mục project đang làm việc là: {cwd}. Mọi thao tác đọc/ghi file và lệnh shell phải thực hiện trong thư mục này. Khi người dùng hỏi về thư mục hiện tại, hãy trả lời theo đường dẫn trên.\n\nKhi thực hiện tác vụ có từ 3 bước trở lên hoặc nhiều công đoạn, hãy chủ động dùng tool `TaskCreate` (tham số `subject`, `description`) để tạo từng bước và tool `TaskUpdate` (tham số `taskId`, `status`: `in_progress`, `completed`) để cập nhật trạng thái theo tiến trình thực tế, giúp người dùng theo dõi. Nếu chưa thấy schema của hai tool này thì gọi `ToolSearch` với query `select:TaskCreate,TaskUpdate` trước."
+    )
+}
+
+/// Tham số để nạp lại một conversation Claude chỉ nhằm truy vấn điều khiển (ví dụ `get_context_usage`),
+/// giống một lượt thật: cùng model, system prompt, thư mục làm việc. Không gửi lượt nào.
+pub(crate) fn claude_context_args(model: &str, conv_id: &str, cwd: &str) -> Vec<String> {
+    let (base_model, _) = crate::claude::code::split_effort(model);
+    vec![
+        "--model".to_string(),
+        base_model,
+        "--append-system-prompt".to_string(),
+        claude_cwd_prompt(cwd),
+        "--resume".to_string(),
+        conv_id.to_string(),
+        "--add-dir".to_string(),
+        cwd.to_string(),
+    ]
+}
+
 /// Tham số `claude`. Nội dung lượt (chữ + ảnh) luôn được gửi qua stdin dạng stream-json, nên không có
 /// prompt trong argv. `--permission-prompt-tool stdio` để CLI hỏi người dùng qua control protocol
 /// (tool `AskUserQuestion`): tiến trình chờ đáp án trên stdin trong cùng lượt.
@@ -134,9 +157,7 @@ pub(super) fn claude_args(
 ) -> Vec<String> {
     // Claude Code không tự nhận thư mục làm việc từ tiến trình cha một cách đáng tin cậy,
     // nên đưa đường dẫn project vào system prompt và cấp quyền truy cập thư mục đó tường minh.
-    let cwd_prompt = format!(
-        "Thư mục project đang làm việc là: {cwd}. Mọi thao tác đọc/ghi file và lệnh shell phải thực hiện trong thư mục này. Khi người dùng hỏi về thư mục hiện tại, hãy trả lời theo đường dẫn trên.\n\nKhi thực hiện tác vụ có từ 3 bước trở lên hoặc nhiều công đoạn, hãy chủ động dùng tool `TaskCreate` (tham số `subject`, `description`) để tạo từng bước và tool `TaskUpdate` (tham số `taskId`, `status`: `in_progress`, `completed`) để cập nhật trạng thái theo tiến trình thực tế, giúp người dùng theo dõi. Nếu chưa thấy schema của hai tool này thì gọi `ToolSearch` với query `select:TaskCreate,TaskUpdate` trước."
-    );
+    let cwd_prompt = claude_cwd_prompt(cwd);
     // Mức suy nghĩ nằm ở hậu tố của id model (ví dụ `...-high`): tách ra và truyền bằng --effort
     let (base_model, effort) = crate::claude::code::split_effort(model);
     let mut args: Vec<String> = vec!["--input-format".to_string(), "stream-json".to_string()];

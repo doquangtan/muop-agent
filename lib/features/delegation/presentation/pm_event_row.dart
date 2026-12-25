@@ -50,8 +50,29 @@ import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
       icon: Icons.switch_account_rounded,
       color: scheme.primary,
     ),
+    'plan_revision_requested' => (
+      icon: Icons.rate_review_outlined,
+      color: status.warning,
+    ),
+    'plan_revised' => (icon: Icons.edit_note_rounded, color: scheme.primary),
     _ => (icon: Icons.bolt_rounded, color: scheme.onSurfaceVariant),
   };
+}
+
+/// Nhãn dòng sự kiện. Hai sự kiện sửa kế hoạch nói rõ ai làm gì; còn lại dùng nhãn chung.
+String pmEventRowLabel(PmEvent event) {
+  switch (event.kind) {
+    case 'plan_revision_requested':
+      return 'Bạn đã gửi ghi chú sửa kế hoạch';
+    case 'plan_revised':
+      final raw = event.payload['revision'];
+      final n = raw is num ? raw.toInt() : int.tryParse('${raw ?? ''}') ?? 0;
+      return n > 0
+          ? 'Điều phối viên đã sửa kế hoạch (lần $n)'
+          : 'Điều phối viên đã sửa kế hoạch';
+    default:
+      return event.displayLabel;
+  }
 }
 
 String _formatEventTime(String raw, DateTime? fallback) {
@@ -222,6 +243,16 @@ class _SinglePmEventTile extends StatefulWidget {
 
 class _SinglePmEventTileState extends State<_SinglePmEventTile> {
   late bool _expanded = widget.initiallyExpanded;
+  bool _recommendationsExpanded = false;
+
+  @override
+  void didUpdateWidget(covariant _SinglePmEventTile oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.event.seq != widget.event.seq ||
+        oldWidget.event.planId != widget.event.planId) {
+      _recommendationsExpanded = false;
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -233,12 +264,22 @@ class _SinglePmEventTileState extends State<_SinglePmEventTile> {
       event.createdAt,
       widget.fallbackTimestamp,
     );
-    final details = _buildDetailChildren(context, event);
-    final hasDetails = details.isNotEmpty;
     final reduceMotion = reduceMotionOf(context);
-    final animDuration = reduceMotion
-        ? Duration.zero
-        : const Duration(milliseconds: 200);
+    const animDuration = Duration(milliseconds: 200);
+    final details = _buildDetailChildren(context, event, reduceMotion);
+    final hasDetails = details.isNotEmpty;
+    final detailContent = hasDetails && _expanded
+        ? Container(
+            key: ValueKey('pm-event-detail-${event.seq}'),
+            width: double.infinity,
+            padding: const EdgeInsets.fromLTRB(34, 0, 10, 9),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: details,
+            ),
+          )
+        : const SizedBox.shrink();
     final rowKey = ValueKey('pm-event-row-${event.seq}-${event.kind}');
 
     return Container(
@@ -269,7 +310,7 @@ class _SinglePmEventTileState extends State<_SinglePmEventTile> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      event.displayLabel,
+                      pmEventRowLabel(event),
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       style: textTheme.bodySmall?.copyWith(
@@ -310,29 +351,28 @@ class _SinglePmEventTileState extends State<_SinglePmEventTile> {
               ),
             ),
           ),
-          AnimatedSize(
-            duration: animDuration,
-            curve: Curves.easeOutCubic,
-            alignment: Alignment.topCenter,
-            child: hasDetails && _expanded
-                ? Container(
-                    key: ValueKey('pm-event-detail-${event.seq}'),
-                    width: double.infinity,
-                    padding: const EdgeInsets.fromLTRB(34, 0, 10, 9),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: details,
-                    ),
-                  )
-                : const SizedBox.shrink(),
-          ),
+          // Giảm chuyển động: đổi ngay, không dùng AnimatedSize với Duration.zero
+          // (Flutter báo lỗi RenderAnimatedSize tự làm bẩn layout).
+          if (reduceMotion)
+            detailContent
+          else
+            AnimatedSize(
+              duration: animDuration,
+              curve: Curves.easeOutCubic,
+              alignment: Alignment.topCenter,
+              child: detailContent,
+            ),
         ],
       ),
     );
   }
 
-  List<Widget> _buildDetailChildren(BuildContext context, PmEvent event) {
+  List<Widget> _buildDetailChildren(
+    BuildContext context,
+    PmEvent event,
+    bool reduceMotion,
+  ) {
+    const animDuration = Duration(milliseconds: 200);
     final scheme = context.scheme;
     final textTheme = Theme.of(context).textTheme;
     final out = <Widget>[];
@@ -396,6 +436,140 @@ class _SinglePmEventTileState extends State<_SinglePmEventTile> {
           color: scheme.error,
         );
         addLine('Chi tiết lỗi', p.error, color: scheme.error);
+        if (p.quotaHint.isNotEmpty) {
+          out.add(
+            Padding(
+              key: ValueKey('pm-event-quota-hint-${event.seq}'),
+              padding: const EdgeInsets.only(top: 3),
+              child: Text(
+                p.quotaHint,
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+                style: textTheme.bodySmall?.copyWith(
+                  color: context.status.warning,
+                ),
+              ),
+            ),
+          );
+        }
+        if (p.recommendations.isNotEmpty) {
+          final totalRecs = p.recommendations.length;
+          final hasMoreRecs = totalRecs > 3;
+          final visibleRecs = _recommendationsExpanded || !hasMoreRecs
+              ? p.recommendations
+              : p.recommendations.take(3).toList(growable: false);
+          final recList = Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final rec in visibleRecs)
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '• ',
+                        style: textTheme.bodySmall?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                      Expanded(
+                        child: Text(
+                          rec,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: textTheme.bodySmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          );
+          out.add(
+            Padding(
+              key: ValueKey('pm-event-recommendations-${event.seq}'),
+              padding: const EdgeInsets.only(top: 4),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    'Khuyến nghị:',
+                    style: textTheme.bodySmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: scheme.onSurface,
+                    ),
+                  ),
+                  // Giảm chuyển động: đổi ngay, không dùng AnimatedSize với Duration.zero
+                  // (Flutter báo lỗi RenderAnimatedSize tự làm bẩn layout).
+                  if (reduceMotion)
+                    recList
+                  else
+                    AnimatedSize(
+                      duration: animDuration,
+                      curve: Curves.easeOutCubic,
+                      alignment: Alignment.topCenter,
+                      child: recList,
+                    ),
+                  if (hasMoreRecs)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 2),
+                      child: TextButton(
+                        key: ValueKey(
+                          'pm-event-recommendations-toggle-${event.seq}',
+                        ),
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 4,
+                            vertical: 2,
+                          ),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          foregroundColor: scheme.primary,
+                        ),
+                        onPressed: () => setState(
+                          () => _recommendationsExpanded =
+                              !_recommendationsExpanded,
+                        ),
+                        child: Text(
+                          _recommendationsExpanded
+                              ? 'Thu gọn'
+                              : 'Xem thêm ${totalRecs - 3} khuyến nghị',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: textTheme.labelSmall?.copyWith(
+                            color: scheme.primary,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          );
+        }
+        if (p.fixHint.isNotEmpty) {
+          out.add(
+            Padding(
+              key: ValueKey('pm-event-fix-hint-${event.seq}'),
+              padding: const EdgeInsets.only(top: 3),
+              child: Text(
+                p.fixHint,
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+                style: textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+          );
+        }
         if (p.maxTaskRetries > 0 || p.retriesUsed > 0) {
           addLine('Số lần thử lại', '${p.retriesUsed}/${p.maxTaskRetries}');
         }
