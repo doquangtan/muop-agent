@@ -1,10 +1,12 @@
 //! Phân rã cửa sổ ngữ cảnh của conversation: tổng token, giới hạn và từng thành phần (giống `/context`).
 //!
 //! - **Claude** (`claude-cli`): số liệu thật từ CLI (`get_context_usage`), xem `claude::code::context`.
-//! - **agy / Codex**: không có API phân rã, nên chỉ có TỔNG token (đo thật từ provider) và phần tin nhắn
-//!   gần đây được ước tính theo độ dài chữ. Kết quả luôn có `estimated: true` để giao diện ghi rõ.
+//! - **agy**: số liệu thật từ `tokenBreakdown` + `promptSections` của hub agy kết hợp `transcript.jsonl`
+//!   (`agy.rs`); dự phòng ước tính theo file khi hub không chạy.
+//! - **Codex**: ước tính theo file và từng thành phần từ file rollout JSONL đầy đủ (`codex.rs`), khớp về
+//!   đúng tổng token thật của Codex (`context_tokens`).
 //!
-//! Việc gọi CLI mất ~2 giây nên kết quả được nhớ ngắn hạn theo (conversation, thời điểm đổi, model).
+//! Việc gọi CLI/hub có thể mất 1–2 giây nên kết quả được nhớ ngắn hạn theo (conversation, thời điểm đổi, model).
 
 use crate::models::ConversationSession;
 use serde::Serialize;
@@ -13,6 +15,8 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+mod agy;
+mod codex;
 mod estimate;
 mod sources;
 
@@ -99,7 +103,7 @@ pub struct ContextBreakdown {
     pub categories: Vec<ContextCategory>,
     pub messages: Option<ContextMessages>,
     pub sections: Vec<ContextSection>,
-    /// Nguồn token theo file/thành phần (chỉ Claude; rỗng với agy/Codex)
+    /// Nguồn token theo file/thành phần (Claude, agy và Codex)
     pub sources: Vec<ContextSource>,
     /// Gợi ý tối ưu tiếng Việt (tối đa 5)
     pub hints: Vec<ContextHint>,
@@ -177,7 +181,8 @@ pub fn compute(
     }
     let mut out = match session.source.as_str() {
         "claude-cli" => claude_breakdown(&session),
-        _ => estimate::from_session(&session, &crate::infra::store::context_limits()),
+        "codex" => codex::breakdown(&session, &crate::infra::store::context_limits()),
+        _ => agy::breakdown(&session, &crate::infra::store::context_limits()),
     };
     // Trả về id người dùng đang mở (root của chuỗi), không phải id thành viên
     out.conversation_id = id.to_string();
@@ -445,6 +450,42 @@ fn parse_messages(m: &Value) -> ContextMessages {
         other_tokens: u(m, "unattributedTokens") + u(m, "redirectedContextTokens"),
         tools,
         attachments,
+    }
+}
+
+#[cfg(test)]
+pub(super) fn blank_session(id: &str, source: &str) -> ConversationSession {
+    ConversationSession {
+        id: id.to_string(),
+        title: String::new(),
+        created_at: String::new(),
+        updated_at: String::new(),
+        status: String::new(),
+        current_phase: String::new(),
+        steps: Vec::new(),
+        subagent_lanes: Vec::new(),
+        lanes_loaded: false,
+        files_touched: Vec::new(),
+        commands_run: Vec::new(),
+        total_input_tokens: 0,
+        total_output_tokens: 0,
+        total_cache_tokens: 0,
+        project_name: String::new(),
+        project_path: String::new(),
+        is_simulated: false,
+        pending_plans: Vec::new(),
+        git_sync_status: None,
+        is_interrupted: false,
+        interrupted_reason: None,
+        custom_agents: Vec::new(),
+        available_agents: Vec::new(),
+        has_parallel_flow: false,
+        source: source.to_string(),
+        context_tokens: 0,
+        context_model: String::new(),
+        selected_model: String::new(),
+        pinned: false,
+        merged_members: Vec::new(),
     }
 }
 

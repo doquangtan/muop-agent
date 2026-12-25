@@ -169,7 +169,7 @@ pub(super) fn parse_single_agent_step(
 }
 
 /// Đường dẫn transcript của một conversation agy
-pub(super) fn transcript_path(id: &str) -> PathBuf {
+pub(crate) fn transcript_path(id: &str) -> PathBuf {
     brain_root()
         .join(id)
         .join(".system_generated/logs/transcript.jsonl")

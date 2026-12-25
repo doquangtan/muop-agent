@@ -1,7 +1,8 @@
 /// Phân rã cửa sổ ngữ cảnh của một conversation (giống lệnh `/context`).
 ///
-/// Dữ liệu do máy chủ tính (`GET /api/session/context`). Claude trả số đếm thật của CLI; agy và Codex
-/// chỉ có tổng token là số đo thật, các thành phần còn lại là ước tính ([ContextUsage.estimated]).
+/// Dữ liệu do máy chủ tính (`GET /api/session/context`). Claude trả số đếm thật của CLI; agy lấy
+/// `tokenBreakdown` + `promptSections` của hub (dự phòng ước tính theo file trên đĩa khi hub không
+/// khả dụng); Codex ước tính theo file và thành phần từ file rollout đầy đủ khớp về tổng token thật.
 library;
 
 int _int(Object? v) => v is num ? v.toInt() : 0;
@@ -195,7 +196,7 @@ class ContextSource {
 
   final String id;
 
-  /// `instructions` | `memory` | `skill` | `mcp` | `system` | `attachment` | `message`
+  /// `instructions` | `memory` | `skill` | `mcp` | `system` | `attachment` | `message` | `file`
   final String group;
   final String label;
   final String path;
@@ -363,6 +364,7 @@ String groupLabel(String group) => switch (group) {
   'system' => 'Hệ thống',
   'attachment' => 'Đính kèm',
   'message' => 'Tin nhắn',
+  'file' => 'Tệp đã đọc',
   _ => group,
 };
 

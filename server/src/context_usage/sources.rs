@@ -1,10 +1,10 @@
-//! Nguồn token theo file/thành phần của cửa sổ ngữ cảnh (chỉ Claude): mỗi file hướng dẫn, file bộ nhớ,
-//! skill, tool MCP... chiếm bao nhiêu token, kèm gợi ý tối ưu.
+//! Nguồn token theo file/thành phần của cửa sổ ngữ cảnh: mỗi file hướng dẫn, file bộ nhớ,
+//! skill, tool MCP, tệp đã đọc... chiếm bao nhiêu token, kèm gợi ý tối ưu.
 //!
-//! - Thành phần lấy từ phân rã của CLI (`sections`, `categories`, `messages`) có token thật.
-//! - Attachment `instructions` (nội dung AGENTS.md, CLAUDE.md...) CLI chỉ báo một số gộp. Server đọc phần
-//!   đầu transcript để lấy độ dài từng file rồi chia token theo tỉ lệ ký tự (`estimated: true`).
-//!   Chỉ giữ độ dài, không giữ hay trả nội dung file.
+//! - Claude: thành phần lấy từ phân rã của CLI (`sections`, `categories`, `messages`) có token thật;
+//!   attachment `instructions` đọc phần đầu transcript để chia theo tỉ lệ ký tự.
+//! - agy và Codex: dùng chung kiểu `ContextSource`/`ContextHint`, hàm chia tỉ lệ `allocate` và
+//!   sinh gợi ý `build_file_hints` ở đây.
 
 use super::{file_name, ContextBreakdown};
 use serde::Serialize;
@@ -35,6 +35,7 @@ pub const GROUP_MCP: &str = "mcp";
 pub const GROUP_SYSTEM: &str = "system";
 pub const GROUP_ATTACHMENT: &str = "attachment";
 pub const GROUP_MESSAGE: &str = "message";
+pub const GROUP_FILE: &str = "file";
 
 const RENDERED_ID: &str = "instructions_rendered";
 
@@ -221,7 +222,7 @@ fn rendered_len(v: Option<&Value>) -> Option<u64> {
 // Ghép nguồn
 // ---------------------------------------------------------------------------
 
-fn percent_of(tokens: u64, total: u64) -> f64 {
+pub(super) fn percent_of(tokens: u64, total: u64) -> f64 {
     if total == 0 {
         0.0
     } else {
@@ -230,7 +231,7 @@ fn percent_of(tokens: u64, total: u64) -> f64 {
 }
 
 /// Chia `total` theo tỉ lệ `weights` sao cho tổng đúng bằng `total` (phần dư chia theo phần thập phân lớn nhất).
-fn allocate(total: u64, weights: &[u64]) -> Vec<u64> {
+pub(super) fn allocate(total: u64, weights: &[u64]) -> Vec<u64> {
     let sum: u128 = weights.iter().map(|w| *w as u128).sum();
     if sum == 0 {
         return vec![0; weights.len()];
@@ -264,15 +265,37 @@ fn attachment_label(name: &str) -> String {
     .to_string()
 }
 
-struct Builder {
+pub(super) struct SourceBuilder {
     total: u64,
     items: Vec<ContextSource>,
     seen: HashSet<String>,
 }
 
-impl Builder {
+impl SourceBuilder {
+    pub(super) fn new(total: u64) -> Self {
+        Self {
+            total,
+            items: Vec::new(),
+            seen: HashSet::new(),
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub(super) fn id_at(&self, index: usize) -> Option<&str> {
+        self.items.get(index).map(|i| i.id.as_str())
+    }
+
+    pub(super) fn finish(mut self) -> Vec<ContextSource> {
+        self.items
+            .sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| a.id.cmp(&b.id)));
+        self.items
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn add(
+    pub(super) fn add(
         &mut self,
         id: String,
         group: &str,
@@ -317,11 +340,7 @@ pub fn build_sources(
     b: &ContextBreakdown,
     instr: Option<&InstructionFiles>,
 ) -> (Vec<ContextSource>, Vec<ContextHint>) {
-    let mut bld = Builder {
-        total: b.total_tokens,
-        items: Vec::new(),
-        seen: HashSet::new(),
-    };
+    let mut bld = SourceBuilder::new(b.total_tokens);
 
     // 1. Thành phần có token thật từ CLI
     for c in &b.categories {
@@ -466,7 +485,7 @@ pub fn build_sources(
         let mut best = 0u64;
         for (f, tokens) in i.files.iter().zip(shares) {
             let label = file_name(&f.path);
-            let before = bld.items.len();
+            let before = bld.len();
             bld.add(
                 format!("instruction:{}", f.path),
                 GROUP_INSTRUCTIONS,
@@ -479,9 +498,11 @@ pub fn build_sources(
                 "Ước tính theo tỉ lệ số ký tự trong attachment hướng dẫn project.",
             );
             instr_total_tokens += tokens;
-            if bld.items.len() > before && tokens >= best {
+            if bld.len() > before && tokens >= best {
                 best = tokens;
-                largest = Some((bld.items[before].id.clone(), label));
+                if let Some(id) = bld.id_at(before) {
+                    largest = Some((id.to_string(), label));
+                }
             }
         }
     }
@@ -545,8 +566,7 @@ pub fn build_sources(
         }
     }
 
-    let mut sources = bld.items;
-    sources.sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| a.id.cmp(&b.id)));
+    let sources = bld.finish();
 
     let hints = build_hints(
         &sources,
@@ -556,6 +576,11 @@ pub fn build_sources(
         rendered_matches,
     );
     (sources, hints)
+}
+
+/// Sinh gợi ý tối ưu tiếng Việt cho các file hướng dẫn / bộ nhớ (dùng chung cho agy và Codex).
+pub(super) fn build_file_hints(sources: &[ContextSource], total: u64) -> Vec<ContextHint> {
+    build_hints(sources, total, None, 0, false)
 }
 
 fn format_k(tokens: u64) -> String {

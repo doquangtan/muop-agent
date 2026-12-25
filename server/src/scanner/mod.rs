@@ -51,6 +51,7 @@ mod summary;
 mod system;
 mod text;
 mod transcript;
+pub(crate) use transcript::transcript_path as agy_transcript_path;
 mod transcript_index;
 pub(crate) use transcript_index::agy_sync_range;
 mod types;

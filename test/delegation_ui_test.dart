@@ -285,4 +285,135 @@ void main() {
     expect(repo.savedSettings!.models[1].complexities, ['large']);
     expect(tester.takeException(), isNull);
   });
+
+  for (final size in const [Size(360, 640), Size(320, 568)]) {
+    testWidgets(
+      'mobile ${size.width.toInt()}x${size.height.toInt()}: tên model đầy đủ, 3 chip Wave cùng hàng và không tràn',
+      (tester) async {
+        tester.view.physicalSize = size;
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final repo = _FakeDelegationRepo(
+          available: const [
+            'agy:gemini-4-neon-medium',
+            'agy:gemini-4-neon-high',
+            'claude-cli:claude-sonnet-5-5-medium',
+            'claude-cli:claude-sonnet-5-5-high',
+            'codex:gpt-6.2-sol-high',
+          ],
+          settings: const DelegationSettings(
+            enabled: true,
+            maxDepth: 2,
+            maxSubagents: 10,
+            models: [
+              DelegationModelRule(
+                model: 'agy:gemini-4-neon-high',
+                roleHint: 'coder, frontend',
+                maxConcurrent: 2,
+                complexities: ['medium'],
+              ),
+              DelegationModelRule(
+                model: 'claude-cli:claude-sonnet-5-5-high',
+                roleHint: 'coder',
+                maxConcurrent: 2,
+                complexities: ['small', 'medium'],
+              ),
+            ],
+          ),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildAppTheme(
+              seedColor: const Color(0xFF4C8DFF),
+              brightness: Brightness.dark,
+            ),
+            home: Scaffold(
+              body: DelegationSettingsSection(
+                serverAddress: 'localhost:8787',
+                repository: repo,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+
+        // Nút Lưu cấu hình ghim sẵn ở đáy, bấm được ngay không cần cuộn
+        expect(find.byKey(const Key('delegation-save-button')), findsOneWidget);
+
+        // Cuộn xuống thẻ model #1 và kiểm tra không bị bóp hẹp
+        final rule1 = find.byKey(
+          const ValueKey('delegation-rule-agy:gemini-4-neon-high'),
+        );
+        await tester.scrollUntilVisible(
+          rule1,
+          250,
+          scrollable: find.byType(Scrollable).first,
+        );
+        await tester.pumpAndSettle();
+
+        final claudeRule = find.byKey(
+          const ValueKey('delegation-rule-claude-cli:claude-sonnet-5-5-high'),
+        );
+        await tester.scrollUntilVisible(
+          claudeRule,
+          250,
+          scrollable: find.byType(Scrollable).first,
+        );
+        await tester.pumpAndSettle();
+
+        final claudeName = find.text('Claude Sonnet 5.5');
+        expect(claudeName, findsOneWidget);
+        // Tên model phải có độ rộng đủ đọc (trước đây bị ép còn < 40px)
+        expect(tester.getSize(claudeName).width, greaterThan(120));
+
+        // 3 chip Wave (Dễ, Vừa, Khó) nằm trên cùng một hàng ngang
+        final wSmall = find.byKey(
+          const ValueKey(
+            'delegation-wave-claude-cli:claude-sonnet-5-5-high-small',
+          ),
+        );
+        final wMedium = find.byKey(
+          const ValueKey(
+            'delegation-wave-claude-cli:claude-sonnet-5-5-high-medium',
+          ),
+        );
+        final wLarge = find.byKey(
+          const ValueKey(
+            'delegation-wave-claude-cli:claude-sonnet-5-5-high-large',
+          ),
+        );
+        expect(wSmall, findsOneWidget);
+        expect(wMedium, findsOneWidget);
+        expect(wLarge, findsOneWidget);
+        final ySmall = tester.getTopLeft(wSmall).dy;
+        expect((tester.getTopLeft(wMedium).dy - ySmall).abs(), lessThan(2));
+        expect((tester.getTopLeft(wLarge).dy - ySmall).abs(), lessThan(2));
+
+        // Mở sheet Thêm model trên màn hẹp không tràn
+        final addBtn = find.byKey(const Key('delegation-add-model-button'));
+        await tester.scrollUntilVisible(
+          addBtn,
+          -250,
+          scrollable: find.byType(Scrollable).first,
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(addBtn);
+        await tester.pumpAndSettle();
+        expect(find.text('Thêm model điều phối'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        Navigator.of(tester.element(find.text('Thêm model điều phối'))).pop();
+        await tester.pumpAndSettle();
+
+        // Bấm Lưu cấu hình ghim ở đáy
+        await tester.tap(find.byKey(const Key('delegation-save-button')));
+        await tester.pumpAndSettle();
+        expect(repo.savedSettings, isNotNull);
+        expect(find.text('Đã lưu cấu hình điều phối model.'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
 }

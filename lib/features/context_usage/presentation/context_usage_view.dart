@@ -302,11 +302,18 @@ Color contextCategoryColor(BuildContext context, ContextCategory c, int index) {
     case 'system_tools':
       return s.secondary;
     case 'mcp_instructions':
+    case 'mcp_tools':
       return s.tertiary;
     case 'memory_files':
+    case 'rules':
+    case 'instructions':
       return st.warning;
     case 'skills':
       return st.success;
+    case 'subagents':
+      return s.secondary;
+    case 'plugins':
+      return s.tertiary;
     case 'messages':
     case 'messages_user':
       return s.inversePrimary;
@@ -369,6 +376,7 @@ Color _sourceGroupColor(BuildContext context, String group) {
     'system' => s.primary,
     'attachment' => s.error,
     'message' => s.primary,
+    'file' => s.secondary,
     _ => s.outline,
   };
 }
@@ -727,7 +735,7 @@ class _EstimatedSourcesNotice extends StatelessWidget {
           const SizedBox(width: 8),
           Expanded(
             child: Text(
-              'agy và Codex không cung cấp phân rã theo file; chỉ có tổng token là số đo thật.',
+              'Chưa có dữ liệu phân rã theo file cho phiên này; chỉ có tổng token là số đo thật.',
               style: text.labelSmall?.copyWith(
                 color: scheme.onSurfaceVariant,
                 height: 1.35,

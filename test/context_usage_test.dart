@@ -940,7 +940,7 @@ void main() {
       );
     });
 
-    testWidgets('agy/Codex estimated không sources hiện dòng giải thích', (
+    testWidgets('estimated không có sources hiện dòng giải thích dự phòng', (
       tester,
     ) async {
       final repo = _FakeRepo(
@@ -964,11 +964,83 @@ void main() {
       );
       expect(
         find.text(
-          'agy và Codex không cung cấp phân rã theo file; chỉ có tổng token là số đo thật.',
+          'Chưa có dữ liệu phân rã theo file cho phiên này; chỉ có tổng token là số đo thật.',
         ),
         findsOneWidget,
       );
     });
+
+    testWidgets(
+      'agy và Codex có sources theo file hiện khối nguồn, chip Tệp đã đọc và gợi ý',
+      (tester) async {
+        expect(groupLabel('file'), 'Tệp đã đọc');
+        final codexJson = {
+          ..._json(estimated: true),
+          'provider': 'codex',
+          'model': 'codex:gpt-6',
+          'totalTokens': 20000,
+          'maxTokens': 400000,
+          'percentage': 5.0,
+          'sources': [
+            {
+              'id': 'instruction:/work/demo/AGENTS.md',
+              'group': 'instructions',
+              'label': 'AGENTS.md',
+              'path': '/work/demo/AGENTS.md',
+              'bytes': 40000,
+              'tokens': 10000,
+              'percent': 50.0,
+              'estimated': true,
+              'deferred': false,
+              'note': 'Ước tính (≈ 4 byte/token) từ khối AGENTS.md trong rollout Codex.',
+            },
+            {
+              'id': 'file:/work/demo/src/app.rs',
+              'group': 'file',
+              'label': 'app.rs',
+              'path': '/work/demo/src/app.rs',
+              'bytes': 8000,
+              'tokens': 2000,
+              'percent': 10.0,
+              'estimated': true,
+              'deferred': false,
+              'note': 'Đọc qua công cụ read_file.',
+            },
+          ],
+          'hints': [
+            {
+              'severity': 'warn',
+              'sourceId': 'instruction:/work/demo/AGENTS.md',
+              'title': 'AGENTS.md chiếm 50% cửa sổ ngữ cảnh',
+              'detail': '39 KB ≈ 10K token và được nạp MỖI lượt.',
+            },
+          ],
+        };
+        final repo = _FakeRepo((_, _) async => ContextUsage.fromJson(codexJson));
+        await tester.pumpWidget(
+          _host(
+            ContextUsageView(
+              serverAddress: 'x',
+              conversationId: 'c-codex',
+              repository: repo,
+            ),
+            size: const Size(340, 800),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const Key('context-sources-block')), findsOneWidget);
+        expect(
+          find.byKey(const Key('context-sources-estimated-note')),
+          findsNothing,
+        );
+        expect(find.byKey(const Key('context-hints')), findsOneWidget);
+        expect(find.text('Tệp đã đọc'), findsOneWidget);
+        expect(find.text('app.rs'), findsOneWidget);
+        expect(find.text('AGENTS.md chiếm 50% cửa sổ ngữ cảnh'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
 
     testWidgets('payload cũ không sources thì ẩn khối nguồn, không báo lỗi', (
       tester,

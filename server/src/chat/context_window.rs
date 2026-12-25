@@ -227,20 +227,20 @@ fn rpc_clear_failure(conversation_id: &str) {
 // RPC tới hub agy
 // ---------------------------------------------------------------------------
 
-/// Lượt gọi model gần nhất của một conversation. `Ok(None)` nghĩa là conversation chưa có lượt nào.
-fn fetch_latest_generation(
-    conversation_id: &str,
-    label_to_id: &HashMap<String, String>,
-) -> Result<Option<AgyContextUsage>, ()> {
-    let client = crate::agy_account::hub_client().ok_or(())?;
+/// `chatModel` của lượt gọi model gần nhất từ hub agy (`GetCascadeTrajectoryGeneratorMetadata`).
+/// `Ok(None)` nghĩa là conversation chưa có lượt nào.
+pub fn fetch_latest_chat_model(conversation_id: &str) -> Result<Option<Value>, String> {
+    if !is_valid_conversation_id(conversation_id) {
+        return Err("Mã conversation không hợp lệ".to_string());
+    }
+    let client = crate::agy_account::hub_client()
+        .ok_or_else(|| "Hub agy chưa chạy hoặc chưa kết nối được".to_string())?;
     let body = json!({ "cascadeId": conversation_id });
-    let response = client
-        .call(RPC_METHOD, &body, RPC_TIMEOUT)
-        .map_err(|e| eprintln!("[agy context] {e}"))?;
+    let response = client.call(RPC_METHOD, &body, RPC_TIMEOUT)?;
     let generations = response
         .get("generatorMetadata")
         .and_then(Value::as_array)
-        .ok_or(())?;
+        .ok_or_else(|| "Phản hồi hub agy không có generatorMetadata".to_string())?;
 
     // Lấy lượt có chỉ số bước lớn nhất
     let latest = generations
@@ -259,8 +259,27 @@ fn fetch_latest_generation(
     let Some(g) = latest else {
         return Ok(None);
     };
+    let chat = g
+        .get("chatModel")
+        .cloned()
+        .ok_or_else(|| "Lượt gọi model gần nhất không có chatModel".to_string())?;
+    Ok(Some(chat))
+}
 
-    let chat = g.get("chatModel").ok_or(())?;
+/// Lượt gọi model gần nhất của một conversation. `Ok(None)` nghĩa là conversation chưa có lượt nào.
+fn fetch_latest_generation(
+    conversation_id: &str,
+    label_to_id: &HashMap<String, String>,
+) -> Result<Option<AgyContextUsage>, ()> {
+    let chat = match fetch_latest_chat_model(conversation_id) {
+        Ok(Some(chat)) => chat,
+        Ok(None) => return Ok(None),
+        Err(e) => {
+            eprintln!("[agy context] {e}");
+            return Err(());
+        }
+    };
+
     let window = chat
         .get("chatStartMetadata")
         .and_then(|c| c.get("contextWindowMetadata"));

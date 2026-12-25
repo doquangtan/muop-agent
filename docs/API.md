@@ -145,7 +145,8 @@ App dùng link này cho nút chia sẻ trên mỗi đoạn chat: gửi prompt k�
 Phân rã cửa sổ ngữ cảnh của conversation (giống lệnh `/context`): tổng token, giới hạn và token của từng thành phần. Với chuỗi bàn giao, đo thành viên đang hoạt động. Thiếu `id` trả 400; lỗi nghiệp vụ (không tìm thấy, CLI lỗi, chưa có số liệu) trả HTTP 200 với `ok: false` và `error` tiếng Việt. Kết quả được nhớ 120 giây theo (conversation, `updatedAt`, model); `refresh=true` bỏ qua bộ nhớ đệm.
 
 - **Claude (`provider: "claude-cli"`, `estimated: false`)**: server nạp lại conversation bằng `claude --resume` rồi gửi control request `get_context_usage` (cùng giao thức SDK của extension). Không gọi model, không ghi transcript, mất ~2 giây. `categories` là các nhóm của CLI (`System prompt`, `System tools`, `MCP server instructions`, `Memory files`, `Skills`, `Messages`, `Autocompact buffer`, `Free space`...), `kind` là `used` (tính vào `totalTokens`), `deferred` (chưa nạp, không tính), `buffer` hoặc `free`. `messages` tách phần tin nhắn (người dùng, phản hồi, lệnh gọi tool, kết quả tool, tệp đính kèm/nhắc nhở hệ thống, chưa phân loại, theo từng tool). `sections` liệt kê file bộ nhớ, tool MCP (kèm cờ `deferred`), skill, slash command.
-- **agy và Codex (`estimated: true`)**: không có API phân rã. `totalTokens` là số đo thật của provider; thành phần tin nhắn được ước tính (≈ 4 byte UTF-8 mỗi token) từ các bước đang tải, phần còn lại gộp vào `rest`. `sections` rỗng, `sourceNote` giải thích giới hạn.
+- **agy (`provider: "agy"`)**: ưu tiên lấy `tokenBreakdown` + `promptSections` của lượt gần nhất qua hub (`GetCascadeTrajectoryGeneratorMetadata`, `estimated: false`), kết hợp `transcript.jsonl` để tách: từng file quy tắc trong `<user_rules>` (`<RULE[path]>`, chia tỉ lệ theo ký tự), từng skill trong `<skills>`, từng MCP server trong `<mcp_servers>`, danh sách tool hệ thống (`Tools.children`) và từng tệp đã đọc qua `read_file`/`view_file` (`group: "file"`, số token thật từng bước). Khi hub không chạy hoặc phản hồi cũ không có `tokenBreakdown`, chuyển sang ước tính dự phòng (`estimated: true`) từ file hướng dẫn trên đĩa (`AGENTS.md`, `.agents/rules/*.md`, `~/.gemini/GEMINI.md`) và các bước đang tải.
+- **Codex (`provider: "codex"`, `estimated: true`)**: Codex không có API phân rã, nên `totalTokens` là số đo thật (`token_count.last_token_usage.input_tokens`); server đọc file rollout JSONL đầy đủ (`$CODEX_HOME/sessions/.../rollout-*.jsonl`, tính từ mốc `compacted` gần nhất nếu có) để tách `base_instructions`/developer prompt, từng file `AGENTS.md`/`AGENTS.override.md`, danh sách và nội dung `<skill>`, đính kèm hệ thống, tin nhắn, lệnh gọi tool, toàn văn kết quả tool và tệp đã đọc (`group: "file"`), ước tính ≈ 4 byte UTF-8/token và khớp về đúng `totalTokens`. Khi không tìm thấy file rollout, chuyển sang ước tính dự phòng từ file hướng dẫn trên đĩa và các bước đang tải.
 
 ```json
 {
@@ -165,12 +166,12 @@ Phân rã cửa sổ ngữ cảnh của conversation (giống lệnh `/context`)
 
 Conversation của máy phụ (bridge) không có trên máy chủ này nên trả `ok: false`; app không gọi API này cho chúng.
 
-**`sources` và `hints` (chỉ Claude)**: `sources` liệt kê token theo từng file hoặc thành phần (file hướng dẫn như AGENTS.md/CLAUDE.md, file bộ nhớ, skill, MCP server, tool, system prompt...), sắp giảm dần theo `tokens`. Mục có `tokens` = 0 không được liệt kê. `hints` là gợi ý tối ưu tiếng Việt cho các file lớn, tối đa 5, cảnh báo (`warn`) đứng trước. agy và Codex luôn trả `sources: []` và `hints: []`. Mỗi `ContextSource` có:
+**`sources` và `hints` (Claude, agy và Codex)**: `sources` liệt kê token theo từng file hoặc thành phần (file hướng dẫn như AGENTS.md/CLAUDE.md/GEMINI.md, file bộ nhớ, skill, MCP server, tool, system prompt, tệp đã đọc trong hội thoại...), sắp giảm dần theo `tokens`. Mục có `tokens` = 0 không được liệt kê. `hints` là gợi ý tối ưu tiếng Việt cho các file hướng dẫn/bộ nhớ lớn, tối đa 5, cảnh báo (`warn`) đứng trước. Mỗi `ContextSource` có:
 
 | Trường | Ý nghĩa |
 | :--- | :--- |
-| `id` | Khóa ổn định, ví dụ `instruction:<đường dẫn>`, `memory:<đường dẫn>`, `skill:<tên>`, `instructions_rendered`. |
-| `group` | `instructions` (file hướng dẫn project), `memory`, `skill`, `mcp`, `system`, `attachment`, `message`. |
+| `id` | Khóa ổn định, ví dụ `instruction:<đường dẫn>`, `memory:<đường dẫn>`, `skill:<tên>`, `file:<đường dẫn>`, `instructions_rendered`. |
+| `group` | `instructions` (file hướng dẫn project), `memory`, `skill`, `mcp`, `system`, `attachment`, `message`, `file` (tệp đã đọc trong hội thoại). |
 | `label` | Tên hiển thị, ví dụ `AGENTS.md`, `MEMORY.md`. |
 | `path` | Đường dẫn file; rỗng nếu không phải file. |
 | `bytes` | Số byte UTF-8 của file (lấy từ transcript); 0 nếu không biết. |
