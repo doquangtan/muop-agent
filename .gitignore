@@ -65,3 +65,4 @@ proxy/*.key
 proxy/*.pem
 proxy/*.jsonl
 /key
+*.aab
