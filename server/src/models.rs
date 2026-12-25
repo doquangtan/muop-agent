@@ -110,6 +110,10 @@ pub struct ToolCallInfo {
     /// Tóm tắt ngắn kết quả tool (JSON: các trường đơn giản; còn lại: đầu văn bản)
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub result_brief: String,
+    /// URL ảnh nằm trong kết quả tool (Claude `Read` ảnh trả block `image` base64 trong transcript).
+    /// Đọc từ transcript nên vẫn xem được khi tệp gốc (thường ở `/tmp`) đã bị xóa.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_urls: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1845,8 +1849,8 @@ pub struct DelegationSettings {
     /// Ưu tiên model theo độ khó của task/wave (`"small"` | `"medium"` | `"large"` → model ID).
     #[serde(default)]
     pub complexity_models: std::collections::BTreeMap<String, String>,
-    /// Trần MỨC ĐÃ DÙNG (%) của cửa sổ quota 5 giờ: model cùng CLI với điều phối viên bị chặn giao việc
-    /// khi quota 5h đã dùng đạt trần này (để dành quota cho điều phối viên). 0 = tắt (0..=100).
+    /// Mức quota CÒN LẠI tối thiểu (%) của cửa sổ 5 giờ: model cùng CLI với điều phối viên bị chặn giao việc
+    /// khi quota 5h còn lại thấp hơn mức này (để dành quota cho điều phối viên). 0 = tắt (0..=100).
     #[serde(default)]
     pub coordinator_quota_ceiling_pct: u8,
 }
@@ -2076,6 +2080,15 @@ pub struct PmPlanTaskDto {
     pub(super) failure_kind: String,
     #[serde(default)]
     pub files_modified: Vec<String>,
+    /// Ghi chú của người dùng cho bước này khi kế hoạch đang chờ duyệt.
+    #[serde(default)]
+    pub user_note: String,
+    /// `""` (không có ghi chú) | `open` (chờ điều phối viên xử lý) | `addressed` (đã trả lời/sửa).
+    #[serde(default)]
+    pub note_status: String,
+    /// Phản hồi của điều phối viên cho ghi chú.
+    #[serde(default)]
+    pub coordinator_reply: String,
 }
 
 /// Kế hoạch phân rã công việc của PM Mode cho một conversation.
@@ -2100,6 +2113,12 @@ pub struct PmPlanDto {
     pub tasks: Vec<PmPlanTaskDto>,
     #[serde(default)]
     pub verify_round: u32,
+    /// Số lần kế hoạch đã được điều phối viên sửa khi chờ duyệt (`edit_plan`).
+    #[serde(default)]
+    pub revision: u32,
+    /// Người dùng đã yêu cầu điều phối viên sửa kế hoạch và chưa có bản sửa mới.
+    #[serde(default)]
+    pub revision_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) decision_deadline_at: Option<chrono::DateTime<chrono::Utc>>,
     pub created_at: String,
@@ -2123,4 +2142,72 @@ pub struct PmPlanTaskOverrideRequest {
     pub plan_id: String,
     pub plan_task_id: String,
     pub model: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PmPlanTaskNoteRequest {
+    pub plan_id: String,
+    pub plan_task_id: String,
+    /// Rỗng = xóa ghi chú.
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PmPlanRevisionRequest {
+    pub plan_id: String,
+    #[serde(default)]
+    pub general_note: String,
+}
+
+/// Chỉnh một task của kế hoạch chờ duyệt. Task đã có: chỉ đổi trường được gửi.
+/// Task mới (id chưa có): bắt buộc `title` và `prompt`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PmPlanTaskEdit {
+    pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Chuỗi rỗng = để server tự chọn lại model.
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub scope_files: Option<Vec<String>>,
+    #[serde(default)]
+    pub depends_on: Option<Vec<String>>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub acceptance_criteria: Option<Vec<String>>,
+    #[serde(default)]
+    pub estimated_complexity: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PmPlanReply {
+    pub plan_task_id: String,
+    pub reply: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PmPlanEditRequest {
+    pub plan_id: String,
+    #[serde(default)]
+    pub goal: Option<String>,
+    #[serde(default)]
+    pub assumptions: Option<Vec<String>>,
+    #[serde(default)]
+    pub verification_steps: Option<Vec<String>>,
+    #[serde(default)]
+    pub tasks: Vec<PmPlanTaskEdit>,
+    #[serde(default)]
+    pub remove_task_ids: Vec<String>,
+    #[serde(default)]
+    pub replies: Vec<PmPlanReply>,
 }

@@ -243,6 +243,23 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
     );
     add_path(
         &mut paths,
+        "/api/session/context",
+        "get",
+        op(
+            "Sessions & History",
+            "getSessionContext",
+            "Phân rã cửa sổ ngữ cảnh của conversation",
+            "Tổng token, giới hạn và từng thành phần (system prompt, tool, MCP, skill, bộ nhớ, tin nhắn) giống lệnh /context. Claude: số liệu thật từ CLI (mất ~2 giây). agy/Codex: tổng token thật, thành phần ước tính (estimated=true).",
+            vec![
+                q_param("id", "string", true, "ID của conversation"),
+                q_param("refresh", "boolean", false, "true: bỏ bộ nhớ đệm, tính lại"),
+            ],
+            None,
+            json_ok_schema(json!({ "type": "object" })),
+        ),
+    );
+    add_path(
+        &mut paths,
         "/api/session/steps",
         "get",
         op(
@@ -2735,6 +2752,112 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
         ),
     );
 
+    // --- 13. Update (OTA) ---
+    add_path(
+        &mut paths,
+        "/api/update/status",
+        "get",
+        op(
+            "Update",
+            "getUpdateStatus",
+            "Đọc trạng thái cập nhật OTA hiện tại",
+            "Đọc trạng thái đã lưu trong DB và tiến độ tải trong RAM, không gọi mạng.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("UpdateStatus")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/update/check",
+        "post",
+        op(
+            "Update",
+            "checkUpdate",
+            "Kiểm tra bản cập nhật mới từ máy chủ phát hành",
+            "Tải latest.json và latest.json.sig, xác minh chữ ký Ed25519 và cập nhật trạng thái.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("UpdateStatus")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/update/download",
+        "post",
+        op(
+            "Update",
+            "downloadUpdate",
+            "Bắt đầu tải nền gói cập nhật",
+            "Khởi chạy job tải duy nhất bằng curl -fL -C -, trả ngay state=downloading và phát tiến độ qua socket update:status.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("UpdateStatus")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/update/cancel",
+        "post",
+        op(
+            "Update",
+            "cancelUpdate",
+            "Hủy tải hoặc hủy gói cập nhật đang sẵn sàng",
+            "Dừng tiến trình curl nếu đang tải hoặc xóa gói ở trạng thái ready.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("UpdateStatus")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/update/apply",
+        "post",
+        op(
+            "Update",
+            "applyUpdate",
+            "Cài đặt bản cập nhật đã tải (tách rời, có rollback)",
+            "Kiểm tra lượt chat/kế hoạch PM đang chạy (HTTP 409 nếu không force), yêu cầu mật khẩu sudo khi cần (needsPassword=true), chạy apply.sh tách rời.",
+            vec![],
+            Some(json_body(
+                schema_ref("UpdateApplyRequest"),
+                json!({ "password": "", "savePassword": false, "force": false }),
+            )),
+            json_ok_schema(schema_ref("UpdateApplyResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/update/config",
+        "get",
+        op(
+            "Update",
+            "getUpdateConfig",
+            "Đọc cấu hình cập nhật OTA",
+            "Trả về url và autoCheck.",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("UpdateConfig")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/update/config",
+        "post",
+        op(
+            "Update",
+            "setUpdateConfig",
+            "Lưu cấu hình cập nhật OTA",
+            "Validate URL http/https (bỏ dấu / cuối) và lưu vào app_settings.",
+            vec![],
+            Some(json_body(
+                schema_ref("UpdateConfig"),
+                json!({ "url": "https://dl.muop.vn", "autoCheck": true }),
+            )),
+            json_ok_schema(schema_ref("UpdateConfig")),
+        ),
+    );
+
     json!({
         "openapi": "3.0.3",
         "info": {
@@ -2758,7 +2881,8 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
             { "name": "SSH, SFTP & Processes", "description": "Quản lý máy SSH, SFTP và tiến trình CPU/RAM" },
             { "name": "Docker & Screen", "description": "Quản lý container Docker qua SSH và luồng chia sẻ màn hình" },
             { "name": "Auth & Setup", "description": "Đăng nhập agy/Claude, wizard khởi tạo và job verify" },
-            { "name": "Bridge", "description": "Cầu nối điều khiển giữa máy B và máy A" }
+            { "name": "Bridge", "description": "Cầu nối điều khiển giữa máy B và máy A" },
+            { "name": "Update", "description": "Cập nhật OTA cho máy chủ và giao diện (Linux, macOS)" }
         ],
         "paths": Value::Object(paths),
         "components": {
@@ -2801,7 +2925,8 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
                 { "event": "retry:update", "payload": "[PendingRetryDto]" },
                 { "event": "retry:decision:update", "payload": "[RetryDecisionDto]" },
                 { "event": "pm:event", "payload": "{ parentConversationId, event: PmEvent }" },
-                { "event": "screen:status", "payload": "ScreenStatus" }
+                { "event": "screen:status", "payload": "ScreenStatus" },
+                { "event": "update:status", "payload": "UpdateStatus" }
             ]
         }
     })
@@ -2865,7 +2990,7 @@ fn add_pm_delegation_paths(paths: &mut Map<String, Value>) {
             "Plans & Interactions",
             "getDelegationQuota",
             "Quota từng CLI cho điều phối viên",
-            "Chỉ đọc quota đã lưu (không gọi CLI): điều phối viên, trần quota 5h, quota 5h/tuần từng provider, số task đang chạy, model khả dụng kèm lý do và lời khuyên cân bằng tải. Tool MCP: delegate_quota.",
+            "Chỉ đọc quota đã lưu (không gọi CLI): điều phối viên, mức quota 5h còn lại tối thiểu, quota 5h/tuần từng provider, số task đang chạy, model khả dụng kèm lý do và lời khuyên cân bằng tải. Tool MCP: delegate_quota.",
             vec![q_param("conversationId", "string", true, "ID conversation PM (root hoặc thành viên chuỗi)")],
             None,
             json_ok_schema(json!({
@@ -2901,6 +3026,50 @@ fn add_pm_delegation_paths(paths: &mut Map<String, Value>) {
                 "properties": { "planId": { "type": "string" }, "task": schema_ref("PmPlanTaskInput"), "replaces": { "type": "string" } }
             }),
             json!({ "planId": "plan-123", "task": { "id": "T2", "title": "Sửa lỗi phân trang", "prompt": "Sửa truy vấn phân trang" }, "replaces": "T1" }),
+            plan_response.clone(),
+        ),
+        (
+            "/api/delegation/plan/task-note",
+            "setPmPlanTaskNote",
+            "Ghi chú một bước của kế hoạch chờ duyệt",
+            "Chỉ khi kế hoạch đang pending_approval. note rỗng = xóa ghi chú; tối đa 2000 ký tự.",
+            json!({
+                "type": "object", "required": ["planId", "planTaskId"],
+                "properties": { "planId": { "type": "string" }, "planTaskId": { "type": "string" }, "note": { "type": "string" } }
+            }),
+            json!({ "planId": "plan-123", "planTaskId": "T2", "note": "Giữ nguyên schema" }),
+            plan_response.clone(),
+        ),
+        (
+            "/api/delegation/plan/request-revision",
+            "requestPmPlanRevision",
+            "Yêu cầu điều phối viên sửa kế hoạch",
+            "Gửi các ghi chú đang mở và generalNote; cần ít nhất một trong hai. Phát sự kiện plan_revision_requested (đánh thức điều phối viên).",
+            json!({
+                "type": "object", "required": ["planId"],
+                "properties": { "planId": { "type": "string" }, "generalNote": { "type": "string" } }
+            }),
+            json!({ "planId": "plan-123", "generalNote": "Rút gọn số bước" }),
+            plan_response.clone(),
+        ),
+        (
+            "/api/delegation/plan/edit",
+            "editPmPlan",
+            "Sửa kế hoạch đang chờ duyệt",
+            "Nguyên tử: lỗi thì không ghi gì. tasks upsert theo id (task mới cần title và prompt), removeTaskIds xóa task, replies ghi phản hồi cho ghi chú. Thành công tăng revision và phát plan_revised.",
+            json!({
+                "type": "object", "required": ["planId"],
+                "properties": {
+                    "planId": { "type": "string" },
+                    "goal": { "type": "string" },
+                    "assumptions": { "type": "array", "items": { "type": "string" } },
+                    "verificationSteps": { "type": "array", "items": { "type": "string" } },
+                    "tasks": { "type": "array", "items": { "type": "object", "required": ["id"] } },
+                    "removeTaskIds": { "type": "array", "items": { "type": "string" } },
+                    "replies": { "type": "array", "items": { "type": "object", "properties": { "planTaskId": { "type": "string" }, "reply": { "type": "string" } } } }
+                }
+            }),
+            json!({ "planId": "plan-123", "tasks": [{ "id": "T2", "title": "Sửa T2" }], "replies": [{ "planTaskId": "T2", "reply": "Đã sửa" }] }),
             plan_response.clone(),
         ),
         (
@@ -3114,7 +3283,8 @@ fn build_schemas() -> Value {
                 "kind": { "type": "string", "enum": [
                     "plan_approved", "plan_rejected", "task_started", "task_completed", "task_failed", "task_blocked",
                     "task_fallback", "task_cancelled", "task_superseded", "task_skipped", "decision_required",
-                    "verify_requested", "plan_closed", "coordinator_changed"
+                    "verify_requested", "plan_closed", "coordinator_changed",
+                    "plan_revision_requested", "plan_revised"
                 ] },
                 "taskId": { "type": "string" },
                 "createdAt": { "type": "string", "format": "date-time" },
@@ -3763,6 +3933,81 @@ fn build_schemas() -> Value {
                 "subscriptionType": { "type": "string" },
                 "loginUrl": { "type": "string" },
                 "error": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "UpdateConfig",
+        json!({
+            "type": "object",
+            "properties": {
+                "url": { "type": "string" },
+                "autoCheck": { "type": "boolean" }
+            }
+        }),
+    );
+    put(
+        "UpdateStatus",
+        json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "currentVersion": { "type": "string" },
+                "platform": { "type": "string", "enum": ["linux", "macos", "other"] },
+                "components": {
+                    "type": "object",
+                    "properties": {
+                        "server": { "type": "boolean" },
+                        "ui": { "type": "boolean" }
+                    }
+                },
+                "state": {
+                    "type": "string",
+                    "enum": ["idle", "checking", "available", "downloading", "ready", "installing", "restarting", "failed"]
+                },
+                "latestVersion": { "type": "string", "nullable": true },
+                "notes": { "type": "string" },
+                "publishedAt": { "type": "string", "nullable": true },
+                "mandatory": { "type": "boolean" },
+                "checkedAt": { "type": "string", "nullable": true },
+                "progress": {
+                    "type": "object",
+                    "nullable": true,
+                    "properties": {
+                        "downloadedBytes": { "type": "integer" },
+                        "totalBytes": { "type": "integer" }
+                    }
+                },
+                "error": { "type": "string", "nullable": true },
+                "blockedReason": { "type": "string", "nullable": true },
+                "apkUrl": { "type": "string", "nullable": true },
+                "installCommand": { "type": "string", "nullable": true },
+                "config": schema_ref("UpdateConfig")
+            }
+        }),
+    );
+    put(
+        "UpdateApplyRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "password": { "type": "string" },
+                "savePassword": { "type": "boolean" },
+                "force": { "type": "boolean" }
+            }
+        }),
+    );
+    put(
+        "UpdateApplyResponse",
+        json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "needsPassword": { "type": "boolean" },
+                "passwordKind": { "type": "string" },
+                "blockedReason": { "type": "string" },
+                "error": { "type": "string" },
+                "status": schema_ref("UpdateStatus")
             }
         }),
     );

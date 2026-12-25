@@ -1521,6 +1521,7 @@ mod delta_budget_tests {
             repo_tag: String::new(),
             tool_use_id: "toolu_1".into(),
             result_brief: "jobId=job-42, ok=true".into(),
+            image_urls: Vec::new(),
         });
         let turns = group_into_turns(vec![step(0, "USER_INPUT", "Verify đi."), s], false);
         let summary = format_turn_summary(&turns[0], 0);

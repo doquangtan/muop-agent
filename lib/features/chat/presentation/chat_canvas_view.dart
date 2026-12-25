@@ -15,6 +15,7 @@ import 'package:muop_agent/features/agy_auth/data/agy_verification_api.dart';
 import 'package:muop_agent/features/agy_auth/presentation/agy_verification_banner.dart';
 import 'package:muop_agent/features/agent_map/domain/turn_lanes.dart';
 import 'package:muop_agent/features/chat/domain/ask_questions.dart';
+import 'package:muop_agent/features/chat/domain/turn_pm_touch.dart';
 import 'package:muop_agent/features/chat/presentation/mcp_tool_groups_section.dart';
 import 'package:muop_agent/features/delegation/data/delegation_repository.dart';
 import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
@@ -59,6 +60,7 @@ import 'package:muop_agent/features/interactions/presentation/schedule_send_shee
 import 'package:muop_agent/features/quota/domain/quota_entities.dart';
 import 'package:muop_agent/features/projects/domain/project_entities.dart';
 import 'package:muop_agent/features/server_files/domain/server_file_entities.dart';
+import 'package:muop_agent/features/server_files/presentation/downloaded_file_action.dart';
 import 'package:muop_agent/features/server_files/presentation/server_file_browser_sheet.dart';
 import 'package:muop_agent/features/settings/domain/permission_mode_repository.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
@@ -119,6 +121,7 @@ class ChatCanvasView extends StatefulWidget {
     required this.isSending,
     required this.activeStream,
     this.lastDownloadedFilePath,
+    this.lastDownloadedFileName,
     this.pendingRetry,
     this.onCancelRetry,
     this.onSendRetryNow,
@@ -230,6 +233,7 @@ class ChatCanvasView extends StatefulWidget {
   final bool isSending;
   final ChatTurnStreamState? activeStream;
   final String? lastDownloadedFilePath;
+  final String? lastDownloadedFileName;
   final PendingClaudeInteraction? pendingClaudeInteraction;
   final Future<String?> Function(
     PendingClaudeInteraction interaction,

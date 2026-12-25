@@ -560,7 +560,7 @@ void main() {
   );
 
   testWidgets(
-    'mobile: quota hiện đủ nhãn, % và giờ reset, không bị cắt ở mép phải',
+    'mobile: quota cùng hàng với model, hiện reset khi đủ rộng',
     (tester) async {
       tester.view.physicalSize = const Size(360 * 2.0, 640 * 2.0);
       tester.view.devicePixelRatio = 2.0;
@@ -581,7 +581,10 @@ void main() {
               projects: const <ProjectWorkspace>[],
               selectedProject: null,
               availableAgents: const ['Coordinator'],
-              availableModels: const ['agy:gemini-4-hydrogen-high'],
+              availableModels: const [
+                'agy:gemini-4-hydrogen-high',
+                'agy:gemini-4-hydrogen-low',
+              ],
               quotaScope: 'agy',
               quotaReports: {
                 'agy': QuotaReport(
@@ -607,7 +610,7 @@ void main() {
                           window: '5h',
                           remainingFraction: 0.6,
                           remainingPercent: 60,
-                          resetTime: '',
+                          resetTime: resetAt.toIso8601String(),
                         ),
                       ],
                     ),
@@ -644,9 +647,28 @@ void main() {
       expect(fiveHour, findsOneWidget);
       // Giờ reset của quota tuần (dòng 2) hiện luôn trên mobile
       expect(find.textContaining('↻'), findsWidgets);
-      // Không nằm ngoài màn hình (mép phải 360pt)
-      expect(tester.getTopRight(fiveHour).dx, lessThanOrEqualTo(360));
-      expect(tester.takeException(), isNull);
+      final model = find.byKey(const Key('model-selector-button'));
+      final effort = find.byKey(const Key('model-effort-selector-button'));
+      for (final width in [360.0, 320.0]) {
+        tester.view.physicalSize = Size(width * 2, 1280);
+        await tester.pumpAndSettle();
+        final weeklyCenter = tester.getCenter(find.text('76%'));
+        final fiveHourCenter = tester.getCenter(find.text('60%'));
+        expect(weeklyCenter.dy, closeTo(fiveHourCenter.dy, 1));
+        expect(weeklyCenter.dy, closeTo(tester.getCenter(model).dy, 1));
+        expect(weeklyCenter.dy, closeTo(tester.getCenter(effort).dy, 1));
+        expect(tester.getSize(model).width, greaterThan(25));
+        expect(tester.getTopRight(fiveHour).dx, lessThan(width));
+        expect(tester.takeException(), isNull);
+      }
+      expect(find.textContaining('↻'), findsNothing);
+      expect(
+        find.byWidgetPredicate(
+          (w) => w is Tooltip &&
+              (w.message?.startsWith('Tuần còn 76% · Reset') ?? false),
+        ),
+        findsOneWidget,
+      );
     },
   );
 

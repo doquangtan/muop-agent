@@ -133,10 +133,9 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
   void _updateModelEffort(int index, String newModelId) {
     final oldModel = _draft.models[index].model;
     if (newModelId == oldModel) return;
-    final duplicate = _draft.models
-        .asMap()
-        .entries
-        .any((e) => e.key != index && e.value.model == newModelId);
+    final duplicate = _draft.models.asMap().entries.any(
+      (e) => e.key != index && e.value.model == newModelId,
+    );
     if (duplicate) {
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(
         const SnackBar(
@@ -154,10 +153,7 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
     nextComplexity.updateAll((_, v) => v == oldModel ? newModelId : v);
     setState(() {
       _status = '';
-      _draft = _draft.copyWith(
-        models: list,
-        complexityModels: nextComplexity,
-      );
+      _draft = _draft.copyWith(models: list, complexityModels: nextComplexity);
     });
   }
 
@@ -339,8 +335,8 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
               _StepperRow(
                 key: const Key('delegation-quota-ceiling'),
                 keyPrefix: 'delegation-quota-ceiling',
-                label: 'Trần quota 5h (%)',
-                helper: 'Khi quota 5h của CLI cùng loại với model điều phối đã dùng ≥ mức này, không giao việc cho model cùng CLI. Đặt 0 để tắt.',
+                label: 'Quota 5h còn lại tối thiểu (%)',
+                helper: 'Không giao việc cho model cùng CLI với điều phối viên khi quota 5h còn lại thấp hơn mức này. 0 = tắt.',
                 value: _draft.coordinatorQuotaCeilingPct,
                 min: 0,
                 max: 100,

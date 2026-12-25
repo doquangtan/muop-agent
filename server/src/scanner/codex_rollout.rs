@@ -531,6 +531,7 @@ fn build_step(v: &Value, idx: usize, model: &str, cwd: &str) -> Option<AgentStep
                 repo_tag: String::new(),
                 tool_use_id: str_field(&p["item"], "id").unwrap_or_default().to_owned(),
                 result_brief: String::new(),
+                image_urls: Vec::new(),
             };
             Some(make_step(
                 idx,
@@ -617,6 +618,7 @@ fn build_step(v: &Value, idx: usize, model: &str, cwd: &str) -> Option<AgentStep
                 repo_tag: String::new(),
                 tool_use_id: String::new(),
                 result_brief: String::new(),
+                image_urls: Vec::new(),
             };
             Some(make_step(
                 idx,
@@ -872,6 +874,7 @@ fn tool_call_of(ptype: &str, p: &Value, cwd: &str) -> Option<ToolCallInfo> {
         repo_tag: String::new(),
         tool_use_id: call_id,
         result_brief: String::new(),
+        image_urls: Vec::new(),
     })
 }
 

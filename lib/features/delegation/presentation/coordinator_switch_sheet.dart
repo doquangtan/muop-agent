@@ -184,7 +184,8 @@ class _CoordinatorSwitchSheetState extends State<CoordinatorSwitchSheet> {
 
     _CoordinatorCli? initialCli;
     final currentCli = _CoordinatorCli.fromModelId(widget.currentModel);
-    if (currentCli != null && (groupsByCli[currentCli] ?? const []).isNotEmpty) {
+    if (currentCli != null &&
+        (groupsByCli[currentCli] ?? const []).isNotEmpty) {
       initialCli = currentCli;
     } else {
       for (final cli in _CoordinatorCli.values) {
@@ -211,17 +212,16 @@ class _CoordinatorSwitchSheetState extends State<CoordinatorSwitchSheet> {
       chosenGroup ??= groups.isNotEmpty ? groups.first : null;
       if (chosenGroup != null) {
         initialGroupId = chosenGroup.id;
-        initialOptionId =
-            chosenGroup.preferredOption(currentEffort: initialEffort).id;
+        initialOptionId = chosenGroup
+            .preferredOption(currentEffort: initialEffort)
+            .id;
       }
     }
 
     final hasAny = groupsByCli.values.any((list) => list.isNotEmpty);
     void apply() {
       _loadingMeta = false;
-      _metaError = hasAny
-          ? ''
-          : 'Chưa có model điều phối khả dụng. Hãy đăng nhập Claude, Agy hoặc Codex rồi thử lại.';
+      _metaError = hasAny ? '' : 'Chưa có model điều phối khả dụng. Hãy đăng nhập Claude, Agy hoặc Codex rồi thử lại.';
       _levels = levels;
       _labels = meta.labels;
       _groupsByCli = groupsByCli;
@@ -470,9 +470,7 @@ class _CoordinatorSwitchSheetState extends State<CoordinatorSwitchSheet> {
                       children: [
                         ThrottledSpinner(size: 18, strokeWidth: 2),
                         SizedBox(width: 10),
-                        Flexible(
-                          child: Text('Đang tải danh sách model…'),
-                        ),
+                        Flexible(child: Text('Đang tải danh sách model…')),
                       ],
                     ),
                   )
@@ -531,11 +529,7 @@ class _CoordinatorSwitchSheetState extends State<CoordinatorSwitchSheet> {
     final selectedId = _selectedOptionId;
     final selectedDisplay = selectedId == null
         ? null
-        : modelDisplayOf(
-            selectedId,
-            labels: _labels,
-            effortLevels: _levels,
-          );
+        : modelDisplayOf(selectedId, labels: _labels, effortLevels: _levels);
 
     return [
       // Bước 1: Chọn CLI [Claude, Agy, Codex]
@@ -557,10 +551,7 @@ class _CoordinatorSwitchSheetState extends State<CoordinatorSwitchSheet> {
                 opacity: available ? 1.0 : 0.65,
                 child: ChoiceChip(
                   key: ValueKey('coordinator-cli-${p.name}'),
-                  label: Text(
-                    chipLabel,
-                    overflow: TextOverflow.ellipsis,
-                  ),
+                  label: Text(chipLabel, overflow: TextOverflow.ellipsis),
                   selected: isSelected && available,
                   onSelected: (available && !_submitting)
                       ? (_) => _selectCli(p)
@@ -584,9 +575,7 @@ class _CoordinatorSwitchSheetState extends State<CoordinatorSwitchSheet> {
         isExpanded: true,
         decoration: InputDecoration(
           isDense: true,
-          border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(12),
-          ),
+          border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
           contentPadding: const EdgeInsets.symmetric(
             horizontal: 12,
             vertical: 12,
@@ -655,9 +644,7 @@ class _CoordinatorSwitchSheetState extends State<CoordinatorSwitchSheet> {
         decoration: InputDecoration(
           hintText: kDefaultCoordinatorSwitchReason,
           isDense: true,
-          border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(12),
-          ),
+          border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
           contentPadding: const EdgeInsets.symmetric(
             horizontal: 12,
             vertical: 10,

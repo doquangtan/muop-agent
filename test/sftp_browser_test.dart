@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
+import 'package:muop_agent/features/sftp/data/download_queue.dart';
 import 'package:muop_agent/features/sftp/data/sftp_transfers.dart';
 import 'package:muop_agent/features/sftp/domain/sftp_entities.dart';
 import 'package:muop_agent/features/sftp/domain/sftp_repository.dart';
@@ -13,6 +15,8 @@ class _FakeSftp implements SftpRepository {
   final List<String> calls = [];
   final List<String> openPasswords = [];
   bool needPasswordFirst = false;
+  int opened = 0;
+  final closed = <String>[];
   Map<String, List<SftpEntry>> tree = {};
 
   @override
@@ -32,11 +36,11 @@ class _FakeSftp implements SftpRepository {
         needsPassword: true,
       );
     }
-    return const SftpReply(
+    return SftpReply(
       ok: true,
       error: '',
       session: SftpSession(
-        sessionId: 's1',
+        sessionId: 's${++opened}',
         hostId: 1,
         hostName: 'NAS',
         home: '/home/john',
@@ -45,7 +49,9 @@ class _FakeSftp implements SftpRepository {
   }
 
   @override
-  Future<void> close(String address, String sessionId) async {}
+  Future<void> close(String address, String sessionId) async {
+    closed.add(sessionId);
+  }
 
   @override
   Future<SftpReply> list(String address, String sessionId, String path) async {
@@ -92,11 +98,12 @@ class _FakeSftp implements SftpRepository {
     List<String> paths,
   ) async {
     calls.add('prepare:${paths.join('|')}');
-    return const SftpReply(
+    final name = paths.single.split('/').last;
+    return SftpReply(
       ok: true,
       error: '',
-      downloadId: 'dl-1',
-      downloadName: 'muop-download.zip',
+      downloadId: 'dl-$name',
+      downloadName: name,
       size: 3,
     );
   }
@@ -129,6 +136,8 @@ class _FakeTransfers extends SftpTransfers {
   _FakeTransfers(this.fake) : super(fake);
 
   final _FakeSftp fake;
+  Future<void> Function(String name)? waitForFinish;
+  final progress = <String, void Function(int, int)>{};
 
   @override
   Future<void> discard(DownloadedFile file) async {}
@@ -142,6 +151,8 @@ class _FakeTransfers extends SftpTransfers {
     void Function(int received, int total)? onProgress,
   }) async {
     fake.calls.add('fetch:$downloadId');
+    if (onProgress != null) progress[name] = onProgress;
+    await waitForFinish?.call(name);
     onProgress?.call(3, 3);
     return DownloadedFile(tempPath: '/fake/$name', name: name, size: 3);
   }
@@ -159,6 +170,7 @@ Future<void> _pump(
   _FakeSftp fake, {
   Future<bool> Function(DownloadedFile file)? saveFile,
   SftpTransfers? transfers,
+  DownloadQueue? downloadQueue,
 }) async {
   await tester.pumpWidget(
     MaterialApp(
@@ -173,6 +185,7 @@ Future<void> _pump(
         hostAddress: 'john@nas:22',
         repository: fake,
         saveFile: saveFile,
+        downloadQueue: downloadQueue ?? DownloadQueue(),
         transfers: transfers ?? _FakeTransfers(fake),
       ),
     ),
@@ -285,7 +298,7 @@ void main() {
     expect(fake.calls, contains('delete:/home/john/old.txt:false'));
   });
 
-  testWidgets('chọn nhiều mục rồi tải xuống: một gói, lưu bằng hộp thoại', (
+  testWidgets('chọn nhiều mục rồi tải từng tệp trong hàng đợi', (
     tester,
   ) async {
     final fake = _FakeSftp();
@@ -310,10 +323,48 @@ void main() {
 
     await tester.tap(find.byTooltip('Tải xuống mục đã chọn'));
     await _settle(tester);
-    expect(fake.calls, contains('prepare:/home/john/a.txt|/home/john/b.txt'));
-    expect(saved, ['muop-download.zip']);
+    expect(fake.calls, containsAll(['prepare:/home/john/a.txt', 'prepare:/home/john/b.txt']));
+    expect(saved, unorderedEquals(['a.txt', 'b.txt']));
     expect(savedSize, 3);
-    expect(fake.calls, contains('fetch:dl-1'));
+    expect(fake.calls, containsAll(['fetch:dl-a.txt', 'fetch:dl-b.txt']));
+  });
+
+  testWidgets('Đóng và mở lại SFTP vẫn thấy tiến độ của hai tệp đang tải', (tester) async {
+    final fake = _FakeSftp();
+    _twoFiles(fake);
+    final complete = Completer<void>();
+    final transfers = _FakeTransfers(fake)
+      ..waitForFinish = (_) => complete.future;
+    final queue = DownloadQueue();
+    addTearDown(queue.dispose);
+    Future<bool> save(DownloadedFile _) async => true;
+    await _pump(tester, fake, saveFile: save, transfers: transfers, downloadQueue: queue);
+
+    await tester.tap(find.byType(Checkbox).at(0));
+    await tester.pump();
+    await tester.tap(find.byType(Checkbox).at(1));
+    await tester.pump();
+    await tester.tap(find.byTooltip('Tải xuống mục đã chọn'));
+    await _settle(tester);
+    expect(queue.jobs.where((job) => job.status == DownloadStatus.downloading),
+        hasLength(2));
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(fake.closed, isEmpty);
+    transfers.progress['a.txt']!(40, 100);
+    transfers.progress['b.txt']!(70, 100);
+
+    await _pump(tester, fake, saveFile: save, transfers: transfers, downloadQueue: queue);
+    await tester.tap(find.byKey(const Key('download-queue-banner')));
+    await _settle(tester);
+    expect(find.text('40%'), findsWidgets);
+    expect(find.text('70%'), findsOneWidget);
+
+    complete.complete();
+    await _settle(tester);
+    expect(queue.jobs.every((job) => job.status == DownloadStatus.completed), isTrue);
+    expect(fake.closed, ['s1']);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('chọn nhiều mục rồi xóa: hỏi xác nhận rồi xóa từng mục', (

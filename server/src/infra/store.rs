@@ -4877,6 +4877,8 @@ pub fn pm_event_append(
                 | "verify_requested"
                 | "plan_closed"
                 | "coordinator_changed"
+                | "plan_revision_requested"
+                | "plan_revised"
         )
     {
         return None;

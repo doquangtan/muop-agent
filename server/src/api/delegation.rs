@@ -3,8 +3,8 @@ use crate::delegation::{self, events, knobs};
 use crate::infra::store;
 use crate::models::{
     DelegationCancelRequest, DelegationReplyRequest, DelegationSettings, DelegationStartRequest,
-    PmModeSetRequest, PmPlanActionRequest, PmPlanDto, PmPlanSubmitRequest, PmPlanSubmitTask,
-    PmPlanTaskOverrideRequest,
+    PmModeSetRequest, PmPlanActionRequest, PmPlanDto, PmPlanEditRequest, PmPlanRevisionRequest,
+    PmPlanSubmitRequest, PmPlanSubmitTask, PmPlanTaskNoteRequest, PmPlanTaskOverrideRequest,
 };
 use axum::{
     extract::{
@@ -695,6 +695,51 @@ pub async fn handle_plan_task_model(
     match delegation::plan::override_task_model(&state, &req.plan_id, &req.plan_task_id, &req.model)
     {
         Ok(plan) => (StatusCode::OK, Json(json!({ "ok": true, "plan": plan }))),
+        Err((code, error)) => (
+            status_code(code),
+            Json(json!({ "ok": false, "error": error })),
+        ),
+    }
+}
+
+/// `POST /api/delegation/plan/task-note` `{ planId, planTaskId, note }` (note rỗng = xóa ghi chú)
+pub async fn handle_plan_task_note(
+    State(state): State<AppState>,
+    Json(req): Json<PmPlanTaskNoteRequest>,
+) -> impl IntoResponse {
+    match delegation::plan::set_task_note(&state, &req.plan_id, &req.plan_task_id, &req.note) {
+        Ok(plan) => (StatusCode::OK, Json(json!({ "ok": true, "plan": plan }))),
+        Err((code, error)) => (
+            status_code(code),
+            Json(json!({ "ok": false, "error": error })),
+        ),
+    }
+}
+
+/// `POST /api/delegation/plan/request-revision` `{ planId, generalNote? }`
+pub async fn handle_plan_request_revision(
+    State(state): State<AppState>,
+    Json(req): Json<PmPlanRevisionRequest>,
+) -> impl IntoResponse {
+    match delegation::plan::request_revision(&state, &req.plan_id, &req.general_note) {
+        Ok(plan) => (StatusCode::OK, Json(json!({ "ok": true, "plan": plan }))),
+        Err((code, error)) => (
+            status_code(code),
+            Json(json!({ "ok": false, "error": error })),
+        ),
+    }
+}
+
+/// `POST /api/delegation/plan/edit` — điều phối viên sửa kế hoạch đang chờ duyệt (nguyên tử).
+pub async fn handle_plan_edit(
+    State(state): State<AppState>,
+    Json(req): Json<PmPlanEditRequest>,
+) -> impl IntoResponse {
+    match delegation::plan::edit_plan(&state, req) {
+        Ok(plan) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "plan": plan, "revision": plan.revision })),
+        ),
         Err((code, error)) => (
             status_code(code),
             Json(json!({ "ok": false, "error": error })),

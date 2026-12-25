@@ -160,7 +160,7 @@ void main() {
     testWidgets('nhãn 0 là "Tắt", giá trị khác là "N%" ($tag)', (tester) async {
       final repo = _FakeRepo(const DelegationSettings());
       await _pump(tester, repo, size);
-      await _reveal(tester, find.text('Trần quota 5h (%)'));
+      await _reveal(tester, find.text('Quota 5h còn lại tối thiểu (%)'));
       expect(_label(tester), 'Tắt');
       await _tap(tester, '$_prefix-inc');
       expect(_label(tester), '5%');
@@ -176,7 +176,7 @@ void main() {
         const DelegationSettings(coordinatorQuotaCeilingPct: 98),
       );
       await _pump(tester, repo, size);
-      await _reveal(tester, find.text('Trần quota 5h (%)'));
+      await _reveal(tester, find.text('Quota 5h còn lại tối thiểu (%)'));
       expect(_label(tester), '98%');
       // 98 + 5 bị kẹp về 100, sau đó nút tăng khóa
       await _tap(tester, '$_prefix-inc');
@@ -264,7 +264,7 @@ void main() {
         const DelegationSettings(coordinatorQuotaCeilingPct: 45),
       );
       await _pump(tester, repo, size);
-      await _reveal(tester, find.text('Trần quota 5h (%)'));
+      await _reveal(tester, find.text('Quota 5h còn lại tối thiểu (%)'));
       // Máy chủ không phải bội số của 5: nhãn vẫn hiện đúng số
       expect(_label(tester), '45%');
       expect(tester.takeException(), isNull);

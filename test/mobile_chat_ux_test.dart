@@ -114,6 +114,7 @@ Widget _wrapMobile(ConversationSession session, {bool isSending = true}) {
         },
         selectedAgent: 'Coordinator',
         selectedModel: 'agy:gemini-4-helium-high',
+        modelContextLimits: const {'agy:gemini-4-helium-high': 100000},
         isNewConversationMode: false,
         isSending: isSending,
         activeStream: null,
@@ -134,6 +135,29 @@ Widget _wrapMobile(ConversationSession session, {bool isSending = true}) {
 }
 
 void main() {
+  testWidgets('mobile 320 px giữ quota cùng hàng khi có chip context', (tester) async {
+    tester.view.physicalSize = const Size(320, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      _wrapMobile(
+        _session([]).copyWith(contextTokens: 95000),
+        isSending: false,
+      ),
+    );
+    await tester.pump();
+
+    final model = find.byKey(const Key('model-selector-button'));
+    final context = find.text('95%');
+    final weekly = find.text('13%');
+    final fiveHours = find.text('22%');
+    for (final label in [context, weekly, fiveHours]) {
+      expect(tester.getCenter(label).dy, closeTo(tester.getCenter(model).dy, 1));
+    }
+    expect(tester.getSize(model).width, greaterThan(25));
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
     'mobile: banner mặc định gọn 2 hàng và có nút mở rộng / thu gọn',
     (tester) async {

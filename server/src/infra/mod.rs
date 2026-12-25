@@ -1,3 +1,4 @@
+pub mod app_version;
 pub mod isolation;
 pub mod jobs;
 pub mod mac_tray;

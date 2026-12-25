@@ -357,6 +357,11 @@ impl ToolBackend for RestBackend {
                 .post(format!("{}/api/delegation/plan/verify-report", self.base))
                 .json(args)
                 .send(),
+            "pm_edit_plan" => self
+                .http
+                .post(format!("{}/api/delegation/plan/edit", self.base))
+                .json(args)
+                .send(),
             name if desktop::is_desktop_tool(name) => return self.call_desktop(name, args),
             other => return Err(format!("Không có tool {other}")),
         }
@@ -641,6 +646,57 @@ fn mcp_instructions() -> String {
 }
 
 /// Định nghĩa tool gửi cho client qua `tools/list`
+/// Định nghĩa tool `pm_edit_plan` (sửa kế hoạch đang chờ duyệt, gọi `POST /api/delegation/plan/edit`).
+fn pm_edit_plan_tool() -> Value {
+    json!({
+        "name": "pm_edit_plan",
+        "description": "Sửa kế hoạch PM đang ở trạng thái pending_approval (chờ người dùng duyệt) theo ghi chú của người dùng, hoặc khi tự thấy cần chỉnh plan chưa duyệt. Chỉ dùng cho plan chờ duyệt; plan đã duyệt hoặc đang chạy bị từ chối (409). Mỗi ghi chú đang mở (noteStatus=open, xem delegate_plan_status) phải được trả lời trong replies, mỗi planTaskId một phản hồi. Trường không gửi thì giữ nguyên. Sau khi sửa, kế hoạch VẪN chờ duyệt: KHÔNG reject rồi nộp lại kế hoạch; hãy dừng lượt bằng một dòng trạng thái và chờ người dùng duyệt.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "parentConversationId": { "type": "string" },
+                "planId": { "type": "string" },
+                "goal": { "type": "string" },
+                "assumptions": { "type": "array", "items": { "type": "string" } },
+                "verificationSteps": { "type": "array", "items": { "type": "string" } },
+                "tasks": {
+                    "type": "array",
+                    "description": "Task cần sửa hoặc thêm. id đã có thì sửa các trường được gửi; id mới thì thêm task (cần title, prompt).",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" },
+                            "title": { "type": "string" },
+                            "role": { "type": "string" },
+                            "model": { "type": "string", "description": "Chuỗi rỗng để server tự chọn lại model." },
+                            "scopeFiles": { "type": "array", "items": { "type": "string" } },
+                            "dependsOn": { "type": "array", "items": { "type": "string" } },
+                            "prompt": { "type": "string" },
+                            "acceptanceCriteria": { "type": "array", "items": { "type": "string" } },
+                            "estimatedComplexity": { "type": "string", "enum": ["small", "medium", "large"] }
+                        },
+                        "required": ["id"]
+                    }
+                },
+                "removeTaskIds": { "type": "array", "items": { "type": "string" }, "description": "Chỉ xóa được task đang planned hoặc queued." },
+                "replies": {
+                    "type": "array",
+                    "description": "Phản hồi cho từng ghi chú của người dùng, mỗi planTaskId một phản hồi.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "planTaskId": { "type": "string" },
+                            "reply": { "type": "string" }
+                        },
+                        "required": ["planTaskId", "reply"]
+                    }
+                }
+            },
+            "required": ["parentConversationId", "planId"]
+        }
+    })
+}
+
 pub fn tool_definitions() -> Value {
     let mut tools = match json!([
         {
@@ -870,7 +926,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "delegate_quota",
-            "description": "Đọc quota từng CLI (Claude, Antigravity, Codex): quota 5h và tuần đã dùng, số task đang chạy, model khả dụng kèm lý do, trần quota của điều phối viên. Chỉ đọc, không gọi CLI. Gọi TRƯỚC khi nộp kế hoạch, trước khi giao việc hoặc đổi model, và trước khi xử lý task_failed (bắt buộc khi failureKind là rate_limit). Quota chỉ là cổng chặn: chọn model theo vai trò và độ khó, không dồn việc vào CLI chỉ vì còn nhiều quota.",
+            "description": "Đọc quota từng CLI (Claude, Antigravity, Codex): quota 5h và tuần (đã dùng và còn lại), số task đang chạy, model khả dụng kèm lý do, mức quota 5h còn lại tối thiểu của điều phối viên. Chỉ đọc, không gọi CLI. Gọi TRƯỚC khi nộp kế hoạch, trước khi giao việc hoặc đổi model, và trước khi xử lý task_failed (bắt buộc khi failureKind là rate_limit). Quota chỉ là cổng chặn: chọn model theo vai trò và độ khó, không dồn việc vào CLI chỉ vì còn nhiều quota.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1048,6 +1104,8 @@ pub fn tool_definitions() -> Value {
         Value::Array(v) => v,
         _ => Vec::new(),
     };
+    // Tách khỏi macro json! lớn để tránh vượt giới hạn đệ quy của compiler.
+    delegation_tools.push(pm_edit_plan_tool());
     tools.append(&mut delegation_tools);
     Value::Array(tools)
 }
@@ -1405,8 +1463,31 @@ mod tests {
                 "pm_add_task",
                 "pm_skip_task",
                 "pm_report_verification",
+                "pm_edit_plan",
             ]
         );
+    }
+
+    #[test]
+    fn pm_edit_plan_schema_requires_plan_and_replies_shape() {
+        let tools = tool_definitions();
+        let tool = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "pm_edit_plan")
+            .expect("pm_edit_plan");
+        let required = tool["inputSchema"]["required"].as_array().unwrap();
+        assert!(required.contains(&json!("parentConversationId")));
+        assert!(required.contains(&json!("planId")));
+        assert!(tool["description"]
+            .as_str()
+            .unwrap()
+            .contains("pending_approval"));
+        let reply = &tool["inputSchema"]["properties"]["replies"]["items"];
+        assert_eq!(reply["required"], json!(["planTaskId", "reply"]));
+        let task = &tool["inputSchema"]["properties"]["tasks"]["items"];
+        assert_eq!(task["required"], json!(["id"]));
     }
 
     #[test]
@@ -1433,7 +1514,7 @@ mod tests {
         assert_eq!(calls[0].1["projectPath"], "/x/y");
     }
 
-    fn pm_tool_calls() -> [(&'static str, &'static str, Value); 5] {
+    fn pm_tool_calls() -> [(&'static str, &'static str, Value); 6] {
         [
             (
                 "pm_next_event",
@@ -1462,6 +1543,15 @@ mod tests {
                 "/api/delegation/plan/verify-report",
                 json!({
                     "planId": "plan", "verdict": "fail", "notes": "Còn lỗi", "failedTasks": ["T1"]
+                }),
+            ),
+            (
+                "pm_edit_plan",
+                "/api/delegation/plan/edit",
+                json!({
+                    "parentConversationId": "parent", "planId": "plan", "goal": "Mục tiêu mới",
+                    "tasks": [{"id": "T1", "prompt": "Sửa theo ghi chú"}],
+                    "replies": [{"planTaskId": "T1", "reply": "Đã rút gọn phạm vi"}]
                 }),
             ),
             (
@@ -1614,6 +1704,7 @@ mod tests {
                 "mcp__muop-agent__pm_add_task",
                 "mcp__muop-agent__pm_skip_task",
                 "mcp__muop-agent__pm_report_verification",
+                "mcp__muop-agent__pm_edit_plan",
             ]
         );
         assert!(items.iter().all(|i| i["kind"] == "mcp"));

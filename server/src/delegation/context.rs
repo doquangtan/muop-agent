@@ -13,7 +13,7 @@ use std::hash::{Hash, Hasher};
 
 pub const PM_TAG_OPEN: &str = "<muop-pm-context";
 pub const PM_TAG_CLOSE: &str = "</muop-pm-context>";
-const PM_PROTOCOL: u8 = 5;
+const PM_PROTOCOL: u8 = 7;
 pub(super) const PM_EVENT_OPEN: &str = "<muop-pm-event ";
 pub(super) const PM_EVENT_CLOSE: &str = "</muop-pm-event>";
 
@@ -42,7 +42,7 @@ pub struct PmSnapshot {
 }
 
 impl PmSnapshot {
-    /// Bản không có trần quota (dùng trong kiểm thử; đường chạy thật dùng `build_with_guard`).
+    /// Bản không có ngưỡng quota 5h còn lại tối thiểu (dùng trong kiểm thử; đường chạy thật dùng `build_with_guard`).
     #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     pub fn build(
@@ -70,7 +70,7 @@ impl PmSnapshot {
         )
     }
 
-    /// Như `build`, kèm trần quota 5h của điều phối viên: dòng model bị chặn ghi lý do trong bảng priority.
+    /// Như `build`, kèm ngưỡng quota 5h còn lại tối thiểu của điều phối viên: dòng model bị chặn ghi lý do trong bảng priority.
     #[allow(clippy::too_many_arguments)]
     pub fn build_with_guard(
         settings: &DelegationSettings,
@@ -275,19 +275,24 @@ Trước khi giao bất kỳ sub-agent nào, hãy **luôn gọi MCP tool `delega
 4. `pm_add_task`: bổ sung task vào kế hoạch. Đặt `replaces` khi thay task cũ.\n\
 5. `pm_skip_task`: bỏ qua task trong kế hoạch. `delegate_cancel`: dừng task đã giao.\n\
 6. `pm_report_verification`: báo kết quả kiểm chứng của `planId` với `verdict: pass | fail`, ghi chú và các task chưa đạt khi có.\n\
-7. `delegate_quota`: chỉ đọc, trả điều phối viên, trần quota, quota 5h/tuần và số task đang chạy của từng CLI, model khả dụng kèm lý do.\n\
+7. `delegate_quota`: chỉ đọc, trả điều phối viên, mức quota 5h còn lại tối thiểu, quota 5h/tuần còn lại và số task đang chạy của từng CLI, model khả dụng kèm lý do.\n\
 8. `delegate_plan_status` / `delegate_list_models`: tra cứu bổ sung. `delegate_start` / `delegate_status` / `delegate_wait` chỉ dùng khi giao lẻ ngoài kế hoạch.\n\
+9. `pm_edit_plan`: sửa kế hoạch ĐANG CHỜ DUYỆT (`pending_approval`) theo `planId`, các trường cần đổi và `replies` trả lời từng ghi chú đang mở. Dùng khi nhận `plan_revision_requested`, hoặc khi tự thấy cần chỉnh plan chưa duyệt.\n\
 \n\
 ## Quota và cân bằng tải giữa các CLI\n\
 - Gọi `delegate_quota` (với `parentConversationId` của bạn) TRƯỚC khi nộp kế hoạch bằng `delegate_submit_plan`, trước `pm_add_task` hoặc `delegate_reply` có đổi model, và trước khi xử lý `task_failed` / `decision_required` (bắt buộc khi `failureKind` là `rate_limit`).\n\
 - Quota chỉ là CỔNG CHẶN, không phải bảng xếp hạng. Chọn model theo vai trò và độ khó trước. Trong các model phù hợp, ưu tiên CLI đang chạy ít task nhất và KHÔNG phải CLI của điều phối viên. KHÔNG dồn việc vào một CLI chỉ vì CLI đó còn nhiều quota; các wave chạy song song nên rải ra nhiều CLI.\n\
-- Giữ quota cho điều phối viên: khi trần quota > 0, server chặn model cùng CLI với điều phối viên nếu quota 5h đã dùng đạt trần (dòng bảng Priority ghi `Bỏ qua`). Đừng cố ép model đó.\n\
+- Giữ quota cho điều phối viên: khi mức quota 5h còn lại tối thiểu > 0, server chặn model cùng CLI với điều phối viên nếu quota 5h còn lại thấp hơn mức tối thiểu này (dòng bảng Priority ghi `Bỏ qua`). Đừng cố ép model đó.\n\
 - Task lỗi `rate_limit`: đổi sang CLI KHÁC còn dư bằng `pm_add_task` với `replaces`. Không resume cùng CLI vừa hết, không chọn lại model cùng nhóm quota đã hết (xem `quotaHint` và `suggestedModels` của `task_failed`).\n\
+- Task lỗi `quota_ceiling`: task CHƯA khởi chạy (không có worker, không dùng `delegate_reply`). Gọi `delegate_quota`, rồi dùng `pm_add_task` với `replaces` và model của CLI KHÁC (xem `quotaHint` và `suggestedModels`), hoặc `pm_skip_task`, hoặc chờ quota hồi / người dùng hạ mức tối thiểu; không ép model cùng CLI.\n\
+- Task lỗi `test_failed` (task tester báo lỗi, payload có `recommendations` và `fixHint`): đọc `issues`/`recommendations`, tự tạo worker sửa lỗi bằng `pm_add_task` (role `coder`, `scopeFiles` theo khuyến nghị, chọn CLI bằng `delegate_quota`), rồi giao lại việc kiểm tra bằng `pm_add_task` (tester mới, `dependsOn` là task sửa lỗi, `replaces` là tester lỗi) hoặc `delegate_reply`; không tự sửa mã sản xuất trong lượt PM; số vòng bị giới hạn bởi `maxTaskRetries`/`maxVerifyRounds`.\n\
 \n\
 ## Quy trình PM bắt buộc\n\
-1. Hiểu yêu cầu, phân rã công việc và gọi `delegate_submit_plan`. Nếu `status=pending_approval`, nhả lượt bằng một dòng trạng thái chờ duyệt. Server sẽ đánh thức bằng sự kiện `plan_approved` khi người dùng duyệt trên app. Nếu tự duyệt, vào ngay vòng lặp sự kiện.\n\
+1. Hiểu yêu cầu, phân rã công việc và gọi `delegate_submit_plan`. Nếu `status=pending_approval`, nhả lượt bằng một dòng trạng thái chờ duyệt. Server sẽ đánh thức bằng sự kiện `plan_approved` khi người dùng duyệt trên app. Nếu tự duyệt, vào ngay vòng lặp sự kiện. Muốn chỉnh plan đang chờ duyệt thì dùng `pm_edit_plan`, KHÔNG nộp lại kế hoạch.\n\
 2. Gọi `pm_next_event` và xử lý các sự kiện theo thứ tự `seq`. Nếu nhận phong bì `<muop-pm-event>`, xử lý lô trong phong bì trước, dùng `parentConversationId` của sự kiện và gọi tiếp với `afterSeq` bằng `toSeq` của phong bì. Với lô từ công cụ, dùng seq cuối đã xử lý làm `afterSeq` cho lần gọi tiếp.\n\
    - `plan_approved`: tiếp tục vòng lặp. `plan_rejected`: đọc lý do và chờ `plan_closed`.\n\
+   - `plan_revision_requested`: người dùng yêu cầu sửa kế hoạch đang chờ duyệt. Đọc `notes` (mỗi mục có `planTaskId` và `note`) và `generalNote`; gọi `delegate_plan_status` nếu cần xem ghi chú và `revision` hiện tại. Gọi `pm_edit_plan` với các trường cần sửa và `replies` trả lời MỖI ghi chú đang mở. KHÔNG nộp lại bằng `delegate_submit_plan` và KHÔNG reject rồi nộp lại. Sau khi sửa, kế hoạch vẫn chờ duyệt: nhả lượt bằng một dòng trạng thái chờ người dùng duyệt; server đánh thức bằng `plan_approved` khi người dùng duyệt.\n\
+   - `plan_revised`: xác nhận bản sửa đã ghi (sự kiện của chính `pm_edit_plan`). Không cần hành động thêm; tiếp tục vòng lặp.\n\
    - `task_completed`: đọc `summary` và `filesModified`. Tiếp tục vòng lặp khi kết quả bình thường.\n\
    - `task_failed`, `task_blocked`, `decision_required`: đọc lỗi, phân tích phụ thuộc rồi tự quyết định. Gọi `delegate_reply` để resume (chỉ đổi được model trong CÙNG provider; muốn đổi sang provider khác thì dùng `pm_add_task` với `replaces`), `pm_add_task` với `replaces` để thay bằng task mới, `pm_skip_task` để bỏ qua, hoặc `delegate_cancel` để hủy task.\n\
    - `verify_requested`: tự kiểm chứng kết quả bằng `verify_*` hoặc shell theo `verificationSteps`. BẮT BUỘC gọi `pm_report_verification` với verdict `pass` hoặc `fail`, rồi tiếp tục vòng lặp để nhận sự kiện kế tiếp.\n\
@@ -364,7 +369,7 @@ Trước khi giao bất kỳ sub-agent nào, hãy **luôn gọi MCP tool `delega
     let quota_note = if snap.depth < snap.max_depth {
         "Quota: gọi `delegate_quota` trước khi giao việc và trước khi xử lý `task_failed` / `decision_required`. \
 Quota chỉ là cổng chặn, không phải bảng xếp hạng: chọn theo vai trò và độ khó, rải việc cho CLI đang chạy ít task nhất, \
-không dồn vào CLI chỉ vì còn nhiều quota, và không giao cho CLI cùng loại với điều phối viên khi đã chạm trần.\n"
+không dồn vào CLI chỉ vì còn nhiều quota, và không giao cho CLI cùng loại với điều phối viên khi quota 5h còn lại dưới mức tối thiểu.\n"
     } else {
         ""
     };
@@ -545,10 +550,21 @@ mod tests {
         assert!(full.contains("claude-cli:sonnet"));
         assert!(full.contains(&format!("version=\"{PM_PROTOCOL}\"")));
         assert!(full.contains("pm_report_verification"));
-        assert_eq!(PM_PROTOCOL, 5);
+        assert_eq!(PM_PROTOCOL, 7);
+        assert!(full.contains("pm_edit_plan"));
+        assert!(full.contains("plan_revision_requested"));
+        assert!(full.contains("KHÔNG nộp lại"));
         assert!(full.contains("delegate_quota"));
         assert!(full.contains("CỔNG CHẶN"));
         assert!(full.contains("KHÔNG dồn việc"));
+        assert!(full.contains("quota_ceiling"));
+        assert!(full.contains("CHƯA khởi chạy"));
+        assert!(full.contains("pm_skip_task"));
+        assert!(full.contains("test_failed"));
+        assert!(full.contains("recommendations"));
+        assert!(full.contains("fixHint"));
+        assert!(full.contains("maxTaskRetries"));
+        assert!(full.contains("maxVerifyRounds"));
         assert_eq!(
             serde_json::from_str::<PmSnapshot>(&json1).unwrap().protocol,
             PM_PROTOCOL
@@ -633,8 +649,8 @@ mod tests {
         let guard = CeilingView {
             coordinator_model: "claude-cli:claude-opus-5-5-high".into(),
             state: CeilingState {
-                ceiling_pct: 80,
-                used_pct: Some(83),
+                ceiling_pct: 20,
+                remaining_pct: Some(15),
             },
         };
         let snap = PmSnapshot::build_with_guard(
@@ -650,9 +666,30 @@ mod tests {
             &guard,
         );
         assert!(snap.models_summary[0]
-            .contains("Bỏ qua (cùng CLI điều phối, quota 5h đã dùng 83% >= trần 80%)"));
+            .contains("Bỏ qua (cùng CLI điều phối, quota 5h còn lại 15% < mức tối thiểu 20%)"));
         assert!(snap.models_summary[1].contains("Sẵn sàng"));
-        // Trần tắt: bảng không đổi
+        // Còn 72% >= mức tối thiểu 20%: sẵn sàng
+        let enough = CeilingView {
+            coordinator_model: "claude-cli:claude-opus-5-5-high".into(),
+            state: CeilingState {
+                ceiling_pct: 20,
+                remaining_pct: Some(72),
+            },
+        };
+        let snap_ok = PmSnapshot::build_with_guard(
+            &settings,
+            "root",
+            "root",
+            "/tmp/p",
+            0,
+            0,
+            0,
+            &HashMap::new(),
+            &HashMap::new(),
+            &enough,
+        );
+        assert!(snap_ok.models_summary[0].contains("Sẵn sàng"));
+        // Mức tối thiểu = 0 (tắt): bảng không đổi
         let plain = PmSnapshot::build(
             &settings,
             "root",

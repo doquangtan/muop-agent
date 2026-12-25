@@ -28,6 +28,27 @@ pub struct ControlReplies {
 /// Chạy `initialize` rồi lần lượt các subtype trong `subtypes` (ví dụ `"get_usage"`).
 /// Lỗi khi không chạy được CLI hoặc hết thời gian thì trả `Err`.
 pub fn query(subtypes: &[&str]) -> Result<ControlReplies, String> {
+    // Thư mục dữ liệu của server, không phải project: CLI không đọc CLAUDE.md của một project nào
+    let cwd = crate::infra::paths::app_data_dir();
+    query_with(&[], &cwd.to_string_lossy(), subtypes)
+}
+
+/// Giống [`query`] nhưng nạp lại một conversation (`--resume <id>`) trong thư mục `cwd` của nó, để các
+/// truy vấn phụ thuộc phiên (ví dụ `get_context_usage`) tính trên đúng lịch sử, CLAUDE.md, skill và MCP.
+/// `extra_args` là tham số thêm (model, `--resume`, `--add-dir`...). Không gọi model, không ghi transcript.
+pub fn query_session(
+    extra_args: &[String],
+    cwd: &str,
+    subtypes: &[&str],
+) -> Result<ControlReplies, String> {
+    query_with(extra_args, cwd, subtypes)
+}
+
+fn query_with(
+    extra_args: &[String],
+    cwd: &str,
+    subtypes: &[&str],
+) -> Result<ControlReplies, String> {
     let bin = claude_bin()?;
     let mut child = Command::new(&bin)
         .args([
@@ -38,8 +59,8 @@ pub fn query(subtypes: &[&str]) -> Result<ControlReplies, String> {
             "stream-json",
             "--no-session-persistence",
         ])
-        // Thư mục dữ liệu của server, không phải project: CLI không đọc CLAUDE.md của một project nào
-        .current_dir(crate::infra::paths::app_data_dir())
+        .args(extra_args)
+        .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

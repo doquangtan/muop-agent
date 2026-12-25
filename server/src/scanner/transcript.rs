@@ -107,6 +107,7 @@ pub(super) fn parse_single_agent_step(
                 repo_tag,
                 tool_use_id: String::new(),
                 result_brief: String::new(),
+                image_urls: Vec::new(),
             });
         }
     }

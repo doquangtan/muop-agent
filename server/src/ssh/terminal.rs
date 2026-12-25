@@ -787,11 +787,17 @@ mod tests {
 
         // Đường dẫn không tồn tại -> fallback về home
         let missing = root.join("missing").to_string_lossy().into_owned();
-        assert_eq!(resolve_local_cwd(Some(&missing), Some(&home)), Some(home.clone()));
+        assert_eq!(
+            resolve_local_cwd(Some(&missing), Some(&home)),
+            Some(home.clone())
+        );
 
         // File thường (không phải thư mục) -> fallback về home
         let file_str = file.to_string_lossy().into_owned();
-        assert_eq!(resolve_local_cwd(Some(&file_str), Some(&home)), Some(home.clone()));
+        assert_eq!(
+            resolve_local_cwd(Some(&file_str), Some(&home)),
+            Some(home.clone())
+        );
 
         // Đường dẫn tương đối -> fallback về home
         assert_eq!(
@@ -800,7 +806,10 @@ mod tests {
         );
 
         // Rỗng / None -> fallback về home
-        assert_eq!(resolve_local_cwd(Some("   "), Some(&home)), Some(home.clone()));
+        assert_eq!(
+            resolve_local_cwd(Some("   "), Some(&home)),
+            Some(home.clone())
+        );
         assert_eq!(resolve_local_cwd(None, Some(&home)), Some(home.clone()));
 
         // Cả cwd và home đều không hợp lệ -> None

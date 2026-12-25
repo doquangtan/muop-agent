@@ -31,6 +31,9 @@ pub(super) struct ClaudeState {
     /// Kết quả tool gần nhất: (tool_use_id, tóm tắt ngắn), giữ tối đa `MAX_TOOL_RESULTS`
     #[serde(default)]
     pub(super) tool_results: Vec<(String, String)>,
+    /// Ảnh trong kết quả tool gần nhất: (tool_use_id, uuid dòng chứa kết quả, số ảnh)
+    #[serde(default)]
+    pub(super) tool_images: Vec<(String, String, usize)>,
     pub(super) indexed_bytes: u64,
     pub(super) steps_count: usize,
     pub(super) is_subagent: bool,
@@ -74,7 +77,7 @@ pub(super) fn session_id_of(path: &Path) -> Option<String> {
 /// Phiên bản cách dựng chỉ mục transcript Claude. Tăng khi đổi cách đọc dòng (làm chỉ mục cũ không còn đúng).
 /// v9: duyệt kế hoạch (`ExitPlanMode`) dựng thành bước người dùng `approved`.
 /// v10: bản tóm tắt nén ngữ cảnh (`isCompactSummary`) thành bước SYSTEM_MESSAGE, không còn là USER_INPUT.
-pub(super) const INDEX_VERSION: u32 = 10;
+pub(super) const INDEX_VERSION: u32 = 11;
 
 /// Khóa fingerprint lưu trong metadata. Có phiên bản nên đổi `INDEX_VERSION` làm mọi chỉ mục cũ bị dựng lại.
 pub(super) fn fp_key(fp: (u64, u64)) -> String {
@@ -109,6 +112,72 @@ fn record_tool_results(v: &Value, out: &mut Vec<(String, String)>) {
     if out.len() > MAX_TOOL_RESULTS {
         let drop = out.len() - MAX_TOOL_RESULTS;
         out.drain(..drop);
+    }
+}
+
+/// Số block `image` trong `content` của một tool_result (Claude `Read` ảnh trả ảnh dạng base64)
+fn tool_result_image_count(block: &Value) -> usize {
+    match block.get("content") {
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter(|p| p.get("type").and_then(|x| x.as_str()) == Some("image"))
+            .count(),
+        _ => 0,
+    }
+}
+
+/// Ghi vị trí ảnh trong các tool_result của một dòng `user`. Chỉ lưu id và số ảnh,
+/// không chép base64 vào SQLite; ảnh được đọc lại từ transcript khi cần.
+fn record_tool_images(v: &Value, out: &mut Vec<(String, String, usize)>) {
+    let uuid = v.get("uuid").and_then(|x| x.as_str()).unwrap_or("");
+    let Some(Value::Array(blocks)) = v.get("message").and_then(|m| m.get("content")) else {
+        return;
+    };
+    if uuid.is_empty() {
+        return;
+    }
+    for b in blocks {
+        if b.get("type").and_then(|x| x.as_str()) != Some("tool_result") {
+            continue;
+        }
+        let (Some(id), count) = (
+            b.get("tool_use_id").and_then(|x| x.as_str()),
+            tool_result_image_count(b),
+        ) else {
+            continue;
+        };
+        if count > 0 {
+            out.push((id.to_string(), uuid.to_string(), count));
+        }
+    }
+    if out.len() > MAX_TOOL_RESULTS {
+        let drop = out.len() - MAX_TOOL_RESULTS;
+        out.drain(..drop);
+    }
+}
+
+/// Gắn URL ảnh của kết quả tool vào đúng tool call (theo tool_use_id)
+fn attach_tool_images(
+    steps: &mut [AgentStep],
+    images: &[(String, String, usize)],
+    session_id: &str,
+) {
+    if images.is_empty() || session_id.is_empty() {
+        return;
+    }
+    for step in steps.iter_mut() {
+        for tc in step.tool_calls.iter_mut() {
+            if tc.tool_use_id.is_empty() {
+                continue;
+            }
+            let Some((_, uuid, count)) = images.iter().find(|(id, _, _)| *id == tc.tool_use_id)
+            else {
+                continue;
+            };
+            tc.image_urls = (0..*count)
+                .map(|i| crate::chat::attachments::transcript_attachment_url(session_id, uuid, i))
+                .collect();
+        }
     }
 }
 
@@ -491,6 +560,7 @@ fn build_assistant_step(
                         repo_tag: String::new(),
                         tool_use_id,
                         result_brief: String::new(),
+                        image_urls: Vec::new(),
                     });
                 }
                 _ => {}
@@ -670,6 +740,7 @@ fn advance(
                 }
                 record_agent_results(&v, &mut state.spawns);
                 record_tool_results(&v, &mut state.tool_results);
+                record_tool_images(&v, &mut state.tool_images);
                 if v.get("isMeta").and_then(|x| x.as_bool()).unwrap_or(false) {
                     continue;
                 }
@@ -1100,6 +1171,7 @@ pub(super) fn session_indexed(
     let rows = crate::infra::store::claude_line_rows(&id, None, tail);
     let mut steps = read_steps(path, &id, &rows);
     attach_tool_results(&mut steps, &state.tool_results);
+    attach_tool_images(&mut steps, &state.tool_images, &id);
     Some(build_session(path, &state, steps, with_lanes))
 }
 
@@ -1124,6 +1196,7 @@ pub(super) fn steps_page(
     let mut page = read_steps(path, &id, &rows);
     if let Some(state) = load_state(&id) {
         attach_tool_results(&mut page, &state.tool_results);
+        attach_tool_images(&mut page, &state.tool_images, &id);
     }
     let (_, total_steps) = meta_indexed(path)?;
     let earliest = page.first().map(|s| s.step_index).unwrap_or(0);
@@ -1305,6 +1378,54 @@ mod tool_result_tests {
     }
 
     #[test]
+    fn image_in_tool_result_is_attached_to_its_tool_call_and_readable() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let data = STANDARD.encode(b"PNGDATA");
+        let line = format!(
+            r#"{{"type":"user","uuid":"res-1","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"toolu_img","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{data}"}}}}]}},{{"type":"tool_result","tool_use_id":"toolu_txt","content":"ok"}}]}}}}"#
+        );
+        let v: Value = serde_json::from_str(&line).unwrap();
+        let mut images = Vec::new();
+        record_tool_images(&v, &mut images);
+        assert_eq!(
+            images,
+            vec![("toolu_img".to_string(), "res-1".to_string(), 1)]
+        );
+
+        let call = |id: &str| ToolCallInfo {
+            name: "Read".into(),
+            args: HashMap::new(),
+            summary_label: String::new(),
+            target_path: Some("/tmp/x.png".into()),
+            repo_tag: String::new(),
+            tool_use_id: id.into(),
+            result_brief: String::new(),
+            image_urls: Vec::new(),
+        };
+        let mut steps = vec![AgentStep {
+            tool_calls: vec![call("toolu_img"), call("toolu_txt")],
+            ..Default::default()
+        }];
+        attach_tool_images(&mut steps, &images, "sess-1");
+        assert_eq!(
+            steps[0].tool_calls[0].image_urls,
+            vec!["/api/chat/attachment?cid=sess-1&uuid=res-1&i=0".to_string()]
+        );
+        assert!(steps[0].tool_calls[1].image_urls.is_empty());
+
+        let dir = std::env::temp_dir().join(format!("muop-toolimg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("t.jsonl");
+        std::fs::write(&file, format!("{line}\n")).unwrap();
+        let (bytes, mime) =
+            crate::chat::attachments::read_transcript_image(&file, "res-1", 0).unwrap();
+        assert_eq!(bytes, b"PNGDATA");
+        assert_eq!(mime, "image/png");
+        assert!(crate::chat::attachments::read_transcript_image(&file, "res-1", 1).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn tool_result_line_is_recorded_and_attached_to_its_tool_call() {
         let line: Value = serde_json::from_str(
             r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_9","content":[{"type":"text","text":"{\"jobId\":\"job-7\",\"ok\":true}"}]}]}}"#,
@@ -1332,6 +1453,7 @@ mod tool_result_tests {
                 repo_tag: String::new(),
                 tool_use_id: "toolu_9".into(),
                 result_brief: String::new(),
+                image_urls: Vec::new(),
             }],
             input_tokens: 0,
             output_tokens: 0,

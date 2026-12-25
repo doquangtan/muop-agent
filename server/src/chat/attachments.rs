@@ -599,11 +599,23 @@ pub fn read_transcript_image(
         if v.get("uuid").and_then(|x| x.as_str()) != Some(uuid) {
             continue;
         }
+        // Ảnh nằm trực tiếp trong tin (người dùng đính kèm) hoặc lồng trong `tool_result`
+        // (kết quả `Read` ảnh của Claude), theo thứ tự xuất hiện.
         let image = v["message"]["content"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|b| b.get("type").and_then(|x| x.as_str()) == Some("image"))
+            .flat_map(|b| match b.get("type").and_then(|x| x.as_str()) {
+                Some("image") => vec![b],
+                Some("tool_result") => b
+                    .get("content")
+                    .and_then(|c| c.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter(|p| p.get("type").and_then(|x| x.as_str()) == Some("image"))
+                    .collect(),
+                _ => Vec::new(),
+            })
             .nth(index)
             .ok_or_else(|| "không có ảnh ở vị trí này".to_string())?;
         let data = image["source"]["data"]

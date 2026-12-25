@@ -16,6 +16,7 @@ import 'package:muop_agent/features/settings/data/permission_mode_repository_imp
 import 'package:muop_agent/features/settings/domain/permission_mode_repository.dart';
 import 'package:muop_agent/features/connection/data/connection_repository_impl.dart';
 import 'package:muop_agent/features/connection/domain/connection_repository.dart';
+import 'package:muop_agent/features/sftp/data/download_queue.dart';
 import 'package:muop_agent/features/sftp/data/local_sftp.dart';
 import 'package:muop_agent/features/sftp/data/sftp_repository_impl.dart';
 import 'package:muop_agent/features/sftp/data/sftp_transfers.dart';
@@ -51,6 +52,8 @@ import 'package:muop_agent/features/setup/data/setup_repository_impl.dart';
 import 'package:muop_agent/features/setup/domain/setup_repository.dart';
 import 'package:muop_agent/features/ssh/data/ssh_repository_impl.dart';
 import 'package:muop_agent/features/ssh/domain/ssh_repository.dart';
+import 'package:muop_agent/features/update/data/update_repository_impl.dart';
+import 'package:muop_agent/features/update/domain/update_repository.dart';
 
 /// Composition root: tạo một lần các kết nối và repository dùng chung cho toàn app.
 /// Presentation chỉ lấy các interface ở đây, không biết lớp data cụ thể.
@@ -84,6 +87,7 @@ class AppDependencies {
   /// Phiên "Máy này" và luồng tải xuống dùng chung cho mọi tính năng file (duyệt, chat, cây project)
   static final LocalSftp localSftp = LocalSftp(sftp);
   static final SftpTransfers sftpTransfers = SftpTransfers(sftp);
+  static final downloads = DownloadQueue();
   static final LspRepository lsp = LspRepositoryImpl();
   static final ZaloBotRepository zaloBot = ZaloBotRepositoryImpl();
   static final TelegramBotRepository telegramBot = TelegramBotRepositoryImpl();
@@ -98,6 +102,7 @@ class AppDependencies {
     socket,
   );
   static final SetupRepository setup = SetupRepositoryImpl(socket);
+  static final UpdateRepository update = UpdateRepositoryImpl(socket);
 
   /// Tạo [ConversationSyncController] dùng chung cổng [socket] và [sessions] cho ChatView.
   static ConversationSyncController createConversationSyncController(

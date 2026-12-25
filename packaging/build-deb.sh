@@ -32,8 +32,8 @@ BUNDLE="$ROOT/build/linux/x64/release/bundle"
 SERVER_STAGE="$OUT/${SERVER_PKG}_${DEB_VERSION}_${ARCH}"
 UI_STAGE="$OUT/${UI_PKG}_${DEB_VERSION}_${ARCH}"
 
-echo "==> Build server (Rust release)"
-(cd "$ROOT/server" && "$CARGO" build --release)
+echo "==> Build server (Rust release, MUOP_APP_VERSION=$DEB_VERSION)"
+(cd "$ROOT/server" && MUOP_APP_VERSION="$DEB_VERSION" "$CARGO" build --release)
 SERVER_BIN="$ROOT/server/target/release/muop-agent-server"
 
 echo "==> Build ứng dụng Linux (Flutter release)"
@@ -99,11 +99,15 @@ rm -rf "$SERVER_STAGE"
 mkdir -p \
     "$SERVER_STAGE/DEBIAN" \
     "$SERVER_STAGE/usr/bin" \
+    "$SERVER_STAGE/usr/lib/muop-agent/update" \
     "$SERVER_STAGE/usr/lib/systemd/user" \
     "$SERVER_STAGE/usr/share/icons/hicolor/256x256/apps" \
     "$SERVER_STAGE/usr/share/muop-agent/web" \
     "$SERVER_STAGE/usr/share/gnome-shell/extensions/muop-windows@muop.vn"
 install -m 0755 "$SERVER_BIN" "$SERVER_STAGE/usr/bin/muop-agent-server"
+# Script cài cập nhật OTA tách rời (chạy ngoài tiến trình server qua systemd-run --user)
+install -m 0755 "$ROOT/packaging/update/apply-linux.sh" \
+    "$SERVER_STAGE/usr/lib/muop-agent/update/apply.sh"
 # Bản web: máy chủ phục vụ ở cổng 8788, đọc qua MUOP_WEB_DIR (xem packaging/muop-agent-server.service)
 cp -a "$ROOT/build/web/." "$SERVER_STAGE/usr/share/muop-agent/web/"
 install -m 0644 "$ROOT/packaging/muop-agent-server.service" \

@@ -18,6 +18,9 @@ import 'package:muop_agent/features/proxy_auth/data/proxy_auth_api.dart';
 import 'package:muop_agent/features/proxy_auth/presentation/proxy_google_login_dialog.dart';
 import 'package:muop_agent/features/setup/presentation/setup_flow.dart';
 import 'package:muop_agent/features/permissions/presentation/mac_permissions_section.dart';
+import 'package:muop_agent/features/update/domain/update_entities.dart';
+import 'package:muop_agent/features/update/domain/update_repository.dart';
+import 'package:muop_agent/features/update/presentation/update_section.dart';
 
 /// Cấu hình IP máy chủ trong màn Cài đặt: địa chỉ đang dùng, kiểm tra kết nối, quét LAN,
 /// đăng nhập bằng Google (popup dialog) và danh sách máy đã kết nối trước đây.
@@ -26,10 +29,12 @@ class ServerConfigSection extends ConsumerStatefulWidget {
     super.key,
     this.proxyApi = const ProxyAuthApi(),
     this.connectionRepo,
+    this.updateRepo,
   });
 
   final ProxyAuthApi proxyApi;
   final ConnectionRepository? connectionRepo;
+  final UpdateRepository? updateRepo;
 
   @override
   ConsumerState<ServerConfigSection> createState() =>
@@ -39,6 +44,8 @@ class ServerConfigSection extends ConsumerStatefulWidget {
 class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
   late final ConnectionRepository _connectionRepo =
       widget.connectionRepo ?? AppDependencies.connection;
+  late final UpdateRepository _updateRepo =
+      widget.updateRepo ?? AppDependencies.update;
   final TextEditingController ipController = TextEditingController();
   RemotePingResult? pingResult;
   bool isPinging = false;
@@ -58,8 +65,10 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
   Map<String, List<ProxyNodeItem>> _proxyNodesByAccount = const {};
 
   bool _socketLive = false;
+  bool _serverUpdating = false;
   StreamSubscription<bool>? _liveSub;
   StreamSubscription<void>? _sessionChangesSub;
+  StreamSubscription<UpdateStatus>? _updateSub;
 
   @override
   void initState() {
@@ -67,8 +76,12 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
     final cur = ref.read(serverAddressProvider);
     ipController.text = cur.startsWith('https://') ? '' : cur;
     _socketLive = _connectionRepo.isSocketConnected;
+    _serverUpdating = _updateRepo.statusFor(cur)?.isUpdating == true;
     _liveSub = _connectionRepo.socketConnectionStream.listen((connected) {
       if (mounted) setState(() => _socketLive = connected);
+    });
+    _updateSub = _updateRepo.statusStream.listen((status) {
+      if (mounted) setState(() => _serverUpdating = status.isUpdating);
     });
     // Thiết bị bị thu hồi (Edge_Token bị bỏ) -> hiện lại nút "Nhập OTP" ngay, không chờ mở lại màn
     _sessionChangesSub = ProxyAuthSession.instance.sessionChanges.listen((_) {
@@ -82,6 +95,7 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
   void dispose() {
     _liveSub?.cancel();
     _sessionChangesSub?.cancel();
+    _updateSub?.cancel();
     ipController.dispose();
     super.dispose();
   }
@@ -433,6 +447,8 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
                   color:
                       (_socketLive
                               ? context.status.success
+                              : _serverUpdating
+                              ? colorScheme.primary
                               : context.status.warning)
                           .withAlpha(25),
                   borderRadius: BorderRadius.circular(10),
@@ -440,6 +456,8 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
                     color:
                         (_socketLive
                                 ? context.status.success
+                                : _serverUpdating
+                                ? colorScheme.primary
                                 : context.status.warning)
                             .withAlpha(120),
                   ),
@@ -452,10 +470,14 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
                         Icon(
                           _socketLive
                               ? Icons.sensors_rounded
+                              : _serverUpdating
+                              ? Icons.system_update_alt_rounded
                               : Icons.sync_problem_rounded,
                           size: 16,
                           color: _socketLive
                               ? context.status.success
+                              : _serverUpdating
+                              ? colorScheme.primary
                               : context.status.warning,
                         ),
                         const SizedBox(width: 6),
@@ -463,11 +485,15 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
                           child: Text(
                             _socketLive
                                 ? 'Socket.IO Realtime đang kết nối!'
+                                : _serverUpdating
+                                ? 'Đang khởi động lại để cập nhật, tự kết nối lại…'
                                 : 'Đang chờ kết nối Socket.IO...',
                             style: textTheme.labelMedium?.copyWith(
                               fontWeight: FontWeight.w800,
                               color: _socketLive
                                   ? context.status.success
+                                  : _serverUpdating
+                                  ? colorScheme.primary
                                   : context.status.warning,
                             ),
                           ),
@@ -627,6 +653,12 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
                     ),
                 ],
               ],
+              const Divider(height: 24),
+              UpdateSection(
+                serverAddress: serverAddress,
+                repository: _updateRepo,
+              ),
+              const SizedBox(height: 8),
             ],
           ),
         ),

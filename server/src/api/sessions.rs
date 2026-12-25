@@ -231,3 +231,40 @@ pub async fn handle_conversation_pin_set(
         Json(json!({"ok": true, "conversationId": cid, "pinned": pinned})),
     )
 }
+
+/// Phân rã cửa sổ ngữ cảnh: `GET /api/session/context?id=<cid>[&refresh=true]`.
+/// Lỗi nghiệp vụ trả HTTP 200 với `ok: false` và `error` để client hiển thị.
+pub async fn handle_session_context(
+    State(state): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let Some(id) = params
+        .get("id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "Thiếu id conversation"})),
+        );
+    };
+    let force = params
+        .get("refresh")
+        .is_some_and(|v| v == "true" || v == "1");
+    let streams = state
+        .active_streams
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let result = tokio::task::spawn_blocking(move || {
+        if crate::infra::store::hidden_conversation_ids().contains(&id) {
+            return crate::context_usage::ContextBreakdown::failure(&id, "Conversation đã bị xóa");
+        }
+        crate::context_usage::compute(&id, &streams, force)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        crate::context_usage::ContextBreakdown::failure("", "Không tính được context (lỗi nội bộ)")
+    });
+    (StatusCode::OK, Json(json!(result)))
+}
