@@ -15,6 +15,19 @@ abstract class ContextUsageRepository {
   });
 }
 
+/// URL của `GET /api/session/context`. Phải nối chuỗi sau địa chỉ gốc (không dùng `Uri.replace(path:)`):
+/// qua Proxy địa chỉ có tiền tố (ví dụ `https://host/proxy`), `replace(path:)` sẽ xóa tiền tố đó
+/// và yêu cầu không còn tới được máy chủ local.
+Uri contextUsageUri(
+  String address,
+  String conversationId, {
+  bool refresh = false,
+}) {
+  return Uri.parse('${normalizeBaseUrl(address)}/api/session/context').replace(
+    queryParameters: {'id': conversationId, if (refresh) 'refresh': 'true'},
+  );
+}
+
 class HttpContextUsageRepository implements ContextUsageRepository {
   const HttpContextUsageRepository();
 
@@ -24,10 +37,7 @@ class HttpContextUsageRepository implements ContextUsageRepository {
     required String conversationId,
     bool refresh = false,
   }) async {
-    final uri = Uri.parse(normalizeBaseUrl(address)).replace(
-      path: '/api/session/context',
-      queryParameters: {'id': conversationId, if (refresh) 'refresh': 'true'},
-    );
+    final uri = contextUsageUri(address, conversationId, refresh: refresh);
     try {
       // Claude phải nạp lại conversation bằng CLI (~2 giây), nên cho thời gian rộng
       final reply = await httpRequest(
