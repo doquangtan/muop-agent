@@ -9,7 +9,7 @@
 
 use super::{
     login_stage_slot, publish, reset_login_state, set_login_url, sync_quotas, EXPIRED_MSG,
-    LOGIN_TTL, SIGNED_OUT_BY_APP,
+    LOGIN_TTL, MAIN_SLOTS,
 };
 use crate::agy_hub::HubClient;
 use serde_json::{json, Value};
@@ -143,7 +143,7 @@ fn take_if_current(cancel: &Arc<AtomicBool>) -> bool {
 /// Đăng nhập xong: cập nhật trạng thái như luồng terminal cũ (`end_login` với `LoggedIn`)
 fn finish_logged_in() {
     reset_login_state();
-    SIGNED_OUT_BY_APP.store(false, Ordering::SeqCst);
+    MAIN_SLOTS.signed_out.store(false, Ordering::SeqCst);
     // Watcher của tài khoản lấy email, gói và quota ngay sau khi đăng nhập xong
     crate::agy_account::on_login_changed(true);
     publish("logged_in", true, "");

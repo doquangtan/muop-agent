@@ -95,6 +95,21 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
   }
 
+  /// Số spinner của thanh bận, không tính spinner tải riêng của picker tài khoản agy
+  /// ("Đang tải tài khoản agy…") và của chip quyền ("permission-mode-loading").
+  int busySpinnerCount() {
+    int inside(Key key) => find
+        .descendant(
+          of: find.byKey(key),
+          matching: find.byType(ThrottledSpinner),
+        )
+        .evaluate()
+        .length;
+    return find.byType(ThrottledSpinner).evaluate().length -
+        inside(const Key('agy-account-picker')) -
+        inside(const ValueKey('permission-mode-loading'));
+  }
+
   Finder composerField() => find.byKey(const Key('composer-text-field'));
 
   String composerText(WidgetTester tester) =>
@@ -117,7 +132,7 @@ void main() {
       await pumpCanvas(tester, schedulingInFlight: true);
       expect(find.text('Đang đặt lịch hẹn'), findsOneWidget);
       expect(find.text('Đang gửi lên máy chủ…'), findsOneWidget);
-      expect(find.byType(ThrottledSpinner), findsOneWidget);
+      expect(busySpinnerCount(), 1);
     },
   );
 
@@ -155,7 +170,7 @@ void main() {
       cancellingScheduleIds: {'sched-1'},
     );
     expect(find.text('Đang hủy lịch…'), findsOneWidget);
-    expect(find.byType(ThrottledSpinner), findsOneWidget);
+    expect(busySpinnerCount(), 1);
     final cancelButton = tester.widget<TextButton>(
       find.ancestor(of: find.text('Hủy'), matching: find.byType(TextButton)),
     );

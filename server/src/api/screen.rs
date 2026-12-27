@@ -714,6 +714,8 @@ pub async fn handle_server_shutdown(State(st): State<AppState>) -> Json<serde_js
         tokio::time::sleep(Duration::from_millis(300)).await;
         screen.stop().await;
         let _ = tokio::task::spawn_blocking(crate::agy_account::shutdown_hub).await;
+        // Tắt hẳn: dừng phiên D-Bus/keyring của mọi tài khoản sandbox (restart thì KHÔNG làm vậy)
+        let _ = tokio::task::spawn_blocking(crate::agy_sandbox::stop_all_sessions).await;
         tracing::info!("🛑 Nhận lệnh dừng server từ menu bar, đang thoát");
         std::process::exit(0);
     });

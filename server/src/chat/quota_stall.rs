@@ -81,6 +81,7 @@ pub fn check(state: &AppState) -> Vec<String> {
             remote_project: None,
             client_message_id: None,
             pm_mode: false,
+            agy_account_id: None,
         };
         stop_stalled(state, &cid, pid, &err.message);
         if remaining > 0 && !request.prompt.is_empty() {

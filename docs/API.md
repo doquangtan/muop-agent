@@ -42,7 +42,7 @@ Tài liệu này mô tả toàn bộ REST API và sự kiện Socket.IO do Rust 
 
 ### `GET /api/meta`
 
-`MetaPayload`: `projects`, `availableModels`, `effortLevels`, `modelLabels`, `modelContextLimits`, `hostname`, `lanIps`, `port`, `timestamp`. Khi chưa sẵn sàng trả `{ "error": "meta không sẵn sàng" }`.
+`MetaPayload`: `projects`, `availableModels`, `agySandboxModels` (`[{accountId, label, modelIds}]`: model agy của từng tài khoản sandbox đang đăng nhập, lấy qua `agy acp` của đúng tài khoản; rỗng nếu chưa có), `effortLevels`, `modelLabels`, `modelContextLimits`, `hostname`, `lanIps`, `port`, `timestamp`. Khi chưa sẵn sàng trả `{ "error": "meta không sẵn sàng" }`.
 
 `effortLevels` là các mức suy nghĩ CLI `claude` hỗ trợ, đọc từ `claude --help` (ví dụ `low, medium, high, xhigh, max`). Model Claude được phát dạng `claude-cli:<model>-<mức>`; khi chạy server tách hậu tố và truyền `--effort <mức>`. Rỗng nếu không đọc được CLI.
 
@@ -77,7 +77,7 @@ Không có dữ liệu thì `groups` rỗng và `error` ghi lý do; server khôn
 
 ### `GET /api/quota/agy`
 
-Quota Antigravity, đọc từ bảng `agy_account` (hub do server quản lý). Chưa có số liệu thì server hỏi hub ngay. Không còn đọc TUI.
+Quota Antigravity, đọc từ bảng `agy_account` (hub do server quản lý). Không còn đọc TUI. Query tùy chọn `accountId`: thiếu hoặc rỗng = tài khoản Main; `accountId=sb-...` = quota của đúng tài khoản sandbox (id sai định dạng hoặc không tồn tại trả `error` tiếng Việt, HTTP 200). Xem mục 11.1.
 
 ### `GET /api/quota/claude`
 
@@ -231,6 +231,7 @@ Gửi một prompt tới agent. Body `ChatSendRequest`:
 | `agentName` | string | Ví dụ `Coordinator`. |
 | `model` | string | `claude-cli:<model-id>` hoặc `agy:<model>`. |
 | `images` | array | Đính kèm (ảnh và tệp bất kỳ): `[{ "name", "mimeType", "dataBase64" }]`. Tối đa 10 đính kèm mỗi tin, trong đó tối đa 6 ảnh; mỗi ảnh và mỗi tệp tối đa 20MB (ảnh tính trước khi thu nhỏ). Server phân loại theo NỘI DUNG THẬT (PNG/JPEG/WebP là ảnh, mọi thứ khác là tệp), không tin `mimeType`. Vượt giới hạn: HTTP 400 với lỗi tiếng Việt, không lưu gì. Tin chỉ có tệp mà không có chữ dùng câu mặc định "Hãy đọc các tệp đính kèm.". |
+| `agyAccountId` | string \| null | Tài khoản agy sandbox (`sb-...`) cho conversation MỚI của provider agy. Rỗng/thiếu = Main. Conversation đã có thì dùng tài khoản đã gắn; xem mục 11.1. |
 | `clientMessageId` | string | Mã do app cấp, MỖI ý định gửi một mã (nút gửi, Enter và thử lại cùng một ý định dùng chung mã; hai tin giống hệt do người dùng chủ động gửi có hai mã khác nhau). Server đăng ký mã trước khi chạy provider: gửi lại cùng mã và cùng nội dung trả kết quả cũ, không chạy lượt thứ hai; cùng mã khác nội dung trả lỗi `clientMessageConflict`. Khóa giữ 7 ngày. |
 
 Phản hồi (dùng chung cho `POST /api/chat/send`, ack của socket `chat:send` và `GET /api/chat/message-status`):
@@ -275,6 +276,18 @@ Không có `clientMessageId` mà có `conversationId=<id>` thì trả danh sách
 ### `POST /api/chat/stop`
 
 Body: `{ "conversationId": "..." }`. Dừng lượt đang chạy của conversation. Phản hồi: `{ "ok": true, "stopped": <bool> }`.
+
+### `GET /api/settings/permission?provider=<claude|agy|codex>[&accountId=<id>][&conversationId=<id>]`, `POST /api/settings/permission`
+
+Quyền `ask`/`full` của provider. Body POST: `{ "provider", "mode": "ask"|"full", "accountId"?, "conversationId"? }` (hai trường tùy chọn; body cũ chỉ có `provider` và `mode` vẫn chạy). Với `agy`, quyền là preset toàn cục của hub **của tài khoản được chọn**:
+
+- `conversationId` đã gắn tài khoản sandbox thì dùng tài khoản đó, ưu tiên hơn `accountId`. Conversation chưa gắn (kể cả `new`) dùng `accountId`.
+- `accountId` rỗng hoặc `main` là Main (hành vi cũ).
+- Phản hồi `agy` có thêm `accountId` (khóa tài khoản: `main` hoặc `sb-...`). Đã đối chiếu với `handle_permission_mode_get` (`api/chat.rs`); route thật là `/api/settings/permission`, không có `/api/permission-mode`. Daemon bản cũ chưa trả trường này (chưa kiểm chứng trên bản mới).
+- Sandbox thiếu hub (chưa có token trong keyring hoặc hub không chạy): `{ "ok": false, "error": "Tài khoản sandbox <nhãn> chưa có hub (cần đăng nhập lại để ghi token vào keyring)" }`. Không rơi về Main.
+- Id sai định dạng hoặc sandbox không tồn tại: `ok: false` với lỗi tiếng Việt.
+
+Lỗi nghiệp vụ trả HTTP 200 với `ok: false`. Steer và hủy lượt agy đi qua hub của tài khoản gắn với conversation, không đổi API.
 
 ### `GET /api/chat/attachment`
 
@@ -416,6 +429,8 @@ Hiệu lực khi mức quota 5h còn lại tối thiểu > 0:
 
 `GET /api/delegation/models` trả thêm `coordinatorQuotaCeilingPct`.
 
+**Model của tài khoản agy sandbox trong điều phối (2026-12-26).** Id model có thể mang tài khoản ở cuối: `agy:<model>@<accountId>` (ví dụ `agy:gemini-4-neon-high@sb-6bb2a3d3dc4d`); không hậu tố = tài khoản chính. Dạng này dùng ở bảng Priority, `model` của task/kế hoạch, `assignedModel` và điều phối viên (`coordinatorModel`). Server tách hậu tố ở cửa gửi lượt (`chat::provider::normalize_account_model`): model gửi cho `agy` luôn sạch, tài khoản đi vào `agyAccountId` (người dùng chọn tường minh thắng). Hệ quả: quota, ngưỡng tối thiểu của điều phối viên, `running`/`maxConcurrent` và `delegate_quota` tính riêng từng tài khoản (`providers[]` có dòng `agy@<accountId>-gemini` / `-claude-gpt`, nhãn `Agy · <nhãn> · <nhóm>`); model khác tài khoản với điều phối viên không bị ngưỡng chặn. `GET /api/delegation/models` trả thêm `accountId` (null = tài khoản chính). `POST /api/delegation/reply` đổi sang model của tài khoản khác với worker đang có trả 409 (tạo task thay thế bằng `pm_add_task` + `replaces`). Danh sách model Dev để cấu hình lấy từ `agySandboxModels` của `GET /api/meta`; app ghép thành `agy:<model>@<accountId>`.
+
 ### `GET /api/delegation/quota?conversationId=<id>` (tool MCP `delegate_quota`)
 
 Chỉ đọc quota đã lưu (DB), không gọi CLI. `conversationId` là root hoặc thành viên của chuỗi (tool MCP nhận `parentConversationId`). Phản hồi `{ok, coordinatorModel, ceilingPct, providers, models, advice}`:
@@ -470,6 +485,10 @@ Khi có `replaces`, server đánh dấu task lỗi hoặc đang bị chặn bằ
 ### `POST /api/delegation/task/skip`
 
 Body `{planId, planTaskId, reason, unblockDependents}`. Bỏ qua task lỗi hoặc bị chặn. Nếu `unblockDependents=true`, task phụ thuộc được chạy khi đủ điều kiện. Nếu `false`, server hủy các task phụ thuộc còn chờ hoặc bị chặn. Trả `{ok, plan}`.
+
+### `POST /api/delegation/plan/cancel`
+
+Body `{ "planId": "...", "reason": "..." }` (`reason` tùy chọn). Hủy kế hoạch đang `approved`/`executing`/`verifying`/`needs_fix` và **ngắt ngay mọi worker con đang chạy**: dừng lượt chat của worker, đánh dấu task `cancelled`, hủy task đang chờ/bị chặn, đóng kế hoạch `cancelled` (sự kiện `plan_closed`). Trả `{ ok, plan, status }`; kế hoạch đã kết thúc trả 409 `Kế hoạch đã kết thúc.`. Khác `POST /api/delegation/plan/reject` (chỉ từ chối kế hoạch `pending_approval`/`approved`, không ngắt worker). Khóa chat mở khi kế hoạch `cancelled`. Flutter: nút **Hủy kế hoạch** trên banner khóa của composer (có hộp xác nhận, nhãn "Đang hủy…") và nút **Hủy plan** ở thẻ quyết định trên sơ đồ PM.
 
 ### `POST /api/delegation/plan/verify-report`
 
@@ -691,11 +710,14 @@ Trạng thái đăng nhập là `AgyAuthEvent`:
   "loginStage": "waiting_link | awaiting_token | verifying | awaiting_terms | ''",
   "error": "",
   "sshSessionId": "",
-  "sshHostId": 0
+  "sshHostId": 0,
+  "verificationUrl": "",
+  "verificationMessage": ""
 }
 ```
 
 - `login_terminal`: đang có terminal chạy `agy` (`sshSessionId`) để người dùng đăng nhập; dùng socket `ssh:attach` để hiện terminal.
+- `verificationUrl` / `verificationMessage`: có khi agy báo `VALIDATION_REQUIRED` (cần xác minh tài khoản). Sau khi người dùng mở link, gọi `POST /api/agy/verification/recheck` (`{ok, verified, verificationUrl, message, ...}`).
 - Mã Google dán vào app đi qua `POST /api/agy/auth/login/submit`. Mã trống, có khoảng trắng hoặc không có terminal thì `ok: false`, phase giữ nguyên.
 
 | Method | Path | Ghi chú |
@@ -706,8 +728,57 @@ Trạng thái đăng nhập là `AgyAuthEvent`:
 | POST | `/api/agy/auth/login/start` | Mở terminal đăng nhập. Bị từ chối nếu đã đăng nhập. |
 | POST | `/api/agy/auth/login/submit` | Body `{ "code": "..." }`. Ghi mã vào terminal đăng nhập. |
 | POST | `/api/agy/auth/login/cancel` | Đóng terminal, phase `cancelled`. |
+| POST | `/api/agy/verification/recheck` | Kiểm tra lại xác minh tài khoản sau khi người dùng mở `verificationUrl`. Trả `{ok, verified, verificationUrl, message}`. |
+| POST | `/api/agy/sandbox/accounts/:id/verification/recheck` | Như trên nhưng cho đúng tài khoản agy sandbox `:id` (hub và trạng thái xác minh cô lập theo tài khoản). Event `agy:auth:update` / `GET .../auth/status` của tài khoản sandbox cũng mang `verificationUrl` / `verificationMessage` của chính nó. |
 
-Trạng thái đăng nhập không dùng hub; dùng `agy models` và log agy. Luồng đăng nhập và các phase chi tiết nằm trong `AGENTS.md` mục 8.6l.
+Trạng thái đăng nhập của tài khoản Main: khi đăng nhập qua RPC hub thì trả trạng thái đã phát gần nhất (không hỏi lại); khi đang có terminal đăng nhập thì lấy từ terminal. Luồng đăng nhập và các phase chi tiết nằm trong `AGENTS.md` mục 8.6l.
+
+### 11.1. Tài khoản agy sandbox (`bwrap`, chỉ Linux)
+
+Mỗi tài khoản sandbox chạy `agy` trong `bwrap` với HOME riêng (`<app_data_dir>/agy-sandboxes/<id>/home`, quyền `0700`); thư mục project vẫn đọc-ghi chung ở đúng đường dẫn. Id có dạng `sb-` + 12 ký tự hex. Tài khoản Main giữ nguyên các route ở trên. Chi tiết: `docs/handoff/8.31-agy-sandbox-bwrap.md`.
+
+**DTO**
+
+- `AgySandboxAvailability`: `{ "supported": bool, "bwrapPath": string, "reason": string }`. `supported` là `false` ngoài Linux hoặc khi không tìm thấy `bwrap` (`reason` ghi lý do tiếng Việt, gợi ý cài `bubblewrap`).
+- `AgySandboxAccount`: `{ "id", "label", "email", "plan", "loggedIn", "hubRunning", "enabled", "shareGit", "shareSsh", "keyringReady" }`. `loggedIn` là `true` khi `email` không rỗng; `hubRunning` là hub riêng của tài khoản đang chạy. `enabled` hiện luôn `true` (chưa có route đổi).
+  - `keyringReady`: `true` khi phiên D-Bus + keyring riêng của tài khoản đã sẵn sàng, tức hub lưu được token vào keyring (mặc định `false` khi chưa dựng được).
+  - `shareGit`, `shareSsh`: cờ chia sẻ `~/.git-credentials`, `~/.config/git` và `~/.ssh` chỉ đọc vào sandbox (mặc định `false`); đổi qua `PATCH`.
+  - Đã đối chiếu với `server/src/models.rs` và `server/src/api/agy_sandbox.rs::to_dto`. **Chưa kiểm chứng trên daemon đang chạy**: bản build lúc 12:58 (2026-12-26) chưa trả ba trường này; cần `make build-server` và `make restart-daemon` rồi chạy `test_agy_sandbox_parity.py` (xem `docs/handoff/8.31-agy-sandbox-bwrap.md` mục 11).
+- `AgyAccountAuthEvent` (đáp của route auth sandbox và event socket sandbox): toàn bộ trường của `AgyAuthEvent` (mục 11 trên) kèm `accountId` (id sandbox).
+
+**Route**
+
+| Method | Path | Body | Ghi chú |
+| :--- | :--- | :--- | :--- |
+| GET | `/api/agy/sandbox` | — | `AgySandboxAvailability`. |
+| GET | `/api/agy/sandbox/accounts` | — | `[AgySandboxAccount]`. |
+| POST | `/api/agy/sandbox/accounts` | `{ "label" }` | Tạo tài khoản, thư mục HOME `0700`, gieo cấu hình MCP (`InheritFromMain`). Trả `AgySandboxAccount`. Nhãn rỗng, quá 60 ký tự hoặc có ký tự điều khiển: 400. Không có `bwrap`: 409. Lỗi giữa chừng thì xóa bản ghi và thư mục đã tạo. |
+| PATCH | `/api/agy/sandbox/accounts/:id` | `{ "label"?, "shareGit"?, "shareSsh"? }` | Đổi nhãn và/hoặc cờ chia sẻ git/ssh (trường thiếu thì giữ nguyên; không có gì để đổi thì báo lỗi nhãn rỗng). Trả `AgySandboxAccount`. Không có: 404. Đã đối chiếu với `AgySandboxRenameRequest` và `merged_sharing`; chưa kiểm chứng trên daemon đang chạy (xem DTO ở trên). |
+| DELETE | `/api/agy/sandbox/accounts/:id` | — | Trả `{ "ok": true }`. Đang có lượt chat của tài khoản chạy: 409. Thứ tự: dừng hub của tài khoản → xóa thư mục profile (chỉ trong `agy-sandboxes`, từ chối symlink) → xóa bản ghi và liên kết conversation. Không có: 404. |
+| GET | `/api/agy/sandbox/accounts/:id/auth/status` | — | `AgyAccountAuthEvent`. |
+| POST | `/api/agy/sandbox/accounts/:id/auth/login/start` | — | Mở terminal chạy `agy` trong sandbox của tài khoản (`sshSessionId` để attach như tài khoản Main). |
+| POST | `/api/agy/sandbox/accounts/:id/auth/login/submit` | `{ "code" }` | Ghi mã vào terminal đăng nhập của tài khoản. |
+| POST | `/api/agy/sandbox/accounts/:id/auth/login/cancel` | — | Đóng terminal, phase `cancelled`. |
+| POST | `/api/agy/sandbox/accounts/:id/auth/logout` | — | Đăng xuất tài khoản sandbox. |
+
+Lỗi nghiệp vụ của các route `auth/*` (id sai, tài khoản không có) trả HTTP 200 với `ok: false` và `error` trong `AgyAccountAuthEvent`; các route quản lý ở trên trả `{ "ok": false, "error" }` với mã HTTP 400/404/409/500.
+
+**Socket.IO**
+
+- `agy:auth:update` của tài khoản sandbox có thêm `accountId`: server phát trạng thái của mọi sandbox đã có trạng thái ngay khi client kết nối, và phát khi trạng thái của sandbox đó đổi. Event KHÔNG có `accountId` là tài khoản Main (client cũ bỏ qua trường lạ, nhưng không được coi event không có `accountId` là của sandbox).
+- Các ack `agy:auth:status|check|start|submit|cancel|logout` và `accounts:status` chỉ điều khiển tài khoản Main. Điều khiển sandbox dùng HTTP ở trên, không có ack socket riêng.
+
+**Conversation và chat**
+
+- `GET /api/conversation/agy-account?id=<conversationId>` → `{ "conversationId", "accountId" }`; `accountId` là `null` khi conversation dùng Main.
+- `PUT /api/conversation/agy-account` body `{ "conversationId", "accountId" }`: gắn tài khoản sandbox cho conversation; `accountId` rỗng/`null` thì gỡ (về Main). Đang có lượt chạy: 409. Tài khoản không có: 404; tài khoản đang tắt: 409; id sai định dạng: 400.
+- `POST /api/chat/send` nhận thêm `agyAccountId` (tùy chọn, camelCase). Rỗng hoặc thiếu = Main. Chỉ có tác dụng khi tạo conversation mới; conversation đã có thì dùng tài khoản đã gắn trong DB (không đổi giữa chừng).
+- Mọi `SessionSummary` (danh sách conversation) có `agyAccountId`: `sb-...` là tài khoản sandbox chứa conversation, rỗng là Main hoặc provider khác. Scanner gộp transcript của Main và mọi sandbox, nên cùng một `id` ở hai tài khoản vẫn là hai conversation tách bạch.
+
+**Quota**
+
+- `GET /api/quota/agy` (không có `accountId`) trả quota của tài khoản **Main**, như trước.
+- `GET /api/quota/agy?accountId=<id>` trả quota của đúng tài khoản sandbox (đã nối; cache quota riêng theo tài khoản, chỉ đọc DB, không mở hub). `accountId` thiếu, rỗng hoặc `main` = Main. Id sai định dạng → `QuotaReport` có `error` tiếng Việt, `groups` rỗng. Id đúng định dạng nhưng không có tài khoản trong DB → `error` "Không tìm thấy tài khoản agy sandbox này". Mọi lỗi này trả HTTP 200 như các lỗi quota khác.
 
 ---
 
@@ -1192,7 +1263,8 @@ Quy tắc xử lý (cũ, chỉ áp dụng cho nội dung): chỉ tin nhóm (`cha
 
 Khi model được chọn khác provider với conversation đang mở (Claude ↔ agy), app gửi lượt qua `POST /api/chat/handoff` thay vì `chat/send`. Cùng provider thì vẫn dùng `chat/send` (đổi model theo từng lượt).
 
-- `POST /api/chat/handoff` `{conversationId, prompt, projectPath, model, agentName, images, clientMessageId}` → `{ok, conversationId, projectPath, source, error}`. `conversationId` trả về là conversation đích; app chuyển sang đó (như lượt tạo conversation mới). Lỗi trả HTTP 400 với `error` tiếng Việt.
+- `POST /api/chat/handoff` `{conversationId, prompt, projectPath, model, agentName, images, clientMessageId, agyAccountId?}` → `{ok, conversationId, projectPath, source, error}`. `conversationId` trả về là conversation đích; app chuyển sang đó (như lượt tạo conversation mới). Lỗi trả HTTP 400 với `error` tiếng Việt.
+- `agyAccountId` (tùy chọn, chỉ khi `model` là `agy:*`): tài khoản agy của đích (`main` = tài khoản chính, `sb-...` = sandbox, bỏ trống = giữ tài khoản của nguồn nếu nguồn cũng là agy, ngược lại tài khoản chính). Khóa liên kết bàn giao gồm cả tài khoản (`agy` / `agy@<id>`), nên agy chính ↔ agy sandbox (và sandbox ↔ sandbox) đi qua bàn giao như Claude ↔ agy: tạo hoặc tiếp tục conversation ở tài khoản đích và mang lịch sử sang. `POST /api/chat/send` thường vào conversation agy có `agyAccountId` khác tài khoản đang gắn cũng được định tuyến qua bàn giao.
 - Lần đầu sang provider đó: tạo conversation đích, prompt kèm ngữ cảnh của conversation nguồn (`build_handoff_prompt`, lược theo ngân sách, có link trang chi tiết).
 - Các lần sau: tiếp tục đúng conversation đích đã liên kết, chỉ kèm các bước mới của nguồn kể từ mốc `src_synced_step` (`build_delta_prompt`).
 - Liên kết lưu trong bảng `local_handoffs(src_conversation_id, target_provider, target_conversation_id, src_synced_step)`. Mỗi lần bàn giao tạo hai dòng (nguồn → đích và đích → nguồn); mỗi chiều có mốc riêng.
@@ -1583,6 +1655,12 @@ Mọi endpoint trạng thái và sự kiện Socket.IO **`update:status`** (serv
   "blockedReason": null,
   "apkUrl": "https://agents.muop.vn/assets/downloads/muop-agent-1.2.0-1.apk",
   "installCommand": "curl -fsSL https://agents.muop.vn/install.sh | sh",
+  "mobile": {
+    "latestVersion": "1.2.0-1",
+    "publishedAt": "2026-12-25T10:00:00Z",
+    "notes": "## Có gì mới\n- Cập nhật OTA",
+    "apkUrl": "https://agents.muop.vn/assets/downloads/muop-agent-1.2.0-1.apk"
+  },
   "config": {
     "url": "https://agents.muop.vn",
     "autoCheck": true
@@ -1607,6 +1685,7 @@ Mọi endpoint trạng thái và sự kiện Socket.IO **`update:status`** (serv
 | `blockedReason` | `string \| null` | Lý do tiếng Việt chặn cài đặt khi đang có lượt chat hoặc kế hoạch PM ở trạng thái khóa đang chạy; `null` khi rảnh. |
 | `apkUrl` | `string \| null` | `<config.url>/assets/downloads/<file>` khi manifest khai báo asset `android-apk`; ngược lại `null`. |
 | `installCommand` | `string \| null` | `curl -fsSL <config.url>/install.sh | sh` cho máy khách cài thủ công; `null` khi `config.url` rỗng. |
+| `mobile` | `{ latestVersion, publishedAt, notes, apkUrl }` | Bản phát hành cho app di động (Android/iOS), TÁCH khỏi `state`/`latestVersion` của nhóm server + UI: luôn lấy từ manifest đã xác minh gần nhất (`latestVersion` là `version` của manifest, không bị ép về `currentVersion` khi server đã mới nhất). Các trường là `null`/rỗng khi chưa kiểm tra lần nào. `apkUrl` bằng `apkUrl` cấp trên. App tự so `latestVersion` với phiên bản của chính nó. |
 | `config` | `{ url: string, autoCheck: bool }` | `url` CỐ ĐỊNH theo bản build: `https://agents.muop.vn`, chỉ đổi khi biên dịch với biến môi trường `MUOP_UPDATE_URL` (không đọc từ DB, app không sửa được). `autoCheck` lưu trong `app_settings` (`update.auto_check`). |
 
 ### 26.2. Phân quyền và mã lỗi chung

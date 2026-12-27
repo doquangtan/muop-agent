@@ -6,8 +6,10 @@
 //!   chưa đăng nhập `authenticate` có thể mở luồng OAuth.
 //! Mỗi lần hỏi chạy một tiến trình `agy acp` rồi tắt nó đi.
 
+use super::AccountKey;
 use crate::chat::AGY_APP_DATA_ARG;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -19,8 +21,9 @@ use std::time::{Duration, Instant};
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// Thời gian giữ kết quả hỏi tài khoản (mỗi lần hỏi chạy một tiến trình `agy acp`, ~2 giây)
 const ACCOUNT_CACHE_TTL: Duration = Duration::from_secs(20);
-/// Kết quả gần nhất của `account_state` và thời điểm lấy
-static ACCOUNT_CACHE: Mutex<Option<(Instant, AccountState)>> = Mutex::new(None);
+/// Kết quả gần nhất của `account_state` theo tài khoản và thời điểm lấy
+static ACCOUNT_CACHE: Mutex<BTreeMap<AccountKey, (Instant, AccountState)>> =
+    Mutex::new(BTreeMap::new());
 /// Mã JSON-RPC của "Authentication required" (chưa đăng nhập)
 const AUTH_REQUIRED: i64 = -32000;
 
@@ -54,13 +57,29 @@ struct AcpProcess {
     stdin: ChildStdin,
     lines: Receiver<Value>,
     next_id: u64,
+    /// Tiến trình nằm trong nhóm riêng (sandbox: bwrap → bwrap → agy), dừng cả nhóm khi bỏ
+    own_group: bool,
 }
 
 impl AcpProcess {
-    fn start() -> Result<Self, String> {
-        let agy = crate::chat::agy_bin()?;
-        let mut child = Command::new(agy)
-            .args(["acp", AGY_APP_DATA_ARG])
+    /// Tài khoản chính chạy `agy acp` trực tiếp; sandbox chạy qua `agy_sandbox::wrap_command` (HOME riêng)
+    fn start(key: &AccountKey) -> Result<Self, String> {
+        let acp_args = ["acp", AGY_APP_DATA_ARG];
+        let (mut cmd, own_group) = match key {
+            AccountKey::Main => {
+                let agy = crate::chat::agy_bin()?;
+                let mut cmd = Command::new(agy);
+                cmd.args(acp_args);
+                (cmd, false)
+            }
+            AccountKey::Sandbox(id) => (super::sandbox_agy_command(id, &acp_args, &[])?, true),
+        };
+        #[cfg(unix)]
+        if own_group {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -84,6 +103,7 @@ impl AcpProcess {
             stdin,
             lines: rx,
             next_id: 1,
+            own_group,
         })
     }
 
@@ -130,6 +150,14 @@ impl AcpProcess {
 
 impl Drop for AcpProcess {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.own_group {
+            // Nhóm tiến trình do `process_group(0)`: pgid = pid của bwrap ngoài cùng
+            // SAFETY: killpg chỉ gửi tín hiệu tới nhóm của tiến trình con vừa tạo.
+            unsafe {
+                libc::killpg(self.child.id() as libc::pid_t, libc::SIGKILL);
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -138,20 +166,29 @@ impl Drop for AcpProcess {
 /// Đăng nhập và gói của tài khoản agy đang dùng (hỏi qua ACP, không đọc log).
 /// Lỗi tiến trình hoặc hết giờ trả `Err`, để người gọi không nhầm là chưa đăng nhập.
 pub fn account_state() -> Result<AccountState, String> {
+    account_state_for(&AccountKey::Main)
+}
+
+/// Như [`account_state`] cho tài khoản `key`. Tài khoản sandbox chỉ hỏi ACP trong sandbox của nó
+/// (không dùng hub: hub đang chạy là của tài khoản chính, và quy tắc 8.6l không dùng hub để kiểm tra đăng nhập).
+pub fn account_state_for(key: &AccountKey) -> Result<AccountState, String> {
     if let Ok(guard) = ACCOUNT_CACHE.lock() {
-        if let Some((at, state)) = guard.as_ref() {
+        if let Some((at, state)) = guard.get(key) {
             if at.elapsed() < ACCOUNT_CACHE_TTL {
                 return Ok(state.clone());
             }
         }
     }
-    // Hỏi hub trước, như extension Antigravity (`GetUserStatus`). ACP chỉ dùng khi hub không trả lời được.
-    let state = match account_state_via_hub() {
-        Ok(state) => state,
-        Err(_) => query_account_state()?,
+    let state = match key {
+        // Hỏi hub trước, như extension Antigravity (`GetUserStatus`). ACP chỉ dùng khi hub không trả lời được.
+        AccountKey::Main => match account_state_via_hub() {
+            Ok(state) => state,
+            Err(_) => query_account_state(key)?,
+        },
+        AccountKey::Sandbox(_) => query_account_state(key)?,
     };
     if let Ok(mut guard) = ACCOUNT_CACHE.lock() {
-        *guard = Some((Instant::now(), state.clone()));
+        guard.insert(key.clone(), (Instant::now(), state.clone()));
     }
     Ok(state)
 }
@@ -198,15 +235,15 @@ pub(crate) fn parse_hub_account_state(v: &Value) -> Result<AccountState, String>
     Err(format!("hub chưa trả trạng thái tài khoản: {err}"))
 }
 
-/// Bỏ cache trạng thái tài khoản (gọi khi đăng nhập hoặc đăng xuất đổi trạng thái)
-pub fn invalidate_account_cache() {
+/// Bỏ cache trạng thái của một tài khoản; tài khoản khác giữ nguyên
+pub fn invalidate_account_cache_for(key: &AccountKey) {
     if let Ok(mut guard) = ACCOUNT_CACHE.lock() {
-        *guard = None;
+        guard.remove(key);
     }
 }
 
-fn query_account_state() -> Result<AccountState, String> {
-    let mut acp = AcpProcess::start()?;
+fn query_account_state(key: &AccountKey) -> Result<AccountState, String> {
+    let mut acp = AcpProcess::start(key)?;
     acp.request(
         "initialize",
         json!({"protocolVersion": 1, "clientCapabilities": {}}),
@@ -257,6 +294,16 @@ pub fn list_models() -> Result<Vec<(String, String)>, String> {
 /// Danh sách model qua hub (`GetAvailableModels`), đã lọc bằng [`hub_chat_models`].
 pub fn list_models_via_hub() -> Result<Vec<(String, String)>, String> {
     let client = crate::agy_account::login_hub_client()?;
+    models_from_hub(&client)
+}
+
+/// Danh sách model qua hub của đúng tài khoản `key` (mở hub nếu chưa chạy). Dùng cho tài khoản sandbox.
+pub fn list_models_via_hub_for(key: &AccountKey) -> Result<Vec<(String, String)>, String> {
+    let client = crate::agy_account::ensure_hub_for(key)?;
+    models_from_hub(&client)
+}
+
+fn models_from_hub(client: &crate::agy_hub::HubClient) -> Result<Vec<(String, String)>, String> {
     let v = client.call(
         "GetAvailableModels",
         &json!({}),
@@ -433,7 +480,13 @@ pub(crate) fn model_version_key(id: &str) -> Vec<u64> {
 }
 
 fn list_models_via_acp() -> Result<Vec<(String, String)>, String> {
-    let mut acp = AcpProcess::start()?;
+    list_models_via_acp_for(&AccountKey::Main)
+}
+
+/// Danh sách model qua `session/new` của `agy acp` chạy đúng tài khoản `key` (sandbox: trong bwrap của nó).
+/// Dùng cho tài khoản sandbox khi hub của tài khoản đó không có token (xem `docs/handoff/8.31`).
+pub fn list_models_via_acp_for(key: &AccountKey) -> Result<Vec<(String, String)>, String> {
+    let mut acp = AcpProcess::start(key)?;
     acp.request(
         "initialize",
         json!({"protocolVersion": 1, "clientCapabilities": {}}),
@@ -475,7 +528,7 @@ fn list_models_via_acp() -> Result<Vec<(String, String)>, String> {
 /// Hỏi agy qua ACP để CLI dùng token hiện tại (làm mới khi sắp hết hạn). Không dùng cache. Kết quả không quan trọng:
 /// việc token có được làm mới hay không được kiểm tra bằng hạn trong file token.
 pub fn touch_auth() -> Result<(), String> {
-    let mut acp = AcpProcess::start()?;
+    let mut acp = AcpProcess::start(&AccountKey::Main)?;
     acp.request(
         "initialize",
         json!({"protocolVersion": 1, "clientCapabilities": {}}),
@@ -488,31 +541,57 @@ pub fn touch_auth() -> Result<(), String> {
 
 /// Đăng xuất qua ACP (`auth.logout` trong `agentCapabilities` của agy). Chỉ gửi lệnh: việc token đã bị xóa
 /// được kiểm tra bằng [`account_state`] ở nơi gọi. Xóa cache trạng thái để lần hỏi sau không dùng kết quả cũ.
-pub fn logout() -> Result<(), String> {
-    // Đăng xuất qua hub (`AuthLogout`) trước; ACP chỉ dùng khi hub không làm được
-    if let Ok(client) = crate::agy_account::login_hub_client() {
-        if client
-            .call("AuthLogout", &json!({}), std::time::Duration::from_secs(30))
-            .is_ok()
-        {
-            invalidate_account_cache();
-            return Ok(());
+pub fn logout(key: &AccountKey) -> Result<(), String> {
+    // Đăng xuất qua hub (`AuthLogout`) trước; ACP chỉ dùng khi hub không làm được.
+    // Hub chỉ phục vụ tài khoản chính: sandbox đăng xuất thẳng qua ACP trong sandbox của nó.
+    if key.is_main() {
+        if let Ok(client) = crate::agy_account::login_hub_client() {
+            if client
+                .call("AuthLogout", &json!({}), std::time::Duration::from_secs(30))
+                .is_ok()
+            {
+                invalidate_account_cache_for(key);
+                return Ok(());
+            }
         }
     }
-    let mut acp = AcpProcess::start()?;
+    let mut acp = AcpProcess::start(key)?;
     acp.request(
         "initialize",
         json!({"protocolVersion": 1, "clientCapabilities": {}}),
     )
     .map_err(|e| e.to_string())?;
     let result = acp.request("logout", json!({})).map_err(|e| e.to_string());
-    invalidate_account_cache();
+    invalidate_account_cache_for(key);
     result.map(|_| ())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Cache trạng thái ACP theo khóa: bỏ cache của sandbox A không đụng B hay tài khoản chính
+    #[test]
+    fn account_cache_is_per_key() {
+        let a = crate::agy_auth::sandbox_key("t4-acp-a").unwrap();
+        let b = crate::agy_auth::sandbox_key("t4-acp-b").unwrap();
+        let st = |tier: &str| AccountState {
+            logged_in: true,
+            tier: tier.to_string(),
+        };
+        {
+            let mut g = ACCOUNT_CACHE.lock().unwrap();
+            g.insert(a.clone(), (Instant::now(), st("A")));
+            g.insert(b.clone(), (Instant::now(), st("B")));
+        }
+        // Còn trong TTL thì trả thẳng từ cache, không chạy tiến trình nào
+        assert_eq!(account_state_for(&a).unwrap().tier, "A");
+        assert_eq!(account_state_for(&b).unwrap().tier, "B");
+        invalidate_account_cache_for(&a);
+        let g = ACCOUNT_CACHE.lock().unwrap();
+        assert!(!g.contains_key(&a));
+        assert!(g.contains_key(&b));
+    }
 
     #[test]
     fn tier_name_reads_antigravity_meta() {

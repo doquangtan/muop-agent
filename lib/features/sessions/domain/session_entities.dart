@@ -1190,6 +1190,20 @@ class ModelQuotaGroup {
 }
 
 /// Metadata chung của server (`meta:update`, `GET /api/meta`): project, model, máy chủ
+/// Model agy của một tài khoản sandbox đang đăng nhập (lấy qua hub của tài khoản đó). `modelIds` là id
+/// đầy đủ (`agy:<model>`), cùng id với tài khoản chính nhưng chạy bằng tài khoản này.
+class AgySandboxModelSet {
+  const AgySandboxModelSet({
+    required this.accountId,
+    required this.label,
+    required this.modelIds,
+  });
+
+  final String accountId;
+  final String label;
+  final List<String> modelIds;
+}
+
 class ServerMeta {
   const ServerMeta({
     required this.projects,
@@ -1202,10 +1216,14 @@ class ServerMeta {
     this.effortLevels = const [],
     this.workspaceRoot = '',
     this.homeDir = '',
+    this.agySandboxModels = const [],
   });
 
   final List<ProjectWorkspace> projects;
   final List<String> availableModels;
+
+  /// Model của từng tài khoản agy sandbox (rỗng nếu không có tài khoản nào đăng nhập)
+  final List<AgySandboxModelSet> agySandboxModels;
 
   /// Nhãn hiển thị theo id model, lấy từ `agy models`
   final Map<String, String> modelLabels;
@@ -1254,6 +1272,22 @@ class ServerMeta {
     if (json['lanIps'] is List) {
       ips.addAll((json['lanIps'] as List).map((e) => '$e'));
     }
+    final sandboxSets = <AgySandboxModelSet>[];
+    if (json['agySandboxModels'] is List) {
+      for (final item in json['agySandboxModels'] as List) {
+        if (item is! Map) continue;
+        sandboxSets.add(
+          AgySandboxModelSet(
+            accountId: '${item['accountId'] ?? ''}',
+            label: '${item['label'] ?? ''}',
+            modelIds: [
+              if (item['modelIds'] is List)
+                for (final m in item['modelIds'] as List) '$m',
+            ],
+          ),
+        );
+      }
+    }
     return ServerMeta(
       projects: projects,
       availableModels: models,
@@ -1268,6 +1302,7 @@ class ServerMeta {
       ],
       workspaceRoot: '${json['workspaceRoot'] ?? ''}',
       homeDir: '${json['homeDir'] ?? ''}',
+      agySandboxModels: sandboxSets,
     );
   }
 }

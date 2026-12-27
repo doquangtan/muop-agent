@@ -233,7 +233,9 @@ pub fn fetch_latest_chat_model(conversation_id: &str) -> Result<Option<Value>, S
     if !is_valid_conversation_id(conversation_id) {
         return Err("Mã conversation không hợp lệ".to_string());
     }
-    let client = crate::agy_account::hub_client()
+    // Hub của đúng tài khoản gắn với conversation (sandbox chưa đăng nhập thì báo lỗi, không dùng hub Main)
+    let account = super::agy_account_of(conversation_id)?;
+    let client = super::pick_hub_client(&account, crate::agy_account::hub_client_for)?
         .ok_or_else(|| "Hub agy chưa chạy hoặc chưa kết nối được".to_string())?;
     let body = json!({ "cascadeId": conversation_id });
     let response = client.call(RPC_METHOD, &body, RPC_TIMEOUT)?;

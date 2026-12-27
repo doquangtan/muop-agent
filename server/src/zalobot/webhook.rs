@@ -244,6 +244,7 @@ pub async fn handle_event(state: AppState, payload: Value, event_id: Option<i64>
         remote_project: None,
         client_message_id: Some(client_id.clone()),
         pm_mode: false,
+        agy_account_id: None,
     };
     send_typing_once(inc.chat_id.clone()).await;
     let res = crate::chat::handoff::send_routed(state.clone(), req).await;

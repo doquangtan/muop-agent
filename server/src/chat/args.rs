@@ -75,7 +75,13 @@ pub fn agy_preset_is_full(preset: &str) -> bool {
 /// Đọc preset toàn cục của hub agy và trả `true` nếu agy đang hỏi trước khi chạy lệnh.
 /// Không gọi được hub thì coi là toàn quyền (hành vi cũ).
 pub fn agy_permission_is_ask() -> bool {
-    let Some(client) = crate::agy_account::hub_client() else {
+    agy_permission_is_ask_for(&crate::agy_account::AccountKey::Main)
+}
+
+/// Như [`agy_permission_is_ask`] nhưng cho hub của một tài khoản cụ thể (mỗi tài khoản sandbox có preset riêng).
+#[allow(dead_code)]
+pub fn agy_permission_is_ask_for(account: &crate::agy_account::AccountKey) -> bool {
+    let Some(client) = crate::agy_account::hub_client_for(account) else {
         return false;
     };
     client
@@ -94,9 +100,13 @@ pub fn agy_permission_is_ask() -> bool {
         .unwrap_or(false)
 }
 
-/// Đặt preset toàn cục của hub agy: toàn quyền (TURBO) hoặc hỏi (DEFAULT). Áp dụng cho cả Antigravity IDE.
-pub fn agy_set_preset(full: bool) -> Result<(), String> {
-    let client = crate::agy_account::hub_client()
+/// Đặt preset toàn cục của hub agy của một tài khoản: toàn quyền (TURBO) hoặc hỏi (DEFAULT). Áp dụng cho cả Antigravity IDE.
+#[allow(dead_code)]
+pub fn agy_set_preset_for(
+    account: &crate::agy_account::AccountKey,
+    full: bool,
+) -> Result<(), String> {
+    let client = pick_hub_client(account, crate::agy_account::hub_client_for)?
         .ok_or_else(|| "Chưa đăng nhập agy hoặc hub chưa chạy".to_string())?;
     let preset = if full {
         "AGENT_PERMISSION_PRESET_TURBO"
@@ -194,6 +204,210 @@ pub(super) fn claude_args(
     args.push("--add-dir".to_string());
     args.push(cwd.to_string());
     args
+}
+
+// ---------------------------------------------------------------------------
+// Tài khoản agy của conversation (Main hoặc sandbox bwrap)
+// ---------------------------------------------------------------------------
+
+/// Lỗi khi tài khoản sandbox chưa đăng nhập hoặc hub của nó không chạy. Không bao giờ rơi về Main.
+pub(crate) fn sandbox_not_logged_in_error(label: &str) -> String {
+    format!("Tài khoản sandbox {label} chưa đăng nhập")
+}
+
+/// Lỗi khi đổi tài khoản của conversation đã có lượt chạy (lịch sử nằm trong thư mục profile của tài khoản cũ).
+pub(crate) const ACCOUNT_CHANGE_AFTER_TURN_ERR: &str = "Không đổi được tài khoản agy của cuộc hội thoại đã có lượt chạy: \
+lịch sử gắn với dữ liệu của tài khoản hiện tại, đổi sẽ mất lịch sử. Hãy tạo cuộc hội thoại mới để dùng tài khoản khác.";
+
+/// Nhãn hiển thị của tài khoản (nhãn người dùng đặt cho sandbox, hoặc mã nếu không đọc được).
+pub(crate) fn account_label(account: &crate::agy_account::AccountKey) -> String {
+    match account {
+        crate::agy_account::AccountKey::Main => "chính".to_string(),
+        crate::agy_account::AccountKey::Sandbox(id) => {
+            match crate::infra::store::get_agy_sandbox_account(id) {
+                Ok(Some(row)) if !row.label.trim().is_empty() => row.label,
+                _ => id.clone(),
+            }
+        }
+    }
+}
+
+/// Tài khoản agy của conversation: đọc từ store (rỗng hoặc chưa gắn = Main).
+pub(crate) fn agy_account_of(
+    conversation_id: &str,
+) -> Result<crate::agy_account::AccountKey, String> {
+    let linked = if conversation_id.is_empty() {
+        None
+    } else {
+        crate::infra::store::get_conversation_agy_account(conversation_id)
+    };
+    crate::agy_account::AccountKey::from_account_id(linked.as_deref())
+}
+
+/// Chọn tài khoản cho lượt chat từ liên kết đã lưu và tài khoản client yêu cầu (`agyAccountId`).
+/// Conversation đã có lượt (`is_resume`) không được đổi tài khoản; conversation mới lấy tài khoản được yêu cầu.
+pub(crate) fn resolve_turn_account(
+    linked: Option<&str>,
+    requested: Option<&str>,
+    is_resume: bool,
+) -> Result<crate::agy_account::AccountKey, String> {
+    use crate::agy_account::AccountKey;
+    let current = AccountKey::from_account_id(linked)?;
+    let Some(requested) = requested.map(str::trim) else {
+        return Ok(current);
+    };
+    let wanted = AccountKey::from_account_id(Some(requested))?;
+    if is_resume && wanted != current {
+        return Err(ACCOUNT_CHANGE_AFTER_TURN_ERR.to_string());
+    }
+    Ok(wanted)
+}
+
+/// Chọn hub theo tài khoản bằng hàm tra cứu `lookup`.
+/// - Main: trả đúng kết quả của `lookup` (`None` được phép, caller giữ hành vi cũ là dùng ACP).
+/// - Sandbox: không có hub thì báo lỗi "chưa đăng nhập", không bao giờ rơi về hub của Main.
+pub(crate) fn pick_hub_client<F>(
+    account: &crate::agy_account::AccountKey,
+    lookup: F,
+) -> Result<Option<crate::agy_hub::HubClient>, String>
+where
+    F: FnOnce(&crate::agy_account::AccountKey) -> Option<crate::agy_hub::HubClient>,
+{
+    match account {
+        crate::agy_account::AccountKey::Main => Ok(lookup(account)),
+        crate::agy_account::AccountKey::Sandbox(_) => match lookup(account) {
+            Some(client) => Ok(Some(client)),
+            None => Err(sandbox_not_logged_in_error(&account_label(account))),
+        },
+    }
+}
+
+/// Hub lượt chat (Cascade) của tài khoản, mở hub nếu chưa chạy.
+pub(crate) fn chat_hub_client_of(
+    account: &crate::agy_account::AccountKey,
+) -> Result<Option<crate::agy_hub::HubClient>, String> {
+    pick_hub_client(account, crate::agy_account::chat_hub_client_for)
+}
+
+/// Ghi liên kết conversation → tài khoản sandbox (conversation mới). Main không cần liên kết.
+pub(crate) fn link_conversation_account(account: &crate::agy_account::AccountKey, cid: &str) {
+    let crate::agy_account::AccountKey::Sandbox(id) = account else {
+        return;
+    };
+    if cid.is_empty() || cid == "new" {
+        return;
+    }
+    if crate::infra::store::get_conversation_agy_account(cid).as_deref() == Some(id.as_str()) {
+        return;
+    }
+    if let Err(e) = crate::infra::store::set_conversation_agy_account(cid, id) {
+        eprintln!("[AGY_ACCOUNT] không gắn conversation {cid} với tài khoản sandbox {id}: {e}");
+    }
+}
+
+#[cfg(test)]
+mod account_routing_tests {
+    use super::*;
+    use crate::agy_account::AccountKey;
+    use crate::agy_hub::HubClient;
+    use std::cell::RefCell;
+
+    fn sandbox(id: &str) -> AccountKey {
+        AccountKey::Sandbox(id.to_string())
+    }
+
+    #[test]
+    fn main_conversation_keeps_main_hub_and_allows_missing_hub() {
+        let seen = RefCell::new(Vec::new());
+        let picked = pick_hub_client(&AccountKey::Main, |a| {
+            seen.borrow_mut().push(a.clone());
+            Some(HubClient::new(1111, "main"))
+        })
+        .unwrap();
+        assert!(picked.is_some());
+        assert_eq!(*seen.borrow(), vec![AccountKey::Main]);
+        // Main không có hub: không lỗi, caller dùng ACP như cũ
+        assert!(pick_hub_client(&AccountKey::Main, |_| None)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn sandbox_conversation_uses_its_own_hub_not_main() {
+        let seen = RefCell::new(Vec::new());
+        let picked = pick_hub_client(&sandbox("acc-1"), |a| {
+            seen.borrow_mut().push(a.clone());
+            Some(HubClient::new(2222, "sb"))
+        })
+        .unwrap();
+        assert!(picked.is_some());
+        assert_eq!(*seen.borrow(), vec![sandbox("acc-1")]);
+    }
+
+    #[test]
+    fn sandbox_without_hub_reports_not_logged_in_instead_of_main() {
+        let err = pick_hub_client(&sandbox("acc-9"), |_| None).unwrap_err();
+        // Không có nhãn trong DB thì nhãn là mã tài khoản
+        assert_eq!(err, "Tài khoản sandbox acc-9 chưa đăng nhập");
+        assert_eq!(
+            sandbox_not_logged_in_error("Công việc"),
+            "Tài khoản sandbox Công việc chưa đăng nhập"
+        );
+    }
+
+    #[test]
+    fn new_conversation_takes_requested_account() {
+        assert_eq!(
+            resolve_turn_account(None, Some("acc-1"), false).unwrap(),
+            sandbox("acc-1")
+        );
+        assert_eq!(
+            resolve_turn_account(None, Some("main"), false).unwrap(),
+            AccountKey::Main
+        );
+        assert_eq!(
+            resolve_turn_account(None, Some(""), false).unwrap(),
+            AccountKey::Main
+        );
+        assert_eq!(
+            resolve_turn_account(None, None, false).unwrap(),
+            AccountKey::Main
+        );
+    }
+
+    #[test]
+    fn existing_conversation_keeps_linked_account() {
+        assert_eq!(
+            resolve_turn_account(Some("acc-1"), None, true).unwrap(),
+            sandbox("acc-1")
+        );
+        assert_eq!(
+            resolve_turn_account(None, None, true).unwrap(),
+            AccountKey::Main
+        );
+        // Yêu cầu trùng tài khoản hiện tại thì hợp lệ
+        assert_eq!(
+            resolve_turn_account(Some("acc-1"), Some("acc-1"), true).unwrap(),
+            sandbox("acc-1")
+        );
+        assert_eq!(
+            resolve_turn_account(None, Some("main"), true).unwrap(),
+            AccountKey::Main
+        );
+    }
+
+    #[test]
+    fn changing_account_after_first_turn_is_rejected() {
+        let err = resolve_turn_account(Some("acc-1"), Some("acc-2"), true).unwrap_err();
+        assert_eq!(err, ACCOUNT_CHANGE_AFTER_TURN_ERR);
+        assert!(resolve_turn_account(None, Some("acc-1"), true).is_err());
+        assert!(resolve_turn_account(Some("acc-1"), Some("main"), true).is_err());
+    }
+
+    #[test]
+    fn invalid_account_id_is_rejected() {
+        assert!(resolve_turn_account(None, Some("../etc"), false).is_err());
+    }
 }
 
 #[cfg(test)]

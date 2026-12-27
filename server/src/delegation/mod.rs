@@ -202,10 +202,23 @@ pub fn current_quota_pct_map() -> HashMap<String, u8> {
             }
         }
     }
+    // Quota riêng của từng tài khoản agy sandbox có model trong bảng Priority (chỉ đọc quota đã lưu)
+    let mut sandbox_reports: HashMap<String, crate::models::QuotaReport> = HashMap::new();
     for rule in get_settings().models {
         let (provider, model) = chat::provider::resolve_model(&rule.model);
+        let account = chat::provider::split_account(&rule.model).1;
+        if let (Provider::Agy, Some(account)) = (provider, account) {
+            sandbox_reports
+                .entry(account.to_string())
+                .or_insert_with(|| {
+                    crate::scanner::agy_quota_report_for_account(Some(account), false)
+                });
+        }
         let report = match provider {
-            Provider::Agy => &snap.agy,
+            Provider::Agy => match account {
+                Some(account) => &sandbox_reports[account],
+                None => &snap.agy,
+            },
             Provider::ClaudeCli => &snap.claude,
             Provider::Codex => &codex,
         };
@@ -846,6 +859,7 @@ async fn start_task_inner(
         remote_project: None,
         client_message_id: None,
         pm_mode: false,
+        agy_account_id: None,
     };
     // Chốt thời điểm gọi sub-agent TRƯỚC khi chờ CLI/hub khởi tạo (1–2s),
     // tránh `spawned_at` bị trễ sang khe giữa hai lượt và làm mất chip `Agent map · N`.
@@ -990,6 +1004,14 @@ pub async fn reply_task(
         if provider_source_of_model(model) != row.child_provider || model.starts_with("peer:") {
             return Err((409, "Chưa thể tiếp tục task qua provider khác mà vẫn giữ theo dõi worker. Hãy tạo task thay thế với model đó.".to_string()));
         }
+        // Dữ liệu hội thoại agy nằm riêng theo tài khoản: không đổi tài khoản của worker đang có
+        if provider_source_of_model(model) == "agy" {
+            let want = chat::provider::split_account(model).1.map(str::to_string);
+            let have = store::get_conversation_agy_account(&row.child_conversation_id);
+            if want.unwrap_or_default() != have.unwrap_or_default() {
+                return Err((409, "Chưa thể tiếp tục task sang tài khoản agy khác mà vẫn giữ theo dõi worker. Hãy tạo task thay thế với model đó.".to_string()));
+            }
+        }
         let running = plan::begin_reply(&state, &row, model)?;
         let registration = mapping
             .entry(row.child_conversation_id.clone())
@@ -1009,6 +1031,7 @@ pub async fn reply_task(
         remote_project: None,
         client_message_id: None,
         pm_mode: false,
+        agy_account_id: None,
     };
     let resp = launch_worker(state.clone(), send_req, row.root_conversation_id.clone()).await;
     let error = if !resp.ok {
@@ -1486,6 +1509,7 @@ fn finish_worker(state: &AppState, row: &DelegatedTaskRow, finish: WorkerFinish)
                     remote_project: None,
                     client_message_id: None,
                     pm_mode: false,
+                    agy_account_id: None,
                 };
                 let resp =
                     launch_worker(st.clone(), send_req, row_clone.root_conversation_id.clone())

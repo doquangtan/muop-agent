@@ -1225,7 +1225,11 @@ pub(crate) fn stop_turn(state: &AppState, cid: &str) -> bool {
             Some(live.client.clone())
         }
         // Câu hỏi chờ trả lời: luồng theo dõi đã kết thúc, chỉ còn hub giữ bước đang chờ
-        None => crate::agy_account::chat_hub_running(),
+        // Hub lượt chat của đúng tài khoản gắn với conversation (Main nếu chưa gắn)
+        None => match super::agy_account_of(cid) {
+            Ok(account) => crate::agy_account::chat_hub_running_for(&account),
+            Err(_) => crate::agy_account::chat_hub_running(),
+        },
     };
     if let Some(client) = client {
         if let Err(e) = client.call(

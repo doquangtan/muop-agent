@@ -216,6 +216,7 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
       labels: _meta.labels,
       effortLevels: _meta.effortLevels,
       existing: existing,
+      accountLabels: _meta.accountLabels,
     );
     if (picked != null && mounted) {
       _addModel(picked);
@@ -291,8 +292,7 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
                         _StepperRow(
                           compact: compact,
                           label: 'Độ sâu tối đa (maxDepth)',
-                          helper:
-                              '1 = chỉ PM chính giao việc; 2–4 = sub-agent được phép giao tiếp xuống tầng dưới.',
+                          helper: '1 = chỉ PM chính giao việc; 2–4 = sub-agent được phép giao tiếp xuống tầng dưới.',
                           value: _draft.maxDepth,
                           min: 1,
                           max: 4,
@@ -306,8 +306,7 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
                         _StepperRow(
                           compact: compact,
                           label: 'Số slot sub-agent (maxSubagents)',
-                          helper:
-                              'Số sub-agent được giữ slot cùng lúc trong một cây PM (đang chạy hoặc chờ chạy). Sub-agent xong, lỗi hoặc bị hủy sẽ trả slot; kế hoạch được phép nhiều task hơn số slot.',
+                          helper: 'Số sub-agent được giữ slot cùng lúc trong một cây PM (đang chạy hoặc chờ chạy). Sub-agent xong, lỗi hoặc bị hủy sẽ trả slot; kế hoạch được phép nhiều task hơn số slot.',
                           value: _draft.maxSubagents,
                           min: 1,
                           max: 50,
@@ -321,8 +320,7 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
                         _StepperRow(
                           compact: compact,
                           label: 'Chạy đồng thời tối đa',
-                          helper:
-                              'Giới hạn số sub-agent chạy cùng lúc trong một cây conversation (tránh 429).',
+                          helper: 'Giới hạn số sub-agent chạy cùng lúc trong một cây conversation (tránh 429).',
                           value: _draft.maxConcurrentTotal,
                           min: 1,
                           max: 10,
@@ -338,8 +336,7 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
                           keyPrefix: 'delegation-max-task-retries',
                           compact: compact,
                           label: 'Số lần thử lại task lỗi',
-                          helper:
-                              'Số lần model chính được resume (delegate_reply) một task con bị lỗi; quá số này phải thay bằng task mới hoặc bỏ qua (0–10).',
+                          helper: 'Số lần model chính được resume (delegate_reply) một task con bị lỗi; quá số này phải thay bằng task mới hoặc bỏ qua (0–10).',
                           value: _draft.maxTaskRetries,
                           min: 0,
                           max: 10,
@@ -355,8 +352,7 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
                           keyPrefix: 'delegation-decision-timeout-mins',
                           compact: compact,
                           label: 'Thời gian chờ quyết định (phút)',
-                          helper:
-                              'Thời gian tối đa chờ model chính quyết định khi có task lỗi (1–240 phút).',
+                          helper: 'Thời gian tối đa chờ model chính quyết định khi có task lỗi (1–240 phút).',
                           value: _draft.decisionTimeoutMins,
                           min: 1,
                           max: 240,
@@ -372,8 +368,7 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
                           keyPrefix: 'delegation-max-verify-rounds',
                           compact: compact,
                           label: 'Số vòng kiểm chứng tối đa',
-                          helper:
-                              'Số lần model chính được yêu cầu kiểm chứng và sửa lại trước khi đóng kế hoạch (1–10).',
+                          helper: 'Số lần model chính được yêu cầu kiểm chứng và sửa lại trước khi đóng kế hoạch (1–10).',
                           value: _draft.maxVerifyRounds,
                           min: 1,
                           max: 10,
@@ -389,8 +384,7 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
                           keyPrefix: 'delegation-quota-ceiling',
                           compact: compact,
                           label: 'Quota 5h còn lại tối thiểu (%)',
-                          helper:
-                              'Không giao việc cho model cùng CLI với điều phối viên khi quota 5h còn lại thấp hơn mức này. 0 = tắt.',
+                          helper: 'Không giao việc cho model cùng CLI với điều phối viên khi quota 5h còn lại thấp hơn mức này. 0 = tắt.',
                           value: _draft.coordinatorQuotaCeilingPct,
                           min: 0,
                           max: 100,
@@ -611,6 +605,7 @@ class _ModelRuleCard extends StatelessWidget {
       rule.model,
       labels: meta.labels,
       effortLevels: meta.effortLevels,
+      accountLabels: meta.accountLabels,
     );
     if (effortOpts.length > 1) {
       return PopupMenuButton<String>(
@@ -860,6 +855,7 @@ class _ModelRuleCard extends StatelessWidget {
       rule.model,
       labels: meta.labels,
       effortLevels: meta.effortLevels,
+      accountLabels: meta.accountLabels,
     );
 
     final decoration = BoxDecoration(
@@ -1085,9 +1081,7 @@ class _SaveBar extends StatelessWidget {
       key: const Key('delegation-save-button'),
       onPressed: saving ? null : onSave,
       style: compact
-          ? FilledButton.styleFrom(
-              minimumSize: const Size(double.infinity, 44),
-            )
+          ? FilledButton.styleFrom(minimumSize: const Size(double.infinity, 44))
           : null,
       icon: saving
           ? const SizedBox(
@@ -1206,16 +1200,12 @@ class _Card extends StatelessWidget {
                 Expanded(
                   child: Text(
                     title,
-                    style: (compact
-                            ? textTheme.titleSmall
-                            : textTheme.titleMedium)
-                        ?.copyWith(fontWeight: FontWeight.w700),
+                    style:
+                        (compact ? textTheme.titleSmall : textTheme.titleMedium)
+                            ?.copyWith(fontWeight: FontWeight.w700),
                   ),
                 ),
-                if (trailing != null) ...[
-                  const SizedBox(width: 8),
-                  trailing!,
-                ],
+                if (trailing != null) ...[const SizedBox(width: 8), trailing!],
               ],
             ),
             const SizedBox(height: 12),

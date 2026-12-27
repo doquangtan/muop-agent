@@ -55,6 +55,38 @@ pub fn conversation_paths_in(
         .collect()
 }
 
+/// File phụ của agy theo conversation ngoài `brain/` và `conversations/`: ghi chú (`annotations/<id>.pbtxt`)
+/// và khóa hiện diện (`presence/<id>.lock`). Chỉ trả về đường dẫn tồn tại.
+pub fn agy_extra_paths(antigravity: &Path, cid: &str) -> Vec<PathBuf> {
+    [
+        antigravity.join("annotations").join(format!("{cid}.pbtxt")),
+        antigravity.join("presence").join(format!("{cid}.lock")),
+    ]
+    .into_iter()
+    .filter(|p| fs::symlink_metadata(p).is_ok())
+    .collect()
+}
+
+/// Xóa dữ liệu agy của một conversation trong MỘT gốc `.gemini/antigravity` (Main hoặc sandbox):
+/// brain, DB hội thoại, ghi chú, khóa hiện diện. Trả về số đường dẫn đã xóa.
+pub fn purge_agy_root(antigravity: &Path, cid: &str) -> Result<usize, String> {
+    if !is_safe_conversation_id(cid) {
+        return Err("Conversation id không hợp lệ".to_string());
+    }
+    let mut paths = conversation_paths_in(
+        cid,
+        &antigravity.join("brain"),
+        &antigravity.join("conversations"),
+        // Không có thư mục project Claude trong gốc agy
+        &antigravity.join("__no_claude_projects__"),
+    );
+    paths.extend(agy_extra_paths(antigravity, cid));
+    for p in &paths {
+        remove_path(p)?;
+    }
+    Ok(paths.len())
+}
+
 /// Tìm mọi rollout trùng UUID, kể cả bản lưu trữ và bản trùng tên phiên ở ngày khác.
 fn codex_rollout_paths(cid: &str, home: &Path) -> Result<Vec<PathBuf>, String> {
     let mut paths = Vec::new();
@@ -243,6 +275,42 @@ mod tests {
         assert!(brain.join("cid-2").exists());
         assert!(conv.join("cid-2.db").exists());
         assert!(proj.join("cid-2.jsonl").exists());
+    }
+
+    #[test]
+    fn purges_sandbox_agy_root_including_annotations_and_presence() {
+        // Gốc agy của tài khoản sandbox: mô phỏng `<home>/.gemini/antigravity`
+        let t = TempDir::new("sandbox-root");
+        let root = t.path().join("antigravity");
+        fs::create_dir_all(root.join("brain/cid-1/.system_generated")).unwrap();
+        fs::create_dir_all(root.join("brain/cid-2")).unwrap();
+        fs::create_dir_all(root.join("conversations")).unwrap();
+        fs::create_dir_all(root.join("annotations")).unwrap();
+        fs::create_dir_all(root.join("presence")).unwrap();
+        for ext in ["db", "db-wal", "db-shm"] {
+            fs::write(root.join(format!("conversations/cid-1.{ext}")), b"x").unwrap();
+        }
+        fs::write(root.join("conversations/cid-2.db"), b"x").unwrap();
+        fs::write(root.join("annotations/cid-1.pbtxt"), b"x").unwrap();
+        fs::write(root.join("annotations/cid-2.pbtxt"), b"x").unwrap();
+        fs::write(root.join("presence/cid-1.lock"), b"").unwrap();
+
+        // brain + 3 file db + annotation + presence
+        assert_eq!(purge_agy_root(&root, "cid-1").unwrap(), 6);
+        assert!(!root.join("brain/cid-1").exists());
+        assert!(!root.join("conversations/cid-1.db").exists());
+        assert!(!root.join("annotations/cid-1.pbtxt").exists());
+        assert!(!root.join("presence/cid-1.lock").exists());
+        // Conversation khác và lần xóa lặp lại đều an toàn
+        assert!(root.join("brain/cid-2").exists());
+        assert!(root.join("annotations/cid-2.pbtxt").exists());
+        assert_eq!(purge_agy_root(&root, "cid-1").unwrap(), 0);
+        // Gốc không tồn tại (tài khoản bị xóa khỏi đĩa) không phải lỗi
+        assert_eq!(
+            purge_agy_root(&t.path().join("khong-co"), "cid-1").unwrap(),
+            0
+        );
+        assert!(purge_agy_root(&root, "../etc").is_err());
     }
 
     #[test]

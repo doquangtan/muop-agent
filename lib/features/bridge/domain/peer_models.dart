@@ -70,10 +70,19 @@ bool needsHandoff({
   required String conversationId,
   required String conversationSource,
   required bool isPeerConversation,
+  String conversationAgyAccountId = '',
+  String? targetAgyAccountId,
 }) {
   if (isPeerModel(model) || isPeerConversation) return false;
   if (conversationId.isEmpty || conversationSource.isEmpty) return false;
-  return providerOfModel(model) != conversationSource;
+  final provider = providerOfModel(model);
+  if (provider != conversationSource) return true;
+  // Cùng là agy nhưng khác tài khoản (chính ↔ sandbox, sandbox ↔ sandbox): dữ liệu hội thoại nằm riêng
+  // theo tài khoản nên lượt đi qua bàn giao. `targetAgyAccountId` null là chưa chọn gì (giữ tài khoản cũ).
+  if (provider == 'agy' && targetAgyAccountId != null) {
+    return targetAgyAccountId.trim() != conversationAgyAccountId.trim();
+  }
+  return false;
 }
 
 /// Nhãn hiển thị của model máy phụ. Không gắn tên máy vào nhãn: menu gom model theo khối
@@ -105,7 +114,10 @@ String? peerBlockReason({
 /// Tiêu đề conversation máy phụ trong sidebar. Không gắn tag chữ: conversation máy phụ được
 /// nhận biết bằng màu (tertiary). Bỏ nhãn `[Từ máy …]` của bản cũ còn trong lịch sử.
 String peerSessionTitle({required String title}) {
-  final t = title.trim().replaceFirst(RegExp(r'^\[Từ máy [^\]]*\]\s*'), '').trim();
+  final t = title
+      .trim()
+      .replaceFirst(RegExp(r'^\[Từ máy [^\]]*\]\s*'), '')
+      .trim();
   return t.isEmpty ? '(không tiêu đề)' : t;
 }
 

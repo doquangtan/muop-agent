@@ -486,6 +486,10 @@ pub struct ChatSendRequest {
     /// Bật chế độ Project Manager cho lượt gửi này (server tiêm ngữ cảnh delta).
     #[serde(default)]
     pub pm_mode: bool,
+    /// Tài khoản agy chạy lượt này (JSON `agyAccountId`). Rỗng/thiếu = tài khoản chính (Main). Chỉ chọn được
+    /// khi conversation chưa có lượt nào; PM, worker và bot luôn để `None`.
+    #[serde(default)]
+    pub agy_account_id: Option<String>,
 }
 
 /// Thư mục project trên máy khác: các địa chỉ có thể dùng để kết nối tới máy đó và đường dẫn tuyệt đối
@@ -1331,6 +1335,20 @@ pub struct SessionSummary {
     pub is_interrupted: bool,
     pub files_count: usize,
     pub pending_plans: Vec<PlanArtifactInfo>,
+    /// Mã tài khoản agy sandbox (`sb-...`) chứa conversation; rỗng = tài khoản chính (Main) hoặc
+    /// provider khác. JSON cũ không có trường này vẫn đọc được (mặc định rỗng).
+    #[serde(default)]
+    pub agy_account_id: String,
+}
+
+/// Model của một tài khoản agy sandbox trong `meta:update`. `modelIds` là id đầy đủ (`agy:<model>`),
+/// cùng id với tài khoản chính nhưng chạy bằng hub của tài khoản sandbox này.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgySandboxModelsDto {
+    pub account_id: String,
+    pub label: String,
+    pub model_ids: Vec<String>,
 }
 
 /// Metadata dùng chung (project, model, máy chủ): `meta:update`
@@ -1339,6 +1357,9 @@ pub struct SessionSummary {
 pub struct MetaPayload {
     pub projects: Vec<ProjectWorkspace>,
     pub available_models: Vec<String>,
+    /// Model agy của từng tài khoản sandbox đang bật (chỉ có khi đã đăng nhập và lấy được model)
+    #[serde(default)]
+    pub agy_sandbox_models: Vec<AgySandboxModelsDto>,
     /// Các mức suy nghĩ (effort) CLI hỗ trợ, đọc từ `claude --help`; rỗng nếu không đọc được
     pub effort_levels: Vec<String>,
     pub model_labels: HashMap<String, String>,
@@ -2210,4 +2231,135 @@ pub struct PmPlanEditRequest {
     pub remove_task_ids: Vec<String>,
     #[serde(default)]
     pub replies: Vec<PmPlanReply>,
+}
+
+/// Tài khoản agy chạy trong sandbox `bwrap` (màn Tài khoản).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgySandboxAccount {
+    pub id: String,
+    pub label: String,
+    pub email: String,
+    pub plan: String,
+    /// Đã đăng nhập (đã có email của tài khoản).
+    pub logged_in: bool,
+    /// Hub agy riêng của tài khoản đang chạy.
+    pub hub_running: bool,
+    pub enabled: bool,
+    /// Chia sẻ `~/.git-credentials` và `~/.config/git` chỉ đọc vào sandbox (mặc định tắt).
+    #[serde(default)]
+    pub share_git: bool,
+    /// Chia sẻ `~/.ssh` và socket `SSH_AUTH_SOCK` chỉ đọc vào sandbox (mặc định tắt).
+    #[serde(default)]
+    pub share_ssh: bool,
+    /// Phiên D-Bus + keyring riêng của tài khoản đã sẵn sàng (hub lưu được token).
+    #[serde(default)]
+    pub keyring_ready: bool,
+}
+
+/// Máy này có chạy được agy trong sandbox không (Linux + có `bwrap`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgySandboxAvailability {
+    pub supported: bool,
+    /// Đường dẫn `bwrap` đã dò được, rỗng nếu không có.
+    pub bwrap_path: String,
+    /// Lý do không khả dụng (tiếng Việt), rỗng nếu `supported`.
+    pub reason: String,
+}
+
+/// `POST /api/agy/sandbox/accounts`
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgySandboxCreateRequest {
+    #[serde(default)]
+    pub label: String,
+}
+
+/// `PATCH /api/agy/sandbox/accounts/:id`
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgySandboxRenameRequest {
+    /// Nhãn mới; rỗng/thiếu khi chỉ đổi cờ chia sẻ (và không có cờ nào thì báo lỗi nhãn rỗng).
+    #[serde(default)]
+    pub label: String,
+    /// Bật/tắt chia sẻ git; thiếu thì giữ nguyên.
+    #[serde(default)]
+    pub share_git: Option<bool>,
+    /// Bật/tắt chia sẻ ssh; thiếu thì giữ nguyên.
+    #[serde(default)]
+    pub share_ssh: Option<bool>,
+}
+
+/// `PUT /api/conversation/agy-account`; `accountId` rỗng hoặc thiếu nghĩa là gỡ tài khoản.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationAgyAccountRequest {
+    #[serde(default)]
+    pub conversation_id: String,
+    #[serde(default)]
+    pub account_id: Option<String>,
+}
+
+#[cfg(test)]
+mod agy_account_id_dto_tests {
+    use super::*;
+
+    fn summary_json_without_account() -> serde_json::Value {
+        serde_json::json!({
+            "id": "c1", "title": "t", "createdAt": "", "updatedAt": "", "status": "completed",
+            "currentPhase": "completed", "projectName": "p", "projectPath": "/p", "source": "agy",
+            "contextTokens": 0, "contextModel": "", "isRunning": false, "isInterrupted": false,
+            "filesCount": 0, "pendingPlans": []
+        })
+    }
+
+    #[test]
+    fn session_summary_old_json_without_agy_account_id_still_parses() {
+        let s: SessionSummary = serde_json::from_value(summary_json_without_account()).unwrap();
+        assert_eq!(s.agy_account_id, "");
+        assert!(!s.pinned);
+    }
+
+    #[test]
+    fn session_summary_new_json_round_trips_camel_case_account_id() {
+        let mut v = summary_json_without_account();
+        v["agyAccountId"] = serde_json::json!("sb-abc");
+        let s: SessionSummary = serde_json::from_value(v).unwrap();
+        assert_eq!(s.agy_account_id, "sb-abc");
+        let out = serde_json::to_value(&s).unwrap();
+        assert_eq!(out["agyAccountId"], "sb-abc");
+        assert!(out.get("agy_account_id").is_none());
+    }
+
+    #[test]
+    fn session_summary_ignores_unknown_fields_like_old_clients() {
+        let mut v = summary_json_without_account();
+        v["fieldFromTheFuture"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<SessionSummary>(v).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod chat_send_account_tests {
+    use super::*;
+
+    #[test]
+    fn old_json_without_agy_account_id_still_parses() {
+        let req: ChatSendRequest =
+            serde_json::from_str(r#"{"prompt":"hi","conversationId":"c1","model":"agy:x"}"#)
+                .unwrap();
+        assert_eq!(req.agy_account_id, None);
+        assert_eq!(req.prompt, "hi");
+    }
+
+    #[test]
+    fn json_with_agy_account_id_parses() {
+        let req: ChatSendRequest =
+            serde_json::from_str(r#"{"prompt":"hi","agyAccountId":"work-1"}"#).unwrap();
+        assert_eq!(req.agy_account_id.as_deref(), Some("work-1"));
+        let null_req: ChatSendRequest =
+            serde_json::from_str(r#"{"prompt":"hi","agyAccountId":null}"#).unwrap();
+        assert_eq!(null_req.agy_account_id, None);
+    }
 }

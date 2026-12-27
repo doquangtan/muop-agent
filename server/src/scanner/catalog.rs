@@ -389,9 +389,26 @@ pub(super) fn agy_context_for(
 }
 
 /// Nhãn hiển thị của mọi model, key là id đầy đủ (ví dụ `agy:gemini-4-argon-medium`)
+/// Id model của mọi tài khoản agy sandbox, kèm hậu tố tài khoản (`agy:<model>@<accountId>`): dạng định danh
+/// dùng trong điều phối (bảng Priority, điều phối viên) để phân biệt với model cùng tên của tài khoản chính.
+pub fn agy_sandbox_qualified_model_ids() -> Vec<String> {
+    agy_sandbox_models()
+        .into_iter()
+        .flat_map(|set| {
+            let account = set.account_id;
+            set.models
+                .into_iter()
+                .map(move |m| crate::chat::provider::qualify_account(&m.id, Some(&account)))
+        })
+        .collect()
+}
+
 pub fn model_labels() -> HashMap<String, String> {
     let mut labels: HashMap<String, String> =
         agy_models().into_iter().map(|m| (m.id, m.label)).collect();
+    for sb in agy_sandbox_models() {
+        labels.extend(sb.models.into_iter().map(|m| (m.id, m.label)));
+    }
     // Nhãn model Claude suy ra từ id (không bảng cố định); khóa là id đầy đủ có mức suy luận
     for id in crate::claude::code::claude_model_ids() {
         let model = id.strip_prefix("claude-cli:").unwrap_or(&id);
@@ -466,4 +483,155 @@ mod codex_models_tests {
         assert!(parse_codex_models(&json!({})).is_empty());
         assert!(parse_codex_models(&json!({"data": "không phải mảng"})).is_empty());
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Model của từng tài khoản agy sandbox (hỏi qua hub của đúng tài khoản đó, cache theo id tài khoản)
+// ---------------------------------------------------------------------------------------------
+
+/// Thời gian chờ trước khi thử lại một tài khoản sandbox vừa lấy model lỗi
+const SANDBOX_MODELS_RETRY: Duration = Duration::from_secs(60);
+
+static SANDBOX_AGY_MODELS: OnceLock<Mutex<HashMap<String, AgyModelsCache>>> = OnceLock::new();
+
+fn sandbox_models_cache() -> &'static Mutex<HashMap<String, AgyModelsCache>> {
+    SANDBOX_AGY_MODELS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Model của một tài khoản sandbox đã đăng nhập và đang bật
+#[derive(Debug, Clone)]
+pub struct SandboxAgyModels {
+    pub account_id: String,
+    pub label: String,
+    pub models: Vec<AgyModel>,
+}
+
+/// Danh sách model của tài khoản sandbox `id` qua hub của tài khoản đó. Lỗi (chưa đăng nhập, hub không chạy)
+/// trả `None`; [`reload_sandbox_agy_models`] sẽ xóa model cũ để không hiện model của tài khoản đã đăng xuất.
+pub fn fetch_sandbox_agy_models(id: &str) -> Result<Vec<AgyModel>, String> {
+    let key = crate::agy_auth::sandbox_key(id)?;
+    let models: Vec<AgyModel> = crate::agy_auth::acp::list_models_via_acp_for(&key)?
+        .into_iter()
+        .map(|(model_id, label)| AgyModel {
+            id: format!("agy:{model_id}"),
+            label,
+        })
+        .collect();
+    if models.is_empty() {
+        return Err("hub trả danh sách model rỗng".into());
+    }
+    Ok(models)
+}
+
+/// Lấy lại model của một tài khoản sandbox và ghi vào cache (chặn luồng; gọi trong job nền).
+pub fn reload_sandbox_agy_models(id: &str) {
+    let now = Instant::now();
+    match fetch_sandbox_agy_models(id) {
+        Ok(models) => {
+            save_persisted_sandbox_models(id, &models);
+            if let Ok(mut map) = sandbox_models_cache().lock() {
+                let entry = sandbox_entry(&mut map, id);
+                entry.refreshing = false;
+                entry.fetched_at = Some(now);
+                entry.retry_at = None;
+                entry.models = models;
+            }
+        }
+        Err(e) => {
+            // Lỗi tạm thời (hub, ACP) thì giữ model đã biết; đăng xuất/xóa tài khoản mới bỏ hẳn (xem forget).
+            eprintln!("[AGY_MODELS] lấy model của tài khoản sandbox {id} lỗi: {e}");
+            if let Ok(mut map) = sandbox_models_cache().lock() {
+                let entry = sandbox_entry(&mut map, id);
+                entry.refreshing = false;
+                entry.fetched_at = Some(now);
+                entry.retry_at = Some(now + SANDBOX_MODELS_RETRY);
+            }
+        }
+    }
+}
+
+/// Entry cache của một tài khoản; lần đầu nạp model đã lưu (DB) để snapshot đầu tiên đã có model sau restart.
+fn sandbox_entry<'a>(
+    map: &'a mut HashMap<String, AgyModelsCache>,
+    id: &str,
+) -> &'a mut AgyModelsCache {
+    map.entry(id.to_string()).or_insert_with(|| AgyModelsCache {
+        fetched_at: None,
+        retry_at: None,
+        models: load_persisted_sandbox_models(id),
+        refreshing: false,
+    })
+}
+
+fn persisted_sandbox_models_key(id: &str) -> String {
+    format!("agy_sandbox_models:{id}")
+}
+
+fn load_persisted_sandbox_models(id: &str) -> Vec<AgyModel> {
+    crate::infra::store::get_app_setting(&persisted_sandbox_models_key(id))
+        .and_then(|raw| serde_json::from_str::<Vec<(String, String)>>(&raw).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, label)| AgyModel { id, label })
+        .collect()
+}
+
+fn save_persisted_sandbox_models(id: &str, models: &[AgyModel]) {
+    let pairs: Vec<(&str, &str)> = models
+        .iter()
+        .map(|m| (m.id.as_str(), m.label.as_str()))
+        .collect();
+    let raw = serde_json::to_string(&pairs).unwrap_or_else(|_| "[]".into());
+    crate::infra::store::set_app_setting(&persisted_sandbox_models_key(id), &raw);
+}
+
+/// Bỏ model của một tài khoản sandbox (khi đăng xuất hoặc xóa tài khoản): cache trong RAM và bản lưu
+pub fn forget_sandbox_agy_models(id: &str) {
+    if let Ok(mut map) = sandbox_models_cache().lock() {
+        map.remove(id);
+    }
+    save_persisted_sandbox_models(id, &[]);
+}
+
+/// Model của mọi tài khoản sandbox đang bật. Chỉ đọc cache (không chặn snapshot); tài khoản chưa có cache
+/// hoặc cache đã cũ thì submit job nền để lấy lại rồi đẩy `meta:update`.
+pub fn agy_sandbox_models() -> Vec<SandboxAgyModels> {
+    let Ok(rows) = crate::infra::store::list_agy_sandbox_accounts() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut to_refresh: Vec<String> = Vec::new();
+    {
+        let Ok(mut map) = sandbox_models_cache().lock() else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        for row in rows.iter().filter(|r| r.enabled) {
+            let entry = sandbox_entry(&mut map, &row.id);
+            let stale = entry
+                .fetched_at
+                .map(|t| now.duration_since(t) >= AGY_MODELS_TTL)
+                .unwrap_or(true);
+            let retry_ok = entry.retry_at.map(|t| now >= t).unwrap_or(true);
+            if stale && retry_ok && !entry.refreshing {
+                entry.refreshing = true;
+                to_refresh.push(row.id.clone());
+            }
+            if !entry.models.is_empty() {
+                out.push(SandboxAgyModels {
+                    account_id: row.id.clone(),
+                    label: row.label.clone(),
+                    models: entry.models.clone(),
+                });
+            }
+        }
+    }
+    for id in to_refresh {
+        let job_key = format!("agy-sandbox-models-{id}");
+        crate::infra::jobs::submit(&job_key, move || {
+            reload_sandbox_agy_models(&id);
+            crate::agy_auth::push_meta_update();
+        });
+    }
+    out
 }

@@ -34,6 +34,24 @@ CREATE TABLE IF NOT EXISTS pm_event_cursor (
     acked_seq INTEGER NOT NULL
 );";
 
+/// Tài khoản agy chạy trong sandbox `bwrap` và liên kết conversation → tài khoản.
+const AGY_SANDBOX_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS agy_sandbox_account (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    email TEXT NOT NULL DEFAULT '',
+    plan TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    share_git INTEGER NOT NULL DEFAULT 0,
+    share_ssh INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS conversation_agy_account (
+    conversation_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_conversation_agy_account_account
+    ON conversation_agy_account (account_id);";
+
 fn db_path() -> PathBuf {
     super::paths::db_path()
 }
@@ -405,6 +423,7 @@ fn open() -> Option<Connection> {
     )
     .ok()?;
     conn.execute_batch(PM_EVENT_SCHEMA).ok()?;
+    conn.execute_batch(AGY_SANDBOX_SCHEMA).ok()?;
     migrate_schema(&conn);
     import_legacy_agy_turn_models(&conn);
     seed_claude_context_limits(&conn);
@@ -428,7 +447,14 @@ const CLIENT_MESSAGE_EXTRA_COLUMNS: &[(&str, &str)] = &[
     ("updated_at", "TEXT NOT NULL DEFAULT ''"),
 ];
 
+/// Cột thêm sau khi bảng `agy_sandbox_account` ra đời (chia sẻ git/ssh tùy chọn, mặc định tắt).
+const AGY_SANDBOX_EXTRA_COLUMNS: &[(&str, &str)] = &[
+    ("share_git", "INTEGER NOT NULL DEFAULT 0"),
+    ("share_ssh", "INTEGER NOT NULL DEFAULT 0"),
+];
+
 fn migrate_schema(conn: &Connection) {
+    add_missing_columns(conn, "agy_sandbox_account", AGY_SANDBOX_EXTRA_COLUMNS);
     add_missing_columns(conn, "chat_client_messages", CLIENT_MESSAGE_EXTRA_COLUMNS);
     let _ = conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_chat_client_messages_conversation
@@ -1816,6 +1842,227 @@ pub fn load_agy_account() -> Option<AgyAccountRow> {
 /// Xóa thông tin tài khoản agy (khi đăng xuất)
 pub fn clear_agy_account() -> bool {
     with_db(|c| c.execute("DELETE FROM agy_account", []).ok()).is_some()
+}
+
+/// Một tài khoản agy chạy trong sandbox `bwrap` (thư mục profile nằm ở `agy-sandboxes/<id>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgySandboxAccountRow {
+    pub id: String,
+    pub label: String,
+    pub email: String,
+    pub plan: String,
+    pub created_at: String,
+    pub enabled: bool,
+    /// Gắn chỉ đọc `~/.git-credentials` và `~/.config/git` vào sandbox (mặc định tắt).
+    pub share_git: bool,
+    /// Gắn chỉ đọc `~/.ssh` và socket `SSH_AUTH_SOCK` vào sandbox (mặc định tắt).
+    pub share_ssh: bool,
+}
+
+const AGY_SANDBOX_COLUMNS: &str =
+    "id, label, email, plan, created_at, enabled, share_git, share_ssh";
+
+fn map_agy_sandbox_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgySandboxAccountRow> {
+    Ok(AgySandboxAccountRow {
+        id: r.get(0)?,
+        label: r.get(1)?,
+        email: r.get(2)?,
+        plan: r.get(3)?,
+        created_at: r.get(4)?,
+        enabled: r.get::<_, i64>(5)? != 0,
+        share_git: r.get::<_, i64>(6)? != 0,
+        share_ssh: r.get::<_, i64>(7)? != 0,
+    })
+}
+
+/// Thêm tài khoản sandbox mới. `id` trùng bị từ chối (không ghi đè tài khoản có sẵn).
+fn insert_agy_sandbox_account_on(c: &Connection, row: &AgySandboxAccountRow) -> Result<(), String> {
+    match c.execute(
+        &format!("INSERT INTO agy_sandbox_account ({AGY_SANDBOX_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"),
+        params![
+            row.id,
+            row.label,
+            row.email,
+            row.plan,
+            row.created_at,
+            row.enabled as i64,
+            row.share_git as i64,
+            row.share_ssh as i64
+        ],
+    ) {
+        Ok(_) => Ok(()),
+        Err(rusqlite::Error::SqliteFailure(e, _))
+            if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            Err("Mã tài khoản sandbox đã tồn tại".to_string())
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn list_agy_sandbox_accounts_on(c: &Connection) -> rusqlite::Result<Vec<AgySandboxAccountRow>> {
+    let mut stmt = c.prepare(&format!(
+        "SELECT {AGY_SANDBOX_COLUMNS} FROM agy_sandbox_account ORDER BY created_at, id"
+    ))?;
+    let rows = stmt.query_map([], map_agy_sandbox_account)?;
+    rows.collect()
+}
+
+fn get_agy_sandbox_account_on(
+    c: &Connection,
+    id: &str,
+) -> rusqlite::Result<Option<AgySandboxAccountRow>> {
+    let mut stmt = c.prepare(&format!(
+        "SELECT {AGY_SANDBOX_COLUMNS} FROM agy_sandbox_account WHERE id = ?1"
+    ))?;
+    let mut rows = stmt.query_map(params![id], map_agy_sandbox_account)?;
+    rows.next().transpose()
+}
+
+/// Xóa tài khoản và mọi liên kết conversation → tài khoản của nó (một transaction). Trả `true` nếu có tài khoản bị xóa.
+fn delete_agy_sandbox_account_on(c: &Connection, id: &str) -> rusqlite::Result<bool> {
+    let tx = c.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM conversation_agy_account WHERE account_id = ?1",
+        params![id],
+    )?;
+    let removed = tx.execute("DELETE FROM agy_sandbox_account WHERE id = ?1", params![id])?;
+    tx.commit()?;
+    Ok(removed > 0)
+}
+
+/// Gắn tài khoản cho conversation (thay liên kết cũ). Tài khoản phải tồn tại.
+fn set_conversation_agy_account_on(
+    c: &Connection,
+    conversation_id: &str,
+    account_id: &str,
+) -> Result<(), String> {
+    let exists = get_agy_sandbox_account_on(c, account_id)
+        .map_err(|e| e.to_string())?
+        .is_some();
+    if !exists {
+        return Err("Không tìm thấy tài khoản sandbox".to_string());
+    }
+    c.execute(
+        "INSERT INTO conversation_agy_account (conversation_id, account_id) VALUES (?1, ?2)
+         ON CONFLICT(conversation_id) DO UPDATE SET account_id = excluded.account_id",
+        params![conversation_id, account_id],
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// Thêm tài khoản sandbox. `Err` khi `id` đã tồn tại hoặc DB lỗi.
+pub fn save_agy_sandbox_account(row: &AgySandboxAccountRow) -> Result<(), String> {
+    with_db_result(|c| Ok(insert_agy_sandbox_account_on(c, row)))?
+}
+
+pub fn list_agy_sandbox_accounts() -> Result<Vec<AgySandboxAccountRow>, String> {
+    with_db_result(list_agy_sandbox_accounts_on)
+}
+
+pub fn get_agy_sandbox_account(id: &str) -> Result<Option<AgySandboxAccountRow>, String> {
+    with_db_result(|c| get_agy_sandbox_account_on(c, id))
+}
+
+/// Xóa tài khoản và các liên kết conversation của nó. `Ok(false)` nếu không có tài khoản đó.
+pub fn delete_agy_sandbox_account(id: &str) -> Result<bool, String> {
+    with_db_result(|c| delete_agy_sandbox_account_on(c, id))
+}
+
+/// Đổi nhãn tài khoản. `Ok(false)` nếu không có tài khoản đó.
+pub fn rename_agy_sandbox_account(id: &str, label: &str) -> Result<bool, String> {
+    with_db_result(|c| {
+        c.execute(
+            "UPDATE agy_sandbox_account SET label = ?2 WHERE id = ?1",
+            params![id, label],
+        )
+        .map(|n| n > 0)
+    })
+}
+
+/// Đặt cờ chia sẻ git/ssh (`None` giữ nguyên). `Ok(false)` nếu không có tài khoản đó.
+pub fn set_agy_sandbox_sharing(
+    id: &str,
+    share_git: Option<bool>,
+    share_ssh: Option<bool>,
+) -> Result<bool, String> {
+    with_db_result(|c| set_agy_sandbox_sharing_on(c, id, share_git, share_ssh))
+}
+
+fn set_agy_sandbox_sharing_on(
+    c: &Connection,
+    id: &str,
+    share_git: Option<bool>,
+    share_ssh: Option<bool>,
+) -> rusqlite::Result<bool> {
+    c.execute(
+        "UPDATE agy_sandbox_account
+         SET share_git = COALESCE(?2, share_git), share_ssh = COALESCE(?3, share_ssh)
+         WHERE id = ?1",
+        params![id, share_git.map(i64::from), share_ssh.map(i64::from)],
+    )
+    .map(|n| n > 0)
+}
+
+#[allow(dead_code)] // dùng bởi luồng đăng nhập tài khoản sandbox (tác vụ khác)
+/// Cập nhật email và gói sau khi đăng nhập tài khoản sandbox. `Ok(false)` nếu không có tài khoản đó.
+pub fn update_agy_sandbox_identity(id: &str, email: &str, plan: &str) -> Result<bool, String> {
+    with_db_result(|c| {
+        c.execute(
+            "UPDATE agy_sandbox_account SET email = ?2, plan = ?3 WHERE id = ?1",
+            params![id, email, plan],
+        )
+        .map(|n| n > 0)
+    })
+}
+
+/// Tài khoản sandbox đang gắn cho conversation (nếu có).
+pub fn get_conversation_agy_account(conversation_id: &str) -> Option<String> {
+    with_db(|c| {
+        c.query_row(
+            "SELECT account_id FROM conversation_agy_account WHERE conversation_id = ?1",
+            params![conversation_id],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+    })
+}
+
+/// Gắn conversation với tài khoản sandbox (lưu bền trong SQLite). `Err` khi tài khoản không tồn tại.
+pub fn set_conversation_agy_account(conversation_id: &str, account_id: &str) -> Result<(), String> {
+    with_db_result(|c| {
+        Ok(set_conversation_agy_account_on(
+            c,
+            conversation_id,
+            account_id,
+        ))
+    })?
+}
+
+/// Gỡ tài khoản sandbox khỏi conversation (quay về agy ngoài sandbox).
+pub fn clear_conversation_agy_account(conversation_id: &str) -> Result<(), String> {
+    with_db_result(|c| {
+        c.execute(
+            "DELETE FROM conversation_agy_account WHERE conversation_id = ?1",
+            params![conversation_id],
+        )
+        .map(|_| ())
+    })
+}
+
+/// Các conversation đang gắn với một tài khoản sandbox.
+pub fn conversations_for_agy_account(account_id: &str) -> Vec<String> {
+    with_db(|c| {
+        let mut stmt = c
+            .prepare("SELECT conversation_id FROM conversation_agy_account WHERE account_id = ?1")
+            .ok()?;
+        let rows = stmt
+            .query_map(params![account_id], |r| r.get::<_, String>(0))
+            .ok()?;
+        Some(rows.flatten().collect())
+    })
+    .unwrap_or_default()
 }
 
 /// Cấu hình tự gửi lại đã lưu của một conversation, None nếu chưa từng đặt
@@ -5088,5 +5335,183 @@ mod pm_event_tests {
         assert_eq!(events[500].seq, unacked);
         assert_eq!(read_pm_events(&c, "parent-b", 0, 1).unwrap()[0].seq, other);
         assert_eq!(read_pm_event_cursor(&c, "parent-b").unwrap(), 0);
+    }
+}
+
+#[cfg(test)]
+mod agy_sandbox_account_tests {
+    use super::*;
+
+    fn mem() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(AGY_SANDBOX_SCHEMA).unwrap();
+        c
+    }
+
+    fn row(id: &str, label: &str) -> AgySandboxAccountRow {
+        AgySandboxAccountRow {
+            id: id.to_string(),
+            label: label.to_string(),
+            email: String::new(),
+            plan: String::new(),
+            created_at: "2026-12-26T10:00:00+00:00".to_string(),
+            enabled: true,
+            share_git: false,
+            share_ssh: false,
+        }
+    }
+
+    #[test]
+    fn create_list_get_rename_delete() {
+        let c = mem();
+        insert_agy_sandbox_account_on(&c, &row("acc-1", "Chính")).unwrap();
+        insert_agy_sandbox_account_on(&c, &row("acc-2", "Phụ")).unwrap();
+        let all = list_agy_sandbox_accounts_on(&c).unwrap();
+        assert_eq!(
+            all.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+            ["acc-1", "acc-2"]
+        );
+        assert_eq!(
+            get_agy_sandbox_account_on(&c, "acc-1")
+                .unwrap()
+                .unwrap()
+                .label,
+            "Chính"
+        );
+        assert!(get_agy_sandbox_account_on(&c, "nope").unwrap().is_none());
+
+        assert_eq!(
+            c.execute(
+                "UPDATE agy_sandbox_account SET label = ?2 WHERE id = ?1",
+                params!["acc-1", "Mới"]
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            get_agy_sandbox_account_on(&c, "acc-1")
+                .unwrap()
+                .unwrap()
+                .label,
+            "Mới"
+        );
+
+        assert!(delete_agy_sandbox_account_on(&c, "acc-1").unwrap());
+        assert!(!delete_agy_sandbox_account_on(&c, "acc-1").unwrap());
+        assert_eq!(list_agy_sandbox_accounts_on(&c).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn duplicate_id_is_rejected_without_overwriting() {
+        let c = mem();
+        insert_agy_sandbox_account_on(&c, &row("acc-1", "Chính")).unwrap();
+        let err = insert_agy_sandbox_account_on(&c, &row("acc-1", "Khác")).unwrap_err();
+        assert!(err.contains("đã tồn tại"), "{err}");
+        assert_eq!(
+            get_agy_sandbox_account_on(&c, "acc-1")
+                .unwrap()
+                .unwrap()
+                .label,
+            "Chính"
+        );
+    }
+
+    #[test]
+    fn conversation_link_set_replace_clear_and_cascade_on_delete() {
+        let c = mem();
+        insert_agy_sandbox_account_on(&c, &row("acc-1", "A")).unwrap();
+        insert_agy_sandbox_account_on(&c, &row("acc-2", "B")).unwrap();
+        assert!(set_conversation_agy_account_on(&c, "conv", "ghost").is_err());
+
+        set_conversation_agy_account_on(&c, "conv", "acc-1").unwrap();
+        set_conversation_agy_account_on(&c, "conv", "acc-2").unwrap();
+        let linked = |cid: &str| -> Option<String> {
+            c.query_row(
+                "SELECT account_id FROM conversation_agy_account WHERE conversation_id = ?1",
+                params![cid],
+                |r| r.get(0),
+            )
+            .ok()
+        };
+        assert_eq!(linked("conv").as_deref(), Some("acc-2"));
+
+        assert!(delete_agy_sandbox_account_on(&c, "acc-2").unwrap());
+        assert_eq!(linked("conv"), None);
+    }
+
+    #[test]
+    fn sharing_flags_default_off_and_patch_keeps_unset() {
+        let c = mem();
+        insert_agy_sandbox_account_on(&c, &row("acc-1", "A")).unwrap();
+        let got = get_agy_sandbox_account_on(&c, "acc-1").unwrap().unwrap();
+        assert!(!got.share_git && !got.share_ssh);
+        assert!(set_agy_sandbox_sharing_on(&c, "acc-1", Some(true), None).unwrap());
+        let got = get_agy_sandbox_account_on(&c, "acc-1").unwrap().unwrap();
+        assert!(got.share_git && !got.share_ssh);
+        assert!(set_agy_sandbox_sharing_on(&c, "acc-1", None, Some(true)).unwrap());
+        let got = get_agy_sandbox_account_on(&c, "acc-1").unwrap().unwrap();
+        assert!(got.share_git && got.share_ssh);
+        assert!(set_agy_sandbox_sharing_on(&c, "acc-1", Some(false), None).unwrap());
+        let got = get_agy_sandbox_account_on(&c, "acc-1").unwrap().unwrap();
+        assert!(!got.share_git && got.share_ssh);
+        assert!(!set_agy_sandbox_sharing_on(&c, "nope", Some(true), None).unwrap());
+    }
+
+    #[test]
+    fn migration_adds_sharing_columns_once_and_keeps_rows() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE agy_sandbox_account (
+                id TEXT PRIMARY KEY, label TEXT NOT NULL, email TEXT NOT NULL DEFAULT '',
+                plan TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1);
+             INSERT INTO agy_sandbox_account (id, label, created_at) VALUES ('old', 'Cũ', 'x');",
+        )
+        .unwrap();
+        for _ in 0..3 {
+            add_missing_columns(&c, "agy_sandbox_account", AGY_SANDBOX_EXTRA_COLUMNS);
+        }
+        let got = get_agy_sandbox_account_on(&c, "old").unwrap().unwrap();
+        assert_eq!(got.label, "Cũ");
+        assert!(!got.share_git && !got.share_ssh);
+        // Cột chỉ được thêm đúng một lần
+        let n: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('agy_sandbox_account') WHERE name = 'share_git'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn accounts_and_links_survive_reopen() {
+        let path = std::env::temp_dir().join(format!(
+            "muop-agy-sandbox-test-{}-{}.db",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(AGY_SANDBOX_SCHEMA).unwrap();
+            insert_agy_sandbox_account_on(&c, &row("acc-1", "A")).unwrap();
+            set_conversation_agy_account_on(&c, "conv", "acc-1").unwrap();
+        }
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(AGY_SANDBOX_SCHEMA).unwrap();
+        assert_eq!(list_agy_sandbox_accounts_on(&c).unwrap().len(), 1);
+        let acc: String = c
+            .query_row(
+                "SELECT account_id FROM conversation_agy_account WHERE conversation_id = 'conv'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(acc, "acc-1");
+        drop(c);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("db-wal"));
+        let _ = fs::remove_file(path.with_extension("db-shm"));
     }
 }

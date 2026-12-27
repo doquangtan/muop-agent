@@ -419,6 +419,60 @@ impl AcpConn<'_> {
     }
 }
 
+/// Đặc tả bind của lượt `agy acp` trong sandbox: project của conversation đọc-ghi cùng đường dẫn, không
+/// `--die-with-parent` để lượt sống qua restart server như lượt Main (dừng bằng `killpg`, nhận lại qua `running_turns`).
+pub(super) fn sandbox_acp_spec(
+    profile: &crate::agy_sandbox::SandboxProfile,
+    agy: &str,
+    cwd: &str,
+) -> crate::agy_sandbox::BindSpec {
+    let mut projects: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(ws) = crate::setup::workspace_root() {
+        projects.push(ws);
+    }
+    let cwd_path = std::path::PathBuf::from(cwd);
+    if !projects.iter().any(|p| cwd_path.starts_with(p)) {
+        projects.push(cwd_path);
+    }
+    let mut spec = crate::agy_sandbox::BindSpec::for_host(profile, projects);
+    spec.die_with_parent = false;
+    let agy_path = std::path::PathBuf::from(agy);
+    if agy_path.is_absolute() {
+        if let Ok(real) = std::fs::canonicalize(&agy_path) {
+            if real != agy_path {
+                spec.ro_binds.push(real);
+            }
+        }
+        spec.agy_bin = Some(agy_path);
+    }
+    spec
+}
+
+/// Lệnh `agy acp ...` của một lượt chạy trong sandbox bwrap của tài khoản `id` (HOME riêng, project bind rw).
+/// Không đặt `MUOP_AGY_HOST` (lượt theo conversation phải sống qua restart, `cleanup_stale` chỉ dọn hub).
+pub(super) fn sandbox_acp_command(
+    id: &str,
+    agy: &str,
+    args: &[String],
+    cwd: &str,
+) -> Result<Command, String> {
+    if !crate::agy_sandbox::is_supported() {
+        return Err(crate::agy_sandbox::LINUX_ONLY_ERR.to_string());
+    }
+    let profile = crate::agy_sandbox::SandboxProfile::new(id)?;
+    profile.ensure_dirs()?;
+    let spec = sandbox_acp_spec(&profile, agy, cwd);
+    let std_cmd = crate::agy_sandbox::wrap_command_with_spec(
+        &profile,
+        &spec,
+        agy,
+        args,
+        cwd,
+        [(crate::agy_auth::host::ACCOUNT_ENV, id)],
+    )?;
+    Ok(Command::from(std_cmd))
+}
+
 /// Chạy một lượt trên tiến trình `agy acp` vừa khởi động.
 ///
 /// Thứ tự: `initialize` → `session/load` (hoặc `session/new`) → `session/set_model` → `session/prompt`.
@@ -518,6 +572,37 @@ pub(super) async fn run_agy_acp_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_acp_spec_binds_project_rw_and_survives_restart() {
+        let profile = crate::agy_sandbox::SandboxProfile::with_base_dir(
+            "acc-1",
+            std::path::PathBuf::from("/var/lib/muop/agy-sandboxes"),
+            std::path::PathBuf::from("/home/tester"),
+        )
+        .unwrap();
+        let spec = sandbox_acp_spec(&profile, "/opt/agy/bin/agy", "/work/proj-a");
+        assert!(!spec.die_with_parent);
+        assert!(spec
+            .project_dirs
+            .iter()
+            .any(|p| p == std::path::Path::new("/work/proj-a")));
+        assert_eq!(
+            spec.agy_bin.as_deref(),
+            Some(std::path::Path::new("/opt/agy/bin/agy"))
+        );
+        let argv = crate::agy_sandbox::build_argv(&profile, &spec);
+        assert!(!argv.iter().any(|a| a == "--die-with-parent"));
+        // Project bind cùng đường dẫn (nguồn = đích)
+        let pos = argv
+            .windows(3)
+            .position(|w| w[0] == "--bind" && w[1] == "/work/proj-a" && w[2] == "/work/proj-a");
+        assert!(pos.is_some(), "{argv:?}");
+        // HOME riêng của tài khoản gắn vào HOME thật
+        assert!(argv.windows(3).any(|w| w[0] == "--bind"
+            && w[1] == "/var/lib/muop/agy-sandboxes/acc-1/home"
+            && w[2] == "/home/tester"));
+    }
 
     #[test]
     fn agy_acp_args_default_agent_has_no_flag() {

@@ -29,6 +29,15 @@ pub fn brain_root() -> PathBuf {
     crate::infra::paths::antigravity_dir().join("brain")
 }
 
+/// Mọi thư mục `.gemini/antigravity` của agy: tài khoản chính trước, rồi từng tài khoản sandbox đã đăng ký.
+/// Dùng khi phải xóa hoặc tìm dữ liệu của một conversation mà chưa biết nó nằm ở gốc nào.
+pub fn agy_antigravity_dirs() -> Vec<PathBuf> {
+    meta_db::all_agy_roots()
+        .into_iter()
+        .map(|root| root.antigravity_dir)
+        .collect()
+}
+
 /// SQLite tóm tắt conversation của Antigravity
 pub fn summary_db_path() -> PathBuf {
     crate::infra::paths::antigravity_dir().join("conversation_summaries.db")
@@ -76,12 +85,41 @@ use transcript::*;
 use types::*;
 pub use watch::*;
 
-/// Resolve agy child IDs without opening or parsing the child transcript.
-pub(crate) fn agy_parent(id: &str) -> Option<String> {
-    if !brain_root().join(id).is_dir() {
+/// Gốc agy chứa `id`, thử Main trước bằng một lệnh `stat` (đường nóng, không chạm SQLite);
+/// chỉ khi Main không có mới tra các gốc sandbox.
+fn agy_root_fast(id: &str) -> Option<AgyRoot> {
+    if !is_safe_session_id(id) {
         return None;
     }
-    let cache = load_conversation_summary_meta();
+    let main = AgyRoot::main();
+    if main.brain_dir().join(id).is_dir() {
+        return Some(main);
+    }
+    resolve_agy_root_for_session(id).filter(|r| !r.is_main() && r.brain_dir().join(id).is_dir())
+}
+
+/// Resolve agy child IDs without opening or parsing the child transcript.
+/// Tìm trên cả gốc Main lẫn gốc sandbox: id chỉ có trong gốc sandbox vẫn tra được cha.
+pub(crate) fn agy_parent(id: &str) -> Option<String> {
+    let root = agy_root_fast(id)?;
+    let cache = load_summary_meta_for_root(&root, &[]);
     let parent = &cache.get(id)?.parent_id;
     (!parent.is_empty()).then(|| parent.clone())
+}
+
+/// Conversation agy `id` có transcript trên đĩa ở bất kỳ gốc nào (Main hoặc sandbox) không.
+pub(crate) fn agy_transcript_exists(id: &str) -> bool {
+    if !is_safe_session_id(id) {
+        return false;
+    }
+    AgyRoot::main().transcript_path(id).is_file()
+        || resolve_agy_root_for_session(id).is_some_and(|r| r.transcript_path(id).is_file())
+}
+
+/// Khóa chỉ mục SQLite (`transcript_state`) của conversation agy: Main giữ nguyên `id`,
+/// sandbox là `<account>::<id>`. Không tìm thấy gốc nào thì dùng `id` (Main).
+pub(crate) fn agy_index_key(id: &str) -> String {
+    agy_root_fast(id)
+        .map(|r| r.index_key(id))
+        .unwrap_or_else(|| id.to_string())
 }

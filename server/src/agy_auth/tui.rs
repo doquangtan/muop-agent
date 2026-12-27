@@ -186,7 +186,9 @@ pub(super) fn google_menu_on_screen(text: &str) -> bool {
         .filter(|c| !c.is_whitespace())
         .collect::<String>()
         .to_lowercase();
-    compact.contains("selectloginmethod") && compact.contains("googleoauth")
+    // agy đổi nhãn mục đầu: "Google OAuth" (bản cũ) hoặc "Continue with Google" (bản hiện tại)
+    compact.contains("selectloginmethod")
+        && (compact.contains("googleoauth") || compact.contains("continuewithgoogle"))
 }
 
 /// Nội dung lỗi xác thực agy in ra, chỉ khi TUI đã vẽ xong thông báo (có "Press any key")
@@ -321,6 +323,10 @@ Enter the code shown";
             "Select login method\n> 1. Google OAuth\n2. API key"
         ));
         assert!(google_menu_on_screen("Selectloginmethod:>1.GoogleOAuth"));
+        // Nhãn mới của agy (đã gặp khi kiểm chứng sandbox): không được bỏ sót, nếu không server không tự chọn
+        assert!(google_menu_on_screen(
+            "Welcome to the\nAntigravity CLI\n. You are currently not signed in.\n Select login method:\n > 1. Continue with Google\n2. Use enterprise SSO"
+        ));
         assert!(!google_menu_on_screen(
             "Open the URL below in your browser:"
         ));

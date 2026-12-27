@@ -91,6 +91,7 @@ pub async fn handle_list_models() -> impl IntoResponse {
             json!({
                 "priority": idx + 1,
                 "model": rule.model,
+                "accountId": crate::chat::provider::split_account(&rule.model).1,
                 "enabled": rule.enabled,
                 "roleHint": rule.role_hint,
                 "maxConcurrent": rule.max_concurrent,
@@ -676,6 +677,29 @@ pub async fn handle_plan_reject(
     Json(req): Json<PmPlanActionRequest>,
 ) -> impl IntoResponse {
     match delegation::plan::reject_plan(&state, &req.plan_id, &req.reason) {
+        Ok(plan) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "plan": plan, "status": plan.status })),
+        ),
+        Err((code, error)) => (
+            status_code(code),
+            Json(json!({ "ok": false, "error": error })),
+        ),
+    }
+}
+
+/// `POST /api/delegation/plan/cancel` `{ planId, reason? }` — hủy kế hoạch đang chạy
+/// (`approved`/`executing`/`verifying`/`needs_fix`) và ngắt mọi worker con đang chạy.
+pub async fn handle_plan_cancel(
+    State(state): State<AppState>,
+    Json(req): Json<PmPlanActionRequest>,
+) -> impl IntoResponse {
+    let reason = if req.reason.trim().is_empty() {
+        "Người dùng đã hủy kế hoạch."
+    } else {
+        req.reason.as_str()
+    };
+    match delegation::plan::cancel_plan(&state, &req.plan_id, reason) {
         Ok(plan) => (
             StatusCode::OK,
             Json(json!({ "ok": true, "plan": plan, "status": plan.status })),

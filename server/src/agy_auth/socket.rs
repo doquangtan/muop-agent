@@ -4,6 +4,7 @@
 //!   `agy:auth:cancel`, `agy:auth:logout`. `agy:auth:check` kiểm tra agy đã đăng nhập chưa (xem `agy_auth::check`).
 //!   Mỗi ack trả trạng thái hiện tại (`AgyAuthEvent`).
 //! - Server đẩy `agy:auth:update` mỗi khi trạng thái đổi, và đẩy trạng thái hiện tại khi client kết nối.
+//!   Event của tài khoản sandbox có thêm `accountId`; event không có `accountId` là tài khoản chính.
 
 use crate::agy_auth;
 use crate::models::{AgyAuthEvent, AgyLoginSubmitRequest};
@@ -12,6 +13,10 @@ use socketioxide::extract::{AckSender, Data, SocketRef};
 /// Gắn các handler agy vào socket vừa kết nối và đẩy trạng thái hiện tại cho client
 pub fn register(socket: &SocketRef) {
     let _ = socket.emit("agy:auth:update", &agy_auth::current());
+    // Tài khoản sandbox đã có trạng thái: cùng event, kèm `accountId` (client cũ bỏ qua trường này)
+    for ev in agy_auth::sandbox_snapshots() {
+        let _ = socket.emit("agy:auth:update", &ev);
+    }
 
     socket.on("agy:auth:status", move |ack: AckSender| async move {
         let ev = match tokio::task::spawn_blocking(agy_auth::query).await {

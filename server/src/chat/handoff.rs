@@ -60,6 +60,21 @@ pub struct HandoffRequest {
     /// nhận ngữ cảnh `<muop-pm-context>`
     #[serde(default)]
     pub pm_mode: bool,
+    /// Tài khoản agy sandbox của conversation ĐÍCH (`sb-...`), chỉ có nghĩa khi model đích là agy. Rỗng, thiếu
+    /// hoặc `main` là tài khoản chính. Đổi tài khoản agy cũng là bàn giao: dữ liệu hội thoại nằm ở thư mục
+    /// riêng của từng tài khoản nên không thể tiếp tục cùng một conversation.
+    #[serde(default)]
+    pub agy_account_id: Option<String>,
+}
+
+/// Khóa provider dùng để so sánh nguồn/đích và lưu liên kết bàn giao: tài khoản sandbox là một "provider" riêng
+/// (`agy@<id>`), còn Claude, Codex và agy tài khoản chính giữ nguyên tên.
+fn provider_key(provider: &str, account_id: &str) -> String {
+    if provider == "agy" && !account_id.trim().is_empty() && account_id.trim() != "main" {
+        format!("agy@{}", account_id.trim())
+    } else {
+        provider.to_string()
+    }
 }
 
 /// Gọi khi lượt đã biết conversation của nó (`TurnCtx::register`). Nếu lượt là lượt bàn giao đang chờ
@@ -161,16 +176,32 @@ fn has_pending_question(state: &AppState, chain: &[String]) -> bool {
 /// `send_routed` cho lần thử lại (`attempt` > 0 khi bị giới hạn tốc độ)
 pub async fn send_routed_attempt(
     state: AppState,
-    req: ChatSendRequest,
+    mut req: ChatSendRequest,
     attempt: u32,
 ) -> ChatSendResponse {
+    // Model của điều phối có dạng `agy:<model>@<tài khoản>`: tách tài khoản trước khi quyết định bàn giao
+    chat::provider::normalize_account_model(&mut req);
     if let Some(res) = pm_lock_rejection(&state, &req, attempt).await {
         return res;
     }
     let cid = req.conversation_id.trim().to_string();
     let model = req.model.trim().to_string();
+    // Tài khoản agy mà người dùng chọn cho lượt này (`main` = tài khoản chính); rỗng là không chỉ định
+    let requested_account = req
+        .agy_account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(|a| {
+            if a == "main" {
+                String::new()
+            } else {
+                a.to_string()
+            }
+        });
     // Đi qua bàn giao khi conversation thuộc chuỗi, hoặc khi nó chạy provider khác model được chọn
-    // (ví dụ conversation Claude nhận model agy: agy không mở được session Claude, báo "Session not found")
+    // (ví dụ conversation Claude nhận model agy: agy không mở được session Claude, báo "Session not found"),
+    // hoặc khi cùng là agy nhưng khác tài khoản (dữ liệu hội thoại nằm riêng theo tài khoản).
     let needs_handoff = !cid.is_empty()
         && tokio::task::spawn_blocking(move || {
             if store::thread_member(&cid).is_some() {
@@ -179,9 +210,20 @@ pub async fn send_routed_attempt(
             if model.is_empty() || model.starts_with("peer:") {
                 return false;
             }
-            scanner::get_single_session_with_streams(&cid, &HashMap::new())
-                .map(|s| provider_of(&s.source) != source_of_model(&model))
-                .unwrap_or(false)
+            let Some(session) = scanner::get_single_session_with_streams(&cid, &HashMap::new())
+            else {
+                return false;
+            };
+            let target_provider = source_of_model(&model);
+            if provider_of(&session.source) != target_provider {
+                return true;
+            }
+            match (&requested_account, target_provider) {
+                (Some(want), "agy") => {
+                    *want != store::get_conversation_agy_account(&cid).unwrap_or_default()
+                }
+                _ => false,
+            }
         })
         .await
         .unwrap_or(false);
@@ -200,6 +242,7 @@ pub async fn send_routed_attempt(
             // Lượt tự gửi lại (attempt > 0) không đăng ký lại mã tin nhắn của lượt gốc
             client_message_id: req.client_message_id.filter(|_| attempt == 0),
             pm_mode: req.pm_mode,
+            agy_account_id: req.agy_account_id,
         },
     )
     .await
@@ -288,13 +331,12 @@ async fn handoff_inner(state: AppState, req: HandoffRequest) -> ChatSendResponse
         .map(|m| m.conversation_id.clone())
         .unwrap_or_else(|| ui_cid.clone());
 
-    // Đọc nguồn và liên kết hiện có ngoài luồng async
+    // Đọc nguồn (và tài khoản agy đã gắn) ngoài luồng async
     let lookup_src = src.clone();
-    let lookup_target = model_provider.to_string();
-    let (src_sess, link) = match tokio::task::spawn_blocking(move || {
+    let (src_sess, src_account) = match tokio::task::spawn_blocking(move || {
         (
             scanner::get_single_session_with_streams(&lookup_src, &HashMap::new()),
-            store::get_local_handoff(&lookup_src, &lookup_target),
+            store::get_conversation_agy_account(&lookup_src).unwrap_or_default(),
         )
     })
     .await
@@ -306,6 +348,40 @@ async fn handoff_inner(state: AppState, req: HandoffRequest) -> ChatSendResponse
         return error(&ui_cid, "", "Không tìm thấy conversation nguồn");
     };
     let src_provider = provider_of(&src_sess.source);
+    let src_key = provider_key(src_provider, &src_account);
+
+    // Tài khoản đích chỉ có nghĩa với agy. Không chỉ định thì giữ tài khoản của nguồn nếu nguồn cũng là agy
+    // (tránh vô tình chuyển về tài khoản chính); `main` là chọn tài khoản chính một cách tường minh.
+    let requested_account = req
+        .agy_account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(|a| {
+            if a == "main" {
+                String::new()
+            } else {
+                a.to_string()
+            }
+        });
+    let target_account = if model_provider != "agy" {
+        String::new()
+    } else {
+        requested_account.unwrap_or_else(|| {
+            if src_provider == "agy" {
+                src_account.clone()
+            } else {
+                String::new()
+            }
+        })
+    };
+    let model_key = provider_key(model_provider, &target_account);
+    let lookup_src = src.clone();
+    let lookup_target = model_key.clone();
+    let link =
+        tokio::task::spawn_blocking(move || store::get_local_handoff(&lookup_src, &lookup_target))
+            .await
+            .unwrap_or(None);
     let shown_provider = if root_provider.is_empty() {
         src_provider.to_string()
     } else {
@@ -313,7 +389,7 @@ async fn handoff_inner(state: AppState, req: HandoffRequest) -> ChatSendResponse
     };
 
     // Thành viên đang hoạt động đã cùng provider với model: gửi thẳng, không bàn giao
-    if in_thread && src_provider == model_provider {
+    if in_thread && src_key == model_key {
         let project_path = if req.project_path.trim().is_empty() {
             src_sess.project_path.clone()
         } else {
@@ -337,6 +413,7 @@ async fn handoff_inner(state: AppState, req: HandoffRequest) -> ChatSendResponse
                     .filter(|s| !s.is_empty())
                     .map(|id| format!("{CLIENT_PREFIX}{id}")),
                 pm_mode: req.pm_mode,
+                agy_account_id: None,
             },
         )
         .await;
@@ -353,7 +430,7 @@ async fn handoff_inner(state: AppState, req: HandoffRequest) -> ChatSendResponse
             delivery: res.delivery,
         };
     }
-    if src_provider == model_provider {
+    if src_key == model_key {
         return error(
             &ui_cid,
             &src_sess.project_path,
@@ -443,6 +520,8 @@ async fn handoff_inner(state: AppState, req: HandoffRequest) -> ChatSendResponse
         remote_project: None,
         client_message_id: Some(client_id.clone()),
         pm_mode: req.pm_mode,
+        // Conversation đích mới của agy sandbox được gắn tài khoản lúc tạo (đã có thì dùng tài khoản đã gắn)
+        agy_account_id: (!target_account.is_empty()).then(|| target_account.clone()),
     };
     let res = chat::start_chat_turn(state.clone(), chat_req).await;
     if !res.ok {
@@ -486,7 +565,7 @@ async fn handoff_inner(state: AppState, req: HandoffRequest) -> ChatSendResponse
         .unwrap_or_else(|| now.clone());
     store::upsert_local_handoff(&LocalHandoffRow {
         src_conversation_id: src.clone(),
-        target_provider: model_provider.to_string(),
+        target_provider: model_key.clone(),
         target_conversation_id: target.clone(),
         src_synced_step: src_last,
         created_at: created_at.clone(),
@@ -495,7 +574,7 @@ async fn handoff_inner(state: AppState, req: HandoffRequest) -> ChatSendResponse
     if link.is_none() {
         store::upsert_local_handoff(&LocalHandoffRow {
             src_conversation_id: target.clone(),
-            target_provider: src_provider.to_string(),
+            target_provider: src_key.clone(),
             target_conversation_id: src.clone(),
             src_synced_step: -1,
             created_at: now.clone(),
@@ -568,6 +647,15 @@ fn provider_of(source: &str) -> &str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn provider_key_separates_agy_accounts() {
+        assert_eq!(provider_key("agy", ""), "agy");
+        assert_eq!(provider_key("agy", "main"), "agy");
+        assert_eq!(provider_key("agy", " sb-1 "), "agy@sb-1");
+        assert_eq!(provider_key("claude", "sb-1"), "claude");
+        assert_ne!(provider_key("agy", ""), provider_key("agy", "sb-1"));
+    }
+
     fn lock_plan(root: &str, status: &str) -> crate::models::PmPlanDto {
         let now = Utc::now().to_rfc3339();
         serde_json::from_value(serde_json::json!({
@@ -593,6 +681,7 @@ mod tests {
             remote_project: None,
             client_message_id: client_id.map(str::to_string),
             pm_mode: false,
+            agy_account_id: None,
         }
     }
 

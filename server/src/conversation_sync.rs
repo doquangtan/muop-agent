@@ -60,10 +60,8 @@ pub fn root_id(id: &str) -> String {
 }
 
 fn source_exists(id: &str) -> bool {
-    scanner::brain_root()
-        .join(id)
-        .join(".system_generated/logs/transcript.jsonl")
-        .is_file()
+    // Gồm cả conversation agy nằm trong gốc của tài khoản sandbox
+    scanner::agy_transcript_exists(id)
         || crate::claude::code::find_session_file(id).is_some()
         || scanner::codex_rollout::path_of(id).is_some()
 }
@@ -166,7 +164,13 @@ struct Index {
     tool_results: Vec<(String, String)>,
 }
 fn index(member: &str, kind: &str) -> Result<Index> {
-    let raw = store::transcript_state_get(kind, member).ok_or(RETRY)?;
+    // Chỉ mục agy của tài khoản sandbox được khóa `<account>::<id>` (Main giữ nguyên id)
+    let key = if kind == "agy" {
+        scanner::agy_index_key(member)
+    } else {
+        member.to_string()
+    };
+    let raw = store::transcript_state_get(kind, &key).ok_or(RETRY)?;
     Ok(serde_json::from_str(&raw)?)
 }
 

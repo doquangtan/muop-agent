@@ -444,6 +444,7 @@ pub async fn launch_turn(
         remote_project: None,
         client_message_id: Some(client_id.clone()),
         pm_mode: false,
+        agy_account_id: None,
     };
     // Tin "Đang xử lý…" gửi ngay và tự thử lại nếu lỗi; cập nhật theo stream
     progress::start(state.clone(), client_id.clone());

@@ -1,12 +1,10 @@
 use super::*;
 
-/// Đọc đầy đủ session kết hợp kiểm tra trạng thái active_streams hiện thời,
-/// kèm model đã chọn (kèm mức) và trạng thái ghim của conversation
-pub fn get_single_session_with_streams(
+fn enrich_single_session(
+    mut session: ConversationSession,
     session_id: &str,
     active_streams: &HashMap<String, ChatTurnStreamState>,
-) -> Option<ConversationSession> {
-    let mut session = get_single_session_inner(session_id, active_streams)?;
+) -> ConversationSession {
     session.selected_model =
         crate::infra::store::conversation_model(session_id).unwrap_or_default();
     session.pinned = crate::infra::store::pinned_conversation_ids().contains(session_id);
@@ -21,7 +19,55 @@ pub fn get_single_session_with_streams(
             session.status = "running".to_string();
         }
     }
-    Some(session)
+    session
+}
+
+/// Đọc đầy đủ session kết hợp kiểm tra trạng thái active_streams hiện thời,
+/// kèm model đã chọn (kèm mức) và trạng thái ghim của conversation
+pub fn get_single_session_with_streams(
+    session_id: &str,
+    active_streams: &HashMap<String, ChatTurnStreamState>,
+) -> Option<ConversationSession> {
+    let session = get_single_session_inner(session_id, active_streams)?;
+    Some(enrich_single_session(session, session_id, active_streams))
+}
+
+/// Đọc đầy đủ session kèm `agyAccountId` (`""` = Main hoặc không phải agy).
+#[allow(dead_code)] // API cho tác vụ tích hợp DTO `agyAccountId` ở `models.rs` / `api/sessions.rs`
+pub fn get_single_session_with_account(
+    session_id: &str,
+    active_streams: &HashMap<String, ChatTurnStreamState>,
+) -> Option<ScannedSessionWithAccount> {
+    if let Some(session) = crate::claude::code::get_session(session_id, active_streams) {
+        return Some(ScannedSessionWithAccount {
+            session: enrich_single_session(session, session_id, active_streams),
+            agy_account_id: String::new(),
+        });
+    }
+    if let Some(session) = codex_rollout::get_session(session_id, active_streams) {
+        return Some(ScannedSessionWithAccount {
+            session: enrich_single_session(session, session_id, active_streams),
+            agy_account_id: String::new(),
+        });
+    }
+    let root = resolve_agy_root_for_session(session_id)?;
+    let session = get_single_session_in_root(&root, session_id, active_streams)?;
+    Some(ScannedSessionWithAccount {
+        session: enrich_single_session(session, session_id, active_streams),
+        agy_account_id: root.account_id,
+    })
+}
+
+/// Đọc đầy đủ session agy tại đúng gốc tài khoản (`""` = Main; `"sb-..."` = sandbox).
+#[allow(dead_code)] // API cho tác vụ tích hợp định tuyến theo tài khoản sandbox
+pub fn get_single_session_for_account(
+    account_id: &str,
+    session_id: &str,
+    active_streams: &HashMap<String, ChatTurnStreamState>,
+) -> Option<ConversationSession> {
+    let root = agy_root_for_account(account_id)?;
+    let session = get_single_session_in_root(&root, session_id, active_streams)?;
+    Some(enrich_single_session(session, session_id, active_streams))
 }
 
 /// Đọc session thô theo đúng `session_id` (không gắn lại lane đệ quy, không redirect) — dùng nội bộ
@@ -238,10 +284,22 @@ pub(super) fn get_single_session_inner(
     if let Some(session) = codex_rollout::get_session(session_id, active_streams) {
         return Some(session);
     }
-    let brain_dir = brain_root();
+    let root = resolve_agy_root_for_session(session_id)?;
+    get_single_session_in_root(&root, session_id, active_streams)
+}
 
-    let db_meta_map = load_conversation_summary_meta();
-    // Nếu session_id là child subagent, tự động chuyển sang đọc session cha
+pub(super) fn get_single_session_in_root(
+    root: &AgyRoot,
+    session_id: &str,
+    active_streams: &HashMap<String, ChatTurnStreamState>,
+) -> Option<ConversationSession> {
+    if !is_safe_session_id(session_id) {
+        return None;
+    }
+    let brain_dir = root.brain_dir();
+
+    let db_meta_map = load_summary_meta_for_root(root, &[session_id.to_string()]);
+    // Nếu session_id là child subagent, tự động chuyển sang đọc session cha trong cùng gốc
     let target_id = if let Some(m) = db_meta_map.get(session_id) {
         if !m.parent_id.is_empty() {
             m.parent_id.as_str()
@@ -256,17 +314,24 @@ pub(super) fn get_single_session_inner(
     if !session_dir.exists() {
         return None;
     }
-    let transcript_path = session_dir.join(".system_generated/logs/transcript.jsonl");
+    let transcript_path = root.transcript_path(target_id);
     let meta = fs::metadata(&transcript_path).ok()?;
     let modified: DateTime<Utc> = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH).into();
 
     let db_meta = db_meta_map.get(target_id);
 
-    let parsed = parse_transcript_file(target_id, modified, db_meta)?;
+    let parsed = super::transcript_index::load_parsed_in_root(
+        root,
+        target_id,
+        modified,
+        db_meta,
+        super::transcript_index::TAIL_STEPS,
+        true,
+    )?;
 
-    // Transcript của sub-agent, kể cả agent cháu do sub-agent gọi
-    let raw_sessions = load_subagent_transcripts(
-        &brain_dir,
+    // Transcript của sub-agent, kể cả agent cháu do sub-agent gọi, trong đúng gốc này
+    let raw_sessions = load_subagent_transcripts_in_root(
+        root,
         parsed
             .spawned_subagents
             .iter()
@@ -283,14 +348,18 @@ pub(super) fn get_single_session_inner(
         .unwrap_or(false);
     // Khi conversation tự thức dậy trên hub (ví dụ nhận báo cáo từ subagent sau khi lượt trước đóng)
     // hoặc sau khi server khởi động lại, hỏi nhanh hub đang chạy để không gắn nhầm `interrupted`.
-    let hub_running =
-        if !is_stream_running && !live_agy_cids.contains(target_id) && parsed.status == "running" {
-            crate::agy_account::any_hub_running()
-                .and_then(|c| crate::chat::agy_cascade_busy(&c, target_id, Duration::from_secs(2)))
-                .unwrap_or(false)
-        } else {
-            false
-        };
+    // Chỉ hỏi hub Main cho gốc Main (cascade của sandbox nằm trên hub riêng của sandbox).
+    let hub_running = if root.is_main()
+        && !is_stream_running
+        && !live_agy_cids.contains(target_id)
+        && parsed.status == "running"
+    {
+        crate::agy_account::any_hub_running()
+            .and_then(|c| crate::chat::agy_cascade_busy(&c, target_id, Duration::from_secs(2)))
+            .unwrap_or(false)
+    } else {
+        false
+    };
     let is_actually_running = is_stream_running || live_agy_cids.contains(target_id) || hub_running;
     let (status, is_interrupted, interrupted_reason) = if is_actually_running {
         ("running".to_string(), false, None)
@@ -307,7 +376,8 @@ pub(super) fn get_single_session_inner(
         (parsed.status.clone(), false, None)
     };
 
-    let lanes = build_subagent_lanes(&parsed, &raw_sessions, is_actually_running);
+    let lanes =
+        build_subagent_lanes_in_root(&parsed, &raw_sessions, is_actually_running, root.is_main());
     let sub_to_parent_step: HashMap<String, usize> = parsed
         .spawned_subagents
         .iter()
@@ -413,7 +483,7 @@ pub(super) fn get_single_session_inner(
         project_name: parsed.project_name,
         project_path: parsed.project_path,
         is_simulated: false,
-        pending_plans: scan_pending_plans(&parsed.id),
+        pending_plans: scan_pending_plans_in_root(root, &parsed.id),
         is_interrupted,
         interrupted_reason,
         custom_agents,
@@ -443,19 +513,50 @@ pub fn get_session_steps_page(
         strip_pm_context_in_steps(&mut page.steps);
         return Some(page);
     }
-    let brain_dir = brain_root();
-    let session_dir = brain_dir.join(session_id);
+    let root = resolve_agy_root_for_session(session_id)?;
+    get_session_steps_page_in_root(&root, session_id, before_step, limit)
+}
+
+/// Phân trang bước lịch sử agy tại đúng gốc tài khoản (`""` = Main; `"sb-..."` = sandbox).
+#[allow(dead_code)] // API cho tác vụ tích hợp phân trang theo tài khoản sandbox
+pub fn get_session_steps_page_for_account(
+    account_id: &str,
+    session_id: &str,
+    before_step: Option<usize>,
+    limit: usize,
+) -> Option<SessionStepsPageResponse> {
+    let root = agy_root_for_account(account_id)?;
+    get_session_steps_page_in_root(&root, session_id, before_step, limit)
+}
+
+pub(super) fn get_session_steps_page_in_root(
+    root: &AgyRoot,
+    session_id: &str,
+    before_step: Option<usize>,
+    limit: usize,
+) -> Option<SessionStepsPageResponse> {
+    if !is_safe_session_id(session_id) {
+        return None;
+    }
+    let session_dir = root.brain_dir().join(session_id);
     if !session_dir.exists() {
         return None;
     }
-    let transcript_path = session_dir.join(".system_generated/logs/transcript.jsonl");
+    let transcript_path = root.transcript_path(session_id);
     let meta = fs::metadata(&transcript_path).ok()?;
     let modified: DateTime<Utc> = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH).into();
 
-    let db_meta_map = load_conversation_summary_meta();
+    let db_meta_map = load_summary_meta_for_root(root, &[session_id.to_string()]);
     let db_meta = db_meta_map.get(session_id);
 
-    let parsed = parse_transcript_file(session_id, modified, db_meta)?;
+    let parsed = super::transcript_index::load_parsed_in_root(
+        root,
+        session_id,
+        modified,
+        db_meta,
+        super::transcript_index::TAIL_STEPS,
+        true,
+    )?;
     let total_steps = parsed.total_steps;
 
     let earliest_in_cache = parsed.steps.first().map(|s| s.step_index).unwrap_or(0);
@@ -628,4 +729,136 @@ pub(super) fn read_steps_page_from_file(
         earliest_step_index,
         total_steps,
     })
+}
+
+#[cfg(test)]
+mod multi_root_detail_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "muop-detail-{tag}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_steps(root: &AgyRoot, id: &str, count: usize, prefix: &str, extra_file: Option<&str>) {
+        let p = root.transcript_path(id);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let mut body = String::new();
+        for i in 0..count {
+            let mut val = serde_json::json!({
+                "step_index": i,
+                "source": if i % 2 == 0 { "USER" } else { "MODEL" },
+                "type": if i % 2 == 0 { "USER_INPUT" } else { "PLANNER_RESPONSE" },
+                "status": "DONE",
+                "content": format!("{prefix}-{i}"),
+                "created_at": "2026-12-20T12:00:00Z"
+            });
+            if i == count - 2 {
+                if let Some(fp) = extra_file {
+                    val["tool_calls"] = serde_json::json!([
+                        {"name": "write_file", "args": {"Path": fp, "Content": "x"}}
+                    ]);
+                }
+            }
+            body.push_str(&serde_json::to_string(&val).unwrap());
+            body.push('\n');
+        }
+        fs::write(&p, body).unwrap();
+    }
+
+    #[test]
+    fn detail_and_before_step_pagination_read_exact_root_including_older_file_pages() {
+        let base = temp_dir("paging");
+        let main = AgyRoot::sandbox("", base.join("main/.gemini/antigravity"));
+        let sb = AgyRoot::sandbox("sb-alpha", base.join("sb-alpha/.gemini/antigravity"));
+        let missing = AgyRoot::sandbox("sb-missing", base.join("nope/.gemini/antigravity"));
+
+        write_steps(&main, "paged-1", 5, "main", Some("/proj/main_file.rs"));
+        // 160 bước (> TAIL_STEPS=150) để kiểm thử cả cửa sổ cache và đọc trang cũ từ file gốc sandbox
+        write_steps(&sb, "paged-1", 160, "sb", Some("/proj/sb_file.rs"));
+
+        // Tạo plan artifact chỉ nằm ở gốc sandbox
+        let sb_conv_dir = sb.brain_dir().join("paged-1");
+        fs::write(sb_conv_dir.join("plan.md"), "# Kế hoạch Sandbox\nNội dung").unwrap();
+        fs::write(
+            sb_conv_dir.join("plan.md.metadata.json"),
+            r#"{"summary":"Tóm tắt","updatedAt":"2026-12-20T12:00:00Z","requestFeedback":true}"#,
+        )
+        .unwrap();
+
+        super::transcript_index::with_test_index_db(base.join("idx.db"), || {
+            with_test_summary_cache_dir(base.join("cache"), || {
+                let s_main = get_single_session_in_root(&main, "paged-1", &HashMap::new())
+                    .expect("main detail");
+                let s_sb = get_single_session_in_root(&sb, "paged-1", &HashMap::new())
+                    .expect("sandbox detail");
+                assert!(get_single_session_in_root(&missing, "paged-1", &HashMap::new()).is_none());
+
+                assert_eq!(s_main.steps.len(), 5);
+                assert_eq!(s_main.steps[0].content, "main-0");
+                assert!(s_main
+                    .files_touched
+                    .iter()
+                    .any(|f| f.path == "/proj/main_file.rs"));
+                assert!(s_main.pending_plans.is_empty());
+
+                assert_eq!(s_sb.steps.len(), 100);
+                assert_eq!(s_sb.steps.last().unwrap().content, "sb-159");
+                assert!(s_sb
+                    .files_touched
+                    .iter()
+                    .any(|f| f.path == "/proj/sb_file.rs"));
+                assert_eq!(s_sb.pending_plans.len(), 1);
+                assert_eq!(s_sb.pending_plans[0].title, "Kế hoạch Sandbox");
+
+                // Phân trang trong cửa sổ cache của Main
+                let p_main = get_session_steps_page_in_root(&main, "paged-1", Some(4), 2).unwrap();
+                assert_eq!(
+                    p_main
+                        .steps
+                        .iter()
+                        .map(|s| s.content.as_str())
+                        .collect::<Vec<_>>(),
+                    vec!["main-2", "main-3"]
+                );
+
+                // Phân trang trong cửa sổ cache của Sandbox
+                let p_sb_recent =
+                    get_session_steps_page_in_root(&sb, "paged-1", Some(155), 3).unwrap();
+                assert_eq!(
+                    p_sb_recent
+                        .steps
+                        .iter()
+                        .map(|s| s.content.as_str())
+                        .collect::<Vec<_>>(),
+                    vec!["sb-152", "sb-153", "sb-154"]
+                );
+                assert!(p_sb_recent.has_more);
+
+                // Phân trang cũ hơn cửa sổ TAIL_STEPS=150 (đọc trực tiếp từ file trên gốc Sandbox)
+                let p_sb_old = get_session_steps_page_in_root(&sb, "paged-1", Some(5), 3).unwrap();
+                assert_eq!(
+                    p_sb_old
+                        .steps
+                        .iter()
+                        .map(|s| s.content.as_str())
+                        .collect::<Vec<_>>(),
+                    vec!["sb-2", "sb-3", "sb-4"]
+                );
+                assert!(p_sb_old.has_more);
+                assert_eq!(p_sb_old.total_steps, 160);
+
+                // Gốc bị xóa không panic
+                assert!(get_session_steps_page_in_root(&missing, "paged-1", None, 10).is_none());
+            });
+        });
+
+        prune_summary_cache_roots(&[]);
+        let _ = fs::remove_dir_all(&base);
+    }
 }
