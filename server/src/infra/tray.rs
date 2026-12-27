@@ -208,6 +208,8 @@ impl Tray for MuopAgentTray {
                     eprintln!("🛑 Nhận lệnh Thoát từ System Tray Menu. Đang tắt server...");
                     // Thoát sạch (mã 0). Unit systemd dùng Restart=on-failure nên không bật lại.
                     crate::agy_account::shutdown_hub();
+                    // Tắt hẳn: dừng phiên keyring của mọi tài khoản sandbox trước khi thoát
+                    crate::agy_sandbox::stop_all_sessions();
                     std::process::exit(0);
                 }),
                 ..Default::default()

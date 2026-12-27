@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/features/chat/domain/model_groups.dart';
+import 'package:muop_agent/features/delegation/domain/account_model.dart';
 
 /// Tên hiển thị của một model trong bảng điều phối: nhóm model (ví dụ "Gemini Hydrogen") và mức suy nghĩ
 /// (ví dụ "High"). Không hiện id kỹ thuật như `agy:gemini-4-hydrogen-high`.
@@ -9,12 +10,18 @@ import 'package:muop_agent/features/chat/domain/model_groups.dart';
   String model, {
   required Map<String, String> labels,
   required List<String> effortLevels,
+  Map<String, String> accountLabels = const {},
 }) {
   final levels = resolveEffortLevels(effortLevels);
-  final group = groupModels([model], labels, effortLevels: levels).first;
-  final effort = parseModelId(model, levels: levels).effort;
+  // Model của tài khoản sandbox: tên theo model gốc, thêm nhãn tài khoản (ví dụ "Gemini 4 Neon · Dev")
+  final split = splitAccountModel(model);
+  final group = groupModels([split.base], labels, effortLevels: levels).first;
+  final effort = parseModelId(split.base, levels: levels).effort;
+  final account = split.account;
   return (
-    name: group.label,
+    name: account == null
+        ? group.label
+        : '${group.label} · ${accountDisplayLabel(account, accountLabels)}',
     effort: effort == null ? null : ModelGroup.effortLabel(effort),
   );
 }
@@ -27,11 +34,11 @@ List<ModelOption> effortOptionsForModel(
   required List<String> effortLevels,
 }) {
   final levels = resolveEffortLevels(effortLevels);
-  final targetGroupId = parseModelId(model, levels: levels).groupId;
   final merged = <String>{model, ...availableModels};
-  final groups = groupModels(merged, labels, effortLevels: levels);
+  final groups = groupModelsWithAccounts(merged, labels, effortLevels: levels);
+  // Tìm nhóm chứa chính model này: tách theo tài khoản nên chỉ so id nhóm gốc là chưa đủ
   for (final g in groups) {
-    if (g.id == targetGroupId) {
+    if (g.options.any((o) => o.id == model)) {
       return g.options;
     }
   }
@@ -47,6 +54,7 @@ Future<String?> showDelegationModelPicker(
   required Map<String, String> labels,
   required List<String> effortLevels,
   required Set<String> existing,
+  Map<String, String> accountLabels = const {},
 }) {
   return showModalBottomSheet<String>(
     context: context,
@@ -62,6 +70,7 @@ Future<String?> showDelegationModelPicker(
           labels: labels,
           effortLevels: effortLevels,
           existing: existing,
+          accountLabels: accountLabels,
         ),
       ),
     ),
@@ -87,12 +96,16 @@ class DelegationModelPickerSheet extends StatefulWidget {
     required this.labels,
     required this.effortLevels,
     required this.existing,
+    this.accountLabels = const {},
   });
 
   final List<String> models;
   final Map<String, String> labels;
   final List<String> effortLevels;
   final Set<String> existing;
+
+  /// Nhãn tài khoản agy sandbox theo mã; model của tài khoản đó hiện trong nhóm Agy kèm nhãn (`· Dev`)
+  final Map<String, String> accountLabels;
 
   @override
   State<DelegationModelPickerSheet> createState() =>
@@ -113,10 +126,11 @@ class _DelegationModelPickerSheetState
     _levels = resolveEffortLevels(widget.effortLevels);
     _groupsByCli = {
       for (final p in _CliProvider.values)
-        p: groupModels(
+        p: groupModelsWithAccounts(
           widget.models.where((m) => m.startsWith(p.prefix)),
           widget.labels,
           effortLevels: _levels,
+          accountLabels: widget.accountLabels,
         ),
     };
     for (final p in _CliProvider.values) {
@@ -204,6 +218,7 @@ class _DelegationModelPickerSheetState
             selectedId,
             labels: widget.labels,
             effortLevels: _levels,
+            accountLabels: widget.accountLabels,
           );
 
     return SingleChildScrollView(

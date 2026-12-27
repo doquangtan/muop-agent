@@ -8,7 +8,6 @@
 
 use super::transcript::{
     finish, parse_single_agent_step, restore_truncated_fields, transcript_fingerprint,
-    transcript_path,
 };
 use super::*;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -303,22 +302,330 @@ fn meta_from_state(state: &ParserState, file_modified: DateTime<Utc>) -> Transcr
     }
 }
 
-fn load_state(id: &str) -> Option<ParserState> {
-    crate::infra::store::transcript_state_get(KIND, id)
-        .and_then(|json| serde_json::from_str::<ParserState>(&json).ok())
+#[cfg(test)]
+thread_local! {
+    /// Đường dẫn SQLite tạm cho unit test (cô lập hoàn toàn với `~/.local/share/muop-agent/muop-agent.db`).
+    static TEST_INDEX_DB: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-/// Đồng bộ chỉ mục và trạng thái với transcript rồi trả về metadata. Chỉ đọc phần byte mới kể từ
-/// `indexed_bytes`; file bị viết lại (ngắn hơn chỉ mục) thì dựng lại từ đầu.
-pub(super) fn sync(id: &str, file_modified: DateTime<Utc>) -> Option<TranscriptMeta> {
+#[cfg(test)]
+pub(super) fn with_test_index_db<T>(db_path: PathBuf, f: impl FnOnce() -> T) -> T {
+    if let Some(parent) = db_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let conn = Connection::open(&db_path).expect("mở SQLite test");
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS transcript_meta (
+             kind TEXT NOT NULL,
+             conversation_id TEXT NOT NULL,
+             fingerprint TEXT NOT NULL,
+             meta_json TEXT NOT NULL,
+             updated_at TEXT NOT NULL,
+             PRIMARY KEY (kind, conversation_id)
+         );
+         CREATE TABLE IF NOT EXISTS child_parsed_cache (
+             conversation_id TEXT PRIMARY KEY,
+             fingerprint TEXT NOT NULL,
+             parsed_json TEXT NOT NULL,
+             updated_at TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS transcript_state (
+             kind TEXT NOT NULL,
+             conversation_id TEXT NOT NULL,
+             state_json TEXT NOT NULL,
+             PRIMARY KEY (kind, conversation_id)
+         );
+         CREATE TABLE IF NOT EXISTS agy_transcript_lines (
+             conversation_id TEXT NOT NULL,
+             seq INTEGER NOT NULL,
+             step_index INTEGER NOT NULL,
+             byte_offset INTEGER NOT NULL,
+             byte_len INTEGER NOT NULL,
+             PRIMARY KEY (conversation_id, seq)
+         );",
+    )
+    .expect("khởi tạo schema chỉ mục test");
+    drop(conn);
+    TEST_INDEX_DB.with(|slot| *slot.borrow_mut() = Some(db_path));
+    let out = f();
+    TEST_INDEX_DB.with(|slot| *slot.borrow_mut() = None);
+    out
+}
+
+#[cfg(test)]
+fn test_index_db_path() -> Option<PathBuf> {
+    TEST_INDEX_DB.with(|slot| slot.borrow().clone())
+}
+
+fn index_db_path() -> PathBuf {
+    #[cfg(test)]
+    if let Some(p) = test_index_db_path() {
+        return p;
+    }
+    crate::infra::paths::db_path()
+}
+
+fn index_state_exists(kind: &str, key: &str) -> bool {
+    #[cfg(test)]
+    if let Some(p) = test_index_db_path() {
+        return Connection::open_with_flags(&p, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()
+            .and_then(|c| {
+                c.query_row(
+                    "SELECT 1 FROM transcript_state WHERE kind = ?1 AND conversation_id = ?2",
+                    rusqlite::params![kind, key],
+                    |_| Ok(()),
+                )
+                .ok()
+            })
+            .is_some();
+    }
+    crate::infra::store::transcript_state_exists(kind, key)
+}
+
+fn index_meta_get(kind: &str, key: &str) -> Option<(String, String)> {
+    #[cfg(test)]
+    if let Some(p) = test_index_db_path() {
+        return Connection::open_with_flags(&p, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()
+            .and_then(|c| {
+                c.query_row(
+                    "SELECT fingerprint, meta_json FROM transcript_meta WHERE kind = ?1 AND conversation_id = ?2",
+                    rusqlite::params![kind, key],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .ok()
+            });
+    }
+    crate::infra::store::transcript_meta_get(kind, key)
+}
+
+fn index_state_get(kind: &str, key: &str) -> Option<String> {
+    #[cfg(test)]
+    if let Some(p) = test_index_db_path() {
+        return Connection::open_with_flags(&p, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()
+            .and_then(|c| {
+                c.query_row(
+                    "SELECT state_json FROM transcript_state WHERE kind = ?1 AND conversation_id = ?2",
+                    rusqlite::params![kind, key],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+            });
+    }
+    crate::infra::store::transcript_state_get(kind, key)
+}
+
+fn index_sync_write(
+    kind: &str,
+    key: &str,
+    fingerprint: &str,
+    meta_json: &str,
+    state_json: &str,
+    rows: &[IndexRow],
+    reset: bool,
+) -> bool {
+    #[cfg(test)]
+    if let Some(p) = test_index_db_path() {
+        let Ok(c) = Connection::open(&p) else {
+            return false;
+        };
+        let Ok(tx) = c.unchecked_transaction() else {
+            return false;
+        };
+        let now = Utc::now().to_rfc3339();
+        if kind == "agy" {
+            if reset
+                && tx
+                    .execute(
+                        "DELETE FROM agy_transcript_lines WHERE conversation_id = ?1",
+                        rusqlite::params![key],
+                    )
+                    .is_err()
+            {
+                return false;
+            }
+            for (seq, step_index, offset, len) in rows {
+                if tx
+                    .execute(
+                        "INSERT OR REPLACE INTO agy_transcript_lines
+                         (conversation_id, seq, step_index, byte_offset, byte_len)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        rusqlite::params![key, seq, step_index, offset, len],
+                    )
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+        if tx
+            .execute(
+                "INSERT INTO transcript_meta (kind, conversation_id, fingerprint, meta_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(kind, conversation_id) DO UPDATE SET
+                     fingerprint = excluded.fingerprint,
+                     meta_json = excluded.meta_json,
+                     updated_at = excluded.updated_at",
+                rusqlite::params![kind, key, fingerprint, meta_json, now],
+            )
+            .is_err()
+        {
+            return false;
+        }
+        if tx
+            .execute(
+                "INSERT INTO transcript_state (kind, conversation_id, state_json) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(kind, conversation_id) DO UPDATE SET state_json = excluded.state_json",
+                rusqlite::params![kind, key, state_json],
+            )
+            .is_err()
+        {
+            return false;
+        }
+        return tx.commit().is_ok();
+    }
+    crate::infra::store::transcript_sync_write(
+        kind,
+        key,
+        fingerprint,
+        meta_json,
+        state_json,
+        rows,
+        reset,
+    )
+}
+
+fn index_tail_rows(key: &str, n: usize) -> Vec<(i64, i64, i64)> {
+    #[cfg(test)]
+    if let Some(p) = test_index_db_path() {
+        let Ok(c) = Connection::open_with_flags(&p, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = c.prepare(
+            "SELECT step_index, byte_offset, byte_len FROM (
+                 SELECT seq, step_index, byte_offset, byte_len FROM agy_transcript_lines
+                 WHERE conversation_id = ?1 ORDER BY seq DESC LIMIT ?2
+             ) ORDER BY seq ASC",
+        ) else {
+            return Vec::new();
+        };
+        return stmt
+            .query_map(rusqlite::params![key, n as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .ok()
+            .map(|rows| rows.filter_map(Result::ok).collect())
+            .unwrap_or_default();
+    }
+    crate::infra::store::agy_tail_rows(key, n)
+}
+
+pub(super) fn index_meta_prune(kind: &str, keep: &HashSet<String>) -> usize {
+    #[cfg(test)]
+    if let Some(p) = test_index_db_path() {
+        let Ok(c) = Connection::open(&p) else {
+            return 0;
+        };
+        let Ok(mut stmt) = c.prepare("SELECT conversation_id FROM transcript_meta WHERE kind = ?1")
+        else {
+            return 0;
+        };
+        let stored: Vec<String> = stmt
+            .query_map(rusqlite::params![kind], |r| r.get::<_, String>(0))
+            .ok()
+            .map(|it| it.filter_map(Result::ok).collect())
+            .unwrap_or_default();
+        drop(stmt);
+        let mut removed = 0;
+        for id in stored.iter().filter(|id| !keep.contains(*id)) {
+            let _ = c.execute(
+                "DELETE FROM transcript_meta WHERE kind = ?1 AND conversation_id = ?2",
+                rusqlite::params![kind, id],
+            );
+            let _ = c.execute(
+                "DELETE FROM transcript_state WHERE kind = ?1 AND conversation_id = ?2",
+                rusqlite::params![kind, id],
+            );
+            if kind == "agy" {
+                let _ = c.execute(
+                    "DELETE FROM agy_transcript_lines WHERE conversation_id = ?1",
+                    rusqlite::params![id],
+                );
+            }
+            removed += 1;
+        }
+        return removed;
+    }
+    crate::infra::store::transcript_meta_prune(kind, keep)
+}
+
+pub(super) fn index_child_parsed_get(key: &str) -> Option<(String, String)> {
+    #[cfg(test)]
+    if let Some(p) = test_index_db_path() {
+        return Connection::open_with_flags(&p, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()
+            .and_then(|c| {
+                c.query_row(
+                    "SELECT fingerprint, parsed_json FROM child_parsed_cache WHERE conversation_id = ?1",
+                    rusqlite::params![key],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .ok()
+            });
+    }
+    crate::infra::store::child_parsed_get(key)
+}
+
+pub(super) fn index_child_parsed_set(key: &str, fingerprint: &str, parsed_json: &str) -> bool {
+    #[cfg(test)]
+    if let Some(p) = test_index_db_path() {
+        return Connection::open(&p)
+            .ok()
+            .and_then(|c| {
+                c.execute(
+                    "INSERT INTO child_parsed_cache (conversation_id, fingerprint, parsed_json, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(conversation_id) DO UPDATE SET
+                         fingerprint = excluded.fingerprint,
+                         parsed_json = excluded.parsed_json,
+                         updated_at = excluded.updated_at",
+                    rusqlite::params![key, fingerprint, parsed_json, Utc::now().to_rfc3339()],
+                )
+                .ok()
+            })
+            .is_some();
+    }
+    crate::infra::store::child_parsed_set(key, fingerprint, parsed_json)
+}
+
+fn load_state_by_key(key: &str) -> Option<ParserState> {
+    index_state_get(KIND, key).and_then(|json| serde_json::from_str::<ParserState>(&json).ok())
+}
+
+/// Đồng bộ chỉ mục và trạng thái với transcript tại đúng `root` rồi trả về metadata.
+/// Chỉ đọc phần byte mới kể từ `indexed_bytes`; file bị viết lại (ngắn hơn chỉ mục) thì dựng lại từ đầu.
+/// Khóa chỉ mục gắn kèm `root.account_id` để hai gốc có cùng `id` không bao giờ đè nhau.
+pub(super) fn sync_in_root(
+    root: &AgyRoot,
+    id: &str,
+    file_modified: DateTime<Utc>,
+) -> Option<TranscriptMeta> {
     let _guard = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let path = transcript_path(id);
+    let path = root.transcript_path(id);
+    let key = root.index_key(id);
     let len = fs::metadata(&path).ok()?.len();
     let fingerprint = transcript_fingerprint(&path)?;
 
     // Đường nhanh: metadata khớp dấu vết file và trạng thái còn tồn tại thì dùng metadata, không đọc trạng thái
-    if crate::infra::store::transcript_state_exists(KIND, id) {
-        if let Some((stored_fp, json)) = crate::infra::store::transcript_meta_get(KIND, id) {
+    if index_state_exists(KIND, &key) {
+        if let Some((stored_fp, json)) = index_meta_get(KIND, &key) {
             if stored_fp == fingerprint {
                 if let Ok(meta) = serde_json::from_str::<TranscriptMeta>(&json) {
                     // Metadata cũ không có thời điểm lần gọi thì không dùng: đi tiếp để dựng lại
@@ -335,7 +642,7 @@ pub(super) fn sync(id: &str, file_modified: DateTime<Utc>) -> Option<TranscriptM
     }
 
     // State lưu trước khi có thời điểm lần gọi (`created_at`) được dựng lại một lần để có thời điểm đúng
-    let stored = load_state(id).filter(|s| {
+    let stored = load_state_by_key(&key).filter(|s| {
         s.spawned_subagents
             .iter()
             .all(|sp| !sp.created_at.is_empty())
@@ -414,9 +721,9 @@ pub(super) fn sync(id: &str, file_modified: DateTime<Utc>) -> Option<TranscriptM
     else {
         return None;
     };
-    crate::infra::store::transcript_sync_write(
+    index_sync_write(
         KIND,
-        id,
+        &key,
         &fingerprint,
         &meta_json,
         &state_json,
@@ -553,25 +860,34 @@ fn user_answer_step(base: &AgentStep, text: &str) -> AgentStep {
     step
 }
 
-/// Steps cuối của transcript, đọc theo chỉ mục (seek tới từng dòng), không parse cả file
-pub(super) fn tail_steps(id: &str, n: usize, file_modified: DateTime<Utc>) -> Vec<AgentStep> {
+/// Steps cuối của transcript tại đúng `root`, đọc theo chỉ mục (seek tới từng dòng), không parse cả file
+pub(super) fn tail_steps_in_root(
+    root: &AgyRoot,
+    id: &str,
+    n: usize,
+    file_modified: DateTime<Utc>,
+) -> Vec<AgentStep> {
     if n == 0 {
         return Vec::new();
     }
-    let rows = crate::infra::store::agy_tail_rows(id, n);
-    read_rows(id, rows, file_modified)
+    let key = root.index_key(id);
+    let path = root.transcript_path(id);
+    let rows = index_tail_rows(&key, n);
+    read_rows_from_path(&path, id, rows, file_modified)
 }
 
-/// Read by *record ordinal*, including a small overlap for tool/answer pairs.
+/// Read by *record ordinal* for a specific `root`, including a small overlap for tool/answer pairs.
 /// step_index is supplied by agy and can go backwards within a single file.
-pub(crate) fn agy_sync_range(id: &str, start: usize, end: usize) -> Option<Vec<AgentStep>> {
-    let path = transcript_path(id);
+pub(super) fn agy_sync_range_in_root(
+    root: &AgyRoot,
+    id: &str,
+    start: usize,
+    end: usize,
+) -> Option<Vec<AgentStep>> {
+    let path = root.transcript_path(id);
+    let key = root.index_key(id);
     let modified = fs::metadata(&path).ok()?.modified().ok()?.into();
-    let db = Connection::open_with_flags(
-        crate::infra::paths::db_path(),
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .ok()?;
+    let db = Connection::open_with_flags(index_db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
     let lo = start.saturating_sub(16);
     let mut query = db
         .prepare(
@@ -580,14 +896,14 @@ pub(crate) fn agy_sync_range(id: &str, start: usize, end: usize) -> Option<Vec<A
         )
         .ok()?;
     let rows = query
-        .query_map(rusqlite::params![id, lo, end.saturating_add(16)], |r| {
+        .query_map(rusqlite::params![key, lo, end.saturating_add(16)], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })
         .ok()?
         .collect::<rusqlite::Result<Vec<_>>>()
         .ok()?;
     let count = rows.len();
-    let mut steps = read_rows(id, rows, modified);
+    let mut steps = read_rows_from_path(&path, id, rows, modified);
     if steps.len() != count || count < end - lo {
         return None;
     }
@@ -596,12 +912,22 @@ pub(crate) fn agy_sync_range(id: &str, start: usize, end: usize) -> Option<Vec<A
     Some(steps.drain(start - lo..end - lo).collect())
 }
 
-fn read_rows(id: &str, rows: Vec<(i64, i64, i64)>, file_modified: DateTime<Utc>) -> Vec<AgentStep> {
+/// Read by *record ordinal*, resolving the agy root that owns `id` (Main or sandbox).
+pub(crate) fn agy_sync_range(id: &str, start: usize, end: usize) -> Option<Vec<AgentStep>> {
+    let root = resolve_agy_root_for_session(id)?;
+    agy_sync_range_in_root(&root, id, start, end)
+}
+
+fn read_rows_from_path(
+    path: &Path,
+    id: &str,
+    rows: Vec<(i64, i64, i64)>,
+    file_modified: DateTime<Utc>,
+) -> Vec<AgentStep> {
     if rows.is_empty() {
         return Vec::new();
     }
-    let path = transcript_path(id);
-    let Ok(mut file) = fs::File::open(&path) else {
+    let Ok(mut file) = fs::File::open(path) else {
         return Vec::new();
     };
     let agy_turns = load_agy_turn_models(id);
@@ -621,7 +947,7 @@ fn read_rows(id: &str, rows: Vec<(i64, i64, i64)>, file_modified: DateTime<Utc>)
             continue;
         };
         let step_index = step_index as usize;
-        restore_truncated_fields(&mut map, step_index, &path);
+        restore_truncated_fields(&mut map, step_index, path);
         let mut step = parse_single_agent_step(&map, step_index, file_modified);
         if step.step_type == "PLANNER_RESPONSE" {
             let step_time = match DateTime::parse_from_rfc3339(&step.created_at) {
@@ -642,8 +968,32 @@ fn read_rows(id: &str, rows: Vec<(i64, i64, i64)>, file_modified: DateTime<Utc>)
     out
 }
 
-/// Transcript đầy đủ cho một conversation: metadata + `tail` bước cuối (+ tệp/lệnh gần nhất nếu `with_files`).
-/// `None` khi transcript không có bước nào.
+/// Transcript đầy đủ cho một conversation tại đúng `root`: metadata + `tail` bước cuối
+/// (+ tệp/lệnh gần nhất nếu `with_files`). `None` khi transcript không có bước nào.
+pub(super) fn load_parsed_in_root(
+    root: &AgyRoot,
+    id: &str,
+    file_modified: DateTime<Utc>,
+    db_meta: Option<&DbConversationMeta>,
+    tail: usize,
+    with_files: bool,
+) -> Option<ParsedTranscript> {
+    let meta = sync_in_root(root, id, file_modified)?;
+    if meta.total_steps == 0 {
+        return None;
+    }
+    let mut steps = tail_steps_in_root(root, id, tail, file_modified);
+    attach_agy_tool_results(&mut steps);
+    attach_agy_ask_answers(&mut steps);
+    let key = root.index_key(id);
+    let (files, commands) = match with_files.then(|| load_state_by_key(&key)).flatten() {
+        Some(state) => (state.files, state.commands),
+        None => (Vec::new(), Vec::new()),
+    };
+    Some(finish(id, &meta, steps, files, commands, db_meta))
+}
+
+/// Transcript đầy đủ cho tài khoản Main (giữ tương thích cho `transcript.rs`).
 pub(super) fn load_parsed(
     id: &str,
     file_modified: DateTime<Utc>,
@@ -651,18 +1001,14 @@ pub(super) fn load_parsed(
     tail: usize,
     with_files: bool,
 ) -> Option<ParsedTranscript> {
-    let meta = sync(id, file_modified)?;
-    if meta.total_steps == 0 {
-        return None;
-    }
-    let mut steps = tail_steps(id, tail, file_modified);
-    attach_agy_tool_results(&mut steps);
-    attach_agy_ask_answers(&mut steps);
-    let (files, commands) = match with_files.then(|| load_state(id)).flatten() {
-        Some(state) => (state.files, state.commands),
-        None => (Vec::new(), Vec::new()),
-    };
-    Some(finish(id, &meta, steps, files, commands, db_meta))
+    load_parsed_in_root(
+        &AgyRoot::main(),
+        id,
+        file_modified,
+        db_meta,
+        tail,
+        with_files,
+    )
 }
 
 #[cfg(test)]
@@ -812,5 +1158,125 @@ mod agy_tool_result_tests {
         assert_eq!(steps[1].step_type, "USER_INPUT");
         let brief = &steps[2].tool_calls[0].result_brief;
         assert!(brief.contains("jobId=job-9"), "{brief}");
+    }
+}
+
+#[cfg(test)]
+mod multi_root_index_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "muop-ti-{tag}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_transcript(root: &AgyRoot, id: &str, lines: &[Value]) -> DateTime<Utc> {
+        let p = root.transcript_path(id);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let mut body = String::new();
+        for l in lines {
+            body.push_str(&serde_json::to_string(l).unwrap());
+            body.push('\n');
+        }
+        fs::write(&p, body).unwrap();
+        fs::metadata(&p)
+            .unwrap()
+            .modified()
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+            .into()
+    }
+
+    #[test]
+    fn two_roots_same_conversation_id_do_not_overwrite_index() {
+        let base = temp_dir("same-id");
+        let db_path = base.join("index.db");
+        let main = AgyRoot::sandbox("", base.join("main/.gemini/antigravity"));
+        let sb = AgyRoot::sandbox("sb-work", base.join("sb-work/.gemini/antigravity"));
+
+        let main_lines = vec![
+            serde_json::json!({
+                "step_index": 0, "source": "USER", "type": "USER_INPUT",
+                "status": "DONE", "content": "Main prompt", "created_at": "2026-12-20T10:00:00Z"
+            }),
+            serde_json::json!({
+                "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "status": "DONE", "content": "Main reply", "created_at": "2026-12-20T10:00:02Z",
+                "tool_calls": [{"name": "write_file", "args": {"Path": "/work/main.rs", "Content": "fn main() {}"}}]
+            }),
+        ];
+        let mut sb_lines = vec![
+            serde_json::json!({
+                "step_index": 0, "source": "USER", "type": "USER_INPUT",
+                "status": "DONE", "content": "Sandbox prompt", "created_at": "2026-12-20T11:00:00Z"
+            }),
+            serde_json::json!({
+                "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "status": "DONE", "content": "Sandbox editing", "created_at": "2026-12-20T11:00:01Z",
+                "tool_calls": [{"name": "write_file", "args": {"Path": "/work/sandbox.rs", "Content": "fn sb() {}"}}]
+            }),
+            serde_json::json!({
+                "step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "status": "DONE", "content": "Sandbox done", "created_at": "2026-12-20T11:00:03Z"
+            }),
+        ];
+
+        let main_mod = write_transcript(&main, "dup-conv-42", &main_lines);
+        let sb_mod = write_transcript(&sb, "dup-conv-42", &sb_lines);
+
+        with_test_index_db(db_path, || {
+            let p_main =
+                load_parsed_in_root(&main, "dup-conv-42", main_mod, None, TAIL_STEPS, true)
+                    .expect("parsed main");
+            let p_sb = load_parsed_in_root(&sb, "dup-conv-42", sb_mod, None, TAIL_STEPS, true)
+                .expect("parsed sandbox");
+
+            assert_eq!(p_main.total_steps, 2);
+            assert_eq!(p_main.steps[0].content, "Main prompt");
+            assert_eq!(p_main.files_touched.len(), 1);
+            assert_eq!(p_main.files_touched[0].path, "/work/main.rs");
+
+            assert_eq!(p_sb.total_steps, 3);
+            assert_eq!(p_sb.steps[0].content, "Sandbox prompt");
+            assert_eq!(p_sb.files_touched.len(), 1);
+            assert_eq!(p_sb.files_touched[0].path, "/work/sandbox.rs");
+
+            // Ghi nối thêm 1 bước vào sandbox: chỉ cập nhật chỉ mục sandbox, Main không bị ảnh hưởng
+            sb_lines.push(serde_json::json!({
+                "step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "status": "DONE", "content": "Sandbox extra", "created_at": "2026-12-20T11:00:05Z"
+            }));
+            let sb_mod2 = write_transcript(&sb, "dup-conv-42", &sb_lines);
+            let p_sb2 = load_parsed_in_root(&sb, "dup-conv-42", sb_mod2, None, TAIL_STEPS, true)
+                .expect("parsed sandbox incremental");
+            let p_main_again =
+                load_parsed_in_root(&main, "dup-conv-42", main_mod, None, TAIL_STEPS, true)
+                    .expect("parsed main fast path");
+
+            assert_eq!(p_sb2.total_steps, 4);
+            assert_eq!(p_sb2.steps.last().unwrap().content, "Sandbox extra");
+            assert_eq!(p_main_again.total_steps, 2);
+            assert_eq!(p_main_again.steps[1].content, "Main reply");
+
+            // Đọc theo ordinal bằng agy_sync_range_in_root (mở SQLITE_OPEN_READ_ONLY)
+            let range_main = agy_sync_range_in_root(&main, "dup-conv-42", 0, 2).unwrap();
+            let range_sb = agy_sync_range_in_root(&sb, "dup-conv-42", 2, 4).unwrap();
+            assert_eq!(range_main[0].content, "Main prompt");
+            assert_eq!(range_sb[0].content, "Sandbox done");
+            assert_eq!(range_sb[1].content, "Sandbox extra");
+
+            // Prune chỉ giữ Main -> xóa chỉ mục sandbox mà vẫn giữ nguyên Main
+            let mut keep = HashSet::new();
+            keep.insert(main.index_key("dup-conv-42"));
+            assert_eq!(index_meta_prune(KIND, &keep), 1);
+            assert!(index_state_exists(KIND, &main.index_key("dup-conv-42")));
+            assert!(!index_state_exists(KIND, &sb.index_key("dup-conv-42")));
+        });
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

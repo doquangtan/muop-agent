@@ -1,5 +1,34 @@
 use super::*;
 
+/// Chọn tài khoản agy của lượt từ liên kết đã lưu (ưu tiên) hoặc tài khoản client yêu cầu.
+/// Conversation mới có thể chưa kịp được gắn tài khoản khi lượt kết thúc nên cần dự phòng `requested`.
+/// Trả `Err` khi id tài khoản không hợp lệ.
+fn pick_finish_account(
+    linked: Option<&str>,
+    requested: Option<&str>,
+) -> Result<crate::agy_account::AccountKey, String> {
+    let linked = linked.map(str::trim).filter(|s| !s.is_empty());
+    let requested = requested.map(str::trim).filter(|s| !s.is_empty());
+    crate::agy_account::AccountKey::from_account_id(linked.or(requested))
+}
+
+/// Tài khoản agy của lượt vừa kết thúc; `None` khi không xác định được (không bao giờ tự rơi về Main).
+fn finish_agy_account(
+    cid: &str,
+    requested: Option<&str>,
+) -> Option<crate::agy_account::AccountKey> {
+    let linked = crate::infra::store::get_conversation_agy_account(cid);
+    match pick_finish_account(linked.as_deref(), requested) {
+        Ok(account) => Some(account),
+        Err(e) => {
+            eprintln!(
+                "[CHAT] không xác định được tài khoản agy của '{cid}' khi kết thúc lượt: {e}"
+            );
+            None
+        }
+    }
+}
+
 /// Chốt trạng thái cuối của lượt chat, phát session mới và làm mới quota/limit
 pub(super) fn finish_turn(
     ctx: &TurnCtx,
@@ -52,19 +81,28 @@ pub(super) fn finish_turn(
         .unwrap_or_else(|| stderr_msg.clone());
     // agy: nếu lượt thành công thì xóa cảnh báo cần xác minh (nếu có);
     // nếu lượt thất bại hoặc không có câu trả lời thì kiểm tra xem có phải `Verification Required` không.
-    let verification = if provider == Provider::Agy && !stopped {
-        if is_ok {
-            crate::agy_account::clear_verification_required();
-            None
-        } else {
-            crate::agy_account::detect_for_chat_turn(
-                &st.tracked_id,
-                &ctx.started_at,
-                &raw_for_verif,
-            )
-        }
+    // Tài khoản agy của lượt: lượt sandbox chỉ đụng trạng thái xác minh/quota của chính tài khoản đó,
+    // không bao giờ của Main. Không xác định được tài khoản (id lỗi) thì bỏ qua, không rơi về Main.
+    let agy_account = if provider == Provider::Agy {
+        finish_agy_account(&st.tracked_id, ctx.request.agy_account_id.as_deref())
     } else {
         None
+    };
+    let verification = match (&agy_account, stopped) {
+        (Some(account), false) => {
+            if is_ok {
+                crate::agy_account::clear_verification_required_for(account);
+                None
+            } else {
+                crate::agy_account::detect_for_chat_turn_for(
+                    account,
+                    &st.tracked_id,
+                    &ctx.started_at,
+                    &raw_for_verif,
+                )
+            }
+        }
+        _ => None,
     };
     let verification_url = verification
         .as_ref()
@@ -211,7 +249,9 @@ pub(super) fn finish_turn(
     if provider == Provider::Agy {
         spawn_agy_sync(st.tracked_id.clone(), 300);
         // Lượt vừa kết thúc (hoàn tất, lỗi hoặc bị dừng): lấy lại quota sau khi agy đã ghi nhận lượt
-        crate::agy_account::request_refresh();
+        if let Some(account) = &agy_account {
+            crate::agy_account::request_refresh_for(account);
+        }
     }
     // Claude và Codex: lượt vừa kết thúc thì ghi lại quota của đúng provider đó (nền, không chặn)
     crate::scanner::quota_refresh::request(state, provider);
@@ -732,5 +772,40 @@ mod stop_tests {
             "dead",
             "còn tiến trình con trong nhóm"
         );
+    }
+}
+
+#[cfg(test)]
+mod account_pick_tests {
+    use super::*;
+    use crate::agy_account::AccountKey;
+
+    #[test]
+    fn linked_account_wins_over_requested() {
+        let got = pick_finish_account(Some("work-1"), Some("other")).unwrap();
+        assert_eq!(got, AccountKey::Sandbox("work-1".into()));
+    }
+
+    #[test]
+    fn requested_is_fallback_when_not_linked_yet() {
+        let got = pick_finish_account(None, Some("work-1")).unwrap();
+        assert_eq!(got, AccountKey::Sandbox("work-1".into()));
+        let got = pick_finish_account(Some("  "), Some("work-1")).unwrap();
+        assert_eq!(got, AccountKey::Sandbox("work-1".into()));
+    }
+
+    #[test]
+    fn nothing_means_main_and_main_is_not_sandbox() {
+        assert_eq!(pick_finish_account(None, None).unwrap(), AccountKey::Main);
+        assert_eq!(
+            pick_finish_account(Some(""), Some("")).unwrap(),
+            AccountKey::Main
+        );
+        assert!(pick_finish_account(None, Some("work-1")).unwrap() != AccountKey::Main);
+    }
+
+    #[test]
+    fn invalid_account_id_is_error_not_main() {
+        assert!(pick_finish_account(None, Some("Bad Id!")).is_err());
     }
 }

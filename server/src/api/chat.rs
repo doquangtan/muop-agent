@@ -685,9 +685,16 @@ pub async fn handle_chat_permission(
 /// Chế độ quyền theo provider: `claude` (lưu trên máy chủ, đổi được) hoặc `agy` (preset toàn cục của hub,
 /// chỉ đọc ở đây: đổi nó ảnh hưởng cả Antigravity IDE)
 #[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PermissionModeQuery {
     #[serde(default)]
     pub provider: String,
+    /// Tài khoản agy (`accountId`): rỗng hoặc `main` là Main. Chỉ dùng cho provider `agy`.
+    #[serde(default)]
+    pub account_id: String,
+    /// Conversation (`conversationId`): nếu đã gắn tài khoản sandbox thì dùng tài khoản đó, ưu tiên hơn `accountId`.
+    #[serde(default)]
+    pub conversation_id: String,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -695,6 +702,79 @@ pub struct PermissionModeQuery {
 pub struct PermissionModeRequest {
     pub provider: String,
     pub mode: String,
+    /// Tùy chọn như `PermissionModeQuery.account_id`. JSON cũ không có trường này vẫn parse (= Main).
+    #[serde(default)]
+    pub account_id: Option<String>,
+    /// Tùy chọn như `PermissionModeQuery.conversation_id`.
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+}
+
+/// Chọn tài khoản agy cho route quyền (hàm thuần, có test). Liên kết của conversation (nếu có, không rỗng) ưu
+/// tiên hơn `accountId`. Conversation chưa gắn (kể cả `new`) thì dùng `accountId`. Cả hai rỗng là Main.
+pub(crate) fn pick_permission_account(
+    linked: Option<&str>,
+    requested: Option<&str>,
+) -> Result<crate::agy_account::AccountKey, String> {
+    let linked = linked.map(str::trim).filter(|s| !s.is_empty());
+    crate::agy_account::AccountKey::from_account_id(linked.or(requested))
+}
+
+/// Thông báo khi tài khoản sandbox không có hub (thiếu token hoặc hub không chạy). Không bao giờ rơi về Main.
+pub(crate) fn sandbox_hub_missing_error(label: &str) -> String {
+    format!("Tài khoản sandbox {label} chưa có hub (cần đăng nhập lại để ghi token vào keyring)")
+}
+
+/// Lấy hub của tài khoản qua `lookup`. Main thiếu hub: báo chưa đăng nhập (như trước). Sandbox thiếu hub:
+/// báo lỗi tiếng Việt có nhãn tài khoản, không rơi về hub của Main. `label` chỉ được gọi khi thật sự lỗi.
+pub(crate) fn permission_hub_of<F, L>(
+    account: &crate::agy_account::AccountKey,
+    lookup: F,
+    label: L,
+) -> Result<crate::agy_hub::HubClient, String>
+where
+    F: FnOnce(&crate::agy_account::AccountKey) -> Option<crate::agy_hub::HubClient>,
+    L: FnOnce() -> String,
+{
+    match lookup(account) {
+        Some(client) => Ok(client),
+        None => Err(match account {
+            crate::agy_account::AccountKey::Main => {
+                "Chưa đăng nhập agy hoặc hub chưa chạy".to_string()
+            }
+            crate::agy_account::AccountKey::Sandbox(_) => sandbox_hub_missing_error(&label()),
+        }),
+    }
+}
+
+/// Hub của tài khoản cho route quyền (mở hub nếu chưa chạy, như `hub_client_for`).
+fn permission_hub(
+    account: &crate::agy_account::AccountKey,
+) -> Result<crate::agy_hub::HubClient, String> {
+    permission_hub_of(account, crate::agy_account::hub_client_for, || {
+        chat::account_label(account)
+    })
+}
+
+/// Đọc liên kết conversation, chọn tài khoản và kiểm tra sandbox còn tồn tại. Đọc DB: gọi trong `spawn_blocking`.
+fn resolve_permission_account(
+    conversation_id: &str,
+    requested: Option<&str>,
+) -> Result<crate::agy_account::AccountKey, String> {
+    let cid = conversation_id.trim();
+    let linked = if cid.is_empty() {
+        None
+    } else {
+        crate::infra::store::get_conversation_agy_account(cid)
+    };
+    let account = pick_permission_account(linked.as_deref(), requested)?;
+    if let crate::agy_account::AccountKey::Sandbox(id) = &account {
+        match crate::infra::store::get_agy_sandbox_account(id)? {
+            Some(_) => {}
+            None => return Err("Không tìm thấy tài khoản agy sandbox này".to_string()),
+        }
+    }
+    Ok(account)
 }
 
 pub async fn handle_permission_mode_get(Query(q): Query<PermissionModeQuery>) -> impl IntoResponse {
@@ -710,21 +790,23 @@ pub async fn handle_permission_mode_get(Query(q): Query<PermissionModeQuery>) ->
             )
         }
         "agy" => {
-            let hub = crate::agy_account::hub_client();
+            let conversation_id = q.conversation_id;
+            let requested = q.account_id;
             let reply = tokio::task::spawn_blocking(move || {
-                hub.ok_or_else(|| "Chưa đăng nhập agy hoặc hub chưa chạy".to_string())
-                    .and_then(|c| {
-                        c.call(
-                            "GetPermissionSettings",
-                            &json!({}),
-                            std::time::Duration::from_secs(10),
-                        )
-                    })
+                let account =
+                    resolve_permission_account(&conversation_id, Some(requested.as_str()))?;
+                let hub = permission_hub(&account)?;
+                hub.call(
+                    "GetPermissionSettings",
+                    &json!({}),
+                    std::time::Duration::from_secs(10),
+                )
+                .map(|v| (account, v))
             })
             .await
             .unwrap_or_else(|e| Err(e.to_string()));
             match reply {
-                Ok(v) => {
+                Ok((account, v)) => {
                     let preset = v
                         .get("globalPreset")
                         .and_then(|x| x.as_str())
@@ -736,7 +818,7 @@ pub async fn handle_permission_mode_get(Query(q): Query<PermissionModeQuery>) ->
                         crate::chat::CLAUDE_PERMISSION_ASK
                     };
                     Json(
-                        json!({"ok": true, "provider": "agy", "mode": mode, "preset": preset, "editable": true, "error": ""}),
+                        json!({"ok": true, "provider": "agy", "mode": mode, "preset": preset, "accountId": account.db_id(), "editable": true, "error": ""}),
                     )
                 }
                 Err(error) => Json(
@@ -789,12 +871,29 @@ pub async fn handle_permission_mode_set(
             Json(json!({"ok": true, "provider": "claude", "mode": mode, "error": ""}))
         }
         // Quyền agy là preset toàn cục của hub: đặt trên hub đang chạy (dùng chung với Antigravity IDE)
-        "agy" => match tokio::task::spawn_blocking(move || crate::chat::agy_set_preset(full)).await
-        {
-            Ok(Ok(())) => Json(json!({"ok": true, "provider": "agy", "mode": mode, "error": ""})),
-            Ok(Err(error)) => Json(json!({"ok": false, "provider": "agy", "error": error})),
-            Err(e) => Json(json!({"ok": false, "provider": "agy", "error": e.to_string()})),
-        },
+        // Preset của đúng tài khoản (conversation gắn sandbox thì đổi quyền của sandbox đó, không đổi Main)
+        "agy" => {
+            let conversation_id = req.conversation_id.unwrap_or_default();
+            let requested = req.account_id;
+            let result = tokio::task::spawn_blocking(move || {
+                let account = resolve_permission_account(&conversation_id, requested.as_deref())?;
+                // Kiểm tra hub trước để báo lỗi tiếng Việt rõ (sandbox thiếu hub), không rơi về Main
+                permission_hub(&account)?;
+                crate::chat::agy_set_preset_for(&account, full).map(|()| account)
+            })
+            .await;
+            match result {
+                Ok(Ok(account)) => Json(json!({
+                    "ok": true,
+                    "provider": "agy",
+                    "mode": mode,
+                    "accountId": account.db_id(),
+                    "error": ""
+                })),
+                Ok(Err(error)) => Json(json!({"ok": false, "provider": "agy", "error": error})),
+                Err(e) => Json(json!({"ok": false, "provider": "agy", "error": e.to_string()})),
+            }
+        }
         "codex" => match crate::chat::codex_permission_write(full).await {
             Ok(()) => {
                 // Đổi sang toàn quyền thì duyệt luôn các yêu cầu đang treo của lượt Codex đang chạy
@@ -819,6 +918,143 @@ pub async fn handle_chat_stop(
         "ok": true,
         "stopped": local_stopped || peer_stopped,
     }))
+}
+
+#[cfg(test)]
+mod permission_account_tests {
+    use super::*;
+    use crate::agy_account::AccountKey;
+    use crate::agy_hub::HubClient;
+    use std::cell::Cell;
+
+    fn sandbox(id: &str) -> AccountKey {
+        AccountKey::Sandbox(id.to_string())
+    }
+
+    #[test]
+    fn no_conversation_and_no_account_means_main() {
+        assert_eq!(
+            pick_permission_account(None, None).unwrap(),
+            AccountKey::Main
+        );
+        assert_eq!(
+            pick_permission_account(None, Some("")).unwrap(),
+            AccountKey::Main
+        );
+        assert_eq!(
+            pick_permission_account(None, Some("  ")).unwrap(),
+            AccountKey::Main
+        );
+        assert_eq!(
+            pick_permission_account(None, Some("main")).unwrap(),
+            AccountKey::Main
+        );
+    }
+
+    #[test]
+    fn requested_account_is_used_when_conversation_is_not_linked() {
+        // Conversation mới (chưa gắn) hoặc không có conversationId: lấy accountId
+        assert_eq!(
+            pick_permission_account(None, Some("sb-0123456789ab")).unwrap(),
+            sandbox("sb-0123456789ab")
+        );
+        assert_eq!(
+            pick_permission_account(Some(""), Some("sb-0123456789ab")).unwrap(),
+            sandbox("sb-0123456789ab")
+        );
+    }
+
+    #[test]
+    fn linked_conversation_wins_over_requested_account() {
+        assert_eq!(
+            pick_permission_account(Some("sb-0123456789ab"), Some("main")).unwrap(),
+            sandbox("sb-0123456789ab")
+        );
+        assert_eq!(
+            pick_permission_account(Some("sb-0123456789ab"), None).unwrap(),
+            sandbox("sb-0123456789ab")
+        );
+    }
+
+    #[test]
+    fn invalid_account_ids_are_rejected() {
+        assert!(pick_permission_account(None, Some("../etc")).is_err());
+        assert!(pick_permission_account(Some("bad id!"), None).is_err());
+        assert!(pick_permission_account(None, Some("sb-zz; rm -rf")).is_err());
+    }
+
+    #[test]
+    fn sandbox_without_hub_reports_vietnamese_error_and_never_uses_main() {
+        let main_asked = Cell::new(false);
+        let err = permission_hub_of(
+            &sandbox("sb-0123456789ab"),
+            |a| {
+                if a.is_main() {
+                    main_asked.set(true);
+                }
+                None
+            },
+            || "Công việc".to_string(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(
+            err,
+            "Tài khoản sandbox Công việc chưa có hub (cần đăng nhập lại để ghi token vào keyring)"
+        );
+        assert!(!main_asked.get());
+    }
+
+    #[test]
+    fn sandbox_uses_its_own_hub() {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let client = permission_hub_of(
+            &sandbox("sb-0123456789ab"),
+            |a| {
+                seen.borrow_mut().push(a.clone());
+                Some(HubClient::new(2222, "sb"))
+            },
+            || unreachable!("label không được gọi khi hub có sẵn"),
+        );
+        assert!(client.is_ok());
+        assert_eq!(*seen.borrow(), vec![sandbox("sb-0123456789ab")]);
+    }
+
+    #[test]
+    fn main_without_hub_keeps_old_message() {
+        let err = permission_hub_of(
+            &AccountKey::Main,
+            |_| None,
+            || unreachable!("label không dùng cho Main"),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err, "Chưa đăng nhập agy hoặc hub chưa chạy");
+    }
+
+    #[test]
+    fn request_without_new_fields_still_parses() {
+        // Tương thích ngược: body cũ chỉ có provider và mode
+        let req: PermissionModeRequest =
+            serde_json::from_str(r#"{"provider":"agy","mode":"full"}"#).unwrap();
+        assert_eq!(req.provider, "agy");
+        assert!(req.account_id.is_none());
+        assert!(req.conversation_id.is_none());
+        let req: PermissionModeRequest = serde_json::from_str(
+            r#"{"provider":"agy","mode":"ask","accountId":"sb-0123456789ab","conversationId":"c1"}"#,
+        )
+        .unwrap();
+        assert_eq!(req.account_id.as_deref(), Some("sb-0123456789ab"));
+        assert_eq!(req.conversation_id.as_deref(), Some("c1"));
+    }
+
+    #[test]
+    fn query_without_new_fields_still_parses() {
+        let q: PermissionModeQuery = serde_json::from_str(r#"{"provider":"agy"}"#).unwrap();
+        assert_eq!(q.provider, "agy");
+        assert!(q.account_id.is_empty());
+        assert!(q.conversation_id.is_empty());
+    }
 }
 
 #[cfg(test)]

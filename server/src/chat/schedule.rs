@@ -147,6 +147,7 @@ async fn fire(state: AppState, dto: ScheduledSendDto) {
         remote_project: None,
         client_message_id: None,
         pm_mode: false,
+        agy_account_id: None,
     };
     let res = super::handoff::send_routed(state.clone(), req).await;
     state.broadcast_session_update(&res.conversation_id);

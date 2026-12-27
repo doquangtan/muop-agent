@@ -285,6 +285,7 @@ lsof -i :8787
 - **Animation lặp** dùng `ThrottledTicker`/`ThrottledSpinner`, tôn trọng `reduceMotionOf`; không thêm `CircularProgressIndicator()` không có `value` (8.5, mục 00).
 - **Không polling**: Flutter chỉ WebSocket; dữ liệu đổi thì server phát sự kiện (mục 4.2).
 - **Mọi lệnh agy của server** dùng chung `crate::chat::AGY_APP_DATA_ARG` (`--app_data_dir=antigravity`); không giữ guard của `*_slot()` trong scrutinee của `match`/`if let` (deadlock, 8.6l).
+- **Mọi lệnh agy sandbox** đi qua `crate::agy_sandbox::wrap_command` hoặc `wrap_command_with_spec`, không tự gọi `bwrap` (8.31).
 - **`make restart-daemon` ngắt** tiến trình `codex app-server` dùng chung và worker PM đang chạy; worker/sub-agent KHÔNG được restart daemon, PM tự restart ở bước cuối (8.21, 8.22). Tiến trình Claude của lượt hiện tại sống qua restart (`KillMode=process`).
 - **Test cô lập** (`MUOP_ISOLATED=1`, cổng khác 8787/8788, HOME/TMPDIR trong thư mục tạm) khi cần chạy server thử; không đụng daemon thật (8.23).
 - **Không ngắt tiến trình bằng timeout/kill** cho agy, claude hay tool đang được gọi; chỉ chờ chúng tự xong (trừ nút Dừng của người dùng, 8.6i).
@@ -325,6 +326,7 @@ lsof -i :8787
 | :--- | :--- | :--- | :--- |
 | 8.6l | Đăng nhập/đăng xuất agy, hai hub agy, ACP, kẹt `verifying`, deadlock `*_slot()` | đụng đăng nhập agy, hub, email/quota agy | `docs/handoff/8.6l-dang-nhap-agy-hub.md` |
 | 8.6m | Wizard Khởi tạo, cài tool, apt/brew, thư mục project, "Máy này" | đụng wizard, cài tool, thư mục project | `docs/handoff/8.6m-khoi-tao-server-setup.md` |
+| 8.31 | Agy trong sandbox bwrap theo tài khoản: HOME riêng, hub và scanner theo tài khoản | đụng tài khoản sandbox, bwrap, hub theo tài khoản | `docs/handoff/8.31-agy-sandbox-bwrap.md` |
 
 **Bots**
 

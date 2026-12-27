@@ -1,99 +1,176 @@
 use super::*;
 
-/// Mọi conversation trên đĩa, kể cả đã ẩn (dùng cho thùng rác và xóa vĩnh viễn)
-pub fn scan_all_sessions_unfiltered(
+/// Phiên conversation kèm mã tài khoản agy đã quét (`agyAccountId`: rỗng = Main hoặc provider khác).
+/// Do `models.rs` thuộc phạm vi khác, dùng struct bọc này để trả kèm `agyAccountId` không đổi DTO cũ.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScannedSessionWithAccount {
+    #[serde(flatten)]
+    pub session: ConversationSession,
+    #[serde(default)]
+    pub agy_account_id: String,
+}
+
+/// Tra mã tài khoản agy (`""` = Main / không tìm thấy; `"sb-..."` = sandbox) của một conversation.
+#[allow(dead_code)] // API cho tác vụ tích hợp DTO `agyAccountId` ở `summary.rs` / `models.rs`
+pub fn agy_session_account_id(session_id: &str) -> String {
+    resolve_agy_root_for_session(session_id)
+        .map(|r| r.account_id)
+        .unwrap_or_default()
+}
+
+/// Quét và gộp toàn bộ phiên agy trên danh sách `roots` (Main + mọi gốc sandbox).
+/// - Mỗi gốc giữ riêng `db_meta_map`, `child_subagent_ids`, subagent lanes và khóa chỉ mục SQLite
+///   (`root.index_key(id)`), nên hai gốc trùng `conversation_id` không đè hay lẫn dữ liệu nhau.
+/// - Gốc sandbox bị xóa hoặc chưa có thư mục `brain/` được bỏ qua êm.
+pub(super) fn scan_agy_sessions_in_roots(
+    roots: &[AgyRoot],
     active_streams: &HashMap<String, ChatTurnStreamState>,
     active_id: Option<&str>,
     max_sessions: usize,
-) -> Vec<ConversationSession> {
-    let brain_dir = brain_root();
+    prune_index: bool,
+) -> Vec<ScannedSessionWithAccount> {
+    let mut db_meta_maps: Vec<HashMap<String, DbConversationMeta>> =
+        Vec::with_capacity(roots.len());
+    let mut child_subagent_ids_by_root: Vec<HashSet<String>> = Vec::with_capacity(roots.len());
+    let mut shells: HashMap<String, ParsedTranscript> = HashMap::new();
+    let mut all_entries: Vec<(usize, String, DateTime<Utc>)> = Vec::new();
+    let mut on_disk_keys: HashSet<String> = HashSet::new();
+    let mut can_prune = true;
+    let mut any_readable_brain = false;
 
-    let mut child_subagent_ids: HashSet<String> = HashSet::new();
-
-    let mut entries: Vec<(String, DateTime<Utc>)> = Vec::new();
-
-    let read_dir = fs::read_dir(&brain_dir);
-    let brain_available = read_dir.is_ok();
-    if let Ok(read_dir) = read_dir {
-        for entry in read_dir.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                let id = match path.file_name().and_then(|n| n.to_str()) {
-                    Some(s) => s.to_string(),
-                    None => continue,
-                };
-                if id == "tempmediaStorage" || id.starts_with('.') {
-                    continue;
-                }
-                let transcript_path = path.join(".system_generated/logs/transcript.jsonl");
-                if let Ok(meta) = fs::metadata(&transcript_path) {
-                    let modified: DateTime<Utc> =
-                        meta.modified().unwrap_or(SystemTime::UNIX_EPOCH).into();
-                    entries.push((id, modified));
+    for (root_idx, root) in roots.iter().enumerate() {
+        let brain_dir = root.brain_dir();
+        let mut root_entries: Vec<(String, DateTime<Utc>)> = Vec::new();
+        match fs::read_dir(&brain_dir) {
+            Ok(read_dir) => {
+                any_readable_brain = true;
+                for entry in read_dir.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        let id = match path.file_name().and_then(|n| n.to_str()) {
+                            Some(s) => s.to_string(),
+                            None => continue,
+                        };
+                        if id == "tempmediaStorage" || id.starts_with('.') {
+                            continue;
+                        }
+                        let transcript_path = path.join(".system_generated/logs/transcript.jsonl");
+                        if let Ok(meta) = fs::metadata(&transcript_path) {
+                            let modified: DateTime<Utc> =
+                                meta.modified().unwrap_or(SystemTime::UNIX_EPOCH).into();
+                            root_entries.push((id, modified));
+                        }
+                    }
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Gốc sandbox chưa có thư mục brain hoặc đã bị xóa khỏi đĩa: bỏ qua êm
+                db_meta_maps.push(HashMap::new());
+                child_subagent_ids_by_root.push(HashSet::new());
+                continue;
+            }
+            Err(_) => {
+                // Lỗi I/O tạm thời: giữ nguyên chỉ mục hiện có, không prune nhầm
+                can_prune = false;
+                db_meta_maps.push(HashMap::new());
+                child_subagent_ids_by_root.push(HashSet::new());
+                continue;
+            }
         }
-    }
 
-    // Nạp DB tóm tắt sau khi biết mọi id trên đĩa: nếu có id mới chưa có trong cache thì sao chép lại
-    // ngay. Nếu không, subagent vừa tạo sẽ bị coi là session top-level cho tới lần sao chép kế tiếp.
-    let brain_ids: Vec<String> = entries.iter().map(|(id, _)| id.clone()).collect();
-    let db_meta_map = load_summary_meta_covering(&brain_ids);
-
-    // 1. Nhận diện trước toàn bộ subagents từ database meta: nếu có parent_id hoặc agent_name != "" (và != "Coordinator")
-    for (id, m) in &db_meta_map {
-        if !m.parent_id.is_empty()
-            || (!m.agent_name.is_empty() && m.agent_name != "Coordinator" && m.agent_name != "user")
-        {
-            child_subagent_ids.insert(id.clone());
-        }
-    }
-
-    // Metadata của mọi transcript (SQLite khi file không đổi). Không nạp bước hội thoại ở bước này.
-    let mut shells: HashMap<String, ParsedTranscript> = HashMap::new();
-    for (id, modified) in &entries {
-        if let Some(parsed) = parse_transcript_shell(id, *modified, db_meta_map.get(id)) {
-            child_subagent_ids.extend(parsed.referenced_ids.iter().cloned());
-            shells.insert(id.clone(), parsed);
-        }
-    }
-    // Xóa metadata của conversation đã bị xóa khỏi đĩa
-    if brain_available {
-        let on_disk: HashSet<String> = entries.iter().map(|(id, _)| id.clone()).collect();
-        crate::infra::store::transcript_meta_prune("agy", &on_disk);
-    }
-
-    entries.sort_by(|a, b| b.1.cmp(&a.1));
-
-    // Lọc ra các conversation top-level (loại bỏ child subagents ngay từ đầu)
-    let mut top_level_entries: Vec<(String, DateTime<Utc>)> = Vec::new();
-    for (id, modified) in entries {
-        if child_subagent_ids.contains(&id) {
+        if root_entries.is_empty() {
+            db_meta_maps.push(HashMap::new());
+            child_subagent_ids_by_root.push(HashSet::new());
             continue;
         }
-        top_level_entries.push((id, modified));
+
+        // Nạp DB tóm tắt riêng của đúng gốc này sau khi biết mọi id trên đĩa:
+        // subagent vừa tạo trong gốc nào được nhận diện ngay trong gốc đó.
+        let brain_ids: Vec<String> = root_entries.iter().map(|(id, _)| id.clone()).collect();
+        let db_meta_map = load_summary_meta_for_root(root, &brain_ids);
+
+        // 1. Nhận diện trước toàn bộ subagents từ database meta của gốc này
+        let mut root_children: HashSet<String> = HashSet::new();
+        for (id, m) in &db_meta_map {
+            if !m.parent_id.is_empty()
+                || (!m.agent_name.is_empty()
+                    && m.agent_name != "Coordinator"
+                    && m.agent_name != "user")
+            {
+                root_children.insert(id.clone());
+            }
+        }
+
+        // Metadata của mọi transcript trong gốc này (SQLite khi file không đổi). Không nạp bước ở bước này.
+        let is_default_main =
+            root.is_main() && root.antigravity_dir == crate::infra::paths::antigravity_dir();
+        for (id, modified) in &root_entries {
+            let key = root.index_key(id);
+            on_disk_keys.insert(key.clone());
+            let parsed = if is_default_main {
+                parse_transcript_shell(id, *modified, db_meta_map.get(id))
+            } else {
+                super::transcript_index::load_parsed_in_root(
+                    root,
+                    id,
+                    *modified,
+                    db_meta_map.get(id),
+                    0,
+                    false,
+                )
+            };
+            if let Some(parsed) = parsed {
+                root_children.extend(parsed.referenced_ids.iter().cloned());
+                shells.insert(key, parsed);
+            }
+            all_entries.push((root_idx, id.clone(), *modified));
+        }
+
+        db_meta_maps.push(db_meta_map);
+        child_subagent_ids_by_root.push(root_children);
     }
 
-    let selected: Vec<(String, DateTime<Utc>)> =
+    // Xóa metadata của conversation đã bị xóa khỏi đĩa (trên toàn bộ các gốc)
+    if prune_index && can_prune && any_readable_brain {
+        super::transcript_index::index_meta_prune("agy", &on_disk_keys);
+        prune_summary_cache_roots(roots);
+    }
+
+    all_entries.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+
+    // Lọc ra các conversation top-level (loại bỏ child subagents theo từng gốc)
+    let mut top_level_entries: Vec<(usize, String, DateTime<Utc>)> = Vec::new();
+    for (root_idx, id, modified) in all_entries {
+        if child_subagent_ids_by_root[root_idx].contains(&id) {
+            continue;
+        }
+        top_level_entries.push((root_idx, id, modified));
+    }
+
+    let selected: Vec<(usize, String, DateTime<Utc>)> =
         if max_sessions == 0 || max_sessions >= top_level_entries.len() {
             top_level_entries
         } else {
             top_level_entries.into_iter().take(max_sessions).collect()
         };
 
-    let target_active = active_id
-        .map(|s| s.to_string())
-        .or_else(|| selected.first().map(|(id, _)| id.clone()));
+    let target_active = active_id.map(|s| s.to_string());
 
     let mut raw_sessions: HashMap<String, ParsedTranscript> = HashMap::new();
-    for (id, _) in &selected {
-        if let Some(parsed) = shells.remove(id) {
+    for (root_idx, id, _) in &selected {
+        let key = roots[*root_idx].index_key(id);
+        if let Some(parsed) = shells.remove(&key) {
             for s in &parsed.spawned_subagents {
                 if !s.id.is_empty() {
-                    child_subagent_ids.insert(s.id.clone());
+                    child_subagent_ids_by_root[*root_idx].insert(s.id.clone());
                 }
             }
-            raw_sessions.insert(id.clone(), parsed);
+            raw_sessions.insert(key, parsed);
         }
     }
 
@@ -101,43 +178,72 @@ pub fn scan_all_sessions_unfiltered(
 
     // Chỉ conversation đang active / đang chạy cần đầy đủ bước, tệp, lệnh và lanes.
     // Các conversation khác giữ metadata (không có bước) trong RAM.
-    let is_listed = |id: &str| {
-        !db_meta_map.get(id).is_some_and(|m| !m.parent_id.is_empty())
-            && !child_subagent_ids.contains(id)
-    };
-    let mut full_ids: HashSet<String> = HashSet::new();
-    for (idx, (id, _)) in selected.iter().enumerate() {
-        if !is_listed(id) {
+    let mut full_keys: HashSet<String> = HashSet::new();
+    for (idx, (root_idx, id, _)) in selected.iter().enumerate() {
+        let is_listed = !db_meta_maps[*root_idx]
+            .get(id)
+            .is_some_and(|m| !m.parent_id.is_empty())
+            && !child_subagent_ids_by_root[*root_idx].contains(id);
+        if !is_listed {
             continue;
         }
         let is_active_session =
             target_active.as_deref() == Some(id.as_str()) || (target_active.is_none() && idx == 0);
         let is_stream_running = active_streams.get(id).is_some_and(|st| st.is_running);
         if is_active_session || is_stream_running || live_agy_cids.contains(id) {
-            full_ids.insert(id.clone());
+            full_keys.insert(roots[*root_idx].index_key(id));
         }
     }
-    for (id, modified) in &selected {
-        if full_ids.contains(id) {
-            if let Some(parsed) = parse_transcript_file(id, *modified, db_meta_map.get(id)) {
-                raw_sessions.insert(id.clone(), parsed);
+    for (root_idx, id, modified) in &selected {
+        let root = &roots[*root_idx];
+        let key = root.index_key(id);
+        if full_keys.contains(&key) {
+            let is_default_main =
+                root.is_main() && root.antigravity_dir == crate::infra::paths::antigravity_dir();
+            let parsed = if is_default_main {
+                parse_transcript_file(id, *modified, db_meta_maps[*root_idx].get(id))
+            } else {
+                super::transcript_index::load_parsed_in_root(
+                    root,
+                    id,
+                    *modified,
+                    db_meta_maps[*root_idx].get(id),
+                    super::transcript_index::TAIL_STEPS,
+                    true,
+                )
+            };
+            if let Some(parsed) = parsed {
+                raw_sessions.insert(key, parsed);
             }
         }
     }
 
-    // Sub-agent (kể cả agent cháu) của các conversation đầy đủ, để dựng cây lane và tệp/lệnh của lane
-    let child_roots: Vec<String> = full_ids
-        .iter()
-        .filter_map(|id| raw_sessions.get(id))
-        .flat_map(|p| p.spawned_subagents.iter().map(|s| s.id.clone()))
-        .filter(|id| !id.is_empty())
-        .collect();
-    if !child_roots.is_empty() {
-        raw_sessions.extend(load_subagent_transcripts(
-            &brain_dir,
-            child_roots,
-            &db_meta_map,
-        ));
+    // Sub-agent (kể cả agent cháu) của các conversation đầy đủ, nạp riêng theo từng gốc
+    let mut child_roots_by_root: Vec<Vec<String>> = vec![Vec::new(); roots.len()];
+    for (root_idx, id, _) in &selected {
+        let key = roots[*root_idx].index_key(id);
+        if full_keys.contains(&key) {
+            if let Some(p) = raw_sessions.get(&key) {
+                for s in &p.spawned_subagents {
+                    if !s.id.is_empty() {
+                        child_roots_by_root[*root_idx].push(s.id.clone());
+                    }
+                }
+            }
+        }
+    }
+    let mut subagent_parsed_by_root: Vec<HashMap<String, ParsedTranscript>> =
+        Vec::with_capacity(roots.len());
+    for (root_idx, child_roots) in child_roots_by_root.into_iter().enumerate() {
+        if child_roots.is_empty() {
+            subagent_parsed_by_root.push(HashMap::new());
+        } else {
+            subagent_parsed_by_root.push(load_subagent_transcripts_in_root(
+                &roots[root_idx],
+                child_roots,
+                &db_meta_maps[root_idx],
+            ));
+        }
     }
 
     let cut_turns = crate::infra::store::cut_short_turns();
@@ -145,16 +251,18 @@ pub fn scan_all_sessions_unfiltered(
     let mut project_agents_cache: HashMap<String, (Vec<CustomAgentSpec>, Vec<String>)> =
         HashMap::new();
     let mut sessions = Vec::new();
-    for (idx, (id, _)) in selected.iter().enumerate() {
-        if let Some(m) = db_meta_map.get(id) {
+    for (idx, (root_idx, id, _)) in selected.iter().enumerate() {
+        let root = &roots[*root_idx];
+        if let Some(m) = db_meta_maps[*root_idx].get(id) {
             if !m.parent_id.is_empty() {
                 continue;
             }
         }
-        if child_subagent_ids.contains(id) {
+        if child_subagent_ids_by_root[*root_idx].contains(id) {
             continue;
         }
-        let parsed = match raw_sessions.get(id) {
+        let key = root.index_key(id);
+        let parsed = match raw_sessions.get(&key) {
             Some(p) => p,
             None => continue,
         };
@@ -188,8 +296,9 @@ pub fn scan_all_sessions_unfiltered(
         // hoặc conversation active đều phải được nạp đầy đủ lanes và 150 steps gần nhất.
         let should_load_full = is_active_session || is_actually_running;
 
+        let sub_map = &subagent_parsed_by_root[*root_idx];
         let lanes = if should_load_full {
-            build_subagent_lanes(parsed, &raw_sessions, is_actually_running)
+            build_subagent_lanes_in_root(parsed, sub_map, is_actually_running, root.is_main())
         } else {
             Vec::new()
         };
@@ -210,7 +319,7 @@ pub fn scan_all_sessions_unfiltered(
             let mut c_list = parsed.commands_run.clone();
 
             for lane in &lanes {
-                if let Some(sub_parsed) = raw_sessions.get(&lane.id) {
+                if let Some(sub_parsed) = sub_map.get(&lane.id) {
                     let parent_step = sub_to_parent_step.get(&lane.id).cloned().unwrap_or(0);
                     for mut f in sub_parsed.files_touched.clone() {
                         if parent_step > 0 {
@@ -308,70 +417,112 @@ pub fn scan_all_sessions_unfiltered(
             is_erp_proj || !parsed.spawned_subagents.is_empty() || lanes.len() > 1;
 
         let agy_ctx = agy_context_for(&parsed.id, &parsed.updated_at.to_rfc3339());
-        sessions.push(ConversationSession {
-            id: parsed.id.clone(),
-            title: parsed.title.clone(),
-            created_at: parsed.created_at.to_rfc3339(),
-            updated_at: parsed.updated_at.to_rfc3339(),
-            status: effective_status,
-            current_phase: if is_interrupted {
-                "completed".to_string()
-            } else {
-                parsed.current_phase.clone()
+        sessions.push(ScannedSessionWithAccount {
+            agy_account_id: root.account_id.clone(),
+            session: ConversationSession {
+                id: parsed.id.clone(),
+                title: parsed.title.clone(),
+                created_at: parsed.created_at.to_rfc3339(),
+                updated_at: parsed.updated_at.to_rfc3339(),
+                status: effective_status,
+                current_phase: if is_interrupted {
+                    "completed".to_string()
+                } else {
+                    parsed.current_phase.clone()
+                },
+                steps: final_steps,
+                subagent_lanes: lanes,
+                lanes_loaded: should_load_full,
+                files_touched: files,
+                commands_run: commands,
+                total_input_tokens: parsed.total_input_tokens,
+                total_output_tokens: parsed.total_output_tokens,
+                total_cache_tokens: parsed.total_cache_tokens,
+                project_name: parsed.project_name.clone(),
+                project_path: parsed.project_path.clone(),
+                is_simulated: false,
+                pending_plans: scan_pending_plans_in_root(root, &parsed.id),
+                git_sync_status: git_sync_cache
+                    .entry(parsed.project_path.clone())
+                    .or_insert_with(|| check_git_sync_status(&parsed.project_path))
+                    .clone(),
+                is_interrupted,
+                interrupted_reason,
+                custom_agents: if should_load_full {
+                    p_custom_agents
+                } else {
+                    Vec::new()
+                },
+                available_agents: p_available_agents,
+                has_parallel_flow,
+                source: "agy".to_string(),
+                context_tokens: agy_ctx.tokens,
+                context_model: agy_ctx.model.clone(),
+                selected_model: String::new(),
+                pinned: false,
+                merged_members: Vec::new(),
             },
-            steps: final_steps,
-            subagent_lanes: lanes,
-            lanes_loaded: should_load_full,
-            files_touched: files,
-            commands_run: commands,
-            total_input_tokens: parsed.total_input_tokens,
-            total_output_tokens: parsed.total_output_tokens,
-            total_cache_tokens: parsed.total_cache_tokens,
-            project_name: parsed.project_name.clone(),
-            project_path: parsed.project_path.clone(),
-            is_simulated: false,
-            pending_plans: scan_pending_plans(&parsed.id),
-            git_sync_status: git_sync_cache
-                .entry(parsed.project_path.clone())
-                .or_insert_with(|| check_git_sync_status(&parsed.project_path))
-                .clone(),
-            is_interrupted,
-            interrupted_reason,
-            custom_agents: if should_load_full {
-                p_custom_agents
-            } else {
-                Vec::new()
-            },
-            available_agents: p_available_agents,
-            has_parallel_flow,
-            source: "agy".to_string(),
-            context_tokens: agy_ctx.tokens,
-            context_model: agy_ctx.model.clone(),
-            selected_model: String::new(),
-            pinned: false,
-            merged_members: Vec::new(),
         });
     }
+    sessions
+}
+
+/// Mọi conversation trên đĩa (gộp Main + mọi tài khoản sandbox + Claude + Codex), kèm `agyAccountId`.
+pub fn scan_all_sessions_unfiltered_with_accounts(
+    active_streams: &HashMap<String, ChatTurnStreamState>,
+    active_id: Option<&str>,
+    max_sessions: usize,
+) -> Vec<ScannedSessionWithAccount> {
+    let roots = all_agy_roots();
+    let mut sessions =
+        scan_agy_sessions_in_roots(&roots, active_streams, active_id, max_sessions, true);
 
     // Session của Claude Code CLI (~/.claude/projects) được gộp chung vào danh sách
-    sessions.extend(crate::claude::code::scan_sessions(active_streams));
+    sessions.extend(
+        crate::claude::code::scan_sessions(active_streams)
+            .into_iter()
+            .map(|session| ScannedSessionWithAccount {
+                session,
+                agy_account_id: String::new(),
+            }),
+    );
     // Session của Codex (~/.codex/sessions, rollout JSONL)
-    sessions.extend(codex_rollout::scan_sessions(active_streams));
-    for session in &mut sessions {
-        crate::scanner::strip_pm_context_in_steps(&mut session.steps);
+    sessions.extend(
+        codex_rollout::scan_sessions(active_streams)
+            .into_iter()
+            .map(|session| ScannedSessionWithAccount {
+                session,
+                agy_account_id: String::new(),
+            }),
+    );
+    for item in &mut sessions {
+        crate::scanner::strip_pm_context_in_steps(&mut item.session.steps);
     }
     // Trả bộ nhớ của các bản parse tạm về hệ điều hành (glibc giữ lại trong arena)
     crate::infra::platform::release_unused_memory();
     sessions
 }
 
-/// Conversation hiển thị trong muop: bỏ conversation đã ẩn và conversation thuộc project đã ẩn
-pub fn scan_all_sessions(
+/// Mọi conversation trên đĩa, kể cả đã ẩn (dùng cho thùng rác và xóa vĩnh viễn)
+pub fn scan_all_sessions_unfiltered(
     active_streams: &HashMap<String, ChatTurnStreamState>,
     active_id: Option<&str>,
     max_sessions: usize,
 ) -> Vec<ConversationSession> {
-    let mut sessions = scan_all_sessions_unfiltered(active_streams, active_id, max_sessions);
+    scan_all_sessions_unfiltered_with_accounts(active_streams, active_id, max_sessions)
+        .into_iter()
+        .map(|s| s.session)
+        .collect()
+}
+
+/// Conversation hiển thị trong muop kèm `agyAccountId`: bỏ conversation đã ẩn và project đã ẩn.
+pub fn scan_all_sessions_with_accounts(
+    active_streams: &HashMap<String, ChatTurnStreamState>,
+    active_id: Option<&str>,
+    max_sessions: usize,
+) -> Vec<ScannedSessionWithAccount> {
+    let mut sessions =
+        scan_all_sessions_unfiltered_with_accounts(active_streams, active_id, max_sessions);
     // Chuỗi (bàn giao): thành viên không phải root bị ẩn; root hiện với thời gian cập nhật mới nhất
     // và giữ trạng thái `running` nếu bất kỳ thành viên hay sub-agent nào của chuỗi còn đang chạy.
     let members = crate::infra::store::thread_member_roots();
@@ -379,7 +530,8 @@ pub fn scan_all_sessions(
         let mut latest: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
         let mut running_roots: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for s in &sessions {
+        for item in &sessions {
+            let s = &item.session;
             let root = members.get(&s.id).cloned().unwrap_or_else(|| s.id.clone());
             let entry = latest.entry(root.clone()).or_default();
             if s.updated_at > *entry {
@@ -393,7 +545,8 @@ pub fn scan_all_sessions(
                 running_roots.insert(root);
             }
         }
-        for s in sessions.iter_mut() {
+        for item in sessions.iter_mut() {
+            let s = &mut item.session;
             if let Some(at) = latest.get(&s.id) {
                 if *at > s.updated_at {
                     s.updated_at = at.clone();
@@ -405,7 +558,7 @@ pub fn scan_all_sessions(
                 s.interrupted_reason = None;
             }
         }
-        sessions.retain(|s| !members.contains_key(&s.id));
+        sessions.retain(|item| !members.contains_key(&item.session.id));
     }
     // Ẩn các sub-agent được giao việc (`delegated_tasks`) khỏi sidebar (KHÔNG đưa vào Thùng rác).
     // Nếu sub-agent đang chạy thì giữ trạng thái `running` cho conversation gốc.
@@ -413,7 +566,8 @@ pub fn scan_all_sessions(
     if !delegated_roots.is_empty() {
         let mut running_delegated_roots: std::collections::HashSet<String> =
             std::collections::HashSet::new();
-        for s in &sessions {
+        for item in &sessions {
+            let s = &item.session;
             if let Some(root) = delegated_roots.get(&s.id) {
                 if s.status == "running" {
                     running_delegated_roots.insert(root.clone());
@@ -421,7 +575,8 @@ pub fn scan_all_sessions(
             }
         }
         // Đồng thời tin trạng thái trong bảng `delegated_tasks` (phòng lúc child chưa kịp quét)
-        for s in sessions.iter_mut() {
+        for item in sessions.iter_mut() {
+            let s = &mut item.session;
             if !delegated_roots.contains_key(&s.id) {
                 let extra = crate::delegation::build_delegated_lanes(
                     &s.id,
@@ -438,25 +593,230 @@ pub fn scan_all_sessions(
                 }
             }
         }
-        for s in sessions.iter_mut() {
+        for item in sessions.iter_mut() {
+            let s = &mut item.session;
             if running_delegated_roots.contains(&s.id) {
                 s.status = "running".to_string();
                 s.is_interrupted = false;
                 s.interrupted_reason = None;
             }
         }
-        sessions.retain(|s| {
-            !delegated_roots.contains_key(&s.id) && !crate::delegation::is_delegated_child(&s.id)
+        sessions.retain(|item| {
+            !delegated_roots.contains_key(&item.session.id)
+                && !crate::delegation::is_delegated_child(&item.session.id)
         });
     } else {
-        sessions.retain(|s| !crate::delegation::is_delegated_child(&s.id));
+        sessions.retain(|item| !crate::delegation::is_delegated_child(&item.session.id));
     }
     let hidden_convs = crate::infra::store::hidden_conversation_ids();
     let hidden_projects = crate::infra::store::hidden_project_names();
     if !hidden_convs.is_empty() || !hidden_projects.is_empty() {
-        sessions.retain(|s| {
-            !hidden_convs.contains(&s.id) && !hidden_projects.contains(&s.project_name)
+        sessions.retain(|item| {
+            !hidden_convs.contains(&item.session.id)
+                && !hidden_projects.contains(&item.session.project_name)
         });
     }
     sessions
+}
+
+/// Conversation hiển thị trong muop: bỏ conversation đã ẩn và conversation thuộc project đã ẩn
+pub fn scan_all_sessions(
+    active_streams: &HashMap<String, ChatTurnStreamState>,
+    active_id: Option<&str>,
+    max_sessions: usize,
+) -> Vec<ConversationSession> {
+    scan_all_sessions_with_accounts(active_streams, active_id, max_sessions)
+        .into_iter()
+        .map(|s| s.session)
+        .collect()
+}
+
+#[cfg(test)]
+mod multi_root_list_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "muop-list-{tag}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_jsonl(path: &Path, lines: &[Value]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut out = String::new();
+        for l in lines {
+            out.push_str(&serde_json::to_string(l).unwrap());
+            out.push('\n');
+        }
+        fs::write(path, out).unwrap();
+    }
+
+    fn write_summary_db(root: &AgyRoot, rows: &[(&str, &str, &str, &str)]) {
+        let p = root.summary_db_path();
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let conn = Connection::open(&p).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                workspace_uris TEXT,
+                status TEXT,
+                parent_conversation_id TEXT,
+                agent_name TEXT
+            );",
+        )
+        .unwrap();
+        for (id, title, uri, parent) in rows {
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, 'completed', ?4, '')",
+                rusqlite::params![id, title, uri, parent],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn merges_main_and_sandbox_same_id_without_mixing_and_skips_missing_root() {
+        let base = temp_dir("merge");
+        let main = AgyRoot::sandbox("", base.join("main/.gemini/antigravity"));
+        let sb = AgyRoot::sandbox("sb-work", base.join("sb-work/.gemini/antigravity"));
+        let missing = AgyRoot::sandbox("sb-deleted", base.join("gone/.gemini/antigravity"));
+
+        write_summary_db(
+            &main,
+            &[
+                (
+                    "shared-id",
+                    "Main Title",
+                    r#"["file:///tmp/proj-main"]"#,
+                    "",
+                ),
+                ("main-only", "Only Main", r#"["file:///tmp/proj-main"]"#, ""),
+            ],
+        );
+        write_summary_db(
+            &sb,
+            &[
+                (
+                    "shared-id",
+                    "Sandbox Title",
+                    r#"["file:///tmp/proj-sb"]"#,
+                    "",
+                ),
+                ("sb-only", "Only Sandbox", r#"["file:///tmp/proj-sb"]"#, ""),
+                (
+                    "sub-sb",
+                    "Worker",
+                    r#"["file:///tmp/proj-sb"]"#,
+                    "shared-id",
+                ),
+            ],
+        );
+
+        write_jsonl(
+            &main.transcript_path("shared-id"),
+            &[serde_json::json!({
+                "step_index": 0, "source": "USER", "type": "USER_INPUT",
+                "status": "DONE", "content": "Hello from main", "created_at": "2026-12-20T10:00:00Z"
+            })],
+        );
+        write_jsonl(
+            &main.transcript_path("main-only"),
+            &[serde_json::json!({
+                "step_index": 0, "source": "USER", "type": "USER_INPUT",
+                "status": "DONE", "content": "Main only", "created_at": "2026-12-20T09:00:00Z"
+            })],
+        );
+        write_jsonl(
+            &sb.transcript_path("shared-id"),
+            &[
+                serde_json::json!({
+                    "step_index": 0, "source": "USER", "type": "USER_INPUT",
+                    "status": "DONE", "content": "Hello from sandbox", "created_at": "2026-12-20T11:00:00Z"
+                }),
+                serde_json::json!({
+                    "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "status": "DONE", "content": "", "created_at": "2026-12-20T11:00:01Z",
+                    "tool_calls": [{"name": "invoke_subagent", "args": {"Role": "Backend", "TypeName": "self", "Prompt": "check"}}]
+                }),
+                serde_json::json!({
+                    "step_index": 2, "source": "SYSTEM", "type": "GENERIC",
+                    "status": "DONE", "content": "Created the following subagent: {\"conversationId\": \"sub-sb\"}",
+                    "created_at": "2026-12-20T11:00:02Z"
+                }),
+            ],
+        );
+        write_jsonl(
+            &sb.transcript_path("sub-sb"),
+            &[serde_json::json!({
+                "step_index": 0, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "status": "DONE", "content": "Subagent done", "created_at": "2026-12-20T11:00:03Z",
+                "tool_calls": [{"name": "write_file", "args": {"Path": "/tmp/proj-sb/sub.rs", "Content": "ok"}}]
+            })],
+        );
+        write_jsonl(
+            &sb.transcript_path("sb-only"),
+            &[serde_json::json!({
+                "step_index": 0, "source": "USER", "type": "USER_INPUT",
+                "status": "DONE", "content": "Sandbox only", "created_at": "2026-12-20T08:00:00Z"
+            })],
+        );
+
+        let roots = vec![main, sb, missing];
+        let results = super::transcript_index::with_test_index_db(base.join("idx.db"), || {
+            with_test_summary_cache_dir(base.join("cache"), || {
+                scan_agy_sessions_in_roots(&roots, &HashMap::new(), Some("shared-id"), 100, true)
+            })
+        });
+
+        // 4 top-level sessions (sub-sb bị ẩn đúng là subagent của sandbox)
+        assert_eq!(results.len(), 4);
+
+        let main_shared = results
+            .iter()
+            .find(|s| s.session.id == "shared-id" && s.agy_account_id.is_empty())
+            .expect("main shared-id");
+        assert_eq!(main_shared.session.title, "Main Title");
+        assert_eq!(main_shared.session.steps[0].content, "Hello from main");
+        assert!(main_shared.session.files_touched.is_empty());
+
+        let sb_shared = results
+            .iter()
+            .find(|s| s.session.id == "shared-id" && s.agy_account_id == "sb-work")
+            .expect("sandbox shared-id");
+        assert_eq!(sb_shared.session.title, "Sandbox Title");
+        assert_eq!(sb_shared.session.steps[0].content, "Hello from sandbox");
+        assert!(sb_shared
+            .session
+            .subagent_lanes
+            .iter()
+            .any(|l| l.id == "sub-sb"));
+        assert!(sb_shared
+            .session
+            .files_touched
+            .iter()
+            .any(|f| f.path == "/tmp/proj-sb/sub.rs"));
+
+        let sb_only = results
+            .iter()
+            .find(|s| s.session.id == "sb-only")
+            .expect("sb-only");
+        assert_eq!(sb_only.agy_account_id, "sb-work");
+        let serialized = serde_json::to_value(sb_only).unwrap();
+        assert_eq!(serialized["agyAccountId"], "sb-work");
+        assert_eq!(serialized["id"], "sb-only");
+
+        let main_only = results
+            .iter()
+            .find(|s| s.session.id == "main-only")
+            .expect("main-only");
+        assert_eq!(main_only.agy_account_id, "");
+
+        prune_summary_cache_roots(&[]);
+        let _ = fs::remove_dir_all(&base);
+    }
 }

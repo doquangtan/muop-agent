@@ -6,8 +6,38 @@ import 'package:muop_agent/core/network/rest_client.dart';
 import 'package:muop_agent/core/network/socket_gateway.dart';
 import 'package:muop_agent/features/chat/domain/chat_entities.dart';
 import 'package:muop_agent/features/chat/domain/chat_repository.dart';
+import 'package:muop_agent/features/chat/presentation/agy_account_picker.dart'
+    show applyAgyAccountField, isAgyChatModel;
 
-class ChatRepositoryImpl implements ChatRepository {
+/// Dựng body `POST /api/chat/send`. `agyAccountId` chỉ được gắn khi [model] là `agy:*` và
+/// khác rỗng; tài khoản chính hoặc provider khác thì không có trường.
+Map<String, dynamic> buildChatSendPayload({
+  required String prompt,
+  required String projectPath,
+  String? conversationId,
+  String? agentName,
+  String? model,
+  List<ChatImageAttachment> images = const [],
+  String? clientMessageId,
+  String? agyAccountId,
+}) {
+  final payload = <String, dynamic>{
+    'prompt': prompt,
+    'projectPath': projectPath,
+    'conversationId': conversationId ?? '',
+    'agentName': agentName ?? '',
+    'model': model ?? '',
+    'images': images.map((image) => image.toJson()).toList(),
+    if (clientMessageId != null && clientMessageId.isNotEmpty)
+      'clientMessageId': clientMessageId,
+  };
+  return applyAgyAccountField(
+    payload,
+    isAgyChatModel(model ?? '') ? agyAccountId : null,
+  );
+}
+
+class ChatRepositoryImpl implements AgyAccountAwareChatRepository {
   // Giữ tham số gateway để tương thích DI; không còn đăng ký listener chung
   // `chat:stream` / `bridge:chat:stream` vì ChatView dùng `conversation:stream` theo room.
   ChatRepositoryImpl(SocketGateway _);
@@ -26,6 +56,29 @@ class ChatRepositoryImpl implements ChatRepository {
     String? model,
     List<ChatImageAttachment> images = const [],
     String? clientMessageId,
+  }) => sendRemoteChatPromptWithAgyAccount(
+    address: address,
+    prompt: prompt,
+    projectPath: projectPath,
+    agyAccountId: null,
+    conversationId: conversationId,
+    agentName: agentName,
+    model: model,
+    images: images,
+    clientMessageId: clientMessageId,
+  );
+
+  @override
+  Future<ChatSendResult> sendRemoteChatPromptWithAgyAccount({
+    required String address,
+    required String prompt,
+    required String projectPath,
+    required String? agyAccountId,
+    String? conversationId,
+    String? agentName,
+    String? model,
+    List<ChatImageAttachment> images = const [],
+    String? clientMessageId,
   }) async {
     final baseUrl = normalizeBaseUrl(address);
     try {
@@ -34,16 +87,16 @@ class ChatRepositoryImpl implements ChatRepository {
       final reply = await httpRequest(
         'POST',
         Uri.parse('$baseUrl/api/chat/send'),
-        json: {
-          'prompt': prompt,
-          'projectPath': projectPath,
-          'conversationId': conversationId ?? '',
-          'agentName': agentName ?? '',
-          'model': model ?? '',
-          'images': images.map((image) => image.toJson()).toList(),
-          if (clientMessageId != null && clientMessageId.isNotEmpty)
-            'clientMessageId': clientMessageId,
-        },
+        json: buildChatSendPayload(
+          prompt: prompt,
+          projectPath: projectPath,
+          conversationId: conversationId,
+          agentName: agentName,
+          model: model,
+          images: images,
+          clientMessageId: clientMessageId,
+          agyAccountId: agyAccountId,
+        ),
         timeout: sendTimeout,
       );
       return _parseSendReply(
@@ -84,6 +137,29 @@ class ChatRepositoryImpl implements ChatRepository {
     String? agentName,
     List<ChatImageAttachment> images = const [],
     String? clientMessageId,
+  }) => sendHandoffPromptWithAgyAccount(
+    address: address,
+    conversationId: conversationId,
+    prompt: prompt,
+    projectPath: projectPath,
+    model: model,
+    agyAccountId: '',
+    agentName: agentName,
+    images: images,
+    clientMessageId: clientMessageId,
+  );
+
+  @override
+  Future<ChatSendResult> sendHandoffPromptWithAgyAccount({
+    required String address,
+    required String conversationId,
+    required String prompt,
+    required String projectPath,
+    required String model,
+    required String agyAccountId,
+    String? agentName,
+    List<ChatImageAttachment> images = const [],
+    String? clientMessageId,
   }) async {
     final baseUrl = normalizeBaseUrl(address);
     try {
@@ -96,6 +172,8 @@ class ChatRepositoryImpl implements ChatRepository {
           'projectPath': projectPath,
           'model': model,
           'agentName': agentName ?? '',
+          if (agyAccountId.isNotEmpty && isAgyChatModel(model))
+            'agyAccountId': agyAccountId,
           'images': images.map((image) => image.toJson()).toList(),
           if (clientMessageId != null && clientMessageId.isNotEmpty)
             'clientMessageId': clientMessageId,

@@ -11,7 +11,9 @@ import 'package:muop_agent/features/accounts_common/presentation/account_widgets
 import 'package:muop_agent/features/agy_auth/data/agy_verification_api.dart';
 import 'package:muop_agent/features/agy_auth/domain/agy_auth_entities.dart';
 import 'package:muop_agent/features/agy_auth/domain/agy_auth_repository.dart';
+import 'package:muop_agent/features/agy_auth/domain/agy_sandbox_entities.dart';
 import 'package:muop_agent/features/agy_auth/presentation/agy_login_panel.dart';
+import 'package:muop_agent/features/agy_auth/presentation/agy_sandbox_section.dart';
 import 'package:muop_agent/features/agy_auth/presentation/agy_verification_banner.dart';
 import 'package:muop_agent/features/claude_auth/domain/claude_auth_repository.dart';
 import 'package:muop_agent/features/claude_auth/presentation/claude_auth_section.dart';
@@ -30,12 +32,14 @@ class AccountsScreen extends ConsumerWidget {
   const AccountsScreen({
     super.key,
     this.repository,
+    this.sandboxRepository,
     this.claudeRepository,
     this.codexRepository,
     this.quotaRepository,
   });
 
   final AgyAuthRepository? repository;
+  final AgySandboxRepository? sandboxRepository;
   final ClaudeAuthRepository? claudeRepository;
   final CodexAuthRepository? codexRepository;
   final QuotaRepository? quotaRepository;
@@ -47,6 +51,7 @@ class AccountsScreen extends ConsumerWidget {
       key: ValueKey(serverAddress),
       serverAddress: serverAddress,
       repository: repository,
+      sandboxRepository: sandboxRepository,
       claudeRepository: claudeRepository,
       codexRepository: codexRepository,
       quotaRepository: quotaRepository,
@@ -63,6 +68,7 @@ class AccountsScreenView extends StatefulWidget {
     this.embedded = false,
     required this.serverAddress,
     this.repository,
+    this.sandboxRepository,
     this.claudeRepository,
     this.codexRepository,
     this.quotaRepository,
@@ -72,6 +78,9 @@ class AccountsScreenView extends StatefulWidget {
 
   /// Mặc định dùng repository của app; test có thể truyền bản giả
   final AgyAuthRepository? repository;
+
+  /// Repository tài khoản sandbox agy (mặc định của app; test có thể truyền bản giả)
+  final AgySandboxRepository? sandboxRepository;
 
   /// Repository đăng nhập Claude (mặc định của app; test có thể truyền bản giả)
   final ClaudeAuthRepository? claudeRepository;
@@ -97,6 +106,7 @@ class _AccountsScreenState extends State<AccountsScreenView> {
   AccountsStatus _accounts = AccountsStatus.empty;
   QuotaReport? _agyQuota;
   int _quotaReqSeq = 0;
+  final _sandboxKey = GlobalKey<AgySandboxSectionState>();
   final _claudeKey = GlobalKey<ClaudeAuthSectionState>();
   final _codexKey = GlobalKey<CodexAuthSectionState>();
 
@@ -117,6 +127,7 @@ class _AccountsScreenState extends State<AccountsScreenView> {
       _quotasSub = AppDependencies.sessions.quotasChangedStream.listen((_) {
         if (!mounted) return;
         if (_state?.loggedIn == true) unawaited(_refreshAgyQuota());
+        _sandboxKey.currentState?.refreshQuotasIfLoggedIn();
         _claudeKey.currentState?.refreshQuotaIfLoggedIn();
         _codexKey.currentState?.refreshQuotaIfLoggedIn();
       });
@@ -400,6 +411,11 @@ class _AccountsScreenState extends State<AccountsScreenView> {
             _ErrorBanner(message: _actionError!),
           ],
         ],
+        AgySandboxSection(
+          key: _sandboxKey,
+          serverAddress: widget.serverAddress,
+          repository: widget.sandboxRepository,
+        ),
       ],
     );
 
@@ -456,16 +472,19 @@ class _AccountsScreenState extends State<AccountsScreenView> {
             ),
           );
         }
-        return ListView(
+        return SingleChildScrollView(
           key: const Key('accounts-mobile-list'),
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
-          children: [
-            agySection,
-            const SizedBox(height: 28),
-            claudeSection,
-            const SizedBox(height: 28),
-            codexSection,
-          ],
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              agySection,
+              const SizedBox(height: 28),
+              claudeSection,
+              const SizedBox(height: 28),
+              codexSection,
+            ],
+          ),
         );
       },
     );
@@ -478,6 +497,7 @@ class _AccountsScreenState extends State<AccountsScreenView> {
           onPressed: _loading || _busy
               ? null
               : () {
+                  _sandboxKey.currentState?.reload();
                   _claudeKey.currentState?.reload();
                   _codexKey.currentState?.reload();
                   _reload();

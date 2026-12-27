@@ -75,6 +75,12 @@ pub fn conversation_from_argv(argv: &[&str]) -> Option<String> {
     if basename(first) == "systemd-run" {
         return None;
     }
+    // Lượt trong sandbox: `bwrap <cờ bind...> -- agy ...`. Chỉ xét phần sau `--` để đường dẫn bind
+    // (ví dụ project tên `agy`) không bị nhận nhầm là lệnh agy.
+    if basename(first) == "bwrap" {
+        let sep = argv.iter().position(|a| *a == "--")?;
+        return conversation_from_argv(argv.get(sep + 1..)?);
+    }
     if argv.iter().any(|a| basename(a) == "agy") {
         return flag_value(argv, "--conversation");
     }
@@ -138,7 +144,28 @@ pub fn scan_live_turns() -> Vec<LiveTurn> {
             cwd,
         });
     }
-    turns
+    dedupe_outermost(turns)
+}
+
+/// Mỗi conversation chỉ giữ một tiến trình: cái bắt đầu sớm nhất. Lượt trong sandbox gồm nhiều tiến trình cùng
+/// mang `--conversation` (bwrap ngoài, bwrap trong namespace, agy); bwrap ngoài là gốc nhóm tiến trình
+/// (`killpg`) nên phải là pid được nhận lại.
+fn dedupe_outermost(turns: Vec<LiveTurn>) -> Vec<LiveTurn> {
+    let mut out: Vec<LiveTurn> = Vec::with_capacity(turns.len());
+    for turn in turns {
+        match out
+            .iter_mut()
+            .find(|t| t.conversation_id == turn.conversation_id)
+        {
+            Some(existing) => {
+                if turn.start_ticks < existing.start_ticks {
+                    *existing = turn;
+                }
+            }
+            None => out.push(turn),
+        }
+    }
+    out
 }
 
 /// Nhận lại các lượt đang chạy khi server vừa khởi động: đọc bảng `running_turns`, rồi quét argv
@@ -298,6 +325,69 @@ mod tests {
             "hello",
         ];
         assert_eq!(conversation_from_argv(&argv).as_deref(), Some("abc-123"));
+    }
+
+    #[test]
+    fn agy_inside_bwrap_is_recognized() {
+        let argv = [
+            "/usr/bin/bwrap",
+            "--unshare-pid",
+            "--bind",
+            "/work/agy",
+            "/work/agy",
+            "--ro-bind",
+            "/home/u/.local/bin/agy",
+            "/home/u/.local/bin/agy",
+            "--",
+            "/home/u/.local/bin/agy",
+            "-p",
+            "hi",
+            "--conversation",
+            "abc-123",
+        ];
+        assert_eq!(conversation_from_argv(&argv).as_deref(), Some("abc-123"));
+    }
+
+    #[test]
+    fn bwrap_bind_paths_alone_are_not_a_turn() {
+        // Đường dẫn bind có tên `agy` và `--conversation` ở phần bind: không phải lệnh agy
+        let argv = [
+            "bwrap",
+            "--bind",
+            "/work/agy",
+            "/work/agy",
+            "--conversation",
+            "fake",
+            "--",
+            "/usr/bin/true",
+        ];
+        assert_eq!(conversation_from_argv(&argv), None);
+        // Hub agy trong bwrap (không `--conversation`) cũng không phải lượt chat
+        let hub = ["bwrap", "--", "/tmp/agy", "--hub", "--hub-port=1234"];
+        assert_eq!(conversation_from_argv(&hub), None);
+        // bwrap không có `--`
+        assert_eq!(conversation_from_argv(&["bwrap", "--version"]), None);
+    }
+
+    #[test]
+    fn dedupe_keeps_outermost_process_per_conversation() {
+        let turn = |cid: &str, pid: u32, ticks: u64| LiveTurn {
+            conversation_id: cid.to_string(),
+            pid,
+            start_ticks: ticks,
+            cwd: String::new(),
+        };
+        let kept = dedupe_outermost(vec![
+            turn("c1", 30, 300),
+            turn("c1", 10, 100),
+            turn("c2", 20, 200),
+            turn("c1", 20, 200),
+        ]);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(
+            kept.iter().find(|t| t.conversation_id == "c1").unwrap().pid,
+            10
+        );
     }
 
     #[test]

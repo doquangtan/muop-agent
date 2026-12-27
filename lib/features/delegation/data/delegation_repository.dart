@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:muop_agent/core/config/server_config.dart';
 import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/core/network/rest_client.dart';
+import 'package:muop_agent/features/delegation/domain/account_model.dart';
 import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
 
 /// Model khả dụng của máy chủ: id (`claude-cli:…`, `agy:…`), nhãn hiển thị theo id và mức suy nghĩ.
@@ -22,16 +23,43 @@ List<String> delegationModelsFromMeta(Object? raw) {
       .toList();
 }
 
+/// Model của các tài khoản agy sandbox (`agySandboxModels` của `/api/meta`) ở dạng id có hậu tố tài khoản
+/// (`agy:<model>@<accountId>`) và nhãn tài khoản theo mã. Rỗng khi chưa có tài khoản nào đăng nhập.
+({List<String> models, Map<String, String> accountLabels})
+sandboxModelsFromMeta(Object? raw) {
+  final models = <String>[];
+  final labels = <String, String>{};
+  if (raw is List) {
+    for (final item in raw) {
+      if (item is! Map) continue;
+      final account = '${item['accountId'] ?? ''}'.trim();
+      final ids = item['modelIds'];
+      if (account.isEmpty || ids is! List) continue;
+      labels[account] = '${item['label'] ?? ''}'.trim();
+      for (final id in ids) {
+        final q = qualifyAccountModel('$id', account);
+        if (q.startsWith('agy:') && !models.contains(q)) models.add(q);
+      }
+    }
+  }
+  return (models: models, accountLabels: labels);
+}
+
 class DelegationModelMeta {
   const DelegationModelMeta({
     this.models = const [],
     this.labels = const {},
     this.effortLevels = const [],
+    this.accountLabels = const {},
   });
 
+  /// Model dùng được, gồm cả model của tài khoản sandbox (id có hậu tố `@<tài khoản>`)
   final List<String> models;
   final Map<String, String> labels;
   final List<String> effortLevels;
+
+  /// Nhãn tài khoản agy sandbox theo mã (ví dụ `sb-1` → `Dev`)
+  final Map<String, String> accountLabels;
 }
 
 /// Giao tiếp REST với `/api/delegation/*` trên Rust server.
@@ -130,7 +158,11 @@ class DelegationRepository {
       if (reply.status != 200) return const DelegationModelMeta();
       final body = jsonDecode(reply.text);
       if (body is! Map) return const DelegationModelMeta();
-      final models = delegationModelsFromMeta(body['availableModels']);
+      final sandbox = sandboxModelsFromMeta(body['agySandboxModels']);
+      final models = [
+        ...delegationModelsFromMeta(body['availableModels']),
+        ...sandbox.models,
+      ];
       final labels = <String, String>{};
       final rawLabels = body['modelLabels'];
       if (rawLabels is Map) {
@@ -144,6 +176,7 @@ class DelegationRepository {
         models: models,
         labels: labels,
         effortLevels: efforts,
+        accountLabels: sandbox.accountLabels,
       );
     } catch (_) {
       return const DelegationModelMeta();
@@ -304,6 +337,38 @@ class DelegationRepository {
       return (
         plan: null,
         error: err.isNotEmpty ? err : 'Không từ chối được kế hoạch PM',
+      );
+    } catch (_) {
+      return (plan: null, error: 'Không kết nối được máy chủ. Thử lại sau.');
+    }
+  }
+
+  /// Hủy kế hoạch đang chạy (`approved`/`executing`/`verifying`/`needs_fix`): máy chủ ngắt mọi
+  /// worker con đang chạy rồi đóng kế hoạch `cancelled`. Khác [rejectPlan] (chỉ cho kế hoạch chờ duyệt).
+  Future<({PmPlan? plan, String? error})> cancelPlan(
+    String address, {
+    required String planId,
+    String reason = '',
+  }) async {
+    final baseUrl = normalizeBaseUrl(address);
+    try {
+      final reply = await httpRequest(
+        'POST',
+        Uri.parse('$baseUrl/api/delegation/plan/cancel'),
+        json: {'planId': planId, 'reason': reason},
+        timeout: const Duration(seconds: 20),
+      );
+      final body = reply.text.isEmpty ? null : jsonDecode(reply.text);
+      if (reply.status == 200 && body is Map && body['ok'] == true) {
+        final plan = body['plan'] is Map
+            ? PmPlan.fromJson(Map<String, dynamic>.from(body['plan'] as Map))
+            : null;
+        return (plan: plan, error: null);
+      }
+      final err = body is Map ? '${body['error'] ?? ''}' : '';
+      return (
+        plan: null,
+        error: err.isNotEmpty ? err : 'Không hủy được kế hoạch PM',
       );
     } catch (_) {
       return (plan: null, error: 'Không kết nối được máy chủ. Thử lại sau.');

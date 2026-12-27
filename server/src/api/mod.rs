@@ -1,4 +1,5 @@
 pub mod agy_auth;
+pub mod agy_sandbox;
 pub mod bridge;
 pub mod chat;
 pub mod claude;
@@ -37,7 +38,7 @@ pub mod zalobot;
 
 use crate::chat::AppState;
 use axum::{
-    routing::{get, post, put},
+    routing::{get, patch, post, put},
     Router,
 };
 
@@ -234,6 +235,49 @@ pub fn router() -> Router<AppState> {
             post(agy_auth::handle_agy_verification_recheck),
         )
         .route(
+            "/api/agy/sandbox",
+            get(agy_sandbox::handle_agy_sandbox_availability),
+        )
+        .route(
+            "/api/agy/sandbox/accounts",
+            get(agy_sandbox::handle_agy_sandbox_accounts_list)
+                .post(agy_sandbox::handle_agy_sandbox_account_create),
+        )
+        .route(
+            "/api/agy/sandbox/accounts/:id",
+            patch(agy_sandbox::handle_agy_sandbox_account_rename)
+                .delete(agy_sandbox::handle_agy_sandbox_account_delete),
+        )
+        .route(
+            "/api/agy/sandbox/accounts/:id/auth/status",
+            get(agy_auth::handle_agy_sandbox_auth_status),
+        )
+        .route(
+            "/api/agy/sandbox/accounts/:id/auth/login/start",
+            post(agy_auth::handle_agy_sandbox_login_start),
+        )
+        .route(
+            "/api/agy/sandbox/accounts/:id/auth/login/submit",
+            post(agy_auth::handle_agy_sandbox_login_submit),
+        )
+        .route(
+            "/api/agy/sandbox/accounts/:id/auth/login/cancel",
+            post(agy_auth::handle_agy_sandbox_login_cancel),
+        )
+        .route(
+            "/api/agy/sandbox/accounts/:id/auth/logout",
+            post(agy_auth::handle_agy_sandbox_logout),
+        )
+        .route(
+            "/api/agy/sandbox/accounts/:id/verification/recheck",
+            post(agy_auth::handle_agy_sandbox_verification_recheck),
+        )
+        .route(
+            "/api/conversation/agy-account",
+            get(agy_sandbox::handle_conversation_agy_account_get)
+                .put(agy_sandbox::handle_conversation_agy_account_set),
+        )
+        .route(
             "/api/claude/auth/status",
             get(claude_auth::handle_claude_auth_status),
         )
@@ -325,6 +369,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/delegation/plan/reject",
             post(delegation::handle_plan_reject),
+        )
+        .route(
+            "/api/delegation/plan/cancel",
+            post(delegation::handle_plan_cancel),
         )
         .route(
             "/api/delegation/plan/task-model",

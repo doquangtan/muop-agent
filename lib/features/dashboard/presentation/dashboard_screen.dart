@@ -28,6 +28,8 @@ import 'package:muop_agent/features/settings/presentation/settings_screen.dart';
 import 'package:muop_agent/features/update/presentation/update_banner.dart';
 import 'package:muop_agent/features/chat/domain/chat_entities.dart';
 import 'package:muop_agent/features/chat/domain/chat_repository.dart';
+import 'package:muop_agent/features/chat/presentation/agy_account_picker.dart'
+    show RestConversationAgyAccountStore, isAgyChatModel;
 import 'package:muop_agent/features/chat/domain/model_groups.dart';
 import 'package:muop_agent/features/context_usage/presentation/context_usage_panel.dart';
 import 'package:muop_agent/features/context_usage/presentation/context_usage_screen.dart';
@@ -193,6 +195,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
   Map<String, String> _modelLabels = {};
   // Model và nhãn của máy đang kết nối; `_availableModels` / `_modelLabels` là hợp của cả hai nguồn
   List<String> _localModels = defaultModels;
+
+  /// Model của từng tài khoản agy sandbox đang đăng nhập (từ `meta:update`)
+  List<AgySandboxModelSet> _agySandboxModels = const [];
   Map<String, String> _localLabels = {};
 
   // Máy phụ qua cầu nối (xem features/bridge). Model máy phụ có tiền tố `peer:`.
@@ -243,6 +248,56 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
 
   /// Mã bản nháp riêng cho mỗi lần mở chat mới (thay khóa chung `pending_optimistic`).
   String _currentDraftId = newDraftId();
+
+  /// Tài khoản agy sandbox đã chọn cho chat mới, gắn với `_agyAccountDraftId`; đổi bản nháp
+  /// (mở hội thoại khác, tạo chat mới, sau lượt đầu) thì lựa chọn tự trở về tài khoản chính.
+  String? _newChatAgyAccountId;
+  String _agyAccountDraftId = '';
+
+  String? get _pendingAgyAccountId =>
+      _isNewConversationMode && _agyAccountDraftId == _currentDraftId
+      ? _newChatAgyAccountId
+      : null;
+
+  /// Tài khoản agy đang gắn với từng hội thoại có sẵn (`''` = tài khoản chính), đọc từ máy chủ một lần
+  /// khi mở hội thoại agy hoặc biết sau lượt bàn giao.
+  final Map<String, String> _convAgyAccount = {};
+
+  /// Tài khoản agy người dùng chọn trong menu model cho hội thoại có sẵn (`''` = tài khoản chính).
+  /// Khác tài khoản đang gắn thì lượt kế đi qua bàn giao liên tục.
+  final Map<String, String> _chosenAgyAccount = {};
+  final Set<String> _agyAccountFetchTried = {};
+
+  /// Tài khoản agy hiệu lực của hội thoại có sẵn: lựa chọn của người dùng, nếu không thì tài khoản đang gắn.
+  String _effectiveConvAgyAccount(String cid) =>
+      _chosenAgyAccount[cid] ?? _convAgyAccount[cid] ?? '';
+
+  /// Tài khoản agy truyền xuống menu model: chat mới dùng lựa chọn của bản nháp, chat có sẵn dùng tài
+  /// khoản hiệu lực của hội thoại (chỉ khi hội thoại là agy).
+  String? get _openAgyAccountId {
+    if (_isNewConversationMode) return _pendingAgyAccountId;
+    final id = _selectedSessionId;
+    if (id == null || id.isEmpty || _sourceOfConversation(id) != 'agy') {
+      return null;
+    }
+    final account = _effectiveConvAgyAccount(id);
+    return account.isEmpty ? null : account;
+  }
+
+  /// Đọc tài khoản agy đang gắn của hội thoại [cid] một lần (không lặp, không hẹn giờ).
+  Future<void> _loadConvAgyAccount(String cid) async {
+    if (cid.isEmpty ||
+        _convAgyAccount.containsKey(cid) ||
+        !_agyAccountFetchTried.add(cid)) {
+      return;
+    }
+    final result = await const RestConversationAgyAccountStore().fetchAccount(
+      _serverAddress,
+      cid,
+    );
+    if (!mounted || !result.ok) return;
+    setState(() => _convAgyAccount[cid] = result.data ?? '');
+  }
 
   /// Các tin đầu của phiên chat mới đang chờ ID hoặc tra cứu trạng thái, khóa theo `draftId`.
   final Map<String, PendingNewConversation> _pendingNewByDraft = {};
@@ -1027,6 +1082,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
         _effortLevels = meta.effortLevels;
         _modelContextLimits = meta.modelContextLimits;
       }
+      _agySandboxModels = meta.agySandboxModels;
       _syncDefaultSelections();
     });
   }
@@ -2108,15 +2164,49 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     required List<ChatImageAttachment> images,
     required String agentName,
     required String clientMessageId,
+    String agyAccountId = '',
   }) {
     // Model khác provider với conversation đang mở: lượt đi qua bàn giao (continuation) sang conversation
     // của provider đó. Conversation đích trả về được giao diện chuyển sang, như lượt tạo conversation mới.
+    final source = _sourceOfConversation(conversationId);
+    // Hội thoại agy có sẵn: so tài khoản đang gắn với tài khoản người dùng chọn (null = chưa chọn)
+    final targetAccount = (conversationId.isNotEmpty && isAgyChatModel(model))
+        ? _chosenAgyAccount[conversationId]
+        : null;
     if (needsHandoff(
       model: model,
       conversationId: conversationId,
-      conversationSource: _sourceOfConversation(conversationId),
+      conversationSource: source,
       isPeerConversation: _peerSessionIds.contains(conversationId),
+      conversationAgyAccountId: _convAgyAccount[conversationId] ?? '',
+      targetAgyAccountId: targetAccount,
     )) {
+      final handoffRepo = _chatRepo;
+      if (isAgyChatModel(model) &&
+          handoffRepo is AgyAccountAwareChatRepository) {
+        // `main` = chọn tài khoản chính một cách tường minh (rỗng nghĩa là giữ tài khoản của nguồn)
+        final want = targetAccount ?? '';
+        return handoffRepo
+            .sendHandoffPromptWithAgyAccount(
+              address: _serverAddress,
+              conversationId: conversationId,
+              prompt: prompt,
+              projectPath: projectPath,
+              model: model,
+              agyAccountId: want.isEmpty ? 'main' : want,
+              agentName: agentName,
+              images: images,
+              clientMessageId: clientMessageId,
+            )
+            .then((r) {
+              if (r.ok && r.conversationId.isNotEmpty) {
+                // Hội thoại đích mang đúng tài khoản đã chọn; hội thoại nguồn giữ tài khoản cũ
+                _convAgyAccount[r.conversationId] = want;
+                _chosenAgyAccount.remove(conversationId);
+              }
+              return r;
+            });
+      }
       return _chatRepo.sendHandoffPrompt(
         address: _serverAddress,
         conversationId: conversationId,
@@ -2124,6 +2214,23 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
         projectPath: projectPath,
         model: model,
         agentName: agentName,
+        images: images,
+        clientMessageId: clientMessageId,
+      );
+    }
+    final repo = _chatRepo;
+    if (agyAccountId.isNotEmpty &&
+        isAgyChatModel(model) &&
+        conversationId.isEmpty &&
+        repo is AgyAccountAwareChatRepository) {
+      return repo.sendRemoteChatPromptWithAgyAccount(
+        address: _serverAddress,
+        prompt: prompt,
+        projectPath: projectPath,
+        agyAccountId: agyAccountId,
+        conversationId: conversationId,
+        agentName: agentName,
+        model: model,
         images: images,
         clientMessageId: clientMessageId,
       );
@@ -2325,6 +2432,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     final clientMessageId = newOutgoingId();
     if (_outgoingState.isBlockedFromSubmit(clientMessageId)) return;
 
+    // Chỉ lượt đầu của chat agy mới mang tài khoản sandbox; tài khoản chính thì không gửi trường.
+    final agyAccountId = (isNewChat && isAgyChatModel(effectiveModel))
+        ? (_pendingAgyAccountId?.trim() ?? '')
+        : '';
+
     final now = DateTime.now();
     final outgoing = OutgoingMessage(
       id: clientMessageId,
@@ -2340,6 +2452,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
           : '',
       draftId: isNewChat ? draftId : '',
       serverAddress: _serverAddress,
+      agyAccountId: agyAccountId,
     );
 
     _sendDispatchBusy = true;
@@ -2377,6 +2490,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
         images: images,
         agentName: _selectedAgent,
         clientMessageId: clientMessageId,
+        agyAccountId: agyAccountId,
       );
     } finally {
       _sendDispatchBusy = false;
@@ -2386,6 +2500,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     }
 
     if (!mounted) return;
+    if (isNewChat &&
+        result.ok &&
+        result.conversationId.isNotEmpty &&
+        agyAccountId.isNotEmpty) {
+      // Biết sẵn tài khoản của hội thoại vừa tạo, khỏi hỏi máy chủ
+      _convAgyAccount[result.conversationId] = agyAccountId;
+    }
     _applySendOrStatusResult(
       result,
       clientMessageId: clientMessageId,
@@ -2741,6 +2862,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
         images: failed.images,
         agentName: failed.agentName,
         clientMessageId: failed.id,
+        agyAccountId: failed.agyAccountId,
       );
     } finally {
       _sendDispatchBusy = false;
@@ -5092,6 +5214,15 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
                   peerSyncState.steps.isEmpty)
             : (syncState.phase == ConversationSyncPhase.error &&
                   syncState.steps.isEmpty));
+    final openCid = _selectedSessionId;
+    if (!_isNewConversationMode &&
+        openCid != null &&
+        openCid.isNotEmpty &&
+        !selectedIsPeer &&
+        _sourceOfConversation(openCid) == 'agy') {
+      // Cần biết hội thoại thuộc tài khoản agy nào để menu model đánh dấu đúng CLI; đọc một lần
+      unawaited(_loadConvAgyAccount(openCid));
+    }
     return ChatCanvasView(
       outgoingMessages: _outgoingState.visibleFor(_outgoingKeyForView),
       onRetryOutgoing: _retryOutgoing,
@@ -5156,6 +5287,21 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
       onStartNewConversation: () =>
           _startNewConversationInProject(_activeChatProject),
       onSendMessage: _handleSendPrompt,
+      agyAccountId: _openAgyAccountId,
+      // Luôn truyền: chat có sẵn đổi tài khoản agy thì lượt kế đi qua bàn giao liên tục
+      agySandboxModels: _agySandboxModels,
+      onAgyAccountChanged: (id) {
+        if (!_isNewConversationMode) {
+          final cid = _selectedSessionId;
+          if (cid == null || cid.isEmpty) return;
+          setState(() => _chosenAgyAccount[cid] = id ?? '');
+          return;
+        }
+        setState(() {
+          _newChatAgyAccountId = id;
+          _agyAccountDraftId = _currentDraftId;
+        });
+      },
       serverBaseUrl: normalizeBaseUrl(_serverAddress),
       onStopTurn: _handleStopTurn,
       onAnswerPermission: _handleAnswerPermission,

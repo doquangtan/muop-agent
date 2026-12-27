@@ -293,6 +293,12 @@ fn purge_conversation(state: &AppState, cid: &str) -> Result<String, (StatusCode
             &scanner::codex_rollout::codex_home(),
         )
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        // Conversation của tài khoản sandbox nằm ở gốc `.gemini/antigravity` riêng của tài khoản đó:
+        // xóa ở mọi gốc agy, nếu không file còn nguyên và conversation hiện lại ngay sau khi bỏ ẩn
+        for dir in scanner::agy_antigravity_dirs() {
+            trash::purge_agy_root(&dir, m).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        }
+        let _ = store::clear_conversation_agy_account(m);
     }
     for m in &members {
         store::unhide_conversation(m);

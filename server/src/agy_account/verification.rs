@@ -7,10 +7,12 @@
 //! - thông báo lỗi / JSON-RPC error của `agy acp`;
 //! - log gần nhất của `agy` (`~/.gemini/antigravity/log/acp-server-*.log`, `cli-*.log`).
 
+use crate::agy_account::AccountKey;
 use chrono::Utc;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -43,8 +45,9 @@ impl AgyVerificationRequired {
     }
 }
 
-/// Trạng thái xác minh hiện tại của tài khoản agy (rỗng khi bình thường)
-static CURRENT: Mutex<Option<AgyVerificationRequired>> = Mutex::new(None);
+/// Trạng thái xác minh hiện tại theo từng tài khoản agy (không có mục khi bình thường)
+static CURRENT_BY_ACCOUNT: OnceLock<Mutex<HashMap<AccountKey, AgyVerificationRequired>>> =
+    OnceLock::new();
 
 /// Sai số thời gian quanh mốc bắt đầu lượt khi tìm log agy
 const LOG_TIME_MARGIN: Duration = Duration::from_secs(120);
@@ -53,25 +56,40 @@ const MAX_LOG_READ_BYTES: usize = 512 * 1024;
 /// Số file log mới nhất cần quét
 const MAX_LOG_FILES: usize = 15;
 
-fn slot() -> MutexGuard<'static, Option<AgyVerificationRequired>> {
-    CURRENT.lock().unwrap_or_else(|e| e.into_inner())
+fn slots() -> MutexGuard<'static, HashMap<AccountKey, AgyVerificationRequired>> {
+    CURRENT_BY_ACCOUNT
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
-/// Trạng thái cần xác minh hiện tại (None nếu bình thường)
+/// Trạng thái cần xác minh hiện tại của tài khoản Main (None nếu bình thường)
 pub fn current() -> Option<AgyVerificationRequired> {
-    slot().clone()
+    current_for(&AccountKey::Main)
 }
 
-/// Ghi nhận trạng thái cần xác minh. Trả về `true` nếu URL hoặc thông điệp thay đổi.
+/// Trạng thái cần xác minh hiện tại của một tài khoản cụ thể (None nếu bình thường)
+pub fn current_for(account: &AccountKey) -> Option<AgyVerificationRequired> {
+    slots().get(account).cloned()
+}
+
+/// Ghi nhận trạng thái cần xác minh cho tài khoản Main. Trả về `true` nếu URL hoặc thông điệp thay đổi.
+#[allow(dead_code)]
 pub fn set(info: AgyVerificationRequired) -> bool {
-    let mut guard = slot();
-    let changed = match guard.as_ref() {
+    set_for(&AccountKey::Main, info)
+}
+
+/// Ghi nhận trạng thái cần xác minh cho một tài khoản cụ thể. Trả về `true` nếu URL hoặc thông điệp thay đổi.
+pub fn set_for(account: &AccountKey, info: AgyVerificationRequired) -> bool {
+    let mut guard = slots();
+    let prev = guard.get(account);
+    let changed = match prev {
         Some(prev) => prev.url != info.url || prev.message != info.message,
         None => true,
     };
     // Giữ lại URL cũ nếu bản mới không có URL (ví dụ log 403 không in JSON body)
     let next = if info.url.is_empty() {
-        if let Some(prev) = guard.as_ref() {
+        if let Some(prev) = prev {
             if !prev.url.is_empty() {
                 AgyVerificationRequired {
                     url: prev.url.clone(),
@@ -86,15 +104,20 @@ pub fn set(info: AgyVerificationRequired) -> bool {
     } else {
         info
     };
-    *guard = Some(next);
+    guard.insert(account.clone(), next);
     changed
 }
 
-/// Xóa trạng thái cần xác minh (khi xác minh xong, đăng xuất, hoặc agy hoạt động lại bình thường).
+/// Xóa trạng thái cần xác minh của tài khoản Main (khi xác minh xong, đăng xuất, hoặc agy hoạt động lại).
 /// Trả về `true` nếu trước đó đang có cảnh báo.
+#[allow(dead_code)]
 pub fn clear() -> bool {
-    let mut guard = slot();
-    guard.take().is_some()
+    clear_for(&AccountKey::Main)
+}
+
+/// Xóa trạng thái cần xác minh của một tài khoản cụ thể. Trả về `true` nếu trước đó đang có cảnh báo.
+pub fn clear_for(account: &AccountKey) -> bool {
+    slots().remove(account).is_some()
 }
 
 /// Văn bản lỗi có dấu hiệu Google/agy yêu cầu xác minh tài khoản không
@@ -260,11 +283,21 @@ pub fn parse_from_text(text: &str) -> Option<AgyVerificationRequired> {
 ///   sau mốc `since - LOG_TIME_MARGIN`. Nếu chính file đó không in JSON body (trường hợp `streamGenerateContent`
 ///   của `agy acp`), ghép URL từ file log gần nhất khác trong cùng khoảng thời gian (ví dụ `retrieveUserQuotaSummary`).
 /// - Khi `cid` là `None`: lấy bản ghi `VALIDATION_REQUIRED` có URL mới nhất sau `since - LOG_TIME_MARGIN`.
+#[allow(dead_code)]
 pub fn find_recent_in_logs(
     since: SystemTime,
     cid: Option<&str>,
 ) -> Option<AgyVerificationRequired> {
-    let dir = crate::infra::paths::antigravity_dir().join("log");
+    find_recent_in_logs_for(&AccountKey::Main, since, cid)
+}
+
+/// Tìm lỗi `VALIDATION_REQUIRED` trong thư mục log của đúng tài khoản (`Main` hoặc `Sandbox`).
+pub fn find_recent_in_logs_for(
+    account: &AccountKey,
+    since: SystemTime,
+    cid: Option<&str>,
+) -> Option<AgyVerificationRequired> {
+    let dir = account.log_dir().ok()?;
     find_recent_in_log_dir(&dir, since, cid)
 }
 
@@ -548,5 +581,39 @@ mod tests {
         assert!(find_recent_in_log_dir(&dir, now, Some("other-conv")).is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verification_state_is_isolated_per_account() {
+        let a = AccountKey::Sandbox(format!("verif-a-{}", std::process::id()));
+        let b = AccountKey::Sandbox(format!("verif-b-{}", std::process::id()));
+        let _ = clear_for(&a);
+        let _ = clear_for(&b);
+
+        let info_a = AgyVerificationRequired {
+            url: "https://accounts.google.com/v3/signin/continue?plt=a".to_string(),
+            message: "Verify A".to_string(),
+            link_text: "Verify".to_string(),
+            detected_at: Utc::now().to_rfc3339(),
+        };
+        assert!(set_for(&a, info_a.clone()));
+        assert_eq!(current_for(&a), Some(info_a));
+        assert_eq!(current_for(&b), None);
+
+        // Xóa của A không ảnh hưởng B, và giữ URL cũ của A khi bản cập nhật thiếu URL
+        let no_url = AgyVerificationRequired {
+            url: String::new(),
+            message: "Verify A again".to_string(),
+            link_text: "Verify".to_string(),
+            detected_at: Utc::now().to_rfc3339(),
+        };
+        assert!(set_for(&a, no_url));
+        assert_eq!(
+            current_for(&a).unwrap().url,
+            "https://accounts.google.com/v3/signin/continue?plt=a"
+        );
+        assert!(!clear_for(&b));
+        assert!(clear_for(&a));
+        assert_eq!(current_for(&a), None);
     }
 }

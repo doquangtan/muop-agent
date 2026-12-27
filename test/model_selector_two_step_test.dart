@@ -10,6 +10,7 @@ import 'package:muop_agent/features/chat/presentation/chat_canvas_view.dart';
 import 'package:muop_agent/features/chat/presentation/quota_detail_sheet.dart';
 import 'package:muop_agent/features/projects/domain/project_entities.dart';
 import 'package:muop_agent/features/quota/domain/quota_entities.dart';
+import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 
 Future<void> pumpCanvas(
   WidgetTester tester, {
@@ -20,6 +21,9 @@ Future<void> pumpCanvas(
   String peerHost = 'MacBook.local',
   String serverBaseUrl = '',
   Brightness brightness = Brightness.light,
+  List<AgySandboxModelSet> agySandboxModels = const [],
+  String? agyAccountId,
+  ValueChanged<String?>? onAccountChanged,
 }) async {
   await tester.pumpWidget(
     MaterialApp(
@@ -53,6 +57,9 @@ Future<void> pumpCanvas(
             quotaReports: reports,
             selectedAgent: 'Coordinator',
             selectedModel: selectedModel,
+            agyAccountId: agyAccountId,
+            agySandboxModels: agySandboxModels,
+            onAgyAccountChanged: onAccountChanged,
             isNewConversationMode: true,
             isSending: false,
             activeStream: null,

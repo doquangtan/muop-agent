@@ -210,6 +210,7 @@ fn push_spawned_lanes(
     parent_lane_id: &str,
     all_parsed: &HashMap<String, ParsedTranscript>,
     is_session_actually_running: bool,
+    check_hub: bool,
     depth: usize,
     inherited_spawn_step: usize,
 ) {
@@ -230,7 +231,7 @@ fn push_spawned_lanes(
         let stopped_at = error_stop_time(parent, &spawned.id);
         let child_active = child_transcript.is_some_and(|ct| child_is_active(ct, stopped_at));
         // Lượt cha đã xong thì subagent (cascade riêng trên hub) vẫn có thể chạy; hỏi hub để xác nhận
-        let hub = if child_active && !is_session_actually_running {
+        let hub = if child_active && !is_session_actually_running && check_hub {
             hub_view(&spawned.id)
         } else {
             HubView::Unknown
@@ -381,6 +382,7 @@ fn push_spawned_lanes(
                     &child_lane_id,
                     all_parsed,
                     is_session_actually_running,
+                    check_hub,
                     depth + 1,
                     spawn_step,
                 );
@@ -393,6 +395,15 @@ pub(super) fn build_subagent_lanes(
     parent: &ParsedTranscript,
     all_parsed: &HashMap<String, ParsedTranscript>,
     is_session_actually_running: bool,
+) -> Vec<SubagentLane> {
+    build_subagent_lanes_in_root(parent, all_parsed, is_session_actually_running, true)
+}
+
+pub(super) fn build_subagent_lanes_in_root(
+    parent: &ParsedTranscript,
+    all_parsed: &HashMap<String, ParsedTranscript>,
+    is_session_actually_running: bool,
+    check_hub: bool,
 ) -> Vec<SubagentLane> {
     let mut lanes = Vec::new();
     let mut added_names = HashSet::new();
@@ -476,6 +487,7 @@ pub(super) fn build_subagent_lanes(
         "Coordinator",
         all_parsed,
         is_session_running,
+        check_hub,
         1,
         0,
     );
@@ -752,15 +764,17 @@ pub(super) fn infer_target_repo(name: &str, role: &str, prompt: &str) -> String 
 
 /// Nạp transcript của mọi sub-agent (kể cả agent cháu) bắt đầu từ `roots` (id conversation con).
 /// Trả về map id -> transcript đã parse; bỏ qua id đã nạp để không lặp vô hạn khi dữ liệu có vòng.
-/// Transcript con đã parse. Lấy từ SQLite nếu dấu vết `mtime+độ dài` còn khớp; không thì parse và lưu lại,
-/// để lần sau không phải parse lại. Chi phí parse nằm ở đây: mỗi transcript con vài chục ms.
-fn parsed_child_cached(
+/// Transcript con đã parse. Lấy từ SQLite theo khóa gắn gốc (`root.index_key(sub_id)`) nếu dấu vết
+/// `mtime+độ dài` còn khớp; không thì parse tại đúng gốc và lưu lại.
+fn parsed_child_cached_in_root(
+    root: &AgyRoot,
     sub_id: &str,
     sub_path: &std::path::Path,
     db_meta: Option<&DbConversationMeta>,
 ) -> Option<ParsedTranscript> {
     let fp = transcript_fingerprint(sub_path)?;
-    if let Some((stored_fp, json)) = crate::infra::store::child_parsed_get(sub_id) {
+    let cache_key = root.index_key(sub_id);
+    if let Some((stored_fp, json)) = super::transcript_index::index_child_parsed_get(&cache_key) {
         if stored_fp == fp {
             if let Ok(parsed) = serde_json::from_str::<ParsedTranscript>(&json) {
                 return Some(parsed);
@@ -772,9 +786,16 @@ fn parsed_child_cached(
         .modified()
         .unwrap_or(SystemTime::UNIX_EPOCH)
         .into();
-    let parsed = parse_transcript_file(sub_id, modified, db_meta)?;
+    let parsed = super::transcript_index::load_parsed_in_root(
+        root,
+        sub_id,
+        modified,
+        db_meta,
+        super::transcript_index::TAIL_STEPS,
+        true,
+    )?;
     if let Ok(json) = serde_json::to_string(&parsed) {
-        crate::infra::store::child_parsed_set(sub_id, &fp, &json);
+        super::transcript_index::index_child_parsed_set(&cache_key, &fp, &json);
     }
     Some(parsed)
 }
@@ -787,17 +808,15 @@ pub(super) fn prewarm_child_transcripts(
     changed_ids: &[String],
     db_meta_map: &HashMap<String, DbConversationMeta>,
 ) {
-    let brain = brain_root();
+    let root = AgyRoot::main();
     for sub_id in changed_ids.iter().take(PREWARM_PER_SCAN) {
-        let sub_path = brain
-            .join(sub_id)
-            .join(".system_generated/logs/transcript.jsonl");
-        let _ = parsed_child_cached(sub_id, &sub_path, db_meta_map.get(sub_id));
+        let sub_path = root.transcript_path(sub_id);
+        let _ = parsed_child_cached_in_root(&root, sub_id, &sub_path, db_meta_map.get(sub_id));
     }
 }
 
-pub(super) fn load_subagent_transcripts(
-    brain_dir: &std::path::Path,
+pub(super) fn load_subagent_transcripts_in_root(
+    root: &AgyRoot,
     roots: Vec<String>,
     db_meta_map: &HashMap<String, DbConversationMeta>,
 ) -> HashMap<String, ParsedTranscript> {
@@ -808,10 +827,10 @@ pub(super) fn load_subagent_transcripts(
         if sub_id.is_empty() || loaded.contains_key(&sub_id) || loaded.len() >= MAX_LOADED {
             continue;
         }
-        let sub_path = brain_dir
-            .join(&sub_id)
-            .join(".system_generated/logs/transcript.jsonl");
-        if let Some(parsed) = parsed_child_cached(&sub_id, &sub_path, db_meta_map.get(&sub_id)) {
+        let sub_path = root.transcript_path(&sub_id);
+        if let Some(parsed) =
+            parsed_child_cached_in_root(root, &sub_id, &sub_path, db_meta_map.get(&sub_id))
+        {
             for s in &parsed.spawned_subagents {
                 if !s.id.is_empty() {
                     pending.push(s.id.clone());
@@ -850,22 +869,30 @@ fn find_agy_spawn_recursive<'a>(
     None
 }
 
-/// Chi tiết đầy đủ cho một sub-agent Agy native (dùng bởi `GET /api/subagent/detail`).
-pub fn agy_subagent_detail(
+/// Chi tiết đầy đủ cho một sub-agent Agy native tại đúng `root`.
+pub(super) fn agy_subagent_detail_in_root(
+    root: &AgyRoot,
     parent_id: &str,
     lane_id: &str,
     active_streams: &HashMap<String, ChatTurnStreamState>,
 ) -> Option<crate::models::SubagentDetailDto> {
-    let brain_dir = brain_root();
-    let db_meta_map = load_conversation_summary_meta();
-    let parent_path = brain_dir
-        .join(parent_id)
-        .join(".system_generated/logs/transcript.jsonl");
+    if !is_safe_session_id(parent_id) {
+        return None;
+    }
+    let db_meta_map = load_summary_meta_for_root(root, &[parent_id.to_string()]);
+    let parent_path = root.transcript_path(parent_id);
     let meta = fs::metadata(&parent_path).ok()?;
     let modified: DateTime<Utc> = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH).into();
-    let parsed = parse_transcript_file(parent_id, modified, db_meta_map.get(parent_id))?;
-    let all_parsed = load_subagent_transcripts(
-        &brain_dir,
+    let parsed = super::transcript_index::load_parsed_in_root(
+        root,
+        parent_id,
+        modified,
+        db_meta_map.get(parent_id),
+        super::transcript_index::TAIL_STEPS,
+        true,
+    )?;
+    let all_parsed = load_subagent_transcripts_in_root(
+        root,
         parsed
             .spawned_subagents
             .iter()
@@ -883,7 +910,7 @@ pub fn agy_subagent_detail(
         || scan_running_agy_conversations().contains(parent_id);
     let stopped_at = error_stop_time(owner, &spawned.id);
     let child_active = child.is_some_and(|ct| child_is_active(ct, stopped_at));
-    let hub = if child_active && !is_parent_running {
+    let hub = if child_active && !is_parent_running && root.is_main() {
         hub_view(&spawned.id)
     } else {
         HubView::Unknown
@@ -981,12 +1008,23 @@ pub fn agy_subagent_detail(
     })
 }
 
-/// Tra sub-agent Agy native chỉ từ `child_id` bằng cách tìm `parent_id` trong DB meta.
+/// Chi tiết đầy đủ cho một sub-agent Agy native (dùng bởi `GET /api/subagent/detail`).
+pub fn agy_subagent_detail(
+    parent_id: &str,
+    lane_id: &str,
+    active_streams: &HashMap<String, ChatTurnStreamState>,
+) -> Option<crate::models::SubagentDetailDto> {
+    let root = resolve_agy_root_for_session(parent_id)?;
+    agy_subagent_detail_in_root(&root, parent_id, lane_id, active_streams)
+}
+
+/// Tra sub-agent Agy native chỉ từ `child_id` bằng cách tìm `parent_id` trong DB meta của đúng gốc.
 pub fn agy_subagent_detail_by_child(
     child_id: &str,
     active_streams: &HashMap<String, ChatTurnStreamState>,
 ) -> Option<crate::models::SubagentDetailDto> {
-    let db_meta_map = load_conversation_summary_meta();
+    let root = resolve_agy_root_for_session(child_id)?;
+    let db_meta_map = load_summary_meta_for_root(&root, &[child_id.to_string()]);
     let mut cur = child_id;
     let mut visited = HashSet::new();
     visited.insert(cur);
@@ -1002,7 +1040,7 @@ pub fn agy_subagent_detail_by_child(
     if cur == child_id {
         return None;
     }
-    agy_subagent_detail(cur, child_id, active_streams)
+    agy_subagent_detail_in_root(&root, cur, child_id, active_streams)
 }
 
 #[cfg(test)]
@@ -1255,5 +1293,121 @@ mod lane_scope_tests {
         };
         assert_eq!(step_of("first"), Some(12));
         assert_eq!(step_of("second"), Some(40));
+    }
+}
+
+#[cfg(test)]
+mod multi_root_subagent_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "muop-sub-{tag}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_jsonl(path: &Path, lines: &[Value]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut out = String::new();
+        for l in lines {
+            out.push_str(&serde_json::to_string(l).unwrap());
+            out.push('\n');
+        }
+        fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn two_roots_same_child_subagent_id_do_not_collide_in_cache() {
+        let base = temp_dir("child-dup");
+        let main = AgyRoot::sandbox("", base.join("main/.gemini/antigravity"));
+        let sb = AgyRoot::sandbox("sb-work", base.join("sb-work/.gemini/antigravity"));
+
+        write_jsonl(
+            &main.transcript_path("child-dup"),
+            &[
+                serde_json::json!({
+                    "step_index": 0, "source": "USER", "type": "USER_INPUT",
+                    "status": "DONE", "content": "Main child task", "created_at": "2026-12-20T10:00:00Z"
+                }),
+                serde_json::json!({
+                    "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "status": "DONE", "content": "Main child done", "created_at": "2026-12-20T10:00:01Z",
+                    "tool_calls": [{"name": "write_file", "args": {"Path": "/work/main_child.rs", "Content": "a"}}]
+                }),
+            ],
+        );
+        write_jsonl(
+            &sb.transcript_path("child-dup"),
+            &[
+                serde_json::json!({
+                    "step_index": 0, "source": "USER", "type": "USER_INPUT",
+                    "status": "DONE", "content": "Sandbox child task", "created_at": "2026-12-20T11:00:00Z"
+                }),
+                serde_json::json!({
+                    "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "status": "DONE", "content": "Sandbox child done", "created_at": "2026-12-20T11:00:01Z",
+                    "tool_calls": [{"name": "write_file", "args": {"Path": "/work/sb_child.rs", "Content": "b"}}]
+                }),
+            ],
+        );
+        // Cha ở sandbox gọi subagent `child-dup`
+        write_jsonl(
+            &sb.transcript_path("parent-sb"),
+            &[
+                serde_json::json!({
+                    "step_index": 0, "source": "USER", "type": "USER_INPUT",
+                    "status": "DONE", "content": "Run worker", "created_at": "2026-12-20T11:00:00Z"
+                }),
+                serde_json::json!({
+                    "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "status": "DONE", "content": "", "created_at": "2026-12-20T11:00:01Z",
+                    "tool_calls": [{"name": "invoke_subagent", "args": {"Role": "Worker", "TypeName": "self", "Prompt": "do work"}}]
+                }),
+                serde_json::json!({
+                    "step_index": 2, "source": "SYSTEM", "type": "GENERIC",
+                    "status": "DONE", "content": "Created the following subagent: {\"conversationId\": \"child-dup\"}",
+                    "created_at": "2026-12-20T11:00:02Z"
+                }),
+            ],
+        );
+
+        super::super::transcript_index::with_test_index_db(base.join("idx.db"), || {
+            with_test_summary_cache_dir(base.join("cache"), || {
+                let empty_meta = HashMap::new();
+                let main_subs =
+                    load_subagent_transcripts_in_root(&main, vec!["child-dup".into()], &empty_meta);
+                let sb_subs =
+                    load_subagent_transcripts_in_root(&sb, vec!["child-dup".into()], &empty_meta);
+                // Đọc lại từ cache SQLite `child_parsed_cache` để chắc chắn khóa không đè nhau
+                let main_subs_cached =
+                    load_subagent_transcripts_in_root(&main, vec!["child-dup".into()], &empty_meta);
+
+                assert_eq!(
+                    main_subs["child-dup"].files_touched[0].path,
+                    "/work/main_child.rs"
+                );
+                assert_eq!(
+                    sb_subs["child-dup"].files_touched[0].path,
+                    "/work/sb_child.rs"
+                );
+                assert_eq!(
+                    main_subs_cached["child-dup"].files_touched[0].path,
+                    "/work/main_child.rs"
+                );
+
+                let detail =
+                    agy_subagent_detail_in_root(&sb, "parent-sb", "child-dup", &HashMap::new())
+                        .expect("chi tiết subagent ở gốc sandbox");
+                assert_eq!(detail.child_conversation_id, "child-dup");
+                assert_eq!(detail.files_touched.len(), 1);
+                assert_eq!(detail.files_touched[0].path, "/work/sb_child.rs");
+            });
+        });
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

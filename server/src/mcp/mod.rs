@@ -1305,6 +1305,154 @@ pub fn run_stdio() {
     }
 }
 
+/// `mcp_config.json` của agy trong một thư mục HOME tùy ý: `<home>/.gemini/config/mcp_config.json`.
+pub fn agy_mcp_config_in_home(home: &std::path::Path) -> std::path::PathBuf {
+    home.join(".gemini").join("config").join("mcp_config.json")
+}
+
+/// Kết quả của [`register_agy_in_home`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgyHomeRegistration {
+    /// Đã thêm mục `muop-agent` mới vào file.
+    Added,
+    /// Mục `muop-agent` đã có sẵn (kể cả do người dùng sửa tay): không ghi gì.
+    AlreadyPresent,
+}
+
+/// Thêm mục `muop-agent` (chạy `<exe> mcp`, kèm `env.PORT`) vào `mcp_config.json` của agy trong `home`.
+///
+/// Ghi trực tiếp JSON thay vì gọi `agy mcp add`, vì lệnh đó chỉ ghi vào HOME của tiến trình hiện tại.
+/// Idempotent: nếu đã có mục `muop-agent` thì không đổi file; các mục MCP khác được giữ nguyên.
+/// File có JSON hỏng hoặc cấu trúc lạ thì trả lỗi và KHÔNG ghi đè.
+pub fn register_agy_in_home(
+    home: &std::path::Path,
+    exe: &str,
+    port: u16,
+) -> Result<AgyHomeRegistration, String> {
+    let path = agy_mcp_config_in_home(home);
+    let mut root: Value = match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|e| format!("mcp_config.json không đọc được (không ghi đè): {e}"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(format!("Không đọc được mcp_config.json: {e}")),
+    };
+    let top = root
+        .as_object_mut()
+        .ok_or_else(|| "mcp_config.json không phải object JSON (không ghi đè)".to_string())?;
+    let servers = top.entry("mcpServers").or_insert_with(|| json!({}));
+    let map = servers
+        .as_object_mut()
+        .ok_or_else(|| "mcpServers không phải object (không ghi đè)".to_string())?;
+    if map.contains_key(SERVER_NAME) {
+        return Ok(AgyHomeRegistration::AlreadyPresent);
+    }
+    map.insert(
+        SERVER_NAME.to_string(),
+        json!({
+            "command": exe,
+            "args": ["mcp"],
+            "env": { "PORT": port.to_string() },
+            "disabled": false
+        }),
+    );
+    write_json_atomic(&path, &root)?;
+    Ok(AgyHomeRegistration::Added)
+}
+
+/// Ghi JSON qua file tạm rồi đổi tên, tạo thư mục cha nếu thiếu.
+fn write_json_atomic(path: &std::path::Path, value: &Value) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Không tạo được thư mục: {e}"))?;
+    }
+    let text =
+        serde_json::to_string_pretty(value).map_err(|e| format!("Không chuyển được JSON: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, format!("{text}\n"))
+        .map_err(|e| format!("Không ghi được file tạm: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("Không đổi được tên file cấu hình: {e}"))
+}
+
+#[cfg(test)]
+mod agy_home_tests {
+    use super::*;
+
+    fn temp_home(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "muop-mcp-home-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn register_creates_entry_with_port_and_is_idempotent() {
+        let home = temp_home("create");
+        let r = register_agy_in_home(&home, "/opt/muop/muop-agent-server", 9911).unwrap();
+        assert_eq!(r, AgyHomeRegistration::Added);
+        let text = std::fs::read_to_string(agy_mcp_config_in_home(&home)).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        let entry = &v["mcpServers"][SERVER_NAME];
+        assert_eq!(entry["command"], "/opt/muop/muop-agent-server");
+        assert_eq!(entry["args"], json!(["mcp"]));
+        assert_eq!(entry["env"]["PORT"], "9911");
+        assert_eq!(entry["disabled"], false);
+
+        // Lần hai: không đổi file
+        let r2 = register_agy_in_home(&home, "/other/exe", 1).unwrap();
+        assert_eq!(r2, AgyHomeRegistration::AlreadyPresent);
+        assert_eq!(
+            std::fs::read_to_string(agy_mcp_config_in_home(&home)).unwrap(),
+            text
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn register_keeps_user_entries_and_does_not_overwrite_edited_muop_agent() {
+        let home = temp_home("keep");
+        let path = agy_mcp_config_in_home(&home);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let user = r#"{"mcpServers":{"other":{"command":"/bin/x","args":["a"]},"muop-agent":{"command":"/mine/custom","args":["mcp","--x"],"disabled":true}}}"#;
+        std::fs::write(&path, user).unwrap();
+        let r = register_agy_in_home(&home, "/opt/muop/muop-agent-server", 8787).unwrap();
+        assert_eq!(r, AgyHomeRegistration::AlreadyPresent);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), user);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn register_adds_muop_agent_next_to_existing_servers() {
+        let home = temp_home("add");
+        let path = agy_mcp_config_in_home(&home);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"mcpServers":{"other":{"command":"/bin/x"}}}"#).unwrap();
+        assert_eq!(
+            register_agy_in_home(&home, "/exe", 8787).unwrap(),
+            AgyHomeRegistration::Added
+        );
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["mcpServers"]["other"]["command"], "/bin/x");
+        assert_eq!(v["mcpServers"][SERVER_NAME]["command"], "/exe");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn register_refuses_to_overwrite_broken_json() {
+        let home = temp_home("broken");
+        let path = agy_mcp_config_in_home(&home);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{ not json").unwrap();
+        assert!(register_agy_in_home(&home, "/exe", 8787).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

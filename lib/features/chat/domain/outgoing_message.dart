@@ -33,6 +33,7 @@ class OutgoingMessage {
     this.delivery = '',
     this.draftId = '',
     this.serverAddress = '',
+    this.agyAccountId = '',
   });
 
   /// Mã phía app (`clientMessageId`), gửi kèm mỗi lần gửi và thử lại để máy chủ không tạo lượt trùng.
@@ -62,6 +63,9 @@ class OutgoingMessage {
 
   /// Địa chỉ máy chủ đang gửi (dùng để phân biệt cùng mã giữa nhiều máy).
   final String serverAddress;
+
+  /// Tài khoản agy sandbox đã chọn cho lượt đầu của chat mới (rỗng = tài khoản chính); dùng lại khi thử lại.
+  final String agyAccountId;
 
   int get imageCount => images.length;
 
@@ -106,6 +110,7 @@ class OutgoingMessage {
       delivery: delivery ?? this.delivery,
       draftId: draftId ?? this.draftId,
       serverAddress: serverAddress ?? this.serverAddress,
+      agyAccountId: agyAccountId,
     );
   }
 }

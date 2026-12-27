@@ -4,10 +4,11 @@ library;
 import 'dart:convert';
 
 import 'package:muop_agent/features/chat/domain/model_groups.dart';
+import 'package:muop_agent/features/delegation/domain/account_model.dart';
 
 /// Rút gọn id model có tiền tố provider (`claude-cli:`, `codex:`, `agy:`).
 String shortPmModelName(String model) {
-  final trimmed = model.trim();
+  final trimmed = splitAccountModel(model).base;
   if (isCodexModelId(trimmed)) {
     return formatModelDisplay(trimmed);
   }

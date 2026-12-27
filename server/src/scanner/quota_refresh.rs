@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::agy_account::AccountKey;
 use crate::chat::provider::Provider;
 use crate::chat::AppState;
 
@@ -40,16 +41,36 @@ pub(crate) fn is_due(last: Option<Instant>, every: Duration) -> bool {
 }
 
 /// Lúc lượt của `provider` bắt đầu hoặc kết thúc: làm mới limit của đúng provider đó, không chờ.
-/// Agy không ở đây: `agy_account::request_refresh` đã lo.
+/// Agy Main không ở đây: `agy_account::request_refresh` đã lo; với tài khoản sandbox dùng [`request_agy`]
+/// hoặc [`request_for_account`].
 pub fn request(state: &AppState, provider: Provider) {
+    request_for_account(state, provider, None);
+}
+
+/// Làm mới limit cho đúng `provider` và (khi `provider == Provider::Agy` kèm `agy_account = Some(key)`)
+/// đúng tài khoản agy (`Main` hoặc `Sandbox`).
+pub fn request_for_account(state: &AppState, provider: Provider, agy_account: Option<&AccountKey>) {
     if crate::infra::isolation::is_isolated() {
         return;
     }
     match provider {
         Provider::ClaudeCli => spawn_claude(state),
         Provider::Codex => spawn_codex_limit(state),
-        Provider::Agy => {}
+        Provider::Agy => {
+            if let Some(account) = agy_account {
+                crate::agy_account::request_refresh_for(account);
+            }
+        }
     }
+}
+
+/// Yêu cầu watcher nền làm mới quota cho đúng một tài khoản agy (`Main` hoặc `Sandbox`).
+#[allow(dead_code)]
+pub fn request_agy(account: &AccountKey) {
+    if crate::infra::isolation::is_isolated() {
+        return;
+    }
+    crate::agy_account::request_refresh_for(account);
 }
 
 /// Nhịp của watcher (gọi mỗi `TICK_EVERY` từ `main.rs`): chỉ kiểm tra đến hạn và khởi chạy, không chờ kết quả.

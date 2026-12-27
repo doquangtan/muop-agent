@@ -1,17 +1,26 @@
 use super::*;
+use crate::agy_account::AccountKey;
 
-/// Kết quả lấy quota Antigravity gần nhất, kèm thời gian giữ.
-/// Từ hub: 10 giây. Từ màn `/usage` (phải mở TUI): 5 phút. Lỗi: 10 giây.
+/// Kết quả lấy quota Antigravity gần nhất theo từng tài khoản, kèm thời gian giữ.
+/// Từ hub: 10 giây. Lỗi: 10 giây.
 pub(super) struct QuotaCache {
     pub(super) at: Instant,
     pub(super) ttl: Duration,
     pub(super) result: Result<Vec<ModelQuotaGroup>, String>,
 }
 
+/// Cache quota Antigravity cho tài khoản Main (giữ tên `QUOTA_CACHE` để `scanner::watch::invalidate_quota_cache`
+/// tiếp tục xóa hạn cache Main).
 pub(super) static QUOTA_CACHE: OnceLock<Mutex<QuotaCache>> = OnceLock::new();
+/// Cache quota Antigravity riêng cho từng tài khoản sandbox theo `account_id`.
+static SANDBOX_QUOTA_CACHES: OnceLock<Mutex<HashMap<String, QuotaCache>>> = OnceLock::new();
 
 /// Giữ kết quả từ hub và kết quả lỗi
 const SHORT_TTL: Duration = Duration::from_secs(10);
+
+fn sandbox_quota_caches() -> &'static Mutex<HashMap<String, QuotaCache>> {
+    SANDBOX_QUOTA_CACHES.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// Mục cache đã hết hạn (lần hỏi kế tiếp sẽ tính lại)
 fn expired_entry() -> QuotaCache {
@@ -22,8 +31,8 @@ fn expired_entry() -> QuotaCache {
     }
 }
 
-/// Quota của mọi provider. `allow_host` = true cho phép mở TUI agy để đọc màn `/usage` khi không có hub.
-/// Socket `quotas:update` và watcher định kỳ dùng `false` để không bao giờ mở TUI.
+/// Quota của mọi provider (tài khoản Main cho agy). `allow_host` = true cho phép hỏi hub ngay khi DB trống.
+/// Socket `quotas:update` và watcher định kỳ dùng `false` để không bao giờ mở hub khi đang đọc.
 pub fn quota_snapshot(allow_host: bool) -> QuotaSnapshot {
     QuotaSnapshot {
         agy: agy_quota_report(allow_host),
@@ -31,9 +40,31 @@ pub fn quota_snapshot(allow_host: bool) -> QuotaSnapshot {
     }
 }
 
-/// Quota Antigravity (`GET /api/quota/agy` dùng `allow_host` = true)
+/// Quota Antigravity tài khoản Main (`GET /api/quota/agy` không có `accountId`)
 pub fn agy_quota_report(allow_host: bool) -> QuotaReport {
-    agy_report_from(fetch_antigravity_model_quotas(allow_host))
+    agy_quota_report_for(&AccountKey::Main, allow_host)
+}
+
+/// Quota Antigravity của một tài khoản cụ thể (`Main` hoặc `Sandbox`).
+pub fn agy_quota_report_for(account: &AccountKey, allow_host: bool) -> QuotaReport {
+    agy_report_from_for(
+        account,
+        fetch_antigravity_model_quotas_for(account, allow_host),
+    )
+}
+
+/// Quota Antigravity theo tham số `accountId` (`GET /api/quota/agy?accountId=<id>`).
+/// `None`, chuỗi rỗng hoặc `"main"` trả về tài khoản Main; mã sandbox không hợp lệ trả báo cáo lỗi.
+pub fn agy_quota_report_for_account(account_id: Option<&str>, allow_host: bool) -> QuotaReport {
+    match AccountKey::from_account_id(account_id) {
+        Ok(key) => agy_quota_report_for(&key, allow_host),
+        Err(error) => QuotaReport {
+            provider: "agy".to_string(),
+            groups: Vec::new(),
+            error,
+            verification_url: String::new(),
+        },
+    }
 }
 
 /// Quota Claude Code CLI (`GET /api/quota/claude`)
@@ -41,10 +72,19 @@ pub fn claude_quota_report() -> QuotaReport {
     claude_report_from(crate::claude::code::fetch_limit_group())
 }
 
-/// Dựng báo cáo agy từ kết quả lấy quota: nhóm rỗng cũng là lỗi (không có dữ liệu để hiển thị).
-/// Nếu tài khoản agy đang bị Google yêu cầu xác minh (`VALIDATION_REQUIRED`), gắn luôn `verification_url`.
+/// Dựng báo cáo agy cho tài khoản Main từ kết quả lấy quota.
+#[cfg(test)]
 pub(super) fn agy_report_from(result: Result<Vec<ModelQuotaGroup>, String>) -> QuotaReport {
-    let verif = crate::agy_account::verification_required();
+    agy_report_from_for(&AccountKey::Main, result)
+}
+
+/// Dựng báo cáo agy cho đúng `account`: nhóm rỗng cũng là lỗi (không có dữ liệu để hiển thị).
+/// Nếu tài khoản đang bị Google yêu cầu xác minh (`VALIDATION_REQUIRED`), gắn luôn `verification_url`.
+pub(super) fn agy_report_from_for(
+    account: &AccountKey,
+    result: Result<Vec<ModelQuotaGroup>, String>,
+) -> QuotaReport {
+    let verif = crate::agy_account::verification_required_for(account);
     let (groups, mut error) = match result {
         Ok(groups) if !groups.is_empty() => (groups, String::new()),
         Ok(_) => (Vec::new(), "Chưa có quota agy nào".to_string()),
@@ -315,27 +355,47 @@ mod codex_quota_tests {
     }
 }
 
-/// Xóa cache quota Antigravity (khi đăng xuất, hoặc khi đăng nhập xong để lấy số liệu tài khoản mới)
+/// Xóa cache quota Antigravity của tài khoản Main (khi đăng xuất, hoặc đăng nhập xong)
 pub fn clear_antigravity_quota_cache() {
-    if let Some(cache) = QUOTA_CACHE.get() {
-        if let Ok(mut guard) = cache.lock() {
-            *guard = expired_entry();
+    clear_antigravity_quota_cache_for(&AccountKey::Main);
+}
+
+/// Xóa cache quota Antigravity của một tài khoản cụ thể (`Main` hoặc `Sandbox`).
+pub fn clear_antigravity_quota_cache_for(account: &AccountKey) {
+    match account {
+        AccountKey::Main => {
+            if let Some(cache) = QUOTA_CACHE.get() {
+                if let Ok(mut guard) = cache.lock() {
+                    *guard = expired_entry();
+                }
+            }
+        }
+        AccountKey::Sandbox(id) => {
+            if let Some(caches) = SANDBOX_QUOTA_CACHES.get() {
+                if let Ok(mut guard) = caches.lock() {
+                    guard.insert(id.clone(), expired_entry());
+                }
+            }
         }
     }
 }
 
-/// Tính quota agy và thời gian giữ kết quả. Quota lấy từ hub duy nhất của server (`agy_account`), lưu trong DB.
+/// Tính quota agy cho đúng `account` và thời gian giữ kết quả. Quota lấy từ hub của tài khoản đó (`agy_account`),
+/// lưu trong bảng `agy_account` theo cột `account_id`.
 /// Chưa có trong DB thì khi `allow_host` hỏi hub ngay (hub được mở nếu chưa chạy), còn không thì báo lỗi.
-fn compute_antigravity(allow_host: bool) -> (Result<Vec<ModelQuotaGroup>, String>, Duration) {
-    if let Some(verif) = crate::agy_account::verification_required() {
+fn compute_antigravity_for(
+    account: &AccountKey,
+    allow_host: bool,
+) -> (Result<Vec<ModelQuotaGroup>, String>, Duration) {
+    if let Some(verif) = crate::agy_account::verification_required_for(account) {
         return (Err(verif.display_message()), SHORT_TTL);
     }
-    let mut snap = crate::agy_account::snapshot().filter(|s| !s.quota.is_empty());
+    let mut snap = crate::agy_account::snapshot_for(account).filter(|s| !s.quota.is_empty());
     if snap.is_none() && allow_host {
-        if let Err(e) = crate::agy_account::refresh_now() {
+        if let Err(e) = crate::agy_account::refresh_now_for(account) {
             return (Err(e), SHORT_TTL);
         }
-        snap = crate::agy_account::snapshot().filter(|s| !s.quota.is_empty());
+        snap = crate::agy_account::snapshot_for(account).filter(|s| !s.quota.is_empty());
     }
     let Some(snap) = snap else {
         return (
@@ -353,32 +413,72 @@ fn compute_antigravity(allow_host: bool) -> (Result<Vec<ModelQuotaGroup>, String
     (Ok(groups), SHORT_TTL)
 }
 
-/// Quota Antigravity, có cache. Chỉ dữ liệu thật: không dùng số cũ hay số mặc định.
-/// Lỗi trong cache chỉ được trả lại khi không được phép mở TUI; khi được phép thì hỏi lại.
-pub(super) fn fetch_antigravity_model_quotas(
+/// Quota Antigravity của một tài khoản, có cache riêng theo [`AccountKey`].
+/// Chỉ dữ liệu thật: không dùng số cũ hay số mặc định.
+pub(super) fn fetch_antigravity_model_quotas_for(
+    account: &AccountKey,
     allow_host: bool,
 ) -> Result<Vec<ModelQuotaGroup>, String> {
-    let cache = QUOTA_CACHE.get_or_init(|| Mutex::new(expired_entry()));
-    if let Ok(guard) = cache.lock() {
-        let usable = guard.result.is_ok() || !allow_host;
-        if guard.at.elapsed() < guard.ttl && usable {
-            return guard.result.clone();
+    match account {
+        AccountKey::Main => {
+            let cache = QUOTA_CACHE.get_or_init(|| Mutex::new(expired_entry()));
+            if let Ok(guard) = cache.lock() {
+                let usable = guard.result.is_ok() || !allow_host;
+                if guard.at.elapsed() < guard.ttl && usable {
+                    return guard.result.clone();
+                }
+            }
+            let (result, ttl) = compute_antigravity_for(account, allow_host);
+            let Ok(mut guard) = cache.lock() else {
+                return result;
+            };
+            // Lần hỏi không mở hub (watcher định kỳ) không ghi đè kết quả thành công còn hạn bằng lỗi
+            if result.is_err()
+                && !allow_host
+                && guard.result.is_ok()
+                && guard.at.elapsed() < guard.ttl
+            {
+                return guard.result.clone();
+            }
+            *guard = QuotaCache {
+                at: Instant::now(),
+                ttl,
+                result: result.clone(),
+            };
+            result
+        }
+        AccountKey::Sandbox(id) => {
+            let caches = sandbox_quota_caches();
+            if let Ok(guard) = caches.lock() {
+                if let Some(entry) = guard.get(id) {
+                    let usable = entry.result.is_ok() || !allow_host;
+                    if entry.at.elapsed() < entry.ttl && usable {
+                        return entry.result.clone();
+                    }
+                }
+            }
+            let (result, ttl) = compute_antigravity_for(account, allow_host);
+            let Ok(mut guard) = caches.lock() else {
+                return result;
+            };
+            if result.is_err() && !allow_host {
+                if let Some(entry) = guard.get(id) {
+                    if entry.result.is_ok() && entry.at.elapsed() < entry.ttl {
+                        return entry.result.clone();
+                    }
+                }
+            }
+            guard.insert(
+                id.clone(),
+                QuotaCache {
+                    at: Instant::now(),
+                    ttl,
+                    result: result.clone(),
+                },
+            );
+            result
         }
     }
-    let (result, ttl) = compute_antigravity(allow_host);
-    let Ok(mut guard) = cache.lock() else {
-        return result;
-    };
-    // Lần hỏi không mở TUI (watcher định kỳ) không ghi đè kết quả thành công còn hạn bằng lỗi
-    if result.is_err() && !allow_host && guard.result.is_ok() && guard.at.elapsed() < guard.ttl {
-        return guard.result.clone();
-    }
-    *guard = QuotaCache {
-        at: Instant::now(),
-        ttl,
-        result: result.clone(),
-    };
-    result
 }
 
 #[cfg(test)]
@@ -441,6 +541,44 @@ mod quota_report_tests {
         let r = claude_report_from(Some(group("Claude Code CLI (pro)", 2)));
         assert_eq!(r.groups.len(), 1);
         assert!(r.error.is_empty());
+    }
+
+    #[test]
+    fn agy_quota_rejects_invalid_sandbox_account_id() {
+        let r = agy_quota_report_for_account(Some("../bad"), false);
+        assert_eq!(r.provider, "agy");
+        assert!(r.groups.is_empty());
+        assert!(!r.error.is_empty());
+    }
+
+    #[test]
+    fn agy_report_uses_verification_of_matching_account_only() {
+        let a = AccountKey::Sandbox(format!("q-verif-a-{}", std::process::id()));
+        let b = AccountKey::Sandbox(format!("q-verif-b-{}", std::process::id()));
+        let _ = crate::agy_account::verification::clear_for(&a);
+        let _ = crate::agy_account::verification::clear_for(&b);
+        crate::agy_account::verification::set_for(
+            &a,
+            crate::agy_account::AgyVerificationRequired {
+                url: "https://accounts.google.com/v3/signin/continue?plt=qa".into(),
+                message: "Verify QA".into(),
+                link_text: "Verify".into(),
+                detected_at: chrono::Utc::now().to_rfc3339(),
+            },
+        );
+
+        let ra = agy_report_from_for(&a, Ok(Vec::new()));
+        assert_eq!(
+            ra.verification_url,
+            "https://accounts.google.com/v3/signin/continue?plt=qa"
+        );
+        assert!(ra.error.contains("Verify QA"));
+
+        let rb = agy_report_from_for(&b, Ok(Vec::new()));
+        assert!(rb.verification_url.is_empty());
+        assert_eq!(rb.error, "Chưa có quota agy nào");
+
+        let _ = crate::agy_account::verification::clear_for(&a);
     }
 }
 

@@ -393,6 +393,35 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
     });
   }
 
+  Future<void> _cancelPlan() async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _busyLabel = 'Đang hủy kế hoạch…';
+      _error = '';
+    });
+    final res = await widget.repository.cancelPlan(
+      widget.serverAddress,
+      planId: _plan.planId,
+    );
+    if (!mounted) return;
+    final fresh = await widget.repository.fetchLatestPlan(
+      widget.serverAddress,
+      planId: _plan.planId,
+    );
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _busyLabel = '';
+      if (fresh != null) {
+        _plan = fresh;
+      } else if (res.plan != null) {
+        _plan = res.plan!;
+      }
+      if (res.error != null) _error = res.error!;
+    });
+  }
+
   void _onNotePlan(PmPlan plan) {
     if (!mounted) return;
     setState(() {
@@ -613,7 +642,7 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
                     pending: decision.pending,
                     busy: _busy,
                     busyLabel: _busyLabel,
-                    onCancelPlan: _reject,
+                    onCancelPlan: _cancelPlan,
                   )
           else
             AnimatedSize(
@@ -630,7 +659,7 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
                         pending: decision.pending,
                         busy: _busy,
                         busyLabel: _busyLabel,
-                        onCancelPlan: _reject,
+                        onCancelPlan: _cancelPlan,
                       ),
               ),
             ),

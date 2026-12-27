@@ -18,8 +18,9 @@ pub async fn handle_sessions_list(State(state): State<AppState>) -> impl IntoRes
         .unwrap_or_default();
     streams.extend(crate::bridge::active_peer_streams());
     let list = tokio::task::spawn_blocking(move || {
-        let sessions = scanner::scan_all_sessions(&streams, None, 500);
-        scanner::summarize_sessions(&sessions, &crate::chat::thread::root_streams(&streams))
+        // Dùng bản quét kèm tài khoản: `agyAccountId` đúng theo gốc agy (Main rỗng, sandbox `sb-...`)
+        let sessions = scanner::scan_all_sessions_with_accounts(&streams, None, 500);
+        scanner::summarize_scanned_sessions(&sessions, &crate::chat::thread::root_streams(&streams))
     })
     .await
     .unwrap_or_default();
@@ -59,10 +60,21 @@ pub async fn handle_session_detail(
     .flatten();
     if let Some(sess) = sess {
         let enriched = crate::bridge::enrich_local_session_live(sess).await;
-        (
-            StatusCode::OK,
-            Json(serde_json::to_value(&enriched).unwrap_or_default()),
-        )
+        let account_id = enriched.id.clone();
+        let is_agy = enriched.source == "agy";
+        let mut body = serde_json::to_value(&enriched).unwrap_or_default();
+        // `ConversationSession` chưa có trường này: chèn `agyAccountId` vào JSON chi tiết (rỗng = Main)
+        let account = if is_agy {
+            tokio::task::spawn_blocking(move || scanner::agy_session_account_id(&account_id))
+                .await
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("agyAccountId".to_string(), json!(account));
+        }
+        (StatusCode::OK, Json(body))
     } else {
         (
             StatusCode::NOT_FOUND,

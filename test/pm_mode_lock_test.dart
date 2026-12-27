@@ -37,6 +37,21 @@ class _FakePmRepo extends DelegationRepository {
   List<PmPlan> plans;
   int fetchPmModeCalls = 0;
   int fetchPlansCalls = 0;
+  Completer<void>? cancelGate;
+  final cancelledPlanIds = <String>[];
+
+  @override
+  Future<({PmPlan? plan, String? error})> cancelPlan(
+    String address, {
+    required String planId,
+    String reason = '',
+  }) async {
+    cancelledPlanIds.add(planId);
+    await cancelGate?.future;
+    pmStatus = _pmStatus(lock: null);
+    plans = [_plan('cancelled', completed: 1)];
+    return (plan: plans.first, error: null);
+  }
 
   @override
   Future<PmModeStatus?> fetchPmMode(
@@ -174,49 +189,145 @@ ThemeData _theme() => buildAppTheme(
 );
 
 void main() {
-  test('ChatSendResult và PmModeStatus giải mã pmLocked và lock từ JSON server', () {
-    final sendRes = ChatSendResult.fromJson({
-      'ok': false,
-      'status': 'failed',
-      'errorCode': 'pmLocked',
-      'pmLocked': true,
-      'error': 'Kế hoạch PM đang chạy (Hoàn thành 1/4).',
-    }, httpStatus: 409);
-    expect(sendRes.pmLocked, isTrue);
-    expect(sendRes.errorCode, 'pmLocked');
-    expect(sendRes.isDefinitiveFailure, isTrue);
-    expect(sendRes.toJson()['pmLocked'], isTrue);
+  test(
+    'ChatSendResult và PmModeStatus giải mã pmLocked và lock từ JSON server',
+    () {
+      final sendRes = ChatSendResult.fromJson({
+        'ok': false,
+        'status': 'failed',
+        'errorCode': 'pmLocked',
+        'pmLocked': true,
+        'error': 'Kế hoạch PM đang chạy (Hoàn thành 1/4).',
+      }, httpStatus: 409);
+      expect(sendRes.pmLocked, isTrue);
+      expect(sendRes.errorCode, 'pmLocked');
+      expect(sendRes.isDefinitiveFailure, isTrue);
+      expect(sendRes.toJson()['pmLocked'], isTrue);
 
-    final status = PmModeStatus.fromJson({
-      'conversationId': 'c1',
-      'rootConversationId': 'c1',
-      'enabled': true,
-      'featureEnabled': true,
-      'configuredModelCount': 2,
-      'depth': 0,
-      'maxDepth': 2,
-      'usedSubagents': 1,
-      'maxSubagents': 6,
-      'remainingSubagents': 5,
-      'runningSubagents': 1,
-      'maxConcurrentTotal': 2,
-      'lock': {
-        'planId': 'p1',
-        'status': 'executing',
-        'total': 4,
-        'completed': 1,
-        'running': 2,
-      },
-    });
-    expect(status.lock, isNotNull);
-    expect(status.lock!.planId, 'p1');
-    expect(status.lock!.completed, 1);
-    expect(status.lock!.total, 4);
-    expect(status.lock!.running, 2);
-  });
+      final status = PmModeStatus.fromJson({
+        'conversationId': 'c1',
+        'rootConversationId': 'c1',
+        'enabled': true,
+        'featureEnabled': true,
+        'configuredModelCount': 2,
+        'depth': 0,
+        'maxDepth': 2,
+        'usedSubagents': 1,
+        'maxSubagents': 6,
+        'remainingSubagents': 5,
+        'runningSubagents': 1,
+        'maxConcurrentTotal': 2,
+        'lock': {
+          'planId': 'p1',
+          'status': 'executing',
+          'total': 4,
+          'completed': 1,
+          'running': 2,
+        },
+      });
+      expect(status.lock, isNotNull);
+      expect(status.lock!.planId, 'p1');
+      expect(status.lock!.completed, 1);
+      expect(status.lock!.total, 4);
+      expect(status.lock!.running, 2);
+    },
+  );
 
   for (final size in [_desktop, _mobile]) {
     final tag = size == _mobile ? '360x640' : 'desktop';
+
+    testWidgets(
+      'nút Hủy kế hoạch trên banner khóa: xác nhận, hiện Đang hủy…, rồi mở khóa khi server xác nhận ($tag)',
+      (tester) async {
+        _setSize(tester, size);
+        final repo = _FakePmRepo(
+          pmStatus: _pmStatus(
+            lock: const PmModeLock(
+              planId: 'plan-1',
+              status: 'executing',
+              total: 4,
+              completed: 1,
+              running: 2,
+            ),
+          ),
+          plans: [_plan('executing', completed: 1, running: 2)],
+        )..cancelGate = Completer<void>();
+        final reconnect = StreamController<void>.broadcast();
+        addTearDown(reconnect.close);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: _theme(),
+            home: Scaffold(
+              body: ChatCanvasView(
+                session: _session(),
+                projects: const <ProjectWorkspace>[],
+                selectedProject: null,
+                availableAgents: const ['Coordinator'],
+                availableModels: const ['claude-cli:claude-haiku-5-5-low'],
+                quotaScope: 'claude',
+                quotaReports: const {},
+                selectedAgent: 'Coordinator',
+                selectedModel: 'claude-cli:claude-haiku-5-5-low',
+                isNewConversationMode: false,
+                isSending: false,
+                activeStream: null,
+                serverBaseUrl: 'http://localhost:8787',
+                pmPlansRepository: repo,
+                permissionModeRepository: _FakePermissionRepo(),
+                connectEvents: reconnect.stream,
+                onSelectProject: (_) {},
+                onSelectAgent: (_) {},
+                onSelectModel: (_) {},
+                onStartNewConversation: () {},
+                onSendMessage: (_, _) {},
+                onStopTurn: () {},
+                onOpenFileBrowser: () {},
+                onOpenChangesTab: () {},
+                onInspectFileChange: (_, _) {},
+                onDownloadFile: (_) {},
+                onOpenDownloadedFile: (_) {},
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+
+        final button = find.byKey(const Key('composer-pm-cancel-plan-button'));
+        expect(button, findsOneWidget);
+        await tester.tap(button);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(find.byKey(const Key('pm-cancel-plan-confirm')), findsOneWidget);
+        expect(
+          repo.cancelledPlanIds,
+          isEmpty,
+          reason: 'chưa xác nhận thì chưa hủy',
+        );
+
+        await tester.tap(
+          find.byKey(const Key('pm-cancel-plan-confirm-button')),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        // Phản hồi ngay: nhãn bận + nút bị khóa, khung chat vẫn khóa tới khi server xác nhận
+        expect(find.text('Đang hủy…'), findsOneWidget);
+        expect(tester.widget<TextButton>(button).onPressed, isNull);
+        expect(repo.cancelledPlanIds, ['plan-1']);
+        expect(find.byKey(const Key('composer-blocked')), findsOneWidget);
+
+        repo.cancelGate!.complete();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(find.byKey(const Key('composer-blocked')), findsNothing);
+        expect(
+          find.byKey(const Key('composer-pm-cancel-plan-button')),
+          findsNothing,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
 
     testWidgets(
       'composer khóa với banner giải thích khi plan đang chạy và tự mở khi plan kết thúc ($tag)',

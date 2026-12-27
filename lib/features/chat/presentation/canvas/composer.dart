@@ -54,11 +54,94 @@ class _ChatLock {
     required this.kind,
     required this.reason,
     this.canRetry = false,
+    this.pmPlanId,
   });
 
   final _ChatLockKind kind;
   final String reason;
   final bool canRetry;
+
+  /// Kế hoạch PM đang khóa chat (chỉ có khi [kind] là `pmLocked`): để hiện nút Hủy kế hoạch.
+  final String? pmPlanId;
+}
+
+/// Nút Hủy kế hoạch trên banner khóa PM. Giữ trạng thái bận riêng: bấm là hiện "Đang hủy…"
+/// và khóa nút ngay, dữ liệu chỉ đổi khi máy chủ xác nhận (mục 00 AGENTS.md).
+class _PmCancelPlanButton extends StatefulWidget {
+  const _PmCancelPlanButton({required this.color, required this.onCancel});
+
+  final Color color;
+  final Future<void> Function() onCancel;
+
+  @override
+  State<_PmCancelPlanButton> createState() => _PmCancelPlanButtonState();
+}
+
+class _PmCancelPlanButtonState extends State<_PmCancelPlanButton> {
+  bool _busy = false;
+
+  Future<void> _press() async {
+    if (_busy) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        key: const Key('pm-cancel-plan-confirm'),
+        title: const Text('Hủy kế hoạch PM?'),
+        content: const Text(
+          'Mọi tiến trình con đang chạy sẽ bị ngắt ngay và kế hoạch được đóng. '
+          'Việc đã làm xong vẫn được giữ lại.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Giữ lại'),
+          ),
+          FilledButton(
+            key: const Key('pm-cancel-plan-confirm-button'),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Hủy kế hoạch'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _busy = true);
+    try {
+      await widget.onCancel();
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return TextButton.icon(
+      key: const Key('composer-pm-cancel-plan-button'),
+      style: TextButton.styleFrom(
+        visualDensity: VisualDensity.compact,
+        foregroundColor: widget.color,
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        minimumSize: const Size(0, 28),
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      ),
+      onPressed: _busy ? null : _press,
+      icon: _busy
+          ? SizedBox(
+              width: 14,
+              height: 14,
+              child: ThrottledSpinner(
+                size: 13,
+                strokeWidth: 2,
+                color: widget.color,
+              ),
+            )
+          : const Icon(Icons.stop_circle_outlined, size: 15),
+      label: Text(
+        _busy ? 'Đang hủy…' : 'Hủy kế hoạch',
+        style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+      ),
+    );
+  }
 }
 
 extension _CanvasExtComposer on _ChatCanvasViewState {
@@ -121,6 +204,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
       return _ChatLock(
         kind: _ChatLockKind.pmLocked,
         reason: pmLockReason(pmLock.completed, pmLock.total),
+        pmPlanId: pmLock.planId,
       );
     }
     final retry = widget.pendingRetry;
@@ -290,6 +374,38 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     String sid,
     int actionToken,
   ) async {
+    final status = await widget.pmPlansRepository.fetchPmMode(
+      widget.serverBaseUrl,
+      sid,
+    );
+    if (!mounted ||
+        actionToken != _conversationActionToken ||
+        widget.session?.id != sid) {
+      return;
+    }
+    if (status != null) {
+      _handlePmModeStatusChanged(sid, status);
+    }
+    await _refreshPmPlans();
+  }
+
+  /// Hủy kế hoạch PM đang khóa chat: máy chủ ngắt mọi worker con rồi đóng kế hoạch.
+  /// Sau đó đối soát `GET` (pm-mode + danh sách kế hoạch) để khóa mở đúng theo trạng thái thật.
+  Future<void> _cancelPmPlan(String planId) async {
+    final sid = widget.session?.id;
+    final actionToken = _conversationActionToken;
+    final res = await widget.pmPlansRepository.cancelPlan(
+      widget.serverBaseUrl,
+      planId: planId,
+    );
+    if (!mounted) return;
+    final error = res.error;
+    if (error != null && error.isNotEmpty) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(content: Text(error), backgroundColor: context.scheme.error),
+      );
+    }
+    if (sid == null || actionToken != _conversationActionToken) return;
     final status = await widget.pmPlansRepository.fetchPmMode(
       widget.serverBaseUrl,
       sid,
@@ -684,9 +800,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
         final accepted = <ChatImageAttachment>[];
         for (final att in added) {
           if (curTotal >= kMaxChatAttachments) {
-            errors.add(
-              'Tối đa $kMaxChatAttachments đính kèm cho mỗi tin nhắn',
-            );
+            errors.add('Tối đa $kMaxChatAttachments đính kèm cho mỗi tin nhắn');
             break;
           }
           if (att.isImage && curImages >= kMaxChatImages) {
@@ -1112,6 +1226,9 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
             connectEvents: widget.connectEvents,
           ),
         ),
+      // Tài khoản agy (sandbox): chỉ hiện với model agy:*, khóa sau lượt đầu
+      if (isAgyChatModel(widget.selectedModel))
+        _buildAgyAccountPicker(isTurnRunning),
       if (widget.session != null && widget.session!.id.isNotEmpty)
         _lockInteractiveArea(
           locked: composerLocked || isTurnRunning,
@@ -1125,6 +1242,31 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
           ),
         ),
     ];
+  }
+
+  /// Picker tài khoản agy trong hàng điều khiển. Hội thoại đã mở có bước nào thì khóa (hasTurns);
+  /// lý do khóa hiện ở tooltip nên không dùng banner trong hàng nằm ngang.
+  Widget _buildAgyAccountPicker(bool isTurnRunning) {
+    final session = widget.session;
+    final openId = widget.isNewConversationMode ? '' : (session?.id ?? '');
+    final hasTurns = openId.isNotEmpty && session!.steps.isNotEmpty;
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 240),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 2),
+        child: AgyAccountPicker(
+          serverAddress: widget.serverBaseUrl,
+          conversationId: openId.isEmpty ? null : openId,
+          selectedAccountId: openId.isEmpty ? widget.agyAccountId : null,
+          onChanged: widget.onAgyAccountChanged,
+          hasTurns: hasTurns,
+          turnRunning: isTurnRunning,
+          showLockedReasonBanner: false,
+          repository: widget.agySandboxRepository,
+          accountStore: widget.agyAccountStore,
+        ),
+      ),
+    );
   }
 
   /// [3] KHUNG NHẬP CHAT GỌN KIỂU TELEGRAM LIQUID GLASS — Toàn bộ icon nằm trong TextField.
@@ -1559,6 +1701,13 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                 ),
               ),
             ),
+            if (isPmLocked && lock.pmPlanId != null) ...[
+              const SizedBox(width: 6),
+              _PmCancelPlanButton(
+                color: colorScheme.error,
+                onCancel: () => _cancelPmPlan(lock.pmPlanId!),
+              ),
+            ],
             if (lock.canRetry && widget.onRetrySync != null) ...[
               const SizedBox(width: 6),
               TextButton.icon(

@@ -461,16 +461,25 @@ pub(super) fn current_model(root: &str) -> String {
         .find(|member| member.is_active)
         .map(|member| member.conversation_id)
         .unwrap_or_else(|| root.to_string());
-    store::conversation_model(&active)
+    let model = store::conversation_model(&active)
         .or_else(|| store::conversation_model(root))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // Điều phối viên chạy ở tài khoản agy sandbox: gắn tài khoản vào id model để quota và so sánh dùng chung
+    // đúng tài khoản (hạn mức tài khoản Dev độc lập với tài khoản chính)
+    let account = store::get_conversation_agy_account(&active)
+        .or_else(|| store::get_conversation_agy_account(root));
+    chat::provider::qualify_account(&model, account.as_deref())
 }
 
 /// Đổi điều phối viên với model và thao tác dừng/gửi thật
 pub async fn switch(state: &AppState, req: SwitchRequest) -> Result<SwitchOutcome, Failure> {
-    let available = tokio::task::spawn_blocking(crate::scanner::default_models)
-        .await
-        .map_err(|e| (500, format!("Không đọc được danh sách model: {e}")))?;
+    let available = tokio::task::spawn_blocking(|| {
+        let mut models = crate::scanner::default_models();
+        models.extend(crate::scanner::agy_sandbox_qualified_model_ids());
+        models
+    })
+    .await
+    .map_err(|e| (500, format!("Không đọc được danh sách model: {e}")))?;
     switch_with(
         state,
         req,
@@ -613,6 +622,7 @@ where
             remote_project: None,
             client_message_id: Some(client_id),
             pm_mode: true,
+            agy_account_id: None,
         },
     )
     .await;

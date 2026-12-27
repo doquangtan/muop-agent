@@ -22,6 +22,9 @@ import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
 import 'package:muop_agent/features/delegation/presentation/pm_plan_map_screen.dart';
 import 'package:muop_agent/features/chat/domain/checklist_steps.dart';
 import 'package:muop_agent/core/theme/chat_theme_painter.dart';
+import 'package:muop_agent/features/agy_auth/data/agy_sandbox_repository.dart';
+import 'package:muop_agent/features/agy_auth/domain/agy_sandbox_entities.dart';
+import 'package:muop_agent/features/chat/presentation/agy_account_picker.dart';
 import 'package:muop_agent/features/chat/presentation/chat_image_thumbs.dart';
 import 'package:muop_agent/core/widgets/chat_chip.dart';
 import 'package:muop_agent/core/widgets/liquid_glass.dart';
@@ -145,6 +148,11 @@ class ChatCanvasView extends StatefulWidget {
     required this.onSelectModel,
     required this.onStartNewConversation,
     required this.onSendMessage,
+    this.agyAccountId,
+    this.onAgyAccountChanged,
+    this.agySandboxModels = const [],
+    this.agySandboxRepository,
+    this.agyAccountStore,
     this.serverBaseUrl = '',
     this.workspaceRoot = '',
     this.peerHost = '',
@@ -250,6 +258,19 @@ class ChatCanvasView extends StatefulWidget {
   /// Gửi tin nhắn: nội dung chữ (có thể rỗng nếu có ảnh) và danh sách ảnh đính kèm
   final void Function(String text, List<ChatImageAttachment> images)
   onSendMessage;
+
+  /// Tài khoản agy sandbox đã chọn cho chat mới (null = tài khoản chính).
+  final String? agyAccountId;
+
+  /// Gọi khi chọn tài khoản agy ở chat mới; null thì vẫn hiện picker nhưng không giữ lựa chọn.
+  final ValueChanged<String?>? onAgyAccountChanged;
+
+  /// Model của từng tài khoản agy sandbox đang đăng nhập. Rỗng thì menu model không hiện nhóm tài khoản.
+  final List<AgySandboxModelSet> agySandboxModels;
+
+  /// Chỉ dùng cho test: thay repository/kho tài khoản mặc định của picker tài khoản agy.
+  final AgySandboxRepository? agySandboxRepository;
+  final ConversationAgyAccountStore? agyAccountStore;
 
   /// Địa chỉ gốc của Rust server (vd. `http://192.168.1.10:8787`), dùng để tải ảnh đính kèm trong lịch sử
   final String serverBaseUrl;
@@ -416,6 +437,12 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
   /// Kế hoạch PM của conversation đang mở (chip Sơ đồ phân rã nằm ở lượt đã lập kế hoạch)
   List<PmPlan> _pmPlans = const <PmPlan>[];
   int _pmPlansRequest = 0;
+
+  /// Quota riêng của tài khoản agy sandbox đang chọn ở thanh quota đầu chat (tải 1 lần, không polling)
+  AgySandboxRepository? _defaultSandboxRepo;
+  String? _sandboxQuotaAccountId;
+  QuotaReport? _sandboxQuotaReport;
+  int _sandboxQuotaSeq = 0;
   StreamSubscription<void>? _reconnectSub;
   bool _isLoadingMoreTurns = false;
   bool _hasLoadedAllServerHistory = false;
@@ -508,6 +535,7 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
     _scrollController.addListener(_onScroll);
     _subscribeReconnect();
     unawaited(_refreshPmPlans());
+    unawaited(_refreshSandboxQuotaIfNeeded(allowSetState: false));
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _scrollToBottom(animated: false);
       _maybeLoadOlderTurns();
@@ -519,6 +547,9 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
     _reconnectSub = stream.listen((_) {
       if (!mounted) return;
       unawaited(_refreshPmPlans());
+      if (_activeSandboxQuotaAccountId != null) {
+        unawaited(_refreshSandboxQuotaIfNeeded(force: true));
+      }
     });
   }
 
@@ -541,6 +572,16 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
         turnJustEnded) {
       unawaited(_refreshPmPlans());
     }
+    unawaited(
+      _refreshSandboxQuotaIfNeeded(
+        // Lượt vừa xong tiêu hao quota của tài khoản sandbox: tải lại số của đúng tài khoản đó
+        force:
+            oldWidget.serverBaseUrl != widget.serverBaseUrl ||
+            oldWidget.agySandboxRepository != widget.agySandboxRepository ||
+            (turnJustEnded && _activeSandboxQuotaAccountId != null),
+        allowSetState: false,
+      ),
+    );
     final oldId = oldWidget.session?.id;
     final newId = widget.session?.id;
     if (oldId != newId ||
@@ -911,187 +952,205 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
       ),
     );
 
-    return ComposerAttachmentDrop(
-      blockedReason: _attachmentBlockedReason(),
-      onDropFiles: _handleDroppedFiles,
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          backdropLayer,
-          Stack(
-            fit: StackFit.expand,
-            children: [
-              topOverlay,
-            if (flatBlocks.isNotEmpty)
-              ListenableBuilder(
-                listenable: _dockVisibilityAndIndicatorListenable,
-                builder: (context, _) {
-                  final showBtn = _showScrollToBottomNotifier.value;
-                  final hasUnread = _hasUnreadNewMessagesNotifier.value;
-                  if (!showBtn && !hasUnread) return const SizedBox.shrink();
-                  final reduceMotion = reduceMotionOf(context);
-                  final highContrast = MediaQuery.highContrastOf(context);
-                  final dockHeight = _dockHeightNotifier.value;
-                  final keyboardOpen =
-                      MediaQuery.viewInsetsOf(context).bottom > 0;
-                  final dockHidden =
-                      isMobile &&
-                      !keyboardOpen &&
-                      !_shouldForceShowComposerOnLock &&
-                      _composerHiddenOnScrollNotifier.value;
-                  final bottomSafe = MediaQuery.paddingOf(context).bottom;
-                  final targetBottom = dockHidden
-                      ? math.max(14.0, bottomSafe + 10.0)
-                      : dockHeight + 12;
-                  final indicator = Tooltip(
-                    message: hasUnread
-                        ? 'Có tin nhắn mới — cuộn xuống đáy'
-                        : 'Cuộn xuống đoạn chat mới nhất',
-                    child: hasUnread
-                        ? Material(
-                            key: const Key('chat-new-messages-pill'),
-                            color: highContrast
-                                ? colorScheme.primary
-                                : colorScheme.primaryContainer,
-                            shape: StadiumBorder(
-                              side: BorderSide(
-                                color: colorScheme.primary.withValues(
-                                  alpha: highContrast ? 1.0 : 0.45,
+    final openConversationId = !widget.isNewConversationMode
+        ? (widget.session?.id.trim() ?? '')
+        : '';
+    final permissionScopeAccountId = openConversationId.isEmpty
+        ? ((widget.agyAccountId?.trim() ?? '').isEmpty
+              ? null
+              : widget.agyAccountId!.trim())
+        : null;
+    final permissionScopeConversationId = openConversationId.isEmpty
+        ? null
+        : openConversationId;
+
+    return PermissionModeAccountScope(
+      accountId: permissionScopeAccountId,
+      conversationId: permissionScopeConversationId,
+      child: ComposerAttachmentDrop(
+        blockedReason: _attachmentBlockedReason(),
+        onDropFiles: _handleDroppedFiles,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            backdropLayer,
+            Stack(
+              fit: StackFit.expand,
+              children: [
+                topOverlay,
+                if (flatBlocks.isNotEmpty)
+                  ListenableBuilder(
+                    listenable: _dockVisibilityAndIndicatorListenable,
+                    builder: (context, _) {
+                      final showBtn = _showScrollToBottomNotifier.value;
+                      final hasUnread = _hasUnreadNewMessagesNotifier.value;
+                      if (!showBtn && !hasUnread) {
+                        return const SizedBox.shrink();
+                      }
+                      final reduceMotion = reduceMotionOf(context);
+                      final highContrast = MediaQuery.highContrastOf(context);
+                      final dockHeight = _dockHeightNotifier.value;
+                      final keyboardOpen =
+                          MediaQuery.viewInsetsOf(context).bottom > 0;
+                      final dockHidden =
+                          isMobile &&
+                          !keyboardOpen &&
+                          !_shouldForceShowComposerOnLock &&
+                          _composerHiddenOnScrollNotifier.value;
+                      final bottomSafe = MediaQuery.paddingOf(context).bottom;
+                      final targetBottom = dockHidden
+                          ? math.max(14.0, bottomSafe + 10.0)
+                          : dockHeight + 12;
+                      final indicator = Tooltip(
+                        message: hasUnread
+                            ? 'Có tin nhắn mới — cuộn xuống đáy'
+                            : 'Cuộn xuống đoạn chat mới nhất',
+                        child: hasUnread
+                            ? Material(
+                                key: const Key('chat-new-messages-pill'),
+                                color: highContrast
+                                    ? colorScheme.primary
+                                    : colorScheme.primaryContainer,
+                                shape: StadiumBorder(
+                                  side: BorderSide(
+                                    color: colorScheme.primary.withValues(
+                                      alpha: highContrast ? 1.0 : 0.45,
+                                    ),
+                                    width: highContrast ? 1.2 : 0.85,
+                                  ),
                                 ),
-                                width: highContrast ? 1.2 : 0.85,
-                              ),
-                            ),
-                            elevation: 4,
-                            clipBehavior: Clip.antiAlias,
-                            child: InkWell(
-                              onTap: () =>
-                                  _scrollToBottom(animated: !reduceMotion),
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                  vertical: 8,
+                                elevation: 4,
+                                clipBehavior: Clip.antiAlias,
+                                child: InkWell(
+                                  onTap: () =>
+                                      _scrollToBottom(animated: !reduceMotion),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                      vertical: 8,
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                          Icons.keyboard_arrow_down_rounded,
+                                          size: 18,
+                                          color: highContrast
+                                              ? colorScheme.onPrimary
+                                              : colorScheme.onPrimaryContainer,
+                                        ),
+                                        const SizedBox(width: 4),
+                                        Text(
+                                          'Có tin mới',
+                                          style: Theme.of(context)
+                                              .textTheme
+                                              .labelMedium
+                                              ?.copyWith(
+                                                fontWeight: FontWeight.w700,
+                                                color: highContrast
+                                                    ? colorScheme.onPrimary
+                                                    : colorScheme
+                                                          .onPrimaryContainer,
+                                              ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
                                 ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Icon(
+                              )
+                            : LiquidGlassPill(
+                                cornerRadius: 21,
+                                shadowBlur: 10,
+                                child: InkWell(
+                                  borderRadius: BorderRadius.circular(21),
+                                  onTap: () =>
+                                      _scrollToBottom(animated: !reduceMotion),
+                                  child: SizedBox(
+                                    width: 42,
+                                    height: 42,
+                                    child: Icon(
                                       Icons.keyboard_arrow_down_rounded,
-                                      size: 18,
-                                      color: highContrast
-                                          ? colorScheme.onPrimary
-                                          : colorScheme.onPrimaryContainer,
+                                      size: 24,
+                                      color: colorScheme.onSurface,
                                     ),
-                                    const SizedBox(width: 4),
-                                    Text(
-                                      'Có tin mới',
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .labelMedium
-                                          ?.copyWith(
-                                            fontWeight: FontWeight.w700,
-                                            color: highContrast
-                                                ? colorScheme.onPrimary
-                                                : colorScheme
-                                                      .onPrimaryContainer,
-                                          ),
-                                    ),
-                                  ],
+                                  ),
                                 ),
                               ),
-                            ),
-                          )
-                        : LiquidGlassPill(
-                            cornerRadius: 21,
-                            shadowBlur: 10,
-                            child: InkWell(
-                              borderRadius: BorderRadius.circular(21),
-                              onTap: () =>
-                                  _scrollToBottom(animated: !reduceMotion),
-                              child: SizedBox(
-                                width: 42,
-                                height: 42,
-                                child: Icon(
-                                  Icons.keyboard_arrow_down_rounded,
-                                  size: 24,
-                                  color: colorScheme.onSurface,
-                                ),
-                              ),
-                            ),
-                          ),
-                  );
-                  return AnimatedPositioned(
-                    duration: reduceMotion
-                        ? Duration.zero
-                        : const Duration(milliseconds: 200),
-                    curve: Curves.easeOutCubic,
-                    right: isMobile ? 12 : 24,
-                    bottom: targetBottom,
-                    child: reduceMotion
-                        ? indicator
-                        : AnimatedSize(
-                            duration: const Duration(milliseconds: 200),
-                            curve: Curves.easeOutCubic,
-                            child: indicator,
-                          ),
-                  );
-                },
-              ),
-            Align(
-              alignment: Alignment.bottomCenter,
-              child: Padding(
-                padding: EdgeInsets.only(left: widget.desktopLeftInset),
-                child: ValueListenableBuilder<bool>(
-                  valueListenable: _composerHiddenOnScrollNotifier,
-                  builder: (context, hiddenByScroll, child) {
-                    final keyboardOpen =
-                        MediaQuery.viewInsetsOf(context).bottom > 0;
-                    final shouldHide =
-                        isMobile &&
-                        !keyboardOpen &&
-                        !_shouldForceShowComposerOnLock &&
-                        hiddenByScroll;
-                    final reduceMotion = reduceMotionOf(context);
-                    final dur = reduceMotion
-                        ? Duration.zero
-                        : const Duration(milliseconds: 200);
-                    return IgnorePointer(
-                      ignoring: shouldHide,
-                      child: AnimatedSlide(
-                        offset: shouldHide
-                            ? const Offset(0, 1.05)
-                            : Offset.zero,
-                        duration: dur,
+                      );
+                      return AnimatedPositioned(
+                        duration: reduceMotion
+                            ? Duration.zero
+                            : const Duration(milliseconds: 200),
                         curve: Curves.easeOutCubic,
-                        child: AnimatedOpacity(
-                          opacity: shouldHide ? 0.0 : 1.0,
-                          duration: dur,
-                          curve: Curves.easeOutCubic,
-                          child: child,
-                        ),
-                      ),
-                    );
-                  },
-                  child: RepaintBoundary(
-                    child: _DockSizeMeasurer(
-                      onHeightChanged: (h) {
-                        if (mounted &&
-                            (_dockHeightNotifier.value - h).abs() > 0.5) {
-                          _dockHeightNotifier.value = h;
-                        }
+                        right: isMobile ? 12 : 24,
+                        bottom: targetBottom,
+                        child: reduceMotion
+                            ? indicator
+                            : AnimatedSize(
+                                duration: const Duration(milliseconds: 200),
+                                curve: Curves.easeOutCubic,
+                                child: indicator,
+                              ),
+                      );
+                    },
+                  ),
+                Align(
+                  alignment: Alignment.bottomCenter,
+                  child: Padding(
+                    padding: EdgeInsets.only(left: widget.desktopLeftInset),
+                    child: ValueListenableBuilder<bool>(
+                      valueListenable: _composerHiddenOnScrollNotifier,
+                      builder: (context, hiddenByScroll, child) {
+                        final keyboardOpen =
+                            MediaQuery.viewInsetsOf(context).bottom > 0;
+                        final shouldHide =
+                            isMobile &&
+                            !keyboardOpen &&
+                            !_shouldForceShowComposerOnLock &&
+                            hiddenByScroll;
+                        final reduceMotion = reduceMotionOf(context);
+                        final dur = reduceMotion
+                            ? Duration.zero
+                            : const Duration(milliseconds: 200);
+                        return IgnorePointer(
+                          ignoring: shouldHide,
+                          child: AnimatedSlide(
+                            offset: shouldHide
+                                ? const Offset(0, 1.05)
+                                : Offset.zero,
+                            duration: dur,
+                            curve: Curves.easeOutCubic,
+                            child: AnimatedOpacity(
+                              opacity: shouldHide ? 0.0 : 1.0,
+                              duration: dur,
+                              curve: Curves.easeOutCubic,
+                              child: child,
+                            ),
+                          ),
+                        );
                       },
-                      child: _buildBottomDockStack(
-                        context,
-                        isMobile,
-                        isTurnRunning,
+                      child: RepaintBoundary(
+                        child: _DockSizeMeasurer(
+                          onHeightChanged: (h) {
+                            if (mounted &&
+                                (_dockHeightNotifier.value - h).abs() > 0.5) {
+                              _dockHeightNotifier.value = h;
+                            }
+                          },
+                          child: _buildBottomDockStack(
+                            context,
+                            isMobile,
+                            isTurnRunning,
+                          ),
+                        ),
                       ),
                     ),
                   ),
                 ),
-              ),
+              ],
             ),
           ],
         ),
-      ],
       ),
     );
   }

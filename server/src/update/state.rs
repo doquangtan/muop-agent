@@ -138,6 +138,31 @@ pub struct PersistedUpdateState {
     pub apply_used_saved_password: bool,
 }
 
+/// Bản phát hành mới nhất cho app di động (Android/iOS), tách khỏi pha cập nhật của server + UI:
+/// luôn lấy từ manifest đã xác minh, không phụ thuộc phiên bản máy chủ đang chạy.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileRelease {
+    pub latest_version: Option<String>,
+    pub published_at: Option<String>,
+    pub notes: String,
+    pub apk_url: Option<String>,
+}
+
+/// Dựng [`MobileRelease`] từ manifest đã lưu (rỗng khi chưa kiểm tra lần nào).
+pub fn build_mobile_release(base_url: &str, manifest: Option<&Manifest>) -> MobileRelease {
+    let Some(m) = manifest else {
+        return MobileRelease::default();
+    };
+    MobileRelease {
+        latest_version: Some(m.version.clone()),
+        published_at: (!m.published_at.trim().is_empty())
+            .then(|| m.published_at.trim().to_string()),
+        notes: m.notes.clone(),
+        apk_url: build_apk_url(base_url, Some(m)),
+    }
+}
+
 /// Đối tượng trạng thái OTA dùng chung cho REST và socket `update:status` (camelCase).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -157,6 +182,9 @@ pub struct UpdateStatus {
     pub blocked_reason: Option<String>,
     pub apk_url: Option<String>,
     pub install_command: Option<String>,
+    /// Bản phát hành cho app di động, độc lập với `state`/`latestVersion` của nhóm server + UI.
+    #[serde(default)]
+    pub mobile: MobileRelease,
     pub config: UpdateConfig,
 }
 
@@ -509,6 +537,7 @@ pub fn build_status(
         blocked_reason,
         apk_url: build_apk_url(&config.url, persisted.manifest.as_ref()),
         install_command: build_install_command(&config.url),
+        mobile: build_mobile_release(&config.url, persisted.manifest.as_ref()),
         config: config.clone(),
     }
 }
@@ -802,6 +831,12 @@ mod tests {
             st2.apk_url.as_deref(),
             Some("https://dl.muop.vn/assets/downloads/muop-agent-1.2.0-1.apk")
         );
+        assert_eq!(
+            st2.mobile.latest_version.as_deref(),
+            Some("1.2.0-1"),
+            "mobile.latestVersion lấy từ manifest"
+        );
+        assert_eq!(st2.mobile.apk_url, st2.apk_url);
         // Verify JSON camelCase contract
         let v = serde_json::to_value(&st2).unwrap();
         for key in [
@@ -820,6 +855,7 @@ mod tests {
             "blockedReason",
             "apkUrl",
             "installCommand",
+            "mobile",
             "config",
         ] {
             assert!(v.get(key).is_some(), "thiếu trường JSON: {key}");

@@ -25,6 +25,16 @@ fn default_attachment_prompt(images: &[PreparedImage], files: &[PreparedFile]) -
 /// chạy không sandbox (`send_cascade_config`). Đặt `false` để quay về `agy acp --dangerously-skip-permissions`.
 const AGY_CHAT_VIA_HUB: bool = true;
 
+/// Tài khoản agy do client chọn khi bắt đầu conversation (`agyAccountId` trong `chat:send`/`/api/chat/send`).
+/// Rỗng hoặc thiếu = không yêu cầu gì (conversation cũ giữ tài khoản đã gắn, conversation mới dùng Main).
+fn requested_agy_account(req: &ChatSendRequest) -> Option<String> {
+    req.agy_account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
 /// Lỗi khi thiếu công cụ (agy, claude): trả về ngay, client hiển thị và hướng dẫn chọn đường dẫn
 fn tool_missing_response(req: &ChatSendRequest, error: String) -> ChatSendResponse {
     ChatSendResponse {
@@ -508,6 +518,8 @@ async fn launch_turn(
     attempt: u32,
     delegated_root: Option<String>,
 ) -> ChatSendResponse {
+    // Model của điều phối có dạng `agy:<model>@<tài khoản>`: tách tài khoản ra khỏi tên model
+    super::provider::normalize_account_model(&mut req);
     // Project ở máy khác: mount về đây và chạy agent trên điểm mount. Làm trước khi chụp snapshot
     // để lượt tự gửi lại (retry) dùng luôn điểm mount, không mount lại theo đường dẫn của máy gửi.
     // Project gốc của máy gửi (trước khi đổi thành điểm mount): dùng để nhóm conversation đúng project
@@ -622,6 +634,26 @@ async fn launch_turn(
         Some(clean_conv_id.as_str())
     } else {
         None
+    };
+
+    // Tài khoản agy của lượt: conversation cũ dùng tài khoản đã gắn (không đổi được giữa chừng), conversation
+    // mới có thể chọn tài khoản sandbox lúc bắt đầu (`agyAccountId`). Main = không gắn gì, hành vi như cũ.
+    let agy_account = if provider == Provider::Agy {
+        let linked = if is_resume {
+            crate::infra::store::get_conversation_agy_account(&clean_conv_id)
+        } else {
+            None
+        };
+        match resolve_turn_account(
+            linked.as_deref(),
+            requested_agy_account(&req).as_deref(),
+            is_resume,
+        ) {
+            Ok(account) => account,
+            Err(e) => return tool_missing_response(&req, e),
+        }
+    } else {
+        crate::agy_account::AccountKey::Main
     };
 
     // Nếu conversation vừa chạy trên máy phụ rồi chuyển lại về máy chính: chèn phần ngữ cảnh mới.
@@ -1009,7 +1041,12 @@ async fn launch_turn(
     // Đang tắt: mọi lượt agy đi qua ACP (`agy acp --dangerously-skip-permissions`).
     let agent_is_default = matches!(req.agent_name.trim(), "" | "Coordinator" | "default");
     if AGY_CHAT_VIA_HUB && provider == Provider::Agy && agent_is_default {
-        if let Some(client) = crate::agy_account::chat_hub_client() {
+        // Hub của đúng tài khoản. Tài khoản sandbox chưa đăng nhập hoặc hub không chạy: báo lỗi, không rơi về Main
+        let hub_client = match chat_hub_client_of(&agy_account) {
+            Ok(client) => client,
+            Err(e) => return tool_missing_response(&req, e),
+        };
+        if let Some(client) = hub_client {
             let request = agy_cascade::Request {
                 conversation_id: clean_conv_id.clone(),
                 project_uri: format!("file://{effective_cwd}"),
@@ -1019,6 +1056,7 @@ async fn launch_turn(
             match agy_cascade::start(client.clone(), request).await {
                 Ok(started) => {
                     let cid = started.cascade_id.clone();
+                    link_conversation_account(&agy_account, &cid);
                     let ctx = TurnCtx {
                         state: state.clone(),
                         pid: 0,
@@ -1035,7 +1073,7 @@ async fn launch_turn(
                     };
                     ctx.register(&cid);
                     ctx.emit(&cid, String::new(), "starting", String::new());
-                    crate::agy_account::request_refresh();
+                    crate::agy_account::request_refresh_for(&agy_account);
                     spawn_agy_sync(cid.clone(), 2200);
                     if !peer_commits.is_empty() {
                         crate::bridge::commit_peer_delta(&cid, &peer_commits);
@@ -1079,21 +1117,34 @@ async fn launch_turn(
     }
 
     // systemd-run (nếu dò được bằng which): chạy agent trong scope riêng, tách khỏi tiến trình server
-    let mut cmd = match crate::infra::tools::resolve("systemd-run") {
-        Some(systemd_run) => {
-            let mut c = Command::new(systemd_run);
-            c.arg("--user")
-                .arg("--scope")
-                .arg("--quiet")
-                .arg(&bin)
-                .args(&args);
-            c
+    // Lượt agy của tài khoản sandbox: bọc bwrap (HOME riêng, project bind rw cùng đường dẫn), không qua systemd-run
+    let sandbox_cmd = match (&agy_account, provider) {
+        (crate::agy_account::AccountKey::Sandbox(id), Provider::Agy) => {
+            match acp::sandbox_acp_command(id, &bin, &args, &effective_cwd) {
+                Ok(c) => Some(c),
+                Err(e) => return tool_missing_response(&req, e),
+            }
         }
-        None => {
-            let mut c = Command::new(&bin);
-            c.args(&args);
-            c
-        }
+        _ => None,
+    };
+    let mut cmd = match sandbox_cmd {
+        Some(c) => c,
+        None => match crate::infra::tools::resolve("systemd-run") {
+            Some(systemd_run) => {
+                let mut c = Command::new(systemd_run);
+                c.arg("--user")
+                    .arg("--scope")
+                    .arg("--quiet")
+                    .arg(&bin)
+                    .args(&args);
+                c
+            }
+            None => {
+                let mut c = Command::new(&bin);
+                c.args(&args);
+                c
+            }
+        },
     };
 
     if provider == Provider::ClaudeCli {
@@ -1157,7 +1208,8 @@ async fn launch_turn(
 
     // Quota agy lấy khi bắt đầu lượt (không chờ): watcher lấy từ API/hub rồi đẩy `quotas:update`
     if provider == Provider::Agy {
-        crate::agy_account::request_refresh();
+        // Làm mới quota của đúng tài khoản chạy lượt (Main hoặc sandbox)
+        crate::agy_account::request_refresh_for(&agy_account);
     }
     // Claude và Codex: ghi quota của đúng provider vừa được gửi tới (chạy nền, không chặn lượt)
     crate::scanner::quota_refresh::request(&state, provider);
@@ -1280,8 +1332,25 @@ async fn launch_turn(
         finish_turn(&ctx, st, is_ok, stderr_msg, provider);
     });
 
-    let resolved_id = match timeout(Duration::from_secs(4), rx).await {
-        Ok(Ok(cid)) => cid,
+    // Conversation mới của tài khoản sandbox: gắn tài khoản ngay khi có id (chờ thêm nếu init chậm hơn 4 giây)
+    let needs_link = !is_resume && !agy_account.is_main();
+    let mut rx = rx;
+    let resolved_id = match timeout(Duration::from_secs(4), &mut rx).await {
+        Ok(Ok(cid)) => {
+            if needs_link {
+                link_conversation_account(&agy_account, &cid);
+            }
+            cid
+        }
+        Err(_) if needs_link => {
+            let late_account = agy_account.clone();
+            tokio::spawn(async move {
+                if let Ok(cid) = rx.await {
+                    link_conversation_account(&late_account, &cid);
+                }
+            });
+            clean_conv_id
+        }
         _ => clean_conv_id,
     };
     if let Some(c) = pm_commit {
@@ -1436,6 +1505,30 @@ mod send_dedup_tests {
         assert_ne!(
             only_image("AAAA"),
             send_fingerprint("c", "", "m", "", false, &[]).0
+        );
+    }
+}
+
+#[cfg(test)]
+mod requested_account_tests {
+    use super::*;
+
+    fn req(account: Option<&str>) -> ChatSendRequest {
+        serde_json::from_value(serde_json::json!({ "agyAccountId": account })).unwrap()
+    }
+
+    #[test]
+    fn missing_or_blank_means_no_request() {
+        assert_eq!(requested_agy_account(&req(None)), None);
+        assert_eq!(requested_agy_account(&req(Some(""))), None);
+        assert_eq!(requested_agy_account(&req(Some("  "))), None);
+    }
+
+    #[test]
+    fn id_is_trimmed_and_returned() {
+        assert_eq!(
+            requested_agy_account(&req(Some(" work-1 "))).as_deref(),
+            Some("work-1")
         );
     }
 }

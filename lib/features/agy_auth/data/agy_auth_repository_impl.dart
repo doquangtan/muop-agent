@@ -3,18 +3,30 @@ import 'dart:async';
 import 'package:muop_agent/core/network/socket_gateway.dart';
 import 'package:muop_agent/features/agy_auth/domain/agy_auth_entities.dart';
 import 'package:muop_agent/features/agy_auth/domain/agy_auth_repository.dart';
+import 'package:muop_agent/features/agy_auth/domain/agy_sandbox_entities.dart';
 
 class AgyAuthRepositoryImpl implements AgyAuthRepository {
   AgyAuthRepositoryImpl(this._gateway);
 
-  final SocketGateway _gateway;
+  final SocketTransport _gateway;
 
   /// Lệnh start chỉ mở terminal SSH (có thể mất vài giây); các lệnh khác trả về gần như ngay
   static const _commandTimeout = Duration(seconds: 150);
 
+  /// Event `agy:auth:update` của tài khoản sandbox (có `accountId` khác rỗng) không được ghi đè trạng thái agy chính.
   @override
-  Stream<AgyAuthState> get updates =>
-      _gateway.on('agy:auth:update').map(_parse);
+  Stream<AgyAuthState> get updates => _gateway
+      .on('agy:auth:update')
+      .where(_isMainAccountEvent)
+      .map(_parse);
+
+  /// Dùng cùng quy ước với [AgySandboxAuthUpdate.tryFromJson]: có `accountId` không rỗng thì là tài khoản sandbox.
+  static bool _isMainAccountEvent(dynamic raw) {
+    final value = raw is List ? raw.first : raw;
+    if (value is! Map) return true;
+    return AgySandboxAuthUpdate.tryFromJson(Map<String, dynamic>.from(value)) ==
+        null;
+  }
 
   @override
   /// Trạng thái trả về ngay; timeout ngắn để thẻ không quay mãi khi socket chưa sẵn sàng

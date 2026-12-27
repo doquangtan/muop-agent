@@ -989,6 +989,10 @@ fn check_plan_completion_with_knobs(
     events: &mut Vec<PlanEvent>,
     timing: &knobs::PmKnobs,
 ) {
+    if plan.status == "needs_fix" {
+        expire_needs_fix(plan, settings, now, events, timing);
+        return;
+    }
     if plan
         .tasks
         .iter()
@@ -1062,6 +1066,34 @@ fn check_plan_completion_with_knobs(
     ));
 }
 
+/// `needs_fix` chỉ thoát khi điều phối viên thêm/tiếp tục task. Nếu họ kết thúc lượt mà không làm gì
+/// (ví dụ báo `fail` không kèm task lỗi) thì kế hoạch kẹt mãi và khóa khung chat, nên cũng có hạn
+/// quyết định: kế hoạch cũ chưa có hạn thì đặt hạn ngay, quá hạn thì đóng `unresolved`.
+fn expire_needs_fix(
+    plan: &mut PmPlanDto,
+    settings: &DelegationSettings,
+    now: DateTime<Utc>,
+    events: &mut Vec<PlanEvent>,
+    timing: &knobs::PmKnobs,
+) {
+    match plan.decision_deadline_at {
+        Some(deadline) if deadline <= now => {
+            let failed = failed_tasks(plan);
+            let reason = "Đã hết thời gian chờ điều phối viên sửa lỗi sau kiểm chứng.";
+            cancel_waiting_tasks(plan, events, reason, |task| task.status == "blocked");
+            close_plan(plan, events, "unresolved", reason, failed);
+        }
+        Some(_) => {}
+        None => {
+            plan.decision_deadline_at = Some(
+                now + chrono::Duration::seconds(
+                    timing.decision_timeout_secs(settings.decision_timeout_mins),
+                ),
+            );
+        }
+    }
+}
+
 fn schedule_decision(state: Option<&AppState>, plan: &PmPlanDto, deadline: DateTime<Utc>) {
     let state = state.cloned();
     let plan_id = plan.plan_id.clone();
@@ -1072,7 +1104,9 @@ fn schedule_decision(state: Option<&AppState>, plan: &PmPlanDto, deadline: DateT
         let Ok(mut plan) = load_plan(&plan_id) else {
             return;
         };
-        if plan.status != "executing" || plan.decision_deadline_at != Some(deadline) {
+        if !matches!(plan.status.as_str(), "executing" | "needs_fix")
+            || plan.decision_deadline_at != Some(deadline)
+        {
             return;
         }
         let now = Utc::now();
@@ -1604,6 +1638,12 @@ fn apply_verification(
         }
         "fail" => {
             plan.status = "needs_fix".to_string();
+            plan.decision_deadline_at = Some(
+                Utc::now()
+                    + chrono::Duration::seconds(
+                        knobs::get().decision_timeout_secs(settings.decision_timeout_mins),
+                    ),
+            );
             for idx in indexes {
                 let task = &mut plan.tasks[idx];
                 task.status = "failed".to_string();
@@ -1638,6 +1678,9 @@ pub fn report_verification(
         failed_tasks,
     )?;
     save_plan(Some(state), &mut plan, events)?;
+    if let Some(deadline) = plan.decision_deadline_at {
+        schedule_decision(Some(state), &plan, deadline);
+    }
     Ok(plan)
 }
 
@@ -1660,14 +1703,20 @@ pub fn cancel_plan(state: &AppState, plan_id: &str, reason: &str) -> PlanResult<
             .tasks
             .iter()
             .filter(|task| task.status == "cancelled" && !task.child_conversation_id.is_empty())
-            .map(|task| task.child_conversation_id.clone())
+            .map(|task| (task.task_id.clone(), task.child_conversation_id.clone()))
             .collect();
         close_plan(&mut plan, &mut events, "cancelled", reason, failed);
         save_plan(Some(state), &mut plan, events)?;
         (plan, children)
     };
-    for child in children {
-        let _ = chat::stop_chat_turn(state, &child);
+    // Ngắt từng worker đang chạy: dừng lượt chat VÀ đánh dấu dòng `delegated_tasks` là đã hủy
+    for (task_id, child) in children {
+        if task_id.is_empty()
+            || super::cancel_task(state, crate::models::DelegationCancelRequest { task_id })
+                .is_err()
+        {
+            let _ = chat::stop_chat_turn(state, &child);
+        }
     }
     Ok(plan)
 }
@@ -1676,6 +1725,16 @@ pub fn reconcile_on_startup() {
     let _guard = lock_plans();
     let settings = get_settings();
     for mut plan in store::active_pm_plans() {
+        if plan.status == "needs_fix" {
+            let mut events = Vec::new();
+            check_plan_completion(&mut plan, &settings, Utc::now(), &mut events);
+            if save_plan(None, &mut plan, events).is_ok() {
+                if let Some(deadline) = plan.decision_deadline_at {
+                    schedule_decision(None, &plan, deadline);
+                }
+            }
+            continue;
+        }
         if !matches!(plan.status.as_str(), "executing" | "approved") {
             continue;
         }
@@ -1973,6 +2032,42 @@ mod tests {
                 assert_eq!(events.last().unwrap().0, "verify_requested");
             }
         }
+    }
+
+    #[test]
+    fn needs_fix_without_action_gets_deadline_then_closes_unresolved() {
+        let mut a = mk_task("a", &[]);
+        a.status = "skipped".to_string();
+        let mut plan = mk_plan(vec![a]);
+        plan.status = "verifying".to_string();
+        let settings = get_settings();
+        // PM báo fail nhưng không nêu task lỗi nào: vẫn phải có hạn, không kẹt vĩnh viễn
+        apply_verification(&mut plan, &settings, "fail", "Không chạy được", &[]).unwrap();
+        assert_eq!(plan.status, "needs_fix");
+        let deadline = plan.decision_deadline_at.expect("needs_fix có hạn");
+
+        let mut events = Vec::new();
+        check_plan_completion(
+            &mut plan,
+            &settings,
+            deadline - chrono::Duration::seconds(1),
+            &mut events,
+        );
+        assert_eq!(plan.status, "needs_fix");
+        assert!(events.is_empty());
+
+        check_plan_completion(&mut plan, &settings, deadline, &mut events);
+        assert_eq!(plan.status, "unresolved");
+        assert_eq!(events[0].0, "plan_closed");
+
+        // Kế hoạch cũ đã kẹt (chưa có hạn) được đặt hạn khi đối soát
+        let mut stuck = mk_plan(vec![]);
+        stuck.status = "needs_fix".to_string();
+        stuck.decision_deadline_at = None;
+        let mut events = Vec::new();
+        check_plan_completion(&mut stuck, &settings, Utc::now(), &mut events);
+        assert_eq!(stuck.status, "needs_fix");
+        assert!(stuck.decision_deadline_at.is_some());
     }
 
     #[test]

@@ -183,6 +183,7 @@ pub async fn handle_claude_respond(
             remote_project: None,
             client_message_id: None,
             pm_mode: false,
+            agy_account_id: None,
         },
     )
     .await;

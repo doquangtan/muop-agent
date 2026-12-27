@@ -7,6 +7,7 @@ import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/chat/domain/model_groups.dart';
 import 'package:muop_agent/features/delegation/data/delegation_repository.dart';
+import 'package:muop_agent/features/delegation/domain/account_model.dart';
 import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
 import 'package:muop_agent/features/delegation/presentation/delegation_model_picker.dart';
 
@@ -125,6 +126,7 @@ class _CoordinatorSwitchSheetState extends State<CoordinatorSwitchSheet> {
 
   List<String> _levels = kFallbackEffortLevels;
   Map<String, String> _labels = const {};
+  Map<String, String> _accountLabels = const {};
   Map<_CoordinatorCli, List<ModelGroup>> _groupsByCli = const {};
   _CoordinatorCli? _selectedCli;
   String? _selectedGroupId;
@@ -171,15 +173,19 @@ class _CoordinatorSwitchSheetState extends State<CoordinatorSwitchSheet> {
         .toList();
     final groupsByCli = {
       for (final cli in _CoordinatorCli.values)
-        cli: groupModels(
+        cli: groupModelsWithAccounts(
           usableModels.where((m) => m.startsWith(cli.prefix)),
           meta.labels,
           effortLevels: levels,
+          accountLabels: meta.accountLabels,
         ),
     };
     final currentParsed = widget.currentModel.trim().isEmpty
         ? null
-        : parseModelId(widget.currentModel.trim(), levels: levels);
+        : parseModelId(
+            splitAccountModel(widget.currentModel).base,
+            levels: levels,
+          );
     final initialEffort = currentParsed?.effort;
 
     _CoordinatorCli? initialCli;
@@ -224,6 +230,7 @@ class _CoordinatorSwitchSheetState extends State<CoordinatorSwitchSheet> {
       _metaError = hasAny ? '' : 'Chưa có model điều phối khả dụng. Hãy đăng nhập Claude, Agy hoặc Codex rồi thử lại.';
       _levels = levels;
       _labels = meta.labels;
+      _accountLabels = meta.accountLabels;
       _groupsByCli = groupsByCli;
       _preferredEffort = initialEffort;
       _selectedCli = initialCli;
@@ -366,15 +373,19 @@ class _CoordinatorSwitchSheetState extends State<CoordinatorSwitchSheet> {
   String _currentModelLabel() {
     final raw = widget.currentModel.trim();
     if (raw.isEmpty) return 'Chưa xác định';
+    final split = splitAccountModel(raw);
     final display = formatModelDisplay(
-      raw,
+      split.base,
       labels: _labels,
       effortLevels: _levels,
     );
     final cli = _CoordinatorCli.fromModelId(raw);
     if (display.isEmpty) return raw;
     if (cli == null) return display;
-    return '${cli.shortLabel} · $display';
+    final tag = split.account == null
+        ? ''
+        : ' · ${accountDisplayLabel(split.account!, _accountLabels)}';
+    return '${cli.shortLabel} · $display$tag';
   }
 
   @override
@@ -529,7 +540,12 @@ class _CoordinatorSwitchSheetState extends State<CoordinatorSwitchSheet> {
     final selectedId = _selectedOptionId;
     final selectedDisplay = selectedId == null
         ? null
-        : modelDisplayOf(selectedId, labels: _labels, effortLevels: _levels);
+        : modelDisplayOf(
+            selectedId,
+            labels: _labels,
+            effortLevels: _levels,
+            accountLabels: _accountLabels,
+          );
 
     return [
       // Bước 1: Chọn CLI [Claude, Agy, Codex]
