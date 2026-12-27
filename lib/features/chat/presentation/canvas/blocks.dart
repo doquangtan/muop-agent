@@ -1047,7 +1047,7 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
           () {
             final actionToken = _conversationActionToken;
             return _lockInteractiveArea(
-              locked: _isComposerLocked,
+              locked: _isAnswerLocked,
               child: _AskQuestionCard(
                 key: ValueKey(
                   'ask_${turn.turnIndex}_${turn.pendingAskQuestions.map((q) => q.question).join('|')}',
@@ -1062,7 +1062,7 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
                       turnRunning: _isConversationTurnRunning,
                     ).any((m) => m.status != OutgoingStatus.failed),
                 onSubmit: (text) {
-                  if (_isComposerLocked ||
+                  if (_isAnswerLocked ||
                       actionToken != _conversationActionToken) {
                     return;
                   }

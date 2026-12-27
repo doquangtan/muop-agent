@@ -232,6 +232,13 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
 
   bool get _isComposerLocked => _composerLock() != null;
 
+  /// Khóa áp cho thẻ câu hỏi của AI: như [_isComposerLocked] nhưng KHÔNG tính khóa của kế hoạch PM
+  /// (`pmLocked`), vì máy chủ miễn tin `Trả lời câu hỏi:` khi có câu hỏi chờ.
+  bool get _isAnswerLocked {
+    final lock = _composerLock();
+    return lock != null && lock.kind != _ChatLockKind.pmLocked;
+  }
+
   /// Chỉ ép hiện lại chat box đang ẩn theo cuộn với các khóa cần người dùng nhìn/xử lý
   /// (mất kết nối, lỗi đồng bộ, đếm ngược retry/hẹn giờ, hoặc tải trang đầu).
   /// Khi đang nạp thêm trang lịch sử cũ (dù từ `_isLoadingMoreTurns` hay `ConversationSyncController`),
@@ -1226,9 +1233,6 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
             connectEvents: widget.connectEvents,
           ),
         ),
-      // Tài khoản agy (sandbox): chỉ hiện với model agy:*, khóa sau lượt đầu
-      if (isAgyChatModel(widget.selectedModel))
-        _buildAgyAccountPicker(isTurnRunning),
       if (widget.session != null && widget.session!.id.isNotEmpty)
         _lockInteractiveArea(
           locked: composerLocked || isTurnRunning,
@@ -1242,31 +1246,6 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
           ),
         ),
     ];
-  }
-
-  /// Picker tài khoản agy trong hàng điều khiển. Hội thoại đã mở có bước nào thì khóa (hasTurns);
-  /// lý do khóa hiện ở tooltip nên không dùng banner trong hàng nằm ngang.
-  Widget _buildAgyAccountPicker(bool isTurnRunning) {
-    final session = widget.session;
-    final openId = widget.isNewConversationMode ? '' : (session?.id ?? '');
-    final hasTurns = openId.isNotEmpty && session!.steps.isNotEmpty;
-    return ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: 240),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 2),
-        child: AgyAccountPicker(
-          serverAddress: widget.serverBaseUrl,
-          conversationId: openId.isEmpty ? null : openId,
-          selectedAccountId: openId.isEmpty ? widget.agyAccountId : null,
-          onChanged: widget.onAgyAccountChanged,
-          hasTurns: hasTurns,
-          turnRunning: isTurnRunning,
-          showLockedReasonBanner: false,
-          repository: widget.agySandboxRepository,
-          accountStore: widget.agyAccountStore,
-        ),
-      ),
-    );
   }
 
   /// [3] KHUNG NHẬP CHAT GỌN KIỂU TELEGRAM LIQUID GLASS — Toàn bộ icon nằm trong TextField.

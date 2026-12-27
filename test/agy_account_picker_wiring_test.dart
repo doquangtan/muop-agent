@@ -92,7 +92,6 @@ class _FakeSandboxRepo implements AgySandboxRepository {
 }
 
 class _FakeAccountStore implements ConversationAgyAccountStore {
-  _FakeAccountStore({this.current});
   String? current;
 
   @override
@@ -108,24 +107,6 @@ class _FakeAccountStore implements ConversationAgyAccountStore {
     String? accountId,
   ) async => AgySandboxResult.success(current = accountId);
 }
-
-ConversationSession _session({List<AgentStep> steps = const []}) =>
-    ConversationSession(
-      id: 'cid-1',
-      title: 'Agy',
-      createdAt: DateTime(2026, 12, 26, 8),
-      updatedAt: DateTime(2026, 12, 26, 9),
-      status: AgentStatus.completed,
-      currentPhase: AgentWorkflowPhase.completed,
-      steps: steps,
-      subagentLanes: const [],
-      filesTouched: const [],
-      commandsRun: const [],
-      totalInputTokens: 0,
-      totalOutputTokens: 0,
-      totalCacheTokens: 0,
-      source: 'agy',
-    );
 
 Future<void> _pump(
   WidgetTester tester, {
@@ -183,29 +164,13 @@ Future<void> _pump(
 
 void main() {
   group('picker trong composer', () {
-    testWidgets('hiện với model agy: ở chat mới và chọn được sandbox', (
+    testWidgets('không còn picker trong composer, kể cả với model agy:', (
       tester,
     ) async {
-      String? picked;
-      var calls = 0;
-      await _pump(
-        tester,
-        model: 'agy:gemini-3',
-        newConversation: true,
-        onAgyAccountChanged: (id) {
-          picked = id;
-          calls++;
-        },
-      );
-      expect(find.byKey(const Key('agy-account-picker')), findsOneWidget);
-      expect(find.byKey(const Key('agy-account-selector')), findsOneWidget);
-
-      await tester.tap(find.byKey(const Key('agy-account-selector')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('agy-account-option-sb-work')));
-      await tester.pumpAndSettle();
-      expect(picked, 'sb-work');
-      expect(calls, 1);
+      // Chọn tài khoản agy đã chuyển sang menu chọn CLI (`Agy · <tên>`), không đặt trong khung chat nữa
+      await _pump(tester, model: 'agy:gemini-3', newConversation: true);
+      expect(find.byKey(const Key('agy-account-picker')), findsNothing);
+      expect(find.byKey(const Key('agy-account-selector')), findsNothing);
     });
 
     testWidgets('ẩn hẳn với model claude-cli:', (tester) async {
@@ -222,53 +187,6 @@ void main() {
       expect(find.byKey(const Key('agy-account-picker')), findsNothing);
       await _pump(tester, model: 'peer:agy:gemini', newConversation: true);
       expect(find.byKey(const Key('agy-account-picker')), findsNothing);
-    });
-
-    testWidgets('khóa khi hội thoại đã có lượt, hiện nhãn tài khoản', (
-      tester,
-    ) async {
-      await _pump(
-        tester,
-        model: 'agy:gemini-3',
-        newConversation: false,
-        session: _session(
-          steps: [
-            AgentStep(
-              stepIndex: 0,
-              source: 'USER',
-              type: 'USER_INPUT',
-              status: 'DONE',
-              createdAt: DateTime(2026, 12, 26, 8),
-              content: 'xin chào',
-              thinking: '',
-              toolCalls: const [],
-              inputTokens: 0,
-              outputTokens: 0,
-              cacheReadTokens: 0,
-              agentName: 'Coordinator',
-              phase: AgentWorkflowPhase.completed,
-              vietnameseTitle: '',
-              vietnameseDetail: '',
-            ),
-          ],
-        ),
-        store: _FakeAccountStore(current: 'sb-work'),
-      );
-      await tester.pump(const Duration(seconds: 1));
-      expect(find.byKey(const Key('agy-account-locked')), findsOneWidget);
-      expect(find.byKey(const Key('agy-account-selector')), findsNothing);
-      expect(find.text('Tài khoản agy: Công việc'), findsOneWidget);
-    });
-
-    testWidgets('hội thoại chưa có bước nào vẫn chọn được', (tester) async {
-      await _pump(
-        tester,
-        model: 'agy:gemini-3',
-        newConversation: false,
-        session: _session(),
-      );
-      expect(find.byKey(const Key('agy-account-selector')), findsOneWidget);
-      expect(find.byKey(const Key('agy-account-locked')), findsNothing);
     });
   });
 
