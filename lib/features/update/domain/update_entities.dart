@@ -150,6 +150,35 @@ class UpdateConfigResult {
       UpdateConfigResult(ok: false, error: error);
 }
 
+/// Bản phát hành mới nhất cho app di động (`mobile` trong `UpdateStatus`).
+/// Độc lập với pha cập nhật của nhóm server + UI: lấy từ manifest, không phụ thuộc phiên bản máy chủ.
+class MobileRelease {
+  const MobileRelease({
+    this.latestVersion,
+    this.publishedAt,
+    this.notes = '',
+    this.apkUrl,
+  });
+
+  final String? latestVersion;
+  final String? publishedAt;
+  final String notes;
+  final String? apkUrl;
+
+  /// Server đã kiểm tra manifest và có số phiên bản để so sánh.
+  bool get hasVersion => latestVersion != null && latestVersion!.isNotEmpty;
+
+  factory MobileRelease.fromJson(Object? raw) {
+    if (raw is! Map) return const MobileRelease();
+    return MobileRelease(
+      latestVersion: _nullableString(raw['latestVersion']),
+      publishedAt: _nullableString(raw['publishedAt']),
+      notes: _cleanString(raw['notes']),
+      apkUrl: _nullableString(raw['apkUrl']),
+    );
+  }
+}
+
 /// Trạng thái tổng thể của tính năng cập nhật (`GET /api/update/status` và socket `update:status`).
 class UpdateStatus {
   const UpdateStatus({
@@ -168,6 +197,7 @@ class UpdateStatus {
     this.blockedReason,
     this.apkUrl,
     this.installCommand,
+    this.mobile = const MobileRelease(),
     this.config = const UpdateConfig(),
   });
 
@@ -186,6 +216,9 @@ class UpdateStatus {
   final String? blockedReason;
   final String? apkUrl;
   final String? installCommand;
+
+  /// Bản phát hành cho app di động, tách khỏi `state`/`latestVersion` của nhóm server + UI.
+  final MobileRelease mobile;
   final UpdateConfig config;
 
   /// `state == idle` và `latestVersion == currentVersion` (hoặc không mới hơn) nghĩa là đã mới nhất.
@@ -237,6 +270,7 @@ class UpdateStatus {
       blockedReason: _nullableString(json['blockedReason']),
       apkUrl: _nullableString(json['apkUrl']),
       installCommand: _nullableString(json['installCommand']),
+      mobile: MobileRelease.fromJson(json['mobile']),
       config: UpdateConfig.fromJson(json['config']),
     );
   }
@@ -260,6 +294,7 @@ class UpdateStatus {
     Object? blockedReason = _sentinel,
     Object? apkUrl = _sentinel,
     Object? installCommand = _sentinel,
+    MobileRelease? mobile,
     UpdateConfig? config,
   }) {
     return UpdateStatus(
@@ -290,6 +325,7 @@ class UpdateStatus {
       installCommand: identical(installCommand, _sentinel)
           ? this.installCommand
           : installCommand as String?,
+      mobile: mobile ?? this.mobile,
       config: config ?? this.config,
     );
   }
@@ -317,8 +353,7 @@ class UpdateApplyResult {
 
   /// Bị chặn cài (HTTP 409 hoặc server trả `blockedReason`).
   bool get isBlocked =>
-      httpStatus == 409 ||
-      (blockedReason != null && blockedReason!.isNotEmpty);
+      httpStatus == 409 || (blockedReason != null && blockedReason!.isNotEmpty);
 
   factory UpdateApplyResult.fromJson(
     Map<String, dynamic> json, {
@@ -425,6 +460,17 @@ int compareVersions(String a, String b) {
     return pa.build!.compareTo(pb.build!);
   }
   return 0;
+}
+
+/// `true` khi bản phát hành di động mới hơn app đang chạy ([appVersion] nên có dạng `1.1.26-26`).
+bool isMobileUpdateAvailable(String? appVersion, MobileRelease release) {
+  final app = appVersion?.trim() ?? '';
+  final latest = release.latestVersion?.trim() ?? '';
+  if (app.isEmpty || latest.isEmpty) return false;
+  if (_parseVersionParts(app) == null || _parseVersionParts(latest) == null) {
+    return false;
+  }
+  return compareVersions(latest, app) > 0;
 }
 
 /// Trả về `true` nếu phiên bản app trên máy khách cũ hơn phiên bản `currentVersion` của máy chủ.

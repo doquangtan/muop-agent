@@ -237,7 +237,6 @@ Future<void> _pumpSection(
   WidgetTester tester,
   _FakeUpdateRepository repo, {
   Future<String?> Function()? appVersionLoader,
-  Future<bool> Function(Uri uri)? urlLauncher,
   TargetPlatform? platformOverride,
   bool? isWebOverride,
   Size surfaceSize = const Size(600, 900),
@@ -269,7 +268,6 @@ Future<void> _pumpSection(
                 serverAddress: _serverAddr,
                 repository: repo,
                 appVersionLoader: appVersionLoader ?? () async => '1.1.22',
-                urlLauncher: urlLauncher,
                 platformOverride: platformOverride ?? TargetPlatform.linux,
                 isWebOverride: isWebOverride ?? false,
               ),
@@ -284,107 +282,108 @@ Future<void> _pumpSection(
 }
 
 void main() {
-  testWidgets('hiển thị đầy đủ mọi trạng thái và không dùng CircularProgressIndicator', (
-    tester,
-  ) async {
-    final repo = _FakeUpdateRepository(
-      initialStatus: _makeStatus(
-        state: UpdatePhase.idle,
-        currentVersion: '1.1.22',
-        latestVersion: '1.1.22',
-      ),
-    );
-    addTearDown(repo.dispose);
-
-    await _pumpSection(tester, repo, disableAnimations: true);
-    expect(find.text('Phiên bản hiện tại: 1.1.22'), findsOneWidget);
-    expect(find.text('Đã là bản mới nhất'), findsOneWidget);
-    expect(find.byType(CircularProgressIndicator), findsNothing);
-
-    // checking
-    repo.setStatus(_makeStatus(state: UpdatePhase.checking));
-    await tester.pump();
-    expect(find.text('Đang kiểm tra cập nhật…'), findsOneWidget);
-    expect(find.byType(ThrottledLinearProgress), findsOneWidget);
-    expect(find.byType(CircularProgressIndicator), findsNothing);
-
-    // available
-    repo.setStatus(
-      _makeStatus(
-        state: UpdatePhase.available,
-        latestVersion: '1.2.0',
-        notes: 'Cập nhật bảo mật mới',
-        publishedAt: '2026-12-25T10:00:00Z',
-        mandatory: true,
-      ),
-    );
-    await tester.pump();
-    expect(find.text('Có bản 1.2.0'), findsOneWidget);
-    expect(find.text('Bắt buộc'), findsOneWidget);
-    expect(find.text('25/12/2026'), findsOneWidget);
-    expect(find.text('Cập nhật bảo mật mới'), findsOneWidget);
-    expect(find.text('Tải về'), findsOneWidget);
-
-    // downloading có phần trăm
-    repo.setStatus(
-      _makeStatus(
-        state: UpdatePhase.downloading,
-        latestVersion: '1.2.0',
-        progress: const UpdateProgress(
-          downloadedBytes: 400000,
-          totalBytes: 1000000,
+  testWidgets(
+    'hiển thị đầy đủ mọi trạng thái và không dùng CircularProgressIndicator',
+    (tester) async {
+      final repo = _FakeUpdateRepository(
+        initialStatus: _makeStatus(
+          state: UpdatePhase.idle,
+          currentVersion: '1.1.22',
+          latestVersion: '1.1.22',
         ),
-      ),
-    );
-    await tester.pump();
-    expect(find.text('Đang tải 40%'), findsOneWidget);
-    expect(find.text('Hủy'), findsOneWidget);
-    expect(find.byType(CircularProgressIndicator), findsNothing);
+      );
+      addTearDown(repo.dispose);
 
-    // downloading chưa rõ tổng dung lượng -> dùng ThrottledLinearProgress
-    repo.setStatus(
-      _makeStatus(
-        state: UpdatePhase.downloading,
-        latestVersion: '1.2.0',
-        progress: const UpdateProgress(downloadedBytes: 1200, totalBytes: 0),
-      ),
-    );
-    await tester.pump();
-    expect(find.text('Đang tải…'), findsOneWidget);
-    expect(find.byType(ThrottledLinearProgress), findsOneWidget);
+      await _pumpSection(tester, repo, disableAnimations: true);
+      expect(find.text('Phiên bản hiện tại: 1.1.22'), findsOneWidget);
+      expect(find.text('Đã là bản mới nhất'), findsOneWidget);
+      expect(find.byType(CircularProgressIndicator), findsNothing);
 
-    // ready
-    repo.setStatus(
-      _makeStatus(state: UpdatePhase.ready, latestVersion: '1.2.0'),
-    );
-    await tester.pump();
-    expect(find.text('Đã tải, sẵn sàng cài (1.2.0)'), findsOneWidget);
-    expect(find.text('Cài đặt'), findsOneWidget);
+      // checking
+      repo.setStatus(_makeStatus(state: UpdatePhase.checking));
+      await tester.pump();
+      expect(find.text('Đang kiểm tra cập nhật…'), findsOneWidget);
+      expect(find.byType(ThrottledLinearProgress), findsOneWidget);
+      expect(find.byType(CircularProgressIndicator), findsNothing);
 
-    // installing
-    repo.setStatus(
-      _makeStatus(state: UpdatePhase.installing, latestVersion: '1.2.0'),
-    );
-    await tester.pump();
-    expect(find.text('Đang cài…'), findsOneWidget);
-    expect(find.byType(ThrottledLinearProgress), findsOneWidget);
+      // available
+      repo.setStatus(
+        _makeStatus(
+          state: UpdatePhase.available,
+          latestVersion: '1.2.0',
+          notes: 'Cập nhật bảo mật mới',
+          publishedAt: '2026-12-25T10:00:00Z',
+          mandatory: true,
+        ),
+      );
+      await tester.pump();
+      expect(find.text('Có bản 1.2.0'), findsOneWidget);
+      expect(find.text('Bắt buộc'), findsOneWidget);
+      expect(find.text('25/12/2026'), findsOneWidget);
+      expect(find.text('Cập nhật bảo mật mới'), findsOneWidget);
+      expect(find.text('Tải về'), findsOneWidget);
 
-    // restarting
-    repo.setStatus(
-      _makeStatus(state: UpdatePhase.restarting, latestVersion: '1.2.0'),
-    );
-    await tester.pump();
-    expect(find.text('Đang khởi động lại, tự kết nối lại…'), findsOneWidget);
-    expect(find.byType(ThrottledLinearProgress), findsOneWidget);
+      // downloading có phần trăm
+      repo.setStatus(
+        _makeStatus(
+          state: UpdatePhase.downloading,
+          latestVersion: '1.2.0',
+          progress: const UpdateProgress(
+            downloadedBytes: 400000,
+            totalBytes: 1000000,
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('Đang tải 40%'), findsOneWidget);
+      expect(find.text('Hủy'), findsOneWidget);
+      expect(find.byType(CircularProgressIndicator), findsNothing);
 
-    // failed
-    repo.setStatus(
-      _makeStatus(state: UpdatePhase.failed, error: 'Sai chữ ký gói'),
-    );
-    await tester.pump();
-    expect(find.text('Cập nhật thất bại: Sai chữ ký gói'), findsOneWidget);
-    expect(find.text('Thử lại'), findsOneWidget);
-  });
+      // downloading chưa rõ tổng dung lượng -> dùng ThrottledLinearProgress
+      repo.setStatus(
+        _makeStatus(
+          state: UpdatePhase.downloading,
+          latestVersion: '1.2.0',
+          progress: const UpdateProgress(downloadedBytes: 1200, totalBytes: 0),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('Đang tải…'), findsOneWidget);
+      expect(find.byType(ThrottledLinearProgress), findsOneWidget);
+
+      // ready
+      repo.setStatus(
+        _makeStatus(state: UpdatePhase.ready, latestVersion: '1.2.0'),
+      );
+      await tester.pump();
+      expect(find.text('Đã tải, sẵn sàng cài (1.2.0)'), findsOneWidget);
+      expect(find.text('Cài đặt'), findsOneWidget);
+
+      // installing
+      repo.setStatus(
+        _makeStatus(state: UpdatePhase.installing, latestVersion: '1.2.0'),
+      );
+      await tester.pump();
+      expect(find.text('Đang cài…'), findsOneWidget);
+      expect(find.byType(ThrottledLinearProgress), findsOneWidget);
+
+      // restarting
+      repo.setStatus(
+        _makeStatus(state: UpdatePhase.restarting, latestVersion: '1.2.0'),
+      );
+      await tester.pump();
+      expect(find.text('Đang khởi động lại, tự kết nối lại…'), findsOneWidget);
+      expect(find.byType(ThrottledLinearProgress), findsOneWidget);
+
+      // failed
+      repo.setStatus(
+        _makeStatus(state: UpdatePhase.failed, error: 'Sai chữ ký gói'),
+      );
+      await tester.pump();
+      expect(find.text('Cập nhật thất bại: Sai chữ ký gói'), findsOneWidget);
+      expect(find.text('Thử lại'), findsOneWidget);
+    },
+  );
 
   testWidgets(
     'bấm Kiểm tra / Tải về hiện bận NGAY trước khi server trả lời, không đổi dữ liệu lạc quan và gọi fetchStatus đối soát',
@@ -445,7 +444,10 @@ void main() {
         _makeStatus(
           state: UpdatePhase.downloading,
           latestVersion: '1.2.0',
-          progress: const UpdateProgress(downloadedBytes: 250, totalBytes: 1000),
+          progress: const UpdateProgress(
+            downloadedBytes: 250,
+            totalBytes: 1000,
+          ),
         ),
       );
       await tester.pump();
@@ -456,142 +458,148 @@ void main() {
     },
   );
 
-  testWidgets('apply lỗi không kẹt trạng thái bận và vẫn đối soát fetchStatus', (
-    tester,
-  ) async {
-    final repo = _FakeUpdateRepository(
-      initialStatus: _makeStatus(
-        state: UpdatePhase.ready,
-        latestVersion: '1.2.0',
-      ),
-    );
-    addTearDown(repo.dispose);
-
-    final applyCompleter = Completer<UpdateApplyResult>();
-    repo.onApplyUpdate = (_) => applyCompleter.future;
-
-    await _pumpSection(tester, repo, disableAnimations: true);
-    repo.calls.clear();
-
-    await tester.tap(find.byKey(const ValueKey('update-install-btn')));
-    await tester.pump();
-    expect(find.text('Đang cài…'), findsOneWidget);
-
-    applyCompleter.complete(
-      UpdateApplyResult.failure('Không đủ dung lượng ổ đĩa'),
-    );
-    await tester.pump();
-    await tester.pump();
-
-    expect(find.text('Không đủ dung lượng ổ đĩa'), findsOneWidget);
-    expect(find.text('Cài đặt'), findsOneWidget);
-    final installBtn = tester.widget<FilledButton>(
-      find.byKey(const ValueKey('update-install-btn')),
-    );
-    expect(installBtn.onPressed, isNotNull);
-    expect(repo.calls, ['applyUpdate', 'fetchStatus']);
-  });
-
-  testWidgets('needsPassword mở hộp thoại mật khẩu sudo rồi gọi lại apply với mật khẩu', (
-    tester,
-  ) async {
-    final repo = _FakeUpdateRepository(
-      initialStatus: _makeStatus(
-        state: UpdatePhase.ready,
-        latestVersion: '1.2.0',
-      ),
-    );
-    addTearDown(repo.dispose);
-
-    var attempt = 0;
-    repo.onApplyUpdate = (call) async {
-      attempt++;
-      if (attempt == 1) {
-        return const UpdateApplyResult(
-          ok: false,
-          needsPassword: true,
-          passwordKind: 'sudo',
-          error: 'Cần mật khẩu sudo để cài gói hệ thống',
-        );
-      }
-      return UpdateApplyResult(
-        ok: true,
-        status: _makeStatus(
-          state: UpdatePhase.installing,
+  testWidgets(
+    'apply lỗi không kẹt trạng thái bận và vẫn đối soát fetchStatus',
+    (tester) async {
+      final repo = _FakeUpdateRepository(
+        initialStatus: _makeStatus(
+          state: UpdatePhase.ready,
           latestVersion: '1.2.0',
         ),
       );
-    };
+      addTearDown(repo.dispose);
 
-    await _pumpSection(tester, repo, disableAnimations: true);
-    repo.calls.clear();
+      final applyCompleter = Completer<UpdateApplyResult>();
+      repo.onApplyUpdate = (_) => applyCompleter.future;
 
-    await tester.tap(find.byKey(const ValueKey('update-install-btn')));
-    await tester.pump();
-    await tester.pump();
+      await _pumpSection(tester, repo, disableAnimations: true);
+      repo.calls.clear();
 
-    // Hộp thoại mật khẩu sudo hiện lên
-    expect(find.text('Nhập mật khẩu sudo'), findsOneWidget);
-    expect(find.text('Cần mật khẩu sudo để cài gói hệ thống'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('update-install-btn')));
+      await tester.pump();
+      expect(find.text('Đang cài…'), findsOneWidget);
 
-    await tester.enterText(
-      find.descendant(
-        of: find.byType(AlertDialog),
-        matching: find.byType(TextField),
-      ),
-      'secret-pass',
-    );
-    await tester.tap(find.byType(CheckboxListTile));
-    await tester.pump();
+      applyCompleter.complete(
+        UpdateApplyResult.failure('Không đủ dung lượng ổ đĩa'),
+      );
+      await tester.pump();
+      await tester.pump();
 
-    await tester.tap(find.text('Xác nhận'));
-    await tester.pump();
-    await tester.pump();
+      expect(find.text('Không đủ dung lượng ổ đĩa'), findsOneWidget);
+      expect(find.text('Cài đặt'), findsOneWidget);
+      final installBtn = tester.widget<FilledButton>(
+        find.byKey(const ValueKey('update-install-btn')),
+      );
+      expect(installBtn.onPressed, isNotNull);
+      expect(repo.calls, ['applyUpdate', 'fetchStatus']);
+    },
+  );
 
-    expect(repo.applyCalls.length, 2);
-    expect(repo.applyCalls[0].password, isNull);
-    expect(repo.applyCalls[1].password, 'secret-pass');
-    expect(repo.applyCalls[1].savePassword, isTrue);
-    expect(find.text('Đang cài…'), findsOneWidget);
-    expect(repo.calls, ['applyUpdate', 'applyUpdate', 'fetchStatus']);
-  });
+  testWidgets(
+    'needsPassword mở hộp thoại mật khẩu sudo rồi gọi lại apply với mật khẩu',
+    (tester) async {
+      final repo = _FakeUpdateRepository(
+        initialStatus: _makeStatus(
+          state: UpdatePhase.ready,
+          latestVersion: '1.2.0',
+        ),
+      );
+      addTearDown(repo.dispose);
 
-  testWidgets('blockedReason khóa nút Cài đặt và cho phép Cài dù đang chạy (force)', (
-    tester,
-  ) async {
-    final repo = _FakeUpdateRepository(
-      initialStatus: _makeStatus(
-        state: UpdatePhase.ready,
-        latestVersion: '1.2.0',
-        blockedReason: 'Đang có 2 lượt chat đang chạy',
-      ),
-    );
-    addTearDown(repo.dispose);
+      var attempt = 0;
+      repo.onApplyUpdate = (call) async {
+        attempt++;
+        if (attempt == 1) {
+          return const UpdateApplyResult(
+            ok: false,
+            needsPassword: true,
+            passwordKind: 'sudo',
+            error: 'Cần mật khẩu sudo để cài gói hệ thống',
+          );
+        }
+        return UpdateApplyResult(
+          ok: true,
+          status: _makeStatus(
+            state: UpdatePhase.installing,
+            latestVersion: '1.2.0',
+          ),
+        );
+      };
 
-    await _pumpSection(tester, repo, disableAnimations: true);
-    repo.calls.clear();
+      await _pumpSection(tester, repo, disableAnimations: true);
+      repo.calls.clear();
 
-    expect(find.text('Đang có 2 lượt chat đang chạy'), findsOneWidget);
-    final installBtn = tester.widget<FilledButton>(
-      find.byKey(const ValueKey('update-install-btn')),
-    );
-    expect(installBtn.onPressed, isNull);
-    expect(find.text('Cài dù đang chạy'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('update-install-btn')));
+      await tester.pump();
+      await tester.pump();
 
-    // Bấm Cài dù đang chạy -> hộp thoại xác nhận -> xác nhận -> gọi apply với force=true
-    await tester.tap(find.byKey(const ValueKey('update-force-install-btn')));
-    await tester.pump();
-    expect(find.text('Cài dù đang chạy?'), findsOneWidget);
+      // Hộp thoại mật khẩu sudo hiện lên
+      expect(find.text('Nhập mật khẩu sudo'), findsOneWidget);
+      expect(
+        find.text('Cần mật khẩu sudo để cài gói hệ thống'),
+        findsOneWidget,
+      );
 
-    await tester.tap(find.text('Cài ngay'));
-    await tester.pump();
-    await tester.pump();
+      await tester.enterText(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.byType(TextField),
+        ),
+        'secret-pass',
+      );
+      await tester.tap(find.byType(CheckboxListTile));
+      await tester.pump();
 
-    expect(repo.applyCalls.length, 1);
-    expect(repo.applyCalls.first.force, isTrue);
-    expect(repo.calls, ['applyUpdate', 'fetchStatus']);
-    expect(find.text('Đang cài…'), findsOneWidget);
-  });
+      await tester.tap(find.text('Xác nhận'));
+      await tester.pump();
+      await tester.pump();
+
+      expect(repo.applyCalls.length, 2);
+      expect(repo.applyCalls[0].password, isNull);
+      expect(repo.applyCalls[1].password, 'secret-pass');
+      expect(repo.applyCalls[1].savePassword, isTrue);
+      expect(find.text('Đang cài…'), findsOneWidget);
+      expect(repo.calls, ['applyUpdate', 'applyUpdate', 'fetchStatus']);
+    },
+  );
+
+  testWidgets(
+    'blockedReason khóa nút Cài đặt và cho phép Cài dù đang chạy (force)',
+    (tester) async {
+      final repo = _FakeUpdateRepository(
+        initialStatus: _makeStatus(
+          state: UpdatePhase.ready,
+          latestVersion: '1.2.0',
+          blockedReason: 'Đang có 2 lượt chat đang chạy',
+        ),
+      );
+      addTearDown(repo.dispose);
+
+      await _pumpSection(tester, repo, disableAnimations: true);
+      repo.calls.clear();
+
+      expect(find.text('Đang có 2 lượt chat đang chạy'), findsOneWidget);
+      final installBtn = tester.widget<FilledButton>(
+        find.byKey(const ValueKey('update-install-btn')),
+      );
+      expect(installBtn.onPressed, isNull);
+      expect(find.text('Cài dù đang chạy'), findsOneWidget);
+
+      // Bấm Cài dù đang chạy -> hộp thoại xác nhận -> xác nhận -> gọi apply với force=true
+      await tester.tap(find.byKey(const ValueKey('update-force-install-btn')));
+      await tester.pump();
+      expect(find.text('Cài dù đang chạy?'), findsOneWidget);
+
+      await tester.tap(find.text('Cài ngay'));
+      await tester.pump();
+      await tester.pump();
+
+      expect(repo.applyCalls.length, 1);
+      expect(repo.applyCalls.first.force, isTrue);
+      expect(repo.calls, ['applyUpdate', 'fetchStatus']);
+      expect(find.text('Đang cài…'), findsOneWidget);
+    },
+  );
 
   testWidgets(
     'mất socket lúc installing/restarting không báo lỗi mất kết nối, kết nối lại tự GET và hiện Đã cập nhật lên X',
@@ -632,194 +640,191 @@ void main() {
     },
   );
 
-  testWidgets('URL cập nhật cố định, không có ô nhập; chỉ lưu autoCheck khi bấm Lưu và đối soát fetchStatus', (
-    tester,
-  ) async {
-    final repo = _FakeUpdateRepository(
-      initialStatus: _makeStatus(
-        config: const UpdateConfig(
-          url: 'https://agents.muop.vn',
-          autoCheck: false,
-        ),
-      ),
-    );
-    addTearDown(repo.dispose);
-
-    final saveCompleter = Completer<UpdateConfigResult>();
-    repo.onSaveConfig = (_) => saveCompleter.future;
-
-    await _pumpSection(tester, repo, disableAnimations: true);
-    repo.calls.clear();
-
-    // Không còn ô nhập URL; hiện địa chỉ cố định dạng chỉ đọc
-    expect(find.byKey(const ValueKey('update-url-field')), findsNothing);
-    expect(
-      find.byKey(const ValueKey('update-fixed-url-text')),
-      findsOneWidget,
-    );
-    expect(find.text('https://agents.muop.vn'), findsOneWidget);
-
-    // Đổi công tắc -> chưa gọi saveConfig ngay
-    await tester.tap(find.byKey(const ValueKey('update-autocheck-switch')));
-    await tester.pump();
-    expect(repo.savedConfigs, isEmpty);
-
-    // Bấm Lưu -> hiện Đang lưu… ngay
-    await tester.tap(find.byKey(const ValueKey('update-save-config-btn')));
-    await tester.pump();
-    expect(find.text('Đang lưu…'), findsOneWidget);
-
-    saveCompleter.complete(
-      const UpdateConfigResult(
-        ok: true,
-        config: UpdateConfig(
-          url: 'https://agents.muop.vn',
-          autoCheck: true,
-        ),
-      ),
-    );
-    await tester.pump();
-    await tester.pump();
-
-    expect(repo.savedConfigs.length, 1);
-    // Chỉ autoCheck thay đổi; URL gửi đi là URL cố định hiện tại
-    expect(repo.savedConfigs.first.url, 'https://agents.muop.vn');
-    expect(repo.savedConfigs.first.autoCheck, isTrue);
-    expect(repo.calls, ['saveConfig', 'fetchStatus']);
-    expect(find.text('Lưu'), findsOneWidget);
-  });
-
-  testWidgets('client cũ hơn server hiện ghi chú, lệnh cài (desktop) và link APK (Android)', (
-    tester,
-  ) async {
-    final repo = _FakeUpdateRepository(
-      initialStatus: _makeStatus(
-        currentVersion: '1.2.0',
-        latestVersion: '1.2.0',
-        installCommand: 'curl -fsSL https://agents.muop.vn/install.sh | sh',
-        apkUrl: 'https://agents.muop.vn/muop-agent-1.2.0.apk',
-      ),
-    );
-    addTearDown(repo.dispose);
-
-    // Desktop Linux: hiện installCommand + nút Sao chép, không hiện nút APK
-    await _pumpSection(
-      tester,
-      repo,
-      appVersionLoader: () async => '1.1.20',
-      platformOverride: TargetPlatform.linux,
-      disableAnimations: true,
-    );
-    expect(
-      find.text('Ứng dụng này là 1.1.20, máy chủ là 1.2.0'),
-      findsOneWidget,
-    );
-    expect(find.byKey(const ValueKey('update-install-command')), findsOneWidget);
-    expect(find.text('Sao chép'), findsOneWidget);
-    expect(find.byKey(const ValueKey('update-open-apk-btn')), findsNothing);
-
-    // Android: hiện nút Tải APK mới và gọi urlLauncher
-    Uri? launchedUri;
-    await _pumpSection(
-      tester,
-      repo,
-      appVersionLoader: () async => '1.1.20',
-      platformOverride: TargetPlatform.android,
-      urlLauncher: (uri) async {
-        launchedUri = uri;
-        return true;
-      },
-      disableAnimations: true,
-    );
-    expect(
-      find.text('Ứng dụng này là 1.1.20, máy chủ là 1.2.0'),
-      findsOneWidget,
-    );
-    expect(find.byKey(const ValueKey('update-open-apk-btn')), findsOneWidget);
-    expect(find.byKey(const ValueKey('update-install-command')), findsNothing);
-
-    await tester.tap(find.byKey(const ValueKey('update-open-apk-btn')));
-    await tester.pump();
-    expect(
-      launchedUri?.toString(),
-      'https://agents.muop.vn/muop-agent-1.2.0.apk',
-    );
-  });
-
-  testWidgets('UpdateBanner và UpdateSection dùng chung một nguồn UpdateRepository', (
-    tester,
-  ) async {
-    final repo = _FakeUpdateRepository(
-      initialStatus: _makeStatus(
-        state: UpdatePhase.idle,
-        currentVersion: '1.1.22',
-        latestVersion: '1.1.22',
-      ),
-    );
-    addTearDown(repo.dispose);
-
-    var bannerTapped = false;
-    await tester.pumpWidget(
-      MediaQuery(
-        data: const MediaQueryData(
-          size: Size(600, 900),
-          disableAnimations: true,
-        ),
-        child: MaterialApp(
-          theme: buildAppTheme(
-            seedColor: const Color(0xFF252932),
-            brightness: Brightness.dark,
+  testWidgets(
+    'URL cập nhật cố định, không có ô nhập; chỉ lưu autoCheck khi bấm Lưu và đối soát fetchStatus',
+    (tester) async {
+      final repo = _FakeUpdateRepository(
+        initialStatus: _makeStatus(
+          config: const UpdateConfig(
+            url: 'https://agents.muop.vn',
+            autoCheck: false,
           ),
-          home: Scaffold(
-            body: ListView(
-              children: [
-                UpdateBanner(
-                  serverAddress: _serverAddr,
-                  repository: repo,
-                  onTap: () => bannerTapped = true,
-                ),
-                UpdateSection(
-                  serverAddress: _serverAddr,
-                  repository: repo,
-                  appVersionLoader: () async => '1.1.22',
-                ),
-              ],
+        ),
+      );
+      addTearDown(repo.dispose);
+
+      final saveCompleter = Completer<UpdateConfigResult>();
+      repo.onSaveConfig = (_) => saveCompleter.future;
+
+      await _pumpSection(tester, repo, disableAnimations: true);
+      repo.calls.clear();
+
+      // Không còn ô nhập URL; hiện địa chỉ cố định dạng chỉ đọc
+      expect(find.byKey(const ValueKey('update-url-field')), findsNothing);
+      expect(
+        find.byKey(const ValueKey('update-fixed-url-text')),
+        findsOneWidget,
+      );
+      expect(find.text('https://agents.muop.vn'), findsOneWidget);
+
+      // Đổi công tắc -> chưa gọi saveConfig ngay
+      await tester.tap(find.byKey(const ValueKey('update-autocheck-switch')));
+      await tester.pump();
+      expect(repo.savedConfigs, isEmpty);
+
+      // Bấm Lưu -> hiện Đang lưu… ngay
+      await tester.tap(find.byKey(const ValueKey('update-save-config-btn')));
+      await tester.pump();
+      expect(find.text('Đang lưu…'), findsOneWidget);
+
+      saveCompleter.complete(
+        const UpdateConfigResult(
+          ok: true,
+          config: UpdateConfig(url: 'https://agents.muop.vn', autoCheck: true),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      expect(repo.savedConfigs.length, 1);
+      // Chỉ autoCheck thay đổi; URL gửi đi là URL cố định hiện tại
+      expect(repo.savedConfigs.first.url, 'https://agents.muop.vn');
+      expect(repo.savedConfigs.first.autoCheck, isTrue);
+      expect(repo.calls, ['saveConfig', 'fetchStatus']);
+      expect(find.text('Lưu'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'client cũ hơn server hiện ghi chú, lệnh cài (desktop) và không còn nút APK (Android)',
+    (tester) async {
+      final repo = _FakeUpdateRepository(
+        initialStatus: _makeStatus(
+          currentVersion: '1.2.0',
+          latestVersion: '1.2.0',
+          installCommand: 'curl -fsSL https://agents.muop.vn/install.sh | sh',
+          apkUrl: 'https://agents.muop.vn/muop-agent-1.2.0.apk',
+        ),
+      );
+      addTearDown(repo.dispose);
+
+      // Desktop Linux: hiện installCommand + nút Sao chép, không hiện nút APK
+      await _pumpSection(
+        tester,
+        repo,
+        appVersionLoader: () async => '1.1.20',
+        platformOverride: TargetPlatform.linux,
+        disableAnimations: true,
+      );
+      expect(
+        find.text('Ứng dụng này là 1.1.20, máy chủ là 1.2.0'),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('update-install-command')),
+        findsOneWidget,
+      );
+      expect(find.text('Sao chép'), findsOneWidget);
+      expect(find.byKey(const ValueKey('update-open-apk-btn')), findsNothing);
+
+      // Android: nút APK đã chuyển sang nhóm "Cập nhật ứng dụng" (MobileUpdateSection)
+      await _pumpSection(
+        tester,
+        repo,
+        appVersionLoader: () async => '1.1.20',
+        platformOverride: TargetPlatform.android,
+        disableAnimations: true,
+      );
+      expect(
+        find.text('Ứng dụng này là 1.1.20, máy chủ là 1.2.0'),
+        findsOneWidget,
+      );
+      expect(find.byKey(const ValueKey('update-open-apk-btn')), findsNothing);
+      expect(
+        find.byKey(const ValueKey('update-install-command')),
+        findsNothing,
+      );
+    },
+  );
+
+  testWidgets(
+    'UpdateBanner và UpdateSection dùng chung một nguồn UpdateRepository',
+    (tester) async {
+      final repo = _FakeUpdateRepository(
+        initialStatus: _makeStatus(
+          state: UpdatePhase.idle,
+          currentVersion: '1.1.22',
+          latestVersion: '1.1.22',
+        ),
+      );
+      addTearDown(repo.dispose);
+
+      var bannerTapped = false;
+      await tester.pumpWidget(
+        MediaQuery(
+          data: const MediaQueryData(
+            size: Size(600, 900),
+            disableAnimations: true,
+          ),
+          child: MaterialApp(
+            theme: buildAppTheme(
+              seedColor: const Color(0xFF252932),
+              brightness: Brightness.dark,
+            ),
+            home: Scaffold(
+              body: ListView(
+                children: [
+                  UpdateBanner(
+                    serverAddress: _serverAddr,
+                    repository: repo,
+                    onTap: () => bannerTapped = true,
+                  ),
+                  UpdateSection(
+                    serverAddress: _serverAddr,
+                    repository: repo,
+                    appVersionLoader: () async => '1.1.22',
+                  ),
+                ],
+              ),
             ),
           ),
         ),
-      ),
-    );
-    await tester.pump();
-    await tester.pump();
+      );
+      await tester.pump();
+      await tester.pump();
 
-    // Khi idle: banner ẩn
-    expect(find.byKey(const ValueKey('sidebar-update-banner')), findsNothing);
+      // Khi idle: banner ẩn
+      expect(find.byKey(const ValueKey('sidebar-update-banner')), findsNothing);
 
-    // Server đẩy update:status available -> cả banner và section đều hiện bản 1.3.0
-    repo.setStatus(
-      _makeStatus(state: UpdatePhase.available, latestVersion: '1.3.0'),
-    );
-    await tester.pump();
+      // Server đẩy update:status available -> cả banner và section đều hiện bản 1.3.0
+      repo.setStatus(
+        _makeStatus(state: UpdatePhase.available, latestVersion: '1.3.0'),
+      );
+      await tester.pump();
 
-    expect(find.byKey(const ValueKey('sidebar-update-banner')), findsOneWidget);
-    expect(find.text('Có bản mới 1.3.0'), findsOneWidget);
-    expect(find.text('Có bản 1.3.0'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('sidebar-update-banner')),
+        findsOneWidget,
+      );
+      expect(find.text('Có bản mới 1.3.0'), findsOneWidget);
+      expect(find.text('Có bản 1.3.0'), findsOneWidget);
 
-    await tester.tap(find.byKey(const ValueKey('sidebar-update-banner')));
-    await tester.pump();
-    expect(bannerTapped, isTrue);
+      await tester.tap(find.byKey(const ValueKey('sidebar-update-banner')));
+      await tester.pump();
+      expect(bannerTapped, isTrue);
 
-    // Về idle -> banner thu gọn
-    repo.setStatus(
-      _makeStatus(
-        state: UpdatePhase.idle,
-        currentVersion: '1.3.0',
-        latestVersion: '1.3.0',
-      ),
-    );
-    await tester.pump();
-    expect(find.byKey(const ValueKey('sidebar-update-banner')), findsNothing);
-  });
+      // Về idle -> banner thu gọn
+      repo.setStatus(
+        _makeStatus(
+          state: UpdatePhase.idle,
+          currentVersion: '1.3.0',
+          latestVersion: '1.3.0',
+        ),
+      );
+      await tester.pump();
+      expect(find.byKey(const ValueKey('sidebar-update-banner')), findsNothing);
+    },
+  );
 
   for (final size in const [Size(360, 640), Size(320, 568)]) {
     testWidgets(
@@ -830,13 +835,10 @@ void main() {
             state: UpdatePhase.ready,
             currentVersion: '1.2.0',
             latestVersion: '1.3.0',
-            notes:
-                'Ghi chú phát hành rất dài để kiểm tra khả năng xuống dòng trên màn hình nhỏ mà không gây lỗi RenderFlex overflow.',
+            notes: 'Ghi chú phát hành rất dài để kiểm tra khả năng xuống dòng trên màn hình nhỏ mà không gây lỗi RenderFlex overflow.',
             publishedAt: '2026-12-25T10:00:00Z',
-            blockedReason:
-                'Đang có nhiều lượt xử lý AI chạy đồng thời trên máy chủ cần hoàn tất trước khi cài đặt.',
-            installCommand:
-                'curl -fsSL https://agents.muop.vn/releases/install-muop-agent-linux-x86_64.sh | sh',
+            blockedReason: 'Đang có nhiều lượt xử lý AI chạy đồng thời trên máy chủ cần hoàn tất trước khi cài đặt.',
+            installCommand: 'curl -fsSL https://agents.muop.vn/releases/install-muop-agent-linux-x86_64.sh | sh',
           ),
         );
         addTearDown(repo.dispose);
@@ -851,7 +853,10 @@ void main() {
         );
 
         expect(tester.takeException(), isNull);
-        expect(find.byKey(const ValueKey('update-section-card')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('update-section-card')),
+          findsOneWidget,
+        );
         expect(find.text('Cài dù đang chạy'), findsOneWidget);
         expect(
           find.text('Ứng dụng này là 1.1.20, máy chủ là 1.2.0'),

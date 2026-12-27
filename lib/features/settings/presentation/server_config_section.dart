@@ -20,6 +20,7 @@ import 'package:muop_agent/features/setup/presentation/setup_flow.dart';
 import 'package:muop_agent/features/permissions/presentation/mac_permissions_section.dart';
 import 'package:muop_agent/features/update/domain/update_entities.dart';
 import 'package:muop_agent/features/update/domain/update_repository.dart';
+import 'package:muop_agent/features/update/presentation/mobile_update_section.dart';
 import 'package:muop_agent/features/update/presentation/update_section.dart';
 
 /// Cấu hình IP máy chủ trong màn Cài đặt: địa chỉ đang dùng, kiểm tra kết nối, quét LAN,
@@ -118,7 +119,8 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
 
   Future<void> _loadProxySessions() async {
     final sessions = await ProxyAuthSession.instance.allSessions();
-    final activeMap = await ProxyAuthSession.instance.activeAccountKeysByOrigin();
+    final activeMap = await ProxyAuthSession.instance
+        .activeAccountKeysByOrigin();
     if (mounted) {
       setState(() {
         _proxySessions = sessions;
@@ -140,8 +142,8 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
     ]);
     // Đọc lại bản mới nhất (đã cập nhật nodeNamesByNode cho từng tài khoản)
     final refreshed = await ProxyAuthSession.instance.allSessions();
-    final refreshedActive =
-        await ProxyAuthSession.instance.activeAccountKeysByOrigin();
+    final refreshedActive = await ProxyAuthSession.instance
+        .activeAccountKeysByOrigin();
     if (!mounted) return;
     setState(() {
       _proxySessions = refreshed;
@@ -177,8 +179,8 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
     final proxySess = _activeProxySessionForAddress(addr);
     final name = proxySess != null
         ? (proxySess.selectedNodeName.isNotEmpty
-            ? proxySess.selectedNodeName
-            : (serverNames[addr] ?? ''))
+              ? proxySess.selectedNodeName
+              : (serverNames[addr] ?? ''))
         : (serverNames[addr] ?? '');
     final parts = [if (name.isNotEmpty) name, if (addr == current) 'Đang dùng'];
     if (parts.isEmpty) return null;
@@ -322,8 +324,8 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
       session.proxyBaseUrl,
       accountKey: session.accountKey,
     );
-    final remainingSameOrigin =
-        await ProxyAuthSession.instance.sessionsForAddress(session.proxyBaseUrl);
+    final remainingSameOrigin = await ProxyAuthSession.instance
+        .sessionsForAddress(session.proxyBaseUrl);
     if (remainingSameOrigin.isEmpty) {
       await _connectionRepo.removeSavedServer(session.proxyBaseUrl);
     }
@@ -422,7 +424,8 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
       return true;
     }).toList();
 
-    final hasServerList = proxyNodeEntries.isNotEmpty ||
+    final hasServerList =
+        proxyNodeEntries.isNotEmpty ||
         emptyProxyAccounts.isNotEmpty ||
         visibleSaved.isNotEmpty;
 
@@ -595,9 +598,8 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
               SizedBox(
                 width: double.infinity,
                 child: OutlinedButton.icon(
-                  onPressed: () => unawaited(
-                    _openGoogleLoginDialog(addAccount: true),
-                  ),
+                  onPressed: () =>
+                      unawaited(_openGoogleLoginDialog(addAccount: true)),
                   icon: Icon(
                     _proxySessions.isEmpty
                         ? Icons.login_rounded
@@ -658,6 +660,13 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
                 serverAddress: serverAddress,
                 repository: _updateRepo,
               ),
+              if (isMobileAppPlatform()) ...[
+                const SizedBox(height: 12),
+                MobileUpdateSection(
+                  serverAddress: serverAddress,
+                  repository: _updateRepo,
+                ),
+              ],
               const SizedBox(height: 8),
             ],
           ),
@@ -684,7 +693,8 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
   ) {
     final colorScheme = Theme.of(context).colorScheme;
     final activeForOrigin = _activeAccountByOrigin[session.originKey];
-    final isCurrent = normalizeBaseUrl(currentServerAddress) ==
+    final isCurrent =
+        normalizeBaseUrl(currentServerAddress) ==
             normalizeBaseUrl(session.proxyBaseUrl) &&
         (activeForOrigin == null || activeForOrigin == session.accountKey) &&
         session.selectedNodeId == node.nodeId;
@@ -701,22 +711,19 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
         isCurrent
             ? Icons.check_circle_rounded
             : paired
-                ? Icons.cloud_done_outlined
-                : Icons.cloud_queue_rounded,
+            ? Icons.cloud_done_outlined
+            : Icons.cloud_queue_rounded,
         size: 20,
         color: isCurrent
             ? context.status.success
             : node.online
-                ? colorScheme.primary
-                : colorScheme.onSurfaceVariant,
+            ? colorScheme.primary
+            : colorScheme.onSurfaceVariant,
       ),
       // Dòng 1: email tài khoản Google (không hiện URL proxy)
       title: Text(
         session.email,
-        style: const TextStyle(
-          fontSize: 13,
-          fontWeight: FontWeight.w700,
-        ),
+        style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
       ),
       // Dòng 2: tên của local server
       subtitle: Text(statusParts.join(' · ')),
@@ -756,15 +763,16 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
   ) {
     final colorScheme = Theme.of(context).colorScheme;
     final activeForOrigin = _activeAccountByOrigin[session.originKey];
-    final isCurrent = normalizeBaseUrl(currentServerAddress) ==
+    final isCurrent =
+        normalizeBaseUrl(currentServerAddress) ==
             normalizeBaseUrl(session.proxyBaseUrl) &&
         activeForOrigin == session.accountKey;
     final cachedName = session.selectedNodeName;
     final subtitleText = cachedName.isNotEmpty
         ? '$cachedName${isCurrent ? ' · Đang dùng' : ''}'
         : (session.canAttachNode
-            ? 'Chưa có máy chủ local nào trực tuyến'
-            : 'Chờ quản trị viên cấp quyền gắn server local');
+              ? 'Chưa có máy chủ local nào trực tuyến'
+              : 'Chờ quản trị viên cấp quyền gắn server local');
     return ListTile(
       dense: true,
       contentPadding: const EdgeInsets.symmetric(horizontal: 4),
@@ -777,10 +785,7 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
       ),
       title: Text(
         session.email,
-        style: const TextStyle(
-          fontSize: 13,
-          fontWeight: FontWeight.w700,
-        ),
+        style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
       ),
       subtitle: Text(subtitleText),
       onTap: () => unawaited(
@@ -817,8 +822,8 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
         addr == currentServerAddress
             ? Icons.check_circle_rounded
             : isGoogle
-                ? Icons.cloud_done_outlined
-                : Icons.dns_outlined,
+            ? Icons.cloud_done_outlined
+            : Icons.dns_outlined,
         size: 20,
         color: addr == currentServerAddress
             ? context.status.success

@@ -5,7 +5,6 @@ import 'package:flutter/foundation.dart'
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:package_info_plus/package_info_plus.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
@@ -26,9 +25,6 @@ Future<String?> _defaultAppVersionLoader() async {
   }
 }
 
-Future<bool> _defaultUrlLauncher(Uri uri) =>
-    launchUrl(uri, mode: LaunchMode.externalApplication);
-
 enum _UpdateBusyAction { checking, downloading, cancelling, applying }
 
 /// Mục Cập nhật OTA trong Cài đặt -> tab Máy chủ (đặt sau cấu hình máy chủ).
@@ -45,7 +41,6 @@ class UpdateSection extends StatefulWidget {
     required this.serverAddress,
     this.repository,
     this.appVersionLoader,
-    this.urlLauncher,
     this.platformOverride,
     this.isWebOverride,
   });
@@ -57,9 +52,6 @@ class UpdateSection extends StatefulWidget {
 
   /// Nguồn đọc phiên bản của ứng dụng đang chạy; mặc định dùng `PackageInfo.fromPlatform()`.
   final Future<String?> Function()? appVersionLoader;
-
-  /// Mở liên kết ngoài (vd tải APK trên Android); mặc định dùng `launchUrl`.
-  final Future<bool> Function(Uri uri)? urlLauncher;
 
   /// Cho phép giả lập nền tảng (Android / Linux / macOS) trong widget test.
   final TargetPlatform? platformOverride;
@@ -73,7 +65,6 @@ class UpdateSection extends StatefulWidget {
 
 class _UpdateSectionState extends State<UpdateSection> {
   UpdateRepository get _repo => widget.repository ?? AppDependencies.update;
-
 
   StreamSubscription<UpdateStatus>? _statusSub;
   StreamSubscription<bool>? _socketSub;
@@ -420,9 +411,7 @@ class _UpdateSectionState extends State<UpdateSection> {
     } catch (_) {
       if (!mounted || epoch != _epoch) return;
       if (!_expectingRestart) {
-        setState(
-          () => _actionError = 'Không gửi được lệnh cài đặt cập nhật.',
-        );
+        setState(() => _actionError = 'Không gửi được lệnh cài đặt cập nhật.');
       }
     } finally {
       if (mounted && epoch == _epoch) {
@@ -507,25 +496,6 @@ class _UpdateSectionState extends State<UpdateSection> {
     _copiedResetTimer = Timer(const Duration(seconds: 2), () {
       if (mounted) setState(() => _copiedCommand = false);
     });
-  }
-
-  Future<void> _openApkUrl(String rawUrl) async {
-    final uri = Uri.tryParse(rawUrl);
-    if (uri == null) {
-      setState(() => _actionError = 'Liên kết tải APK không hợp lệ.');
-      return;
-    }
-    try {
-      final launcher = widget.urlLauncher ?? _defaultUrlLauncher;
-      final launched = await launcher(uri);
-      if (!launched && mounted) {
-        setState(() => _actionError = 'Không mở được liên kết tải APK.');
-      }
-    } catch (_) {
-      if (mounted) {
-        setState(() => _actionError = 'Không mở được liên kết tải APK.');
-      }
-    }
   }
 
   String _formatComponents(UpdateStatus status) {
@@ -650,10 +620,7 @@ class _UpdateSectionState extends State<UpdateSection> {
                   duration: animDuration,
                   layoutBuilder: (currentChild, previousChildren) => Stack(
                     alignment: Alignment.topLeft,
-                    children: [
-                      ...previousChildren,
-                      ?currentChild,
-                    ],
+                    children: [...previousChildren, ?currentChild],
                   ),
                   child: statusChild,
                 ),
@@ -670,9 +637,7 @@ class _UpdateSectionState extends State<UpdateSection> {
               decoration: BoxDecoration(
                 color: scheme.errorContainer.withValues(alpha: 0.45),
                 borderRadius: BorderRadius.circular(8),
-                border: Border.all(
-                  color: scheme.error.withValues(alpha: 0.45),
-                ),
+                border: Border.all(color: scheme.error.withValues(alpha: 0.45)),
               ),
               child: Text(
                 _actionError!,
@@ -698,11 +663,7 @@ class _UpdateSectionState extends State<UpdateSection> {
           const Divider(height: 22),
 
           // Cấu hình: tự động kiểm tra + địa chỉ manifest + nút Lưu
-          _buildConfigControls(
-            context,
-            scheme: scheme,
-            textTheme: textTheme,
-          ),
+          _buildConfigControls(context, scheme: scheme, textTheme: textTheme),
         ],
       ),
     );
@@ -834,11 +795,7 @@ class _UpdateSectionState extends State<UpdateSection> {
               ),
             ],
             const SizedBox(height: 10),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [_buildCheckButton()],
-            ),
+            Wrap(spacing: 8, runSpacing: 8, children: [_buildCheckButton()]),
           ],
         );
 
@@ -958,8 +915,7 @@ class _UpdateSectionState extends State<UpdateSection> {
         final percent = progress?.percent;
         final fraction = progress?.fraction;
         final label = percent != null ? 'Đang tải $percent%' : 'Đang tải…';
-        final sizeDetail =
-            progress != null && progress.totalBytes > 0
+        final sizeDetail = progress != null && progress.totalBytes > 0
             ? '${_formatBytes(progress.downloadedBytes)} / ${_formatBytes(progress.totalBytes)}'
             : null;
         return Column(
@@ -1001,11 +957,7 @@ class _UpdateSectionState extends State<UpdateSection> {
                 minHeight: 4,
               ),
             const SizedBox(height: 10),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [_buildCancelButton()],
-            ),
+            Wrap(spacing: 8, runSpacing: 8, children: [_buildCancelButton()]),
           ],
         );
 
@@ -1239,14 +1191,12 @@ class _UpdateSectionState extends State<UpdateSection> {
   }) {
     final isWeb = widget.isWebOverride ?? kIsWeb;
     final platform = widget.platformOverride ?? defaultTargetPlatform;
-    final isAndroid = !isWeb && platform == TargetPlatform.android;
     final isDesktop =
         !isWeb &&
         (platform == TargetPlatform.linux ||
             platform == TargetPlatform.macOS ||
             platform == TargetPlatform.windows);
     final installCommand = status.installCommand;
-    final apkUrl = status.apkUrl;
 
     return Container(
       key: const ValueKey('update-client-outdated-notice'),
@@ -1254,9 +1204,7 @@ class _UpdateSectionState extends State<UpdateSection> {
       decoration: BoxDecoration(
         color: statusColors.warning.withValues(alpha: 0.12),
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(
-          color: statusColors.warning.withValues(alpha: 0.4),
-        ),
+        border: Border.all(color: statusColors.warning.withValues(alpha: 0.4)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1315,18 +1263,6 @@ class _UpdateSectionState extends State<UpdateSection> {
               ),
             ),
           ],
-          if (isAndroid && apkUrl != null && apkUrl.isNotEmpty) ...[
-            const SizedBox(height: 8),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: FilledButton.icon(
-                key: const ValueKey('update-open-apk-btn'),
-                onPressed: () => unawaited(_openApkUrl(apkUrl)),
-                icon: const Icon(Icons.android_rounded, size: 16),
-                label: const Text('Tải APK mới'),
-              ),
-            ),
-          ],
         ],
       ),
     );
@@ -1378,9 +1314,7 @@ class _UpdateSectionState extends State<UpdateSection> {
                     ? _status!.config.url
                     : 'Chưa có',
                 key: const ValueKey('update-fixed-url-text'),
-                style: textTheme.bodySmall?.copyWith(
-                  color: scheme.onSurface,
-                ),
+                style: textTheme.bodySmall?.copyWith(color: scheme.onSurface),
                 overflow: TextOverflow.ellipsis,
               ),
             ),
