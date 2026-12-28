@@ -16,12 +16,6 @@ pub struct ProjectWorkspace {
     pub custom_agents: Vec<CustomAgentSpec>,
     #[serde(default)]
     pub available_agents: Vec<String>,
-    /// Project là thư mục mount từ máy khác (hiện với icon đám mây, nhãn "Mount - <tên>")
-    #[serde(default)]
-    pub is_mount: bool,
-    /// Chỉ có ý nghĩa khi `is_mount`: điểm mount đang là FUSE còn hoạt động. false = đã gỡ, khung chat khóa
-    #[serde(default)]
-    pub mount_live: bool,
     /// Project được ghim lên đầu danh sách sidebar (lưu ở máy chủ, xem `store::set_project_pinned`)
     #[serde(default)]
     pub pinned: bool,
@@ -65,7 +59,7 @@ pub struct ChatTurnStreamState {
     /// Khi lượt đã `result` mà còn tác vụ thì `active_step_type = "background_wait"` và `is_running = true`.
     #[serde(default)]
     pub background_tasks: Vec<BackgroundTask>,
-    /// Provider đang xử lý lượt (`claude-cli`, `agy`, hoặc `peer:claude-cli`, `peer:agy`)
+    /// Provider đang xử lý lượt (`claude-cli`, `agy`, `codex`)
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub provider: String,
     /// Model đang xử lý lượt (vd. `agy:gemini-4-hydrogen-high`, `claude-cli:claude-haiku-5-5`)
@@ -104,7 +98,7 @@ pub struct ToolCallInfo {
     pub summary_label: String,
     pub target_path: Option<String>,
     pub repo_tag: String,
-    /// id của tool_use (Claude), dùng để gắn kết quả
+    /// Mã ghép kết quả với lệnh (Claude, Codex hoặc mã do server tạo cho agy).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tool_use_id: String,
     /// Tóm tắt ngắn kết quả tool (JSON: các trường đơn giản; còn lại: đầu văn bản)
@@ -114,6 +108,18 @@ pub struct ToolCallInfo {
     /// Đọc từ transcript nên vẫn xem được khi tệp gốc (thường ở `/tmp`) đã bị xóa.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_urls: Vec<String>,
+}
+
+/// Thời điểm bắt đầu dùng `AgentStep.created_at`. Nội dung nằm trong `AgentStep.content`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgyToolResult {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub completed_at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub duration: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tool_use_id: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -141,7 +147,7 @@ pub struct AgentStep {
     /// Mức suy luận của chính phản hồi này, nếu transcript ghi nhận.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model_effort: String,
-    /// Provider đã tạo ra bước trả lời (`claude-cli`, `agy`, hoặc `peer:claude-cli`, `peer:agy`); rỗng nếu không rõ
+    /// Provider đã tạo ra bước trả lời (`claude-cli`, `agy`, `codex`); rỗng nếu không rõ
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub provider: String,
     /// Số ảnh đính kèm trong tin người dùng hoặc kết quả công cụ
@@ -156,6 +162,8 @@ pub struct AgentStep {
     /// Tên gốc các tệp (không phải ảnh) đính kèm trong tin người dùng; khối `[Tệp đính kèm]` trong prompt đã được gỡ
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_result: Option<AgyToolResult>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -293,17 +301,17 @@ pub struct CustomAgentSpec {
     pub body_content: String,
 }
 
-/// Tóm tắt một conversation thành viên trong cuộc hội thoại ghép (thread bàn giao hoặc tiếp nối máy phụ),
+/// Tóm tắt một conversation thành viên trong cuộc hội thoại ghép (thread bàn giao),
 /// dùng để vẽ nút gốc song song trên sơ đồ Agent map cùng cây sub-agent của riêng thành viên đó.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MergedMemberSummary {
     /// Id conversation thành viên (cũng là `parentId` cho các sub-agent con trực tiếp của thành viên này)
     pub id: String,
-    /// Nhãn hiển thị ngắn gọn (vd. `"Claude Code"`, `"Antigravity"`, `"Antigravity · máy phụ"`)
+    /// Nhãn hiển thị ngắn gọn (vd. `"Claude Code"`, `"Antigravity"`)
     #[serde(default)]
     pub label: String,
-    /// Provider của thành viên (`claude-cli`, `agy`, `peer:claude-cli`, `peer:agy`)
+    /// Provider của thành viên (`claude-cli`, `agy`, `codex`)
     #[serde(default)]
     pub source: String,
     /// Trạng thái hiện tại của thành viên (`running`, `completed`, `interrupted`, ...)
@@ -379,7 +387,7 @@ pub struct ConversationSession {
     /// Conversation được ghim trong project (lưu ở máy chủ, xem `store::set_conversation_pinned`)
     #[serde(default)]
     pub pinned: bool,
-    /// Danh sách conversation thành viên khi đây là conversation ghép (thread / bridge continuation).
+    /// Danh sách conversation thành viên khi đây là conversation ghép (chuỗi conversation `thread`).
     /// Rỗng với conversation đơn; có từ 2 phần tử trở lên thì Agent map vẽ song song mỗi thành viên một gốc.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub merged_members: Vec<MergedMemberSummary>,
@@ -475,10 +483,6 @@ pub struct ChatSendRequest {
     /// Ảnh đính kèm (base64). Rỗng nếu tin nhắn chỉ có chữ.
     #[serde(default)]
     pub images: Vec<ChatImage>,
-    /// Project nằm trên máy gửi (bridge gắn vào khi chạy từ máy khác). Máy nhận mount thư mục đó
-    /// qua `/api/fs/*` rồi thay `project_path` bằng điểm mount. Không gửi thì chạy trên máy này.
-    #[serde(default)]
-    pub remote_project: Option<RemoteProject>,
     /// Mã do app tạo cho mỗi tin nhắn. Gửi lại cùng mã (khi lần trước không nhận được phản hồi)
     /// không tạo lượt trùng: server nhớ mã đã nhận trong `chat_client_messages`.
     #[serde(default)]
@@ -490,22 +494,6 @@ pub struct ChatSendRequest {
     /// khi conversation chưa có lượt nào; PM, worker và bot luôn để `None`.
     #[serde(default)]
     pub agy_account_id: Option<String>,
-}
-
-/// Thư mục project trên máy khác: các địa chỉ có thể dùng để kết nối tới máy đó và đường dẫn tuyệt đối
-/// của project trên máy đó.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteProject {
-    /// Địa chỉ `http://IP:PORT` của máy có project, theo thứ tự ưu tiên gợi ý
-    #[serde(default)]
-    pub urls: Vec<String>,
-    /// Đường dẫn tuyệt đối của project trên máy có project
-    #[serde(default)]
-    pub project_path: String,
-    /// Tên máy có project (dùng đặt tên điểm mount)
-    #[serde(default)]
-    pub origin_host: String,
 }
 
 /// Một ảnh người dùng đính kèm vào tin nhắn chat
@@ -2193,7 +2181,7 @@ pub struct PmPlanTaskEdit {
     pub title: Option<String>,
     #[serde(default)]
     pub role: Option<String>,
-    /// Chuỗi rỗng = để server tự chọn lại model.
+    /// Model ID cụ thể do điều phối viên chọn; chuỗi rỗng bị từ chối (400).
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]

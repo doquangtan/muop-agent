@@ -1,10 +1,10 @@
-//! REST của job kiểm tra (`verify_*`), dùng bởi tool MCP trên cùng máy và bởi máy phụ khi project là mount.
+//! REST của job kiểm tra (`verify_*`), dùng bởi tool MCP trên cùng máy.
 //! Route mới, không thay đổi route nào khác. Lỗi nghiệp vụ trả trong JSON `{ok:false, error}`, HTTP 200.
 
 use axum::{extract::Query, response::IntoResponse, Json};
 use serde::Deserialize;
 
-use crate::verify_job::route;
+use crate::verify_job::{cancel_local, start_local, status_local};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,13 +26,18 @@ pub struct CancelBody {
 }
 
 pub async fn handle_start(Json(body): Json<StartBody>) -> impl IntoResponse {
-    Json(route::start_routed(body.project_path).await)
+    let result = tokio::task::spawn_blocking(move || start_local(&body.project_path))
+        .await
+        .unwrap_or_else(
+            |e| serde_json::json!({ "ok": false, "error": format!("lỗi nội bộ: {e}") }),
+        );
+    Json(result)
 }
 
 pub async fn handle_status(Query(q): Query<IdQuery>) -> impl IntoResponse {
-    Json(route::status_routed(q.id).await)
+    Json(status_local(&q.id))
 }
 
 pub async fn handle_cancel(Json(body): Json<CancelBody>) -> impl IntoResponse {
-    Json(route::cancel_routed(body.id).await)
+    Json(cancel_local(&body.id))
 }

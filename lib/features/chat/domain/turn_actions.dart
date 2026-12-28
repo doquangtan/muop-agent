@@ -6,28 +6,47 @@ enum TurnActionKind { thinking, text, tool, system, other }
 /// Một mục trong danh sách actions: một phần tương tác của model, thuộc bước [step].
 /// Mỗi tool call là một mục riêng; [toolCall] chỉ có với [TurnActionKind.tool].
 class TurnAction {
-  const TurnAction({required this.kind, required this.step, this.toolCall});
+  const TurnAction({
+    required this.kind,
+    required this.step,
+    this.toolCall,
+    this.resultStep,
+  });
 
   final TurnActionKind kind;
   final AgentStep step;
   final ToolCallInfo? toolCall;
+  final AgentStep? resultStep;
 }
 
-/// Mọi tương tác của model trong một lượt AI, theo thứ tự xuất hiện. Không lọc theo loại bước:
-/// suy nghĩ, nội dung, từng tool call và thông báo hệ thống (ví dụ tác vụ nền xong) đều vào danh sách.
-/// Bước không có gì để hiện vẫn có một mục [TurnActionKind.other] để không bị mất.
+/// Chỉ lệnh gọi tạo action. Kết quả agy luôn ở lại transcript, kể cả khi trang
+/// hiện tại thiếu lệnh hoặc có nhiều ứng viên nên chưa thể ghép an toàn.
 List<TurnAction> buildTurnActions(Iterable<AgentStep> steps) {
+  final list = steps.map(_normalizeLegacyResult).toList(growable: false);
+  final calls = <String>{};
+  final results = <String, AgentStep>{};
+  final ambiguous = <String>{};
+  for (final step in list) {
+    for (final (index, call) in step.toolCalls.indexed) {
+      final id = _callKey(step, index, call);
+      if (id.isNotEmpty && !calls.add(id)) ambiguous.add(id);
+    }
+    final id = step.agyResult?.toolUseId ?? '';
+    if (id.isEmpty || step.type != 'GENERIC') continue;
+    if (results.containsKey(id)) ambiguous.add(id);
+    results[id] = step;
+  }
+  results.removeWhere((id, _) => !calls.contains(id) || ambiguous.contains(id));
+
   final actions = <TurnAction>[];
-  for (final step in steps) {
+  for (final step in list) {
+    if (step.agyResult != null && step.type == 'GENERIC') continue;
     final before = actions.length;
     if (step.thinking.trim().isNotEmpty) {
       actions.add(TurnAction(kind: TurnActionKind.thinking, step: step));
     }
     final isSystem = step.type == 'SYSTEM_MESSAGE' || step.type == 'PM_EVENT';
-    // Mục text dùng nội dung đã bỏ dòng metadata; bước chỉ có metadata thì không tạo mục text trống
-    if (isSystem
-        ? step.content.trim().isNotEmpty
-        : actionPreviewText(step.content).isNotEmpty) {
+    if (step.content.trim().isNotEmpty) {
       actions.add(
         TurnAction(
           kind: isSystem ? TurnActionKind.system : TurnActionKind.text,
@@ -35,29 +54,100 @@ List<TurnAction> buildTurnActions(Iterable<AgentStep> steps) {
         ),
       );
     }
-    for (final call in step.toolCalls) {
+    for (final (index, call) in step.toolCalls.indexed) {
       actions.add(
-        TurnAction(kind: TurnActionKind.tool, step: step, toolCall: call),
+        TurnAction(
+          kind: TurnActionKind.tool,
+          step: step,
+          toolCall: call,
+          resultStep: results[_callKey(step, index, call)],
+        ),
       );
     }
     if (actions.length == before) {
+      // Claude có thể ghi khối thinking chỉ có chữ ký. Giữ bước để tính
+      // token cho cả phản hồi, nhưng không mở một bảng chi tiết trống.
+      final emptyClaudeBlock =
+          step.type == 'PLANNER_RESPONSE' &&
+          step.status == 'DONE' &&
+          (step.provider == 'claude-cli' ||
+              (step.provider.isEmpty && step.model.startsWith('claude-')));
+      if (emptyClaudeBlock) continue;
       actions.add(TurnAction(kind: TurnActionKind.other, step: step));
     }
   }
   return actions;
 }
 
-/// Dòng metadata agy đứng đầu kết quả tool (`Created At:`, `Completed At:`, `Duration:`). Không phải
-/// nội dung cần đọc trong dialog nên bỏ khi xem trước; thời gian của lượt hiện ở nhãn phản hồi.
-final _agyMetaLine = RegExp(r'^(Created At|Completed At|Duration):');
+extension AgyActionDisplay on AgentStep {
+  String get agyDuration {
+    final value = agyResult?.duration ?? '';
+    if (value.isNotEmpty) return value;
+    final elapsed = agyResult?.completedAt?.difference(createdAt);
+    if (elapsed == null || elapsed.isNegative) return '';
+    if (elapsed.inSeconds < 60) return '${elapsed.inSeconds}s';
+    return '${elapsed.inMinutes}m ${elapsed.inSeconds % 60}s';
+  }
 
-/// Nội dung xem trước của một mục text trong dialog actions: bỏ dòng metadata agy, giữ phần còn lại.
-String actionPreviewText(String content) {
-  return content
-      .split('\n')
-      .where((line) => !_agyMetaLine.hasMatch(line.trimLeft()))
-      .join('\n')
-      .trim();
+  String get agyResultLabel => [
+    'Kết quả #$stepIndex',
+    if (status == 'ERROR' || status == 'FAILED') 'Lỗi',
+    if (status == 'CANCELED' || status == 'CANCELLED') 'Đã hủy',
+    if (status == 'RUNNING') 'Đang chạy',
+  ].join(' · ');
+}
+
+// Chỉ bản cũ chưa có toolUseId mới dùng quy tắc N + vị trí tool của agy.
+// Không tự ghép lại kết quả mà server mới đã đánh dấu thiếu liên kết.
+String _callKey(AgentStep step, int index, ToolCallInfo call) {
+  if (call.toolUseId.isNotEmpty) return call.toolUseId;
+  if (step.type != 'PLANNER_RESPONSE' ||
+      (step.provider.isNotEmpty && step.provider != 'agy')) {
+    return '';
+  }
+  return 'legacy-agy:${step.stepIndex + index + 1}';
+}
+
+/// Tương thích bản ghi từ máy chủ cũ. Server mới đã tách thời gian nên không cắt lần hai.
+AgentStep _normalizeLegacyResult(AgentStep step) {
+  if (step.agyResult != null ||
+      step.type != 'GENERIC' ||
+      step.source != 'MODEL' ||
+      !step.content.startsWith('Created At:')) {
+    return step;
+  }
+  final lines = step.content.split('\n');
+  final start = DateTime.tryParse(
+    lines.first.substring('Created At:'.length).trim(),
+  );
+  if (start == null) return step;
+  var i = 0;
+  DateTime? end;
+  var duration = '';
+  while (i < lines.length && lines[i] == lines.first) {
+    i++;
+    if (i < lines.length && lines[i].startsWith('Completed At:')) {
+      end = DateTime.tryParse(
+        lines[i].substring('Completed At:'.length).trim(),
+      );
+      if (end != null) i++;
+    }
+    if (i < lines.length && lines[i].startsWith('Duration:')) {
+      final value = lines[i].substring('Duration:'.length).trim();
+      if (!RegExp(r'^[0-9].*s$').hasMatch(value)) break;
+      duration = value;
+      i++;
+    }
+  }
+  return step.copyWith(
+    content: lines.skip(i).join('\n').trim(),
+    createdAt: start,
+    agyResult: AgyToolResult(
+      toolUseId: 'legacy-agy:${step.stepIndex}',
+      completedAt: end,
+      duration: duration,
+    ),
+  );
 }
 
 /// Thư mục cha của một đường dẫn, rút gọn còn tối đa [maxSegments] đoạn cuối (ví dụ `…/lib/features/x`).

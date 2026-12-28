@@ -19,7 +19,6 @@ class ContextUsageSlot extends StatelessWidget {
     required this.onClose,
     this.repository = const HttpContextUsageRepository(),
     this.refreshKey,
-    this.unavailableReason,
   });
 
   final bool open;
@@ -28,7 +27,6 @@ class ContextUsageSlot extends StatelessWidget {
   final VoidCallback onClose;
   final ContextUsageRepository repository;
   final Object? refreshKey;
-  final String? unavailableReason;
 
   @override
   Widget build(BuildContext context) {
@@ -53,7 +51,6 @@ class ContextUsageSlot extends StatelessWidget {
                 conversationId: conversationId,
                 repository: repository,
                 refreshKey: refreshKey,
-                unavailableReason: unavailableReason,
                 onClose: onClose,
               ),
             ),
@@ -73,7 +70,6 @@ class ContextUsagePanel extends StatelessWidget {
     required this.onClose,
     this.repository = const HttpContextUsageRepository(),
     this.refreshKey,
-    this.unavailableReason,
   });
 
   final String serverAddress;
@@ -81,7 +77,6 @@ class ContextUsagePanel extends StatelessWidget {
   final VoidCallback onClose;
   final ContextUsageRepository repository;
   final Object? refreshKey;
-  final String? unavailableReason;
 
   @override
   Widget build(BuildContext context) {
@@ -101,7 +96,6 @@ class ContextUsagePanel extends StatelessWidget {
             conversationId: conversationId,
             repository: repository,
             refreshKey: refreshKey,
-            unavailableReason: unavailableReason,
             onClose: onClose,
           ),
         ),

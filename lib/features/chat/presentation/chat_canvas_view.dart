@@ -49,7 +49,6 @@ import 'package:muop_agent/features/chat/presentation/permission_mode_chip.dart'
 import 'package:muop_agent/features/delegation/presentation/pm_mode_chip.dart';
 import 'package:muop_agent/features/delegation/presentation/pm_plan_banner_card.dart';
 import 'package:muop_agent/core/di/app_dependencies.dart';
-import 'package:muop_agent/features/bridge/domain/peer_models.dart';
 import 'package:muop_agent/features/chat/presentation/quota_detail_sheet.dart';
 import 'package:muop_agent/features/chat/presentation/run_command_dialog.dart';
 import 'package:muop_agent/features/chat/presentation/text_tail.dart';
@@ -110,7 +109,6 @@ class ChatCanvasView extends StatefulWidget {
     required this.availableAgents,
     required this.availableModels,
     this.modelLabels = const {},
-    this.blockedReason,
     this.syncBlockedReason,
     this.onRetrySync,
     this.effortLevels = const [],
@@ -155,8 +153,6 @@ class ChatCanvasView extends StatefulWidget {
     this.agyAccountStore,
     this.serverBaseUrl = '',
     this.workspaceRoot = '',
-    this.peerHost = '',
-    this.isPeerSession = false,
     required this.onStopTurn,
     this.onAnswerPermission,
     this.onAnswerPlan,
@@ -210,9 +206,6 @@ class ChatCanvasView extends StatefulWidget {
   /// Nhãn hiển thị theo id model (lấy từ `agy models`)
   final Map<String, String> modelLabels;
 
-  /// Lý do khóa khung chat (ví dụ máy phụ mất kết nối). Null = được phép gửi.
-  final String? blockedReason;
-
   /// Lý do khóa toàn bộ thao tác chat theo trạng thái đồng bộ/kết nối/tải hội thoại
   /// (vd. "Đang tải hội thoại…", "Mất kết nối", "Đang đồng bộ tin mới…", "Đang xác nhận tin đầu…").
   /// Null = đồng bộ sẵn sàng.
@@ -227,7 +220,7 @@ class ChatCanvasView extends StatefulWidget {
   /// Giới hạn context theo model id, dùng để hiển thị mức đã dùng trên chip context
   final Map<String, int> modelContextLimits;
 
-  /// Phạm vi quota theo model đang chọn ở chatbox (`agy`, `claude`, `peer:agy`, `peer:claude`)
+  /// Phạm vi quota theo model đang chọn ở chatbox (`agy`, `claude`, `codex`)
   final String quotaScope;
 
   /// Model đang chọn ở chatbox (dùng để chọn nhóm quota bên trong agy)
@@ -278,11 +271,6 @@ class ChatCanvasView extends StatefulWidget {
   /// Thư mục project gốc do server cấu hình (fallback khi chưa có project được chọn)
   final String workspaceRoot;
 
-  /// Tên máy phụ đang kết nối (dùng cho tiêu đề khối model của máy phụ)
-  final String peerHost;
-
-  /// Conversation đang mở chạy trên máy phụ: chỉ hiện model của máy phụ
-  final bool isPeerSession;
   final VoidCallback onStopTurn;
 
   /// Trả lời yêu cầu quyền dùng tool của Claude (`true` = cho phép). Trả về `null` khi máy chủ nhận,

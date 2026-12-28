@@ -40,13 +40,11 @@ class ScreenRepositoryImpl implements ScreenRepository {
     String Function()? baseUrlOf,
     Future<List<String>> Function()? localIpsOf,
     bool? preferStream,
-    bool ownsGateway = false,
   }) : this._internal(
          gateway,
          baseUrlOf ?? (() => gateway.connectedBaseUrl),
          localIpsOf ?? readLocalIpAddresses,
          preferStream ?? !kIsWeb,
-         ownsGateway,
        );
 
   ScreenRepositoryImpl._internal(
@@ -54,7 +52,6 @@ class ScreenRepositoryImpl implements ScreenRepository {
     this._baseUrlOf,
     this._localIpsOf,
     this._preferStream,
-    this._ownsGateway,
   ) {
     _gatewaySubs.add(
       _gateway.on('screen:status').listen((data) {
@@ -93,25 +90,10 @@ class ScreenRepositoryImpl implements ScreenRepository {
     );
   }
 
-  /// Tạo một repository có kết nối Socket.IO riêng tới một máy phụ (máy bridge) để xem & điều khiển
-  /// màn hình trực tiếp mà không đổi địa chỉ server toàn cục của app. Gọi [dispose] khi đóng/đổi máy.
-  factory ScreenRepositoryImpl.connectDirect(String address) {
-    final base = normalizeBaseUrl(address);
-    final gateway = SocketGateway();
-    final repo = ScreenRepositoryImpl(
-      gateway,
-      baseUrlOf: () => base,
-      ownsGateway: true,
-    );
-    gateway.connect(base);
-    return repo;
-  }
-
   final SocketGateway _gateway;
   final String Function() _baseUrlOf;
   final Future<List<String>> Function() _localIpsOf;
   final bool _preferStream;
-  final bool _ownsGateway;
   final List<StreamSubscription<dynamic>> _gatewaySubs = [];
   ScreenStatus _current = const ScreenStatus();
   bool? _isRemoteClient;
@@ -760,18 +742,5 @@ class ScreenRepositoryImpl implements ScreenRepository {
     final host = app?.host ?? '';
     if (host.isEmpty) return serverViewerUrl;
     return served.replace(host: host).toString();
-  }
-
-  @override
-  void dispose() {
-    if (!_ownsGateway) return;
-    for (final sub in _gatewaySubs) {
-      sub.cancel();
-    }
-    _gatewaySubs.clear();
-    _gateway.disconnect();
-    _controller.close();
-    _remoteController.close();
-    _inputBlockedController.close();
   }
 }

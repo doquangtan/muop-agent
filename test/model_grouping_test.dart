@@ -155,9 +155,6 @@ void main() {
           'agy:gemini-4-hydrogen-high',
           'agy:gemini-4-neon-high',
           'agy:gemini-3.8-flash-medium',
-          'peer:agy:claude-opus-5-5-high',
-          'peer:agy:gemini-4-argon-high',
-          'peer:claude-cli:claude-haiku-5-5',
         ],
         const {
           'claude-cli:claude-sonnet-5-5': 'Claude Sonnet 5.5',
@@ -167,9 +164,6 @@ void main() {
           'agy:gemini-4-hydrogen-high': 'Gemini 4 Hydrogen (High)',
           'agy:gemini-4-neon-high': 'Gemini 4 Neon (High)',
           'agy:gemini-3.8-flash-medium': 'Gemini 3.8 Flash (Medium)',
-          'peer:agy:claude-opus-5-5-high': 'Claude Opus 5.5 (High)',
-          'peer:agy:gemini-4-argon-high': 'Gemini 4 Argon (High)',
-          'peer:claude-cli:claude-haiku-5-5': 'Claude Haiku 5.5',
         },
       );
 
@@ -182,9 +176,6 @@ void main() {
         'agy:claude-opus-5-5',
         'agy:gpt-oss-120b',
         'agy:gemini-pro-orchestrator',
-        'peer:claude-cli:claude-haiku-5-5',
-        'peer:agy:gemini-4-argon',
-        'peer:agy:claude-opus-5-5',
       ]);
     });
   });

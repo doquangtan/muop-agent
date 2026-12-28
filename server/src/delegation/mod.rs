@@ -856,7 +856,6 @@ async fn start_task_inner(
         agent_name: String::new(),
         model: chosen_model.clone(),
         images: Vec::new(),
-        remote_project: None,
         client_message_id: None,
         pm_mode: false,
         agy_account_id: None,
@@ -877,10 +876,7 @@ async fn start_task_inner(
     let now = Utc::now().to_rfc3339();
     let task_id = format!("dt-{}", Uuid::new_v4().simple());
     let title = if req.title.trim().is_empty() {
-        let label = if let Some(slug) = chosen_model
-            .trim_start_matches("peer:")
-            .strip_prefix("codex:")
-        {
+        let label = if let Some(slug) = chosen_model.strip_prefix("codex:") {
             let (base, _) = crate::chat::split_codex_effort(slug);
             crate::scanner::codex_display_name(&base, "")
         } else {
@@ -1001,7 +997,7 @@ pub async fn reply_task(
             .map(str::trim)
             .filter(|m| !m.is_empty())
             .unwrap_or(&row.assigned_model);
-        if provider_source_of_model(model) != row.child_provider || model.starts_with("peer:") {
+        if provider_source_of_model(model) != row.child_provider {
             return Err((409, "Chưa thể tiếp tục task qua provider khác mà vẫn giữ theo dõi worker. Hãy tạo task thay thế với model đó.".to_string()));
         }
         // Dữ liệu hội thoại agy nằm riêng theo tài khoản: không đổi tài khoản của worker đang có
@@ -1028,7 +1024,6 @@ pub async fn reply_task(
         agent_name: String::new(),
         model: row.assigned_model.clone(),
         images: Vec::new(),
-        remote_project: None,
         client_message_id: None,
         pm_mode: false,
         agy_account_id: None,
@@ -1506,7 +1501,6 @@ fn finish_worker(state: &AppState, row: &DelegatedTaskRow, finish: WorkerFinish)
                     agent_name: String::new(),
                     model: next_model.clone(),
                     images: Vec::new(),
-                    remote_project: None,
                     client_message_id: None,
                     pm_mode: false,
                     agy_account_id: None,
@@ -2513,6 +2507,7 @@ mod tests {
             "id": "T-fix",
             "title": "Sửa hàm add",
             "role": "coder",
+            "model": "claude-cli:claude-sonnet-5-5-high",
             "scopeFiles": ["src/calc.rs"],
             "dependsOn": [],
             "prompt": "Sửa hàm add trả về a + b"
@@ -2555,6 +2550,7 @@ mod tests {
             "id": "T-retest",
             "title": "Kiểm thử lại",
             "role": "tester",
+            "model": "claude-cli:claude-sonnet-5-5-high",
             "dependsOn": ["T-fix"],
             "prompt": "Chạy lại cargo test"
         }))

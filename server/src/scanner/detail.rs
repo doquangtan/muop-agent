@@ -444,6 +444,7 @@ pub(super) fn get_single_session_in_root(
                     image_count: 0,
                     image_urls: Vec::new(),
                     file_names: Vec::new(),
+                    agy_result: None,
                     pm_mode: false,
                 });
             }
@@ -681,6 +682,7 @@ pub(super) fn read_steps_page_from_file(
     let file = fs::File::open(path).ok()?;
     let reader = BufReader::new(file);
 
+    let full = FullTranscript::new(path);
     let target_step = before_step.unwrap_or(usize::MAX);
     let mut candidate_deque: VecDeque<AgentStep> = VecDeque::new();
     let mut fallback_step_index: usize = 0;
@@ -709,7 +711,7 @@ pub(super) fn read_steps_page_from_file(
             continue;
         }
 
-        restore_truncated_fields(&mut map, step_index, path);
+        full.restore(&mut map);
         let step = parse_single_agent_step(&map, step_index, file_modified);
         candidate_deque.push_back(step);
         if candidate_deque.len() > limit {
@@ -718,6 +720,7 @@ pub(super) fn read_steps_page_from_file(
     }
 
     let mut page_steps: Vec<AgentStep> = candidate_deque.into_iter().collect();
+    super::transcript_index::attach_agy_tool_results(&mut page_steps, session_id);
     strip_pm_context_in_steps(&mut page_steps);
     let earliest_step_index = page_steps.first().map(|s| s.step_index).unwrap_or(0);
     let has_more = earliest_step_index > 0;

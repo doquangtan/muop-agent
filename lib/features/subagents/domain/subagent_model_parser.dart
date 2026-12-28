@@ -1,4 +1,3 @@
-import 'package:muop_agent/features/bridge/domain/peer_models.dart';
 import 'package:muop_agent/features/chat/domain/model_groups.dart';
 
 /// Thông tin model đã tách bạch để hiển thị nhất quán trên mọi giao diện sub-agent:
@@ -11,7 +10,6 @@ class SubagentModelInfo {
     required this.modelName,
     required this.effortKey,
     required this.effortLabel,
-    this.isPeer = false,
   });
 
   final String rawId;
@@ -20,13 +18,11 @@ class SubagentModelInfo {
   final String modelName;
   final String effortKey;
   final String effortLabel;
-  final bool isPeer;
 
   bool get hasModel => modelName.isNotEmpty;
   bool get hasEffort => effortKey.isNotEmpty;
 
-  String get displayModel =>
-      hasModel ? (isPeer ? '$modelName (máy phụ)' : modelName) : 'Tự động';
+  String get displayModel => hasModel ? modelName : 'Tự động';
 }
 
 const List<String> _allKnownEfforts = [
@@ -48,17 +44,14 @@ SubagentModelInfo parseSubagentModelInfo({
   String fallbackProvider = '',
 }) {
   final trimmed = rawModel.trim();
-  final isPeer = trimmed.startsWith('peer:');
-  final unwrapped = remoteModelId(trimmed);
-
   String providerKey = '';
-  String bare = unwrapped;
-  final colon = unwrapped.indexOf(':');
+  String bare = trimmed;
+  final colon = trimmed.indexOf(':');
   if (colon >= 0) {
-    providerKey = unwrapped.substring(0, colon).toLowerCase();
-    bare = unwrapped.substring(colon + 1);
+    providerKey = trimmed.substring(0, colon).toLowerCase();
+    bare = trimmed.substring(colon + 1);
   } else {
-    final lower = unwrapped.toLowerCase();
+    final lower = trimmed.toLowerCase();
     if (lower.startsWith('claude-')) {
       providerKey = 'claude-cli';
     } else if (isCodexModelId(lower)) {
@@ -70,7 +63,7 @@ SubagentModelInfo parseSubagentModelInfo({
     }
   }
 
-  final parsed = parseModelId(unwrapped, levels: _allKnownEfforts);
+  final parsed = parseModelId(trimmed, levels: _allKnownEfforts);
   final parsedEffort = (parsed.effort ?? '').trim().toLowerCase();
   final resolvedEffort = explicitEffort.trim().isNotEmpty
       ? explicitEffort.trim().toLowerCase()
@@ -96,7 +89,6 @@ SubagentModelInfo parseSubagentModelInfo({
         : _formatModelName(groupBare),
     effortKey: resolvedEffort,
     effortLabel: _effortDisplayLabel(resolvedEffort),
-    isPeer: isPeer,
   );
 }
 

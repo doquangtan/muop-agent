@@ -115,15 +115,6 @@ pub fn execute_git_commit(
         );
     }
 
-    if !crate::fsmount::mount_reachable(project_path) {
-        return fail(
-            StatusCode::BAD_REQUEST,
-            "Thư mục mount đã mất kết nối với máy gửi.".to_string(),
-            "MountDisconnected",
-            String::new(),
-        );
-    }
-
     let p = PathBuf::from(project_path);
     if !p.exists() || !p.is_dir() {
         return fail(

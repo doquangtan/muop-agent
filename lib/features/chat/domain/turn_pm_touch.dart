@@ -16,6 +16,7 @@ const pmMutatingTools = <String>{
   'pm_add_task',
   'pm_skip_task',
   'pm_edit_plan',
+  'pm_edit_task',
   'pm_report_verification',
 };
 

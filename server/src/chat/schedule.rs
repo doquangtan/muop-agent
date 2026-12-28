@@ -144,7 +144,6 @@ async fn fire(state: AppState, dto: ScheduledSendDto) {
         agent_name: dto.agent_name.clone(),
         model: dto.model.clone(),
         images: Vec::new(),
-        remote_project: None,
         client_message_id: None,
         pm_mode: false,
         agy_account_id: None,

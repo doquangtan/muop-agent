@@ -71,7 +71,7 @@ impl CeilingHit {
     pub fn explicit_error(&self, model: &str) -> String {
         format!(
             "Model {model} bị chặn: cùng CLI với điều phối viên và quota 5h còn lại {}% < mức tối thiểu {}%. \
-Chọn model của CLI khác hoặc để trống để server tự chọn.",
+Chọn model của CLI khác.",
             self.remaining, self.ceiling
         )
     }
@@ -85,8 +85,8 @@ fn provider_prefix(model: &str) -> Option<&'static str> {
 }
 
 /// Hai model dùng chung hạn mức quota? Cùng provider (tiền tố `claude-cli:` / `agy:` / `codex:`); với agy chỉ
-/// khác khi cả hai đều biết họ model (Gemini; Claude/GPT) và họ khác nhau. Model máy phụ (`peer:`) hay không rõ
-/// provider thì coi là không dùng chung.
+/// khác khi cả hai đều biết họ model (Gemini; Claude/GPT) và họ khác nhau. Model không rõ provider
+/// thì coi là không dùng chung.
 pub fn shares_quota_with_coordinator(coordinator_model: &str, candidate_model: &str) -> bool {
     let (Some(a), Some(b)) = (
         provider_prefix(coordinator_model),
@@ -773,7 +773,6 @@ mod tests {
     fn other_cli_or_missing_data_never_blocks() {
         assert!(evaluate(CLAUDE, &state(20, Some(1)), "codex:gpt-6-sol-high").is_none());
         assert!(evaluate(CLAUDE, &state(20, Some(1)), "agy:gemini-4-neon-high").is_none());
-        assert!(evaluate(CLAUDE, &state(20, Some(1)), "peer:claude-cli:x").is_none());
         // Không có dữ liệu quota: không chặn
         assert!(evaluate(CLAUDE, &state(20, None), CLAUDE_WORKER).is_none());
         // Không rõ điều phối viên: không kiểm tra
@@ -985,7 +984,7 @@ mod tests {
         assert_eq!(
             err,
             "Model claude-cli:x bị chặn: cùng CLI với điều phối viên và quota 5h còn lại 15% < mức tối thiểu 20%. \
-Chọn model của CLI khác hoặc để trống để server tự chọn."
+Chọn model của CLI khác."
         );
         assert!(hit.selection_reason().contains(CEILING_ERROR_MARK));
         assert!(err.contains(CEILING_ERROR_MARK));

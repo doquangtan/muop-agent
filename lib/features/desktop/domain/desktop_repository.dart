@@ -1,7 +1,7 @@
 import 'package:muop_agent/features/desktop/domain/desktop_entities.dart';
 
 /// Interface (domain) điều khiển desktop không chiếm chuột (AT-SPI, XDG, MPRIS, chính sách chuột).
-/// Mọi lời gọi nhận [serverAddress] để dùng được cho cả máy chủ chính lẫn máy cầu nối (Bridge peer).
+/// Mọi lời gọi nhận [serverAddress] để chọn máy chủ cần điều khiển.
 abstract class DesktopRepository {
   /// Kiểm tra trạng thái trợ năng, khả năng hỗ trợ và chính sách chuột (`GET /api/desktop/status`).
   Future<DesktopStatus> fetchStatus(String serverAddress);

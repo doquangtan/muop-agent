@@ -169,7 +169,7 @@ class _CoordinatorSwitchSheetState extends State<CoordinatorSwitchSheet> {
     final levels = resolveEffortLevels(meta.effortLevels);
     final usableModels = meta.models
         .map((m) => m.trim())
-        .where((m) => m.isNotEmpty && !m.startsWith('peer:'))
+        .where((m) => m.isNotEmpty)
         .toList();
     final groupsByCli = {
       for (final cli in _CoordinatorCli.values)

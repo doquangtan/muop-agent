@@ -11,7 +11,7 @@
 //! cũng tiếp tục đúng conversation. Conversation đích được trả về để giao diện chuyển sang đó (như lượt
 //! tạo conversation mới), nên không cần đồng bộ luồng sự kiện của đích về conversation nguồn.
 
-use crate::bridge::continuation::{best_share_url, build_delta_prompt, build_handoff_prompt};
+use crate::chat::handoff_prompt::{build_delta_prompt, build_handoff_prompt, share_url};
 use crate::chat::thread;
 use crate::chat::{self, AppState};
 use crate::infra::store::{self, LocalHandoffRow, ThreadMemberRow};
@@ -28,8 +28,6 @@ use tokio::sync::oneshot;
 pub(super) const CLIENT_PREFIX: &str = "handoff:";
 /// Thời gian chờ conversation đích xuất hiện (agy có thể mất vài giây để tạo cuộc hội thoại mới)
 const TARGET_WAIT: Duration = Duration::from_secs(60);
-/// Nhãn nguồn trong prompt bàn giao: cùng máy, nên ghi rõ là máy này
-const SAME_MACHINE: &str = "máy này";
 
 static WAITERS: OnceLock<Mutex<HashMap<String, oneshot::Sender<String>>>> = OnceLock::new();
 
@@ -207,7 +205,7 @@ pub async fn send_routed_attempt(
             if store::thread_member(&cid).is_some() {
                 return true;
             }
-            if model.is_empty() || model.starts_with("peer:") {
+            if model.is_empty() {
                 return false;
             }
             let Some(session) = scanner::get_single_session_with_streams(&cid, &HashMap::new())
@@ -297,7 +295,7 @@ async fn handoff_inner(state: AppState, req: HandoffRequest) -> ChatSendResponse
     if ui_cid.is_empty() {
         return error("", "", "Chọn conversation trước khi đổi model");
     }
-    if model.is_empty() || model.starts_with("peer:") {
+    if model.is_empty() {
         return error(&ui_cid, "", "Model không hợp lệ để bàn giao");
     }
     let prompt = req.prompt.trim().to_string();
@@ -404,7 +402,6 @@ async fn handoff_inner(state: AppState, req: HandoffRequest) -> ChatSendResponse
                 agent_name: req.agent_name.trim().to_string(),
                 model,
                 images: req.images.clone(),
-                remote_project: None,
                 // Mã gốc đã được khử trùng ở `handoff`; lượt con dùng mã riêng để không đăng ký lại cùng mã
                 client_message_id: req
                     .client_message_id
@@ -458,7 +455,7 @@ async fn handoff_inner(state: AppState, req: HandoffRequest) -> ChatSendResponse
                 .collect();
             (
                 row.target_conversation_id.clone(),
-                build_delta_prompt(&delta, SAME_MACHINE, None, &prompt),
+                build_delta_prompt(&delta, &prompt, Some(&share_url(&src))),
             )
         }
         None => {
@@ -470,17 +467,9 @@ async fn handoff_inner(state: AppState, req: HandoffRequest) -> ChatSendResponse
             .ok()
             .flatten();
             let pages = share.map(|p| p.total_pages).unwrap_or(0);
-            let share_url = best_share_url(&src, "");
             (
                 String::new(),
-                build_handoff_prompt(
-                    &src_sess,
-                    Some(&share_url),
-                    pages,
-                    SAME_MACHINE,
-                    None,
-                    &prompt,
-                ),
+                build_handoff_prompt(&src_sess, Some(&share_url(&src)), pages, &prompt),
             )
         }
     };
@@ -517,7 +506,6 @@ async fn handoff_inner(state: AppState, req: HandoffRequest) -> ChatSendResponse
         agent_name: req.agent_name.trim().to_string(),
         model: model.clone(),
         images: req.images.clone(),
-        remote_project: None,
         client_message_id: Some(client_id.clone()),
         pm_mode: req.pm_mode,
         // Conversation đích mới của agy sandbox được gắn tài khoản lúc tạo (đã có thì dùng tài khoản đã gắn)
@@ -623,14 +611,15 @@ async fn handoff_inner(state: AppState, req: HandoffRequest) -> ChatSendResponse
     }
 }
 
-/// Provider đích của một model: `codex-cli` cho `codex:`, còn lại theo quy tắc chung của bridge
-/// (bridge chỉ biết Claude và agy nên không được dùng trực tiếp cho model Codex).
+/// Provider đích của một model: `codex` cho `codex:`, `claude-cli` cho model Claude, còn lại là `agy`
 fn source_of_model(model: &str) -> &'static str {
-    let raw = model.trim().strip_prefix("peer:").unwrap_or(model.trim());
+    let raw = model.trim();
     if raw.starts_with(chat::CODEX_PREFIX) {
         chat::CODEX_SOURCE
+    } else if raw.starts_with("claude-cli:") || raw == "sonnet" || raw == "opus" || raw == "haiku" {
+        "claude-cli"
     } else {
-        crate::bridge::continuation::source_of_model(model)
+        "agy"
     }
 }
 
@@ -678,7 +667,6 @@ mod tests {
             agent_name: String::new(),
             model: String::new(),
             images: Vec::new(),
-            remote_project: None,
             client_message_id: client_id.map(str::to_string),
             pm_mode: false,
             agy_account_id: None,

@@ -11,8 +11,6 @@ import 'package:muop_agent/core/storage/local_config_store.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/features/agent_map/presentation/agent_map_screen.dart';
 import 'package:muop_agent/features/api_docs/data/openapi_fallback_spec.dart';
-import 'package:muop_agent/features/bridge/domain/bridge_entities.dart';
-import 'package:muop_agent/features/bridge/domain/bridge_repository.dart';
 import 'package:muop_agent/features/chat/domain/chat_entities.dart';
 import 'package:muop_agent/features/chat/domain/chat_repository.dart';
 import 'package:muop_agent/features/chat/domain/pending_new_conversation.dart';
@@ -20,13 +18,10 @@ import 'package:muop_agent/features/chat/presentation/chat_canvas_view.dart';
 import 'package:muop_agent/features/chat/presentation/outgoing_message_bubble.dart';
 import 'package:muop_agent/features/connection/domain/connection_repository.dart';
 import 'package:muop_agent/features/dashboard/presentation/dashboard_screen.dart';
-import 'package:muop_agent/features/fsmount/domain/fsmount_entities.dart';
-import 'package:muop_agent/features/fsmount/domain/fsmount_repository.dart';
 import 'package:muop_agent/features/interactions/domain/interaction_entities.dart';
 import 'package:muop_agent/features/interactions/domain/interactions_repository.dart';
 import 'package:muop_agent/features/projects/domain/project_entities.dart';
 import 'package:muop_agent/features/projects/domain/projects_repository.dart';
-import 'package:muop_agent/features/quota/domain/quota_entities.dart';
 import 'package:muop_agent/features/server_files/domain/server_file_entities.dart';
 import 'package:muop_agent/features/server_files/domain/server_files_repository.dart';
 import 'package:muop_agent/features/sessions/data/conversation_sync_controller.dart';
@@ -582,120 +577,6 @@ class _FakeServerFilesRepo implements ServerFilesRepository {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-class _FakeBridgeRepo implements BridgeRepository {
-  final _events = StreamController<BridgeEvent>.broadcast(sync: true);
-
-  @override
-  Future<BridgeStatus> fetchStatus(String address) async =>
-      const BridgeStatus(url: '', connected: false, error: '');
-
-  @override
-  Future<BridgeStatus> setPeer(String address, {required String url}) async =>
-      const BridgeStatus(url: '', connected: false, error: '');
-
-  @override
-  Future<BridgeSendResult> sendPrompt(
-    String address, {
-    required String prompt,
-    required String projectPath,
-    String conversationId = '',
-    String model = '',
-    List<Map<String, dynamic>> images = const [],
-  }) async => const BridgeSendResult(ok: false, error: 'not configured');
-
-  @override
-  Future<BridgeSendResult> continueConversation(
-    String address, {
-    required String conversationId,
-    required String prompt,
-    required String projectPath,
-    required String model,
-    String agentName = '',
-    List<Map<String, dynamic>> images = const [],
-  }) async => const BridgeSendResult(ok: false, error: 'not configured');
-
-  @override
-  Future<PeerMeta> fetchPeerMeta(String address) async =>
-      PeerMeta.failure('off');
-
-  @override
-  Future<List<Map<String, dynamic>>> fetchPeerSessions(String address) async =>
-      const [];
-
-  @override
-  Future<Map<String, dynamic>?> fetchPeerSession(
-    String address, {
-    required String id,
-  }) async => null;
-
-  @override
-  Future<QuotaReport?> fetchPeerQuota(
-    String address, {
-    required String provider,
-  }) async => null;
-
-  @override
-  Future<BridgeSendResult> stopTurn(
-    String address, {
-    required String conversationId,
-  }) async => const BridgeSendResult(ok: true, error: '');
-
-  @override
-  Future<({PendingClaudeInteraction? interaction, String error})>
-  fetchPendingInteraction(
-    String address, {
-    required String conversationId,
-  }) async => (interaction: null, error: '');
-
-  @override
-  Future<String?> respondInteraction(
-    String address, {
-    required String conversationId,
-    required String toolUseId,
-    required String projectPath,
-    required String model,
-    required String decision,
-    List<Map<String, String>> answers = const [],
-    String feedback = '',
-  }) async => null;
-
-  @override
-  Stream<BridgeEvent> watchEvents() => _events.stream;
-
-  Future<void> close() => _events.close();
-}
-
-class _FakeFsmountRepo implements FsmountRepository {
-  @override
-  Stream<void> get changes => const Stream.empty();
-
-  @override
-  Future<MountListResult> listLocal(String address) async =>
-      const MountListResult(ok: true, mounts: []);
-
-  @override
-  Future<MountListResult> listPeer(String address) async =>
-      const MountListResult(ok: true, mounts: []);
-
-  @override
-  Future<MountActionResult> mountPeer(
-    String address, {
-    required String projectPath,
-  }) async => const MountActionResult(ok: true);
-
-  @override
-  Future<MountActionResult> unmountPeer(
-    String address, {
-    required String projectPath,
-  }) async => const MountActionResult(ok: true);
-
-  @override
-  Future<MountActionResult> unmountLocal(
-    String address, {
-    required String mountPoint,
-  }) async => const MountActionResult(ok: true);
-}
-
 final _t0 = DateTime.utc(2026, 12, 23, 10, 0, 0);
 
 SessionSummary _summary(
@@ -772,7 +653,6 @@ void main() {
       _FakeSessionRepo sessionsRepo,
       _FakeChatRepo chatRepo,
       _FakeInteractionsRepo interactionsRepo,
-      _FakeBridgeRepo bridgeRepo,
       ConversationSyncController syncController,
     })
   >
@@ -785,7 +665,6 @@ void main() {
     final sessionsRepo = _FakeSessionRepo();
     final chatRepo = _FakeChatRepo();
     final interactionsRepo = _FakeInteractionsRepo();
-    final bridgeRepo = _FakeBridgeRepo();
     final syncController = ConversationSyncController(
       gateway: transport,
       serverAddress: 'http://127.0.0.1:8787',
@@ -797,7 +676,6 @@ void main() {
       syncController.dispose();
       await transport.close();
       await sessionsRepo.close();
-      await bridgeRepo.close();
     });
 
     await tester.pumpWidget(
@@ -820,12 +698,9 @@ void main() {
             interactionsRepository: interactionsRepo,
             projectsRepository: _FakeProjectsRepo(),
             serverFilesRepository: _FakeServerFilesRepo(),
-            bridgeRepository: bridgeRepo,
-            fsmountRepository: _FakeFsmountRepo(),
             syncController: syncController,
             enableSetupCheck: false,
             enableInitialQuotaFetch: false,
-            enableInitialPeerRefresh: false,
           ),
         ),
       ),
@@ -859,7 +734,6 @@ void main() {
       sessionsRepo: sessionsRepo,
       chatRepo: chatRepo,
       interactionsRepo: interactionsRepo,
-      bridgeRepo: bridgeRepo,
       syncController: syncController,
     );
   }
@@ -1316,6 +1190,77 @@ void main() {
         findsOneWidget,
       );
       expect(find.byType(OutgoingMessageBubble), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Claude /compact thay tin đã gửi bằng một lệnh duy nhất phía trên phản hồi',
+    (tester) async {
+      final env = await pumpDashboard(tester);
+      const root = 'conv-compact';
+      env.transport.onAck = (event, data) async => {
+        'ok': true,
+        'rootId': root,
+        'throughCursor': '1',
+        if (event == 'conversation:watch') ...{
+          'viewId': (data as Map)['viewId'],
+          'mode': 'latest',
+          'syncId': 'sync-compact',
+        },
+      };
+      env.sessionsRepo.onFetchSyncPage =
+          ({required address, required syncId, String? pageToken}) async =>
+              ConversationSyncPage(
+                ok: true,
+                rootId: root,
+                mode: 'latest',
+                throughCursor: '1',
+                upserts: const [],
+                session: _metaSession(root, 'Claude'),
+                hasMore: false,
+              );
+      env.sessionsRepo.emitSummaries([_summary(root, 'Claude')]);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.enterText(
+        find.byKey(const Key('composer-text-field')),
+        '/compact',
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('composer-send-button')));
+      await tester.pump();
+      expect(find.byType(OutgoingMessageBubble), findsOneWidget);
+      expect(find.text('Đã gửi'), findsOneWidget);
+
+      env.transport.dispatch('conversation:update', {
+        'rootId': root,
+        'fromCursor': '1',
+        'toCursor': '2',
+        'upserts': [
+          _step(
+            0,
+            stepId: 'command',
+            type: 'USER_INPUT',
+            content: '/compact',
+            clientMessageId: env.chatRepo.sendCalls.single.clientMessageId,
+          ).toJson(),
+          _step(
+            1,
+            stepId: 'result',
+            type: 'PLANNER_RESPONSE',
+            content: 'Đã nén ngữ cảnh.',
+          ).toJson(),
+        ],
+      });
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.byType(OutgoingMessageBubble), findsNothing);
+      expect(find.byKey(const Key('chat-user-bubble')), findsOneWidget);
+      expect(find.byKey(const Key('chat-ai-card')), findsOneWidget);
+      expect(
+        tester.getBottomLeft(find.text('/compact')).dy,
+        lessThan(tester.getTopLeft(find.text('Đã nén ngữ cảnh.')).dy),
+      );
     },
   );
 

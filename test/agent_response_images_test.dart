@@ -66,7 +66,6 @@ Future<void> _pump(
   WidgetTester tester,
   ConversationSession session, {
   Size size = const Size(1400, 1000),
-  bool peer = false,
 }) async {
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1.0;
@@ -80,7 +79,6 @@ Future<void> _pump(
       home: Scaffold(
         body: ChatCanvasView(
           session: session,
-          isPeerSession: peer,
           projects: const <ProjectWorkspace>[],
           selectedProject: null,
           availableAgents: const ['Coordinator'],
@@ -120,36 +118,6 @@ Iterable<String> _urls(WidgetTester tester, String key) => tester
     .map((widget) => widget.url);
 
 void main() {
-  testWidgets('Codex trên mobile chuyển URL qua bridge đúng một lần', (
-    tester,
-  ) async {
-    const user = '/api/chat/attachment?cid=c&codex=user-0&i=0';
-    const shot = '/api/bridge/attachment?cid=c&codex=tool-c1&i=0';
-    await _pump(
-      tester,
-      _session([
-        _step(
-          index: 0,
-          type: 'USER_INPUT',
-          content: 'Xem ảnh',
-        ).copyWith(imageUrls: [user], imageCount: 1),
-        _step(
-          index: 1,
-          type: 'PLANNER_RESPONSE',
-          content: _answer,
-          toolCalls: [_tool('exec', null)],
-        ).copyWith(imageUrls: [shot], imageCount: 1),
-      ]).copyWith(source: 'codex'),
-      size: const Size(360, 844),
-      peer: true,
-    );
-    expect(_urls(tester, 'user_images_0'), [
-      '/api/bridge/attachment?cid=c&codex=user-0&i=0',
-    ]);
-    expect(_urls(tester, 'ai_images_0'), [shot]);
-    expect(tester.takeException(), isNull);
-  });
-
   testWidgets('Codex tách ảnh người gửi và các ảnh của cùng một Action', (
     tester,
   ) async {

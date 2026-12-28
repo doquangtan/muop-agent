@@ -7,7 +7,7 @@
 //! - Steps cuối được đọc bằng seek theo chỉ mục khi cần; không giữ trong RAM.
 
 use super::transcript::{
-    finish, parse_single_agent_step, restore_truncated_fields, transcript_fingerprint,
+    finish, parse_single_agent_step, transcript_fingerprint, FullTranscript, AGY_INDEX_VERSION,
 };
 use super::*;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -28,6 +28,8 @@ static SYNC_LOCK: Mutex<()> = Mutex::new(());
 pub(super) struct ParserState {
     #[serde(default)]
     sync_epoch: String,
+    #[serde(default)]
+    index_version: u32,
     #[serde(default)]
     indexed_tail: String,
     /// Số byte đã xử lý (luôn trỏ tới đầu một dòng)
@@ -643,9 +645,10 @@ pub(super) fn sync_in_root(
 
     // State lưu trước khi có thời điểm lần gọi (`created_at`) được dựng lại một lần để có thời điểm đúng
     let stored = load_state_by_key(&key).filter(|s| {
-        s.spawned_subagents
-            .iter()
-            .all(|sp| !sp.created_at.is_empty())
+        s.index_version == AGY_INDEX_VERSION
+            && s.spawned_subagents
+                .iter()
+                .all(|sp| !sp.created_at.is_empty())
     });
     // A different fingerprint at the same length can be an in-place edit.
     let (mut state, reset) = match stored {
@@ -666,6 +669,7 @@ pub(super) fn sync_in_root(
     let mut file = fs::File::open(&path).ok()?;
     file.seek(SeekFrom::Start(state.indexed_bytes)).ok()?;
     let mut reader = BufReader::new(file);
+    let full = FullTranscript::new(&path);
     let mut offset = state.indexed_bytes;
     let mut rows: Vec<IndexRow> = Vec::new();
     let mut buf: Vec<u8> = Vec::new();
@@ -703,7 +707,7 @@ pub(super) fn sync_in_root(
             .and_then(|v| v.as_u64())
             .map(|v| v as usize)
             .unwrap_or(state.total_step_count);
-        restore_truncated_fields(&mut map, step_index, &path);
+        full.restore(&mut map);
         let seq = state.total_step_count;
         state.total_step_count += 1;
         feed(&mut state, &map, step_index, file_modified, &conv_id_re);
@@ -711,6 +715,7 @@ pub(super) fn sync_in_root(
     }
     state.indexed_bytes = offset;
     if reset {
+        state.index_version = AGY_INDEX_VERSION;
         state.sync_epoch = uuid::Uuid::new_v4().to_string();
     }
     state.indexed_tail = crate::conversation_sync::index_tail(&path, state.indexed_bytes)?;
@@ -733,37 +738,42 @@ pub(super) fn sync_in_root(
     Some(meta)
 }
 
-/// agy không gắn id cho kết quả tool: bước `GENERIC` ngay sau bước gọi tool là kết quả của tool đó (theo thứ
-/// tự). Chỉ gắn cho `call_mcp_tool` (kết quả MCP là JSON có trường đơn giản), phần còn lại bỏ qua để không
-/// gắn nhầm. Dòng tiêu đề `Created At` / `Completed At` được bỏ trước khi tóm tắt.
-pub(super) fn attach_agy_tool_results(steps: &mut [AgentStep]) {
-    let mut pending: std::collections::VecDeque<(usize, usize)> = std::collections::VecDeque::new();
+/// agy đánh số kết quả ngay sau bước gọi theo vị trí tool trong danh sách (bắt đầu từ 1).
+/// Hai lượt có thể ghi xen kẽ và hoàn thành ngược thứ tự. Chỉ tóm tắt khi ghép được duy nhất
+/// một lệnh MCP với kết quả. Bản thân GENERIC vẫn là một bước riêng trong transcript.
+pub(super) fn attach_agy_tool_results(steps: &mut [AgentStep], session_id: &str) {
+    let mut pending = HashMap::new();
     for i in 0..steps.len() {
         match steps[i].step_type.as_str() {
             "PLANNER_RESPONSE" => {
                 for j in 0..steps[i].tool_calls.len() {
-                    pending.push_back((i, j));
+                    let Some(expected) = steps[i].step_index.checked_add(j + 1) else {
+                        continue;
+                    };
+                    let id = format!(
+                        "agy:{session_id}:{}:{}:{j}",
+                        steps[i].step_index, steps[i].created_at
+                    );
+                    steps[i].tool_calls[j].tool_use_id = id;
+                    // Ghi cả tool khác để phát hiện trường hợp hai lệnh cùng chờ một số bước.
+                    pending
+                        .entry(expected)
+                        .and_modify(|slot| *slot = None)
+                        .or_insert(Some((i, j)));
                 }
             }
             "GENERIC" => {
-                let Some((si, tj)) = pending.pop_front() else {
+                let Some(Some((si, tj))) = pending.remove(&steps[i].step_index) else {
                     continue;
                 };
-                if steps[si].tool_calls[tj].name != "call_mcp_tool" {
-                    continue;
+                let (before, results) = steps.split_at_mut(i);
+                let call = &mut before[si].tool_calls[tj];
+                let result = &mut results[0];
+                if let Some(meta) = &mut result.agy_result {
+                    meta.tool_use_id.clone_from(&call.tool_use_id);
                 }
-                let body: String = steps[i]
-                    .content
-                    .lines()
-                    .filter(|l| {
-                        let t = l.trim_start();
-                        !t.starts_with("Created At:") && !t.starts_with("Completed At:")
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if !body.trim().is_empty() {
-                    steps[si].tool_calls[tj].result_brief =
-                        crate::tool_brief::brief_tool_result(&body);
+                if call.name == "call_mcp_tool" {
+                    call.result_brief = crate::tool_brief::brief_tool_result(&result.content);
                 }
             }
             _ => {}
@@ -816,7 +826,7 @@ fn ask_answer_lines(content: &str) -> std::collections::HashMap<usize, String> {
 /// agy không ghi đáp án câu hỏi thành tin người dùng: bước `GENERIC` ngay sau bước `ask_question` chứa các dòng
 /// `A1: …`, `A2: …` theo thứ tự câu hỏi. Dựng lại thành bước `USER_INPUT` đúng định dạng app gửi
 /// (`Trả lời câu hỏi:` + `- <câu hỏi>: <đáp án>`), để bong bóng trả lời còn sau khi tải lại, giống Claude.
-/// Phải chạy SAU `attach_agy_tool_results` (hàng đợi FIFO vẫn còn bước hỏi đến lúc đó).
+/// Chạy sau `attach_agy_tool_results` để bước trả lời vẫn mang loại GENERIC khi ghép kết quả.
 pub(super) fn attach_agy_ask_answers(steps: &mut [AgentStep]) {
     for i in 1..steps.len() {
         if steps[i].step_type != "GENERIC" || steps[i - 1].step_type != "PLANNER_RESPONSE" {
@@ -907,7 +917,7 @@ pub(super) fn agy_sync_range_in_root(
     if steps.len() != count || count < end - lo {
         return None;
     }
-    attach_agy_tool_results(&mut steps);
+    attach_agy_tool_results(&mut steps, id);
     attach_agy_ask_answers(&mut steps);
     Some(steps.drain(start - lo..end - lo).collect())
 }
@@ -930,6 +940,7 @@ fn read_rows_from_path(
     let Ok(mut file) = fs::File::open(path) else {
         return Vec::new();
     };
+    let full = FullTranscript::new(path);
     let agy_turns = load_agy_turn_models(id);
     let mut out = Vec::with_capacity(rows.len());
     for (step_index, offset, len) in rows {
@@ -947,7 +958,7 @@ fn read_rows_from_path(
             continue;
         };
         let step_index = step_index as usize;
-        restore_truncated_fields(&mut map, step_index, path);
+        full.restore(&mut map);
         let mut step = parse_single_agent_step(&map, step_index, file_modified);
         if step.step_type == "PLANNER_RESPONSE" {
             let step_time = match DateTime::parse_from_rfc3339(&step.created_at) {
@@ -983,7 +994,7 @@ pub(super) fn load_parsed_in_root(
         return None;
     }
     let mut steps = tail_steps_in_root(root, id, tail, file_modified);
-    attach_agy_tool_results(&mut steps);
+    attach_agy_tool_results(&mut steps, id);
     attach_agy_ask_answers(&mut steps);
     let key = root.index_key(id);
     let (files, commands) = match with_files.then(|| load_state_by_key(&key)).flatten() {
@@ -1035,6 +1046,9 @@ mod agy_tool_result_tests {
     }
 
     fn blank_step(idx: usize, kind: &str, content: &str) -> AgentStep {
+        let (agy_result, content) = split_agy_result(content)
+            .map(|(meta, body)| (Some(meta), body))
+            .unwrap_or((None, content));
         AgentStep {
             step_index: idx,
             source: "MODEL".into(),
@@ -1057,8 +1071,52 @@ mod agy_tool_result_tests {
             image_count: 0,
             image_urls: Vec::new(),
             file_names: Vec::new(),
+            agy_result,
             pm_mode: false,
         }
+    }
+
+    #[test]
+    fn interleaved_mcp_calls_keep_their_own_result_steps() {
+        let output = "Created At: 2026-12-25T19:48:11+07:00\nCompleted At: 2026-12-25T19:48:21+07:00\nDuration: 10s\n{\"idlePolls\":2}";
+        let mut steps = vec![
+            planner(107, &["call_mcp_tool"]),
+            planner(109, &["call_mcp_tool"]),
+            blank_step(110, "GENERIC", r#"{"idlePolls":1}"#),
+            blank_step(108, "GENERIC", output),
+            planner(111, &["call_mcp_tool", "run_command"]),
+            blank_step(113, "GENERIC", "Command exited"),
+            blank_step(112, "GENERIC", r#"{"idlePolls":3}"#),
+        ];
+        attach_agy_tool_results(&mut steps, "test");
+        assert_eq!(steps[0].tool_calls[0].result_brief, "idlePolls=2");
+        assert_eq!(steps[1].tool_calls[0].result_brief, "idlePolls=1");
+        assert_eq!(steps[4].tool_calls[0].result_brief, "idlePolls=3");
+        assert_eq!(steps[3].content, r#"{"idlePolls":2}"#);
+        let meta = steps[3].agy_result.as_ref().unwrap();
+        assert_eq!(meta.duration, "10s");
+        assert_eq!(meta.tool_use_id, steps[0].tool_calls[0].tool_use_id);
+        assert_eq!(steps[6].step_type, "GENERIC");
+    }
+
+    #[test]
+    fn missing_or_ambiguous_results_do_not_leak_into_other_calls() {
+        let mut steps = vec![
+            planner(1, &["call_mcp_tool"]),
+            blank_step(8, "GENERIC", "unrelated"),
+            planner(9, &["run_command", "call_mcp_tool"]),
+            planner(10, &["read_file"]),
+            blank_step(11, "GENERIC", "ambiguous"),
+            planner(12, &["run_command", "call_mcp_tool"]),
+            blank_step(14, "GENERIC", "Report\nCreated At: 12:00"),
+        ];
+        attach_agy_tool_results(&mut steps, "test");
+        assert!(steps[0].tool_calls[0].result_brief.is_empty());
+        assert!(steps[2].tool_calls[1].result_brief.is_empty());
+        assert_eq!(
+            steps[5].tool_calls[1].result_brief,
+            "Report Created At: 12:00"
+        );
     }
 
     #[test]
@@ -1073,7 +1131,7 @@ mod agy_tool_result_tests {
                 "Created At: 2026-12-07T08:35:33Z\nCompleted At: 2026-12-07T08:35:35Z\n{\n  \"jobId\": \"job-9\",\n  \"ok\": true\n}",
             ),
         ];
-        attach_agy_tool_results(&mut steps);
+        attach_agy_tool_results(&mut steps, "test");
         assert!(
             steps[0].tool_calls[0].result_brief.is_empty(),
             "read_file không được gắn"
@@ -1153,7 +1211,7 @@ mod agy_tool_result_tests {
                 "{\n  \"jobId\": \"job-9\",\n  \"ok\": true\n}",
             ),
         ];
-        attach_agy_tool_results(&mut steps);
+        attach_agy_tool_results(&mut steps, "test");
         attach_agy_ask_answers(&mut steps);
         assert_eq!(steps[1].step_type, "USER_INPUT");
         let brief = &steps[2].tool_calls[0].result_brief;

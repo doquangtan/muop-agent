@@ -571,7 +571,7 @@ class _UpdateSectionState extends State<UpdateSection> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'Cập nhật máy chủ',
+                      'Cập nhật máy chủ đang kết nối',
                       style: textTheme.titleSmall?.copyWith(
                         fontWeight: FontWeight.w700,
                       ),

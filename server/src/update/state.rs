@@ -163,6 +163,46 @@ pub fn build_mobile_release(base_url: &str, manifest: Option<&Manifest>) -> Mobi
     }
 }
 
+/// Bản phát hành mới nhất cho ứng dụng trên THIẾT BỊ ĐANG KẾT NỐI (Android, iOS, Linux, macOS), tách khỏi
+/// pha cập nhật của server + giao diện của máy chủ: luôn lấy từ manifest đã xác minh, không phụ thuộc
+/// phiên bản máy chủ. Máy chỉ cài client (không có server tại chỗ) dùng các đường tải này để tự cập nhật.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientRelease {
+    pub latest_version: Option<String>,
+    pub published_at: Option<String>,
+    pub notes: String,
+    pub apk_url: Option<String>,
+    pub linux_ui_url: Option<String>,
+    pub macos_pkg_url: Option<String>,
+}
+
+/// URL tải một gói trong manifest: `<base>/assets/downloads/<file>`.
+fn build_asset_url(base_url: &str, manifest: &Manifest, key: &str) -> Option<String> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let asset = manifest.assets.get(key)?;
+    Some(format!("{trimmed}/assets/downloads/{}", asset.file))
+}
+
+/// Dựng [`ClientRelease`] từ manifest đã lưu (rỗng khi chưa kiểm tra lần nào).
+pub fn build_client_release(base_url: &str, manifest: Option<&Manifest>) -> ClientRelease {
+    let Some(m) = manifest else {
+        return ClientRelease::default();
+    };
+    ClientRelease {
+        latest_version: Some(m.version.clone()),
+        published_at: (!m.published_at.trim().is_empty())
+            .then(|| m.published_at.trim().to_string()),
+        notes: m.notes.clone(),
+        apk_url: build_asset_url(base_url, m, "android-apk"),
+        linux_ui_url: build_asset_url(base_url, m, "linux-amd64-ui"),
+        macos_pkg_url: build_asset_url(base_url, m, "macos-arm64-pkg"),
+    }
+}
+
 /// Đối tượng trạng thái OTA dùng chung cho REST và socket `update:status` (camelCase).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -185,6 +225,9 @@ pub struct UpdateStatus {
     /// Bản phát hành cho app di động, độc lập với `state`/`latestVersion` của nhóm server + UI.
     #[serde(default)]
     pub mobile: MobileRelease,
+    /// Bản phát hành cho ứng dụng trên thiết bị đang kết nối (mọi nền tảng), độc lập với máy chủ.
+    #[serde(default)]
+    pub client: ClientRelease,
     pub config: UpdateConfig,
 }
 
@@ -538,6 +581,7 @@ pub fn build_status(
         apk_url: build_apk_url(&config.url, persisted.manifest.as_ref()),
         install_command: build_install_command(&config.url),
         mobile: build_mobile_release(&config.url, persisted.manifest.as_ref()),
+        client: build_client_release(&config.url, persisted.manifest.as_ref()),
         config: config.clone(),
     }
 }
@@ -837,6 +881,21 @@ mod tests {
             "mobile.latestVersion lấy từ manifest"
         );
         assert_eq!(st2.mobile.apk_url, st2.apk_url);
+        assert_eq!(st2.client.latest_version, st2.mobile.latest_version);
+        assert_eq!(st2.client.apk_url, st2.apk_url);
+        assert_eq!(
+            st2.client.linux_ui_url.as_deref(),
+            Some("https://dl.muop.vn/assets/downloads/muop-agent-ui_1.2.0-1_amd64.deb")
+        );
+        assert_eq!(
+            st2.client.macos_pkg_url.as_deref(),
+            Some("https://dl.muop.vn/assets/downloads/muop-agent-macos-1.2.0-1.pkg")
+        );
+        assert_eq!(
+            build_client_release("https://dl.muop.vn", None),
+            ClientRelease::default(),
+            "chưa có manifest thì khối client rỗng"
+        );
         // Verify JSON camelCase contract
         let v = serde_json::to_value(&st2).unwrap();
         for key in [
@@ -856,6 +915,7 @@ mod tests {
             "apkUrl",
             "installCommand",
             "mobile",
+            "client",
             "config",
         ] {
             assert!(v.get(key).is_some(), "thiếu trường JSON: {key}");

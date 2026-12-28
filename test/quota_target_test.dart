@@ -67,7 +67,7 @@ ModelQuotaBucket _bucket(String window, double fraction) => ModelQuotaBucket(
 
 void main() {
   group('resolveQuotaTarget', () {
-    test('luôn lấy quota theo model đang chọn ở chatbox (máy chính & máy bridge)', () {
+    test('luôn lấy quota theo model đang chọn ở chatbox', () {
       final agy = resolveQuotaTarget(
         selectedModel: 'agy:gemini-4-hydrogen-high',
       );
@@ -80,35 +80,20 @@ void main() {
       expect(claude.scope, kQuotaProviderClaude);
       expect(claude.model, 'claude-cli:claude-sonnet-5-5');
 
-      final peerAgy = resolveQuotaTarget(
-        selectedModel: 'peer:agy:gemini-4-neon-high',
-      );
-      expect(peerAgy.scope, 'peer:agy');
-      expect(peerAgy.model, 'peer:agy:gemini-4-neon-high');
-
-      final peerClaude = resolveQuotaTarget(
-        selectedModel: 'peer:claude-cli:claude-sonnet-5-5',
-      );
-      expect(peerClaude.scope, 'peer:claude');
-      expect(peerClaude.model, 'peer:claude-cli:claude-sonnet-5-5');
+      final codex = resolveQuotaTarget(selectedModel: 'codex:gpt-6.3-astra-high');
+      expect(codex.scope, kQuotaProviderCodex);
+      expect(codex.model, 'codex:gpt-6.3-astra-high');
     });
 
-    test('providerLabel phân biệt máy chính và máy phụ', () {
+    test('providerLabel theo provider', () {
       expect(QuotaReport.missing('claude').providerLabel, 'Claude Code CLI');
       expect(QuotaReport.missing('agy').providerLabel, 'Antigravity (agy)');
-      expect(
-        QuotaReport.missing('peer:claude').providerLabel,
-        'Claude Code CLI (máy phụ)',
-      );
-      expect(
-        QuotaReport.missing('peer:agy').providerLabel,
-        'Antigravity (agy) (máy phụ)',
-      );
+      expect(QuotaReport.missing('codex').providerLabel, 'OpenAI Codex');
     });
   });
 
   testWidgets(
-    'chatbox luôn hiện quota theo model đang chọn ở chatbox, kể cả trong conversation cũ khác provider/bridge',
+    'chatbox luôn hiện quota theo model đang chọn ở chatbox, kể cả trong conversation cũ khác provider',
     (tester) async {
       final sess = _session(
         source: 'claude-cli',
@@ -123,7 +108,7 @@ void main() {
         ],
       );
 
-      final selected = 'peer:agy:gemini-4-hydrogen-high';
+      final selected = 'agy:gemini-4-hydrogen-high';
       final target = resolveQuotaTarget(selectedModel: selected);
 
       await tester.pumpWidget(
@@ -140,7 +125,7 @@ void main() {
               availableAgents: const ['Coordinator'],
               availableModels: const [
                 'claude-cli:claude-haiku-5-5',
-                'peer:agy:gemini-4-hydrogen-high',
+                'agy:gemini-4-hydrogen-high',
               ],
               quotaScope: target.scope,
               quotaModel: target.model,
@@ -155,7 +140,7 @@ void main() {
                     ),
                   ],
                 ),
-                'peer:agy': QuotaReport(
+                'agy': QuotaReport(
                   provider: 'agy',
                   groups: [
                     ModelQuotaGroup(
@@ -188,7 +173,7 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 300));
 
-      // Phải hiện quota của máy bridge (88% / 99%), không hiện quota của conversation Claude cũ (11% / 22%)
+      // Phải hiện quota của agy (88% / 99%), không hiện quota của conversation Claude cũ (11% / 22%)
       expect(find.textContaining('88%'), findsOneWidget);
       expect(find.textContaining('99%'), findsOneWidget);
       expect(find.textContaining('11%'), findsNothing);

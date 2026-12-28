@@ -20,7 +20,7 @@ import 'package:muop_agent/features/setup/presentation/setup_flow.dart';
 import 'package:muop_agent/features/permissions/presentation/mac_permissions_section.dart';
 import 'package:muop_agent/features/update/domain/update_entities.dart';
 import 'package:muop_agent/features/update/domain/update_repository.dart';
-import 'package:muop_agent/features/update/presentation/mobile_update_section.dart';
+import 'package:muop_agent/features/update/presentation/client_update_section.dart';
 import 'package:muop_agent/features/update/presentation/update_section.dart';
 
 /// Cấu hình IP máy chủ trong màn Cài đặt: địa chỉ đang dùng, kiểm tra kết nối, quét LAN,
@@ -660,9 +660,9 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
                 serverAddress: serverAddress,
                 repository: _updateRepo,
               ),
-              if (isMobileAppPlatform()) ...[
+              if (clientPlatformOf() != null) ...[
                 const SizedBox(height: 12),
-                MobileUpdateSection(
+                ClientUpdateSection(
                   serverAddress: serverAddress,
                   repository: _updateRepo,
                 ),

@@ -8,8 +8,6 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/state/server_address_provider.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
-import 'package:muop_agent/features/bridge/domain/bridge_entities.dart';
-import 'package:muop_agent/features/bridge/domain/bridge_repository.dart';
 import 'package:muop_agent/features/desktop/domain/desktop_entities.dart';
 import 'package:muop_agent/features/screen/domain/remote_host_check.dart';
 import 'package:muop_agent/features/screen/domain/remote_key_map.dart';
@@ -97,7 +95,6 @@ class _FakeScreenRepository implements ScreenRepository {
     this.localIps = const ['127.0.0.1', '192.168.1.50'],
     bool? initialRemote,
     this.onEnableControl,
-    this.onFetchStatus,
     this.onSelectScreen,
     this.onReselectScreens,
     this.onStopScreen,
@@ -118,8 +115,6 @@ class _FakeScreenRepository implements ScreenRepository {
 
   final List<Map<String, dynamic>> sentInputs = [];
   int refreshCalls = 0;
-  int disposeCalls = 0;
-  final Future<ScreenStatus> Function()? onFetchStatus;
 
   final StreamController<ScreenStatus> _statusCtrl =
       StreamController<ScreenStatus>.broadcast();
@@ -167,9 +162,7 @@ class _FakeScreenRepository implements ScreenRepository {
     );
   }
 
-  @override
   void dispose() {
-    disposeCalls++;
     if (!_statusCtrl.isClosed) _statusCtrl.close();
     if (!_remoteCtrl.isClosed) _remoteCtrl.close();
     if (!_frameCtrl.isClosed) _frameCtrl.close();
@@ -278,44 +271,11 @@ class _FakeScreenRepository implements ScreenRepository {
 
   @override
   Future<ScreenStatus> fetchStatus() async {
-    if (onFetchStatus != null) return onFetchStatus!();
     return _current;
   }
 
   @override
   String viewerUrl(String serverViewerUrl) => serverViewerUrl;
-}
-
-class _FakeBridgeRepository implements BridgeRepository {
-  _FakeBridgeRepository({
-    this.status = const BridgeStatus(url: '', connected: false, error: ''),
-    this.hostname = '',
-  });
-
-  final BridgeStatus status;
-  final String hostname;
-  final StreamController<BridgeEvent> _events =
-      StreamController<BridgeEvent>.broadcast();
-
-  void dispose() => _events.close();
-
-  @override
-  Future<BridgeStatus> fetchStatus(String address) async => status;
-
-  @override
-  Future<PeerMeta> fetchPeerMeta(String address) async => PeerMeta(
-    ok: hostname.isNotEmpty,
-    hostname: hostname,
-    models: const [],
-    labels: const {},
-    error: '',
-  );
-
-  @override
-  Stream<BridgeEvent> watchEvents() => _events.stream;
-
-  @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 Future<void> _tapScrollable(WidgetTester tester, Finder finder) async {
@@ -331,10 +291,8 @@ Future<void> _tapScrollable(WidgetTester tester, Finder finder) async {
 
 Widget _wrapApp(
   ProviderContainer container,
-  _FakeScreenRepository repo, {
-  BridgeRepository? bridgeRepo,
-  ScreenRepository Function(String peerUrl)? peerFactory,
-}) {
+  _FakeScreenRepository repo,
+) {
   return UncontrolledProviderScope(
     container: container,
     child: MaterialApp(
@@ -342,11 +300,7 @@ Widget _wrapApp(
         brightness: Brightness.dark,
         seedColor: const Color(0xFF4C8DFF),
       ),
-      home: ScreenStreamScreen(
-        repository: repo,
-        bridgeRepository: bridgeRepo ?? _FakeBridgeRepository(),
-        peerRepositoryFactory: peerFactory,
-      ),
+      home: ScreenStreamScreen(repository: repo),
     ),
   );
 }
@@ -774,181 +728,6 @@ void main() {
         expect(
           find.byKey(const Key('remote-control-toggle-btn')),
           findsNothing,
-        );
-      },
-    );
-
-    testWidgets(
-      'chuyển sang màn hình máy cầu nối (Bridge) ngay trên máy cục bộ để điều khiển từ xa',
-      (tester) async {
-        final container = ProviderContainer();
-        addTearDown(container.dispose);
-        container.read(serverAddressProvider.notifier).change('localhost:8787');
-
-        final mainRepo = _FakeScreenRepository(
-          initialStatus: const ScreenStatus(
-            streaming: true,
-            width: 1920,
-            height: 1080,
-            controlAvailable: true,
-          ),
-          localIps: const ['127.0.0.1', '192.168.31.96'],
-          initialRemote: false,
-        );
-        addTearDown(mainRepo.dispose);
-
-        final peerRepo = _FakeScreenRepository(
-          initialStatus: const ScreenStatus(
-            streaming: true,
-            width: 1920,
-            height: 1080,
-            controlAvailable: true,
-          ),
-          localIps: const ['127.0.0.1', '192.168.31.96'],
-          initialRemote: true,
-        );
-        addTearDown(peerRepo.dispose);
-
-        final bridgeRepo = _FakeBridgeRepository(
-          status: const BridgeStatus(
-            url: 'http://192.168.31.149:8787',
-            connected: true,
-            error: '',
-          ),
-          hostname: 'Johns-Mac-Mini',
-        );
-        addTearDown(bridgeRepo.dispose);
-
-        String? connectedPeerUrl;
-        await tester.pumpWidget(
-          _wrapApp(
-            container,
-            mainRepo,
-            bridgeRepo: bridgeRepo,
-            peerFactory: (url) {
-              connectedPeerUrl = url;
-              return peerRepo;
-            },
-          ),
-        );
-        await tester.pumpAndSettle();
-
-        // Đang ở máy chính (localhost): hiện thanh chuyển sang máy bridge và khoá remote control máy cục bộ
-        expect(
-          find.byKey(const Key('screen-machine-switcher')),
-          findsOneWidget,
-        );
-        expect(find.text('Johns-Mac-Mini'), findsOneWidget);
-        expect(
-          find.byKey(const Key('remote-control-toggle-btn')),
-          findsNothing,
-        );
-
-        // Chuyển sang máy cầu nối -> kết nối trực tiếp peerRepo và mở khoá điều khiển chuột/bàn phím
-        await tester.tap(find.byKey(const Key('screen-switch-bridge')));
-        await tester.pumpAndSettle();
-        expect(connectedPeerUrl, 'http://192.168.31.149:8787');
-
-        peerRepo.pushFrame(_validTinyPng);
-        for (var i = 0; i < 3; i++) {
-          await tester.pump();
-          await tester.runAsync(
-            () => Future<void>.delayed(const Duration(milliseconds: 25)),
-          );
-        }
-        await tester.pump();
-
-        final toggleBtn = find.byKey(const Key('remote-control-toggle-btn'));
-        await _tapScrollable(tester, toggleBtn);
-        await tester.pumpAndSettle();
-
-        final surface = find.byKey(const Key('remote-control-pointer-surface'));
-        await tester.scrollUntilVisible(
-          surface,
-          -120,
-          scrollable: find.byType(Scrollable).first,
-        );
-        await tester.pumpAndSettle();
-        final gesture = await tester.startGesture(
-          tester.getCenter(surface),
-          kind: PointerDeviceKind.mouse,
-          buttons: kPrimaryMouseButton,
-        );
-        await tester.pump();
-        await gesture.up();
-        await tester.pump();
-
-        // Input đi sang máy cầu nối (peerRepo), KHÔNG chạm vào máy chính (mainRepo)
-        expect(
-          peerRepo.sentInputs.any((e) => e['type'] == 'mouse_down'),
-          isTrue,
-        );
-        expect(mainRepo.sentInputs, isEmpty);
-
-        // Quay lại máy chính -> tự gửi release_all và đóng kết nối máy cầu nối
-        await tester.ensureVisible(find.byKey(const Key('screen-switch-main')));
-        await tester.tap(find.byKey(const Key('screen-switch-main')));
-        await tester.pumpAndSettle();
-        expect(
-          peerRepo.sentInputs.any((e) => e['type'] == 'release_all'),
-          isTrue,
-        );
-        expect(peerRepo.disposeCalls, greaterThanOrEqualTo(1));
-        expect(
-          find.byKey(const Key('remote-control-toggle-btn')),
-          findsNothing,
-        );
-      },
-    );
-
-    testWidgets(
-      'máy cầu nối mất kết nối: hiện lỗi rõ ràng và nút Thử lại, không kẹt trạng thái bận',
-      (tester) async {
-        final container = ProviderContainer();
-        addTearDown(container.dispose);
-        container.read(serverAddressProvider.notifier).change('localhost:8787');
-
-        final mainRepo = _FakeScreenRepository(
-          initialStatus: const ScreenStatus(streaming: true),
-          localIps: const ['127.0.0.1'],
-        );
-        addTearDown(mainRepo.dispose);
-
-        final offlinePeer = _FakeScreenRepository(
-          onFetchStatus: () async => throw StateError('Connection refused'),
-        );
-        addTearDown(offlinePeer.dispose);
-
-        final bridgeRepo = _FakeBridgeRepository(
-          status: const BridgeStatus(
-            url: 'http://192.168.31.149:8787',
-            connected: false,
-            error: 'Connection refused',
-          ),
-          hostname: 'Mac-Mini',
-        );
-        addTearDown(bridgeRepo.dispose);
-
-        await tester.pumpWidget(
-          _wrapApp(
-            container,
-            mainRepo,
-            bridgeRepo: bridgeRepo,
-            peerFactory: (_) => offlinePeer,
-          ),
-        );
-        await tester.pumpAndSettle();
-
-        await tester.tap(find.byKey(const Key('screen-switch-bridge')));
-        await tester.pumpAndSettle();
-
-        expect(
-          find.textContaining('Không kết nối được máy cầu nối'),
-          findsOneWidget,
-        );
-        expect(
-          find.byKey(const Key('screen-retry-target-btn')),
-          findsOneWidget,
         );
       },
     );

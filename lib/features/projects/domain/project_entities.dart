@@ -82,8 +82,6 @@ class ProjectWorkspace {
     this.gitSyncStatus,
     this.customAgents = const [],
     this.availableAgents = const ['Coordinator'],
-    this.isMount = false,
-    this.mountLive = false,
     this.pinned = false,
     this.totalInputTokens = 0,
     this.totalOutputTokens = 0,
@@ -98,12 +96,6 @@ class ProjectWorkspace {
   final GitSyncStatus? gitSyncStatus;
   final List<CustomAgentSpec> customAgents;
   final List<String> availableAgents;
-
-  /// Project là thư mục mount từ máy khác (hiện icon đám mây)
-  final bool isMount;
-
-  /// Điểm mount còn là FUSE đang hoạt động (chỉ có nghĩa khi [isMount]). false = đã gỡ: khóa khung chat
-  final bool mountLive;
 
   /// Project được ghim lên đầu danh sách sidebar (lưu ở máy chủ, xem `/api/project/pin`)
   final bool pinned;
@@ -124,8 +116,6 @@ class ProjectWorkspace {
     GitSyncStatus? gitSyncStatus,
     List<CustomAgentSpec>? customAgents,
     List<String>? availableAgents,
-    bool? isMount,
-    bool? mountLive,
     bool? pinned,
     int? totalInputTokens,
     int? totalOutputTokens,
@@ -140,8 +130,6 @@ class ProjectWorkspace {
       gitSyncStatus: gitSyncStatus ?? this.gitSyncStatus,
       customAgents: customAgents ?? this.customAgents,
       availableAgents: availableAgents ?? this.availableAgents,
-      isMount: isMount ?? this.isMount,
-      mountLive: mountLive ?? this.mountLive,
       pinned: pinned ?? this.pinned,
       totalInputTokens: totalInputTokens ?? this.totalInputTokens,
       totalOutputTokens: totalOutputTokens ?? this.totalOutputTokens,
@@ -158,8 +146,6 @@ class ProjectWorkspace {
         'gitSyncStatus': gitSyncStatus?.toJson(),
         'customAgents': customAgents.map((e) => e.toJson()).toList(),
         'availableAgents': availableAgents,
-        'isMount': isMount,
-        'mountLive': mountLive,
         'pinned': pinned,
         'totalInputTokens': totalInputTokens,
         'totalOutputTokens': totalOutputTokens,
@@ -186,8 +172,6 @@ class ProjectWorkspace {
       id: '${json['id'] ?? ''}',
       name: '${json['name'] ?? ''}',
       path: '${json['path'] ?? ''}',
-      isMount: json['isMount'] == true,
-      mountLive: json['mountLive'] == true,
       pinned: json['pinned'] == true,
       totalInputTokens: (json['totalInputTokens'] as num?)?.toInt() ?? 0,
       totalOutputTokens: (json['totalOutputTokens'] as num?)?.toInt() ?? 0,
@@ -512,13 +496,6 @@ class GitCommitDetailResponse {
       error: json['error']?.toString(),
     );
   }
-}
-
-/// Lý do khóa khung chat vì project mount đã gỡ (FUSE không còn gắn), null nếu được phép gửi.
-/// Chỉ máy chính gọi lượt chat qua cầu nối mới mount lại; khung chat mở lại khi mount hoạt động.
-String? mountBlockReason(ProjectWorkspace? project) {
-  if (project == null || !project.isMount || project.mountLive) return null;
-  return 'Project đang mount từ máy khác đã ngắt. Khung chat bị khóa cho đến khi máy chính gửi lệnh để mount lại.';
 }
 
 /// Đưa tên các project đã ghim lên đầu danh sách sidebar, giữ nguyên thứ tự tương đối trong từng nhóm.

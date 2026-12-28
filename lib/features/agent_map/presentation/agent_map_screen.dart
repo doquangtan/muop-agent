@@ -8,7 +8,6 @@ import 'package:muop_agent/core/state/server_address_provider.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/glass_scaffold.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
-import 'package:muop_agent/features/bridge/domain/peer_models.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 import 'package:muop_agent/features/chat/domain/model_groups.dart';
 import 'package:muop_agent/features/subagents/domain/subagent_detail_models.dart';
@@ -448,12 +447,9 @@ class _AgentMapScreenState extends State<AgentMapScreen> {
   }
 
   String _rootSubtitle(ConversationSession session) {
-    // Model máy phụ có tiền tố `peer:` trong app: bỏ để nhãn gọn như máy chính
-    final model = remoteModelId(
-      session.contextModel.isNotEmpty
-          ? session.contextModel
-          : session.selectedModel,
-    );
+    final model = session.contextModel.isNotEmpty
+        ? session.contextModel
+        : session.selectedModel;
     final modelLabel = model.isEmpty ? 'Chưa rõ model' : _modelLabel(model);
     return '$modelLabel · ${_formatTokens(session.contextTokens)} tokens trong ngữ cảnh';
   }
@@ -462,12 +458,11 @@ class _AgentMapScreenState extends State<AgentMapScreen> {
     final fallbackStepModel = member.steps.reversed
         .map((s) => s.model)
         .firstWhere((m) => m.isNotEmpty, orElse: () => '');
-    final raw = member.contextModel.isNotEmpty
+    final model = member.contextModel.isNotEmpty
         ? member.contextModel
         : (member.selectedModel.isNotEmpty
               ? member.selectedModel
               : fallbackStepModel);
-    final model = remoteModelId(raw);
     final modelLabel = model.isEmpty ? 'Chưa rõ model' : _modelLabel(model);
     return '$modelLabel · ${_formatTokens(member.contextTokens)} tokens trong ngữ cảnh';
   }

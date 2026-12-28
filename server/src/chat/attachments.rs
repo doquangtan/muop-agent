@@ -446,39 +446,20 @@ pub fn claude_stream_input_line(prompt: &str, images: &[PreparedImage]) -> Strin
     format!("{msg}\n")
 }
 
-/// Đầu dòng chỉ dẫn thư mục làm việc, gắn vào prompt agy khi project nằm trên mount (xem `fsmount`)
-pub const AGY_WORKDIR_HEADER: &str = "[Thư mục làm việc]";
+/// Thẻ bọc phần ngữ cảnh hội thoại được bàn giao (`chat/handoff_prompt.rs`) chèn trước prompt người dùng
+pub const HANDOFF_CONTEXT_START: &str = "[Ngữ cảnh tiếp tục từ máy khác]";
+pub const HANDOFF_CONTEXT_END: &str = "[/Ngữ cảnh tiếp tục từ máy khác]";
 
-/// Chỉ dẫn thư mục làm việc cho agy. Agy không nhận đường dẫn project qua tham số, và một conversation
-/// tiếp tục có thể còn nhớ đường dẫn cũ trong lịch sử (đã gặp: ghi vào repo local thay vì mount).
-pub fn agy_workdir_note(cwd: &str) -> String {
-    format!(
-        "\n\n{AGY_WORKDIR_HEADER} {cwd}. Mọi thao tác đọc/ghi file và lệnh shell phải dùng thư mục này, không dùng đường dẫn cũ trong lịch sử hội thoại."
-    )
-}
-
-/// Bỏ chỉ dẫn thư mục làm việc khỏi nội dung hiển thị (phần chữ đứng sau dòng chỉ dẫn bị cắt)
-pub fn strip_agy_workdir_note(text: &str) -> String {
-    match text.find(&format!("\n\n{AGY_WORKDIR_HEADER} ")) {
-        Some(pos) => text[..pos].trim_end().to_string(),
-        None => text.to_string(),
-    }
-}
-
-/// Thẻ bọc phần ngữ cảnh hội thoại được bridge chèn trước prompt người dùng
-pub const BRIDGE_CONTEXT_START: &str = "[Ngữ cảnh tiếp tục từ máy khác]";
-pub const BRIDGE_CONTEXT_END: &str = "[/Ngữ cảnh tiếp tục từ máy khác]";
-
-/// Gỡ bỏ khối ngữ cảnh do bridge chèn vào đầu prompt để bong bóng chat chỉ hiện phần người dùng gõ.
-pub fn strip_bridge_context(text: &str) -> String {
+/// Gỡ bỏ khối ngữ cảnh do bàn giao chèn vào đầu prompt để bong bóng chat chỉ hiện phần người dùng gõ.
+pub fn strip_handoff_context(text: &str) -> String {
     let trimmed = text.trim_start();
-    if !trimmed.starts_with(BRIDGE_CONTEXT_START) {
+    if !trimmed.starts_with(HANDOFF_CONTEXT_START) {
         return crate::mcp::collapse_mcp_expansion(text);
     }
-    let Some(end_pos) = trimmed.find(BRIDGE_CONTEXT_END) else {
+    let Some(end_pos) = trimmed.find(HANDOFF_CONTEXT_END) else {
         return text.to_string();
     };
-    let rest = &trimmed[end_pos + BRIDGE_CONTEXT_END.len()..];
+    let rest = &trimmed[end_pos + HANDOFF_CONTEXT_END.len()..];
     let rest = rest.trim_start_matches(['\r', '\n']).trim();
     crate::mcp::collapse_mcp_expansion(rest)
 }
@@ -557,7 +538,7 @@ fn mime_for_path(path: &std::path::Path) -> &'static str {
 }
 
 /// Ảnh được phép đọc qua `?path=`: chỉ cần đuôi ảnh (png, jpg, jpeg, webp).
-/// Không còn giới hạn theo thư mục project hay điểm mount: server chỉ chạy local và người dùng tự
+/// Không giới hạn theo thư mục project: server chỉ chạy local và người dùng tự
 /// chịu trách nhiệm với mọi đường dẫn. Agent đọc ảnh bằng tool (`read_file` của agy, `Read` của Claude),
 /// nên ảnh được lấy từ tham số đường dẫn của tool call.
 pub(crate) fn is_image_path(file: &std::path::Path) -> bool {
@@ -915,19 +896,17 @@ mod tests {
     }
 
     #[test]
-    fn file_block_round_trips_for_agy_with_images_and_workdir() {
+    fn file_block_round_trips_for_agy_with_images() {
         let imgs = vec![PreparedImage {
             mime: "image/png",
             bytes: vec![],
             path: PathBuf::from("/x/a.png"),
         }];
         let with_files = format!("So sánh{}", file_block(&sample_files()));
-        let text = format!("{with_files}{}", agy_workdir_note("/mnt/p"));
-        let prompt = agy_prompt(&text, &imgs);
-        // Thứ tự scanner agy: ảnh, rồi ghi chú thư mục, rồi khối tệp
+        let prompt = agy_prompt(&with_files, &imgs);
+        // Thứ tự scanner agy: ảnh, rồi khối tệp
         let (t, paths) = split_agy_attachments(&prompt);
         assert_eq!(paths, vec!["/x/a.png".to_string()]);
-        let t = strip_agy_workdir_note(&t);
         let (clean, refs) = split_file_block(&t);
         assert_eq!(clean, "So sánh");
         assert_eq!(refs.len(), 2);
@@ -1042,32 +1021,12 @@ mod tests {
     }
 
     #[test]
-    fn workdir_note_is_hidden_from_the_displayed_text() {
-        let prompt = format!("Tạo file a.txt{}", agy_workdir_note("/mnt/p"));
-        assert!(prompt.contains("/mnt/p"));
-        assert_eq!(strip_agy_workdir_note(&prompt), "Tạo file a.txt");
-        // Không có chỉ dẫn thì giữ nguyên
-        assert_eq!(strip_agy_workdir_note("Chỉ có chữ"), "Chỉ có chữ");
-    }
-
-    #[test]
-    fn workdir_note_survives_before_attachments_block() {
-        let prompt = format!(
-            "Xem ảnh{}\n\n{AGY_BLOCK_HEADER}\n- /tmp/x.png\n",
-            agy_workdir_note("/mnt/p")
-        );
-        let (text, paths) = split_agy_attachments(&prompt);
-        assert_eq!(paths, vec!["/tmp/x.png".to_string()]);
-        assert_eq!(strip_agy_workdir_note(&text), "Xem ảnh");
-    }
-
-    #[test]
-    fn bridge_context_wrapper_is_stripped_from_prompt() {
+    fn handoff_context_wrapper_is_stripped_from_prompt() {
         let wrapped = format!(
-            "{BRIDGE_CONTEXT_START}\nLịch sử cũ...\n{BRIDGE_CONTEXT_END}\n\nTiếp tục sửa bug"
+            "{HANDOFF_CONTEXT_START}\nLịch sử cũ...\n{HANDOFF_CONTEXT_END}\n\nTiếp tục sửa bug"
         );
-        assert_eq!(strip_bridge_context(&wrapped), "Tiếp tục sửa bug");
-        assert_eq!(strip_bridge_context("Tin nhắn thường"), "Tin nhắn thường");
+        assert_eq!(strip_handoff_context(&wrapped), "Tiếp tục sửa bug");
+        assert_eq!(strip_handoff_context("Tin nhắn thường"), "Tin nhắn thường");
     }
 }
 

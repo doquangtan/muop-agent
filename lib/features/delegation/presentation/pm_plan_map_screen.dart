@@ -30,7 +30,6 @@ class PmPlanMapScreen extends StatefulWidget {
     this.childStream,
     this.eventStream,
     this.connectEvents,
-    this.isPeerSession = false,
     this.currentModel = '',
     this.onCoordinatorSwitched,
   });
@@ -48,9 +47,6 @@ class PmPlanMapScreen extends StatefulWidget {
 
   /// Sự kiện kết nối lại socket để đối soát bằng GET
   final Stream<void>? connectEvents;
-
-  /// Máy phụ không hiện nút Đổi điều phối viên.
-  final bool isPeerSession;
 
   /// Model điều phối hiện tại của conversation.
   final String currentModel;
@@ -275,7 +271,7 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
   }
 
   void _openSwitchCoordinator() {
-    if (_busy || !_plan.isActive || widget.isPeerSession) return;
+    if (_busy || !_plan.isActive) return;
     unawaited(
       showCoordinatorSwitchSheet(
         context,
@@ -588,7 +584,7 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
         ],
       ),
       actions: [
-        if (_plan.isActive && !widget.isPeerSession)
+        if (_plan.isActive)
           IconButton(
             key: const Key('pm-plan-map-switch-coordinator'),
             tooltip: 'Đổi điều phối viên',

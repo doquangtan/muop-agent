@@ -78,7 +78,6 @@ pub fn check(state: &AppState) -> Vec<String> {
             agent_name: String::new(),
             model: store::conversation_model(&cid).unwrap_or_default(),
             images: Vec::new(),
-            remote_project: None,
             client_message_id: None,
             pm_mode: false,
             agy_account_id: None,

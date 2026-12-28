@@ -273,29 +273,14 @@ class _SetupWizardScreenState extends State<SetupWizardScreenView> {
     );
   }
 
-  /// Gói bắt buộc còn thiếu (apt trên Linux, Homebrew trên macOS); khi còn thì không hiện nút Tiếp tục
-  List<SetupAptPackage> get _blockingApt => _status.isMacOS
-      ? _status.brewPackages.where((p) => p.required && !p.installed).toList()
-      : _status.aptPackages.where((p) => p.required && !p.installed).toList();
+  /// Gói apt bắt buộc còn thiếu (chỉ Linux); khi còn thì không hiện nút Tiếp tục
+  List<SetupAptPackage> get _blockingApt =>
+      _status.aptPackages.where((p) => p.required && !p.installed).toList();
 
   /// Mở terminal của "Máy này" và chạy lệnh cài gói apt do server tạo (`aptInstallCommand`).
   /// Người dùng nhập mật khẩu sudo trực tiếp trong terminal; app không nhận hay lưu mật khẩu.
   Future<void> _installAptWithSudo() async {
     final command = _status.aptInstallCommand;
-    if (command.isEmpty) return;
-    await showRunCommandDialog(
-      context,
-      serverAddress: widget.serverAddress,
-      command: command,
-    );
-    if (!mounted) return;
-    await _checkTools();
-  }
-
-  /// Mở terminal của "Máy này" và chạy `brew install --cask ...` do server tạo (`brewInstallCommand`).
-  /// Cask cài bằng trình cài của hệ thống nên macOS hỏi mật khẩu admin trong terminal; app không nhận mật khẩu.
-  Future<void> _installBrewCasks() async {
-    final command = _status.brewInstallCommand;
     if (command.isEmpty) return;
     await showRunCommandDialog(
       context,
@@ -322,8 +307,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreenView> {
         if (_status.isMacOS) ...[
           const SizedBox(height: 8),
           Text(
-            'Máy chủ đang chạy macOS: git, ssh, curl và python3 đi kèm Xcode Command Line Tools. '
-            'FUSE-T (mount project của máy khác) là bắt buộc, cài bằng Homebrew ở mục Gói Homebrew bên dưới.',
+            'Máy chủ đang chạy macOS: git, ssh, curl và python3 đi kèm Xcode Command Line Tools.',
             style: textTheme.bodySmall,
           ),
         ],
@@ -354,40 +338,6 @@ class _SetupWizardScreenState extends State<SetupWizardScreenView> {
             'để tiếp tục.',
             style: textTheme.bodySmall?.copyWith(color: context.status.warning),
           ),
-        ],
-        if (_status.isMacOS && _status.brewPackages.isNotEmpty) ...[
-          const SizedBox(height: 20),
-          Text('Gói Homebrew (macOS)', style: textTheme.titleMedium),
-          const SizedBox(height: 4),
-          Text(
-            'Cài bằng Homebrew trong terminal của máy này (macOS hỏi mật khẩu admin). '
-            'Danh sách do server quản lý.',
-            style: textTheme.bodySmall,
-          ),
-          const SizedBox(height: 8),
-          for (final pkg in _status.brewPackages) _AptPackageRow(pkg: pkg),
-          if (_status.brewInstallCommand.isNotEmpty) ...[
-            const SizedBox(height: 8),
-            OutlinedButton.icon(
-              onPressed: _busy ? null : _installBrewCasks,
-              icon: const Icon(Icons.terminal_rounded),
-              label: const Text('Cài các gói Homebrew còn thiếu'),
-            ),
-            const SizedBox(height: 4),
-            Text(
-              _status.brewInstallCommand,
-              style: textTheme.bodySmall?.copyWith(
-                fontFamily: 'monospace',
-                color: context.scheme.onSurfaceVariant,
-              ),
-            ),
-          ] else if (_status.brewPackages.any((p) => !p.installed)) ...[
-            const SizedBox(height: 8),
-            Text(
-              'Chưa có Homebrew: cài tại brew.sh rồi bấm "Kiểm tra lại".',
-              style: textTheme.bodySmall?.copyWith(color: context.status.warning),
-            ),
-          ],
         ],
         const SizedBox(height: 20),
         Text('Thư mục project', style: textTheme.titleMedium),

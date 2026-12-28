@@ -7,8 +7,6 @@ import 'package:material_ui/material_ui.dart';
 import 'package:muop_agent/core/state/server_address_provider.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
-import 'package:muop_agent/features/bridge/domain/bridge_entities.dart';
-import 'package:muop_agent/features/bridge/domain/bridge_repository.dart';
 import 'package:muop_agent/features/desktop/domain/desktop_entities.dart';
 import 'package:muop_agent/features/desktop/domain/desktop_repository.dart';
 import 'package:muop_agent/features/screen/domain/screen_entities.dart';
@@ -372,7 +370,6 @@ class _FakeScreenRepo implements ScreenRepository {
     _blockedCtrl.add(event);
   }
 
-  @override
   void dispose() {
     if (!_statusCtrl.isClosed) _statusCtrl.close();
     if (!_remoteCtrl.isClosed) _remoteCtrl.close();
@@ -442,40 +439,6 @@ class _FakeScreenRepo implements ScreenRepository {
 
   @override
   String viewerUrl(String serverViewerUrl) => serverViewerUrl;
-}
-
-class _FakeBridgeRepo implements BridgeRepository {
-  _FakeBridgeRepo({
-    this.status = const BridgeStatus(url: '', connected: false, error: ''),
-    this.hostname = '',
-  });
-
-  final BridgeStatus status;
-  final String hostname;
-  final StreamController<BridgeEvent> _events =
-      StreamController<BridgeEvent>.broadcast();
-
-  void dispose() {
-    if (!_events.isClosed) _events.close();
-  }
-
-  @override
-  Future<BridgeStatus> fetchStatus(String address) async => status;
-
-  @override
-  Future<PeerMeta> fetchPeerMeta(String address) async => PeerMeta(
-    ok: hostname.isNotEmpty,
-    hostname: hostname,
-    models: const [],
-    labels: const {},
-    error: '',
-  );
-
-  @override
-  Stream<BridgeEvent> watchEvents() => _events.stream;
-
-  @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 Widget _wrapPanel(
@@ -984,9 +947,6 @@ void main() {
         final desktopRepo = _FakeDesktopRepository();
         addTearDown(desktopRepo.dispose);
 
-        final bridgeRepo = _FakeBridgeRepo();
-        addTearDown(bridgeRepo.dispose);
-
         await tester.pumpWidget(
           UncontrolledProviderScope(
             container: container,
@@ -997,7 +957,6 @@ void main() {
               ),
               home: ScreenStreamScreen(
                 repository: screenRepo,
-                bridgeRepository: bridgeRepo,
                 desktopRepository: desktopRepo,
               ),
             ),
@@ -1080,9 +1039,6 @@ void main() {
         final desktopRepo = _FakeDesktopRepository();
         addTearDown(desktopRepo.dispose);
 
-        final bridgeRepo = _FakeBridgeRepo();
-        addTearDown(bridgeRepo.dispose);
-
         await tester.pumpWidget(
           UncontrolledProviderScope(
             container: container,
@@ -1093,7 +1049,6 @@ void main() {
               ),
               home: ScreenStreamScreen(
                 repository: screenRepo,
-                bridgeRepository: bridgeRepo,
                 desktopRepository: desktopRepo,
               ),
             ),
@@ -1131,13 +1086,13 @@ void main() {
     );
 
     testWidgets(
-      'nút Không chiếm chuột hoạt động ngay cả khi chưa có quyền RemoteDesktop và đổi đích theo Bridge',
+      'nút Không chiếm chuột hoạt động ngay cả khi chưa có quyền RemoteDesktop',
       (tester) async {
         final container = ProviderContainer();
         addTearDown(container.dispose);
         container.read(serverAddressProvider.notifier).change('localhost:8787');
 
-        final mainScreenRepo = _FakeScreenRepo(
+        final screenRepo = _FakeScreenRepo(
           initialStatus: const ScreenStatus(
             streaming: true,
             controlAvailable: false,
@@ -1145,29 +1100,10 @@ void main() {
           ),
           initialRemote: false,
         );
-        addTearDown(mainScreenRepo.dispose);
-
-        final peerScreenRepo = _FakeScreenRepo(
-          initialStatus: const ScreenStatus(
-            streaming: true,
-            controlAvailable: false,
-          ),
-          initialRemote: true,
-        );
-        addTearDown(peerScreenRepo.dispose);
+        addTearDown(screenRepo.dispose);
 
         final desktopRepo = _FakeDesktopRepository();
         addTearDown(desktopRepo.dispose);
-
-        final bridgeRepo = _FakeBridgeRepo(
-          status: const BridgeStatus(
-            url: 'http://192.168.31.149:8787',
-            connected: true,
-            error: '',
-          ),
-          hostname: 'May-Cau-Noi',
-        );
-        addTearDown(bridgeRepo.dispose);
 
         await tester.pumpWidget(
           UncontrolledProviderScope(
@@ -1178,10 +1114,8 @@ void main() {
                 seedColor: const Color(0xFF4C8DFF),
               ),
               home: ScreenStreamScreen(
-                repository: mainScreenRepo,
-                bridgeRepository: bridgeRepo,
+                repository: screenRepo,
                 desktopRepository: desktopRepo,
-                peerRepositoryFactory: (_) => peerScreenRepo,
               ),
             ),
           ),
@@ -1197,15 +1131,6 @@ void main() {
 
         expect(find.byKey(const Key('desktop-hybrid-panel')), findsOneWidget);
         expect(desktopRepo.fetchedAppsAddresses, contains('localhost:8787'));
-
-        // Chuyển sang máy Bridge -> DesktopHybridPanel tự nạp dữ liệu theo URL của Bridge
-        await tester.tap(find.byKey(const Key('screen-switch-bridge')));
-        await tester.pumpAndSettle();
-
-        expect(
-          desktopRepo.fetchedAppsAddresses,
-          contains('http://192.168.31.149:8787'),
-        );
       },
     );
   });

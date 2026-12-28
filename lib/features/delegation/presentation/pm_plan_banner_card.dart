@@ -31,7 +31,6 @@ class PmPlanBannerCard extends StatefulWidget {
     this.eventStream,
     this.connectEvents,
     this.onChanged,
-    this.isPeerSession = false,
     this.currentModel = '',
     this.onCoordinatorSwitched,
   });
@@ -50,9 +49,6 @@ class PmPlanBannerCard extends StatefulWidget {
 
   /// Gọi khi có sự kiện kế hoạch của conversation này (để canvas tải lại chip Sơ đồ phân rã)
   final VoidCallback? onChanged;
-
-  /// Máy phụ không hỗ trợ đổi điều phối viên từ banner này.
-  final bool isPeerSession;
 
   /// Model điều phối hiện tại của conversation (hiển thị và chọn sẵn trong bảng đổi điều phối).
   final String currentModel;
@@ -319,7 +315,6 @@ class _PmPlanBannerCardState extends State<PmPlanBannerCard> {
           planStream: widget.planStream,
           eventStream: widget.eventStream,
           connectEvents: widget.connectEvents,
-          isPeerSession: widget.isPeerSession,
           currentModel: widget.currentModel,
           onCoordinatorSwitched: widget.onCoordinatorSwitched,
         ),
@@ -329,7 +324,7 @@ class _PmPlanBannerCardState extends State<PmPlanBannerCard> {
 
   void _openSwitchCoordinator() {
     final plan = _plan;
-    if (_busy || plan == null || !plan.isActive || widget.isPeerSession) return;
+    if (_busy || plan == null || !plan.isActive) return;
     unawaited(
       showCoordinatorSwitchSheet(
         context,
@@ -436,7 +431,7 @@ class _PmPlanBannerCardState extends State<PmPlanBannerCard> {
                     ),
                   ),
                 ),
-                if (plan.isActive && !widget.isPeerSession)
+                if (plan.isActive)
                   IconButton(
                     key: const Key('pm-plan-switch-coordinator-btn'),
                     tooltip: 'Đổi điều phối viên',

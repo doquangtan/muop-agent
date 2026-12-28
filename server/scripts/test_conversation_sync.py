@@ -39,7 +39,7 @@ DETAIL_EVENTS = ("conversation:update", "conversation:stream", "chat:stream", "s
 class Sio:
     """Một kết nối Socket.IO v4 (chỉ WebSocket) có luồng đọc nền; thu mọi event vào `events`."""
 
-    def __init__(self, base, protocol2=True):
+    def __init__(self, base):
         url = base.replace("http://", "ws://") + "/socket.io/?EIO=4&transport=websocket"
         self.ws = ws_connect(url, open_timeout=10, max_size=64 * 1024 * 1024)
         self.events = []  # (monotonic, name, data)
@@ -56,8 +56,6 @@ class Sio:
             got = str(self.ws.recv(timeout=10))
         self.thread = threading.Thread(target=self._read, daemon=True)
         self.thread.start()
-        if protocol2:
-            self.call("conversation:client", {"protocol": 2}, timeout=10)
 
     def _read(self):
         try:
@@ -623,13 +621,13 @@ def case_restart(srv):
         s.close()
 
 
-def case_old_client(srv):
-    """Client chưa báo conversation:client (protocol 2) không nhận chi tiết qua room mới ngoài watch và vẫn kết nối được."""
+def case_unwatched_client(srv):
+    """Client chưa conversation:watch không nhận chi tiết của conversation nào và vẫn kết nối được."""
     a = new_conversation(srv)
-    s = Sio(srv.base, protocol2=False)
+    s = Sio(srv.base)
     try:
         t0 = time.monotonic()
-        settle(srv, send(srv, "[[FAKE ok]] client cũ", a)[1]["conversationId"])
+        settle(srv, send(srv, "[[FAKE ok]] client chưa watch", a)[1]["conversationId"])
         time.sleep(0.8)
         expect_quiet(s, t0)
     finally:
@@ -738,7 +736,7 @@ CASES = [
     ("interactions", case_interactions),
     ("delete", case_delete),
     ("failedsend", case_failed_send),
-    ("oldclient", case_old_client),
+    ("unwatched", case_unwatched_client),
     ("multipage", case_multi_page),
     ("restart", case_restart),
 ]

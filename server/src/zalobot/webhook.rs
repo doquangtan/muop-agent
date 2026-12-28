@@ -241,7 +241,6 @@ pub async fn handle_event(state: AppState, payload: Value, event_id: Option<i64>
         agent_name: String::new(),
         model,
         images: Vec::new(),
-        remote_project: None,
         client_message_id: Some(client_id.clone()),
         pm_mode: false,
         agy_account_id: None,

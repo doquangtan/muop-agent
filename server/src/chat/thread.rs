@@ -140,10 +140,6 @@ pub fn provider_display_label(source: &str) -> String {
     match source {
         "claude-cli" => "Claude Code".to_string(),
         "agy" => "Antigravity".to_string(),
-        other if other.starts_with("peer:") => {
-            let base = provider_display_label(other.trim_start_matches("peer:"));
-            format!("{base} · máy phụ")
-        }
         other => other.to_string(),
     }
 }

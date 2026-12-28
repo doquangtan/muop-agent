@@ -2,7 +2,7 @@
 //!
 //! Đây là thao tác XÓA FILE THẬT (transcript agy/Claude/Codex, thư mục project) và không hoàn tác được.
 //! Mọi đường dẫn đều được kiểm tra trước khi xóa: id và tên phải hợp lệ, không được là liên kết mềm.
-//! Không còn giới hạn theo thư mục project hay điểm mount: người dùng tự chịu trách nhiệm.
+//! Không giới hạn theo thư mục project: người dùng tự chịu trách nhiệm.
 
 use crate::scanner::codex_rollout;
 use std::path::{Path, PathBuf};

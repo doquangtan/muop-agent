@@ -3,7 +3,7 @@ library;
 
 import 'package:flutter/foundation.dart' show kIsWeb;
 
-const int defaultBridgePort = 8787;
+const int defaultServerPort = 8787;
 const String defaultPublicProxyUrl = 'https://agents.muop.vn/proxy';
 
 /// Địa chỉ server mặc định. Trên web là máy đang phục vụ trang (cổng API 8787 cùng IP),
@@ -11,9 +11,9 @@ const String defaultPublicProxyUrl = 'https://agents.muop.vn/proxy';
 String get defaultHostAddress {
   if (kIsWeb) {
     final host = Uri.base.host;
-    if (host.isNotEmpty) return '$host:$defaultBridgePort';
+    if (host.isNotEmpty) return '$host:$defaultServerPort';
   }
-  return 'localhost:$defaultBridgePort';
+  return 'localhost:$defaultServerPort';
 }
 
 /// Danh sách model ban đầu trước khi có metadata đầu tiên. Model Claude cố định;
@@ -49,7 +49,7 @@ String normalizeBaseUrl(String input) {
   }
   final uri = Uri.tryParse(trimmed);
   if (uri != null && !uri.hasPort && uri.scheme == 'http') {
-    return '${uri.scheme}://${uri.host}:$defaultBridgePort${uri.path}';
+    return '${uri.scheme}://${uri.host}:$defaultServerPort${uri.path}';
   }
   return trimmed;
 }

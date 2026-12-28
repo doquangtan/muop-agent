@@ -6,10 +6,6 @@ import 'package:muop_agent/features/agy_auth/data/agy_auth_repository_impl.dart'
 import 'package:muop_agent/features/agy_auth/domain/agy_auth_repository.dart';
 import 'package:muop_agent/features/claude_auth/data/claude_auth_repository_impl.dart';
 import 'package:muop_agent/features/claude_auth/domain/claude_auth_repository.dart';
-import 'package:muop_agent/features/bridge/data/bridge_repository_impl.dart';
-import 'package:muop_agent/features/bridge/domain/bridge_repository.dart';
-import 'package:muop_agent/features/fsmount/data/fsmount_repository_impl.dart';
-import 'package:muop_agent/features/fsmount/domain/fsmount_repository.dart';
 import 'package:muop_agent/features/chat/data/chat_repository_impl.dart';
 import 'package:muop_agent/features/chat/domain/chat_repository.dart';
 import 'package:muop_agent/features/settings/data/permission_mode_repository_impl.dart';
@@ -91,9 +87,7 @@ class AppDependencies {
   static final LspRepository lsp = LspRepositoryImpl();
   static final ZaloBotRepository zaloBot = ZaloBotRepositoryImpl();
   static final TelegramBotRepository telegramBot = TelegramBotRepositoryImpl();
-  static final BridgeRepository bridge = BridgeRepositoryImpl(socket);
   static final OpenApiRepository apiDocs = OpenApiRepository();
-  static final FsmountRepository fsmount = FsmountRepositoryImpl(socket);
   static final QuotaRepository quota = QuotaRepositoryImpl();
   static final ScreenRepository screen = ScreenRepositoryImpl(socket);
   static final DesktopRepository desktop = DesktopRepositoryImpl(socket);

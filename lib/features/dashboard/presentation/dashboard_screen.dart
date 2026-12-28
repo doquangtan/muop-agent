@@ -18,15 +18,11 @@ import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/core/widgets/liquid_glass.dart';
 import 'package:muop_agent/core/widgets/resizable_split.dart';
 import 'package:muop_agent/features/agy_auth/data/agy_verification_api.dart';
-import 'package:muop_agent/features/bridge/domain/bridge_entities.dart';
-import 'package:muop_agent/features/bridge/domain/bridge_repository.dart';
-import 'package:muop_agent/features/bridge/domain/peer_models.dart';
-import 'package:muop_agent/features/fsmount/domain/fsmount_entities.dart';
-import 'package:muop_agent/features/fsmount/domain/fsmount_repository.dart';
 import 'package:muop_agent/features/proxy_auth/presentation/proxy_global_banner.dart';
 import 'package:muop_agent/features/settings/presentation/settings_screen.dart';
 import 'package:muop_agent/features/update/presentation/update_banner.dart';
 import 'package:muop_agent/features/chat/domain/chat_entities.dart';
+import 'package:muop_agent/features/chat/domain/handoff_model.dart';
 import 'package:muop_agent/features/chat/domain/chat_repository.dart';
 import 'package:muop_agent/features/chat/presentation/agy_account_picker.dart'
     show RestConversationAgyAccountStore, isAgyChatModel;
@@ -117,13 +113,9 @@ class DashboardScreenView extends ConsumerStatefulWidget {
     this.interactionsRepository,
     this.projectsRepository,
     this.serverFilesRepository,
-    this.bridgeRepository,
-    this.fsmountRepository,
     this.syncController,
-    this.peerWatchController,
     this.enableSetupCheck = true,
     this.enableInitialQuotaFetch = true,
-    this.enableInitialPeerRefresh = true,
   });
 
   final String serverAddress;
@@ -138,13 +130,9 @@ class DashboardScreenView extends ConsumerStatefulWidget {
   final InteractionsRepository? interactionsRepository;
   final ProjectsRepository? projectsRepository;
   final ServerFilesRepository? serverFilesRepository;
-  final BridgeRepository? bridgeRepository;
-  final FsmountRepository? fsmountRepository;
   final ConversationSyncController? syncController;
-  final BridgePeerWatchController? peerWatchController;
   final bool enableSetupCheck;
   final bool enableInitialQuotaFetch;
-  final bool enableInitialPeerRefresh;
 
   @override
   ConsumerState<DashboardScreenView> createState() => _DashboardScreenState();
@@ -172,12 +160,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
   late final ProjectsRepository _projectsRepo;
   late final ServerFilesRepository _serverFilesRepo;
   late final SessionRepository _sessionsRepo;
-  late final BridgeRepository _bridgeRepo;
-  late final FsmountRepository _fsmountRepo;
   late final ConversationSyncController _syncController;
   late final bool _ownsSyncController;
-  late final BridgePeerWatchController _peerWatchController;
-  late final bool _ownsPeerWatchController;
   final TextEditingController _searchController = TextEditingController();
 
   String get _serverAddress => widget.serverAddress;
@@ -193,40 +177,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
   List<ProjectWorkspace> _projects = [];
   List<String> _availableModels = defaultModels;
   Map<String, String> _modelLabels = {};
-  // Model và nhãn của máy đang kết nối; `_availableModels` / `_modelLabels` là hợp của cả hai nguồn
-  List<String> _localModels = defaultModels;
 
   /// Model của từng tài khoản agy sandbox đang đăng nhập (từ `meta:update`)
   List<AgySandboxModelSet> _agySandboxModels = const [];
-  Map<String, String> _localLabels = {};
-
-  // Máy phụ qua cầu nối (xem features/bridge). Model máy phụ có tiền tố `peer:`.
-  StreamSubscription<BridgeEvent>? _bridgeEventSub;
-  bool _peerConnected = false;
-  // Mount thủ công project (xem features/fsmount): mount trên máy này và trên máy phụ
-  StreamSubscription<void>? _fsmountSub;
-  List<MountEntry> _localMounts = const [];
-  List<MountEntry> _peerMounts = const [];
-  bool _localMountsLoaded = false;
-  bool _peerConfigured = false;
-  // Thao tác mount đang gửi, khóa theo `local:<đường dẫn>` hoặc `peer:<đường dẫn>`
-  final Set<String> _mountBusyKeys = {};
-  String _peerHost = '';
-  List<String> _peerModels = const [];
-  Map<String, String> _peerLabels = const {};
-  // Conversation chạy trên máy phụ: không nằm trong danh sách của máy đang kết nối
-  final Set<String> _peerSessionIds = {};
-  // Stream đang chạy của phiên máy phụ thuần (đồng bộ từ room `bridge-peer:<id>`)
-  final Map<String, ChatTurnStreamState> _peerActiveStreams = {};
-  ConversationSyncPhase? _lastObservedPeerSyncPhase;
-  String? _lastObservedPeerConvId;
-  int _lastObservedPeerEventSeq = 0;
 
   /// Mức suy nghĩ (effort) do CLI của server hỗ trợ; rỗng cho tới khi có meta
   List<String> _effortLevels = const [];
   Map<String, int> _modelContextLimits = {};
-  // Giới hạn context của model máy phụ (khóa đã có tiền tố `peer:`)
-  Map<String, int> _peerContextLimits = {};
   final List<String> _availableAgents = defaultAgents;
   // Quota theo provider, lấy qua REST đúng màn hình đang mở (xem `_refreshQuota`)
   final Map<String, QuotaReport> _quotaReports = {};
@@ -396,8 +353,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     _serverFilesRepo =
         widget.serverFilesRepository ?? AppDependencies.serverFiles;
     _sessionsRepo = widget.sessionRepository ?? AppDependencies.sessions;
-    _bridgeRepo = widget.bridgeRepository ?? AppDependencies.bridge;
-    _fsmountRepo = widget.fsmountRepository ?? AppDependencies.fsmount;
     _ownsSyncController = widget.syncController == null;
     _syncController =
         widget.syncController ??
@@ -406,32 +361,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
           serverAddress: widget.serverAddress,
           sessionRepository: _sessionsRepo,
         );
-    _ownsPeerWatchController = widget.peerWatchController == null;
-    _peerWatchController =
-        widget.peerWatchController ??
-        BridgePeerWatchController(
-          gateway: _socketTransport,
-          watchTransport: _bridgeRepo is BridgePeerWatchTransport
-              ? _bridgeRepo as BridgePeerWatchTransport
-              : null,
-          serverAddress: widget.serverAddress,
-          fetchPeerSession: ({required address, required id}) =>
-              _bridgeRepo.fetchPeerSession(address, id: id),
-          initialPeerConnected: _peerConnected,
-        );
     _isSocketLive = _syncController.state.isSocketLive;
     _syncController.addListener(_onSyncStateChanged);
-    _peerWatchController.addListener(_onPeerWatchStateChanged);
     _bindRealtimeSocketStreams();
-    _bindPeerStreams();
     // Sau khung hình đầu: tải dữ liệu và mở màn kiểm tra cài đặt không chạy trong pha build
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
         unawaited(_restorePendingNewConversations());
         unawaited(_initEnvironmentAndLoad());
-        if (widget.enableInitialPeerRefresh) {
-          unawaited(_refreshPeer());
-        }
       }
     });
   }
@@ -441,8 +378,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     super.didUpdateWidget(oldWidget);
     if (oldWidget.serverAddress != widget.serverAddress) {
       _syncController.updateServerAddress(widget.serverAddress);
-      _peerWatchController.updateServerAddress(widget.serverAddress);
-      _peerActiveStreams.clear();
       _pendingNewByDraft.clear();
       _outgoingState = const OutgoingDispatchState();
       _checkingStatusIds.clear();
@@ -456,11 +391,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     if (state != AppLifecycleState.resumed || !mounted) return;
     final sid = _selectedSessionId;
     if (!_isNewConversationMode && sid != null && sid.isNotEmpty) {
-      if (_peerSessionIds.contains(sid)) {
-        unawaited(_peerWatchController.onAppResume());
-      } else {
-        unawaited(_syncController.onAppResume());
-      }
+      unawaited(_syncController.onAppResume());
     }
     unawaited(_reconcileAllUnconfirmedMessages());
   }
@@ -471,10 +402,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     _syncController.removeListener(_onSyncStateChanged);
     if (_ownsSyncController) {
       _syncController.dispose();
-    }
-    _peerWatchController.removeListener(_onPeerWatchStateChanged);
-    if (_ownsPeerWatchController) {
-      _peerWatchController.dispose();
     }
     _sessionsSummaryListSub?.cancel();
     _sessionSummarySub?.cancel();
@@ -487,8 +414,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     _scheduleSub?.cancel();
     _retryDecisionSub?.cancel();
     _scheduleResultSub?.cancel();
-    _bridgeEventSub?.cancel();
-    _fsmountSub?.cancel();
     _searchController.dispose();
     _panelHeaderNotifier.dispose();
     _exploreTargetNotifier.dispose();
@@ -501,12 +426,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     final cid = conversationId?.trim() ?? '';
     if (!_isSocketLive || _isNewConversationMode || cid.isEmpty) return false;
     if (_selectedSessionId != cid) return false;
-    if (_peerSessionIds.contains(cid)) {
-      final peerSync = _peerWatchController.state;
-      return _peerConnected &&
-          _peerWatchController.canInteract &&
-          (peerSync.rootId == cid || peerSync.requestedConversationId == cid);
-    }
     final sync = _syncController.state;
     return sync.canInteract &&
         (sync.rootId == cid || sync.requestedConversationId == cid);
@@ -592,10 +511,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
   Future<void> _refreshClaudeInteraction() async {
     final session = _activeSession;
     final canHaveClaudePending =
-        session != null &&
-        (session.source == 'claude-cli' ||
-            (isPeerModel(_effectiveModel) &&
-                _sourceFromModel(_effectiveModel) == 'claude-cli'));
+        session != null && session.source == 'claude-cli';
     if (!canHaveClaudePending) {
       if (_pendingClaudeInteraction != null) {
         setState(() => _pendingClaudeInteraction = null);
@@ -639,9 +555,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
       setState(() => _pendingClaudeInteraction = null);
     }
     unawaited(_refreshClaudeInteraction());
-    if (!_peerSessionIds.contains(interaction.conversationId)) {
-      unawaited(_syncController.reconcile());
-    }
+    unawaited(_syncController.reconcile());
     return error;
   }
 
@@ -654,9 +568,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
         question: question,
         onAnswered: () {
           _refreshAIQuestions();
-          if (!_isNewConversationMode &&
-              _selectedSessionId != null &&
-              !_peerSessionIds.contains(_selectedSessionId)) {
+          if (!_isNewConversationMode && _selectedSessionId != null) {
             unawaited(_syncController.reconcile());
           }
         },
@@ -685,7 +597,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     ) {
       if (!mounted) return;
       _syncController.setSocketLive(connected);
-      _peerWatchController.setSocketLive(connected);
       setState(() {
         _isSocketLive = connected;
         if (connected) {
@@ -772,7 +683,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     });
   }
 
-  /// Stream có thể đến trước lịch sử cả trên máy chính lẫn máy phụ.
+  /// Stream có thể đến trước lịch sử.
   (OutgoingDispatchState, bool) _reconcileOutgoing(
     ConversationSyncState sync,
     bool hasNewFlowEvent,
@@ -847,7 +758,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
           sync.rootId != null &&
           sync.rootId!.isNotEmpty &&
           _selectedSessionId != null &&
-          !_peerSessionIds.contains(_selectedSessionId) &&
           _selectedSessionId == sync.requestedConversationId &&
           _selectedSessionId != sync.rootId) {
         _selectedSessionId = sync.rootId;
@@ -874,85 +784,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
       _syncExploreTarget();
       _refreshActiveInteractions();
       unawaited(_refreshActiveGitStatus(force: true));
-    }
-  }
-
-  /// Phản ứng với nguồn dữ liệu room `bridge-peer:<id>` của conversation máy phụ thuần ([BridgePeerWatchController]).
-  void _onPeerWatchStateChanged() {
-    if (!mounted) return;
-    final peerSync = _peerWatchController.state;
-    final prevPhase = _lastObservedPeerSyncPhase;
-    final prevConvId = _lastObservedPeerConvId;
-    final peerCid = peerSync.rootId ?? peerSync.requestedConversationId;
-    final hasNewFlowEvent =
-        peerSync.messageFlowEventSeq != _lastObservedPeerEventSeq;
-    _lastObservedPeerSyncPhase = peerSync.phase;
-    _lastObservedPeerConvId = peerCid;
-    _lastObservedPeerEventSeq = peerSync.messageFlowEventSeq;
-
-    final (nextOutgoing, persistedPendingChanged) = _reconcileOutgoing(
-      peerSync,
-      hasNewFlowEvent,
-    );
-
-    final enteredSynced =
-        peerSync.phase == ConversationSyncPhase.synced &&
-        (prevPhase != ConversationSyncPhase.synced || prevConvId != peerCid);
-
-    setState(() {
-      _isSocketLive = peerSync.isSocketLive;
-      if (peerSync.isSocketLive) _isRemoteConnected = true;
-      _outgoingState = nextOutgoing;
-
-      if (peerCid != null && peerCid.isNotEmpty) {
-        final stream = peerSync.activeStream;
-        if (stream != null) {
-          _peerActiveStreams[peerCid] = stream;
-        } else if (peerSync.phase == ConversationSyncPhase.closed ||
-            peerSync.hasSyncedOnce) {
-          _peerActiveStreams.remove(peerCid);
-        }
-      }
-
-      final watchedSession = peerSync.session;
-      if (watchedSession != null && watchedSession.id.isNotEmpty) {
-        _peerSessionIds.add(watchedSession.id);
-        final next = [..._sessions];
-        final idx = next.indexWhere((s) => s.id == watchedSession.id);
-        if (idx >= 0) {
-          final existing = next[idx];
-          next[idx] = watchedSession.copyWith(
-            steps: watchedSession.steps.isEmpty
-                ? existing.steps
-                : watchedSession.steps,
-          );
-        } else {
-          next.add(watchedSession);
-        }
-        next.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
-        _sessions = next;
-        _recomputeProjectSidebarCounts(
-          watchedSession.projectName,
-          watchedSession.updatedAt,
-        );
-        if (watchedSession.isInterrupted ||
-            watchedSession.status == AgentStatus.interrupted ||
-            watchedSession.status == AgentStatus.completed) {
-          _isSendingPrompt = false;
-        }
-      }
-      if (peerSync.phase == ConversationSyncPhase.closed) {
-        _isSendingPrompt = false;
-      }
-      _syncDefaultSelections();
-    });
-
-    if (persistedPendingChanged) {
-      unawaited(_persistPendingNewConversations());
-    }
-    if (enteredSynced) {
-      _syncExploreTarget();
-      _refreshActiveInteractions();
     }
   }
 
@@ -1008,13 +839,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     setState(() {
       _isRemoteConnected = true;
       final incoming = [for (final s in summaries) s.toMetadataSession()];
-      // Giữ lại các phiên máy phụ thuần trong sidebar khi danh sách local làm mới.
-      for (final existing in _sessions) {
-        if (_peerSessionIds.contains(existing.id) &&
-            !incoming.any((m) => m.id == existing.id)) {
-          incoming.add(existing);
-        }
-      }
       if (summaries.length >= 500) {
         for (final existing in _sessions) {
           if (!incoming.any((s) => s.id == existing.id)) {
@@ -1044,18 +868,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
   }
 
   void _openSelectedRoom(ConversationSession session) {
-    if (_peerSessionIds.contains(session.id)) {
-      _syncController.enterNewConversation();
-      unawaited(
-        _peerWatchController.openPeerConversation(
-          session.id,
-          seedSummary: session,
-        ),
-      );
-      _refreshActiveInteractions();
-      return;
-    }
-    _peerWatchController.leavePeerConversation();
     unawaited(
       _syncController.openConversation(session.id, seedSummary: session),
     );
@@ -1076,9 +888,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
         );
       }
       if (meta.availableModels.isNotEmpty) {
-        _localModels = meta.availableModels;
-        _localLabels = meta.modelLabels;
-        _recomputeModels();
+        _availableModels = meta.availableModels;
+        _modelLabels = meta.modelLabels;
         _effortLevels = meta.effortLevels;
         _modelContextLimits = meta.modelContextLimits;
       }
@@ -1090,9 +901,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
   bool _isSessionRunningNow(ConversationSession session) {
     if (session.isInterrupted) return false;
     if (session.status == AgentStatus.running) return true;
-    if (_peerSessionIds.contains(session.id)) {
-      return _peerActiveStreams[session.id]?.isRunning == true;
-    }
     final sync = _syncController.state;
     if ((sync.rootId == session.id ||
             sync.requestedConversationId == session.id) &&
@@ -1377,7 +1185,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     });
   }
 
-  /// Menu "⋯" của project: mọi thao tác trên hàng tiêu đề gom vào đây (mount, conversation mới, Git, xóa)
+  /// Menu "⋯" của project: mọi thao tác trên hàng tiêu đề gom vào đây (ghim, conversation mới, Git, xóa)
   Widget _buildProjectMenu(
     BuildContext context,
     ProjectWorkspace project, {
@@ -1387,18 +1195,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     final textTheme = Theme.of(context).textTheme;
     final deleting = _deletingProjectNames.contains(project.name);
     final pinning = _pinningProjectNames.contains(project.name);
-    final mount = _mountMenuInfo(project);
-    final mountBusy =
-        mount != null &&
-        _mountBusyKeys.contains(
-          '${mount.peer ? 'peer' : 'local'}:${project.path}',
-        );
     final busyLabel = deleting
         ? 'Đang xóa…'
         : pinning
         ? (project.pinned ? 'Đang bỏ ghim…' : 'Đang ghim…')
-        : mountBusy
-        ? 'Đang xử lý…'
         : null;
 
     Widget row(IconData icon, String label, {Color? color}) => Row(
@@ -1448,10 +1248,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
                     _startNewConversationInProject(project);
                   case 'git':
                     _openGitHistorySheet(project);
-                  case 'mount':
-                    if (mount != null) {
-                      unawaited(_toggleProjectMount(project, peer: mount.peer));
-                    }
                   case 'delete':
                     unawaited(_deleteProject(project));
                 }
@@ -1489,21 +1285,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
                     'Git tree & lịch sử commit',
                   ),
                 ),
-                if (mount != null)
-                  PopupMenuItem<String>(
-                    key: const Key('sidebar-project-mount'),
-                    value: 'mount',
-                    enabled: mount.enabled,
-                    child: Tooltip(
-                      message: mount.enabled ? '' : mount.reason,
-                      child: row(
-                        mount.label.startsWith('Gỡ')
-                            ? Icons.cloud_off_outlined
-                            : Icons.cloud_upload_outlined,
-                        mount.label,
-                      ),
-                    ),
-                  ),
                 const PopupMenuDivider(),
                 PopupMenuItem<String>(
                   key: const Key('sidebar-delete-project'),
@@ -1610,11 +1391,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
   /// `session:removed`: conversation đã bị xoá hoặc ẩn khỏi máy chủ.
   void _applySessionRemoved(String id) {
     _syncController.handleSessionRemoved(id);
-    _peerWatchController.handleSessionRemoved(id);
     setState(() {
       _sessions = _sessions.where((s) => s.id != id).toList();
-      _peerSessionIds.remove(id);
-      _peerActiveStreams.remove(id);
     });
   }
 
@@ -1624,7 +1402,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     if (widget.enableInitialQuotaFetch) {
       unawaited(_refreshQuota());
     }
-    unawaited(_refreshLocalMounts());
     unawaited(_runSetupCheck());
     await _refreshSessions(silent: false);
   }
@@ -1722,8 +1499,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
   }
 
   static String _sourceFromModel(String model) {
-    // Model máy phụ: provider là provider của model trên máy đó
-    if (isPeerModel(model)) return _sourceFromModel(remoteModelId(model));
     if (model.startsWith('codex:')) {
       return 'codex';
     }
@@ -1806,8 +1581,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     if (remembered != null && _availableModels.contains(remembered)) {
       _selectedModel = remembered;
     } else if (historyModel != null &&
-        (isPeerModel(historyModel) ||
-            _sourceFromModel(historyModel) == provider)) {
+        _sourceFromModel(historyModel) == provider) {
       _selectedModel = historyModel;
     } else {
       _selectedModel = _defaultModelFor(provider);
@@ -1818,16 +1592,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
       _selectedModel = _availableModels.isNotEmpty
           ? _defaultModelFor(provider)
           : 'claude-cli:claude-sonnet-5-5';
-    }
-
-    // Conversation máy phụ luôn chọn model của máy phụ (lịch sử có thể cho model máy chính)
-    final openIsPeer =
-        !_isNewConversationMode &&
-        _selectedSessionId != null &&
-        _peerSessionIds.contains(_selectedSessionId);
-    if (openIsPeer && !isPeerModel(_selectedModel)) {
-      final peerDefault = _peerDefaultFor(provider);
-      if (peerDefault.isNotEmpty) _selectedModel = peerDefault;
     }
 
     // Đồng bộ agent dựa trên session
@@ -1864,298 +1628,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     );
   }
 
-  // ───── Máy phụ qua cầu nối ─────
-
-  /// Hợp model và nhãn của máy đang kết nối với model của máy phụ
-  void _recomputeModels() {
-    _availableModels = mergeModelLists(_localModels, _peerModels);
-    _modelLabels = {..._localLabels, ..._peerLabels};
-  }
-
-  /// Model dùng để gửi. Conversation chạy trên máy phụ luôn dùng đúng model máy phụ đã chạy nó,
-  /// không đổi sang model cục bộ.
-  String get _sendModel {
-    final cid = _selectedSessionId;
-    if (!_isNewConversationMode &&
-        cid != null &&
-        _peerSessionIds.contains(cid)) {
-      // Model người dùng vừa chọn trong menu (kèm mức suy nghĩ) là model máy phụ thì dùng nó
-      if (isPeerModel(_effectiveModel)) return _effectiveModel;
-      final remembered = _activeSession?.selectedModel ?? '';
-      if (isPeerModel(remembered)) return remembered;
-      final fallback = _peerDefaultFor(_activeSource);
-      if (fallback.isNotEmpty) return fallback;
-    }
-    return _effectiveModel;
-  }
-
-  /// Model máy phụ mặc định cho provider (mức Medium của nhóm đầu tiên). Rỗng nếu máy phụ chưa có model.
-  String _peerDefaultFor(String source) {
-    final peers = [
-      for (final m in _availableModels)
-        if (isPeerModel(m) && _sourceFromModel(m) == source) m,
-    ];
-    if (peers.isEmpty) return '';
-    return peers.firstWhere(
-      (m) => m.endsWith('-$kDefaultModelEffort'),
-      orElse: () => peers.first,
-    );
-  }
-
-  void _bindPeerStreams() {
-    _fsmountSub?.cancel();
-    _fsmountSub = _fsmountRepo.changes.listen((_) {
-      if (!mounted) return;
-      unawaited(_refreshLocalMounts());
-    });
-    _bridgeEventSub = _bridgeRepo.watchEvents().listen((event) {
-      if (!mounted) return;
-      final data = event.data;
-      if (data is! Map<String, dynamic>) return;
-      switch (event.name) {
-        case 'bridge:status':
-          _onPeerStatus(BridgeStatus.fromJson(data));
-        case 'bridge:session:summary':
-          _handlePeerSession(data);
-        case 'bridge:fsmount:update':
-          unawaited(_refreshPeerMounts());
-      }
-    });
-  }
-
-  /// Đọc trạng thái cầu nối khi mở màn hình
-  Future<void> _refreshPeer() async {
-    final status = await _bridgeRepo.fetchStatus(_serverAddress);
-    if (!mounted) return;
-    _onPeerStatus(status);
-  }
-
-  void _onPeerStatus(BridgeStatus status) {
-    final wasConnected = _peerConnected;
-    _peerWatchController.setPeerConnected(status.connected);
-    setState(() {
-      _peerConnected = status.connected;
-      _peerConfigured = status.url.isNotEmpty;
-    });
-    // Vừa kết nối (hoặc kết nối lại): lấy lại model, danh sách sidebar và mount của máy phụ
-    if (status.connected && !wasConnected) {
-      unawaited(_loadPeerData());
-      unawaited(_refreshPeerMounts());
-    } else if (!status.connected &&
-        wasConnected &&
-        isPeerQuotaScope(_quotaScope)) {
-      unawaited(_refreshQuota());
-    }
-  }
-
-  /// Đọc danh sách mount trên máy đang kết nối. Không polling: làm mới khi có sự kiện hoặc sau thao tác.
-  Future<void> _refreshLocalMounts() async {
-    final res = await _fsmountRepo.listLocal(_serverAddress);
-    if (!mounted || !res.ok) return;
-    setState(() {
-      _localMounts = res.mounts;
-      _localMountsLoaded = true;
-    });
-  }
-
-  /// Đọc danh sách mount trên máy phụ (chỉ khi đang kết nối)
-  Future<void> _refreshPeerMounts() async {
-    if (!_peerConnected) return;
-    final res = await _fsmountRepo.listPeer(_serverAddress);
-    if (!mounted || !res.ok) return;
-    setState(() {
-      _peerMounts = res.mounts;
-    });
-  }
-
-  Future<void> _refreshMounts() async {
-    await Future.wait([_refreshLocalMounts(), _refreshPeerMounts()]);
-  }
-
-  /// Bấm icon mount của project. Máy chính (`peer: true`): mount lên máy phụ nếu chưa gắn, gỡ nếu đang gắn.
-  /// Máy phụ (`peer: false`, project mount trên máy này): chỉ gỡ khi đang gắn, không tự mount.
-  /// Icon chỉ đổi khi máy chủ xác nhận, sau đó đọc lại danh sách để đối soát.
-  Future<void> _toggleProjectMount(
-    ProjectWorkspace project, {
-    required bool peer,
-  }) async {
-    final key = '${peer ? 'peer' : 'local'}:${project.path}';
-    if (_mountBusyKeys.contains(key)) return;
-    final MountAction action;
-    if (peer) {
-      final entry = findMountForProject(_peerMounts, project.path);
-      action = mountActionFor(mountStateOf(entry));
-    } else {
-      final entry = findMountAt(_localMounts, project.path);
-      final localAction = localMountToggleAction(mountStateOf(entry));
-      if (localAction == null) return; // chưa gắn: máy phụ không tự mount
-      action = localAction;
-    }
-    setState(() => _mountBusyKeys.add(key));
-    final MountActionResult res;
-    if (peer) {
-      res = action == MountAction.mount
-          ? await _fsmountRepo.mountPeer(
-              _serverAddress,
-              projectPath: project.path,
-            )
-          : await _fsmountRepo.unmountPeer(
-              _serverAddress,
-              projectPath: project.path,
-            );
-    } else {
-      res = await _fsmountRepo.unmountLocal(
-        _serverAddress,
-        mountPoint: project.path,
-      );
-    }
-    if (!mounted) return;
-    setState(() => _mountBusyKeys.remove(key));
-    if (!res.ok) {
-      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-        SnackBar(
-          content: Text(
-            action == MountAction.mount
-                ? 'Không mount được: ${res.error}'
-                : 'Không gỡ được mount: ${res.error}',
-          ),
-          backgroundColor: context.scheme.error,
-        ),
-      );
-    } else if (!peer) {
-      // Mount trên máy này đổi: đồng bộ lại danh sách project (khóa khung chat theo trạng thái mount)
-      _sessionsRepo.requestSync();
-    }
-    await _refreshMounts();
-  }
-
-  /// Icon mount của một hàng project. Project mount trên máy này: chỉ gỡ khi đang gắn. Project thường:
-  /// mount / gỡ lên máy phụ qua cầu nối, khi máy phụ đang kết nối (không cần đã tải được danh sách).
-  /// Thông tin mục mount/gỡ mount trong menu "⋯" của project. `null` khi không có máy phụ để mount.
-  /// Cùng quy tắc với nút mount cũ: máy chính chỉ gỡ được ở điểm mount, máy phụ mount/gỡ khi đã kết nối.
-  ({String label, bool enabled, bool peer, String reason})? _mountMenuInfo(
-    ProjectWorkspace project,
-  ) {
-    if (project.isMount) {
-      final MountState state = _localMountsLoaded
-          ? mountStateOf(findMountAt(_localMounts, project.path))
-          : (project.mountLive ? MountState.mounted : MountState.unmounted);
-      return (
-        label: _mountLabel(state),
-        enabled: localMountToggleAction(state) != null,
-        peer: false,
-        reason:
-            'Chỉ máy chính mount project lên đây. Ở đây chỉ gỡ khi đang gắn.',
-      );
-    }
-    if (!_peerConfigured) return null;
-    final MountState state = mountStateOf(
-      findMountForProject(_peerMounts, project.path),
-    );
-    return (
-      label: _mountLabel(state),
-      enabled: peerMountToggleEnabled(peerConnected: _peerConnected),
-      peer: true,
-      reason: 'Máy phụ chưa kết nối',
-    );
-  }
-
-  String _mountLabel(MountState state) => switch (state) {
-    MountState.unmounted => 'Mount project này',
-    MountState.mounted => 'Gỡ mount',
-    MountState.disconnected => 'Gỡ mount (máy gốc mất kết nối)',
-  };
-
-  /// Model và conversation của máy phụ. Khi mất kết nối thì giữ dữ liệu đã có để chọn lại được.
-  Future<void> _loadPeerData() async {
-    final meta = await _bridgeRepo.fetchPeerMeta(_serverAddress);
-    if (!mounted) return;
-    if (meta.ok) {
-      setState(() {
-        _peerHost = meta.hostname.isNotEmpty ? meta.hostname : _peerHost;
-        _peerModels = [for (final m in meta.models) toPeerModelId(m)];
-        _peerLabels = peerModelLabels(
-          remoteModels: meta.models,
-          remoteLabels: meta.labels,
-        );
-        _peerContextLimits = {
-          for (final e in meta.contextLimits.entries)
-            toPeerModelId(e.key): e.value,
-        };
-        _recomputeModels();
-        // Conversation đang mở có thể dùng model máy phụ vừa có: chọn lại theo lịch sử
-        _syncDefaultSelections();
-      });
-    }
-    final raw = await _bridgeRepo.fetchPeerSessions(_serverAddress);
-    if (!mounted) return;
-    _upsertPeerSessions([
-      for (final json in raw)
-        ConversationSession.fromJson(asPeerSessionJson(json)),
-    ]);
-    // Quota đang hiện là của máy phụ (model máy phụ đang chọn): tải lại sau khi máy phụ kết nối
-    if (isPeerQuotaScope(_quotaScope)) unawaited(_refreshQuota());
-  }
-
-  /// Thêm hoặc cập nhật conversation của máy phụ. Giữ steps đã tải khi bản mới không kèm steps.
-  void _upsertPeerSessions(List<ConversationSession> incoming) {
-    if (incoming.isEmpty || !mounted) return;
-    ConversationSession? autoSelected;
-    setState(() {
-      final hadSelection = _selectedSessionId != null;
-      final next = [..._sessions];
-      for (final raw in incoming) {
-        if (raw.id.isEmpty) continue;
-        // Conversation vẫn thuộc workspace của máy này (server đã chuyển về project); chỉ gắn tag máy phụ
-        final s = raw.copyWith(title: peerSessionTitle(title: raw.title));
-        _peerSessionIds.add(s.id);
-        final index = next.indexWhere((x) => x.id == s.id);
-        if (index < 0) {
-          next.add(s);
-        } else {
-          final existing = next[index];
-          next[index] = s.copyWith(
-            steps: s.steps.isEmpty ? existing.steps : s.steps,
-          );
-        }
-      }
-      next.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
-      _sessions = next;
-      _syncDefaultSelections();
-      if (!hadSelection &&
-          !_isNewConversationMode &&
-          _selectedSessionId != null) {
-        autoSelected = _sessions
-            .where((s) => s.id == _selectedSessionId)
-            .firstOrNull;
-      }
-    });
-    if (autoSelected != null) {
-      _openSelectedRoom(autoSelected!);
-    }
-    _syncExploreTarget();
-  }
-
-  /// Tóm tắt sidebar `bridge:session:summary` cho conversation máy phụ chưa liên kết
-  void _handlePeerSession(Map<String, dynamic> data) {
-    final session = ConversationSession.fromJson(asPeerSessionJson(data));
-    if (session.id.isEmpty) return;
-    // Chỉ nhận phiên không trùng với root local đang tồn tại trong danh sách sidebar cục bộ
-    final existsLocally =
-        !_peerSessionIds.contains(session.id) &&
-        _sessions.any((s) => s.id == session.id);
-    if (existsLocally) return;
-    _upsertPeerSessions([session]);
-  }
-
-  /// Lượt gửi tới model máy phụ có tiếp tục một conversation của máy chính không (qua cầu nối)
-  bool _isContinuingOnPeer(String model, String conversationId) =>
-      isPeerModel(model) &&
-      conversationId.isNotEmpty &&
-      !_peerSessionIds.contains(conversationId);
-
   /// Gửi một lượt tới đúng đích theo model, dùng chung cho gửi mới và gửi lại tin lỗi:
-  /// máy chính, tiếp tục conversation máy chính trên máy phụ, hoặc conversation trên máy phụ.
+  /// gửi thẳng, hoặc bàn giao sang provider khác.
   Future<ChatSendResult> _dispatchPrompt({
     required String prompt,
     required String projectPath,
@@ -2177,7 +1651,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
       model: model,
       conversationId: conversationId,
       conversationSource: source,
-      isPeerConversation: _peerSessionIds.contains(conversationId),
       conversationAgyAccountId: _convAgyAccount[conversationId] ?? '',
       targetAgyAccountId: targetAccount,
     )) {
@@ -2235,132 +1708,28 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
         clientMessageId: clientMessageId,
       );
     }
-    if (!isPeerModel(model)) {
-      return _chatRepo.sendRemoteChatPrompt(
-        address: _serverAddress,
-        prompt: prompt,
-        projectPath: projectPath,
-        conversationId: conversationId,
-        agentName: agentName,
-        model: model,
-        images: images,
-        clientMessageId: clientMessageId,
-      );
-    }
-    if (_isContinuingOnPeer(model, conversationId)) {
-      return _continueOnPeer(
-        prompt: prompt,
-        projectPath: projectPath,
-        conversationId: conversationId,
-        model: model,
-        images: images,
-        agentName: agentName,
-        clientMessageId: clientMessageId,
-      );
-    }
-    return _sendToPeer(
+    return _chatRepo.sendRemoteChatPrompt(
+      address: _serverAddress,
       prompt: prompt,
       projectPath: projectPath,
       conversationId: conversationId,
+      agentName: agentName,
       model: model,
       images: images,
       clientMessageId: clientMessageId,
     );
   }
 
-  /// Gọi model trên máy phụ để tiếp tục thực thi một conversation đang có trên máy chính (qua cầu nối).
-  Future<ChatSendResult> _continueOnPeer({
-    required String prompt,
-    required String projectPath,
-    required String conversationId,
-    required String model,
-    required List<ChatImageAttachment> images,
-    required String agentName,
-    required String clientMessageId,
-  }) async {
-    final res = await _bridgeRepo.continueConversation(
-      _serverAddress,
-      conversationId: conversationId,
-      prompt: prompt,
-      projectPath: projectPath,
-      model: remoteModelId(model),
-      agentName: agentName,
-      images: [for (final image in images) image.toJson()],
-    );
-    if (!res.ok) {
-      return res.toChatSendResult(
-        projectPath: projectPath,
-        fallbackClientMessageId: clientMessageId,
-      );
-    }
-    return res.toChatSendResult(
-      projectPath: projectPath,
-      fallbackConversationId: conversationId,
-      fallbackClientMessageId: clientMessageId,
-    );
-  }
-
-  /// Gửi lượt chat tới máy phụ qua cầu nối (prompt gửi nguyên văn).
-  Future<ChatSendResult> _sendToPeer({
-    required String prompt,
-    required String projectPath,
-    required String conversationId,
-    required String model,
-    required List<ChatImageAttachment> images,
-    required String clientMessageId,
-  }) async {
-    final res = await _bridgeRepo.sendPrompt(
-      _serverAddress,
-      prompt: prompt,
-      projectPath: projectPath,
-      conversationId: conversationId,
-      model: remoteModelId(model),
-      images: [for (final image in images) image.toJson()],
-    );
-    final chatResult = res.toChatSendResult(
-      projectPath: projectPath,
-      fallbackConversationId: conversationId,
-      fallbackClientMessageId: clientMessageId,
-    );
-    if (!chatResult.isAccepted || chatResult.effectiveRoomId.isEmpty) {
-      return chatResult;
-    }
-    final roomId = chatResult.effectiveRoomId;
-    // Thêm conversation máy phụ vào sidebar ngay để không trôi về hội thoại khác trong lúc chờ
-    final now = DateTime.now().toUtc().toIso8601String();
-    _handlePeerSession({
-      'id': roomId,
-      'title': prompt.isEmpty ? 'Lượt mới trên máy phụ' : prompt,
-      'status': 'running',
-      'createdAt': now,
-      'updatedAt': now,
-      'projectPath': projectPath,
-      'selectedModel': remoteModelId(model),
-      'source': chatResult.source,
-    });
-    return chatResult;
-  }
-
-  /// Conversation đang mở, tra đúng theo id (ưu tiên bản đầy đủ từ [ConversationSyncController] / [BridgePeerWatchController]).
+  /// Conversation đang mở, tra đúng theo id (ưu tiên bản đầy đủ từ [ConversationSyncController]).
   ConversationSession? get _openConversationExact {
     final id = _selectedSessionId;
     if (_isNewConversationMode || id == null || id.isEmpty) return null;
-    if (_peerSessionIds.contains(id)) {
-      final watched = _peerWatchController.session;
-      if (watched != null &&
-          (watched.id == id ||
-              _peerWatchController.rootId == id ||
-              _peerWatchController.conversationId == id)) {
-        return watched;
-      }
-    } else {
-      final synced = _syncController.session;
-      if (synced != null &&
-          (synced.id == id ||
-              _syncController.rootId == id ||
-              _syncController.state.requestedConversationId == id)) {
-        return synced;
-      }
+    final synced = _syncController.session;
+    if (synced != null &&
+        (synced.id == id ||
+            _syncController.rootId == id ||
+            _syncController.state.requestedConversationId == id)) {
+      return synced;
     }
     for (final s in _sessions) {
       if (s.id == id) return s;
@@ -2376,17 +1745,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
   bool _canSubmitChatPrompt({
     required bool isNewChat,
     required String targetConvId,
-    required String effectiveModel,
   }) {
     if (!_isSocketLive) return false;
-    final peerOrMountBlocked =
-        peerBlockReason(
-          model: effectiveModel,
-          connected: _peerConnected,
-          host: _peerHost,
-        ) ??
-        mountBlockReason(_activeChatProject);
-    if (peerOrMountBlocked != null) return false;
     if (isNewChat) {
       final pending = _pendingNewByDraft[_currentDraftId];
       if (pending != null && pending.isWaitingForRoomId) return false;
@@ -2417,12 +1777,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     final targetConvId = isNewChat ? '' : _selectedSessionId!;
     final effectiveModel = (model != null && model.isNotEmpty)
         ? model
-        : _sendModel;
+        : _effectiveModel;
 
     if (!_canSubmitChatPrompt(
       isNewChat: isNewChat,
       targetConvId: targetConvId,
-      effectiveModel: effectiveModel,
     )) {
       return;
     }
@@ -2476,10 +1835,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
       unawaited(_persistPendingNewConversations());
     }
 
-    final isContinuingLocalOnPeer = _isContinuingOnPeer(
-      effectiveModel,
-      targetConvId,
-    );
     late final ChatSendResult result;
     try {
       result = await _dispatchPrompt(
@@ -2512,13 +1867,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
       clientMessageId: clientMessageId,
       draftId: isNewChat ? draftId : null,
       model: effectiveModel,
-      isContinuingLocalOnPeer: isContinuingLocalOnPeer,
       sourceConvId: targetConvId,
       allowAutoFollowupLookup: true,
     );
   }
 
-  /// Hợp nhất kết quả từ `POST /api/chat/send`, `POST /api/chat/handoff`, bridge, retry và
+  /// Hợp nhất kết quả từ `POST /api/chat/send`, `POST /api/chat/handoff`, retry và
   /// `GET /api/chat/message-status` theo đúng `clientMessageId`.
   ///
   /// - `accepted`: giữ widget tạm bên phía user ở trạng thái `sent` cho tới khi nhận
@@ -2530,14 +1884,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     required String clientMessageId,
     required String? draftId,
     required String model,
-    required bool isContinuingLocalOnPeer,
     required String sourceConvId,
     required bool allowAutoFollowupLookup,
   }) {
     if (!mounted) return;
     final roomId = result.effectiveRoomId;
     String? roomToOpen;
-    bool openAsPeer = false;
     var persistPending = false;
     var shouldRequestSidebarSync = false;
     var shouldReconcileLocal = false;
@@ -2552,9 +1904,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
       if (result.isAccepted) {
         final effectiveRoom = roomId.isNotEmpty ? roomId : sourceConvId;
         if (effectiveRoom.isNotEmpty) {
-          final currentSync = _peerSessionIds.contains(effectiveRoom)
-              ? _peerWatchController.state
-              : _syncController.state;
+          final currentSync = _syncController.state;
           final syncRoom =
               currentSync.rootId ?? currentSync.requestedConversationId;
           if (syncRoom == effectiveRoom ||
@@ -2579,7 +1929,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
           _pendingNewByDraft.remove(draftId);
           persistPending = true;
           shouldRequestSidebarSync = true;
-          if (result.source.isNotEmpty && !isContinuingLocalOnPeer) {
+          if (result.source.isNotEmpty) {
             _sourceByConversation[roomId] = result.source;
           }
           if (model.isNotEmpty) {
@@ -2592,7 +1942,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
             _selectedSessionId = roomId;
             _syncDefaultSelections();
             roomToOpen = roomId;
-            openAsPeer = _peerSessionIds.contains(roomId);
           }
         } else if (result.isDefinitiveFailure) {
           if (_pendingNewByDraft.remove(draftId) != null) {
@@ -2609,9 +1958,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
         }
       } else {
         if (result.isAccepted) {
-          if (roomId.isNotEmpty &&
-              result.source.isNotEmpty &&
-              !isContinuingLocalOnPeer) {
+          if (roomId.isNotEmpty && result.source.isNotEmpty) {
             _sourceByConversation[roomId] = result.source;
           }
           if (roomId.isNotEmpty && model.isNotEmpty) {
@@ -2625,9 +1972,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
             _selectedSessionId = roomId;
             _syncDefaultSelections();
             roomToOpen = roomId;
-            openAsPeer = _peerSessionIds.contains(roomId);
-          } else if (sourceConvId.isNotEmpty &&
-              !_peerSessionIds.contains(sourceConvId)) {
+          } else if (sourceConvId.isNotEmpty) {
             shouldReconcileLocal = true;
           }
           shouldRequestSidebarSync = true;
@@ -2642,32 +1987,15 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
       unawaited(_persistPendingNewConversations());
     }
     if (roomToOpen != null) {
-      if (openAsPeer) {
-        _syncController.enterNewConversation();
-        final seed = _sessions.where((s) => s.id == roomToOpen).firstOrNull;
-        unawaited(
-          _peerWatchController.openPeerConversation(
-            roomToOpen!,
-            seedSummary: seed,
-          ),
-        );
-      } else {
-        _peerWatchController.leavePeerConversation();
-        final seed = _sessions.where((s) => s.id == roomToOpen).firstOrNull;
-        unawaited(
-          _syncController.openConversation(roomToOpen!, seedSummary: seed),
-        );
-      }
+      final seed = _sessions.where((s) => s.id == roomToOpen).firstOrNull;
+      unawaited(
+        _syncController.openConversation(roomToOpen!, seedSummary: seed),
+      );
     } else if (shouldReconcileLocal) {
       unawaited(_syncController.reconcile());
     }
     if (shouldRequestSidebarSync) {
       _sessionsRepo.requestSync();
-    }
-    if (result.isAccepted &&
-        isContinuingLocalOnPeer &&
-        sourceConvId.isNotEmpty) {
-      unawaited(_refreshRetryState(conversationId: sourceConvId));
     }
     if (result.isDefinitiveFailure) {
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(
@@ -2720,7 +2048,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
           pendingDraft?.draftId ??
           (rec != null && rec.draftId.isNotEmpty ? rec.draftId : null),
       model: pendingDraft?.model ?? rec?.message.model ?? '',
-      isContinuingLocalOnPeer: false,
       sourceConvId: rec?.message.effectiveRoomId ?? '',
       allowAutoFollowupLookup: false,
     );
@@ -2818,7 +2145,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     if (!_canSubmitChatPrompt(
       isNewChat: isNewChat,
       targetConvId: convId,
-      effectiveModel: failed.model,
     )) {
       return;
     }
@@ -2851,7 +2177,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
       unawaited(_persistPendingNewConversations());
     }
 
-    final isContinuingLocalOnPeer = _isContinuingOnPeer(failed.model, convId);
     late final ChatSendResult result;
     try {
       result = await _dispatchPrompt(
@@ -2877,7 +2202,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
       clientMessageId: failed.id,
       draftId: isNewChat ? failed.draftId : null,
       model: failed.model,
-      isContinuingLocalOnPeer: isContinuingLocalOnPeer,
       sourceConvId: convId,
       allowAutoFollowupLookup: true,
     );
@@ -2916,9 +2240,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     final targets = _sessions
         .where(
           (s) =>
-              s.id != source.id &&
-              !_peerSessionIds.contains(s.id) &&
-              sameProject(s),
+              s.id != source.id && sameProject(s),
         )
         .toList();
 
@@ -2965,10 +2287,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
           .firstOrNull;
       if (target == null) return;
       _selectConversation(target);
-      if (!_peerSessionIds.contains(target.id)) {
-        await _syncController.openConversation(target.id, seedSummary: target);
-        if (!mounted || _selectedSessionId != target.id) return;
-      }
+      await _syncController.openConversation(target.id, seedSummary: target);
+      if (!mounted || _selectedSessionId != target.id) return;
     }
     await _handleSendPrompt(req.prompt, const [], model: req.model);
   }
@@ -3001,9 +2321,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
             'Hội thoại đang đồng bộ, vui lòng chờ.',
       );
     }
-    if (isPeerModel(_sendModel)) {
-      return (ok: false, message: 'Chưa hỗ trợ hẹn giờ cho model máy phụ');
-    }
     final projectPath = (openConv != null && openConv.projectPath.isNotEmpty)
         ? openConv.projectPath
         : (_activeChatProject?.path ?? _serverWorkspaceRoot);
@@ -3015,7 +2332,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
         address: _serverAddress,
         conversationId: targetConvId,
         projectPath: projectPath,
-        model: _sendModel,
+        model: _effectiveModel,
         agentName: _selectedAgent,
         prompt: prompt,
         delaySeconds: delaySeconds,
@@ -3035,9 +2352,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     }
     if (mounted) {
       await _refreshRetryState(conversationId: targetConvId);
-      if (!_peerSessionIds.contains(targetConvId)) {
-        unawaited(_syncController.reconcile());
-      }
+      unawaited(_syncController.reconcile());
     }
     return (ok: result.ok, message: result.message);
   }
@@ -3086,9 +2401,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     });
     // Đối soát GET sau thao tác (kể cả khi lỗi) để luôn hiện đúng trạng thái thật
     await _refreshRetryState(conversationId: cid);
-    if (!_peerSessionIds.contains(cid)) {
-      unawaited(_syncController.reconcile());
-    }
+    unawaited(_syncController.reconcile());
     return (ok: result.ok, message: result.message);
   }
 
@@ -3111,9 +2424,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
           .toList();
     });
     await _refreshRetryState(conversationId: cid);
-    if (!_peerSessionIds.contains(cid)) {
-      unawaited(_syncController.reconcile());
-    }
+    unawaited(_syncController.reconcile());
   }
 
   /// Hủy một tin đã hẹn giờ. Trả về false nếu đã gửi hoặc đã hủy.
@@ -3135,9 +2446,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
       }
     });
     await _refreshRetryState(conversationId: cid);
-    if (!_peerSessionIds.contains(cid)) {
-      unawaited(_syncController.reconcile());
-    }
+    unawaited(_syncController.reconcile());
     if (!ok && mounted) {
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(
         SnackBar(
@@ -3169,9 +2478,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
       _retryEpoch++;
       // Đến lượt gửi: máy chủ báo trạng thái "đang gửi lại" qua đối soát
       await _refreshRetryState(conversationId: conversationId);
-      if (!_peerSessionIds.contains(conversationId)) {
-        unawaited(_syncController.reconcile());
-      }
+      unawaited(_syncController.reconcile());
     }
     return result;
   }
@@ -3197,9 +2504,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     });
     // Đối soát với máy chủ: đó là nguồn đúng, kể cả khi lịch đã được gửi trước đó
     await _refreshRetryState(conversationId: conversationId);
-    if (!_peerSessionIds.contains(conversationId)) {
-      unawaited(_syncController.reconcile());
-    }
+    unawaited(_syncController.reconcile());
     if (!ok && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -3225,9 +2530,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
       requestId: requestId,
       allow: allow,
     );
-    if (!_peerSessionIds.contains(cid)) {
-      unawaited(_syncController.reconcile());
-    }
+    unawaited(_syncController.reconcile());
     return error;
   }
 
@@ -3255,20 +2558,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
       decision: wire,
       feedback: feedback,
     );
-    if (!_peerSessionIds.contains(cid)) {
-      unawaited(_syncController.reconcile());
-    }
+    unawaited(_syncController.reconcile());
     return error;
   }
 
   Future<void> _handleStopTurn() async {
     final cid = _selectedSessionId ?? '';
     if (cid.isEmpty || !_canMutateConversation(cid)) return;
-    if (_peerSessionIds.contains(cid)) {
-      // Conversation của máy phụ: dừng qua cầu nối
-      await _bridgeRepo.stopTurn(_serverAddress, conversationId: cid);
-      return;
-    }
     await _chatRepo.stopRemoteChatTurn(
       address: _serverAddress,
       conversationId: cid,
@@ -3430,7 +2726,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
   Future<bool?> _handleLoadOlderHistory() async {
     final sid = _selectedSessionId;
     if (_isNewConversationMode || sid == null || sid.isEmpty) return false;
-    if (_peerSessionIds.contains(sid)) return false;
     await _syncController.loadOlderSteps(limit: 50);
     if (!mounted) return null;
     final state = _syncController.state;
@@ -3443,15 +2738,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     if (_isNewConversationMode) return null;
     final sid = _selectedSessionId;
     return (sid == null || sid.isEmpty) ? null : sid;
-  }
-
-  /// Conversation của máy phụ nằm trên máy kia, máy chủ này không đo được.
-  String? get _contextUnavailableReason {
-    final sid = _contextTargetId;
-    if (sid != null && _peerSessionIds.contains(sid)) {
-      return 'Conversation của máy phụ chưa hỗ trợ xem cửa sổ ngữ cảnh.';
-    }
-    return null;
   }
 
   /// Khóa làm mới: đổi khi lượt vừa xong (không đổi trong lúc đang chạy), để tải lại mà không polling.
@@ -3469,7 +2755,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
           builder: (_) => ContextUsageScreen(
             serverAddress: _serverAddress,
             conversationId: _contextTargetId,
-            unavailableReason: _contextUnavailableReason,
           ),
         ),
       );
@@ -3479,15 +2764,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
   }
 
   void _openAgentMapScreen() {
-    // Dùng chung đăng ký room với ConversationSyncController và BridgePeerWatchController.
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => AgentMapScreen(
           sessionReader: () => _activeSession,
-          sessionListenable: Listenable.merge([
-            _syncController,
-            _peerWatchController,
-          ]),
+          sessionListenable: _syncController,
         ),
       ),
     );
@@ -3499,10 +2780,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => AgentMapScreen(
-          sessionListenable: Listenable.merge([
-            _syncController,
-            _peerWatchController,
-          ]),
+          sessionListenable: _syncController,
           sessionReader: () {
             final session = _activeSession;
             if (session == null) return null;
@@ -3518,7 +2796,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
   void _startNewConversationInProject(ProjectWorkspace? project) {
     _closeNonSplitPanelPages();
     _syncController.enterNewConversation();
-    _peerWatchController.leavePeerConversation();
     setState(() {
       _isNewConversationMode = true;
       _selectedSessionId = null;
@@ -3922,7 +3199,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     );
   }
 
-  /// Mở màn Cài đặt (thư mục project, máy chủ, cầu nối, tài khoản)
+  /// Mở màn Cài đặt (máy chủ, thư mục project, tài khoản)
   Future<void> _openSettings() =>
       _openFromSidebar(context, const SettingsScreen());
 
@@ -3940,22 +3217,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     if (_isNewConversationMode) return null;
     final sid = _selectedSessionId;
     if (sid != null && sid.isNotEmpty) {
-      if (_peerSessionIds.contains(sid)) {
-        final watched = _peerWatchController.session;
-        if (watched != null &&
-            (watched.id == sid ||
-                _peerWatchController.rootId == sid ||
-                _peerWatchController.conversationId == sid)) {
-          return watched;
-        }
-      } else {
-        final synced = _syncController.session;
-        if (synced != null &&
-            (synced.id == sid ||
-                _syncController.rootId == sid ||
-                _syncController.state.requestedConversationId == sid)) {
-          return synced;
-        }
+      final synced = _syncController.session;
+      if (synced != null &&
+          (synced.id == sid ||
+              _syncController.rootId == sid ||
+              _syncController.state.requestedConversationId == sid)) {
+        return synced;
       }
       final fromList = _sessions.where((s) => s.id == sid).firstOrNull;
       if (fromList != null) return fromList;
@@ -3967,13 +3234,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     if (_isNewConversationMode) return null;
     final cid = _selectedSessionId;
     if (cid == null || cid.isEmpty) return null;
-    if (_peerSessionIds.contains(cid)) {
-      if (_peerWatchController.conversationId == cid ||
-          _peerWatchController.rootId == cid) {
-        return _peerWatchController.activeStream;
-      }
-      return _peerActiveStreams[cid];
-    }
     return _syncController.activeStream;
   }
 
@@ -3995,13 +3255,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     if (cid == null || cid.isEmpty) {
       return _isSocketLive ? null : 'Mất kết nối';
     }
-    if (_peerSessionIds.contains(cid)) {
-      if (_peerWatchController.conversationId == cid ||
-          _peerWatchController.rootId == cid) {
-        return _peerWatchController.blockedReason;
-      }
-      return _isSocketLive ? null : 'Mất kết nối';
-    }
     return _syncController.blockedReason;
   }
 
@@ -4009,14 +3262,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     if (_isNewConversationMode) return null;
     final cid = _selectedSessionId;
     if (cid == null || cid.isEmpty) return null;
-    if (_peerSessionIds.contains(cid)) {
-      if ((_peerWatchController.conversationId == cid ||
-              _peerWatchController.rootId == cid) &&
-          _peerWatchController.canRetry) {
-        return () => unawaited(_peerWatchController.retrySync());
-      }
-      return null;
-    }
     if (_syncController.canRetry) {
       return () => unawaited(_syncController.retrySync());
     }
@@ -4114,34 +3359,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
   String get _quotaScope => _quotaTarget.scope;
 
   /// Lấy quota đúng theo model đang chọn ở chatbox: Claude → `/api/quota/claude`,
-  /// agy → `/api/quota/agy`, Codex → `/api/quota/codex`, máy bridge (`peer:*`) → `/api/bridge/quota?provider=*`.
+  /// agy → `/api/quota/agy`, Codex → `/api/quota/codex`.
   /// Không kết nối được thì báo "không có dữ liệu", không giữ số cũ.
   Future<void> _refreshQuota() async {
     final scope = _quotaScope;
     final seq = ++_quotaRequestSeq;
     final address = _serverAddress;
-    if (isPeerQuotaScope(scope)) {
-      final provider = quotaProviderOf(scope);
-      if (mounted) {
-        setState(
-          () => _quotaReports.putIfAbsent(
-            scope,
-            () => QuotaReport.loading(provider),
-          ),
-        );
-      }
-      final report = await _bridgeRepo.fetchPeerQuota(
-        address,
-        provider: provider,
-      );
-      if (!mounted || seq != _quotaRequestSeq) return;
-      setState(() {
-        _quotaReports[scope] =
-            report ??
-            QuotaReport.missing(provider, 'Không kết nối được máy phụ');
-      });
-      return;
-    }
     // Chưa có dữ liệu thì hiện trạng thái đang tải (đọc quota agy có thể mất khoảng 30 giây)
     if (mounted) {
       setState(() {
@@ -4487,7 +3710,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
           open: _showContextPanel,
           serverAddress: _serverAddress,
           conversationId: _contextTargetId,
-          unavailableReason: _contextUnavailableReason,
           refreshKey: _contextRefreshKey,
           onClose: () => setState(() => _showContextPanel = false),
         ),
@@ -5196,29 +4418,18 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     }
     final outgoingBanner = _outgoingStatusBannerInfo();
     final syncState = _syncController.state;
-    final peerSyncState = _peerWatchController.state;
-    final selectedIsPeer =
-        _selectedSessionId != null &&
-        _peerSessionIds.contains(_selectedSessionId);
     final isDetailLoading =
         !_isNewConversationMode &&
-        (selectedIsPeer
-            ? (peerSyncState.phase == ConversationSyncPhase.loading &&
-                  peerSyncState.steps.isEmpty)
-            : (syncState.phase == ConversationSyncPhase.loading &&
-                  syncState.steps.isEmpty));
+        syncState.phase == ConversationSyncPhase.loading &&
+        syncState.steps.isEmpty;
     final detailFailed =
         !_isNewConversationMode &&
-        (selectedIsPeer
-            ? (peerSyncState.phase == ConversationSyncPhase.error &&
-                  peerSyncState.steps.isEmpty)
-            : (syncState.phase == ConversationSyncPhase.error &&
-                  syncState.steps.isEmpty));
+        syncState.phase == ConversationSyncPhase.error &&
+        syncState.steps.isEmpty;
     final openCid = _selectedSessionId;
     if (!_isNewConversationMode &&
         openCid != null &&
         openCid.isNotEmpty &&
-        !selectedIsPeer &&
         _sourceOfConversation(openCid) == 'agy') {
       // Cần biết hội thoại thuộc tài khoản agy nào để menu model đánh dấu đúng CLI; đọc một lần
       unawaited(_loadConvAgyAccount(openCid));
@@ -5242,17 +4453,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
       availableAgents: _availableAgents,
       availableModels: _availableModels,
       modelLabels: _modelLabels,
-      blockedReason:
-          peerBlockReason(
-            model: _sendModel,
-            connected: _peerConnected,
-            host: _peerHost,
-          ) ??
-          mountBlockReason(_activeChatProject),
-      peerHost: _peerHost,
-      isPeerSession: _peerSessionIds.contains(activeSession?.id ?? ''),
       effortLevels: _effortLevels,
-      modelContextLimits: {..._modelContextLimits, ..._peerContextLimits},
+      modelContextLimits: _modelContextLimits,
       quotaScope: _quotaScope,
       quotaModel: _quotaTarget.model,
       quotaReports: Map.of(_quotaReports),
@@ -5896,7 +5098,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
                 orElse: () => ProjectWorkspace(
                   id: projName,
                   name: projName,
-                  // Đường dẫn thật của conversation trong nhóm (nhóm máy phụ không có đường dẫn đoán được)
+                  // Đường dẫn thật của conversation trong nhóm (không đoán đường dẫn từ tên nhóm)
                   path:
                       projSessions.isNotEmpty &&
                           projSessions.first.projectPath.isNotEmpty
@@ -6275,7 +5477,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
         childrenPadding: const EdgeInsets.only(left: 10, right: 4, bottom: 4),
         visualDensity: VisualDensity.compact,
         leading: Icon(
-          project.isMount ? Icons.cloud_outlined : Icons.folder_outlined,
+          Icons.folder_outlined,
           size: 16,
           color: hasSelected
               ? colorScheme.primary
@@ -6556,16 +5758,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
                   Icons.pause_circle_outline_rounded,
                   size: 13,
                   color: context.status.warning,
-                ),
-                const SizedBox(width: 8),
-              ] else if (_peerSessionIds.contains(session.id)) ...[
-                // Conversation máy phụ: icon đám mây, không phân biệt màu theo Claude hay agy
-                Icon(
-                  Icons.cloud_rounded,
-                  size: 13,
-                  color: isSelected
-                      ? colorScheme.tertiary
-                      : colorScheme.tertiary.withAlpha(180),
                 ),
                 const SizedBox(width: 8),
               ] else ...[

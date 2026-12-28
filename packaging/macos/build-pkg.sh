@@ -95,7 +95,7 @@ fi
 cp "$HERE/vn.muop.agent-server.plist" "$SERVER_ROOT/Library/LaunchAgents/vn.muop.agent-server.plist"
 chmod 644 "$SERVER_ROOT/Library/LaunchAgents/vn.muop.agent-server.plist"
 
-# Script cài gói phụ thuộc (Homebrew, ffmpeg, FUSE-T), postinstall của máy chủ mở nó trong Terminal khi còn thiếu
+# Script cài gói phụ thuộc (Homebrew, ffmpeg), postinstall của máy chủ mở nó trong Terminal khi còn thiếu
 mkdir -p "$SERVER_ROOT/Library/Application Support/MuopAgent"
 cp "$HERE/install-deps.command" "$SERVER_ROOT/Library/Application Support/MuopAgent/install-deps.command"
 chmod 755 "$SERVER_ROOT/Library/Application Support/MuopAgent/install-deps.command"

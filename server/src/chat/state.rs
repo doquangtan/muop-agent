@@ -1,5 +1,5 @@
 use super::*;
-use crate::socket::{conversation_room, legacy_bridge_room};
+use crate::socket::conversation_room;
 use std::sync::Weak;
 
 /// Một số callback (job gộp token) đã chạy trên luồng blocking riêng, ngoài runtime.
@@ -153,10 +153,6 @@ impl AppState {
             let _ = ns
                 .to(conversation_room(&root))
                 .emit("conversation:stream", stream_frame(&root, &stream, *seq));
-            let _ = self
-                .io
-                .to(legacy_bridge_room(&root))
-                .emit("chat:stream", &stream);
         }
     }
 
@@ -248,16 +244,14 @@ impl AppState {
         {
             return;
         }
-        let mut streams = self
+        let streams = self
             .active_streams
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
-        streams.extend(crate::bridge::active_peer_streams());
         let Some(session) = super::thread::session_view(root, &streams) else {
             return;
         };
-        let session = crate::bridge::enrich_local_session_cached(session);
         if session.id != root
             || crate::infra::store::hidden_project_names().contains(&session.project_name)
         {
@@ -272,10 +266,6 @@ impl AppState {
             if let Some(summary) = summaries.first() {
                 let _ = ns.emit("session:summary", summary);
             }
-            let _ = self
-                .io
-                .to(legacy_bridge_room(root))
-                .emit("session:update", &session);
         }
     }
 

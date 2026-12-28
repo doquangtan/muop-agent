@@ -5,7 +5,6 @@ mod agy_sandbox;
 mod api;
 mod bot_http;
 mod bot_quota;
-mod bridge;
 mod chat;
 mod claude;
 mod claude_auth;
@@ -18,7 +17,6 @@ mod desktop;
 mod docker;
 mod explore;
 mod files;
-mod fsmount;
 mod git;
 mod infra;
 mod local_auth;
@@ -190,11 +188,6 @@ async fn serve() {
 
     socket::setup_socket_handlers(&io, app_state.clone());
 
-    // Bridge tới máy A (nếu đã cấu hình): gửi lệnh và chuyển tiếp sự kiện của A
-    if steps.contains(&Step::Bridge) {
-        bridge::start(io.clone(), app_state.clone());
-    }
-
     // Lượt chat còn chạy từ trước khi server khởi động lại: đưa lại vào trạng thái stream
     if !isolated {
         let adopt_state = app_state.clone();
@@ -240,28 +233,6 @@ async fn serve() {
             });
         }
     });
-
-    // Mount sót từ lần chạy trước được gỡ ở nền; watchdog gỡ mount không liên lạc được quá lâu
-    if steps.contains(&Step::MountMaintenance) {
-        fsmount::cleanup_leftover_mounts();
-        fsmount::spawn_mount_watchdog();
-
-        // FUSE-T cài sau khi server chạy: khởi động lại server khi không có lượt chat nào đang chạy
-        let fuse_state = app_state.clone();
-        fsmount::spawn_fuse_reload_watch(move || {
-            let streams_idle = fuse_state
-                .active_streams
-                .lock()
-                .map(|m| m.is_empty())
-                .unwrap_or(false);
-            let pids_idle = fuse_state
-                .running_pids
-                .lock()
-                .map(|m| m.is_empty())
-                .unwrap_or(false);
-            streams_idle && pids_idle
-        });
-    }
 
     // Dọn phiên terminal SSH không được dùng quá lâu
     tokio::spawn(async {

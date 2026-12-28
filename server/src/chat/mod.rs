@@ -1,6 +1,7 @@
 pub mod attachments;
 pub mod context_window;
 pub mod handoff;
+pub mod handoff_prompt;
 pub mod quota_stall;
 pub mod recovery;
 pub mod retry;

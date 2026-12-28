@@ -39,7 +39,7 @@ Map<String, dynamic> buildChatSendPayload({
 
 class ChatRepositoryImpl implements AgyAccountAwareChatRepository {
   // Giữ tham số gateway để tương thích DI; không còn đăng ký listener chung
-  // `chat:stream` / `bridge:chat:stream` vì ChatView dùng `conversation:stream` theo room.
+  // `chat:stream` vì ChatView dùng `conversation:stream` theo room.
   ChatRepositoryImpl(SocketGateway _);
 
   @override

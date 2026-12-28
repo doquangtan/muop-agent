@@ -47,14 +47,9 @@ class _FakeSetupRepository implements SetupRepository {
   Future<SetupStatus> verifySsh(String publicKey) async => _status;
 }
 
-/// Trạng thái có một tool bắt buộc (`fuse`) với [fuseInstalled] tùy chọn.
-/// [macos]: máy chủ macOS, không có FUSE và không có mục apt (như server trả về trên Mac).
-SetupStatus _status({
-  required bool fuseInstalled,
-  bool macos = false,
-  List<Map<String, dynamic>> brewPackages = const [],
-  String brewInstallCommand = '',
-}) {
+/// Trạng thái có một tool bắt buộc (`curl`) với [curlInstalled] tùy chọn.
+/// [macos]: máy chủ macOS, không có mục apt (như server trả về trên Mac).
+SetupStatus _status({required bool curlInstalled, bool macos = false}) {
   return SetupStatus.fromJson({
     'ok': true,
     'error': '',
@@ -66,13 +61,13 @@ SetupStatus _status({
       {'id': 'git', 'label': 'Git', 'group': 'base', 'installed': true, 'path': '/usr/bin/git', 'installable': false, 'hint': ''},
       if (!macos)
         {
-          'id': 'fuse',
-          'label': 'FUSE (fuse3, /dev/fuse)',
+          'id': 'curl',
+          'label': 'curl',
           'group': 'base',
-          'installed': fuseInstalled,
-          'path': fuseInstalled ? '/usr/bin/fusermount3' : '',
+          'installed': curlInstalled,
+          'path': curlInstalled ? '/usr/bin/curl' : '',
           'installable': false,
-          'hint': 'sudo apt install fuse3',
+          'hint': 'sudo apt install curl',
         },
       {'id': 'agy', 'label': 'agy', 'group': 'cli', 'installed': false, 'path': '', 'installable': true, 'hint': ''},
     ],
@@ -81,16 +76,14 @@ SetupStatus _status({
         : [
             {'package': 'git', 'label': 'Git', 'note': 'quản lý mã nguồn', 'installed': true, 'required': true},
             {
-              'package': 'fuse3',
-              'label': 'FUSE (fusermount3, /dev/fuse)',
-              'note': 'mount project của máy khác',
-              'installed': fuseInstalled,
+              'package': 'curl',
+              'label': 'curl',
+              'note': 'tải installer của CLI',
+              'installed': curlInstalled,
               'required': true,
             },
           ],
-    'aptInstallCommand': macos || fuseInstalled ? '' : 'sudo apt-get install -y fuse3',
-    'brewPackages': brewPackages,
-    'brewInstallCommand': brewInstallCommand,
+    'aptInstallCommand': macos || curlInstalled ? '' : 'sudo apt-get install -y curl',
     'job': null,
     'ssh': {
       'client': true,
@@ -122,124 +115,53 @@ Future<void> _pump(WidgetTester tester, SetupStatus status) async {
 
 void main() {
   testWidgets('khi thiếu gói apt, danh sách hiện gói và nút chạy lệnh của server', (tester) async {
-    await _pump(tester, _status(fuseInstalled: false));
+    await _pump(tester, _status(curlInstalled: false));
 
     expect(find.text('Gói hệ thống (apt)'), findsOneWidget);
-    expect(find.textContaining('fuse3'), findsWidgets);
+    expect(find.textContaining('curl'), findsWidgets);
     expect(find.text('Cài các gói còn thiếu bằng sudo'), findsOneWidget);
     // Lệnh lấy từ server, hiển thị để người dùng thấy sẽ chạy gì
-    expect(find.text('sudo apt-get install -y fuse3'), findsOneWidget);
+    expect(find.text('sudo apt-get install -y curl'), findsOneWidget);
   });
 
   testWidgets('khi đủ gói apt, không có nút cài', (tester) async {
-    await _pump(tester, _status(fuseInstalled: true));
+    await _pump(tester, _status(curlInstalled: true));
 
     expect(find.text('Gói hệ thống (apt)'), findsOneWidget);
     expect(find.text('Cài các gói còn thiếu bằng sudo'), findsNothing);
   });
 
   testWidgets('thiếu gói bắt buộc thì ẩn Tiếp tục và báo lý do', (tester) async {
-    await _pump(tester, _status(fuseInstalled: false));
+    await _pump(tester, _status(curlInstalled: false));
 
     expect(find.widgetWithText(FilledButton, 'Tiếp tục'), findsNothing);
     expect(find.textContaining('Cần cài đủ gói bắt buộc'), findsOneWidget);
   });
 
   testWidgets('đủ gói bắt buộc thì có Tiếp tục', (tester) async {
-    await _pump(tester, _status(fuseInstalled: true));
+    await _pump(tester, _status(curlInstalled: true));
 
     expect(find.widgetWithText(FilledButton, 'Tiếp tục'), findsOneWidget);
   });
 
   testWidgets('macOS: không hiện mục apt, có ghi chú Xcode CLT, vẫn đi tiếp được', (tester) async {
-    await _pump(tester, _status(fuseInstalled: false, macos: true));
+    await _pump(tester, _status(curlInstalled: false, macos: true));
 
     expect(find.text('Gói hệ thống (apt)'), findsNothing);
     expect(find.text('Cài các gói còn thiếu bằng sudo'), findsNothing);
     expect(find.textContaining('Xcode Command Line Tools'), findsOneWidget);
-    expect(find.textContaining('FUSE'), findsWidgets);
     expect(find.widgetWithText(FilledButton, 'Tiếp tục'), findsOneWidget);
-  });
-
-  testWidgets('macOS: FUSE-T là bắt buộc, thiếu thì hiện nút cài brew và không cho Tiếp tục', (tester) async {
-    await _pump(
-      tester,
-      _status(
-        fuseInstalled: false,
-        macos: true,
-        brewPackages: [
-          {'package': 'fuse-t', 'label': 'FUSE-T', 'note': 'mount project máy khác', 'installed': false, 'required': true},
-        ],
-        brewInstallCommand: 'brew install --cask fuse-t',
-      ),
-    );
-
-    expect(find.text('Gói Homebrew (macOS)'), findsOneWidget);
-    expect(find.textContaining('FUSE-T (fuse-t)'), findsOneWidget);
-    expect(find.text('Cài các gói Homebrew còn thiếu'), findsOneWidget);
-    expect(find.text('brew install --cask fuse-t'), findsOneWidget);
-    // FUSE-T bắt buộc: chưa cài thì không đi tiếp được
-    expect(find.widgetWithText(FilledButton, 'Tiếp tục'), findsNothing);
-    expect(find.textContaining('Cần cài đủ gói bắt buộc'), findsOneWidget);
-  });
-
-  testWidgets('macOS: FUSE-T đã cài thì cho Tiếp tục', (tester) async {
-    await _pump(
-      tester,
-      _status(
-        fuseInstalled: false,
-        macos: true,
-        brewPackages: [
-          {'package': 'fuse-t', 'label': 'FUSE-T', 'note': 'mount project máy khác', 'installed': true, 'required': true},
-        ],
-      ),
-    );
-
-    expect(find.widgetWithText(FilledButton, 'Tiếp tục'), findsOneWidget);
-  });
-
-  testWidgets('macOS: FUSE-T đã cài thì không còn nút cài Homebrew', (tester) async {
-    await _pump(
-      tester,
-      _status(
-        fuseInstalled: false,
-        macos: true,
-        brewPackages: [
-          {'package': 'fuse-t', 'label': 'FUSE-T', 'note': 'mount project máy khác', 'installed': true, 'required': false},
-        ],
-      ),
-    );
-
-    expect(find.text('Gói Homebrew (macOS)'), findsOneWidget);
-    expect(find.text('Cài các gói Homebrew còn thiếu'), findsNothing);
-    expect(find.textContaining('Chưa có Homebrew'), findsNothing);
-  });
-
-  testWidgets('macOS: thiếu FUSE-T mà chưa có Homebrew thì báo cài brew trước', (tester) async {
-    await _pump(
-      tester,
-      _status(
-        fuseInstalled: false,
-        macos: true,
-        brewPackages: [
-          {'package': 'fuse-t', 'label': 'FUSE-T', 'note': 'mount project máy khác', 'installed': false, 'required': false},
-        ],
-      ),
-    );
-
-    expect(find.text('Cài các gói Homebrew còn thiếu'), findsNothing);
-    expect(find.textContaining('Chưa có Homebrew'), findsOneWidget);
   });
 
   testWidgets('bước Kiểm tra không liệt kê agy/claude (kiểm tra ở bước Chọn CLI)', (tester) async {
-    await _pump(tester, _status(fuseInstalled: true));
+    await _pump(tester, _status(curlInstalled: true));
 
     expect(find.text('agy'), findsNothing);
     expect(find.text('Git'), findsWidgets);
   });
 
   testWidgets('không có nút back ở thanh tiêu đề', (tester) async {
-    await _pump(tester, _status(fuseInstalled: true));
+    await _pump(tester, _status(curlInstalled: true));
 
     expect(find.byType(BackButton), findsNothing);
     expect(find.byIcon(Icons.arrow_back), findsNothing);

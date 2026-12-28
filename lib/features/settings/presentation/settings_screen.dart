@@ -1,11 +1,9 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
-import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/core/state/server_address_provider.dart';
 import 'package:muop_agent/core/widgets/glass_scaffold.dart';
 import 'package:muop_agent/features/agy_auth/presentation/accounts_screen.dart';
-import 'package:muop_agent/features/bridge/presentation/bridge_screen.dart';
 import 'package:muop_agent/features/delegation/presentation/delegation_settings_section.dart';
 import 'package:muop_agent/features/lsp/presentation/lsp_settings_screen.dart';
 import 'package:muop_agent/features/proxy_auth/presentation/proxy_access_section.dart';
@@ -15,7 +13,7 @@ import 'package:muop_agent/features/settings/presentation/workspace_settings_sec
 import 'package:muop_agent/features/telegram/presentation/telegram_settings_section.dart';
 import 'package:muop_agent/features/zalobot/presentation/zalobot_settings_section.dart';
 
-/// Màn Cài đặt duy nhất: cấu hình máy chủ (đầu tiên), thư mục project, LSP, cầu nối, tài khoản.
+/// Màn Cài đặt duy nhất: cấu hình máy chủ (đầu tiên), thư mục project, LSP, tài khoản.
 /// Mở bằng nút bánh răng dưới sidebar.
 class SettingsScreen extends ConsumerStatefulWidget {
   const SettingsScreen({super.key, this.initialTab = 0});
@@ -71,7 +69,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
       if (isLocalhost) const Tab(text: 'Proxy & Bảo mật'),
       const Tab(text: 'Thư mục project'),
       const Tab(text: 'LSP'),
-      const Tab(text: 'Cầu nối'),
       const Tab(text: 'Tài khoản'),
       const Tab(text: 'Điều phối model'),
       const Tab(text: 'Zalo Bot'),
@@ -102,12 +99,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
           LspSettingsScreenView(
             key: ValueKey('lsp-$address'),
             serverAddress: address,
-            embedded: true,
-          ),
-          BridgeScreenView(
-            key: ValueKey('bridge-$address'),
-            serverAddress: address,
-            repository: AppDependencies.bridge,
             embedded: true,
           ),
           AccountsScreenView(

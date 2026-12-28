@@ -151,7 +151,7 @@ Widget _buildCanvas({
   ConversationSession? session,
   bool isNewConversationMode = true,
   bool isSending = false,
-  String? blockedReason,
+  String? syncBlockedReason,
   List<OutgoingMessage> outgoingMessages = const [],
   void Function(String text, List<ChatImageAttachment> images)? onSendMessage,
 }) {
@@ -174,7 +174,7 @@ Widget _buildCanvas({
         isNewConversationMode: isNewConversationMode,
         isSending: isSending,
         activeStream: null,
-        blockedReason: blockedReason,
+        syncBlockedReason: syncBlockedReason,
         outgoingMessages: outgoingMessages,
         onSelectProject: (_) {},
         onSelectAgent: (_) {},
@@ -405,7 +405,7 @@ void main() {
         addTearDown(tester.view.reset);
 
         await tester.pumpWidget(
-          _buildCanvas(blockedReason: 'Máy phụ đang mất kết nối'),
+          _buildCanvas(syncBlockedReason: 'Đang đồng bộ tin mới…'),
         );
         await tester.pump(const Duration(milliseconds: 250));
 
@@ -414,7 +414,7 @@ void main() {
         ]);
 
         expect(find.byType(ChatFileChip), findsNothing);
-        expect(find.text('Máy phụ đang mất kết nối'), findsAtLeastNWidgets(1));
+        expect(find.text('Đang đồng bộ tin mới…'), findsAtLeastNWidgets(1));
       },
     );
 

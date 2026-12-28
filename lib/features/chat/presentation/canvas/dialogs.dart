@@ -78,9 +78,8 @@ extension _CanvasExtDialogs on _ChatCanvasViewState {
                     child: _TurnActionsSection(
                       actions: turn.actions,
                       baseUrl: widget.serverBaseUrl,
-                      isPeer: widget.isPeerSession,
                       initiallyExpanded: true,
-                      onTapStep: (step) => _showStepDetailModal(context, step),
+                      onTapAction: (action) => _showStepDetailModal(context, action),
                       onDownloadFile: widget.onDownloadFile,
                     ),
                   ),
@@ -152,11 +151,11 @@ extension _CanvasExtDialogs on _ChatCanvasViewState {
     );
   }
 
-  void _showStepDetailModal(BuildContext context, AgentStep step) {
+  void _showStepDetailModal(BuildContext context, TurnAction action) {
     unawaited(
       showAgentStepDetailSheet(
         context,
-        step,
+        action,
         onInspectFileChange: widget.onInspectFileChange,
       ),
     );

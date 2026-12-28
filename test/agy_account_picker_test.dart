@@ -216,7 +216,6 @@ void main() {
       expect(isAgyChatModel('agy:gemini-3-pro'), isTrue);
       expect(isAgyChatModel('claude-cli:sonnet-5.5'), isFalse);
       expect(isAgyChatModel('codex:gpt-5-medium'), isFalse);
-      expect(isAgyChatModel('peer:node1/agy:gemini'), isFalse);
     });
 
     test('applyAgyAccountField gắn id sandbox và gỡ khi null/rỗng', () {

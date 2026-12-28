@@ -8,6 +8,8 @@ import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 import 'package:muop_agent/features/subagents/data/subagent_repository.dart';
 import 'package:muop_agent/features/subagents/domain/subagent_detail_models.dart';
 import 'package:muop_agent/features/subagents/domain/subagent_model_parser.dart';
+import 'package:muop_agent/features/subagents/presentation/agent_step_detail_sheet.dart';
+import 'package:muop_agent/features/subagents/presentation/subagent_actions_tab.dart';
 import 'package:muop_agent/features/subagents/presentation/subagent_detail_sheet.dart';
 import 'package:muop_agent/features/subagents/presentation/subagent_detail_view.dart';
 
@@ -174,6 +176,53 @@ SubagentDetail _sampleDetail({
 }
 
 void main() {
+  testWidgets('Actions subagent gộp kết quả agy vào công cụ đã gọi', (tester) async {
+    final sample = _sampleDetail();
+    final call = sample.steps.last.copyWith(
+      toolCalls: const [
+        ToolCallInfo(
+          name: 'read_file',
+          args: {'Path': 'lib/main.dart'},
+          summaryLabel: 'main.dart',
+          repoTag: '',
+          toolUseId: 'agy:child:2',
+          resultBrief: 'Bản tóm tắt',
+        ),
+      ],
+    );
+    final result = call.copyWith(
+      stepIndex: 3,
+      type: 'GENERIC',
+      toolCalls: const [],
+      content: 'void main() {}',
+      agyResult: const AgyToolResult(toolUseId: 'agy:child:2', duration: '1s'),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => SubagentActionsTab(
+              detail: sample.copyWith(steps: [call, result]),
+              onTapAction: (action) => showAgentStepDetailSheet(context, action),
+            ),
+          ),
+        ),
+      ),
+    );
+    expect(find.text('Tất cả (1)'), findsOneWidget);
+    await tester.tap(find.text('Công cụ (1)'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Kết quả #'), findsNothing);
+    expect(find.textContaining('Bản tóm tắt'), findsNothing);
+    expect(find.text(result.content), findsNothing);
+    await tester.tap(find.text('main.dart'));
+    await tester.pumpAndSettle();
+    expect(find.text('Bước #2 • read_file'), findsOneWidget);
+    expect(find.text('Kết quả #3'), findsOneWidget);
+    expect(find.text(result.content), findsOneWidget);
+  });
+
+
   group('Subagent model & status parsing', () {
     test(
       'parseSubagentModelInfo tách đúng provider, model và mức suy nghĩ',

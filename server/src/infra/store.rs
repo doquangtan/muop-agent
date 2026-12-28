@@ -250,20 +250,6 @@ fn open() -> Option<Connection> {
              source TEXT NOT NULL,
              updated_at TEXT NOT NULL
          );
-         CREATE TABLE IF NOT EXISTS bridge_continuations (
-             local_conversation_id TEXT NOT NULL,
-             peer_url TEXT NOT NULL,
-             peer_source TEXT NOT NULL,
-             peer_conversation_id TEXT NOT NULL,
-             synced_local_step INTEGER NOT NULL DEFAULT -1,
-             synced_peer_step INTEGER NOT NULL DEFAULT -1,
-             cached_session_json TEXT NOT NULL DEFAULT '',
-             created_at TEXT NOT NULL,
-             updated_at TEXT NOT NULL,
-             PRIMARY KEY (local_conversation_id, peer_url, peer_source)
-         );
-         CREATE INDEX IF NOT EXISTS idx_bridge_cont_peer
-             ON bridge_continuations (peer_conversation_id);
          CREATE TABLE IF NOT EXISTS zalo_groups (
              chat_id TEXT PRIMARY KEY,
              title TEXT NOT NULL DEFAULT '',
@@ -529,6 +515,9 @@ fn migrate_schema(conn: &Connection) {
             ("session_count", "INTEGER NOT NULL DEFAULT 0"),
         ],
     );
+    // Cầu nối giữa hai máy đã bỏ: xóa dữ liệu liên kết còn sót từ bản cũ
+    let _ = conn.execute("DROP TABLE IF EXISTS bridge_continuations", []);
+    let _ = conn.execute("DELETE FROM app_settings WHERE key = 'bridge_peer_url'", []);
 }
 
 /// Thêm các cột còn thiếu vào một bảng (không đụng cột đã có)
@@ -782,7 +771,7 @@ pub fn set_conversation_model(conversation_id: &str, model: &str) -> bool {
 }
 
 /// Ghi project mà lượt của conversation chạy: tên project gốc và đường dẫn nơi agent làm việc.
-/// Dùng để nhóm conversation đúng project, kể cả khi agy không lưu thư mục làm việc hoặc lượt chạy qua mount.
+/// Dùng để nhóm conversation đúng project (agy không lưu thư mục làm việc).
 pub fn set_conversation_project(
     conversation_id: &str,
     project_name: &str,
@@ -2926,240 +2915,6 @@ mod client_message_tests {
             claim_client_message_on(&c, &req("cũ", "f"), "b1", NOW).unwrap(),
             ClaimOutcome::Existing(r) if r.status == CLIENT_MSG_ACCEPTED && r.conversation_id == "c1"
         ));
-    }
-}
-
-/// Bản ghi liên kết một conversation cục bộ với conversation tiếp tục trên máy phụ (qua bridge).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BridgeContinuationRow {
-    pub local_conversation_id: String,
-    pub peer_url: String,
-    pub peer_source: String,
-    pub peer_conversation_id: String,
-    pub synced_local_step: i64,
-    pub synced_peer_step: i64,
-    pub cached_session_json: String,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-fn bridge_cont_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BridgeContinuationRow> {
-    Ok(BridgeContinuationRow {
-        local_conversation_id: r.get(0)?,
-        peer_url: r.get(1)?,
-        peer_source: r.get(2)?,
-        peer_conversation_id: r.get(3)?,
-        synced_local_step: r.get(4)?,
-        synced_peer_step: r.get(5)?,
-        cached_session_json: r.get(6)?,
-        created_at: r.get(7)?,
-        updated_at: r.get(8)?,
-    })
-}
-
-pub fn get_bridge_continuation(
-    local_conversation_id: &str,
-    peer_url: &str,
-    peer_source: &str,
-) -> Option<BridgeContinuationRow> {
-    with_db(|c| {
-        c.query_row(
-            "SELECT local_conversation_id, peer_url, peer_source, peer_conversation_id,
-                    synced_local_step, synced_peer_step, cached_session_json, created_at, updated_at
-             FROM bridge_continuations
-             WHERE local_conversation_id = ?1 AND peer_url = ?2 AND peer_source = ?3",
-            params![local_conversation_id, peer_url, peer_source],
-            bridge_cont_from_row,
-        )
-        .ok()
-    })
-}
-
-pub fn list_bridge_continuations_for_local(
-    local_conversation_id: &str,
-) -> Vec<BridgeContinuationRow> {
-    with_db(|c| {
-        let mut stmt = c
-            .prepare(
-                "SELECT local_conversation_id, peer_url, peer_source, peer_conversation_id,
-                        synced_local_step, synced_peer_step, cached_session_json, created_at, updated_at
-                 FROM bridge_continuations
-                 WHERE local_conversation_id = ?1
-                 ORDER BY created_at ASC, updated_at ASC",
-            )
-            .ok()?;
-        let rows = stmt
-            .query_map(params![local_conversation_id], bridge_cont_from_row)
-            .ok()?;
-        Some(rows.flatten().collect())
-    })
-    .unwrap_or_default()
-}
-
-pub fn list_all_bridge_continuations() -> Vec<BridgeContinuationRow> {
-    with_db(|c| {
-        let mut stmt = c
-            .prepare(
-                "SELECT local_conversation_id, peer_url, peer_source, peer_conversation_id,
-                        synced_local_step, synced_peer_step, cached_session_json, created_at, updated_at
-                 FROM bridge_continuations",
-            )
-            .ok()?;
-        let rows = stmt.query_map([], bridge_cont_from_row).ok()?;
-        Some(rows.flatten().collect())
-    })
-    .unwrap_or_default()
-}
-
-pub fn find_local_by_peer_conversation(
-    peer_conversation_id: &str,
-) -> Option<BridgeContinuationRow> {
-    with_db(|c| {
-        c.query_row(
-            "SELECT local_conversation_id, peer_url, peer_source, peer_conversation_id,
-                    synced_local_step, synced_peer_step, cached_session_json, created_at, updated_at
-             FROM bridge_continuations
-             WHERE peer_conversation_id = ?1
-             LIMIT 1",
-            params![peer_conversation_id],
-            bridge_cont_from_row,
-        )
-        .ok()
-    })
-}
-
-pub fn upsert_bridge_continuation(row: &BridgeContinuationRow) -> bool {
-    with_db(|c| upsert_bridge_continuation_on(c, row).ok()).unwrap_or(false)
-}
-
-pub(crate) fn upsert_bridge_continuation_on(
-    c: &Connection,
-    row: &BridgeContinuationRow,
-) -> rusqlite::Result<bool> {
-    c.execute(
-        "INSERT INTO bridge_continuations (
-             local_conversation_id, peer_url, peer_source, peer_conversation_id,
-             synced_local_step, synced_peer_step, cached_session_json, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-         ON CONFLICT(local_conversation_id, peer_url, peer_source) DO UPDATE SET
-             peer_conversation_id = excluded.peer_conversation_id,
-             synced_local_step = excluded.synced_local_step,
-             synced_peer_step = excluded.synced_peer_step,
-             cached_session_json = CASE
-                 WHEN excluded.cached_session_json = '' THEN bridge_continuations.cached_session_json
-                 ELSE excluded.cached_session_json
-             END,
-             updated_at = excluded.updated_at",
-        params![
-            row.local_conversation_id,
-            row.peer_url,
-            row.peer_source,
-            row.peer_conversation_id,
-            row.synced_local_step,
-            row.synced_peer_step,
-            row.cached_session_json,
-            row.created_at,
-            row.updated_at,
-        ],
-    )?;
-    Ok(true)
-}
-
-pub fn update_bridge_continuation_cache(
-    peer_conversation_id: &str,
-    cached_session_json: &str,
-    updated_at: &str,
-) -> bool {
-    with_db(|c| {
-        c.execute(
-            "UPDATE bridge_continuations
-             SET cached_session_json = ?2, updated_at = ?3
-             WHERE peer_conversation_id = ?1",
-            params![peer_conversation_id, cached_session_json, updated_at],
-        )
-        .map(|n| n > 0)
-        .ok()
-    })
-    .unwrap_or(false)
-}
-
-pub fn update_bridge_synced_peer_step(
-    local_conversation_id: &str,
-    peer_conversation_id: &str,
-    synced_peer_step: i64,
-) -> bool {
-    with_db(|c| {
-        c.execute(
-            "UPDATE bridge_continuations
-             SET synced_peer_step = ?3
-             WHERE local_conversation_id = ?1 AND peer_conversation_id = ?2",
-            params![
-                local_conversation_id,
-                peer_conversation_id,
-                synced_peer_step
-            ],
-        )
-        .map(|n| n > 0)
-        .ok()
-    })
-    .unwrap_or(false)
-}
-
-#[cfg(test)]
-mod bridge_continuation_tests {
-    use super::*;
-
-    fn mem() -> Connection {
-        let c = Connection::open_in_memory().unwrap();
-        c.execute_batch(
-            "CREATE TABLE bridge_continuations (
-                 local_conversation_id TEXT NOT NULL,
-                 peer_url TEXT NOT NULL,
-                 peer_source TEXT NOT NULL,
-                 peer_conversation_id TEXT NOT NULL,
-                 synced_local_step INTEGER NOT NULL DEFAULT -1,
-                 synced_peer_step INTEGER NOT NULL DEFAULT -1,
-                 cached_session_json TEXT NOT NULL DEFAULT '',
-                 created_at TEXT NOT NULL,
-                 updated_at TEXT NOT NULL,
-                 PRIMARY KEY (local_conversation_id, peer_url, peer_source)
-             );",
-        )
-        .unwrap();
-        c
-    }
-
-    #[test]
-    fn upsert_preserves_cache_when_new_cache_is_empty() {
-        let c = mem();
-        let row = BridgeContinuationRow {
-            local_conversation_id: "loc-1".into(),
-            peer_url: "http://192.168.1.10:8787".into(),
-            peer_source: "claude-cli".into(),
-            peer_conversation_id: "peer-1".into(),
-            synced_local_step: 4,
-            synced_peer_step: -1,
-            cached_session_json: "{\"id\":\"peer-1\"}".into(),
-            created_at: "2026-12-05T00:00:00Z".into(),
-            updated_at: "2026-12-05T00:00:00Z".into(),
-        };
-        assert!(upsert_bridge_continuation_on(&c, &row).unwrap());
-        let updated = BridgeContinuationRow {
-            synced_local_step: 8,
-            cached_session_json: String::new(),
-            updated_at: "2026-12-05T00:05:00Z".into(),
-            ..row
-        };
-        assert!(upsert_bridge_continuation_on(&c, &updated).unwrap());
-        let stored: (i64, String) = c
-            .query_row(
-                "SELECT synced_local_step, cached_session_json FROM bridge_continuations",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(stored.0, 8);
-        assert_eq!(stored.1, "{\"id\":\"peer-1\"}");
     }
 }
 

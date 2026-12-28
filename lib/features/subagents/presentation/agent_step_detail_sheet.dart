@@ -2,20 +2,34 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/features/chat/domain/model_groups.dart';
+import 'package:muop_agent/features/chat/domain/turn_actions.dart';
 import 'package:muop_agent/features/server_files/presentation/server_file_browser_sheet.dart';
-import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 import 'package:muop_agent/features/sessions/presentation/agent_presentation.dart';
 import 'package:muop_agent/features/subagents/domain/subagent_model_parser.dart';
 
-/// Bảng chi tiết một bước xử lý ([AgentStep]) dùng chung giữa Chat Canvas và `SubagentDetailSheet`.
+String _localTime(DateTime time) {
+  final t = time.toLocal();
+  String two(int n) => n.toString().padLeft(2, '0');
+  return '${two(t.day)}/${two(t.month)}/${t.year} ${two(t.hour)}:${two(t.minute)}:${two(t.second)}';
+}
+
+/// Chi tiết của action được chọn trong Chat Canvas hoặc tab Actions của subagent.
 /// Hiển thị Thought Process, Tool Calls (kèm nút Xem Change/Diff), Output/Content, Model & Token của bước.
 Future<void> showAgentStepDetailSheet(
   BuildContext context,
-  AgentStep step, {
+  TurnAction action, {
   void Function(String filePath, GroupedFileChange? change)?
   onInspectFileChange,
   ValueChanged<String>? onDownloadFile,
 }) {
+  final step = action.step;
+  final result = action.resultStep;
+  final tool = action.toolCall;
+  final tools = tool == null ? step.toolCalls : [tool];
+  final title = tool == null
+      ? (step.vietnameseTitle.isNotEmpty ? step.vietnameseTitle : step.type)
+      : '${tool.args['ToolName'] ?? tool.name}';
+  final output = (result ?? step).content.trim();
   final colorScheme = Theme.of(context).colorScheme;
   final textTheme = Theme.of(context).textTheme;
 
@@ -76,7 +90,7 @@ Future<void> showAgentStepDetailSheet(
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
-                      'Bước #${step.stepIndex} • ${step.vietnameseTitle.isNotEmpty ? step.vietnameseTitle : step.type}',
+                      'Bước #${step.stepIndex} • $title',
                       style: textTheme.titleSmall?.copyWith(
                         fontWeight: FontWeight.w800,
                       ),
@@ -116,7 +130,7 @@ Future<void> showAgentStepDetailSheet(
                 ),
               ],
               const Divider(height: 20),
-              if (step.thinking.trim().isNotEmpty) ...[
+              if (result == null && step.thinking.trim().isNotEmpty) ...[
                 _StepSectionHeader(
                   title: 'Quá trình suy nghĩ (Thought Process)',
                   onCopy: () => _copyWithToast(ctx, step.thinking.trim()),
@@ -136,16 +150,16 @@ Future<void> showAgentStepDetailSheet(
                 ),
                 const SizedBox(height: 14),
               ],
-              if (step.toolCalls.isNotEmpty) ...[
+              if (tools.isNotEmpty) ...[
                 Text(
-                  'Công cụ đã gọi (${step.toolCalls.length})',
+                  'Công cụ đã gọi (${tools.length})',
                   style: textTheme.labelMedium?.copyWith(
                     fontWeight: FontWeight.w800,
                     color: colorScheme.primary,
                   ),
                 ),
                 const SizedBox(height: 6),
-                for (final tc in step.toolCalls)
+                for (final tc in tools)
                   Container(
                     margin: const EdgeInsets.only(bottom: 8),
                     padding: const EdgeInsets.all(12),
@@ -209,7 +223,8 @@ Future<void> showAgentStepDetailSheet(
                               ),
                             ),
                         ],
-                        if (tc.resultBrief.trim().isNotEmpty) ...[
+                        if (result == null &&
+                            tc.resultBrief.trim().isNotEmpty) ...[
                           const SizedBox(height: 6),
                           Container(
                             width: double.infinity,
@@ -231,28 +246,65 @@ Future<void> showAgentStepDetailSheet(
                     ),
                   ),
               ],
-              if (step.content.trim().isNotEmpty) ...[
+              if (result != null || output.isNotEmpty) ...[
                 const SizedBox(height: 8),
                 _StepSectionHeader(
-                  title: 'Nội dung / Kết quả',
-                  onCopy: () => _copyWithToast(ctx, step.content.trim()),
+                  title: result?.agyResultLabel ?? 'Nội dung / Kết quả',
+                  onCopy: output.isEmpty
+                      ? null
+                      : () => _copyWithToast(ctx, output),
                 ),
-                const SizedBox(height: 6),
-                Container(
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: colorScheme.surfaceContainerLow,
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: colorScheme.outlineVariant),
+                if (result != null) ...[
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      _StepMetaChip(
+                        icon: Icons.schedule_rounded,
+                        label: 'Bắt đầu ${_localTime(result.createdAt)}',
+                      ),
+                      if (result.agyResult?.completedAt case final end?)
+                        _StepMetaChip(
+                          icon: Icons.done_rounded,
+                          label: 'Kết thúc ${_localTime(end)}',
+                        ),
+                      if (result.agyDuration.isNotEmpty)
+                        _StepMetaChip(
+                          icon: Icons.timer_outlined,
+                          label: 'Thời lượng ${result.agyDuration}',
+                        ),
+                      if (result.inputTokens + result.outputTokens > 0)
+                        _StepMetaChip(
+                          icon: Icons.token_outlined,
+                          label:
+                              '${formatCompactTokens(result.inputTokens + result.outputTokens)} tokens',
+                        ),
+                    ],
                   ),
-                  child: SelectableText(
-                    step.content.trim(),
-                    style: textTheme.bodySmall?.copyWith(
-                      fontFamily: 'monospace',
-                      height: 1.4,
+                ],
+                const SizedBox(height: 6),
+                if (output.isEmpty)
+                  Text(
+                    result?.status == 'RUNNING'
+                        ? 'Công cụ đang chạy…'
+                        : 'Công cụ không trả về nội dung.',
+                  )
+                else
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: colorScheme.surfaceContainerLow,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: colorScheme.outlineVariant),
+                    ),
+                    child: SelectableText(
+                      output,
+                      style: textTheme.bodySmall?.copyWith(
+                        fontFamily: 'monospace',
+                        height: 1.4,
+                      ),
                     ),
                   ),
-                ),
               ],
             ],
           );
@@ -276,7 +328,7 @@ class _StepSectionHeader extends StatelessWidget {
   const _StepSectionHeader({required this.title, required this.onCopy});
 
   final String title;
-  final VoidCallback onCopy;
+  final VoidCallback? onCopy;
 
   @override
   Widget build(BuildContext context) {
@@ -293,16 +345,17 @@ class _StepSectionHeader extends StatelessWidget {
             ),
           ),
         ),
-        IconButton(
-          onPressed: onCopy,
-          tooltip: 'Sao chép',
-          visualDensity: VisualDensity.compact,
-          icon: Icon(
-            Icons.copy_rounded,
-            size: 15,
-            color: colorScheme.onSurfaceVariant,
+        if (onCopy != null)
+          IconButton(
+            onPressed: onCopy,
+            tooltip: 'Sao chép',
+            visualDensity: VisualDensity.compact,
+            icon: Icon(
+              Icons.copy_rounded,
+              size: 15,
+              color: colorScheme.onSurfaceVariant,
+            ),
           ),
-        ),
       ],
     );
   }
@@ -328,12 +381,14 @@ class _StepMetaChip extends StatelessWidget {
         children: [
           Icon(icon, size: 12, color: scheme.onSurfaceVariant),
           const SizedBox(width: 5),
-          Text(
-            label,
-            style: TextStyle(
-              fontSize: 11,
-              fontWeight: FontWeight.w600,
-              color: scheme.onSurfaceVariant,
+          Flexible(
+            child: Text(
+              label,
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+                color: scheme.onSurfaceVariant,
+              ),
             ),
           ),
         ],

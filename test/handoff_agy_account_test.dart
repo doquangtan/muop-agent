@@ -1,5 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:muop_agent/features/bridge/domain/peer_models.dart';
+import 'package:muop_agent/features/chat/domain/handoff_model.dart';
 
 void main() {
   bool handoff({
@@ -11,7 +11,6 @@ void main() {
     model: model,
     conversationId: 'c1',
     conversationSource: source,
-    isPeerConversation: false,
     conversationAgyAccountId: account,
     targetAgyAccountId: target,
   );
@@ -40,24 +39,13 @@ void main() {
     );
   });
 
-  test('hội thoại mới hoặc máy phụ không bàn giao', () {
+  test('hội thoại mới không bàn giao', () {
     expect(
       needsHandoff(
         model: 'agy:x',
         conversationId: '',
         conversationSource: 'agy',
-        isPeerConversation: false,
-        targetAgyAccountId: 'sb-dev',
-      ),
-      isFalse,
-    );
-    expect(
-      needsHandoff(
-        model: 'agy:x',
-        conversationId: 'c1',
-        conversationSource: 'agy',
-        isPeerConversation: true,
-        targetAgyAccountId: 'sb-dev',
+            targetAgyAccountId: 'sb-dev',
       ),
       isFalse,
     );

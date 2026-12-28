@@ -52,12 +52,6 @@ struct ConversationRef {
     conversation_id: String,
 }
 
-const LEGACY_PREFIX: &str = "legacy:bridge:";
-
-pub(crate) fn legacy_bridge_room(root: &str) -> String {
-    format!("{LEGACY_PREFIX}{root}")
-}
-
 pub(crate) fn conversation_room(root: &str) -> String {
     format!("conversation:{root}")
 }
@@ -78,8 +72,6 @@ struct ChatView {
     id: String,
     conversation: String,
     root: Option<String>,
-    /// Máy chính (bridge mới) đã báo hỗ trợ giao thức room: không nhận chi tiết qua room legacy.
-    modern: bool,
 }
 
 impl ChatView {
@@ -108,7 +100,6 @@ impl ChatView {
         if let Some(root) = self.replace("", "") {
             let _ = socket.leave(conversation_room(&root));
         }
-        crate::bridge::view_detach_chat(&socket.id.to_string());
     }
 }
 
@@ -129,24 +120,19 @@ pub(crate) fn readable_root(cid: &str) -> Option<String> {
     Some(root)
 }
 
-/// Gỡ cả đăng ký bridge khi session bị xóa hoặc chuyển vào thùng rác.
+/// Đẩy mọi socket ra khỏi room khi session bị xóa hoặc chuyển vào thùng rác.
 pub(crate) fn remove_conversation(io: &SocketIo, root: &str) {
     if io.of("/").is_none() {
         return;
     }
-    for room in [conversation_room(root), legacy_bridge_room(root)] {
-        let _ = io.to(room.clone()).leave(room);
-    }
+    let room = conversation_room(root);
+    let _ = io.to(room.clone()).leave(room);
     let _ = io.emit("session:removed", json!({"id":root}));
 }
 
 type WatchFn = fn(&AppState, &str, Option<&str>, &str) -> Value;
 
-fn register_conversation(
-    socket: &SocketRef,
-    state: &AppState,
-    watch: WatchFn,
-) -> Arc<Mutex<ChatView>> {
+fn register_conversation(socket: &SocketRef, state: &AppState, watch: WatchFn) {
     let view = Arc::new(Mutex::new(ChatView::default()));
     let active = view.clone();
     let watch_state = state.clone();
@@ -159,17 +145,8 @@ fn register_conversation(
         }
         let generation = {
             let mut current = active.lock().unwrap_or_else(|e| e.into_inner());
-            if current.generation == 0 {
-                for room in s.rooms().unwrap_or_default() {
-                    if room.starts_with(LEGACY_PREFIX) {
-                        let _ = s.leave(room);
-                    }
-                }
-            }
             if let Some(root) = current.replace(&req.view_id, cid) {
                 let _ = s.leave(conversation_room(&root));
-                // Đăng ký mới thay đăng ký cũ: bỏ các room con (máy phụ) của root cũ ngay.
-                crate::bridge::view_detach_chat(&s.id.to_string());
             }
             current.generation
         };
@@ -188,8 +165,6 @@ fn register_conversation(
                     || socket.join(conversation_room(&root)).is_err() {
                     return json!({"ok":false,"error":"Đăng ký hội thoại đã hết hiệu lực"});
                 }
-                // Root có phần chạy trên máy phụ: máy này đăng ký room tương ứng bên máy phụ.
-                crate::bridge::view_attach(&socket.id.to_string(), &root);
             }
             // Đã vào room để nhận cả thay đổi phát sinh trong lúc chốt cursor.
             let result = watch(&st, &root, req.cursor.as_deref(), &req.view_id);
@@ -222,24 +197,6 @@ fn register_conversation(
             }
         });
     });
-    // Máy chính (bridge) báo đã hỗ trợ giao thức room: không cần room legacy của chat:send.
-    let active = view.clone();
-    socket.on(
-        "conversation:client",
-        move |s: SocketRef, Data::<Value>(body), ack: AckSender| {
-            let protocol = body["protocol"].as_u64().unwrap_or(0);
-            if protocol >= 2 {
-                let mut current = active.lock().unwrap_or_else(|e| e.into_inner());
-                current.modern = true;
-                for room in s.rooms().unwrap_or_default() {
-                    if room.starts_with(LEGACY_PREFIX) {
-                        let _ = s.leave(room);
-                    }
-                }
-            }
-            let _ = ack.send(json!({"ok": true, "protocol": 2}));
-        },
-    );
     let active = view.clone();
     socket.on(
         "conversation:unwatch",
@@ -288,13 +245,11 @@ fn register_conversation(
             });
         },
     );
-    view
 }
 
 pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
     let connect_state = state.clone();
     crate::agy_auth::init(io.clone());
-    crate::fsmount::init(io.clone());
     crate::claude_auth::init(io.clone());
     crate::codex_auth::init(io.clone());
     crate::setup::init(io.clone());
@@ -356,7 +311,6 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
         socket.on_disconnect(move |s: SocketRef, reason: socketioxide::socket::DisconnectReason| {
             tracing::info!("⚡ Socket.IO Client disconnected: {} ({:?})", s.id, reason);
             let sid = s.id.to_string();
-            crate::bridge::view_detach(&sid);
             crate::explore::release_socket(&sid);
             crate::docker::watch::release_socket(&sid);
             crate::processes::watch::release_socket(&sid);
@@ -420,52 +374,7 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
             },
         );
 
-        let view = register_conversation(&socket, &connect_state, crate::conversation_sync::watch);
-
-        // Xem trực tiếp conversation máy phụ chưa liên kết: server đăng ký room bên máy phụ và chuyển
-        // `bridge:conversation:*` chỉ cho socket này (không phát chung).
-        socket.on(
-            "bridge:watch",
-            move |s: SocketRef, Data::<Value>(body), ack: AckSender| async move {
-                let cid = body["conversationId"].as_str().unwrap_or("").trim().to_owned();
-                let sid = s.id.to_string();
-                let result = tokio::task::spawn_blocking(move || {
-                    crate::bridge::native_attach(&sid, &cid).map(|room| (room, cid))
-                })
-                .await;
-                match result {
-                    Ok(Ok((room, cid))) => {
-                        // Rời room cũ (mỗi socket một conversation máy phụ), rồi vào room mới.
-                        for old in s.rooms().unwrap_or_default() {
-                            if old.starts_with("bridge-peer:") && old != room {
-                                let _ = s.leave(old);
-                            }
-                        }
-                        let _ = s.join(room);
-                        let _ = ack.send(&json!({"ok": true, "conversationId": cid}));
-                    }
-                    Ok(Err(error)) => {
-                        let _ = ack.send(&json!({"ok": false, "error": error}));
-                    }
-                    Err(_) => {
-                        let _ = ack.send(&json!({"ok": false, "error": "Không đăng ký được hội thoại máy phụ"}));
-                    }
-                }
-            },
-        );
-        socket.on(
-            "bridge:unwatch",
-            move |s: SocketRef, ack: AckSender| async move {
-                let sid = s.id.to_string();
-                for room in s.rooms().unwrap_or_default() {
-                    if room.starts_with("bridge-peer:") {
-                        let _ = s.leave(room);
-                    }
-                }
-                let _ = tokio::task::spawn_blocking(move || crate::bridge::native_detach(&sid)).await;
-                let _ = ack.send(&json!({"ok": true}));
-            },
-        );
+        register_conversation(&socket, &connect_state, crate::conversation_sync::watch);
 
         // Trạng thái quay màn hình (có địa chỉ trang xem khi đang bật) và thông tin máy từ xa
         let _ = socket.emit("screen:status", &connect_state.screen.status());
@@ -474,11 +383,6 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
             "screen:remote-info",
             &json!({ "isRemoteClient": is_remote_client }),
         );
-
-        // Trạng thái cầu nối cho client vừa kết nối (`bridge:status` chỉ phát khi trạng thái đổi)
-        if let Ok(val) = serde_json::to_value(crate::bridge::status()) {
-            let _ = socket.emit("bridge:status", &val);
-        }
 
         // Trạng thái cập nhật OTA hiện tại cho client vừa kết nối (không polling)
         crate::update::emit_status_to_socket(socket.clone());
@@ -492,12 +396,11 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
         socket.on("request-sessions", move |s: SocketRef| {
             let st = list_state.clone();
             async move {
-                let mut streams = st
+                let streams = st
                     .active_streams
                     .lock()
                     .map(|g| g.clone())
                     .unwrap_or_default();
-                streams.extend(crate::bridge::active_peer_streams());
                 let summaries = tokio::task::spawn_blocking(move || {
                     let sessions = scanner::scan_all_sessions(&streams, None, 500);
                     scanner::summarize_sessions(&sessions, &crate::chat::thread::root_streams(&streams))
@@ -749,10 +652,6 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
             move |s: SocketRef, Data::<ChatSendRequest>(req), ack: AckSender| {
                 let st = send_state.clone();
                 let read_only = socket_is_read_only(&s);
-                let view = view.clone();
-                let bridge = req.remote_project.is_some()
-                    && !s.req_parts().extensions.get::<crate::local_auth::verify::ProxyActorContext>()
-                        .is_some_and(|ctx| ctx.via_proxy);
                 async move {
                     if read_only {
                         let _ = ack.send(&json!({
@@ -772,20 +671,10 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
                         ..req.clone()
                     };
                     let res = crate::chat::handoff::send_routed(st.clone(), outgoing).await;
-                    // Ack trước, rồi mới quét session để phát: quét có thể chậm (đường dẫn trên mount),
-                    // không được làm máy gọi (máy chính qua cầu nối) hết thời gian chờ ack
+                    // Ack trước, rồi mới quét session để phát: quét có thể chậm, không được làm máy gọi
+                    // hết thời gian chờ ack
                     tokio::task::spawn_blocking(move || {
                         let body = crate::api::chat::send_result_json(&req, &res);
-                        // Bridge cũ không có dấu hiệu riêng khi bắt tay. Chỉ đăng ký
-                        // root mà máy chính đã gửi thành công qua remoteProject.
-                        if bridge && res.ok {
-                            if let Some(root) = body["rootId"].as_str().filter(|id| !id.is_empty()) {
-                                let current = view.lock().unwrap_or_else(|e| e.into_inner());
-                                if current.generation == 0 && !current.modern && s.connected() {
-                                    let _ = s.join(legacy_bridge_room(root));
-                                }
-                            }
-                        }
                         let _ = ack.send(body);
                         st.broadcast_session_update(&res.conversation_id);
                     });
@@ -1021,9 +910,7 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
                         return;
                     }
                     let stopped = chat::stop_chat_turn(&st, &req.conversation_id);
-                    let peer_stopped =
-                        crate::bridge::stop_linked_continuations(&req.conversation_id).await;
-                    let _ = ack.send(&json!({ "ok": true, "stopped": stopped || peer_stopped }));
+                    let _ = ack.send(&json!({ "ok": true, "stopped": stopped }));
                 }
             },
         );
@@ -1092,40 +979,6 @@ mod tests {
         let mut body: Value = serde_json::from_str(raw.strip_prefix("42").unwrap()).unwrap();
         assert_eq!(body[0], name);
         body[1].take()
-    }
-
-    #[tokio::test]
-    async fn bridge_client_hello_is_acknowledged_and_marks_the_view_modern() {
-        let (layer, io) = SocketIo::new_layer();
-        let state = AppState::new(io.clone());
-        let views = Arc::new(Mutex::new(Vec::new()));
-        let (st, seen) = (state.clone(), views.clone());
-        io.ns("/", move |socket: SocketRef| {
-            let view = register_conversation(
-                &socket,
-                &st,
-                |_, root, _, _| json!({"ok":true,"rootId":root}),
-            );
-            seen.lock().unwrap().push(view);
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, axum::Router::new().layer(layer))
-                .await
-                .unwrap();
-        });
-        let mut client = connect(addr).await;
-        let hello = json!(["conversation:client", {"protocol": 2}]);
-        client
-            .send(Message::Text(format!("421{hello}").into()))
-            .await
-            .unwrap();
-        let raw = packet(&mut client).await;
-        let ack: Value = serde_json::from_str(raw.strip_prefix("431").unwrap()).unwrap();
-        assert_eq!(ack[0]["ok"], true);
-        assert!(views.lock().unwrap()[0].lock().unwrap().modern);
-        server.abort();
     }
 
     #[tokio::test]

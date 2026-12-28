@@ -1,5 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:muop_agent/features/bridge/domain/peer_models.dart';
+import 'package:muop_agent/features/chat/domain/handoff_model.dart';
 
 void main() {
   group('providerOfModel', () {
@@ -9,17 +9,8 @@ void main() {
       expect(providerOfModel('haiku'), 'claude-cli');
     });
 
-    test('model máy phụ xét theo id gốc trên máy đó', () {
-      expect(
-        providerOfModel('peer:claude-cli:claude-opus-5-5-high'),
-        'claude-cli',
-      );
-      expect(providerOfModel('peer:agy:gemini-4-hydrogen-medium'), 'agy');
-    });
-
     test('model Codex có provider riêng, không bị coi là agy', () {
       expect(providerOfModel('codex:gpt-6.3-astra-high'), 'codex');
-      expect(providerOfModel('peer:codex:gpt-6.3-astra-high'), 'codex');
     });
   });
 
@@ -30,7 +21,6 @@ void main() {
           model: 'codex:gpt-6.3-astra-high',
           conversationId: 'cid-codex',
           conversationSource: 'codex',
-          isPeerConversation: false,
         ),
         isFalse,
       );
@@ -42,7 +32,6 @@ void main() {
           model: 'claude-cli:claude-sonnet-5-5-low',
           conversationId: 'cid-codex',
           conversationSource: 'codex',
-          isPeerConversation: false,
         ),
         isTrue,
       );
@@ -54,7 +43,6 @@ void main() {
           model: 'claude-cli:claude-sonnet-5-5-low',
           conversationId: 'cid-agy',
           conversationSource: 'agy',
-          isPeerConversation: false,
         ),
         isTrue,
       );
@@ -63,7 +51,6 @@ void main() {
           model: 'agy:gemini-4-argon-low',
           conversationId: 'cid-claude',
           conversationSource: 'claude-cli',
-          isPeerConversation: false,
         ),
         isTrue,
       );
@@ -75,19 +62,17 @@ void main() {
           model: 'agy:gemini-4-argon-high',
           conversationId: 'cid-agy',
           conversationSource: 'agy',
-          isPeerConversation: false,
         ),
         isFalse,
       );
     });
 
-    test('conversation mới, nguồn chưa biết, hoặc conversation máy phụ: không bàn giao', () {
+    test('conversation mới hoặc nguồn chưa biết: không bàn giao', () {
       expect(
         needsHandoff(
           model: 'agy:gemini-4-argon-low',
           conversationId: '',
           conversationSource: 'claude-cli',
-          isPeerConversation: false,
         ),
         isFalse,
       );
@@ -96,28 +81,6 @@ void main() {
           model: 'agy:gemini-4-argon-low',
           conversationId: 'cid',
           conversationSource: '',
-          isPeerConversation: false,
-        ),
-        isFalse,
-      );
-      expect(
-        needsHandoff(
-          model: 'agy:gemini-4-argon-low',
-          conversationId: 'cid',
-          conversationSource: 'claude-cli',
-          isPeerConversation: true,
-        ),
-        isFalse,
-      );
-    });
-
-    test('model máy phụ không bao giờ bàn giao (đi qua cầu nối)', () {
-      expect(
-        needsHandoff(
-          model: 'peer:agy:gemini-4-hydrogen-medium',
-          conversationId: 'cid',
-          conversationSource: 'claude-cli',
-          isPeerConversation: false,
         ),
         isFalse,
       );

@@ -1292,7 +1292,6 @@ def s_ac(ctx):
 
     pid = new_plan(srv, [T(srv, "T1", fk("ok"))], approve=False)
     for model, label in [("claude-cli:khong-ton-tai", "model không có trong danh sách"),
-                         ("peer:claude-cli:fake-pm", "model máy phụ (peer:)"),
                          ("agy:gemini-x", "model agy không có trong danh sách")]:
         st, res = srv.post(url, {"conversationId": pm, "model": model})
         ctx.check(f"{label}: 400 và không đổi gì", st == 400 and res.get("ok") is False
@@ -1427,9 +1426,18 @@ def s_ad(ctx):
               "bị chặn" in err and "quota 5h còn lại 15% < mức tối thiểu 20%" in err and WORKER in err, err)
     ctx.check("không tạo kế hoạch mới", (srv.plan() or {}).get("planId") == pid1, srv.plan())
     ctx.check("không tạo task nào", delegated_task_count(srv) == tasks_before, (tasks_before, delegated_task_count(srv)))
-    # model để trống: server tự chọn model của CLI khác (codex)
-    pid2 = new_plan(srv, [T(srv, "T1", fk("ok"), model="")], approve=False)
-    ctx.check("model để trống: tự chọn model CLI khác, không phải Claude",
+    # model để trống: điều phối viên bắt buộc tự chọn, server từ chối 400 và không tạo gì
+    plan_before = (srv.plan() or {}).get("planId")
+    st, res = srv.post("/api/delegation/plan", {
+        "parentConversationId": pm, "projectPath": srv.project, "goal": "thiếu model", "assumptions": [],
+        "verificationSteps": ["x"], "tasks": [T(srv, "T1", fk("ok"), model="")]})
+    err = str(res.get("error") or res.get("message") or res)
+    ctx.check("model để trống: nộp kế hoạch bị từ chối 400 (không tự chọn hộ)",
+              st == 400 and res.get("ok") is False and "thiếu `model`" in err, (st, res))
+    ctx.check("không tạo kế hoạch mới khi thiếu model", (srv.plan() or {}).get("planId") == plan_before, srv.plan())
+    # model của CLI khác (codex) chỉ định rõ thì không bị chặn
+    pid2 = new_plan(srv, [T(srv, "T1", fk("ok"), model=CODEX_WORKER)], approve=False)
+    ctx.check("model Codex chỉ định rõ: giữ đúng model, không bị chặn",
               ptask(plan_of(srv, pid2), "T1").get("assignedModel") == CODEX_WORKER, ptask(plan_of(srv, pid2), "T1"))
     ctx.check("dọn: reject plan chờ duyệt", reject_plan(srv, pid2)[0] == 200)
 
@@ -1567,8 +1575,9 @@ def s_ae(ctx):
     full = "\n".join(t.get("prompt_full", "") for t in turns)
     ctx.check("prompt tới CLI có khối <muop-pm-context>", "<muop-pm-context" in full, full[:300])
     ctx.check("khối PM nhắc tool delegate_quota", "delegate_quota" in full)
-    ctx.check("khối PM là bản đầy đủ protocol 7", 'version="7"' in full, re.findall(r'<muop-pm-context[^>]*>', full))
+    ctx.check("khối PM là bản đầy đủ protocol 9", 'version="9"' in full, re.findall(r'<muop-pm-context[^>]*>', full))
     ctx.check("khối PM hướng dẫn xử lý quota_ceiling", "quota_ceiling" in full)
+    ctx.check("khối PM bắt buộc tự chọn model cho từng task", "BẮT BUỘC: Model ID" in full and "để trống sẽ bị từ chối" in full)
     ctx.info("bảng priority trong khối PM có dòng quota còn lại", "quota 5h còn lại 15%" in full)
     ctx.check("bảng priority ghi model bị chặn do quota còn lại thấp", "quota 5h còn lại 15% < mức tối thiểu 20%" in full)
     ctx._add("KNOWN_GAP", "quota và lời khuyên khi chạy agy/Codex thật",

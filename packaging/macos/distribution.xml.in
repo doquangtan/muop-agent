@@ -11,7 +11,7 @@
         <line choice="ui"/>
     </choices-outline>
     <choice id="server" title="Máy chủ Mướp Agents" start_selected="true"
-            description="Dịch vụ nền (API và Socket.IO, cổng 8787), bản web (cổng 8788), biểu tượng menu bar, quay màn hình và gói phụ thuộc (Homebrew, ffmpeg, FUSE-T). Chạy được khi không cài ứng dụng.">
+            description="Dịch vụ nền (API và Socket.IO, cổng 8787), bản web (cổng 8788), biểu tượng menu bar, quay màn hình và gói phụ thuộc (Homebrew, ffmpeg). Chạy được khi không cài ứng dụng.">
         <pkg-ref id="vn.muop.agents.server"/>
     </choice>
     <choice id="ui" title="Ứng dụng Mướp Agents" start_selected="true"

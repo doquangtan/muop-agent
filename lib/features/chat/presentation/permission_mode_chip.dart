@@ -12,7 +12,6 @@ import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/settings/domain/permission_mode_repository.dart';
 
 /// Provider có quyền dùng tool để chỉnh trong khung chat: `claude`, `agy` hoặc `codex`.
-/// Model máy phụ (`peer:`) trả `null` vì quyền do máy đó quản lý.
 String? permissionProviderOf(String model) {
   if (model.startsWith('claude-cli:')) return 'claude';
   if (model.startsWith('agy:')) return 'agy';

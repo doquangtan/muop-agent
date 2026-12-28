@@ -1,4 +1,4 @@
-import 'package:muop_agent/features/bridge/domain/peer_models.dart';
+import 'package:muop_agent/features/chat/domain/handoff_model.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 
 /// Provider có quota: khớp với `/api/quota/<provider>` của server
@@ -6,31 +6,17 @@ const String kQuotaProviderAgy = 'agy';
 const String kQuotaProviderClaude = 'claude';
 const String kQuotaProviderCodex = 'codex';
 
-/// Tiền tố phạm vi quota của máy phụ (ví dụ `peer:agy`): quota lấy từ tài khoản máy phụ, không lẫn với máy chính
-const String kPeerQuotaScopePrefix = 'peer:';
-
-bool isPeerQuotaScope(String scope) => scope.startsWith(kPeerQuotaScopePrefix);
-
-/// Provider gốc của phạm vi quota (`peer:claude` → `claude`)
-String quotaProviderOf(String scope) =>
-    isPeerQuotaScope(scope) ? scope.substring(kPeerQuotaScopePrefix.length) : scope;
-
-/// Quy đổi id model (đang chọn ở chatbox) sang phạm vi quota.
-/// Model máy phụ (`peer:...`) trả về `peer:agy`, `peer:claude` hoặc `peer:codex`.
+/// Quy đổi id model (đang chọn ở chatbox) sang phạm vi quota (`claude`, `codex` hoặc `agy`).
 String quotaScopeFromModel(String model) {
-  final peer = isPeerModel(model);
-  final raw = remoteModelId(model).trim();
-  final base = raw.startsWith('codex:')
-      ? kQuotaProviderCodex
-      : providerOfModel(model) == 'claude-cli'
-          ? kQuotaProviderClaude
-          : kQuotaProviderAgy;
-  return peer ? '$kPeerQuotaScopePrefix$base' : base;
+  final raw = model.trim();
+  if (raw.startsWith('codex:')) return kQuotaProviderCodex;
+  return providerOfModel(raw) == 'claude-cli'
+      ? kQuotaProviderClaude
+      : kQuotaProviderAgy;
 }
 
 /// Xác định phạm vi quota (`scope`) và model tương ứng (`model`, để chọn nhóm quota trong agy)
 /// chỉ dựa theo model đang chọn ở chatbox, không phụ thuộc vào conversation hay lượt đang chạy.
-/// Nếu chọn model trên máy bridge (`peer:...`), scope là `peer:agy`, `peer:claude` hoặc `peer:codex`.
 ({String scope, String model}) resolveQuotaTarget({
   required String selectedModel,
 }) {
@@ -90,12 +76,11 @@ class QuotaReport {
   bool get hasData => groups.any((g) => g.buckets.isNotEmpty);
 
   String get providerLabel {
-    final base = switch (quotaProviderOf(provider)) {
+    return switch (provider) {
       kQuotaProviderClaude => 'Claude Code CLI',
       kQuotaProviderCodex => 'OpenAI Codex',
       _ => 'Antigravity (agy)',
     };
-    return isPeerQuotaScope(provider) ? '$base (máy phụ)' : base;
   }
 }
 

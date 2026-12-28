@@ -33,7 +33,7 @@ void main() {
       await tester.pump();
 
       final tabBar = tester.widget<TabBar>(find.byType(TabBar));
-      expect(tabBar.tabs.length, 9);
+      expect(tabBar.tabs.length, 8);
       expect(find.widgetWithText(Tab, 'Proxy & Bảo mật'), findsOneWidget);
       expect(find.widgetWithText(Tab, 'Điều phối model'), findsOneWidget);
       expect(tester.takeException(), isNull);
@@ -53,7 +53,7 @@ void main() {
       await tester.pump();
 
       final tabBar = tester.widget<TabBar>(find.byType(TabBar));
-      expect(tabBar.tabs.length, 8);
+      expect(tabBar.tabs.length, 7);
       expect(find.widgetWithText(Tab, 'Proxy & Bảo mật'), findsNothing);
       expect(find.widgetWithText(Tab, 'Điều phối model'), findsOneWidget);
       expect(find.widgetWithText(Tab, 'Máy chủ'), findsOneWidget);
@@ -72,20 +72,20 @@ void main() {
     await tester.pump();
 
     expect(find.widgetWithText(Tab, 'Proxy & Bảo mật'), findsOneWidget);
-    expect(tester.widget<TabBar>(find.byType(TabBar)).tabs.length, 9);
+    expect(tester.widget<TabBar>(find.byType(TabBar)).tabs.length, 8);
 
     container.read(serverAddressProvider.notifier).change('192.168.1.50:8787');
     await tester.pump();
 
     expect(find.widgetWithText(Tab, 'Proxy & Bảo mật'), findsNothing);
-    expect(tester.widget<TabBar>(find.byType(TabBar)).tabs.length, 8);
+    expect(tester.widget<TabBar>(find.byType(TabBar)).tabs.length, 7);
     expect(tester.takeException(), isNull);
 
     container.read(serverAddressProvider.notifier).change('localhost:8787');
     await tester.pump();
 
     expect(find.widgetWithText(Tab, 'Proxy & Bảo mật'), findsOneWidget);
-    expect(tester.widget<TabBar>(find.byType(TabBar)).tabs.length, 9);
+    expect(tester.widget<TabBar>(find.byType(TabBar)).tabs.length, 8);
     expect(tester.takeException(), isNull);
   });
 
@@ -102,8 +102,8 @@ void main() {
     await tester.pump();
 
     final tabBar = tester.widget<TabBar>(find.byType(TabBar));
-    expect(tabBar.tabs.length, 8);
-    expect(tabBar.controller!.index, 7);
+    expect(tabBar.tabs.length, 7);
+    expect(tabBar.controller!.index, 6);
     expect(tester.takeException(), isNull);
   });
 

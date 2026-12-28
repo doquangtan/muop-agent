@@ -201,7 +201,6 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
                               ChatImageThumbs(
                                 key: ValueKey('user_images_$turnIndex'),
                                 urls: userStep.imageUrls,
-                                isPeer: widget.isPeerSession,
                                 baseUrl: widget.serverBaseUrl,
                               ),
                               const SizedBox(height: 8),
@@ -908,7 +907,6 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
           ChatImageThumbs(
             key: ValueKey('ai_images_${turn.turnIndex}'),
             urls: turn.responseImageUrls,
-            isPeer: widget.isPeerSession,
             baseUrl: widget.serverBaseUrl,
             alignEnd: false,
           ),
@@ -1166,44 +1164,36 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
           mainAxisSize: MainAxisSize.min,
           children: [
             if (responseModel.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.only(top: 4, left: 4),
-                child: Tooltip(
-                  message: isCodexModelId(responseModel)
-                      ? responseModelLabel
-                      : responseModel,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (isPeerModel(responseModel)) ...[
-                        Icon(
-                          Icons.lan_rounded,
-                          size: 11.5,
-                          color: colorScheme.tertiary,
-                        ),
-                        const SizedBox(width: 4),
-                      ],
-                      Text(
-                        responseModelLabel,
-                        style: textTheme.labelSmall?.copyWith(
-                          color: isPeerModel(responseModel)
-                              ? colorScheme.tertiary
-                              : colorScheme.onSurfaceVariant,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      if (responseMeta.isNotEmpty) ...[
+              Flexible(
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 4, left: 4),
+                  child: Tooltip(
+                    message: isCodexModelId(responseModel)
+                        ? responseModelLabel
+                        : responseModel,
+                    child: Wrap(
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
                         Text(
-                          ' - $responseMeta',
-                          key: ValueKey('response_meta_${turn.turnIndex}'),
+                          responseModelLabel,
                           style: textTheme.labelSmall?.copyWith(
-                            color: colorScheme.onSurfaceVariant.withValues(
-                              alpha: 0.7,
-                            ),
+                            color: colorScheme.onSurfaceVariant,
+                            fontWeight: FontWeight.w600,
                           ),
                         ),
+                        if (responseMeta.isNotEmpty) ...[
+                          Text(
+                            ' - $responseMeta',
+                            key: ValueKey('response_meta_${turn.turnIndex}'),
+                            style: textTheme.labelSmall?.copyWith(
+                              color: colorScheme.onSurfaceVariant.withValues(
+                                alpha: 0.7,
+                              ),
+                            ),
+                          ),
+                        ],
                       ],
-                    ],
+                    ),
                   ),
                 ),
               ),

@@ -42,9 +42,7 @@ extension _CanvasExtDock on _ChatCanvasViewState {
       return (url: stream.verificationUrl, message: stream.error);
     }
     final scope = widget.quotaScope;
-    if (quotaProviderOf(scope) == kQuotaProviderClaude && scope.isNotEmpty) {
-      return null;
-    }
+    if (scope == kQuotaProviderClaude) return null;
     final key = scope.isEmpty ? kQuotaProviderAgy : scope;
     final report = widget.quotaReports[key];
     if (report != null && report.needsVerification) {

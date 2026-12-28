@@ -5,12 +5,10 @@ import 'package:muop_agent/features/chat/presentation/chat_canvas_view.dart';
 import 'package:muop_agent/features/quota/domain/quota_entities.dart';
 import 'package:muop_agent/features/projects/domain/project_entities.dart';
 
-/// Khung chat khi model đang chọn chạy trên máy phụ đã mất kết nối: ô nhập bị khóa,
-/// có lý do hiển thị, và không gửi được tin.
+/// Khung chat bị khóa theo trạng thái đồng bộ: ô nhập bị khóa, có lý do hiển thị, và không gửi được tin.
 void main() {
   Future<List<String>> pumpCanvas(
     WidgetTester tester, {
-    String? blockedReason,
     String? syncBlockedReason,
     VoidCallback? onRetrySync,
   }) async {
@@ -31,15 +29,14 @@ void main() {
             projects: const <ProjectWorkspace>[],
             selectedProject: null,
             availableAgents: const ['Coordinator'],
-            availableModels: const ['peer:claude-cli:claude-haiku-5-5-low'],
+            availableModels: const ['claude-cli:claude-haiku-5-5-low'],
             quotaScope: 'claude',
             quotaReports: const <String, QuotaReport>{},
             selectedAgent: 'Coordinator',
-            selectedModel: 'peer:claude-cli:claude-haiku-5-5-low',
+            selectedModel: 'claude-cli:claude-haiku-5-5-low',
             isNewConversationMode: true,
             isSending: false,
             activeStream: null,
-            blockedReason: blockedReason,
             syncBlockedReason: syncBlockedReason,
             onRetrySync: onRetrySync,
             onSelectProject: (_) {},
@@ -66,22 +63,6 @@ void main() {
         w is TextField &&
         (w.decoration?.hintText?.startsWith('Ask anything') ?? false),
   );
-
-  testWidgets('a blocked chat disables the composer and shows the reason', (
-    tester,
-  ) async {
-    await pumpCanvas(
-      tester,
-      blockedReason: 'Mất kết nối tới máy phụ Laptop. Khung chat bị khóa cho model này cho đến khi kết nối lại.',
-    );
-
-    expect(find.byKey(const Key('composer-blocked')), findsOneWidget);
-    expect(
-      find.textContaining('Mất kết nối tới máy phụ Laptop'),
-      findsOneWidget,
-    );
-    expect(tester.widget<TextField>(composerField()).enabled, isFalse);
-  });
 
   testWidgets('without a block the composer is enabled and shows no reason', (
     tester,

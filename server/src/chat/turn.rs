@@ -23,8 +23,6 @@ pub(super) struct TurnCtx {
     pub(super) attempt: u32,
     /// Provider của lượt (`agy` hoặc `claude-cli`), ghi vào bảng `running_turns`
     pub(super) provider: Provider,
-    /// Project gốc của máy gửi (khi lượt chạy qua mount); rỗng nếu là project của máy này
-    pub(super) origin_project: String,
     /// Lượt do CLI tự sinh (tác vụ nền xong thì CLI đánh thức model), không có tin nhắn người dùng.
     /// Không tự gửi lại khi lỗi giới hạn và không coi "không có câu trả lời" là lỗi.
     pub(super) autonomous: bool,
@@ -49,7 +47,6 @@ impl TurnCtx {
             request,
             attempt: 0,
             provider: self.provider,
-            origin_project: self.origin_project.clone(),
             autonomous: true,
             delegated_root: self.delegated_root.clone(),
         }
@@ -147,18 +144,8 @@ impl TurnCtx {
         if !requested.is_empty() && requested != "default" {
             crate::infra::store::set_conversation_model(cid, requested);
         }
-        // Ghi project của lượt: lượt từ máy khác lấy tên project gốc, không lấy tên thư mục mount.
-        // Lượt gửi lại (không còn project gốc) chạy trên mount thì giữ nguyên bản ghi cũ.
-        let shown = if self.origin_project.is_empty() {
-            if crate::fsmount::is_mount_path(&self.cwd) {
-                String::new()
-            } else {
-                self.cwd.clone()
-            }
-        } else {
-            self.origin_project.clone()
-        };
-        if let Some(name) = std::path::Path::new(&shown)
+        // Ghi project của lượt để nhóm conversation đúng project (agy không lưu thư mục làm việc)
+        if let Some(name) = std::path::Path::new(&self.cwd)
             .file_name()
             .and_then(|n| n.to_str())
             .filter(|n| !n.is_empty())

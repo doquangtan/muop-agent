@@ -395,7 +395,7 @@ fn apply_event(st: &mut CodexState, p: &Value, ptype: &str) {
         "user_message" | "item_completed" => {
             if st.first_user_text.is_empty() {
                 if let Some((msg, _)) = user_message_of(p, ptype) {
-                    st.first_user_text = crate::chat::attachments::strip_bridge_context(&msg);
+                    st.first_user_text = crate::chat::attachments::strip_handoff_context(&msg);
                 }
             }
         }
@@ -547,7 +547,7 @@ fn build_step(v: &Value, idx: usize, model: &str, cwd: &str) -> Option<AgentStep
         }
         ("event_msg", "user_message" | "item_completed") => {
             let (message, images) = user_message_of(p, ptype)?;
-            let text = crate::chat::attachments::strip_bridge_context(&message);
+            let text = crate::chat::attachments::strip_handoff_context(&message);
             if text.trim().is_empty() && images == 0 {
                 return None;
             }

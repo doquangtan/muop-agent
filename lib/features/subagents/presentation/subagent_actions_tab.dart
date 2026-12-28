@@ -3,7 +3,6 @@ import 'package:material_ui/material_ui.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/features/chat/domain/checklist_steps.dart';
 import 'package:muop_agent/features/chat/domain/turn_actions.dart';
-import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 import 'package:muop_agent/features/subagents/domain/subagent_detail_models.dart';
 
 enum _ActionFilter {
@@ -22,12 +21,12 @@ class SubagentActionsTab extends StatefulWidget {
   const SubagentActionsTab({
     super.key,
     required this.detail,
-    required this.onTapStep,
+    required this.onTapAction,
     this.scrollController,
   });
 
   final SubagentDetail detail;
-  final ValueChanged<AgentStep> onTapStep;
+  final ValueChanged<TurnAction> onTapAction;
   final ScrollController? scrollController;
 
   @override
@@ -55,12 +54,15 @@ class _SubagentActionsTabState extends State<SubagentActionsTab> {
     ];
     final ordered = _newestFirst ? filtered.reversed.toList() : filtered;
 
-    final toolCount =
-        allActions.where((a) => a.kind == TurnActionKind.tool).length;
-    final thinkingCount =
-        allActions.where((a) => a.kind == TurnActionKind.thinking).length;
-    final textCount =
-        allActions.where((a) => a.kind == TurnActionKind.text).length;
+    final toolCount = allActions
+        .where((a) => a.kind == TurnActionKind.tool)
+        .length;
+    final thinkingCount = allActions
+        .where((a) => a.kind == TurnActionKind.thinking)
+        .length;
+    final textCount = allActions
+        .where((a) => a.kind == TurnActionKind.text)
+        .length;
 
     return ListView(
       key: const Key('subagent-actions-list'),
@@ -176,7 +178,7 @@ class _SubagentActionsTabState extends State<SubagentActionsTab> {
           for (var i = 0; i < ordered.length; i++)
             _ActionRowCard(
               action: ordered[i],
-              onTap: () => widget.onTapStep(ordered[i].step),
+              onTap: () => widget.onTapAction(ordered[i]),
             ),
         ],
       ],
@@ -373,10 +375,9 @@ class _ActionRowCard extends StatelessWidget {
                         style: textTheme.bodySmall?.copyWith(
                           fontFamily: visual.monospace ? 'monospace' : null,
                           fontSize: visual.monospace ? 11.5 : 12.5,
-                          fontStyle:
-                              action.kind == TurnActionKind.thinking
-                                  ? FontStyle.italic
-                                  : null,
+                          fontStyle: action.kind == TurnActionKind.thinking
+                              ? FontStyle.italic
+                              : null,
                           color: action.kind == TurnActionKind.thinking
                               ? scheme.onSurfaceVariant
                               : scheme.onSurface,
@@ -424,16 +425,33 @@ class _ActionRowCard extends StatelessWidget {
   String summary,
   String resultBrief,
   bool monospace,
-}) _describeAction(BuildContext context, TurnAction action) {
+})
+_describeAction(BuildContext context, TurnAction action) {
   final scheme = Theme.of(context).colorScheme;
   switch (action.kind) {
     case TurnActionKind.tool:
       final tc = action.toolCall!;
-      final path = (tc.targetPath ??
-              '${tc.args['Path'] ?? tc.args['file_path'] ?? tc.args['path'] ?? ''}')
-          .trim();
+      final brief =
+          action.resultStep != null ||
+              action.step.provider == 'agy' ||
+              tc.toolUseId.startsWith('agy:')
+          ? ''
+          : tc.resultBrief;
+      final path =
+          (tc.targetPath ??
+                  '${tc.args['Path'] ?? tc.args['file_path'] ?? tc.args['path'] ?? ''}')
+              .trim();
       final basename = path.isNotEmpty ? path.split('/').last : '';
       switch (tc.name) {
+        case 'call_mcp_tool':
+          return (
+            icon: Icons.build_outlined,
+            color: scheme.tertiary,
+            verb: 'MCP',
+            summary: '${tc.args['ToolName'] ?? tc.summaryLabel}',
+            resultBrief: brief,
+            monospace: true,
+          );
         case 'read_file':
         case 'Read':
         case 'view_file_outline':
@@ -442,7 +460,7 @@ class _ActionRowCard extends StatelessWidget {
             color: scheme.primary,
             verb: 'Đọc tệp',
             summary: basename.isNotEmpty ? basename : tc.summaryLabel,
-            resultBrief: tc.resultBrief,
+            resultBrief: brief,
             monospace: true,
           );
         case 'edit_file':
@@ -453,7 +471,7 @@ class _ActionRowCard extends StatelessWidget {
             color: context.status.warning,
             verb: 'Sửa tệp',
             summary: basename.isNotEmpty ? basename : tc.summaryLabel,
-            resultBrief: tc.resultBrief,
+            resultBrief: brief,
             monospace: true,
           );
         case 'write_file':
@@ -463,7 +481,7 @@ class _ActionRowCard extends StatelessWidget {
             color: context.status.success,
             verb: 'Tạo tệp',
             summary: basename.isNotEmpty ? basename : tc.summaryLabel,
-            resultBrief: tc.resultBrief,
+            resultBrief: brief,
             monospace: true,
           );
         case 'run_command':
@@ -480,7 +498,7 @@ class _ActionRowCard extends StatelessWidget {
             color: scheme.secondary,
             verb: 'Chạy lệnh',
             summary: cmd.isNotEmpty ? cmd : tc.summaryLabel,
-            resultBrief: tc.resultBrief,
+            resultBrief: brief,
             monospace: true,
           );
         case 'grep_search':
@@ -495,7 +513,7 @@ class _ActionRowCard extends StatelessWidget {
             color: scheme.primary,
             verb: 'Tìm kiếm',
             summary: q.isNotEmpty ? q : tc.summaryLabel,
-            resultBrief: tc.resultBrief,
+            resultBrief: brief,
             monospace: true,
           );
         case 'web_search':
@@ -504,9 +522,8 @@ class _ActionRowCard extends StatelessWidget {
             icon: Icons.public_rounded,
             color: scheme.primary,
             verb: 'Tìm web',
-            summary:
-                '${tc.args['query'] ?? tc.summaryLabel}'.trim(),
-            resultBrief: tc.resultBrief,
+            summary: '${tc.args['query'] ?? tc.summaryLabel}'.trim(),
+            resultBrief: brief,
             monospace: false,
           );
         case 'invoke_subagent':
@@ -519,7 +536,7 @@ class _ActionRowCard extends StatelessWidget {
             summary:
                 '${tc.args['Role'] ?? tc.args['description'] ?? tc.args['subagent_type'] ?? tc.summaryLabel}'
                     .trim(),
-            resultBrief: tc.resultBrief,
+            resultBrief: brief,
             monospace: false,
           );
         case 'update_steps':
@@ -533,7 +550,7 @@ class _ActionRowCard extends StatelessWidget {
             color: scheme.primary,
             verb: 'Checklist',
             summary: summary,
-            resultBrief: tc.resultBrief,
+            resultBrief: brief,
             monospace: false,
           );
         default:
@@ -542,7 +559,7 @@ class _ActionRowCard extends StatelessWidget {
             color: scheme.tertiary,
             verb: tc.name,
             summary: tc.summaryLabel.isNotEmpty ? tc.summaryLabel : tc.name,
-            resultBrief: tc.resultBrief,
+            resultBrief: brief,
             monospace: true,
           );
       }

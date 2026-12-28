@@ -87,9 +87,7 @@ fn directory(env: &HashMap<OsString, OsString>, key: &str) -> Result<PathBuf, St
 pub enum Step {
     ScreenInit,
     AgyBackground,
-    Bridge,
     QuotaRefresh,
-    MountMaintenance,
     ReverseTunnel,
     Tray,
     StaleSessions,
@@ -103,9 +101,7 @@ impl Step {
         match self {
             Self::ScreenInit => "dọn tiến trình quay màn hình và yêu cầu quyền",
             Self::AgyBackground => "dọn tiến trình agy sót và chạy watcher tài khoản/hub agy",
-            Self::Bridge => "kết nối máy cầu nối",
             Self::QuotaRefresh => "làm mới quota định kỳ",
-            Self::MountMaintenance => "dọn mount và chạy watcher FUSE",
             Self::ReverseTunnel => "kết nối Reverse Tunnel",
             Self::Tray => "biểu tượng khay hệ thống và menu macOS",
             Self::StaleSessions => "dọn phiên Docker, tiến trình, SFTP và SSH sót",
@@ -125,9 +121,7 @@ pub fn startup_steps(isolated: bool) -> Vec<Step> {
     vec![
         ScreenInit,
         AgyBackground,
-        Bridge,
         QuotaRefresh,
-        MountMaintenance,
         ReverseTunnel,
         Tray,
         StaleSessions,
@@ -269,9 +263,7 @@ mod tests {
             [
                 ScreenInit,
                 AgyBackground,
-                Bridge,
                 QuotaRefresh,
-                MountMaintenance,
                 ReverseTunnel,
                 Tray,
                 StaleSessions,

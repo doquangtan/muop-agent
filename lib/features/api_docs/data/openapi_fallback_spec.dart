@@ -633,78 +633,6 @@ class OpenApiFallbackSpec {
 
     // --- 7. Files & FS Ops ---
     addOp(
-      '/api/fs/stat',
-      'get',
-      'Files & FS Ops',
-      'fsStat',
-      'Metadata tệp/thư mục trong workspace',
-      params: [('path', 'query', true, 'string', 'Đường dẫn tuyệt đối')],
-    );
-    addOp(
-      '/api/fs/list',
-      'get',
-      'Files & FS Ops',
-      'fsList',
-      'Liệt kê thư mục trong workspace',
-      params: [('path', 'query', true, 'string', 'Đường dẫn tuyệt đối')],
-    );
-    addOp(
-      '/api/fs/read',
-      'get',
-      'Files & FS Ops',
-      'fsRead',
-      'Đọc tệp nhị phân theo offset/length',
-      params: [
-        ('path', 'query', true, 'string', 'Đường dẫn tệp'),
-        ('offset', 'query', false, 'integer', 'Byte bắt đầu'),
-        ('length', 'query', false, 'integer', 'Số byte đọc'),
-      ],
-      binaryResp: true,
-    );
-    addOp(
-      '/api/fs/write',
-      'put',
-      'Files & FS Ops',
-      'fsWrite',
-      'Ghi nội dung tệp',
-      params: [('path', 'query', true, 'string', 'Đường dẫn tệp')],
-    );
-    addOp(
-      '/api/fs/patch',
-      'put',
-      'Files & FS Ops',
-      'fsPatch',
-      'Ghi từng đoạn tệp (FUSE)',
-      params: [
-        ('path', 'query', true, 'string', 'Đường dẫn tệp'),
-        ('truncate', 'query', false, 'integer', 'Kích thước cắt'),
-      ],
-    );
-    addOp(
-      '/api/fs/mkdir',
-      'post',
-      'Files & FS Ops',
-      'fsMkdir',
-      'Tạo thư mục mới',
-      bodyExample: {'path': '/path/to/dir'},
-    );
-    addOp(
-      '/api/fs/delete',
-      'post',
-      'Files & FS Ops',
-      'fsDelete',
-      'Xóa tệp hoặc thư mục',
-      bodyExample: {'path': '/path/to/target', 'recursive': false},
-    );
-    addOp(
-      '/api/fs/rename',
-      'post',
-      'Files & FS Ops',
-      'fsRename',
-      'Đổi tên hoặc di chuyển tệp/thư mục',
-      bodyExample: {'from': '/path/a', 'to': '/path/b', 'overwrite': false},
-    );
-    addOp(
       '/api/files/list',
       'get',
       'Files & FS Ops',
@@ -743,45 +671,6 @@ class OpenApiFallbackSpec {
       'Tải xuống tệp (nhị phân)',
       params: [('path', 'query', true, 'string', 'Đường dẫn tệp')],
       binaryResp: true,
-    );
-    addOp(
-      '/api/fsmount/ensure',
-      'post',
-      'Files & FS Ops',
-      'fsmountEnsure',
-      'Đảm bảo mount FUSE tới project máy khác',
-      bodyExample: {
-        'urls': ['http://192.168.1.10:8787'],
-        'projectPath': '/path/to/proj',
-        'originHost': 'host-a',
-      },
-    );
-    addOp(
-      '/api/fsmount/register',
-      'post',
-      'Files & FS Ops',
-      'fsmountRegister',
-      'Đăng ký thăm dò máy chính',
-      bodyExample: {
-        'urls': ['http://192.168.1.10:8787'],
-        'projectPath': '/path/to/proj',
-        'originHost': 'host-a',
-      },
-    );
-    addOp(
-      '/api/fsmount/list',
-      'get',
-      'Files & FS Ops',
-      'fsmountList',
-      'Danh sách điểm mount FUSE đang hoạt động',
-    );
-    addOp(
-      '/api/fsmount/unmount',
-      'post',
-      'Files & FS Ops',
-      'fsmountUnmount',
-      'Gỡ một điểm mount FUSE',
-      bodyExample: {'mountPoint': '/path/to/mount'},
     );
 
     // --- 8. LSP & Code ---
@@ -1270,150 +1159,6 @@ class OpenApiFallbackSpec {
       bodyExample: {'id': 'verify-1'},
     );
 
-    // --- 12. Bridge ---
-    addOp(
-      '/api/bridge/status',
-      'get',
-      'Bridge',
-      'getBridgeStatus',
-      'Trạng thái cầu nối tới máy A',
-    );
-    addOp(
-      '/api/bridge/peer',
-      'post',
-      'Bridge',
-      'setBridgePeer',
-      'Đặt hoặc ngắt địa chỉ máy A',
-      bodyExample: {'url': 'http://192.168.1.10:8787'},
-    );
-    addOp(
-      '/api/bridge/send',
-      'post',
-      'Bridge',
-      'bridgeSend',
-      'Gửi prompt tới máy A qua cầu nối',
-      bodyExample: {
-        'prompt': 'Chạy kiểm tra',
-        'projectPath': '/path/to/project',
-        'conversationId': '',
-        'agentName': 'Coordinator',
-        'model': 'claude-cli:claude-sonnet-4-5',
-      },
-    );
-    addOp(
-      '/api/bridge/continue',
-      'post',
-      'Bridge',
-      'bridgeContinue',
-      'Chuyển tiếp conversation sang máy A',
-      bodyExample: {
-        'conversationId': 'conv-local',
-        'prompt': 'Làm tiếp bước 2',
-        'projectPath': '/path/to/project',
-        'model': 'claude-cli:claude-sonnet-4-5',
-      },
-    );
-    addOp(
-      '/api/bridge/stop',
-      'post',
-      'Bridge',
-      'bridgeStop',
-      'Dừng lượt chạy trên máy A',
-      bodyExample: {'conversationId': 'conv-123'},
-    );
-    addOp(
-      '/api/bridge/respond',
-      'post',
-      'Bridge',
-      'bridgeRespond',
-      'Proxy trả lời tương tác Claude trên máy A',
-      bodyExample: {
-        'conversationId': 'conv-123',
-        'toolUseId': 'toolu_01',
-        'decision': 'approve',
-      },
-    );
-    addOp(
-      '/api/bridge/pending',
-      'get',
-      'Bridge',
-      'bridgePending',
-      'Proxy lấy tương tác chờ của máy A',
-      params: [('conversationId', 'query', true, 'string', 'ID conversation')],
-    );
-    addOp(
-      '/api/bridge/meta',
-      'get',
-      'Bridge',
-      'bridgeMeta',
-      'Proxy metadata model từ máy A',
-    );
-    addOp(
-      '/api/bridge/quota',
-      'get',
-      'Bridge',
-      'bridgeQuota',
-      'Proxy quota từ máy A',
-      params: [('provider', 'query', true, 'string', 'agy hoặc claude')],
-    );
-    addOp(
-      '/api/bridge/sessions',
-      'get',
-      'Bridge',
-      'bridgeSessions',
-      'Proxy danh sách conversation trên máy A',
-    );
-    addOp(
-      '/api/bridge/session',
-      'get',
-      'Bridge',
-      'bridgeSession',
-      'Proxy chi tiết conversation từ máy A',
-      params: [('id', 'query', true, 'string', 'ID conversation')],
-    );
-    addOp(
-      '/api/bridge/attachment',
-      'get',
-      'Bridge',
-      'bridgeAttachment',
-      'Proxy ảnh đính kèm của máy A',
-      params: [
-        ('path', 'query', false, 'string', 'Đường dẫn ảnh'),
-        ('cid', 'query', false, 'string', 'Session ID (Claude hoặc Codex)'),
-        ('uuid', 'query', false, 'string', 'UUID bước user (Claude)'),
-        ('codex', 'query', false, 'string', 'Khóa ảnh trong rollout Codex'),
-        ('i', 'query', false, 'integer', 'Chỉ số ảnh'),
-      ],
-      binaryResp: true,
-    );
-    addOp(
-      '/api/bridge/fsmount',
-      'get',
-      'Bridge',
-      'bridgeFsmountList',
-      'Danh sách mount FUSE trên máy A',
-    );
-    addOp(
-      '/api/bridge/fsmount/mount',
-      'post',
-      'Bridge',
-      'bridgeFsmountMount',
-      'Mount workspace về máy A',
-      bodyExample: {
-        'urls': ['http://192.168.1.20:8787'],
-        'projectPath': '/path/to/proj',
-        'originHost': 'host-b',
-      },
-    );
-    addOp(
-      '/api/bridge/fsmount/unmount',
-      'post',
-      'Bridge',
-      'bridgeFsmountUnmount',
-      'Gỡ mount trên máy A',
-      bodyExample: {'mountPoint': '/path/to/mount'},
-    );
-
     final json = <String, dynamic>{
       'openapi': '3.0.3',
       'info': {
@@ -1448,7 +1193,7 @@ class OpenApiFallbackSpec {
         },
         {
           'name': 'Files & FS Ops',
-          'description': 'Đọc/ghi tệp trong workspace và FUSE mount',
+          'description': 'Đọc tệp trong workspace',
         },
         {
           'name': 'LSP & Code',
@@ -1466,7 +1211,6 @@ class OpenApiFallbackSpec {
           'name': 'Auth & Setup',
           'description': 'Đăng nhập agy/Claude, wizard và verify',
         },
-        {'name': 'Bridge', 'description': 'Cầu nối điều khiển máy khác'},
       ],
       'paths': paths,
       'components': {
