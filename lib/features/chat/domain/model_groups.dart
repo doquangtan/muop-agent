@@ -117,11 +117,58 @@ List<String> _effectiveLevelsFor(String id, List<String> levels) {
   return merged;
 }
 
+/// Ký tự tách tài khoản sandbox khỏi id model (`claude-cli:x-high@sb-1`), khớp `ACCOUNT_SEP` của server.
+const String kModelAccountSeparator = '@';
+
+final RegExp _accountIdPattern = RegExp(r'^[A-Za-z0-9][A-Za-z0-9_-]*$');
+
+/// Model có tiền tố provider (`agy:`, `claude-cli:`, `codex:`) nên gắn được tài khoản sandbox.
+bool modelSupportsAccount(String id) {
+  final raw = id.trim();
+  return raw.startsWith('agy:') ||
+      raw.startsWith('claude-cli:') ||
+      raw.startsWith('codex:');
+}
+
+/// Tách hậu tố tài khoản sandbox khỏi id model, giống `split_account` của server:
+/// `claude-cli:x-high@sb-1` → (`claude-cli:x-high`, `sb-1`). Id không có tiền tố provider, không có hậu
+/// tố, hậu tố rỗng, `main` hoặc không hợp lệ thì trả nguyên id và `null`.
+({String base, String? accountId}) splitModelAccount(String id) {
+  final raw = id.trim();
+  if (!modelSupportsAccount(raw)) return (base: raw, accountId: null);
+  final at = raw.lastIndexOf(kModelAccountSeparator);
+  if (at < 0) return (base: raw, accountId: null);
+  final account = raw.substring(at + 1).trim();
+  final base = raw.substring(0, at);
+  if (account.isEmpty || account.toLowerCase() == 'main') {
+    return (base: base, accountId: null);
+  }
+  if (!_accountIdPattern.hasMatch(account)) {
+    return (base: raw, accountId: null);
+  }
+  return (base: base, accountId: account);
+}
+
+/// Gắn tài khoản sandbox vào id model để gửi lên server (`claude-cli:x@sb-1`). Tài khoản rỗng/`null`/`main`
+/// hoặc model không có tiền tố provider thì giữ id gốc (đã bỏ hậu tố cũ nếu có).
+String qualifyModelAccount(String id, String? accountId) {
+  final base = splitModelAccount(id).base;
+  final account = (accountId ?? '').trim();
+  if (account.isEmpty ||
+      account.toLowerCase() == 'main' ||
+      !modelSupportsAccount(base)) {
+    return base;
+  }
+  return '$base$kModelAccountSeparator$account';
+}
+
 /// Tách một id model thành (id nhóm, mức). Mức là null nếu id không có hậu tố mức.
+/// Hậu tố tài khoản sandbox (`@sb-1`) được bỏ trước khi tách mức.
 ({String groupId, String? effort}) parseModelId(
-  String id, {
+  String rawId, {
   List<String> levels = kFallbackEffortLevels,
 }) {
+  final id = splitModelAccount(rawId).base;
   final effectiveLevels = _effectiveLevelsFor(id, levels);
   final colon = id.indexOf(':');
   final prefix = colon >= 0 ? id.substring(0, colon + 1) : '';
@@ -203,7 +250,7 @@ String formatModelDisplay(
   String explicitEffort = '',
   bool includeEffort = true,
 }) {
-  final raw = id.trim();
+  final raw = splitModelAccount(id).base;
   if (raw.isEmpty) return '';
   final baseId = raw;
   final levels = _effectiveLevelsFor(raw, effortLevels);
@@ -222,14 +269,9 @@ String formatModelDisplay(
   if (effort != null && parsed.effort == null) {
     qualified.insertAll(0, [for (final key in qualified) '$key-$effort']);
   }
-  final label =
-      [
-            raw,
-            parsed.groupId,
-            ...qualified,
-          ]
-          .map((key) => labels[key] ?? '')
-          .firstWhere((v) => v.trim().isNotEmpty, orElse: () => '');
+  final label = [raw, parsed.groupId, ...qualified]
+      .map((key) => labels[key] ?? '')
+      .firstWhere((v) => v.trim().isNotEmpty, orElse: () => '');
   final name = _groupLabel(parsed.groupId, label, levels);
   final advertisedEffort = RegExp(r'\(([^()]*)\)\s*$')
       .firstMatch(label)

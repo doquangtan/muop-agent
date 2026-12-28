@@ -397,6 +397,11 @@ class _TrashScreenViewState extends State<TrashScreenView> {
                   _formatHidden(c.hiddenAt),
                 ].where((e) => e.isNotEmpty).join(' · '),
                 busyKey: _keyOf('conversation', c.id),
+                chipLabel: c.isSandbox
+                    ? (c.accountLabel.isNotEmpty
+                          ? c.accountLabel
+                          : 'Tài khoản phụ')
+                    : null,
                 onRestore: () => _restore('conversation', c.id),
                 onPurge: () => _purge('conversation', c.id, c.title, 0),
               ),
@@ -497,6 +502,7 @@ class _TrashScreenViewState extends State<TrashScreenView> {
     required String busyKey,
     required VoidCallback onRestore,
     required VoidCallback onPurge,
+    String? chipLabel,
   }) {
     final scheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
@@ -519,13 +525,41 @@ class _TrashScreenViewState extends State<TrashScreenView> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: textTheme.bodyMedium?.copyWith(
-                      fontWeight: FontWeight.w600,
-                    ),
+                  Row(
+                    children: [
+                      Flexible(
+                        child: Text(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: textTheme.bodyMedium?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      if (chipLabel != null) ...[
+                        const SizedBox(width: 6),
+                        Container(
+                          key: Key('trash-account-chip-$rowKey'),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 1,
+                          ),
+                          decoration: BoxDecoration(
+                            color: scheme.secondaryContainer,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text(
+                            chipLabel,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: textTheme.labelSmall?.copyWith(
+                              color: scheme.onSecondaryContainer,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
                   if (subtitle.isNotEmpty)
                     Text(

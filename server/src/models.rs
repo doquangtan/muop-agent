@@ -1327,6 +1327,10 @@ pub struct SessionSummary {
     /// provider khác. JSON cũ không có trường này vẫn đọc được (mặc định rỗng).
     #[serde(default)]
     pub agy_account_id: String,
+    /// Mã tài khoản CLI sandbox (`sb-...`) cho Claude Code / Codex; rỗng = tài khoản chính (Main)
+    /// hoặc provider khác. Bỏ qua khi serialize rỗng; JSON cũ không có trường này vẫn đọc được.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cli_account_id: String,
 }
 
 /// Model của một tài khoản agy sandbox trong `meta:update`. `modelIds` là id đầy đủ (`agy:<model>`),
@@ -2325,6 +2329,27 @@ mod agy_account_id_dto_tests {
         let mut v = summary_json_without_account();
         v["fieldFromTheFuture"] = serde_json::json!(1);
         assert!(serde_json::from_value::<SessionSummary>(v).is_ok());
+    }
+
+    #[test]
+    fn session_summary_old_json_without_cli_account_id_parses_and_omits_when_empty() {
+        let s: SessionSummary = serde_json::from_value(summary_json_without_account()).unwrap();
+        assert_eq!(s.cli_account_id, "");
+        let out = serde_json::to_value(&s).unwrap();
+        assert!(out.get("cliAccountId").is_none());
+        assert!(out.get("cli_account_id").is_none());
+    }
+
+    #[test]
+    fn session_summary_new_json_round_trips_camel_case_cli_account_id() {
+        let mut v = summary_json_without_account();
+        v["source"] = serde_json::json!("claude-cli");
+        v["cliAccountId"] = serde_json::json!("sb-cli123");
+        let s: SessionSummary = serde_json::from_value(v).unwrap();
+        assert_eq!(s.cli_account_id, "sb-cli123");
+        let out = serde_json::to_value(&s).unwrap();
+        assert_eq!(out["cliAccountId"], "sb-cli123");
+        assert!(out.get("cli_account_id").is_none());
     }
 }
 

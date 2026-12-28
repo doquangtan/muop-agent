@@ -58,6 +58,9 @@ pub(super) struct ClaudeState {
     pub(super) commands: Vec<CommandExecutionRecord>,
     /// Bước Bash đang chờ bước kế tiếp để đóng khoảng thời gian (step_index, thời điểm)
     pub(super) bash_open: Option<(usize, DateTime<Utc>)>,
+    /// Tài khoản sandbox (`""` = Main, bỏ qua khi serialize để tương thích hoàn toàn chỉ mục Main cũ).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(super) account_id: String,
 }
 
 /// Metadata session lưu trong SQLite (không có bước, lanes, lệnh)
@@ -203,8 +206,8 @@ fn attach_tool_results(steps: &mut [AgentStep], results: &[(String, String)]) {
     }
 }
 
-fn load_state(id: &str) -> Option<ClaudeState> {
-    crate::infra::store::transcript_state_get("claude", id)
+fn load_state(db_key: &str) -> Option<ClaudeState> {
+    crate::infra::store::transcript_state_get("claude", db_key)
         .and_then(|json| serde_json::from_str::<ClaudeState>(&json).ok())
 }
 
@@ -993,7 +996,12 @@ fn advance(
 }
 
 /// Đọc các bước theo chỉ mục: seek tới từng dòng, dựng lại bước từ dòng JSON
-fn read_steps(path: &Path, session_id: &str, rows: &[IndexRow]) -> Vec<AgentStep> {
+fn read_steps_with_key(
+    path: &Path,
+    session_id: &str,
+    db_key: &str,
+    rows: &[IndexRow],
+) -> Vec<AgentStep> {
     if rows.is_empty() {
         return Vec::new();
     }
@@ -1049,17 +1057,24 @@ fn read_steps(path: &Path, session_id: &str, rows: &[IndexRow]) -> Vec<AgentStep
         out.extend(step);
     }
     if !models_to_backfill.is_empty() {
-        crate::infra::store::claude_backfill_line_models(session_id, &models_to_backfill);
+        crate::infra::store::claude_backfill_line_models(db_key, &models_to_backfill);
     }
     out
 }
 
+#[cfg(test)]
+fn read_steps(path: &Path, session_id: &str, rows: &[IndexRow]) -> Vec<AgentStep> {
+    read_steps_with_key(path, session_id, session_id, rows)
+}
+
 /// Metadata (không bước) dựng từ trạng thái, dùng cho danh sách
-fn build_session(
+fn build_session_in_root(
+    root: Option<&Path>,
     path: &Path,
     state: &ClaudeState,
     steps: Vec<AgentStep>,
     with_lanes: bool,
+    account_id: Option<&str>,
 ) -> (ConversationSession, Vec<SpawnedAgent>) {
     let session_id = session_id_of(path).unwrap_or_default();
     let fallback_time = fingerprint(path)
@@ -1106,7 +1121,7 @@ fn build_session(
     // Chỉ session chính dựng cây sub-agent; lane chỉ gồm các lần gọi của lượt hiện tại
     let subagent_lanes = if !state.is_subagent && with_lanes {
         let start = state.turn_spawn_start.min(spawns.len());
-        build_subagent_lanes(path, &spawns, &project_name, start)
+        build_subagent_lanes_in_root(root, path, &spawns, &project_name, start, account_id)
     } else {
         Vec::new()
     };
@@ -1147,9 +1162,26 @@ fn build_session(
     (session, spawns)
 }
 
-/// Đảm bảo chỉ mục và trạng thái khớp với transcript. Chỉ đọc phần byte mới kể từ `indexed_bytes`;
-/// file bị viết lại (ngắn hơn chỉ mục hoặc đổi loại subagent) thì dựng lại từ đầu.
-pub(super) fn sync(path: &Path, is_subagent: bool) -> Option<()> {
+#[cfg(test)]
+fn build_session(
+    path: &Path,
+    state: &ClaudeState,
+    steps: Vec<AgentStep>,
+    with_lanes: bool,
+) -> (ConversationSession, Vec<SpawnedAgent>) {
+    build_session_in_root(None, path, state, steps, with_lanes, None)
+}
+
+/// Đảm bảo chỉ mục và trạng thái khớp với transcript dưới khóa SQLite `db_key`.
+/// Chỉ đọc phần byte mới kể từ `indexed_bytes`; file bị viết lại (ngắn hơn chỉ mục hoặc đổi loại
+/// subagent) thì dựng lại từ đầu.
+fn sync_with_key(
+    root: Option<&Path>,
+    path: &Path,
+    is_subagent: bool,
+    db_key: &str,
+    account_id: Option<&str>,
+) -> Option<()> {
     let _guard = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let id = session_id_of(path)?;
     let fp = fingerprint(path)?;
@@ -1158,15 +1190,15 @@ pub(super) fn sync(path: &Path, is_subagent: bool) -> Option<()> {
 
     // Đường nhanh: metadata khớp dấu vết file và trạng thái còn tồn tại thì không cần đọc trạng thái
     // (trạng thái JSON có thể lớn; danh sách gọi hàm này cho mọi session)
-    if crate::infra::store::transcript_state_exists("claude", &id)
-        && crate::infra::store::transcript_meta_get("claude", &id)
+    if crate::infra::store::transcript_state_exists("claude", db_key)
+        && crate::infra::store::transcript_meta_get("claude", db_key)
             .is_some_and(|(stored_fp, _)| stored_fp == key)
     {
         return Some(());
     }
 
     // Chỉ mục dựng bởi phiên bản khác thì coi như chưa có: dựng lại từ đầu
-    let stored = load_state(&id).filter(|s| s.index_version == INDEX_VERSION);
+    let stored = load_state(db_key).filter(|s| s.index_version == INDEX_VERSION);
     // A different fingerprint at the same length can be an in-place edit.
     let (mut state, reset) = match stored {
         Some(s)
@@ -1180,11 +1212,17 @@ pub(super) fn sync(path: &Path, is_subagent: bool) -> Option<()> {
             ClaudeState {
                 is_subagent,
                 index_version: INDEX_VERSION,
+                account_id: cli::normalize_account_id(account_id)
+                    .unwrap_or("")
+                    .to_string(),
                 ..ClaudeState::default()
             },
             true,
         ),
     };
+    state.account_id = cli::normalize_account_id(account_id)
+        .unwrap_or("")
+        .to_string();
     let mut rows: Vec<IndexRow> = Vec::new();
     let consumed = advance(&mut state, path, &id, &mut rows)?;
     if consumed == 0 && !reset {
@@ -1195,7 +1233,7 @@ pub(super) fn sync(path: &Path, is_subagent: bool) -> Option<()> {
         state.sync_epoch = uuid::Uuid::new_v4().to_string();
     }
     state.indexed_tail = crate::conversation_sync::index_tail(path, state.indexed_bytes)?;
-    let (session, _) = build_session(path, &state, Vec::new(), false);
+    let (session, _) = build_session_in_root(root, path, &state, Vec::new(), false, account_id);
     let mut session = session;
     session.commands_run.clear();
     session.lanes_loaded = false;
@@ -1205,51 +1243,94 @@ pub(super) fn sync(path: &Path, is_subagent: bool) -> Option<()> {
     })
     .ok()?;
     let state_json = serde_json::to_string(&state).ok()?;
-    crate::infra::store::claude_sync_write(&id, &key, &meta_json, &state_json, &rows, reset);
+    crate::infra::store::claude_sync_write(db_key, &key, &meta_json, &state_json, &rows, reset);
     Some(())
 }
 
-/// Session dựng từ chỉ mục: `tail` bước cuối, tùy chọn lanes. Dùng cho chi tiết và lanes.
+/// Đảm bảo chỉ mục và trạng thái khớp với transcript (suy gốc từ `path`, Main giữ khóa cũ `id`).
+#[allow(dead_code)]
+pub(super) fn sync(path: &Path, is_subagent: bool) -> Option<()> {
+    let (effective, db_key) = resolve_account_and_key(None, path, is_subagent, None)?;
+    sync_with_key(None, path, is_subagent, &db_key, effective.as_deref())
+}
+
+/// Session dựng từ chỉ mục tại đúng gốc `root` / tài khoản `account_id`: `tail` bước cuối, tùy chọn lanes.
+pub(super) fn session_indexed_in_root(
+    root: Option<&Path>,
+    path: &Path,
+    is_subagent: bool,
+    with_lanes: bool,
+    tail: usize,
+    account_id: Option<&str>,
+) -> Option<(ConversationSession, Vec<SpawnedAgent>)> {
+    let id = session_id_of(path)?;
+    let (effective, db_key) = resolve_account_and_key(root, path, is_subagent, account_id)?;
+    sync_with_key(root, path, is_subagent, &db_key, effective.as_deref())?;
+    let state = load_state(&db_key)?;
+    let rows = crate::infra::store::claude_line_rows(&db_key, None, tail);
+    let mut steps = read_steps_with_key(path, &id, &db_key, &rows);
+    attach_tool_results(&mut steps, &state.tool_results);
+    attach_tool_images(&mut steps, &state.tool_images, &id);
+    Some(build_session_in_root(
+        root,
+        path,
+        &state,
+        steps,
+        with_lanes,
+        effective.as_deref(),
+    ))
+}
+
+/// Session dựng từ chỉ mục (Main): `tail` bước cuối, tùy chọn lanes.
 pub(super) fn session_indexed(
     path: &Path,
     is_subagent: bool,
     with_lanes: bool,
     tail: usize,
 ) -> Option<(ConversationSession, Vec<SpawnedAgent>)> {
-    sync(path, is_subagent)?;
-    let id = session_id_of(path)?;
-    let state = load_state(&id)?;
-    let rows = crate::infra::store::claude_line_rows(&id, None, tail);
-    let mut steps = read_steps(path, &id, &rows);
-    attach_tool_results(&mut steps, &state.tool_results);
-    attach_tool_images(&mut steps, &state.tool_images, &id);
-    Some(build_session(path, &state, steps, with_lanes))
+    session_indexed_in_root(None, path, is_subagent, with_lanes, tail, None)
 }
 
-/// Metadata session (không bước, lanes, lệnh) và số bước, lấy từ SQLite
-pub(super) fn meta_indexed(path: &Path) -> Option<(ConversationSession, usize)> {
-    sync(path, false)?;
-    let id = session_id_of(path)?;
-    let (_, json) = crate::infra::store::transcript_meta_get("claude", &id)?;
+/// Metadata session tại đúng gốc `root` / tài khoản `account_id` (không bước, lanes, lệnh) và số bước.
+pub(super) fn meta_indexed_in_root(
+    root: &Path,
+    path: &Path,
+    account_id: Option<&str>,
+) -> Option<(ConversationSession, usize)> {
+    let (effective, db_key) = resolve_account_and_key(Some(root), path, false, account_id)?;
+    sync_with_key(Some(root), path, false, &db_key, effective.as_deref())?;
+    let (_, json) = crate::infra::store::transcript_meta_get("claude", &db_key)?;
     let meta: ClaudeMeta = serde_json::from_str(&json).ok()?;
     Some((meta.session, meta.steps_count))
 }
 
-/// Một trang bước (cùng quy ước với Antigravity: `limit` bước ngay trước `before`), đọc theo chỉ mục
-pub(super) fn steps_page(
+/// Metadata session (Main, không bước, lanes, lệnh) và số bước, lấy từ SQLite.
+pub(super) fn meta_indexed(path: &Path) -> Option<(ConversationSession, usize)> {
+    let (effective, db_key) = resolve_account_and_key(None, path, false, None)?;
+    sync_with_key(None, path, false, &db_key, effective.as_deref())?;
+    let (_, json) = crate::infra::store::transcript_meta_get("claude", &db_key)?;
+    let meta: ClaudeMeta = serde_json::from_str(&json).ok()?;
+    Some((meta.session, meta.steps_count))
+}
+
+/// Một trang bước tại đúng gốc `root` / tài khoản `account_id`, đọc theo chỉ mục SQLite.
+pub(super) fn steps_page_in_root(
+    root: &Path,
     path: &Path,
     before: Option<usize>,
     limit: usize,
+    account_id: Option<&str>,
 ) -> Option<crate::models::SessionStepsPageResponse> {
-    sync(path, false)?;
     let id = session_id_of(path)?;
-    let rows = crate::infra::store::claude_line_rows(&id, before.map(|b| b as i64), limit);
-    let mut page = read_steps(path, &id, &rows);
-    if let Some(state) = load_state(&id) {
+    let (effective, db_key) = resolve_account_and_key(Some(root), path, false, account_id)?;
+    sync_with_key(Some(root), path, false, &db_key, effective.as_deref())?;
+    let rows = crate::infra::store::claude_line_rows(&db_key, before.map(|b| b as i64), limit);
+    let mut page = read_steps_with_key(path, &id, &db_key, &rows);
+    if let Some(state) = load_state(&db_key) {
         attach_tool_results(&mut page, &state.tool_results);
         attach_tool_images(&mut page, &state.tool_images, &id);
     }
-    let (_, total_steps) = meta_indexed(path)?;
+    let (_, total_steps) = meta_indexed_in_root(root, path, effective.as_deref())?;
     let earliest = page.first().map(|s| s.step_index).unwrap_or(0);
     Some(crate::models::SessionStepsPageResponse {
         session_id: id,
@@ -1258,6 +1339,19 @@ pub(super) fn steps_page(
         earliest_step_index: earliest,
         total_steps,
     })
+}
+
+/// Một trang bước (Main, cùng quy ước với Antigravity: `limit` bước ngay trước `before`), đọc theo chỉ mục.
+#[allow(dead_code)]
+pub(super) fn steps_page(
+    path: &Path,
+    before: Option<usize>,
+    limit: usize,
+) -> Option<crate::models::SessionStepsPageResponse> {
+    let root = projects_root_of_session_path(path, false)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(projects_dir);
+    steps_page_in_root(&root, path, before, limit, None)
 }
 
 /// Parse trong bộ nhớ (không ghi DB): chỉ dùng cho kiểm thử
@@ -1639,5 +1733,281 @@ mod tool_result_tests {
         assert!(queued_user_text(&enqueue).is_none());
         assert!(queued_user_text(&dequeue).is_none());
         assert!(queued_user_text(&cancelled).is_none());
+    }
+}
+
+#[cfg(test)]
+mod multi_root_index_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn temp_home(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "muop-claude-multiroot-{tag}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_jsonl(path: &Path, lines: &[Value]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let body = lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(path, format!("{body}\n")).unwrap();
+    }
+
+    #[test]
+    fn two_roots_same_conversation_id_do_not_overwrite_index() {
+        if std::env::var_os("MUOP_CLAUDE_MULTIROOT_TEST").is_none() {
+            let home = temp_home("same-id");
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "claude::code::transcript_index::multi_root_index_tests::two_roots_same_conversation_id_do_not_overwrite_index",
+                ])
+                .env("HOME", &home)
+                .env("MUOP_CLAUDE_MULTIROOT_TEST", &home)
+                .status()
+                .unwrap();
+            let _ = fs::remove_dir_all(&home);
+            assert!(status.success());
+            return;
+        }
+
+        const SID: &str = "dup-claude-42";
+        const SB_ID: &str = "sb-111122223333";
+        const MISSING_ID: &str = "sb-999988887777";
+
+        let main_projects = projects_dir();
+        let sb_projects = projects_dir_for(Some(SB_ID)).expect("sandbox projects_dir");
+        let missing_projects = projects_dir_for(Some(MISSING_ID)).expect("missing projects_dir");
+
+        // Kiểm tra paths.rs: Main giữ nguyên, sandbox trỏ đúng HOME riêng, id xấu trả None
+        assert_eq!(
+            projects_dir_for(None).as_deref(),
+            Some(main_projects.as_path())
+        );
+        assert_eq!(
+            projects_dir_for(Some("")).as_deref(),
+            Some(main_projects.as_path())
+        );
+        assert_eq!(
+            projects_dir_for(Some("main")).as_deref(),
+            Some(main_projects.as_path())
+        );
+        assert!(projects_dir_for(Some("../escape")).is_none());
+        assert!(claude_home_for(Some("../escape")).is_none());
+        assert_ne!(sb_projects, main_projects);
+
+        for acc in [SB_ID, MISSING_ID] {
+            crate::infra::store::save_cli_sandbox_account(
+                &crate::infra::store::CliSandboxAccountRow {
+                    provider: "claude-cli".into(),
+                    id: acc.into(),
+                    label: acc.into(),
+                    created_at: "2026-12-28T00:00:00Z".into(),
+                    share_git: false,
+                    share_ssh: false,
+                },
+            )
+            .unwrap();
+        }
+
+        let main_file = main_projects.join("proj-a").join(format!("{SID}.jsonl"));
+        let sb_file = sb_projects.join("proj-a").join(format!("{SID}.jsonl"));
+
+        let main_lines = vec![
+            json!({"type":"user","cwd":"/work/shared","timestamp":"2026-12-28T10:00:00Z","message":{"role":"user","content":"Main prompt"}}),
+            json!({
+                "type":"assistant","cwd":"/work/shared","timestamp":"2026-12-28T10:00:02Z",
+                "message":{"id":"m-main-1","role":"assistant","model":"claude-sonnet-5-5","stop_reason":"tool_use",
+                    "content":[
+                        {"type":"text","text":"Main reply"},
+                        {"type":"tool_use","id":"tool-main-w","name":"Write","input":{"file_path":"/work/shared/main.rs","content":"fn main() {}\n"}},
+                        {"type":"tool_use","id":"tool-sub","name":"Agent","input":{"prompt":"Main sub prompt","description":"Main sub","subagent_type":"Explore"}}
+                    ],
+                    "usage":{"input_tokens":10,"output_tokens":5}}
+            }),
+            json!({
+                "type":"user","cwd":"/work/shared","timestamp":"2026-12-28T10:00:03Z",
+                "toolUseResult":{"agentId":"S1"},
+                "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool-sub","content":"done"}]}
+            }),
+            json!({
+                "type":"assistant","cwd":"/work/shared","timestamp":"2026-12-28T10:00:04Z",
+                "message":{"id":"m-main-2","role":"assistant","model":"claude-sonnet-5-5","stop_reason":"end_turn",
+                    "content":[{"type":"text","text":"Main done"}],
+                    "usage":{"input_tokens":4,"output_tokens":2}}
+            }),
+        ];
+        let mut sb_lines = vec![
+            json!({"type":"user","cwd":"/work/shared","timestamp":"2026-12-28T11:00:00Z","message":{"role":"user","content":"Sandbox prompt"}}),
+            json!({
+                "type":"assistant","cwd":"/work/shared","timestamp":"2026-12-28T11:00:01Z",
+                "message":{"id":"m-sb-1","role":"assistant","model":"claude-opus-5-5","stop_reason":"tool_use",
+                    "content":[
+                        {"type":"text","text":"Sandbox editing"},
+                        {"type":"tool_use","id":"tool-sb-w","name":"Write","input":{"file_path":"/work/shared/sandbox.rs","content":"fn sb() {}\n"}},
+                        {"type":"tool_use","id":"tool-sub","name":"Agent","input":{"prompt":"Sandbox sub prompt","description":"Sandbox sub","subagent_type":"Explore"}}
+                    ],
+                    "usage":{"input_tokens":20,"output_tokens":8}}
+            }),
+            json!({
+                "type":"user","cwd":"/work/shared","timestamp":"2026-12-28T11:00:02Z",
+                "toolUseResult":{"agentId":"S1"},
+                "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool-sub","content":"done"}]}
+            }),
+            json!({
+                "type":"assistant","cwd":"/work/shared","timestamp":"2026-12-28T11:00:03Z",
+                "message":{"id":"m-sb-2","role":"assistant","model":"claude-opus-5-5","stop_reason":"end_turn",
+                    "content":[{"type":"text","text":"Sandbox done"}],
+                    "usage":{"input_tokens":6,"output_tokens":3}}
+            }),
+        ];
+        write_jsonl(&main_file, &main_lines);
+        write_jsonl(&sb_file, &sb_lines);
+
+        // Subagent cùng agentId `S1` ở cả hai gốc: không được ghi đè chỉ mục nhau
+        let main_sub = subagent_dir(&main_file).join("agent-S1.jsonl");
+        let sb_sub = subagent_dir(&sb_file).join("agent-S1.jsonl");
+        write_jsonl(
+            &main_sub,
+            &[
+                json!({"type":"user","timestamp":"2026-12-28T10:00:02Z","message":{"role":"user","content":"Main sub prompt"}}),
+                json!({"type":"assistant","timestamp":"2026-12-28T10:00:03Z","message":{"id":"ms1","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Main sub result"}]}}),
+            ],
+        );
+        write_jsonl(
+            &sb_sub,
+            &[
+                json!({"type":"user","timestamp":"2026-12-28T11:00:01Z","message":{"role":"user","content":"Sandbox sub prompt"}}),
+                json!({"type":"assistant","timestamp":"2026-12-28T11:00:02Z","message":{"id":"ss1","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Sandbox sub result"}]}}),
+            ],
+        );
+
+        let active = HashMap::new();
+        let main_list = scan_sessions(&active);
+        assert_eq!(main_list.len(), 1);
+        assert_eq!(main_list[0].title, "Main prompt");
+
+        // Chỉ mục Main giữ nguyên khóa cũ `SID` và không chứa `account_id`
+        let main_state_raw =
+            crate::infra::store::transcript_state_get("claude", SID).expect("main state key");
+        assert!(!main_state_raw.contains("account_id"));
+
+        // Quét sandbox gắn cliAccountId và khóa riêng `<account>::<id>`
+        let sb_list = scan_sessions_in_root_with_account(&sb_projects, &active, Some(SB_ID));
+        assert_eq!(sb_list.len(), 1);
+        assert_eq!(sb_list[0].cli_account_id, SB_ID);
+        assert_eq!(sb_list[0].session.title, "Sandbox prompt");
+        assert_eq!(
+            sb_list[0].session.files_touched[0].path,
+            "/work/shared/sandbox.rs"
+        );
+        assert_eq!(sb_list[0].session.subagent_lanes.len(), 1);
+        assert_eq!(
+            sb_list[0].session.subagent_lanes[0].steps[1].content,
+            "Sandbox sub result"
+        );
+
+        let sb_key = format!("{SB_ID}::{SID}");
+        let sb_sub_key = format!("{SB_ID}::agent-S1");
+        assert!(crate::infra::store::transcript_state_get("claude", &sb_key).is_some());
+        assert!(crate::infra::store::transcript_state_get("claude", &sb_sub_key).is_some());
+        assert!(!crate::infra::store::claude_line_rows(&sb_key, None, 20).is_empty());
+
+        // Ghi nối thêm 1 bước vào sandbox: chỉ cập nhật sandbox, Main giữ nguyên
+        sb_lines.push(json!({
+            "type":"assistant","cwd":"/work/shared","timestamp":"2026-12-28T11:00:05Z",
+            "message":{"id":"m-sb-3","role":"assistant","model":"claude-opus-5-5","stop_reason":"end_turn",
+                "content":[{"type":"text","text":"Sandbox extra"}],
+                "usage":{"input_tokens":2,"output_tokens":1}}
+        }));
+        write_jsonl(&sb_file, &sb_lines);
+
+        let sb_detail = get_session_in_root_with_account(&sb_projects, Some(SB_ID), SID, &active)
+            .expect("sandbox detail");
+        assert_eq!(sb_detail.cli_account_id, SB_ID);
+        assert_eq!(
+            sb_detail.session.steps.last().unwrap().content,
+            "Sandbox extra"
+        );
+        assert_eq!(sb_detail.session.steps.len(), 4);
+
+        // Quét lại Main không ghi đè hoặc prune chỉ mục sandbox
+        let main_again = scan_sessions(&active);
+        assert_eq!(main_again[0].title, "Main prompt");
+        assert_eq!(main_again[0].steps.len(), 3);
+        assert_eq!(main_again[0].files_touched[0].path, "/work/shared/main.rs");
+        assert_eq!(
+            main_again[0].subagent_lanes[0].steps[1].content,
+            "Main sub result"
+        );
+        assert!(crate::infra::store::transcript_state_get("claude", &sb_key).is_some());
+
+        // Phân trang và gắn `cliAccountId` trên JSON trả ra
+        let main_page =
+            get_steps_page_in_root_with_account(&main_projects, None, SID, None, 10).unwrap();
+        let sb_page =
+            get_steps_page_in_root_with_account(&sb_projects, Some(SB_ID), SID, None, 10).unwrap();
+        assert_eq!(main_page.cli_account_id, "");
+        assert_eq!(sb_page.cli_account_id, SB_ID);
+        assert_eq!(main_page.page.steps[0].content, "Main prompt");
+        assert_eq!(sb_page.page.steps[0].content, "Sandbox prompt");
+        assert_eq!(sb_page.page.steps.last().unwrap().content, "Sandbox extra");
+        let main_json = serde_json::to_value(&main_page).unwrap();
+        let sb_json = serde_json::to_value(&sb_page).unwrap();
+        assert!(main_json.get("cliAccountId").is_none());
+        assert_eq!(sb_json["cliAccountId"], SB_ID);
+
+        // Chi tiết subagent theo từng gốc không lẫn nhau
+        let main_sub_detail =
+            claude_subagent_detail_in_root(&main_projects, None, SID, "tool-sub").unwrap();
+        let sb_sub_detail =
+            claude_subagent_detail_in_root(&sb_projects, Some(SB_ID), SID, "tool-sub").unwrap();
+        assert_eq!(main_sub_detail.prompt, "Main sub prompt");
+        assert_eq!(sb_sub_detail.prompt, "Sandbox sub prompt");
+        assert_eq!(main_sub_detail.steps[1].content, "Main sub result");
+        assert_eq!(sb_sub_detail.steps[1].content, "Sandbox sub result");
+
+        // Watcher dùng danh sách gốc từ `scanner::watch`
+        crate::scanner::watch::refresh_roots();
+        let mut all_fps = HashMap::new();
+        let watched = detect_changes_all_roots(&mut all_fps);
+        assert!(watched.added);
+        assert!(all_fps.contains_key(SID));
+        assert!(all_fps.contains_key(&sb_key));
+
+        // Gốc thiếu: trả rỗng/None, không lỗi
+        assert!(list_session_fingerprints_in_root(&missing_projects).is_empty());
+        assert!(scan_sessions_in_root(&missing_projects, &active, Some(MISSING_ID)).is_empty());
+        assert!(get_session_in_root(&missing_projects, SID, &active).is_none());
+        assert!(get_steps_page_in_root(&missing_projects, SID, None, 10).is_none());
+
+        // Liên kết sang gốc sandbox thiếu: KHÔNG rơi về Main
+        crate::infra::store::set_conversation_cli_account(SID, "claude-cli", MISSING_ID).unwrap();
+        assert!(resolve_root_of(SID).is_none());
+        assert!(get_steps_page_any_root(SID, None, 10).is_none());
+        assert!(claude_subagent_detail(SID, "tool-sub").is_none());
+
+        // Liên kết sang gốc sandbox có dữ liệu: resolve đúng gốc sandbox
+        crate::infra::store::set_conversation_cli_account(SID, "claude-cli", SB_ID).unwrap();
+        let (resolved, _) = resolve_root_of(SID).expect("resolved sandbox");
+        assert_eq!(resolved.account_id.as_deref(), Some(SB_ID));
+        assert_eq!(
+            get_steps_page_any_root(SID, None, 10).unwrap().steps[0].content,
+            "Sandbox prompt"
+        );
+        assert_eq!(
+            claude_subagent_detail(SID, "tool-sub").unwrap().prompt,
+            "Sandbox sub prompt"
+        );
     }
 }

@@ -170,12 +170,16 @@ class ProjectsRepositoryImpl implements ProjectsRepository {
   Future<List<CustomAgentSpec>?> fetchClaudeExtensions({
     required String address,
     String? projectPath,
+    String? accountId,
   }) async {
     final baseUrl = normalizeBaseUrl(address);
     try {
       final queryParams = <String, String>{};
       if (projectPath != null && projectPath.trim().isNotEmpty) {
         queryParams['path'] = projectPath.trim();
+      }
+      if (accountId != null && accountId.trim().isNotEmpty) {
+        queryParams['accountId'] = accountId.trim();
       }
       final uri = Uri.parse(
         '$baseUrl/api/claude/extensions',

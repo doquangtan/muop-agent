@@ -101,3 +101,28 @@ Cột "Điểm chạm" là nơi mã hiện đang giả định một HOME/tiến
 - Không ngắt agy/claude/codex bằng timeout/kill (chỉ nút Dừng). Không restart daemon (PM làm ở bước cuối).
 - Hai task cùng wave không sửa chung file; chỉ sửa trong `scopeFiles`. `cargo check` có thể báo lỗi do file của task khác đang sửa: chỉ xử lý lỗi thuộc phạm vi của mình, ghi rõ phần còn lại.
 - Kết thúc: `cargo fmt --check`, `cargo check`, test của module mình (`cargo test <module>` với `--test-threads=1` cho `delegation::`), `flutter analyze` sạch nếu sửa `lib/`. Báo "đã kiểm chứng" và "chưa kiểm chứng" rõ ràng.
+
+### 6.1. Điều chỉnh sau spike S1/S2 (ƯU TIÊN hơn mô tả cũ ở các mục trên và trong prompt task)
+
+Nguồn: `docs/test-reports/cli-sandbox/S1-claude.md`, `S2-codex.md`. Mọi worker liên quan phải đọc mục KHUYẾN NGHỊ của báo cáo tương ứng.
+
+**Binary và bind (N1, CL1, XC1):**
+- Binary `claude` và `codex` thường là symlink bị HOME riêng che đích (`~/.codex/packages/standalone/current/...`; `claude` nằm dưới `~/.nvm/...` hoặc `~/.local/share/claude/versions/<v>`). Phải `canonicalize` rồi `--ro-bind` **đích thật** và thư mục chứa nó; không chỉ dựa vào PATH của tiến trình server (`infra::tools::search_path()`).
+- Không dùng `app_data_dir()` làm `cwd` của truy vấn control trong sandbox (bị HOME riêng che): dùng thư mục rỗng trong profile.
+
+**Dọn tiến trình (D7, XC1, CL1):** `killpg(SIGTERM)` đơn lẻ để sót `inner bwrap` (PID 1 của namespace bỏ qua SIGTERM) và cháu `setsid`. Hai cách đã kiểm chứng sạch: `killpg(SIGKILL)` hoặc `--die-with-parent`. Quy tắc: tiến trình Codex app-server của tài khoản sandbox DÙNG `--die-with-parent` (app-server dùng chung của Main vốn cũng chết khi restart daemon, nên không mất tính năng) và `shutdown_account` leo thang SIGTERM → SIGKILL. Claude sống nhiều lượt: giữ hành vi hiện tại (sống qua restart, `KillMode=process`) nên KHÔNG `--die-with-parent`; dừng bằng nút Dừng/`killpg` như tiến trình Claude chính, kèm leo thang SIGKILL khi xóa tài khoản.
+
+**Claude (CL1, CL2, CL4):**
+- `claude auth status --json` thoát mã 1 khi chưa đăng nhập nhưng vẫn in JSON hợp lệ: luôn parse stdout bất kể exit code.
+- Kênh control `initialize/get_usage/get_context_usage` trả `success` ngay cả khi chưa đăng nhập (`tokenSource: none`, `rate_limits: null`): coi đó là "chưa đăng nhập", không phải lỗi.
+- `claude auth login` qua PTY in được URL (OSC 8 và text thuần) mà không cần `DISPLAY`/`xdg-open`/D-Bus; khớp `find_login_url`.
+- Gieo `~/.claude.json` của profile: `hasCompletedOnboarding=true`, `theme="dark"`, `autoUpdates=false`, `mcpServers.muop-agent` (kèm `env.PORT`). KHÔNG sao chép `.credentials.json`, `oauthAccount`, và KHÔNG sao chép `settings.json` mặc định (có thể kéo theo `sandbox.enabled=true` làm Claude tự dựng bwrap lồng và lỗi).
+- `chat/recovery.rs::conversation_from_argv` hiện loại phiên Claude sống (`--input-format stream-json`, không `-p`): phải nhận được phiên đó khi nằm sau `--` của bwrap.
+- Token Claude trên Linux: backend plaintext `~/.claude/.credentials.json` trong HOME riêng (chưa kiểm chứng sau đăng nhập thật).
+
+**Codex (XC1, XC2, XC3):**
+- Sandbox lồng của Codex (`workspace-write`, `read-only`, `use_legacy_landlock`) đều lỗi trong bwrap do AppArmor `unpriv_bwrap`. Chỉ `danger-full-access` (thread) và `externalSandbox` (turn) chạy được; bwrap ngoài vẫn chặn ghi ngoài project. Với tài khoản sandbox: `thread/start` dùng `sandbox: "danger-full-access"`, `turn/start` thử `sandboxPolicy: {type: "externalSandbox", networkAccess: "enabled"}`, GIỮ `approvalPolicy: "on-request"` + `approvalsReviewer: "user"` (chế độ hỏi vẫn hỏi; hành vi hỏi quyền thực tế chưa kiểm chứng, cần live sau khi người dùng đăng nhập).
+- Đăng nhập ChatGPT nghe cổng CỐ ĐỊNH `127.0.0.1:1455`: hai app-server đăng nhập cùng lúc sẽ cướp cổng và hủy ngầm phiên trước. `codex_auth` phải KHÓA TUẦN TỰ đăng nhập giữa Main và mọi tài khoản sandbox (một phiên đăng nhập tại một thời điểm, báo tiếng Việt "Đang có phiên đăng nhập khác" cho phiên sau). Chỉ dựa vào `account/read` để biết đã đăng nhập; `model/list` vẫn trả model khi chưa đăng nhập nên KHÔNG dùng để suy trạng thái.
+- `cli_auth_credentials_store` mặc định `file`: không cần D-Bus/keyring. Đặt `use_keyring=false`, lọc `OPENAI_*`/`CODEX_*` khỏi env, profile ngoài `/tmp`.
+- Gieo `<profile>/home/.codex/config.toml` với `[mcp_servers.muop-agent]` + `[mcp_servers.muop-agent.env] PORT=...`.
+- `codex sandbox` không có subcommand `linux` ở 0.179.0.

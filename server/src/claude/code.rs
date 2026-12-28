@@ -41,11 +41,15 @@ mod watch;
 
 use cache::*;
 pub use cli::*;
-pub use context::context_usage_raw;
+#[allow(unused_imports)]
+pub use context::{context_usage_raw, context_usage_raw_for};
 pub use extensions::*;
 use file_changes::*;
-pub use lanes::claude_subagent_detail;
 use lanes::*;
+#[allow(unused_imports)]
+pub use lanes::{
+    claude_subagent_detail, claude_subagent_detail_for, claude_subagent_detail_in_root,
+};
 pub use limits::*;
 pub use paths::*;
 pub(crate) use session_files::*;

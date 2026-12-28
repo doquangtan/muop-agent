@@ -97,15 +97,16 @@ pub fn shares_quota_with_coordinator(coordinator_model: &str, candidate_model: &
     if a != b {
         return false;
     }
+    // Mỗi tài khoản (chính hoặc sandbox) của agy, Claude và Codex có hạn mức riêng: khác tài khoản thì
+    // không dùng chung quota với điều phối viên.
+    let (coordinator_model, coordinator_account) =
+        crate::chat::provider::split_account(coordinator_model);
+    let (candidate_model, candidate_account) =
+        crate::chat::provider::split_account(candidate_model);
+    if coordinator_account != candidate_account {
+        return false;
+    }
     if a == "agy:" {
-        // Mỗi tài khoản agy (chính hoặc sandbox) có hạn mức riêng: khác tài khoản thì không dùng chung
-        let (coordinator_model, coordinator_account) =
-            crate::chat::provider::split_account(coordinator_model);
-        let (candidate_model, candidate_account) =
-            crate::chat::provider::split_account(candidate_model);
-        if coordinator_account != candidate_account {
-            return false;
-        }
         let fa = agy_family_keywords(&coordinator_model.to_lowercase());
         let fb = agy_family_keywords(&candidate_model.to_lowercase());
         if !fa.is_empty() && !fb.is_empty() {
@@ -184,13 +185,13 @@ pub fn five_hour_remaining_in(
 
 fn report_of(model: &str) -> Option<QuotaReport> {
     let m = model.trim();
+    // Model của tài khoản sandbox đọc quota của chính tài khoản đó
+    let account = crate::chat::provider::split_account(m).1;
     if m.starts_with("claude-cli:") {
-        Some(crate::scanner::claude_quota_report())
+        Some(crate::scanner::claude_quota_report_for(account))
     } else if m.starts_with("codex:") {
-        Some(crate::scanner::codex_quota_cached())
+        Some(crate::scanner::codex_quota_cached_for(account))
     } else if m.starts_with("agy:") {
-        // Model của tài khoản sandbox đọc quota của chính tài khoản đó
-        let account = crate::chat::provider::split_account(m).1;
         Some(crate::scanner::agy_quota_report_for_account(account, false))
     } else {
         None
@@ -293,9 +294,13 @@ pub struct ProviderReports {
     pub codex: Option<QuotaReport>,
     /// Quota riêng của từng tài khoản agy sandbox có model trong bảng Priority hoặc đang điều phối.
     pub agy_sandbox: Vec<SandboxQuota>,
+    /// Quota riêng của từng tài khoản Claude sandbox (cùng điều kiện liên quan như agy).
+    pub claude_sandbox: Vec<SandboxQuota>,
+    /// Quota riêng của từng tài khoản Codex sandbox (cùng điều kiện liên quan như agy).
+    pub codex_sandbox: Vec<SandboxQuota>,
 }
 
-/// Quota agy của một tài khoản sandbox, kèm nhãn hiển thị (ví dụ `Dev`).
+/// Quota của một tài khoản sandbox (agy, Claude hoặc Codex), kèm nhãn hiển thị (ví dụ `Dev`).
 #[derive(Debug, Clone)]
 pub struct SandboxQuota {
     pub account_id: String,
@@ -363,51 +368,100 @@ fn agy_entries(
     }
 }
 
+/// Dòng quota phẳng (mọi nhóm gộp một) của Claude hoặc Codex. `account` là `None` với tài khoản chính;
+/// tài khoản sandbox có id `<id_base>@<tài khoản>` và `probe` mang hậu tố `@<tài khoản>`.
+fn cli_entry(
+    out: &mut Vec<ProviderEntry>,
+    id_base: &str,
+    probe_base: &str,
+    report: Option<&QuotaReport>,
+    account: Option<&str>,
+    label: &str,
+    has_rules: bool,
+) {
+    if !report.is_some_and(|r| !r.groups.is_empty()) && !has_rules {
+        return;
+    }
+    let (id, probe) = match account {
+        Some(a) => (format!("{id_base}@{a}"), format!("{probe_base}@{a}")),
+        None => (id_base.to_string(), probe_base.to_string()),
+    };
+    out.push(ProviderEntry {
+        id,
+        label: label.to_string(),
+        probe,
+        buckets: report
+            .map(|r| r.groups.iter().flat_map(|g| g.buckets.clone()).collect())
+            .unwrap_or_default(),
+    });
+}
+
 fn entries_of(reports: &ProviderReports, settings: &DelegationSettings) -> Vec<ProviderEntry> {
-    let has_model = |prefix: &str| settings.models.iter().any(|r| r.model.starts_with(prefix));
-    let flat = |r: &QuotaReport| -> Vec<crate::models::ModelQuotaBucket> {
-        r.groups.iter().flat_map(|g| g.buckets.clone()).collect()
+    use crate::chat::provider::{account_of, split_account, Provider};
+    // Có model của provider này trong bảng Priority: `account` là `None` = tài khoản chính,
+    // `Some(id)` = đúng tài khoản sandbox đó.
+    let has_rules = |prefix: &str, provider: Provider, account: Option<&str>| {
+        settings.models.iter().any(|r| match account {
+            None => r.model.starts_with(prefix) && split_account(&r.model).1.is_none(),
+            Some(id) => account_of(&r.model) == Some((provider, id.to_string())),
+        })
     };
     let mut out = Vec::new();
-    let claude = reports.claude.as_ref();
-    if claude.is_some_and(|r| !r.groups.is_empty()) || has_model("claude-cli:") {
-        out.push(ProviderEntry {
-            id: "claude-cli".into(),
-            label: "Claude Code".into(),
-            probe: "claude-cli:probe".into(),
-            buckets: claude.map(flat).unwrap_or_default(),
-        });
+    cli_entry(
+        &mut out,
+        "claude-cli",
+        "claude-cli:probe",
+        reports.claude.as_ref(),
+        None,
+        "Claude Code",
+        has_rules("claude-cli:", Provider::ClaudeCli, None),
+    );
+    for sb in &reports.claude_sandbox {
+        cli_entry(
+            &mut out,
+            "claude-cli",
+            "claude-cli:probe",
+            Some(&sb.report),
+            Some(&sb.account_id),
+            &format!("Claude · {}", sb.label),
+            has_rules("claude-cli:", Provider::ClaudeCli, Some(&sb.account_id)),
+        );
     }
-    let main_has_rules = settings.models.iter().any(|r| {
-        r.model.starts_with("agy:") && crate::chat::provider::split_account(&r.model).1.is_none()
-    });
     agy_entries(
         &mut out,
         reports.agy.as_ref(),
         None,
         "Antigravity",
-        main_has_rules,
+        has_rules("agy:", Provider::Agy, None),
     );
     for sb in &reports.agy_sandbox {
-        let has_rules = settings.models.iter().any(|r| {
-            crate::chat::provider::split_account(&r.model).1 == Some(sb.account_id.as_str())
-        });
         agy_entries(
             &mut out,
             Some(&sb.report),
             Some(&sb.account_id),
             &format!("Agy · {}", sb.label),
-            has_rules,
+            has_rules("agy:", Provider::Agy, Some(&sb.account_id)),
         );
     }
-    let codex = reports.codex.as_ref();
-    if codex.is_some_and(|r| !r.groups.is_empty()) || has_model("codex:") {
-        out.push(ProviderEntry {
-            id: "codex".into(),
-            label: "Codex".into(),
-            probe: "codex:probe".into(),
-            buckets: codex.map(flat).unwrap_or_default(),
-        });
+    cli_entry(
+        &mut out,
+        "codex",
+        "codex:probe",
+        reports.codex.as_ref(),
+        None,
+        "Codex",
+        has_rules("codex:", Provider::Codex, None),
+    );
+    for sb in &reports.codex_sandbox {
+        cli_entry(
+            &mut out,
+            "codex",
+            "codex:probe",
+            Some(&sb.report),
+            Some(&sb.account_id),
+            &format!("Codex · {}", sb.label),
+            has_rules("codex:", Provider::Codex, Some(&sb.account_id)),
+        );
     }
     out
 }
@@ -485,19 +539,27 @@ fn model_remaining_pct(
     now: DateTime<Utc>,
 ) -> Option<u8> {
     let m = model.trim();
+    let find = |list: &'_ [SandboxQuota], account: &str| {
+        list.iter()
+            .find(|sb| sb.account_id == account)
+            .map(|sb| sb.report.clone())
+    };
+    let account = crate::chat::provider::split_account(m).1;
     let rep = if m.starts_with("claude-cli:") {
-        reports.claude.as_ref()
+        match account {
+            Some(a) => find(&reports.claude_sandbox, a),
+            None => reports.claude.clone(),
+        }
     } else if m.starts_with("agy:") {
-        match crate::chat::provider::split_account(m).1 {
-            Some(account) => reports
-                .agy_sandbox
-                .iter()
-                .find(|sb| sb.account_id == account)
-                .map(|sb| &sb.report),
-            None => reports.agy.as_ref(),
+        match account {
+            Some(a) => find(&reports.agy_sandbox, a),
+            None => reports.agy.clone(),
         }
     } else if m.starts_with("codex:") {
-        reports.codex.as_ref()
+        match account {
+            Some(a) => find(&reports.codex_sandbox, a),
+            None => reports.codex.clone(),
+        }
     } else {
         None
     };
@@ -648,13 +710,15 @@ pub fn build_report(
     })
 }
 
-/// Quota của các tài khoản agy sandbox liên quan: có model trong bảng Priority, là điều phối viên hoặc
-/// đang chạy task. Chỉ đọc quota đã lưu.
+/// Quota của các tài khoản sandbox của `provider` liên quan: có model trong bảng Priority, là điều phối
+/// viên hoặc đang chạy task. Chỉ đọc quota đã lưu.
 fn sandbox_quotas(
+    provider: crate::chat::provider::Provider,
     settings: &DelegationSettings,
     coordinator_model: &str,
     running_models: &[String],
 ) -> Vec<SandboxQuota> {
+    use crate::chat::provider::{account_of, Provider};
     let mut ids: Vec<String> = Vec::new();
     for model in settings
         .models
@@ -663,23 +727,44 @@ fn sandbox_quotas(
         .chain(std::iter::once(coordinator_model))
         .chain(running_models.iter().map(String::as_str))
     {
-        if let Some(account) = crate::chat::provider::split_account(model).1 {
-            if !ids.iter().any(|id| id == account) {
-                ids.push(account.to_string());
+        if let Some((p, account)) = account_of(model) {
+            if p == provider && !ids.contains(&account) {
+                ids.push(account);
             }
         }
     }
-    let rows = crate::infra::store::list_agy_sandbox_accounts().unwrap_or_default();
+    let rows: Vec<(String, String)> = match provider {
+        Provider::Agy => crate::infra::store::list_agy_sandbox_accounts()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|row| (row.id, row.label))
+            .collect(),
+        Provider::ClaudeCli => crate::infra::store::list_cli_sandbox_accounts("claude-cli")
+            .unwrap_or_default()
+            .into_iter()
+            .map(|row| (row.id, row.label))
+            .collect(),
+        Provider::Codex => crate::infra::store::list_cli_sandbox_accounts("codex")
+            .unwrap_or_default()
+            .into_iter()
+            .map(|row| (row.id, row.label))
+            .collect(),
+    };
     ids.into_iter()
         .map(|id| {
             let label = rows
                 .iter()
-                .find(|row| row.id == id)
-                .map(|row| row.label.clone())
+                .find(|(row_id, _)| *row_id == id)
+                .map(|(_, label)| label.clone())
                 .filter(|label| !label.trim().is_empty())
                 .unwrap_or_else(|| id.clone());
+            let report = match provider {
+                Provider::Agy => crate::scanner::agy_quota_report_for_account(Some(&id), false),
+                Provider::ClaudeCli => crate::scanner::claude_quota_report_for(Some(&id)),
+                Provider::Codex => crate::scanner::codex_quota_cached_for(Some(&id)),
+            };
             SandboxQuota {
-                report: crate::scanner::agy_quota_report_for_account(Some(&id), false),
+                report,
                 account_id: id,
                 label,
             }
@@ -689,6 +774,7 @@ fn sandbox_quotas(
 
 /// Phản hồi `delegate_quota` cho cây của `conversation_id` (đọc quota đã lưu, không gọi CLI).
 pub fn report_for(conversation_id: &str) -> serde_json::Value {
+    use crate::chat::provider::Provider;
     let settings = super::get_settings();
     let root = crate::infra::store::delegated_task_by_child(conversation_id)
         .map(|t| t.root_conversation_id)
@@ -703,7 +789,24 @@ pub fn report_for(conversation_id: &str) -> serde_json::Value {
         claude: Some(crate::scanner::claude_quota_report()),
         agy: Some(crate::scanner::agy_quota_report(false)),
         codex: Some(crate::scanner::codex_quota_cached()),
-        agy_sandbox: sandbox_quotas(&settings, &coordinator_model, &running_task_models),
+        agy_sandbox: sandbox_quotas(
+            Provider::Agy,
+            &settings,
+            &coordinator_model,
+            &running_task_models,
+        ),
+        claude_sandbox: sandbox_quotas(
+            Provider::ClaudeCli,
+            &settings,
+            &coordinator_model,
+            &running_task_models,
+        ),
+        codex_sandbox: sandbox_quotas(
+            Provider::Codex,
+            &settings,
+            &coordinator_model,
+            &running_task_models,
+        ),
     };
     let inputs = ReportInputs {
         coordinator_model,
@@ -886,6 +989,161 @@ mod tests {
     }
 
     #[test]
+    fn claude_and_codex_accounts_never_share_quota() {
+        for (main, sandbox, other) in [
+            (
+                "claude-cli:claude-opus-5-5-high",
+                "claude-cli:claude-opus-5-5-high@sb-dev",
+                "claude-cli:claude-haiku-5-5-low@sb-dev",
+            ),
+            (
+                "codex:gpt-6-sol-high",
+                "codex:gpt-6-sol-high@sb-dev",
+                "codex:gpt-6-luna-low@sb-dev",
+            ),
+        ] {
+            // Khác tài khoản (chính ↔ sandbox, sandbox ↔ sandbox khác): hạn mức độc lập
+            assert!(!shares_quota_with_coordinator(main, sandbox));
+            assert!(!shares_quota_with_coordinator(sandbox, main));
+            assert!(!shares_quota_with_coordinator(
+                sandbox,
+                &sandbox.replace("sb-dev", "sb-other")
+            ));
+            // Cùng tài khoản: dùng chung, kể cả tài khoản chính
+            assert!(shares_quota_with_coordinator(sandbox, other));
+            assert!(shares_quota_with_coordinator(main, main));
+            // Khác provider thì vẫn không dùng chung
+            assert!(!shares_quota_with_coordinator(
+                sandbox,
+                "agy:gemini-4-neon-high@sb-dev"
+            ));
+            // Ngưỡng chỉ chặn model cùng tài khoản với điều phối viên
+            let low = CeilingState {
+                ceiling_pct: 20,
+                remaining_pct: Some(1),
+            };
+            assert!(evaluate(sandbox, &low, other).is_some());
+            assert!(evaluate(sandbox, &low, main).is_none());
+            assert!(evaluate(main, &low, sandbox).is_none());
+        }
+    }
+
+    #[test]
+    fn five_hour_window_ignores_account_suffix_for_claude_and_codex() {
+        let claude = vec![group(
+            "Claude Code",
+            vec![bucket("five_hour", "5h", 61.0, "")],
+        )];
+        assert_eq!(
+            five_hour_remaining_in(
+                &claude,
+                "claude-cli:claude-opus-5-5-high@sb-dev",
+                Utc::now()
+            ),
+            Some(61)
+        );
+        let codex = vec![group("Codex", vec![bucket("five_hour", "5h", 47.0, "")])];
+        assert_eq!(
+            five_hour_remaining_in(&codex, "codex:gpt-6-sol-high@sb-dev", Utc::now()),
+            Some(47)
+        );
+    }
+
+    #[test]
+    fn report_lists_claude_and_codex_sandbox_accounts_with_their_own_quota() {
+        let mut settings = report_settings(20);
+        settings
+            .models
+            .push(rule("claude-cli:claude-haiku-5-5-low@sb-cl"));
+        settings.models.push(rule("codex:gpt-6-sol-high@sb-cx"));
+        let mut reports = report_reports(80.0);
+        reports.claude_sandbox = vec![SandboxQuota {
+            account_id: "sb-cl".into(),
+            label: "Claude phụ".into(),
+            report: report(
+                "claude",
+                vec![group(
+                    "Claude Code",
+                    vec![bucket("five_hour", "5h", 33.0, "")],
+                )],
+            ),
+        }];
+        reports.codex_sandbox = vec![SandboxQuota {
+            account_id: "sb-cx".into(),
+            label: "Codex phụ".into(),
+            report: report(
+                "codex",
+                vec![group("Codex", vec![bucket("five_hour", "5h", 12.0, "")])],
+            ),
+        }];
+        // Điều phối viên ở tài khoản chính (Claude, còn 80%)
+        let inputs = report_inputs(&[
+            CLAUDE_WORKER,
+            "claude-cli:claude-haiku-5-5-low@sb-cl",
+            "codex:gpt-6-sol-high@sb-cx",
+        ]);
+        let v = build_report(&settings, &reports, &inputs, Utc::now());
+
+        let claude_sb = provider(&v, "claude-cli@sb-cl");
+        assert_eq!(claude_sb["label"], "Claude · Claude phụ");
+        assert_eq!(claude_sb["remainingPct"], 33);
+        assert_eq!(claude_sb["sharedWithCoordinator"], false);
+        assert_eq!(claude_sb["blockedByCeiling"], false);
+        let codex_sb = provider(&v, "codex@sb-cx");
+        assert_eq!(codex_sb["label"], "Codex · Codex phụ");
+        assert_eq!(codex_sb["remainingPct"], 12);
+        assert_eq!(codex_sb["sharedWithCoordinator"], false);
+        // Dòng của tài khoản chính không bị lẫn số của sandbox
+        let main = provider(&v, "claude-cli");
+        assert_eq!(main["remainingPct"], 80);
+        assert_eq!(main["sharedWithCoordinator"], true);
+        assert_eq!(main["runningTasks"], 1);
+        // Mỗi model đọc quota của đúng tài khoản
+        let remaining = |model: &str| {
+            v["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["model"] == model)
+                .unwrap()["remainingPct"]
+                .clone()
+        };
+        assert_eq!(remaining(CLAUDE_WORKER), 80);
+        assert_eq!(remaining("claude-cli:claude-haiku-5-5-low@sb-cl"), 33);
+        assert_eq!(remaining("codex:gpt-6-sol-high@sb-cx"), 12);
+    }
+
+    #[test]
+    fn sandbox_coordinator_blocks_only_its_own_account_row() {
+        let mut settings = report_settings(20);
+        settings
+            .models
+            .push(rule("claude-cli:claude-haiku-5-5-low@sb-cl"));
+        let mut reports = report_reports(80.0);
+        reports.claude_sandbox = vec![SandboxQuota {
+            account_id: "sb-cl".into(),
+            label: "Claude phụ".into(),
+            report: report(
+                "claude",
+                vec![group(
+                    "Claude Code",
+                    vec![bucket("five_hour", "5h", 5.0, "")],
+                )],
+            ),
+        }];
+        let mut inputs = report_inputs(&["claude-cli:claude-haiku-5-5-low@sb-cl"]);
+        inputs.coordinator_model = "claude-cli:claude-opus-5-5-high@sb-cl".into();
+        let v = build_report(&settings, &reports, &inputs, Utc::now());
+        let sb = provider(&v, "claude-cli@sb-cl");
+        assert_eq!(sb["sharedWithCoordinator"], true);
+        assert_eq!(sb["blockedByCeiling"], true);
+        // Tài khoản chính còn 80% và không chung quota với điều phối viên sandbox
+        let main = provider(&v, "claude-cli");
+        assert_eq!(main["sharedWithCoordinator"], false);
+        assert_eq!(main["blockedByCeiling"], false);
+    }
+
+    #[test]
     fn five_hour_window_remaining_is_read_per_provider() {
         let now = Utc::now();
         let claude = vec![group(
@@ -1047,6 +1305,8 @@ Chọn model của CLI khác."
             )),
             codex: None,
             agy_sandbox: Vec::new(),
+            claude_sandbox: Vec::new(),
+            codex_sandbox: Vec::new(),
         }
     }
 

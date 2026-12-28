@@ -34,61 +34,18 @@ extension _CanvasExtDialogs on _ChatCanvasViewState {
   }
 
   void _showActionsDialog(BuildContext context, _ChatTurnGroup turn) {
-    showDialog<void>(
-      context: context,
-      builder: (dialogContext) {
-        final colorScheme = Theme.of(dialogContext).colorScheme;
-        final textTheme = Theme.of(dialogContext).textTheme;
-        return Dialog(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 720, maxHeight: 620),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(18, 12, 8, 4),
-                  child: Row(
-                    children: [
-                      Icon(
-                        Icons.build_circle_outlined,
-                        size: 18,
-                        color: colorScheme.primary,
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          'Actions của phản hồi',
-                          style: textTheme.titleSmall?.copyWith(
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ),
-                      IconButton(
-                        icon: const Icon(Icons.close_rounded),
-                        onPressed: () => Navigator.of(dialogContext).pop(),
-                      ),
-                    ],
-                  ),
-                ),
-                const Divider(height: 1),
-                Flexible(
-                  child: SingleChildScrollView(
-                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-                    child: _TurnActionsSection(
-                      actions: turn.actions,
-                      baseUrl: widget.serverBaseUrl,
-                      initiallyExpanded: true,
-                      onTapAction: (action) => _showStepDetailModal(context, action),
-                      onDownloadFile: widget.onDownloadFile,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        );
-      },
+    unawaited(
+      showTurnActionsView(
+        context,
+        actions: turn.actions,
+        baseUrl: widget.serverBaseUrl,
+        modelLabel: resolveTurnModelLabel(turn.agentSteps),
+        inputTokens: turn.totalInputTokens,
+        outputTokens: turn.totalOutputTokens,
+        cacheTokens: turn.totalCacheTokens,
+        onTapAction: (action) => _showStepDetailModal(context, action),
+        onDownloadFile: widget.onDownloadFile,
+      ),
     );
   }
 
@@ -157,6 +114,7 @@ extension _CanvasExtDialogs on _ChatCanvasViewState {
         context,
         action,
         onInspectFileChange: widget.onInspectFileChange,
+        onDownloadFile: widget.onDownloadFile,
       ),
     );
   }

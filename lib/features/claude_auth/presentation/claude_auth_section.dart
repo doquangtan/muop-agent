@@ -1,13 +1,13 @@
 import 'dart:async';
 
-import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
+import 'package:muop_agent/features/accounts_common/domain/cli_sandbox_entities.dart';
+import 'package:muop_agent/features/accounts_common/presentation/cli_sandbox_section.dart';
 import 'package:muop_agent/features/accounts_common/presentation/account_widgets.dart';
 import 'package:muop_agent/features/claude_auth/domain/claude_auth_entities.dart';
 import 'package:muop_agent/features/claude_auth/domain/claude_auth_repository.dart';
@@ -21,11 +21,13 @@ class ClaudeAuthSection extends StatefulWidget {
     super.key,
     required this.serverAddress,
     this.repository,
+    this.sandboxRepository,
     this.quotaRepository,
     this.showQuota = false,
   });
 
   final String serverAddress;
+  final CliSandboxRepository? sandboxRepository;
   final ClaudeAuthRepository? repository;
   final QuotaRepository? quotaRepository;
 
@@ -66,7 +68,12 @@ class ClaudeAuthSectionState extends State<ClaudeAuthSection> {
   }
 
   /// Tải lại trạng thái (nút làm mới của màn Tài khoản)
-  Future<void> reload() => _reload();
+  Future<void> reload() async {
+    _sandboxKey.currentState?.reload();
+    await _reload();
+  }
+
+  final _sandboxKey = GlobalKey<CliSandboxSectionState>();
 
   /// Làm mới quota nếu tài khoản Claude đang đăng nhập (gọi khi server phát `quotas:update`)
   void refreshQuotaIfLoggedIn() {
@@ -172,7 +179,9 @@ class ClaudeAuthSectionState extends State<ClaudeAuthSection> {
     if (wasLoggedIn && !nowLoggedIn) {
       _quotaReqSeq++;
       setState(() => _quota = null);
-    } else if (widget.showQuota && nowLoggedIn && (!wasLoggedIn || _quota == null)) {
+    } else if (widget.showQuota &&
+        nowLoggedIn &&
+        (!wasLoggedIn || _quota == null)) {
       unawaited(_refreshQuota());
     }
     if (!wasLoggedIn && nowLoggedIn) {
@@ -250,20 +259,30 @@ class ClaudeAuthSectionState extends State<ClaudeAuthSection> {
     _onUpdate(res, fallbackError: 'Không đăng xuất được');
   }
 
-  Future<void> _openLink(String url) async {
-    final uri = Uri.tryParse(url);
-    final opened =
-        uri != null &&
-        await launchUrl(uri, mode: LaunchMode.externalApplication);
-    if (!mounted || opened) return;
-    setState(
-      () => _actionError =
-          'Không mở được trình duyệt. Hãy sao chép link rồi mở thủ công.',
+  @override
+  Widget build(BuildContext context) {
+    final repo = _repo;
+    if (widget.sandboxRepository == null ||
+        repo is! ClaudeSandboxAuthRepository) {
+      return _mainAccount(context);
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _mainAccount(context),
+        CliSandboxSection(
+          key: _sandboxKey,
+          provider: CliSandboxProvider.claude,
+          serverAddress: widget.serverAddress,
+          repository: widget.sandboxRepository,
+          claudeAuth: repo,
+          quotaRepository: _quotaRepo,
+        ),
+      ],
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
+  Widget _mainAccount(BuildContext context) {
     final textTheme = Theme.of(context).textTheme;
 
     if (_loading) {
@@ -300,11 +319,11 @@ class ClaudeAuthSectionState extends State<ClaudeAuthSection> {
         if (_state!.loggedIn)
           AccountLogoutButton(busy: _busy, onLogout: _confirmLogout)
         else if (_state!.awaitingCode)
-          _CodeSection(
+          AccountLoginPanel(
+            id: 'claude',
             url: _state!.loginUrl,
             codeController: _codeController,
             busy: _busy,
-            onOpen: () => _openLink(_state!.loginUrl),
             onSubmit: _submitCode,
             onCancel: _cancelLogin,
           )
@@ -335,115 +354,6 @@ class _LoggedOutSection extends StatelessWidget {
             : const Icon(Icons.login_rounded),
         label: const Text('Đăng nhập Claude CLI'),
       ),
-    );
-  }
-}
-
-class _CodeSection extends StatelessWidget {
-  const _CodeSection({
-    required this.url,
-    required this.codeController,
-    required this.busy,
-    required this.onOpen,
-    required this.onSubmit,
-    required this.onCancel,
-  });
-
-  final String url;
-  final TextEditingController codeController;
-  final bool busy;
-  final VoidCallback onOpen;
-  final VoidCallback onSubmit;
-  final VoidCallback onCancel;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = context.scheme;
-    final textTheme = Theme.of(context).textTheme;
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Text(
-          '1. Mở link và đăng nhập tài khoản Anthropic (Claude) của bạn.\n'
-          '2. Sau khi xác thực, sao chép mã hiển thị (hoặc cả URL trang callback) và dán bên dưới.\n'
-          '3. Mã hết hạn sau ít phút, vui lòng gửi sớm.',
-          style: textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
-        ),
-        const SizedBox(height: 10),
-        Material(
-          color: scheme.surfaceContainerLow,
-          borderRadius: BorderRadius.circular(12),
-          child: Padding(
-            padding: const EdgeInsets.all(12),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                SelectableText(
-                  url,
-                  maxLines: 3,
-                  style: textTheme.bodySmall?.copyWith(fontFamily: 'monospace'),
-                ),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 8,
-                  children: [
-                    FilledButton.tonalIcon(
-                      onPressed: busy ? null : onOpen,
-                      icon: const Icon(Icons.open_in_new_rounded, size: 18),
-                      label: const Text('Mở link'),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: busy
-                          ? null
-                          : () {
-                              Clipboard.setData(ClipboardData(text: url));
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                const SnackBar(
-                                  content: Text('Đã sao chép link'),
-                                ),
-                              );
-                            },
-                      icon: const Icon(Icons.copy_rounded, size: 18),
-                      label: const Text('Sao chép'),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ),
-        const SizedBox(height: 12),
-        TextField(
-          controller: codeController,
-          enabled: !busy,
-          minLines: 1,
-          maxLines: 3,
-          style: textTheme.bodySmall?.copyWith(fontFamily: 'monospace'),
-          decoration: const InputDecoration(
-            labelText: 'Mã xác thực hoặc URL trang callback',
-            isDense: true,
-          ),
-          onSubmitted: busy ? null : (_) => onSubmit(),
-        ),
-        const SizedBox(height: 10),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.end,
-          children: [
-            TextButton(
-              onPressed: busy ? null : onCancel,
-              child: const Text('Hủy đăng nhập'),
-            ),
-            const SizedBox(width: 8),
-            FilledButton(
-              onPressed: busy ? null : onSubmit,
-              child: busy
-                  ? const ThrottledSpinner(size: 16, strokeWidth: 2)
-                  : const Text('Gửi mã'),
-            ),
-          ],
-        ),
-      ],
     );
   }
 }

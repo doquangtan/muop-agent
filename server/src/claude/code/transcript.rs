@@ -30,9 +30,27 @@ pub(super) fn parse_session_file(path: &Path, is_subagent: bool) -> Option<Conve
 
 /// Session và các sub-agent mà file này gọi (tool `Agent`/`Task`), dựng từ chỉ mục SQLite.
 /// Dùng để dựng cây sub-agent: agent con có thể spawn agent cháu.
+#[allow(dead_code)]
 pub(super) fn parse_session_parts(
     path: &Path,
     is_subagent: bool,
 ) -> Option<(ConversationSession, Vec<SpawnedAgent>)> {
-    session_indexed(path, is_subagent, !is_subagent, TAIL_STEPS)
+    parse_session_parts_in_root(None, path, is_subagent, None)
+}
+
+/// Như [`parse_session_parts`] nhưng khóa chỉ mục SQLite theo đúng gốc `root` và `account_id`.
+pub(super) fn parse_session_parts_in_root(
+    root: Option<&Path>,
+    path: &Path,
+    is_subagent: bool,
+    account_id: Option<&str>,
+) -> Option<(ConversationSession, Vec<SpawnedAgent>)> {
+    session_indexed_in_root(
+        root,
+        path,
+        is_subagent,
+        !is_subagent,
+        TAIL_STEPS,
+        account_id,
+    )
 }

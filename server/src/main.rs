@@ -8,6 +8,7 @@ mod bot_quota;
 mod chat;
 mod claude;
 mod claude_auth;
+mod cli_sandbox;
 mod codex;
 mod codex_auth;
 mod context_usage;
@@ -370,7 +371,13 @@ async fn serve() {
         tokio::spawn(web::serve(web::web_port(), web::web_root()));
     }
 
-    // Đăng ký MCP muop-agent vào Claude CLI (user scope) nếu chưa có hoặc đang trỏ tới binary cũ
+    // Nạp danh sách gốc CLI sandbox (Claude/Codex) cho watcher từ DB; không chờ kết quả
+    tokio::task::spawn_blocking(|| {
+        let _ = scanner::watch::refresh_roots();
+    });
+
+    // Đăng ký MCP muop-agent vào Claude CLI (user scope) nếu chưa có hoặc đang trỏ tới binary cũ.
+    // Khi cô lập, `startup_steps` đã loại bước này nên không ghi gì vào HOME thật.
     if steps.contains(&Step::McpRegistration) {
         let mcp_note = tokio::task::spawn_blocking(|| {
             format!(
@@ -383,6 +390,21 @@ async fn serve() {
         tokio::spawn(async move {
             if let Ok(note) = mcp_note.await {
                 tracing::info!("{note}");
+            }
+        });
+        // Tài khoản sandbox Claude: lỗi (nếu có) chỉ ghi log, không chặn khởi động
+        let sandbox_note = tokio::task::spawn_blocking(mcp::install::register_claude_sandboxes);
+        tokio::spawn(async move {
+            match sandbox_note.await {
+                Ok(note) => tracing::info!("{note}"),
+                Err(error) => tracing::warn!("Đăng ký MCP cho sandbox Claude lỗi: {error}"),
+            }
+        });
+        let sandbox_note = tokio::task::spawn_blocking(mcp::install::register_codex_sandboxes);
+        tokio::spawn(async move {
+            match sandbox_note.await {
+                Ok(note) => tracing::info!("{note}"),
+                Err(error) => tracing::warn!("Đăng ký MCP cho sandbox Codex lỗi: {error}"),
             }
         });
     }

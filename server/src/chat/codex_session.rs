@@ -2,20 +2,28 @@
 //!
 //! - Mỗi cuộc hội thoại là một thread Codex (id thread = id conversation). Lượt đầu `thread/start`,
 //!   các lượt sau `thread/resume` rồi `turn/start`.
-//! - Sự kiện của lượt (notification và server-request) đi qua `CodexClient::subscribe`, được ánh xạ sang cùng
-//!   luồng stream mà Claude/agy dùng, nên `finish_turn` không đổi.
-//! - Quyền: toàn quyền → `approvalPolicy: never`, sandbox `danger-full-access`, yêu cầu duyệt được chấp nhận ngay.
-//!   Chế độ hỏi → `on-request` + `workspace-write`; yêu cầu duyệt hiện trên stream (`permissionRequest`) và chờ
-//!   người dùng qua `answer_permission` (endpoint hiện có).
+//! - Mỗi tài khoản có app-server riêng qua `codex::client_for(account)` (`None` = Main). Khi lượt bắt
+//!   đầu, client của tài khoản được gắn vào `ACTIVE[thread_id]` để `turn/steer`, `turn/interrupt`,
+//!   trả lời quyền (`respond`), câu hỏi (`requestUserInput`) và hủy yêu cầu chờ luôn đi đúng client
+//!   của tài khoản đó; thiếu tài khoản hoặc không có lượt đang chạy thì báo lỗi, không rơi về Main.
+//! - Sự kiện của lượt (notification và server-request) đi qua `client.subscribe()` của riêng tài khoản
+//!   đó, được ánh xạ sang cùng luồng stream mà Claude/agy dùng, nên `finish_turn` không đổi.
+//! - Quyền dùng chung theo provider (`D6`), chính sách `approvalPolicy`/`sandbox` lấy từ
+//!   `codex::sandbox_policy_for(account, mode)`: Main giữ `workspace-write` / `danger-full-access`,
+//!   sandbox dùng `danger-full-access` + `externalSandbox` (tránh bwrap lồng) và giữ `on-request` +
+//!   `approvalsReviewer: "user"` ở chế độ hỏi.
 //! - Câu hỏi (`item/tool/requestUserInput`): bật `awaitingAnswer`; tin nhắn kế tiếp của người dùng là đáp án.
-//! - Dừng lượt: `turn/interrupt` (tiến trình app-server dùng chung được giữ lại). Chèn tin: `turn/steer`.
+//! - Dừng lượt: `turn/interrupt` trên đúng client của lượt (không đụng lượt của tài khoản khác). Chèn tin: `turn/steer`.
 //! - Lượt không có pid theo lượt nên không vào `running_turns`: không được nhận lại sau khi server khởi động lại.
 
 use super::*;
+use crate::cli_sandbox::CliKind;
 use crate::codex::{self, CodexClient, CodexEvent};
 use crate::infra::store::StoredConversationContext;
 use crate::models::PermissionRequest;
 use attachments::PreparedImage;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Mutex as StdMutex;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
@@ -112,10 +120,144 @@ enum Waiting {
     },
 }
 
+type RpcFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
+
+/// Giao diện tối thiểu tới một `codex app-server` theo tài khoản (tách ra để test song song bằng CLI giả).
+trait RpcClient: Send + Sync {
+    #[allow(dead_code)]
+    fn account(&self) -> Option<&str>;
+    fn subscribe(&self) -> broadcast::Receiver<CodexEvent>;
+    fn request<'a>(&'a self, method: &'a str, params: Value, timeout: Duration) -> RpcFuture<'a>;
+    fn respond(&self, request_id: &Value, result: &Value) -> Result<(), String>;
+}
+
+impl RpcClient for CodexClient {
+    fn account(&self) -> Option<&str> {
+        CodexClient::account(self)
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<CodexEvent> {
+        CodexClient::subscribe(self)
+    }
+
+    fn request<'a>(&'a self, method: &'a str, params: Value, timeout: Duration) -> RpcFuture<'a> {
+        Box::pin(CodexClient::request(self, method, params, timeout))
+    }
+
+    fn respond(&self, request_id: &Value, result: &Value) -> Result<(), String> {
+        CodexClient::respond(self, request_id, result)
+    }
+}
+
+/// Tay cầm clone nhẹ tới `codex app-server` của đúng một tài khoản.
+#[derive(Clone)]
+struct ClientHandle(Arc<dyn RpcClient>);
+
+impl ClientHandle {
+    fn from_codex(client: CodexClient) -> Self {
+        Self(Arc::new(client))
+    }
+
+    #[allow(dead_code)]
+    fn account(&self) -> Option<&str> {
+        self.0.account()
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<CodexEvent> {
+        self.0.subscribe()
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        self.0.request(method, params, timeout).await
+    }
+
+    fn respond(&self, request_id: &Value, result: &Value) -> Result<(), String> {
+        self.0.respond(request_id, result)
+    }
+}
+
+fn validate_account_with(
+    account: Option<&str>,
+    exists_fn: impl FnOnce(&str) -> Result<bool, String>,
+) -> Result<Option<String>, String> {
+    let Some(id) = codex::normalize_account(account) else {
+        return Ok(None);
+    };
+    crate::cli_sandbox::validate_id(&id)?;
+    if exists_fn(&id)? {
+        Ok(Some(id))
+    } else {
+        Err(format!("Không tìm thấy tài khoản Codex sandbox '{id}'"))
+    }
+}
+
+fn validate_account(account: Option<&str>) -> Result<Option<String>, String> {
+    validate_account_with(account, |id| {
+        crate::infra::store::get_cli_sandbox_account(CliKind::Codex.provider_key(), id)
+            .map(|row| row.is_some())
+            .map_err(|e| format!("Không kiểm tra được tài khoản Codex sandbox '{id}': {e}"))
+    })
+}
+
+fn resolve_turn_account_with(
+    linked: Option<&str>,
+    requested: Option<&str>,
+    is_resume: bool,
+    exists_fn: impl FnOnce(&str) -> Result<bool, String>,
+) -> Result<Option<String>, String> {
+    let wanted = validate_account_with(requested, exists_fn)?;
+    if is_resume {
+        let linked_norm = codex::normalize_account(linked);
+        if linked_norm != wanted {
+            return match (linked_norm, wanted) {
+                (Some(sb), None) => Err(format!(
+                    "Cuộc hội thoại thuộc tài khoản Codex sandbox '{sb}' nên không thể chạy bằng tài khoản chính"
+                )),
+                _ => Err("Không thể đổi tài khoản Codex cho cuộc hội thoại đã bắt đầu".to_string()),
+            };
+        }
+    }
+    Ok(wanted)
+}
+
+fn linked_codex_account(cid: &str) -> Option<String> {
+    crate::infra::store::get_conversation_cli_account(cid)
+        .filter(|row| row.provider == CliKind::Codex.provider_key())
+        .map(|row| row.account_id)
+}
+
+fn resolve_turn_account(
+    resume: Option<&str>,
+    pre_created: bool,
+    requested: Option<&str>,
+) -> Result<Option<String>, String> {
+    let is_resume = !pre_created && resume.is_some();
+    let linked = if is_resume {
+        resume.and_then(linked_codex_account)
+    } else {
+        None
+    };
+    resolve_turn_account_with(linked.as_deref(), requested, is_resume, |id| {
+        crate::infra::store::get_cli_sandbox_account(CliKind::Codex.provider_key(), id)
+            .map(|row| row.is_some())
+            .map_err(|e| format!("Không kiểm tra được tài khoản Codex sandbox '{id}': {e}"))
+    })
+}
+
 /// Một lượt Codex đang chạy, theo id thread (= id conversation)
 struct ActiveTurn {
     /// Id lượt do Codex cấp; có sau khi `turn/start` trả về
     turn_id: Option<String>,
+    /// Tài khoản gắn với lượt này (`None` = Main, `Some(id)` = sandbox)
+    #[allow(dead_code)]
+    account: Option<String>,
+    /// Client app-server đúng của tài khoản này; mọi thao tác giữa lượt đều tra từ đây
+    client: ClientHandle,
     /// Yêu cầu đang chờ, theo thứ tự đến: `(request_id hiển thị, yêu cầu)`
     waiting: Vec<(String, Waiting)>,
 }
@@ -135,6 +277,12 @@ fn with_active<R>(cid: &str, f: impl FnOnce(&mut ActiveTurn) -> R) -> Option<R> 
     lock_active().get_mut(cid).map(f)
 }
 
+/// Tài khoản đang gắn với lượt Codex đang chạy (`None` = không có lượt; `Some(None)` = Main).
+#[allow(dead_code)]
+pub(crate) fn active_account(cid: &str) -> Option<Option<String>> {
+    lock_active().get(cid).map(|t| t.account.clone())
+}
+
 /// Khóa ghép yêu cầu hiển thị trên stream (không trùng với yêu cầu của Claude và agy)
 fn request_key(id: &Value) -> String {
     let raw = id
@@ -144,25 +292,10 @@ fn request_key(id: &Value) -> String {
     format!("codex-{raw}")
 }
 
-/// Tham số chính sách duyệt và sandbox theo chế độ quyền
-fn policy_params(full: bool) -> Value {
-    if full {
-        json!({ "approvalPolicy": "never", "sandbox": "danger-full-access" })
-    } else {
-        json!({ "approvalPolicy": "on-request", "sandbox": "workspace-write" })
-    }
-}
-
-/// Chính sách gửi kèm mỗi lượt (`turn/start`), như extension: lượt không kế thừa policy của thread cũ
+/// Tham số chính sách duyệt và sandbox theo chế độ quyền của Main (giữ để kiểm thử tương thích).
+#[cfg(test)]
 fn turn_policy_params(full: bool) -> Value {
-    if full {
-        json!({ "approvalPolicy": "never", "sandboxPolicy": { "type": "dangerFullAccess" } })
-    } else {
-        json!({
-            "approvalPolicy": "on-request",
-            "sandboxPolicy": { "type": "workspaceWrite", "networkAccess": false },
-        })
-    }
+    codex::sandbox_policy_for(None, codex::CodexPermissionMode::from_full_access(full)).turn_params
 }
 
 /// Nội dung lượt: chữ kèm đường dẫn ảnh (`localImage`) đã lưu trên máy
@@ -176,7 +309,7 @@ fn user_input(text: &str, images: &[PreparedImage]) -> Value {
 
 /// Mở thread (lượt đầu) hoặc tiếp tục thread (các lượt sau). Trả về id thread.
 async fn open_thread(
-    client: &CodexClient,
+    client: &ClientHandle,
     resume: Option<&str>,
     cwd: &str,
     model: Option<&str>,
@@ -234,18 +367,35 @@ fn new_turn_state(tracked_id: String) -> TurnState {
 }
 
 /// Mở hoặc tiếp tục một lượt Codex. `resume` là id thread của cuộc hội thoại (`None` = cuộc mới).
-/// Tạo thread Codex mới trước lượt (PM Mode cần id thật trong ngữ cảnh). Trả về id thread.
+/// Tạo thread Codex mới trước lượt trên tài khoản chính (PM Mode cần id thật trong ngữ cảnh).
 pub(crate) async fn create_thread(cwd: &str, model: &str) -> Result<String, String> {
-    let client = codex::shared();
+    create_thread_for_account(cwd, model, None).await
+}
+
+/// Tạo thread Codex mới trên đúng tài khoản (`None` = Main, `Some(id)` = sandbox đã tồn tại).
+/// Không rơi về Main nếu tài khoản sandbox không hợp lệ hoặc không tồn tại.
+#[allow(dead_code)]
+pub(crate) async fn create_thread_for_account(
+    cwd: &str,
+    model: &str,
+    account: Option<String>,
+) -> Result<String, String> {
+    let account = validate_account(account.as_deref())?;
     let (base_model, _) = super::provider::split_codex_effort(model);
     let model = (!base_model.is_empty()).then_some(base_model);
     let full = codex_permission_read()
         .await
         .unwrap_or_else(|_| codex_full_access());
-    open_thread(&client, None, cwd, model.as_deref(), &policy_params(full)).await
+    let policy = codex::sandbox_policy_for(
+        account.as_deref(),
+        codex::CodexPermissionMode::from_full_access(full),
+    );
+    let client = ClientHandle::from_codex(codex::client_for(account.as_deref()));
+    open_thread(&client, None, cwd, model.as_deref(), &policy.thread_params).await
 }
 
-/// Trả về id conversation (= id thread). Lỗi thì không có lượt nào chạy và không có gì được ghi.
+/// Trả về id conversation (= id thread) trên tài khoản chính (Main).
+/// Lỗi thì không có lượt nào chạy và không có gì được ghi.
 pub(crate) async fn start_turn(
     ctx: TurnCtx,
     resume: Option<String>,
@@ -254,15 +404,69 @@ pub(crate) async fn start_turn(
     images: Vec<PreparedImage>,
     client_message_id: Option<String>,
 ) -> Result<String, String> {
-    let client = codex::shared();
-    let (base_model, effort) = super::provider::split_codex_effort(&ctx.model);
-    let model = (!base_model.is_empty()).then_some(base_model);
-    // Đọc quyền hiện tại từ cấu hình dùng chung; lỗi thì dùng giá trị đã biết
+    start_turn_for_account(
+        ctx,
+        resume,
+        pre_created,
+        text,
+        images,
+        client_message_id,
+        None,
+    )
+    .await
+}
+
+/// Trả về id conversation (= id thread) trên đúng tài khoản (`None` = Main, `Some(id)` = sandbox).
+/// Kiểm tra tài khoản trước khi gọi app-server; không rơi về Main khi thiếu hoặc lệch tài khoản.
+#[allow(dead_code)]
+pub(crate) async fn start_turn_for_account(
+    ctx: TurnCtx,
+    resume: Option<String>,
+    pre_created: bool,
+    text: String,
+    images: Vec<PreparedImage>,
+    client_message_id: Option<String>,
+    account: Option<String>,
+) -> Result<String, String> {
+    let account = resolve_turn_account(resume.as_deref(), pre_created, account.as_deref())?;
+    // Đọc quyền hiện tại từ cấu hình dùng chung (D6); lỗi thì dùng giá trị đã biết
     let full = codex_permission_read().await.unwrap_or_else(|e| {
         eprintln!("[CODEX] không đọc được chế độ quyền: {e}");
         codex_full_access()
     });
-    let policy = policy_params(full);
+    let client = ClientHandle::from_codex(codex::client_for(account.as_deref()));
+    start_turn_with_client(
+        ctx,
+        client,
+        account,
+        full,
+        resume,
+        pre_created,
+        text,
+        images,
+        client_message_id,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_turn_with_client(
+    ctx: TurnCtx,
+    client: ClientHandle,
+    account: Option<String>,
+    full: bool,
+    resume: Option<String>,
+    pre_created: bool,
+    text: String,
+    images: Vec<PreparedImage>,
+    client_message_id: Option<String>,
+) -> Result<String, String> {
+    let (base_model, effort) = super::provider::split_codex_effort(&ctx.model);
+    let model = (!base_model.is_empty()).then_some(base_model);
+    let policy = codex::sandbox_policy_for(
+        account.as_deref(),
+        codex::CodexPermissionMode::from_full_access(full),
+    );
     // Thread đã tạo trước lượt (PM Mode) chưa có rollout nên không `thread/resume`: dùng luôn id đó
     let thread_id = match (pre_created, resume.as_deref()) {
         (true, Some(tid)) => tid.to_string(),
@@ -272,7 +476,7 @@ pub(crate) async fn start_turn(
                 resume.as_deref(),
                 &ctx.cwd,
                 model.as_deref(),
-                &policy,
+                &policy.thread_params,
             )
             .await?
         }
@@ -288,20 +492,22 @@ pub(crate) async fn start_turn(
             thread_id.clone(),
             ActiveTurn {
                 turn_id: None,
+                account,
+                client: client.clone(),
                 waiting: Vec::new(),
             },
         );
     }
 
-    // Đăng ký nhận sự kiện trước `turn/start`: sự kiện đến sớm vẫn nằm trong bộ đệm của người nhận
+    // Đăng ký nhận sự kiện chỉ từ app-server của tài khoản này trước `turn/start`
     let events = client.subscribe();
     let mut turn_params = json!({
         "threadId": thread_id,
         "input": user_input(&text, &images),
     });
     if let Value::Object(map) = &mut turn_params {
-        if let Value::Object(policy) = turn_policy_params(full) {
-            map.extend(policy);
+        if let Value::Object(policy_map) = policy.turn_params {
+            map.extend(policy_map);
         }
     }
     if let Some(m) = model.as_deref() {
@@ -404,7 +610,7 @@ struct View {
 async fn run_turn(
     ctx: TurnCtx,
     mut st: TurnState,
-    client: CodexClient,
+    client: ClientHandle,
     mut events: broadcast::Receiver<CodexEvent>,
     turn_id: String,
 ) {
@@ -439,7 +645,7 @@ async fn run_turn(
 }
 
 /// Đối chiếu trạng thái lượt với app-server. Trả kết quả khi lượt đã kết thúc hoặc tiến trình đã chết.
-async fn reconcile(client: &CodexClient, thread_id: &str, turn_id: &str) -> Option<Outcome> {
+async fn reconcile(client: &ClientHandle, thread_id: &str, turn_id: &str) -> Option<Outcome> {
     // Lượt đang chạy là lượt mới nhất của thread (mặc định sắp giảm dần): chỉ cần một bản ghi
     let params = json!({ "threadId": thread_id, "limit": 1 });
     match client
@@ -468,7 +674,7 @@ fn handle_event(
     ctx: &TurnCtx,
     st: &mut TurnState,
     view: &mut View,
-    client: &CodexClient,
+    client: &ClientHandle,
     turn_id: &str,
     event: CodexEvent,
 ) -> Option<Outcome> {
@@ -593,7 +799,7 @@ fn on_server_request(
     ctx: &TurnCtx,
     st: &mut TurnState,
     view: &mut View,
-    client: &CodexClient,
+    client: &ClientHandle,
     id: Value,
     method: &str,
     params: &Value,
@@ -664,7 +870,7 @@ fn on_server_request(
 #[allow(clippy::too_many_arguments)]
 fn request_approval(
     ctx: &TurnCtx,
-    client: &CodexClient,
+    client: &ClientHandle,
     cid: &str,
     id: Value,
     kind: ApprovalKind,
@@ -699,7 +905,7 @@ fn request_user_input(
     ctx: &TurnCtx,
     st: &mut TurnState,
     view: &View,
-    client: &CodexClient,
+    client: &ClientHandle,
     cid: &str,
     id: Value,
     params: &Value,
@@ -772,7 +978,7 @@ fn approval_result(kind: ApprovalKind, allow: bool, requested: &Value) -> Value 
     }
 }
 
-fn respond_to(client: &CodexClient, cid: &str, id: &Value, result: &Value) {
+fn respond_to(client: &ClientHandle, cid: &str, id: &Value, result: &Value) {
     if let Err(e) = client.respond(id, result) {
         eprintln!("[CODEX] conv='{cid}' không trả lời được yêu cầu: {e}");
     }
@@ -846,12 +1052,12 @@ pub(crate) fn answer_approval(
     request_id: &str,
     allow: bool,
 ) -> Option<Result<(), String>> {
-    let taken = with_active(cid, |t| {
+    let (client, taken) = with_active(cid, |t| {
         let idx = t
             .waiting
             .iter()
             .position(|(rid, w)| rid == request_id && matches!(w, Waiting::Approval { .. }))?;
-        Some(t.waiting.remove(idx).1)
+        Some((t.client.clone(), t.waiting.remove(idx).1))
     })
     .flatten()?;
     let Waiting::Approval {
@@ -865,7 +1071,7 @@ pub(crate) fn answer_approval(
     };
     let result = approval_result(kind, allow, &requested);
     surface(state, cid);
-    Some(codex::shared().respond(&rpc_id, &result))
+    Some(client.respond(&rpc_id, &result))
 }
 
 /// Điểm vào của endpoint duyệt quyền: Codex trước, còn lại chuyển cho Claude.
@@ -889,10 +1095,10 @@ pub(crate) fn try_answer(state: &AppState, cid: &str, text: &str) -> bool {
             .waiting
             .iter()
             .position(|(_, w)| matches!(w, Waiting::UserInput { .. }))?;
-        Some(t.waiting.remove(idx).1)
+        Some((t.client.clone(), t.waiting.remove(idx).1))
     })
     .flatten();
-    let Some(Waiting::UserInput { rpc_id, questions }) = taken else {
+    let Some((client, Waiting::UserInput { rpc_id, questions })) = taken else {
         return false;
     };
     let texts: Vec<String> = questions.iter().map(|(_, q)| q.clone()).collect();
@@ -902,7 +1108,7 @@ pub(crate) fn try_answer(state: &AppState, cid: &str, text: &str) -> bool {
         .zip(answers.iter())
         .map(|((qid, _), (_, answer))| (qid.clone(), json!({ "answers": [answer] })))
         .collect();
-    match codex::shared().respond(&rpc_id, &json!({ "answers": map })) {
+    match client.respond(&rpc_id, &json!({ "answers": map })) {
         Ok(()) => {
             surface(state, cid);
             true
@@ -921,25 +1127,28 @@ pub(crate) fn cancel_user_input(state: &AppState, cid: &str, reason: &str) -> bo
             .waiting
             .iter()
             .position(|(_, w)| matches!(w, Waiting::UserInput { .. }))?;
-        Some(t.waiting.remove(idx).1)
+        Some((t.client.clone(), t.waiting.remove(idx).1))
     })
     .flatten();
-    let Some(Waiting::UserInput { rpc_id, .. }) = taken else {
+    let Some((client, Waiting::UserInput { rpc_id, .. })) = taken else {
         return false;
     };
     eprintln!("[CODEX] conv='{cid}' bỏ câu hỏi: {reason}");
-    respond_to(&codex::shared(), cid, &rpc_id, &json!({ "answers": {} }));
+    respond_to(&client, cid, &rpc_id, &json!({ "answers": {} }));
     surface(state, cid);
     true
 }
 
 /// Từ chối mọi yêu cầu còn chờ (lượt bị dừng hoặc kết thúc) để tiến trình không treo
 fn deny_waiting(state: &AppState, cid: &str) {
-    let pending = with_active(cid, |t| std::mem::take(&mut t.waiting)).unwrap_or_default();
+    let Some((client, pending)) =
+        with_active(cid, |t| (t.client.clone(), std::mem::take(&mut t.waiting)))
+    else {
+        return;
+    };
     if pending.is_empty() {
         return;
     }
-    let client = codex::shared();
     for (_, w) in pending {
         match w {
             Waiting::Approval {
@@ -961,16 +1170,15 @@ fn deny_waiting(state: &AppState, cid: &str) {
     surface(state, cid);
 }
 
-/// Dừng lượt Codex đang chạy bằng `turn/interrupt`; tiến trình app-server dùng chung được giữ lại.
+/// Dừng lượt Codex đang chạy bằng `turn/interrupt` trên đúng client của lượt; không đụng lượt khác.
 /// `false` nếu conversation không có lượt Codex đang chạy (hoặc lượt chưa có id).
 pub(crate) fn interrupt(state: &AppState, cid: &str) -> bool {
-    let Some((thread_id, Some(turn_id))) =
-        with_active(cid, |t| (cid.to_string(), t.turn_id.clone()))
-    else {
+    let Some((client, thread_id, Some(turn_id))) = with_active(cid, |t| {
+        (t.client.clone(), cid.to_string(), t.turn_id.clone())
+    }) else {
         return false;
     };
     deny_waiting(state, cid);
-    let client = codex::shared();
     tokio::spawn(async move {
         let params = json!({ "threadId": thread_id, "turnId": turn_id });
         if let Err(e) = client
@@ -983,17 +1191,20 @@ pub(crate) fn interrupt(state: &AppState, cid: &str) -> bool {
     true
 }
 
-/// Chèn tin nhắn vào lượt Codex đang chạy (`turn/steer`). Lỗi thì người gọi xếp hàng follow-up.
+/// Chèn tin nhắn vào lượt Codex đang chạy (`turn/steer`) trên đúng client của lượt.
+/// Lỗi thì người gọi xếp hàng follow-up.
 pub(crate) async fn steer(cid: &str, text: &str, images: &[PreparedImage]) -> Result<(), String> {
-    let (thread_id, turn_id) = with_active(cid, |t| (cid.to_string(), t.turn_id.clone()))
-        .ok_or_else(|| "Không có lượt Codex đang chạy".to_string())?;
+    let (client, thread_id, turn_id) = with_active(cid, |t| {
+        (t.client.clone(), cid.to_string(), t.turn_id.clone())
+    })
+    .ok_or_else(|| "Không có lượt Codex đang chạy".to_string())?;
     let turn_id = turn_id.ok_or_else(|| "Lượt Codex chưa sẵn sàng nhận tin".to_string())?;
     let params = json!({
         "threadId": thread_id,
         "expectedTurnId": turn_id,
         "input": user_input(text, images),
     });
-    codex::shared()
+    client
         .request("turn/steer", params, codex::REQUEST_TIMEOUT)
         .await
         .map(|_| ())
@@ -1264,5 +1475,683 @@ mod tests {
         push_committed(&mut st, "   ");
         push_committed(&mut st, "Hai.\n");
         assert_eq!(st.committed, "Một.\n\nHai.");
+    }
+
+    /// CLI giả chạy bằng python3 qua stdio JSONL (giống `codex app-server`), ghi lại mọi request và
+    /// response mà server nhận được để kiểm chứng định tuyến theo tài khoản.
+    struct FakeCli {
+        account: Option<String>,
+        events: broadcast::Sender<CodexEvent>,
+        stdin: StdMutex<std::process::ChildStdin>,
+        pending: Arc<StdMutex<HashMap<u64, tokio::sync::oneshot::Sender<Result<Value, String>>>>>,
+        next_id: std::sync::atomic::AtomicU64,
+        child: StdMutex<std::process::Child>,
+    }
+
+    impl FakeCli {
+        fn spawn(account: Option<&str>) -> Option<Arc<Self>> {
+            const SCRIPT: &str = r#"
+import json, sys
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+def reply(i, result):
+    send({"id": i, "result": result})
+
+recorded_requests = []
+recorded_responses = []
+
+for line in sys.stdin:
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    if "method" not in msg:
+        recorded_responses.append(msg)
+        continue
+    m = msg.get("method")
+    i = msg.get("id")
+    p = msg.get("params") or {}
+    if m == "_emit":
+        send({"method": p["method"], "params": p["params"]})
+        reply(i, {"ok": True})
+    elif m == "_emit_req":
+        send({"id": p["id"], "method": p["method"], "params": p["params"]})
+        reply(i, {"ok": True})
+    elif m == "_recorded":
+        reply(i, {"requests": recorded_requests, "responses": recorded_responses})
+    else:
+        recorded_requests.append({"method": m, "params": p})
+        if m == "thread/start":
+            tid = p.get("cwd") or "thread-default"
+            reply(i, {"thread": {"id": tid}})
+        elif m == "thread/resume":
+            reply(i, {"thread": {"id": p["threadId"]}})
+        elif m == "turn/start":
+            reply(i, {"turn": {"id": "turn-" + p["threadId"]}})
+        elif m == "turn/steer":
+            reply(i, {"turnId": p["expectedTurnId"]})
+        elif m == "turn/interrupt":
+            reply(i, {"interrupted": True})
+        else:
+            reply(i, {"ok": True})
+"#;
+            let mut child = std::process::Command::new("python3")
+                .args(["-I", "-c", SCRIPT])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .ok()?;
+            let stdin = child.stdin.take()?;
+            let stdout = child.stdout.take()?;
+            let (events, _) = broadcast::channel(64);
+            let pending: Arc<
+                StdMutex<HashMap<u64, tokio::sync::oneshot::Sender<Result<Value, String>>>>,
+            > = Arc::new(StdMutex::new(HashMap::new()));
+            let ev_tx = events.clone();
+            let pend = pending.clone();
+            std::thread::spawn(move || {
+                use std::io::BufRead;
+                for line in std::io::BufReader::new(stdout)
+                    .lines()
+                    .map_while(Result::ok)
+                {
+                    let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    match (msg.get("id"), msg.get("method").and_then(Value::as_str)) {
+                        (Some(id), Some(method)) => {
+                            let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                            let _ = ev_tx.send(CodexEvent::ServerRequest {
+                                id: id.clone(),
+                                method: method.to_string(),
+                                params,
+                            });
+                        }
+                        (None, Some(method)) => {
+                            let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                            let _ = ev_tx.send(CodexEvent::Notification {
+                                method: method.to_string(),
+                                params,
+                            });
+                        }
+                        (Some(id), None) => {
+                            if let Some(n) = id.as_u64() {
+                                if let Some(tx) =
+                                    pend.lock().unwrap_or_else(|e| e.into_inner()).remove(&n)
+                                {
+                                    let _ = tx.send(Ok(msg
+                                        .get("result")
+                                        .cloned()
+                                        .unwrap_or(Value::Null)));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            Some(Arc::new(Self {
+                account: account.map(str::to_string),
+                events,
+                stdin: StdMutex::new(stdin),
+                pending,
+                next_id: std::sync::atomic::AtomicU64::new(1),
+                child: StdMutex::new(child),
+            }))
+        }
+
+        fn send_line(&self, line: Value) -> Result<(), String> {
+            use std::io::Write;
+            let mut stdin = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+            writeln!(stdin, "{line}").map_err(|e| e.to_string())?;
+            stdin.flush().map_err(|e| e.to_string())
+        }
+
+        async fn emit(&self, method: &str, params: Value) {
+            self.request(
+                "_emit",
+                json!({ "method": method, "params": params }),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("emit notification");
+        }
+
+        async fn emit_server_request(&self, id: Value, method: &str, params: Value) {
+            self.request(
+                "_emit_req",
+                json!({ "id": id, "method": method, "params": params }),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("emit server request");
+        }
+
+        async fn recorded(&self) -> (Vec<Value>, Vec<Value>) {
+            let v = self
+                .request("_recorded", json!({}), Duration::from_secs(5))
+                .await
+                .expect("read recorded");
+            let reqs = v["requests"].as_array().cloned().unwrap_or_default();
+            let resps = v["responses"].as_array().cloned().unwrap_or_default();
+            (reqs, resps)
+        }
+
+        fn close(&self) {
+            let _ = self.child.lock().unwrap_or_else(|e| e.into_inner()).kill();
+            let _ = self.child.lock().unwrap_or_else(|e| e.into_inner()).wait();
+        }
+    }
+
+    impl RpcClient for FakeCli {
+        fn account(&self) -> Option<&str> {
+            self.account.as_deref()
+        }
+
+        fn subscribe(&self) -> broadcast::Receiver<CodexEvent> {
+            self.events.subscribe()
+        }
+
+        fn request<'a>(
+            &'a self,
+            method: &'a str,
+            params: Value,
+            timeout: Duration,
+        ) -> RpcFuture<'a> {
+            Box::pin(async move {
+                let id = self
+                    .next_id
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id, tx);
+                self.send_line(json!({ "id": id, "method": method, "params": params }))?;
+                tokio::time::timeout(timeout, rx)
+                    .await
+                    .map_err(|_| format!("codex app-server không trả lời {method}"))?
+                    .map_err(|_| format!("codex app-server đã thoát trước khi trả lời {method}"))?
+            })
+        }
+
+        fn respond(&self, request_id: &Value, result: &Value) -> Result<(), String> {
+            self.send_line(json!({ "id": request_id, "result": result }))
+        }
+    }
+
+    fn test_state() -> AppState {
+        let (_, io) = socketioxide::SocketIo::new_layer();
+        AppState::new(io)
+    }
+
+    fn test_ctx(state: &AppState, thread_cwd: &str) -> TurnCtx {
+        TurnCtx {
+            state: state.clone(),
+            pid: 0,
+            cwd: thread_cwd.to_string(),
+            prompt: "test".to_string(),
+            started_at: Utc::now().to_rfc3339(),
+            model: "gpt-test".to_string(),
+            request: ChatSendRequest {
+                prompt: String::new(),
+                project_path: String::new(),
+                conversation_id: String::new(),
+                agent_name: String::new(),
+                model: String::new(),
+                images: Vec::new(),
+                client_message_id: None,
+                pm_mode: false,
+                agy_account_id: None,
+            },
+            attempt: 0,
+            provider: Provider::Codex,
+            autonomous: false,
+            delegated_root: None,
+        }
+    }
+
+    fn stream_snapshot(state: &AppState, cid: &str) -> Option<ChatTurnStreamState> {
+        state.active_streams.lock().ok()?.get(cid).cloned()
+    }
+
+    async fn wait_for(desc: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if cond() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        panic!("hết thời gian chờ: {desc}");
+    }
+
+    #[test]
+    fn account_validation_rejects_missing_invalid_and_mismatched_without_main_fallback() {
+        assert_eq!(
+            validate_account_with(None, |_| panic!("Main không được tra DB")),
+            Ok(None)
+        );
+        assert_eq!(
+            validate_account_with(Some(""), |_| panic!("rỗng là Main")),
+            Ok(None)
+        );
+        assert_eq!(
+            validate_account_with(Some("MAIN"), |_| panic!("main là Main")),
+            Ok(None)
+        );
+
+        let err = validate_account_with(Some("sb-000000000000"), |_| Ok(false)).unwrap_err();
+        assert!(
+            err.contains("Không tìm thấy tài khoản Codex sandbox"),
+            "{err}"
+        );
+
+        assert!(validate_account_with(Some("../escape"), |_| Ok(true)).is_err());
+
+        let db_err =
+            validate_account_with(Some("sb-aaaaaaaaaaaa"), |_| Err("lỗi đọc DB".to_string()))
+                .unwrap_err();
+        assert!(db_err.contains("lỗi đọc DB"), "{db_err}");
+
+        // Lệch tài khoản khi resume: không rơi về Main và không đổi sang tài khoản khác
+        let linked_to_sb =
+            resolve_turn_account_with(Some("sb-aaaaaaaaaaaa"), None, true, |_| Ok(true))
+                .unwrap_err();
+        assert!(
+            linked_to_sb.contains("không thể chạy bằng tài khoản chính"),
+            "{linked_to_sb}"
+        );
+
+        let switched = resolve_turn_account_with(
+            Some("sb-aaaaaaaaaaaa"),
+            Some("sb-bbbbbbbbbbbb"),
+            true,
+            |_| Ok(true),
+        )
+        .unwrap_err();
+        assert!(switched.contains("Không thể đổi tài khoản"), "{switched}");
+
+        assert_eq!(
+            resolve_turn_account_with(
+                Some("sb-aaaaaaaaaaaa"),
+                Some("sb-aaaaaaaaaaaa"),
+                true,
+                |_| Ok(true),
+            ),
+            Ok(Some("sb-aaaaaaaaaaaa".to_string()))
+        );
+        assert_eq!(
+            resolve_turn_account_with(None, Some("sb-aaaaaaaaaaaa"), false, |_| Ok(true)),
+            Ok(Some("sb-aaaaaaaaaaaa".to_string()))
+        );
+        assert_eq!(
+            resolve_turn_account_with(None, Some("sb-aaaaaaaaaaaa"), true, |_| Ok(true))
+                .unwrap_err(),
+            "Không thể đổi tài khoản Codex cho cuộc hội thoại đã bắt đầu"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_account_and_unknown_conversation_return_vietnamese_errors() {
+        let state = test_state();
+        let err_create = create_thread_for_account("/tmp", "gpt-test", Some("../bad".to_string()))
+            .await
+            .unwrap_err();
+        assert!(!err_create.is_empty());
+
+        let err_start = start_turn_for_account(
+            test_ctx(&state, "/tmp"),
+            None,
+            false,
+            "hi".to_string(),
+            vec![],
+            None,
+            Some("../bad".to_string()),
+        )
+        .await
+        .unwrap_err();
+        assert!(!err_start.is_empty());
+
+        let missing_cid = "codex-missing-conv-xc3";
+        let steer_err = steer(missing_cid, "chen", &[]).await.unwrap_err();
+        assert!(
+            steer_err.contains("Không có lượt Codex đang chạy"),
+            "{steer_err}"
+        );
+        assert!(!interrupt(&state, missing_cid));
+        assert!(answer_approval(&state, missing_cid, "codex-1", true).is_none());
+        assert!(!try_answer(&state, missing_cid, "đáp án"));
+        assert!(!cancel_user_input(&state, missing_cid, "hủy"));
+    }
+
+    #[tokio::test]
+    async fn two_accounts_parallel_isolate_events_policy_and_interrupt() {
+        let (Some(main_cli), Some(sb_cli)) = (
+            FakeCli::spawn(None),
+            FakeCli::spawn(Some("sb-aaaaaaaaaaaa")),
+        ) else {
+            eprintln!("bỏ qua: không có python3");
+            return;
+        };
+        let state = test_state();
+        let main_tid = "xc3-parallel-main";
+        let sb_tid = "xc3-parallel-sb";
+
+        let got_main = start_turn_with_client(
+            test_ctx(&state, main_tid),
+            ClientHandle(main_cli.clone()),
+            None,
+            false,
+            None,
+            false,
+            "hello main".to_string(),
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+        let got_sb = start_turn_with_client(
+            test_ctx(&state, sb_tid),
+            ClientHandle(sb_cli.clone()),
+            Some("sb-aaaaaaaaaaaa".to_string()),
+            false,
+            None,
+            false,
+            "hello sb".to_string(),
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got_main, main_tid);
+        assert_eq!(got_sb, sb_tid);
+        assert_eq!(active_account(main_tid), Some(None));
+        assert_eq!(
+            active_account(sb_tid),
+            Some(Some("sb-aaaaaaaaaaaa".to_string()))
+        );
+
+        // Phát sự kiện giả chéo threadId từ sandbox sang Main: Main tuyệt đối không được nhận
+        sb_cli
+            .emit(
+                "item/agentMessage/delta",
+                json!({ "threadId": main_tid, "itemId": "leak", "delta": "LEAK-FROM-SB" }),
+            )
+            .await;
+        main_cli
+            .emit(
+                "item/agentMessage/delta",
+                json!({ "threadId": sb_tid, "itemId": "leak", "delta": "LEAK-FROM-MAIN" }),
+            )
+            .await;
+        main_cli
+            .emit(
+                "item/agentMessage/delta",
+                json!({ "threadId": main_tid, "itemId": "m1", "delta": "MAIN-OK" }),
+            )
+            .await;
+        sb_cli
+            .emit(
+                "item/agentMessage/delta",
+                json!({ "threadId": sb_tid, "itemId": "s1", "delta": "SB-OK" }),
+            )
+            .await;
+        sb_cli
+            .emit(
+                "turn/plan/updated",
+                json!({
+                    "threadId": sb_tid,
+                    "explanation": "SB plan",
+                    "plan": [{ "step": "Bước riêng sandbox", "status": "inProgress" }],
+                }),
+            )
+            .await;
+
+        wait_for("Main và Sandbox nhận đủ delta riêng", || {
+            let m = stream_snapshot(&state, main_tid)
+                .map(|s| s.streaming_text)
+                .unwrap_or_default();
+            let s = stream_snapshot(&state, sb_tid)
+                .map(|s| s.streaming_text)
+                .unwrap_or_default();
+            m.contains("MAIN-OK") && s.contains("SB-OK") && s.contains("Bước riêng sandbox")
+        })
+        .await;
+        let main_text = stream_snapshot(&state, main_tid).unwrap().streaming_text;
+        let sb_text = stream_snapshot(&state, sb_tid).unwrap().streaming_text;
+        assert!(!main_text.contains("LEAK-FROM-SB"), "{main_text}");
+        assert!(!main_text.contains("Bước riêng sandbox"), "{main_text}");
+        assert!(!sb_text.contains("LEAK-FROM-MAIN"), "{sb_text}");
+
+        // Steer chỉ đi tới sandbox
+        steer(sb_tid, "chen vao sb", &[]).await.unwrap();
+
+        // Yêu cầu duyệt quyền và câu hỏi chỉ đi qua đúng client sandbox
+        sb_cli
+            .emit_server_request(
+                json!("req-sb-1"),
+                "item/commandExecution/requestApproval",
+                json!({ "threadId": sb_tid, "command": "ls", "cwd": sb_tid }),
+            )
+            .await;
+        wait_for("approval hiện trên stream sandbox", || {
+            stream_snapshot(&state, sb_tid)
+                .and_then(|s| s.permission_request)
+                .is_some_and(|p| p.request_id == "codex-req-sb-1")
+        })
+        .await;
+        assert!(
+            stream_snapshot(&state, main_tid)
+                .and_then(|s| s.permission_request)
+                .is_none(),
+            "Main không được hiện approval của sandbox"
+        );
+        answer_approval(&state, sb_tid, "codex-req-sb-1", true)
+            .expect("phải trả lời approval sandbox")
+            .unwrap();
+
+        sb_cli
+            .emit_server_request(
+                json!("req-sb-q"),
+                "item/tool/requestUserInput",
+                json!({
+                    "threadId": sb_tid,
+                    "questions": [{ "id": "q1", "question": "Chọn gì?" }],
+                }),
+            )
+            .await;
+        wait_for("awaiting_answer bật trên stream sandbox", || {
+            stream_snapshot(&state, sb_tid).is_some_and(|s| s.awaiting_answer)
+        })
+        .await;
+        assert!(try_answer(&state, sb_tid, "Chọn A"));
+
+        // Interrupt sandbox KHÔNG được gửi turn/interrupt tới Main
+        assert!(interrupt(&state, sb_tid));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        sb_cli
+            .emit(
+                "turn/completed",
+                json!({ "threadId": sb_tid, "turn": { "id": format!("turn-{sb_tid}"), "status": "interrupted" } }),
+            )
+            .await;
+        wait_for("lượt sandbox kết thúc", || {
+            active_account(sb_tid).is_none()
+        })
+        .await;
+        assert_eq!(
+            active_account(main_tid),
+            Some(None),
+            "lượt Main vẫn phải đang chạy khi dừng sandbox"
+        );
+
+        // Main vẫn hoàn tất bình thường
+        main_cli
+            .emit(
+                "turn/completed",
+                json!({ "threadId": main_tid, "turn": { "id": format!("turn-{main_tid}"), "status": "completed" } }),
+            )
+            .await;
+        wait_for("lượt Main kết thúc", || {
+            active_account(main_tid).is_none()
+        })
+        .await;
+
+        let (main_reqs, main_resps) = main_cli.recorded().await;
+        let (sb_reqs, sb_resps) = sb_cli.recorded().await;
+
+        // Policy theo từng tài khoản (XC1)
+        let main_thread = main_reqs
+            .iter()
+            .find(|r| r["method"] == "thread/start")
+            .unwrap();
+        assert_eq!(main_thread["params"]["approvalPolicy"], "on-request");
+        assert_eq!(main_thread["params"]["sandbox"], "workspace-write");
+        let main_turn = main_reqs
+            .iter()
+            .find(|r| r["method"] == "turn/start")
+            .unwrap();
+        assert_eq!(
+            main_turn["params"]["sandboxPolicy"]["type"],
+            "workspaceWrite"
+        );
+
+        let sb_thread = sb_reqs
+            .iter()
+            .find(|r| r["method"] == "thread/start")
+            .unwrap();
+        assert_eq!(sb_thread["params"]["approvalPolicy"], "on-request");
+        assert_eq!(sb_thread["params"]["approvalsReviewer"], "user");
+        assert_eq!(sb_thread["params"]["sandbox"], "danger-full-access");
+        let sb_turn = sb_reqs
+            .iter()
+            .find(|r| r["method"] == "turn/start")
+            .unwrap();
+        assert_eq!(sb_turn["params"]["approvalsReviewer"], "user");
+        assert_eq!(
+            sb_turn["params"]["sandboxPolicy"]["type"],
+            "externalSandbox"
+        );
+
+        // steer & interrupt chỉ có trên sandbox
+        assert!(sb_reqs.iter().any(|r| r["method"] == "turn/steer"));
+        assert!(sb_reqs.iter().any(|r| r["method"] == "turn/interrupt"));
+        assert!(!main_reqs.iter().any(|r| r["method"] == "turn/steer"));
+        assert!(!main_reqs.iter().any(|r| r["method"] == "turn/interrupt"));
+
+        // respond approval và requestUserInput chỉ có trên sandbox
+        assert!(
+            main_resps.is_empty(),
+            "Main không được nhận response: {main_resps:?}"
+        );
+        assert!(sb_resps
+            .iter()
+            .any(|r| r["id"] == "req-sb-1" && r["result"]["decision"] == "accept"));
+        assert!(sb_resps.iter().any(
+            |r| r["id"] == "req-sb-q" && r["result"]["answers"]["q1"]["answers"][0] == "Chọn A"
+        ));
+
+        main_cli.close();
+        sb_cli.close();
+    }
+
+    #[tokio::test]
+    async fn resume_and_cancel_user_input_route_to_exact_sandbox_client() {
+        let (Some(sb1), Some(sb2)) = (
+            FakeCli::spawn(Some("sb-111111111111")),
+            FakeCli::spawn(Some("sb-222222222222")),
+        ) else {
+            eprintln!("bỏ qua: không có python3");
+            return;
+        };
+        let state = test_state();
+        let tid1 = "xc3-resume-sb1";
+        let tid2 = "xc3-resume-sb2";
+
+        start_turn_with_client(
+            test_ctx(&state, tid1),
+            ClientHandle(sb1.clone()),
+            Some("sb-111111111111".to_string()),
+            true,
+            Some(tid1.to_string()),
+            false,
+            "resume 1".to_string(),
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+        start_turn_with_client(
+            test_ctx(&state, tid2),
+            ClientHandle(sb2.clone()),
+            Some("sb-222222222222".to_string()),
+            false,
+            Some(tid2.to_string()),
+            false,
+            "resume 2".to_string(),
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+
+        sb1.emit_server_request(
+            json!("q-sb1"),
+            "item/tool/requestUserInput",
+            json!({
+                "threadId": tid1,
+                "questions": [{ "id": "q", "question": "Hỏi sb1?" }],
+            }),
+        )
+        .await;
+        wait_for("câu hỏi sb1", || {
+            stream_snapshot(&state, tid1).is_some_and(|s| s.awaiting_answer)
+        })
+        .await;
+        assert!(cancel_user_input(&state, tid1, "hủy"));
+
+        for (cli, tid) in [(&sb1, tid1), (&sb2, tid2)] {
+            cli.emit(
+                "turn/completed",
+                json!({ "threadId": tid, "turn": { "id": format!("turn-{tid}"), "status": "completed" } }),
+            )
+            .await;
+        }
+        wait_for("cả hai lượt kết thúc", || {
+            active_account(tid1).is_none() && active_account(tid2).is_none()
+        })
+        .await;
+
+        let (reqs1, resps1) = sb1.recorded().await;
+        let (reqs2, resps2) = sb2.recorded().await;
+        let r1 = reqs1
+            .iter()
+            .find(|r| r["method"] == "thread/resume")
+            .unwrap();
+        assert_eq!(r1["params"]["approvalPolicy"], "never");
+        assert_eq!(r1["params"]["sandbox"], "danger-full-access");
+        assert!(r1["params"].get("approvalsReviewer").is_none());
+        let t1 = reqs1.iter().find(|r| r["method"] == "turn/start").unwrap();
+        assert_eq!(t1["params"]["sandboxPolicy"]["type"], "externalSandbox");
+        assert_eq!(t1["params"]["approvalPolicy"], "never");
+
+        let r2 = reqs2
+            .iter()
+            .find(|r| r["method"] == "thread/resume")
+            .unwrap();
+        assert_eq!(r2["params"]["approvalPolicy"], "on-request");
+        assert_eq!(r2["params"]["approvalsReviewer"], "user");
+        assert_eq!(r2["params"]["sandbox"], "danger-full-access");
+
+        assert!(resps1
+            .iter()
+            .any(|r| r["id"] == "q-sb1" && r["result"]["answers"] == json!({})));
+        assert!(resps2.is_empty());
+
+        sb1.close();
+        sb2.close();
     }
 }

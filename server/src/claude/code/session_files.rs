@@ -1,4 +1,6 @@
 use super::*;
+use crate::cli_sandbox::CliKind;
+use crate::scanner::CliRoot;
 
 pub(crate) fn fingerprint(path: &Path) -> Option<(u64, u64)> {
     let meta = fs::metadata(path).ok()?;
@@ -29,10 +31,11 @@ pub(super) fn subagent_dir(session_path: &Path) -> PathBuf {
     session_path.with_extension("").join("subagents")
 }
 
-/// Liệt kê file session `.jsonl` mới nhất trong toàn bộ thư mục projects
-pub(super) fn list_session_files() -> Vec<(PathBuf, (u64, u64))> {
+/// Liệt kê file session `.jsonl` mới nhất trong thư mục `projects_root` chỉ định.
+/// Gốc không tồn tại trả về rỗng, không lỗi.
+pub(super) fn list_session_files_in_root(projects_root: &Path) -> Vec<(PathBuf, (u64, u64))> {
     let mut files: Vec<(PathBuf, (u64, u64))> = Vec::new();
-    let Ok(dirs) = fs::read_dir(projects_dir()) else {
+    let Ok(dirs) = fs::read_dir(projects_root) else {
         return files;
     };
     for dir in dirs.flatten() {
@@ -54,17 +57,34 @@ pub(super) fn list_session_files() -> Vec<(PathBuf, (u64, u64))> {
     files
 }
 
-/// Tìm file `<session-id>.jsonl` trong các thư mục project
-pub(crate) fn find_session_file(session_id: &str) -> Option<PathBuf> {
-    if session_id.is_empty()
-        || session_id.contains('/')
-        || session_id.contains('\\')
-        || session_id.contains("..")
-    {
+/// Liệt kê file session `.jsonl` mới nhất trong toàn bộ thư mục projects của Main.
+#[allow(dead_code)]
+pub(super) fn list_session_files() -> Vec<(PathBuf, (u64, u64))> {
+    list_session_files_in_root(&projects_dir())
+}
+
+/// Liệt kê file session `.jsonl` mới nhất của tài khoản chỉ định (`None` = Main).
+#[allow(dead_code)]
+pub(super) fn list_session_files_for(account: Option<&str>) -> Vec<(PathBuf, (u64, u64))> {
+    projects_dir_for(account)
+        .map(|root| list_session_files_in_root(&root))
+        .unwrap_or_default()
+}
+
+fn is_safe_session_id(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && !session_id.contains('/')
+        && !session_id.contains('\\')
+        && !session_id.contains("..")
+}
+
+/// Tìm file `<session-id>.jsonl` trong các thư mục project dưới `projects_root`.
+pub(crate) fn find_session_file_in_root(projects_root: &Path, session_id: &str) -> Option<PathBuf> {
+    if !is_safe_session_id(session_id) {
         return None;
     }
     let file_name = format!("{}.jsonl", session_id);
-    let dirs = fs::read_dir(projects_dir()).ok()?;
+    let dirs = fs::read_dir(projects_root).ok()?;
     for dir in dirs.flatten() {
         let candidate = dir.path().join(&file_name);
         if candidate.is_file() {
@@ -72,4 +92,52 @@ pub(crate) fn find_session_file(session_id: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Tìm file `<session-id>.jsonl` trong các thư mục project của Main.
+pub(crate) fn find_session_file(session_id: &str) -> Option<PathBuf> {
+    find_session_file_in_root(&projects_dir(), session_id)
+}
+
+/// Tìm file `<session-id>.jsonl` theo tài khoản (`None` = Main, `Some(id)` = sandbox).
+#[allow(dead_code)]
+pub(crate) fn find_session_file_for(account: Option<&str>, session_id: &str) -> Option<PathBuf> {
+    let root = projects_dir_for(account)?;
+    find_session_file_in_root(&root, session_id)
+}
+
+/// Tìm `(CliRoot, path)` của `session_id` trên mọi gốc Claude đã đăng ký:
+/// - Nếu conversation đã liên kết với một tài khoản sandbox trong store: chỉ tìm ở đúng gốc đó,
+///   không rơi về Main khi thiếu.
+/// - Nếu chưa liên kết: tìm theo thứ tự `scanner::cli_roots(CliKind::Claude)` (Main trước, rồi sandbox).
+pub(crate) fn resolve_root_of(session_id: &str) -> Option<(CliRoot, PathBuf)> {
+    if !is_safe_session_id(session_id) {
+        return None;
+    }
+    if let Some(linked) = crate::infra::store::get_conversation_cli_account(session_id)
+        .filter(|r| r.provider == CliKind::Claude.provider_key())
+    {
+        let root = projects_dir_for(Some(&linked.account_id))?;
+        let path = find_session_file_in_root(&root, session_id)?;
+        return Some((CliRoot::sandbox(linked.account_id, root), path));
+    }
+    let main_root = projects_dir();
+    if let Some(path) = find_session_file_in_root(&main_root, session_id) {
+        return Some((CliRoot::main(main_root), path));
+    }
+    for root in crate::scanner::cli_roots(CliKind::Claude) {
+        if root.is_main() {
+            continue;
+        }
+        if let Some(path) = find_session_file_in_root(&root.root, session_id) {
+            return Some((root, path));
+        }
+    }
+    None
+}
+
+/// Tìm file `<session-id>.jsonl` kèm mã tài khoản trên mọi gốc Claude (ưu tiên tài khoản liên kết).
+#[allow(dead_code)]
+pub(crate) fn find_session_file_any_root(session_id: &str) -> Option<(Option<String>, PathBuf)> {
+    resolve_root_of(session_id).map(|(root, path)| (root.account_id, path))
 }

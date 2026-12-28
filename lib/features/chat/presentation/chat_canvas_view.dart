@@ -52,6 +52,8 @@ import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/features/chat/presentation/quota_detail_sheet.dart';
 import 'package:muop_agent/features/chat/presentation/run_command_dialog.dart';
 import 'package:muop_agent/features/chat/presentation/text_tail.dart';
+import 'package:muop_agent/features/chat/presentation/turn_action_presenter.dart';
+import 'package:muop_agent/features/chat/presentation/turn_actions_view.dart';
 import 'package:muop_agent/features/interactions/domain/interaction_entities.dart';
 import 'package:muop_agent/features/interactions/presentation/interaction_dialogs.dart';
 import 'package:muop_agent/features/interactions/presentation/interaction_widgets.dart';
@@ -60,6 +62,7 @@ import 'package:muop_agent/features/interactions/presentation/retry_decision_car
 import 'package:muop_agent/features/interactions/presentation/retry_config_sheet.dart';
 import 'package:muop_agent/features/interactions/presentation/schedule_send_sheet.dart';
 import 'package:muop_agent/features/quota/domain/quota_entities.dart';
+import 'package:muop_agent/features/quota/domain/quota_repository.dart';
 import 'package:muop_agent/features/projects/domain/project_entities.dart';
 import 'package:muop_agent/features/server_files/domain/server_file_entities.dart';
 import 'package:muop_agent/features/server_files/presentation/downloaded_file_action.dart';
@@ -67,7 +70,6 @@ import 'package:muop_agent/features/server_files/presentation/server_file_browse
 import 'package:muop_agent/features/settings/domain/permission_mode_repository.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 import 'package:muop_agent/features/sessions/domain/step_merge.dart';
-import 'package:muop_agent/features/sessions/presentation/agent_presentation.dart';
 import 'package:muop_agent/features/subagents/domain/subagent_detail_models.dart';
 import 'package:muop_agent/features/subagents/domain/subagent_model_parser.dart';
 import 'package:muop_agent/features/subagents/presentation/agent_step_detail_sheet.dart';
@@ -89,7 +91,6 @@ part 'canvas/running_modals.dart';
 part 'canvas/scroll.dart';
 part 'canvas/task_panel.dart';
 part 'canvas/thinking_widgets.dart';
-part 'canvas/trajectory_section.dart';
 part 'canvas/turns.dart';
 part 'canvas/welcome.dart';
 
@@ -149,7 +150,10 @@ class ChatCanvasView extends StatefulWidget {
     this.agyAccountId,
     this.onAgyAccountChanged,
     this.agySandboxModels = const [],
+    this.claudeSandboxModels = const [],
+    this.codexSandboxModels = const [],
     this.agySandboxRepository,
+    this.quotaRepository,
     this.agyAccountStore,
     this.serverBaseUrl = '',
     this.workspaceRoot = '',
@@ -252,17 +256,27 @@ class ChatCanvasView extends StatefulWidget {
   final void Function(String text, List<ChatImageAttachment> images)
   onSendMessage;
 
-  /// Tài khoản agy sandbox đã chọn cho chat mới (null = tài khoản chính).
+  /// Tài khoản sandbox của model đang chọn (agy, Claude Code hoặc Codex; null = tài khoản chính).
+  /// Tên giữ nguyên từ bản chỉ có agy; giá trị luôn đi cùng provider của [selectedModel].
   final String? agyAccountId;
 
-  /// Gọi khi chọn tài khoản agy ở chat mới; null thì vẫn hiện picker nhưng không giữ lựa chọn.
+  /// Gọi khi người dùng chọn nhóm model của một tài khoản (hoặc tài khoản chính = null) trong menu CLI.
   final ValueChanged<String?>? onAgyAccountChanged;
 
   /// Model của từng tài khoản agy sandbox đang đăng nhập. Rỗng thì menu model không hiện nhóm tài khoản.
   final List<AgySandboxModelSet> agySandboxModels;
 
+  /// Model của từng tài khoản Claude Code sandbox đang đăng nhập (nhóm `Claude · <tên>` sau `Claude`).
+  final List<AgySandboxModelSet> claudeSandboxModels;
+
+  /// Model của từng tài khoản Codex sandbox đang đăng nhập (nhóm `Codex · <tên>` sau `Codex`).
+  final List<AgySandboxModelSet> codexSandboxModels;
+
   /// Chỉ dùng cho test: thay repository/kho tài khoản mặc định của picker tài khoản agy.
   final AgySandboxRepository? agySandboxRepository;
+
+  /// Chỉ dùng cho test: nguồn quota theo tài khoản Claude/Codex (mặc định `AppDependencies.quota`).
+  final QuotaAccountRepository? quotaRepository;
   final ConversationAgyAccountStore? agyAccountStore;
 
   /// Địa chỉ gốc của Rust server (vd. `http://192.168.1.10:8787`), dùng để tải ảnh đính kèm trong lịch sử
@@ -429,6 +443,7 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
   /// Quota riêng của tài khoản agy sandbox đang chọn ở thanh quota đầu chat (tải 1 lần, không polling)
   AgySandboxRepository? _defaultSandboxRepo;
   String? _sandboxQuotaAccountId;
+  String? _sandboxQuotaScope;
   QuotaReport? _sandboxQuotaReport;
   int _sandboxQuotaSeq = 0;
   StreamSubscription<void>? _reconnectSub;
@@ -566,6 +581,7 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
         force:
             oldWidget.serverBaseUrl != widget.serverBaseUrl ||
             oldWidget.agySandboxRepository != widget.agySandboxRepository ||
+            oldWidget.quotaRepository != widget.quotaRepository ||
             (turnJustEnded && _activeSandboxQuotaAccountId != null),
         allowSetState: false,
       ),

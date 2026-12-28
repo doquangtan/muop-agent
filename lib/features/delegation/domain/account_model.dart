@@ -25,15 +25,29 @@ String qualifyAccountModel(String model, String? account) {
   return '$base$kAccountModelSep$acc';
 }
 
+/// Tách tài khoản sandbox khỏi id model của cả ba provider (`agy:`, `claude-cli:`, `codex:`):
+/// `claude-cli:claude-sonnet-5-5-high@sb-1` → (`claude-cli:claude-sonnet-5-5-high`, `sb-1`).
+/// Khớp `split_account` của server; hậu tố rỗng/`main`/không hợp lệ → `account == null`.
+({String base, String? account}) splitSandboxModel(String id) {
+  final s = splitModelAccount(id);
+  return (base: s.base, account: s.accountId);
+}
+
+/// Ghép tài khoản sandbox vào id model của cả ba provider. Model không có tiền tố provider hoặc
+/// tài khoản rỗng/`main` thì trả id gốc (đã bỏ hậu tố cũ).
+String qualifySandboxModel(String model, String? account) =>
+    qualifyModelAccount(model, account);
+
 /// Nhãn hiển thị của một tài khoản sandbox trong bảng điều phối (ví dụ `Dev`).
 String accountDisplayLabel(String account, Map<String, String> accountLabels) {
   final label = (accountLabels[account] ?? '').trim();
   return label.isEmpty ? 'Sandbox' : label;
 }
 
-/// Gom model thành nhóm như `groupModels`, nhưng model của tài khoản sandbox được gom riêng theo tài khoản:
-/// id nhóm `<tài khoản>|<nhóm>`, nhãn `<tên model> · <tài khoản>`, id lựa chọn giữ hậu tố tài khoản.
-/// Nhóm của tài khoản chính đứng trước.
+/// Gom model thành nhóm như `groupModels`, nhưng model của tài khoản sandbox (agy, Claude, Codex) được gom riêng
+/// theo tài khoản: id nhóm `<tài khoản>|<nhóm>`, nhãn `<tên model> · <tài khoản>`, id lựa chọn giữ hậu tố tài khoản.
+/// Nhóm của tài khoản chính đứng trước. Trong picker, mỗi CLI chỉ truyền model có tiền tố của CLI đó
+/// nên nhóm sandbox nằm trong đúng khối provider.
 List<ModelGroup> groupModelsWithAccounts(
   Iterable<String> models,
   Map<String, String> labels, {
@@ -43,7 +57,7 @@ List<ModelGroup> groupModelsWithAccounts(
   final main = <String>[];
   final byAccount = <String, List<String>>{};
   for (final id in models) {
-    final s = splitAccountModel(id);
+    final s = splitSandboxModel(id);
     if (s.account == null) {
       main.add(s.base);
     } else {
@@ -68,7 +82,7 @@ List<ModelGroup> groupModelsWithAccounts(
           options: [
             for (final o in g.options)
               ModelOption(
-                id: qualifyAccountModel(o.id, acc),
+                id: qualifySandboxModel(o.id, acc),
                 groupId: '$acc|${o.groupId}',
                 effort: o.effort,
                 label: o.label,

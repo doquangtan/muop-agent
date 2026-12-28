@@ -3,6 +3,7 @@ pub mod agy_sandbox;
 pub mod chat;
 pub mod claude;
 pub mod claude_auth;
+pub mod cli_sandbox;
 pub mod codex;
 pub mod delegation;
 pub mod deletion;
@@ -145,6 +146,20 @@ pub fn router() -> Router<AppState> {
             post(codex::handle_codex_login_cancel),
         )
         .route("/api/codex/auth/logout", post(codex::handle_codex_logout))
+        .route(
+            "/api/codex/sandbox",
+            get(cli_sandbox::handle_codex_sandbox_availability),
+        )
+        .route(
+            "/api/codex/sandbox/accounts",
+            get(cli_sandbox::handle_codex_sandbox_accounts_list)
+                .post(cli_sandbox::handle_codex_sandbox_account_create),
+        )
+        .route(
+            "/api/codex/sandbox/accounts/:id",
+            patch(cli_sandbox::handle_codex_sandbox_account_update)
+                .delete(cli_sandbox::handle_codex_sandbox_account_delete),
+        )
         .route("/api/session", get(sessions::handle_session_detail))
         .route("/api/session/detail", get(sessions::handle_session_detail))
         .route(
@@ -275,6 +290,11 @@ pub fn router() -> Router<AppState> {
                 .put(agy_sandbox::handle_conversation_agy_account_set),
         )
         .route(
+            "/api/conversation/cli-account",
+            get(chat::handle_conversation_cli_account_get)
+                .put(chat::handle_conversation_cli_account_set),
+        )
+        .route(
             "/api/claude/auth/status",
             get(claude_auth::handle_claude_auth_status),
         )
@@ -305,6 +325,20 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/claude/auth/cancel",
             post(claude_auth::handle_claude_login_cancel),
+        )
+        .route(
+            "/api/claude/sandbox",
+            get(cli_sandbox::handle_claude_sandbox_availability),
+        )
+        .route(
+            "/api/claude/sandbox/accounts",
+            get(cli_sandbox::handle_claude_sandbox_accounts_list)
+                .post(cli_sandbox::handle_claude_sandbox_account_create),
+        )
+        .route(
+            "/api/claude/sandbox/accounts/:id",
+            patch(cli_sandbox::handle_claude_sandbox_account_update)
+                .delete(cli_sandbox::handle_claude_sandbox_account_delete),
         )
         .route("/api/setup/status", get(setup::handle_setup_status))
         .route("/api/setup/install", post(setup::handle_setup_install))

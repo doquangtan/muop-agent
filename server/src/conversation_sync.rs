@@ -52,9 +52,9 @@ pub fn root_id(id: &str) -> String {
 }
 
 fn source_exists(id: &str) -> bool {
-    // Gồm cả conversation agy nằm trong gốc của tài khoản sandbox
+    // Gồm cả conversation agy, Claude và Codex nằm trong gốc của tài khoản sandbox
     scanner::agy_transcript_exists(id)
-        || crate::claude::code::find_session_file(id).is_some()
+        || crate::claude::code::find_session_file_any_root(id).is_some()
         || scanner::codex_rollout::path_of(id).is_some()
 }
 
@@ -149,6 +149,8 @@ fn init(db: Connection) -> Result<Connection> {
 #[derive(Deserialize)]
 struct Index {
     #[serde(default)]
+    account_id: String,
+    #[serde(default)]
     sync_epoch: String,
     #[serde(alias = "total_step_count")]
     steps_count: usize,
@@ -156,11 +158,15 @@ struct Index {
     tool_results: Vec<(String, String)>,
 }
 fn index(member: &str, kind: &str) -> Result<Index> {
-    // Chỉ mục agy của tài khoản sandbox được khóa `<account>::<id>` (Main giữ nguyên id)
-    let key = if kind == "agy" {
-        scanner::agy_index_key(member)
-    } else {
-        member.to_string()
+    // Chỉ mục agy, Claude và Codex của tài khoản sandbox được khóa `<account>::<id>` (Main giữ nguyên id)
+    let key = match kind {
+        "agy" => scanner::agy_index_key(member),
+        "claude" => crate::claude::code::resolve_root_of(member)
+            .ok_or(RETRY)?
+            .0
+            .index_key(member),
+        "codex" => scanner::codex_rollout::index_key(member),
+        _ => member.to_string(),
     };
     let raw = store::transcript_state_get(kind, &key).ok_or(RETRY)?;
     Ok(serde_json::from_str(&raw)?)
@@ -170,10 +176,11 @@ fn range(member: &str, kind: &str, start: usize, end: usize) -> Result<Vec<Agent
     let count = end - start;
     let steps = match kind {
         "agy" => scanner::agy_sync_range(member, start, end),
-        "claude" => crate::claude::code::get_steps_page(member, Some(end), count).map(|p| p.steps),
-        "codex" => {
-            scanner::codex_rollout::get_steps_page(member, Some(end), count).map(|p| p.steps)
+        "claude" => {
+            crate::claude::code::get_steps_page_any_root(member, Some(end), count).map(|p| p.steps)
         }
+        "codex" => scanner::codex_rollout::get_steps_page_any_root(member, Some(end), count)
+            .map(|p| p.steps),
         _ => None,
     }
     .ok_or(RETRY)?;
@@ -238,7 +245,7 @@ fn stage_range(
     Ok(())
 }
 
-fn scan(db: &Connection, root: &str, member: &str, kind: &str, new_root: bool) -> Result<()> {
+fn scan(db: &Connection, root: &str, member: &str, kind: &str, new_root: bool) -> Result<String> {
     let idx = index(member, kind)?;
     let total = idx.steps_count;
     let prior = db
@@ -291,7 +298,7 @@ fn scan(db: &Connection, root: &str, member: &str, kind: &str, new_root: bool) -
             }
         }
     }
-    Ok(())
+    Ok(idx.account_id)
 }
 
 /// Use the send ledger for the exact source member. Never assign an ID
@@ -373,7 +380,7 @@ fn save_links(db: &Connection, root: &str) -> Result<()> {
     Ok(())
 }
 
-fn stage_session(db: &Connection, session: &ConversationSession) -> Result<()> {
+fn stage_session(db: &Connection, session: &ConversationSession) -> Result<String> {
     let root = &session.id;
     let new_root = !db.query_row(
         "SELECT EXISTS(SELECT 1 FROM roots WHERE root=?)",
@@ -397,6 +404,7 @@ fn stage_session(db: &Connection, session: &ConversationSession) -> Result<()> {
             members.push((&m.id, &m.source));
         }
     }
+    let mut root_account = String::new();
     for (id, source) in members {
         let kind = match source.as_str() {
             "claude-cli" => "claude",
@@ -404,10 +412,13 @@ fn stage_session(db: &Connection, session: &ConversationSession) -> Result<()> {
             "agy" => "agy",
             _ => return Err(RETRY.into()),
         };
-        scan(db, root, id, kind, new_root)?;
+        let account = scan(db, root, id, kind, new_root)?;
+        if id == root && kind != "agy" {
+            root_account = account;
+        }
         link_messages(db, root, id, &store::client_message_links(id))?;
     }
-    Ok(())
+    Ok(root_account)
 }
 
 struct Head {
@@ -686,11 +697,12 @@ fn refresh(
     if session.id != root || !visible(root, &session.project_name) {
         return Err(GONE.into());
     }
-    stage_session(db, session)?;
+    let cli_account = stage_session(db, session)?;
     let mut metadata = serde_json::to_value(session)?;
     if let Some(obj) = metadata.as_object_mut() {
         obj.remove("steps");
     }
+    scanner::insert_cli_account_id_json(&mut metadata, &cli_account);
     let (h, previous) = commit(db, root, &metadata.to_string())?;
     if previous > 0 {
         emit(state, db, root, &h, previous, &metadata)?;
@@ -808,11 +820,18 @@ pub(crate) fn history(
 ) -> Result<Option<Value>> {
     let _guard = lock(root);
     let mut db = open()?;
-    let Some(project) = db
+    let Some((project, source, account)) = db
         .query_row(
-            "SELECT json_extract(metadata,'$.projectName') FROM roots WHERE root=?",
+            "SELECT json_extract(metadata,'$.projectName'),json_extract(metadata,'$.source'),
+                    json_extract(metadata,'$.cliAccountId') FROM roots WHERE root=?",
             [root],
-            |r| r.get::<_, String>(0),
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
         )
         .optional()?
     else {
@@ -820,6 +839,13 @@ pub(crate) fn history(
     };
     if !visible(root, &project) || !source_exists(root) {
         return Err(GONE.into());
+    }
+    // Liên kết có thể đã đổi từ lần watch trước. Không trả bước đã lưu
+    // của tài khoản cũ cho id trùng nhau, để caller đọc lại từ scanner.
+    if matches!(source.as_deref(), Some("claude-cli" | "codex"))
+        && account.unwrap_or_default() != scanner::cli_session_account_id(root)
+    {
+        return Ok(None);
     }
     let bound = if let Some(id) = before_id {
         let stamp = db.query_row(
@@ -1291,5 +1317,123 @@ mod tests {
             .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn cli_sandbox_sync_uses_account_root_and_key() {
+        if std::env::var_os("MUOP_CLI_SYNC_SB_TEST").is_none() {
+            let home = std::env::temp_dir().join(format!("sync-codex-sb-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&home).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "conversation_sync::tests::cli_sandbox_sync_uses_account_root_and_key",
+                ])
+                .env("HOME", &home)
+                .env("CODEX_HOME", home.join(".codex"))
+                .env("MUOP_CLI_SYNC_SB_TEST", &home)
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(home);
+            assert!(result.success());
+            return;
+        }
+
+        let codex = "01a29d4c-34dd-7771-be86-4163df6ed0e6";
+        let sb_id = "sb-eeeeeeeeeeee";
+        let main_sessions = scanner::codex_rollout::sessions_dir();
+        let sb_home = scanner::codex_rollout::codex_home_for(Some(sb_id)).unwrap();
+        let sb_sessions = sb_home.join("sessions");
+        std::fs::create_dir_all(&main_sessions).unwrap();
+        std::fs::create_dir_all(&sb_sessions).unwrap();
+
+        store::save_cli_sandbox_account(&store::CliSandboxAccountRow {
+            provider: "codex".into(),
+            id: sb_id.into(),
+            label: sb_id.into(),
+            created_at: "2026-12-28T00:00:00Z".into(),
+            share_git: false,
+            share_ssh: false,
+        })
+        .unwrap();
+
+        let ts = "2026-12-28T10:00:00Z";
+        std::fs::write(
+            main_sessions.join(format!("rollout-main-{codex}.jsonl")),
+            format!(
+                "{}\n",
+                json!({"timestamp":ts,"type":"event_msg","payload":{"type":"user_message","message":"Main msg"}})
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            sb_sessions.join(format!("rollout-sb-{codex}.jsonl")),
+            format!(
+                "{}\n",
+                json!({"timestamp":ts,"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"Sandbox msg"}]}}})
+            ),
+        )
+        .unwrap();
+
+        let active = HashMap::new();
+        scanner::codex_rollout::scan_sessions(&active);
+        scanner::codex_rollout::scan_sessions_in_root(&sb_home, &active, Some(sb_id));
+
+        store::set_conversation_cli_account(codex, "codex", sb_id).unwrap();
+        assert!(source_exists(codex));
+        assert_eq!(index(codex, "codex").unwrap().steps_count, 1);
+        let steps = range(codex, "codex", 0, 1).unwrap();
+        assert_eq!(steps[0].content, "Sandbox msg");
+        // Chỉ mục Main vẫn còn nguyên dưới khóa gốc `codex`
+        assert!(store::transcript_state_get("codex", codex).is_some());
+
+        // Cùng một id Claude ở hai HOME. Nạp Main trước để kiểm tra
+        // cả đường phân trang có cache khi gắn lại tài khoản.
+        let claude = "claude-sync-duplicate";
+        store::save_cli_sandbox_account(&store::CliSandboxAccountRow {
+            provider: "claude-cli".into(),
+            id: sb_id.into(),
+            label: sb_id.into(),
+            created_at: ts.into(),
+            share_git: false,
+            share_ssh: false,
+        })
+        .unwrap();
+        for (account, messages) in [
+            (None, vec!["Main"]),
+            (Some(sb_id), vec!["Sandbox", "Second"]),
+        ] {
+            let dir = crate::claude::code::projects_dir_for(account)
+                .unwrap()
+                .join("sample");
+            std::fs::create_dir_all(&dir).unwrap();
+            let lines: String = messages
+                .into_iter()
+                .map(|msg| {
+                    format!(
+                        "{}\n",
+                        json!({
+                            "timestamp":ts,"type":"user","message":{"role":"user","content":msg}
+                        })
+                    )
+                })
+                .collect();
+            std::fs::write(dir.join(format!("{claude}.jsonl")), lines).unwrap();
+        }
+        let (_layer, io) = socketioxide::SocketIo::new_layer();
+        let state = AppState::new(io);
+        let main = watch(&state, claude, None, "main");
+        assert_eq!(main["ok"], true, "{main}");
+        let db = open().unwrap();
+        assert_eq!(get(&db, &main, 0)["upserts"][0]["content"], "Main");
+        store::set_conversation_cli_account(claude, "claude-cli", sb_id).unwrap();
+        assert!(history(claude, None, None, Some(1), 1).unwrap().is_none());
+        let sandbox = watch(&state, claude, None, "sandbox");
+        assert_eq!(sandbox["ok"], true, "{sandbox}");
+        let full = get(&db, &sandbox, 0);
+        assert_eq!(full["session"]["cliAccountId"], sb_id);
+        assert_eq!(full["upserts"].as_array().unwrap().len(), 2);
+        assert_eq!(range(claude, "claude", 0, 1).unwrap()[0].content, "Sandbox");
+        assert!(store::transcript_state_get("claude", claude).is_some());
     }
 }

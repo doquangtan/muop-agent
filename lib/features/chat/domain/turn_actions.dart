@@ -150,6 +150,39 @@ AgentStep _normalizeLegacyResult(AgentStep step) {
   );
 }
 
+/// Đường dẫn tệp ảnh mà server cho phép đọc qua `/api/chat/attachment` (png, jpg, jpeg, webp).
+bool isImageFilePath(String path) {
+  final dot = path.lastIndexOf('.');
+  if (dot < 0) return false;
+  const exts = {'png', 'jpg', 'jpeg', 'webp'};
+  return exts.contains(path.substring(dot + 1).toLowerCase());
+}
+
+/// Đường dẫn tệp mục tiêu của một lời gọi công cụ trên cả 3 provider (agy, Claude, Codex).
+String toolTargetPath(ToolCallInfo call) {
+  final raw =
+      call.targetPath ??
+      call.args['Path'] ??
+      call.args['file_path'] ??
+      call.args['path'] ??
+      call.args['notebook_path'] ??
+      call.args['image_path'] ??
+      '';
+  return '$raw'.trim();
+}
+
+/// URL ảnh suy ra từ đường dẫn đích của công cụ (khi transcript chưa đính kèm `imageUrls`).
+String? toolImageUrl(ToolCallInfo call) {
+  final raw = call.targetPath ?? call.args['image_url'] ?? call.args['path'];
+  if (raw is! String || raw.isEmpty) return null;
+  if (raw.startsWith('/api/chat/attachment?')) return raw;
+  final uri = Uri.tryParse(raw);
+  if (uri == null || (uri.hasScheme && uri.scheme != 'file')) return null;
+  final file = uri.scheme == 'file' ? '/${uri.pathSegments.join('/')}' : raw;
+  if (!isImageFilePath(file)) return null;
+  return '/api/chat/attachment?path=${Uri.encodeQueryComponent(file)}';
+}
+
 /// Thư mục cha của một đường dẫn, rút gọn còn tối đa [maxSegments] đoạn cuối (ví dụ `…/lib/features/x`).
 String shortParentDir(String path, {int maxSegments = 3}) {
   final parts = path.split('/').where((p) => p.isNotEmpty).toList();

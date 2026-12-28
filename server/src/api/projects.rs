@@ -82,6 +82,29 @@ pub async fn handle_project_agents(
         .into_response()
 }
 
+fn resolve_claude_extensions_account_with(
+    raw: Option<&str>,
+    exists: impl FnOnce(&str) -> Result<bool, String>,
+) -> Result<Option<String>, (StatusCode, &'static str)> {
+    let Some(id) = crate::claude_auth::normalize_account_id(raw) else {
+        return Ok(None);
+    };
+    if crate::cli_sandbox::validate_id(&id).is_err() {
+        return Err((StatusCode::BAD_REQUEST, "Mã tài khoản sandbox không hợp lệ"));
+    }
+    match exists(&id) {
+        Ok(true) => Ok(Some(id)),
+        Ok(false) => Err((
+            StatusCode::NOT_FOUND,
+            "Không tìm thấy tài khoản Claude sandbox",
+        )),
+        Err(_) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Không kiểm tra được tài khoản Claude sandbox",
+        )),
+    }
+}
+
 pub async fn handle_claude_extensions(
     Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
@@ -89,11 +112,40 @@ pub async fn handle_claude_extensions(
         .get("path")
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
-    let items = crate::claude::code::scan_claude_extensions(&project_path);
-    (
-        StatusCode::OK,
-        Json(ClaudeExtensionsResponse { ok: true, items }),
-    )
+    let raw_account = params
+        .get("accountId")
+        .or_else(|| params.get("account_id"))
+        .cloned();
+    let res = tokio::task::spawn_blocking(move || {
+        let account = resolve_claude_extensions_account_with(raw_account.as_deref(), |id| {
+            crate::infra::store::get_cli_sandbox_account(
+                crate::cli_sandbox::CliKind::Claude.provider_key(),
+                id,
+            )
+            .map(|row| row.is_some())
+        })?;
+        Ok::<Vec<CustomAgentSpec>, (StatusCode, &'static str)>(
+            crate::claude::code::scan_claude_extensions_for(&project_path, account.as_deref()),
+        )
+    })
+    .await;
+    match res {
+        Ok(Ok(items)) => (
+            StatusCode::OK,
+            Json(ClaudeExtensionsResponse { ok: true, items }),
+        )
+            .into_response(),
+        Ok(Err((status, msg))) => (
+            status,
+            Json(json!({ "ok": false, "items": [], "error": msg })),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "items": [], "error": "Lỗi nội bộ khi quét extension" })),
+        )
+            .into_response(),
+    }
 }
 
 pub async fn handle_project_create(
@@ -175,4 +227,81 @@ pub async fn handle_project_pin_set(
         StatusCode::OK,
         Json(json!({"ok": true, "name": name, "pinned": pinned})),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_extensions_account_id_validation() {
+        assert_eq!(
+            resolve_claude_extensions_account_with(None, |_| Ok(false)),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_claude_extensions_account_with(Some("  "), |_| Ok(false)),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_claude_extensions_account_with(Some("main"), |_| Ok(false)),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_claude_extensions_account_with(Some("MAIN"), |_| Ok(false)),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_claude_extensions_account_with(Some("sb-0123456789ab"), |id| {
+                assert_eq!(id, "sb-0123456789ab");
+                Ok(true)
+            }),
+            Ok(Some("sb-0123456789ab".to_string()))
+        );
+        assert_eq!(
+            resolve_claude_extensions_account_with(Some("sb-0123456789ab"), |_| Ok(false))
+                .unwrap_err()
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            resolve_claude_extensions_account_with(Some("../escape"), |_| Ok(true))
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn claude_extensions_in_home_isolates_sandbox_from_main() {
+        let base = std::env::temp_dir().join(format!(
+            "muop-proj-ext-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let project = base.join("proj");
+        let main_home = base.join("main-home");
+        let sb_home = base.join("sb-home");
+        std::fs::create_dir_all(main_home.join(".claude/skills/main-only")).unwrap();
+        std::fs::write(
+            main_home.join(".claude/skills/main-only/SKILL.md"),
+            "---\nname: main-only\ndescription: main skill\n---\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(sb_home.join(".claude/skills/sb-only")).unwrap();
+        std::fs::write(
+            sb_home.join(".claude/skills/sb-only/SKILL.md"),
+            "---\nname: sb-only\ndescription: sandbox skill\n---\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+
+        let items = crate::claude::code::scan_claude_extensions_in_home(
+            project.to_str().unwrap(),
+            Some(&sb_home),
+        );
+        assert!(items.iter().any(|i| i.name == "sb-only"));
+        assert!(!items.iter().any(|i| i.name == "main-only"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

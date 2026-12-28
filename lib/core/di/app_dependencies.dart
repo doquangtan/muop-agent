@@ -2,10 +2,14 @@ import 'package:muop_agent/core/network/socket_gateway.dart';
 import 'package:muop_agent/features/api_docs/data/openapi_repository.dart';
 import 'package:muop_agent/features/explore/data/explore_repository_impl.dart';
 import 'package:muop_agent/features/explore/domain/explore_repository.dart';
+import 'package:muop_agent/features/accounts_common/data/cli_sandbox_repository.dart';
+import 'package:muop_agent/features/accounts_common/domain/cli_sandbox_entities.dart';
 import 'package:muop_agent/features/agy_auth/data/agy_auth_repository_impl.dart';
 import 'package:muop_agent/features/agy_auth/domain/agy_auth_repository.dart';
 import 'package:muop_agent/features/claude_auth/data/claude_auth_repository_impl.dart';
 import 'package:muop_agent/features/claude_auth/domain/claude_auth_repository.dart';
+import 'package:muop_agent/features/codex_auth/data/codex_auth_repository_impl.dart';
+import 'package:muop_agent/features/codex_auth/domain/codex_auth_entities.dart';
 import 'package:muop_agent/features/chat/data/chat_repository_impl.dart';
 import 'package:muop_agent/features/chat/domain/chat_repository.dart';
 import 'package:muop_agent/features/settings/data/permission_mode_repository_impl.dart';
@@ -88,12 +92,24 @@ class AppDependencies {
   static final ZaloBotRepository zaloBot = ZaloBotRepositoryImpl();
   static final TelegramBotRepository telegramBot = TelegramBotRepositoryImpl();
   static final OpenApiRepository apiDocs = OpenApiRepository();
-  static final QuotaRepository quota = QuotaRepositoryImpl();
+  static final QuotaAccountRepository quota = QuotaRepositoryImpl(
+    gateway: socket,
+  );
   static final ScreenRepository screen = ScreenRepositoryImpl(socket);
   static final DesktopRepository desktop = DesktopRepositoryImpl(socket);
   static final AgyAuthRepository agyAuth = AgyAuthRepositoryImpl(socket);
-  static final ClaudeAuthRepository claudeAuth = ClaudeAuthRepositoryImpl(
+  static final ClaudeSandboxAuthRepository claudeAuth =
+      ClaudeAuthRepositoryImpl(socket);
+  static final CodexSandboxAuthRepository codexAuth = CodexAuthRepositoryImpl(
     socket,
+  );
+
+  /// Tài khoản sandbox bwrap của Claude Code và Codex (REST, một repository mỗi provider).
+  static final CliSandboxRepository claudeSandbox = CliSandboxRepositoryImpl(
+    CliSandboxProvider.claude,
+  );
+  static final CliSandboxRepository codexSandbox = CliSandboxRepositoryImpl(
+    CliSandboxProvider.codex,
   );
   static final SetupRepository setup = SetupRepositoryImpl(socket);
   static final UpdateRepository update = UpdateRepositoryImpl(socket);

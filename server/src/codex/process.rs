@@ -8,10 +8,9 @@
 //! stdout phải là pipe vì đây là kênh JSON-RPC. Khi server thoát, pipe đóng và app-server thoát theo.
 //! Tiến trình chạy trong nhóm riêng (`process_group(0)`) để dừng cả cây tiến trình con khi cần.
 
-use super::rpc::{self, CodexEvent, Incoming, RpcError};
+use super::rpc::{self, CodexAccountEvent, CodexEvent, Incoming, RpcError};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
@@ -20,8 +19,16 @@ use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot};
+
+/// Thời gian chờ sau `SIGTERM` trước khi leo thang `SIGKILL` qua `killpg`.
+///
+/// Theo spike S2 §6.2, `inner bwrap` (PID 1 của PID namespace) bỏ qua `SIGTERM` khi có cháu tách
+/// session (`setsid`); leo thang `SIGKILL` giết `inner bwrap` để kernel dọn sạch cả cây trong namespace.
+pub(super) const KILL_GRACE: Duration = Duration::from_millis(1500);
+const KILL_POLL: Duration = Duration::from_millis(25);
+const KILL_AFTER_SIGKILL_WAIT: Duration = Duration::from_millis(500);
 
 type PendingMap = HashMap<String, oneshot::Sender<Result<Value, RpcError>>>;
 
@@ -36,28 +43,32 @@ pub(super) struct Session {
     stdin: Mutex<Option<ChildStdin>>,
     pending: Arc<Mutex<PendingMap>>,
     dead: Arc<AtomicBool>,
+    /// Nhóm tiến trình `pgid == pid` đã không còn thành viên nào (tránh gửi tín hiệu nhầm PID tái sử dụng)
+    group_gone: Arc<AtomicBool>,
     next_id: AtomicU64,
 }
 
 impl Session {
-    /// Chạy `program args...` làm app-server. `log` nhận stderr (không có thì bỏ).
-    /// Sự kiện từ stdout được gửi vào `events`.
-    pub(super) fn spawn(
-        program: &OsStr,
-        args: &[String],
+    /// Chạy `cmd` đã dựng sẵn (trực tiếp hoặc bọc `bwrap`) làm app-server.
+    /// `log` nhận stderr (không có thì bỏ). Sự kiện từ stdout được phát lên kênh riêng của client
+    /// (`events` và `tagged_events`) và kênh tổng (`global_events`, nếu có) kèm `account`.
+    pub(super) fn spawn_command(
+        mut cmd: Command,
         log: Option<&Path>,
+        account: Option<String>,
         events: broadcast::Sender<CodexEvent>,
+        tagged_events: broadcast::Sender<CodexAccountEvent>,
+        global_events: Option<broadcast::Sender<CodexAccountEvent>>,
     ) -> Result<Arc<Session>, String> {
         let stderr = match log.and_then(open_log) {
             Some(file) => Stdio::from(file),
             None => Stdio::null(),
         };
-        let mut child = Command::new(program)
-            .args(args)
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(stderr)
-            // Nhóm tiến trình riêng: dừng app-server kéo theo mọi tiến trình con (lệnh shell, git...)
+            // Nhóm tiến trình riêng: dừng app-server kéo theo mọi tiến trình con (bwrap, lệnh shell, git...)
             .process_group(0)
             .spawn()
             .map_err(|e| format!("Không chạy được codex app-server: {e}"))?;
@@ -74,6 +85,7 @@ impl Session {
 
         let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
         let dead = Arc::new(AtomicBool::new(false));
+        let group_gone = Arc::new(AtomicBool::new(false));
 
         // Luồng đọc stdout: đến hết dòng (tiến trình thoát) thì đánh dấu chết
         {
@@ -93,7 +105,12 @@ impl Session {
                             }
                             Some(Incoming::Event(event)) => {
                                 // Không có người nghe thì bỏ qua
-                                let _ = events.send(event);
+                                let _ = events.send(event.clone());
+                                let tagged = CodexAccountEvent::new(account.clone(), event);
+                                let _ = tagged_events.send(tagged.clone());
+                                if let Some(ref global) = global_events {
+                                    let _ = global.send(tagged);
+                                }
                             }
                             None => {}
                         }
@@ -109,12 +126,19 @@ impl Session {
         {
             let pending = pending.clone();
             let dead = dead.clone();
+            let group_gone = group_gone.clone();
             thread::Builder::new()
                 .name("codex-app-server-wait".into())
                 .spawn(move || {
                     let _ = child.wait();
                     dead.store(true, Ordering::SeqCst);
                     lock(&pending).clear();
+                    // Chỉ đánh dấu nhóm đã sạch nếu không còn thành viên nào (inner bwrap có thể vẫn sống sau khi outer thoát)
+                    if let Ok(pgid) = libc::pid_t::try_from(pid) {
+                        if !pgid_alive(pgid) {
+                            group_gone.store(true, Ordering::SeqCst);
+                        }
+                    }
                 })
                 .map_err(|e| format!("Không tạo được luồng chờ codex app-server: {e}"))?;
         }
@@ -124,6 +148,7 @@ impl Session {
             stdin: Mutex::new(Some(stdin)),
             pending,
             dead,
+            group_gone,
             next_id: AtomicU64::new(0),
         }))
     }
@@ -178,15 +203,63 @@ impl Session {
         self.write_line(&rpc::response_line(id, result))
     }
 
-    /// Dừng cả nhóm tiến trình (SIGTERM). Dùng khi tắt server.
+    /// Dừng cả nhóm tiến trình: gửi `SIGTERM`, chờ tối đa [`KILL_GRACE`] rồi leo thang `SIGKILL`
+    /// qua `killpg` nếu nhóm còn sống. Dùng khi tắt server, xóa tài khoản hoặc tái tạo phiên.
     pub(super) fn kill(&self) {
+        let _ = self.kill_with_grace(KILL_GRACE);
+    }
+
+    /// Giống [`Self::kill`] với khoảng chờ `grace` tùy chỉnh. Trả về `true` nếu đã phải leo thang `SIGKILL`.
+    pub(super) fn kill_with_grace(&self, grace: Duration) -> bool {
+        *lock(&self.stdin) = None;
+        self.dead.store(true, Ordering::SeqCst);
+        lock(&self.pending).clear();
+
+        if self.group_gone.load(Ordering::SeqCst) {
+            return false;
+        }
         let Ok(pgid) = libc::pid_t::try_from(self.pid) else {
-            return;
+            return false;
         };
+        if pgid <= 0 {
+            return false;
+        }
+        if !pgid_alive(pgid) {
+            self.group_gone.store(true, Ordering::SeqCst);
+            return false;
+        }
+
         // SAFETY: killpg chỉ gửi tín hiệu tới nhóm tiến trình do chính server tạo (process_group(0) nên pgid = pid).
         unsafe {
             libc::killpg(pgid, libc::SIGTERM);
         }
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline {
+            if !pgid_alive(pgid) {
+                self.group_gone.store(true, Ordering::SeqCst);
+                return false;
+            }
+            thread::sleep(KILL_POLL);
+        }
+
+        if !pgid_alive(pgid) {
+            self.group_gone.store(true, Ordering::SeqCst);
+            return false;
+        }
+
+        // SAFETY: pgid vẫn thuộc nhóm tiến trình do chính server tạo (Linux giữ pgid đến khi mọi thành viên thoát).
+        unsafe {
+            libc::killpg(pgid, libc::SIGKILL);
+        }
+        let after_kill = Instant::now() + KILL_AFTER_SIGKILL_WAIT;
+        while Instant::now() < after_kill {
+            if !pgid_alive(pgid) {
+                self.group_gone.store(true, Ordering::SeqCst);
+                break;
+            }
+            thread::sleep(KILL_POLL);
+        }
+        true
     }
 
     fn write_line(&self, line: &str) -> Result<(), String> {
@@ -208,6 +281,22 @@ impl Session {
         }
         Ok(())
     }
+}
+
+/// Kiểm tra xem nhóm tiến trình `pgid` còn ít nhất một tiến trình nào đang tồn tại hay không.
+pub(super) fn pgid_alive(pgid: libc::pid_t) -> bool {
+    if pgid <= 0 {
+        return false;
+    }
+    // SAFETY: killpg với tín hiệu 0 chỉ kiểm tra tồn tại, không gửi tín hiệu.
+    let rc = unsafe { libc::killpg(pgid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    matches!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EPERM)
+    )
 }
 
 /// Mở (hoặc tạo) file log stderr của app-server. Lỗi thì trả `None`: không để log chặn việc chạy.

@@ -1,13 +1,5 @@
 part of '../chat_canvas_view.dart';
 
-/// Đường dẫn file ảnh mà server cho phép đọc qua `/api/chat/attachment` (png, jpg, jpeg, webp)
-bool isImageFilePath(String path) {
-  final dot = path.lastIndexOf('.');
-  if (dot < 0) return false;
-  const exts = {'png', 'jpg', 'jpeg', 'webp'};
-  return exts.contains(path.substring(dot + 1).toLowerCase());
-}
-
 Iterable<String> _actionImageUrls(AgentStep step) sync* {
   if (step.imageUrls.isNotEmpty) {
     yield* step.imageUrls;
@@ -18,20 +10,9 @@ Iterable<String> _actionImageUrls(AgentStep step) sync* {
       yield* call.imageUrls;
       continue;
     }
-    final url = _toolImageUrl(call);
+    final url = toolImageUrl(call);
     if (url != null) yield url;
   }
-}
-
-String? _toolImageUrl(ToolCallInfo call) {
-  final raw = call.targetPath ?? call.args['image_url'] ?? call.args['path'];
-  if (raw is! String || raw.isEmpty) return null;
-  if (raw.startsWith('/api/chat/attachment?')) return raw;
-  final uri = Uri.tryParse(raw);
-  if (uri == null || (uri.hasScheme && uri.scheme != 'file')) return null;
-  final file = uri.scheme == 'file' ? '/${uri.pathSegments.join('/')}' : raw;
-  if (!isImageFilePath(file)) return null;
-  return '/api/chat/attachment?path=${Uri.encodeQueryComponent(file)}';
 }
 
 class _ChatTurnGroup {

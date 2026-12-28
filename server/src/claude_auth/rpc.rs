@@ -4,11 +4,14 @@
 //! mở link và dán mã dạng `code#state` → `claude_oauth_callback {authorizationCode, state}`.
 //! Song song, `claude_oauth_wait_for_completion` chờ đến khi CLI đăng nhập xong. Không đọc màn hình TUI.
 //! Lỗi khi bắt đầu thì `login.rs` (terminal PTY cũ) vẫn là đường dự phòng.
+//!
+//! Mọi trạng thái lưu theo `Option<String>` (`None` = Main, `Some(id)` = tài khoản sandbox bọc `bwrap`).
 
-use super::{login, publish};
+use super::{login, normalize_account_id, publish_for};
+use crate::cli_sandbox::{self, CliKind};
 use crate::infra::paths;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,21 +40,31 @@ struct Active {
     url: String,
 }
 
-static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
+impl Active {
+    fn close(mut self) {
+        self.shared.close_stdin();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
 
-fn active_lock() -> MutexGuard<'static, Option<Active>> {
+static ACTIVE: Mutex<BTreeMap<Option<String>, Active>> = Mutex::new(BTreeMap::new());
+
+fn active_lock() -> MutexGuard<'static, BTreeMap<Option<String>, Active>> {
     ACTIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Có phiên đăng nhập qua kênh điều khiển đang chờ không
-pub(super) fn active() -> bool {
-    active_lock().is_some()
+/// Có phiên đăng nhập qua kênh điều khiển đang chờ cho tài khoản `account` không
+pub(super) fn active_for(account: Option<&str>) -> bool {
+    let key = normalize_account_id(account);
+    active_lock().contains_key(&key)
 }
 
-/// Link đăng nhập của phiên đang chờ
-pub(super) fn url() -> Option<String> {
+/// Link đăng nhập của phiên đang chờ cho tài khoản `account`
+pub(super) fn url_for(account: Option<&str>) -> Option<String> {
+    let key = normalize_account_id(account);
     active_lock()
-        .as_ref()
+        .get(&key)
         .map(|a| a.url.clone())
         .filter(|u| !u.is_empty())
 }
@@ -149,23 +162,38 @@ fn read_loop(shared: Arc<Shared>, stdout: ChildStdout) {
     }
 }
 
-/// Bắt đầu đăng nhập và trả về link OAuth. Nếu đang có phiên thì trả lại link của phiên đó.
-pub(super) fn start() -> Result<String, String> {
-    if let Some(url) = url() {
+/// Bắt đầu đăng nhập và trả về link OAuth cho tài khoản `account`. Nếu đang có phiên thì trả lại link của phiên đó.
+pub(super) fn start_for(account: Option<&str>) -> Result<String, String> {
+    let key = normalize_account_id(account);
+    if let Some(url) = url_for(key.as_deref()) {
         return Ok(url);
     }
     let bin = crate::claude::code::claude_bin()?;
-    let mut child = Command::new(&bin)
-        .args([
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--no-session-persistence",
-        ])
-        // Thư mục dữ liệu của server, không phải project
-        .current_dir(paths::app_data_dir())
+    let args = [
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--no-session-persistence",
+    ];
+    let mut cmd = match key.as_deref() {
+        None => {
+            let mut cmd = Command::new(&bin);
+            cmd.args(args)
+                // Thư mục dữ liệu của server, không phải project
+                .current_dir(paths::app_data_dir());
+            cmd
+        }
+        Some(acc_id) => {
+            let profile = cli_sandbox::profile_for(CliKind::Claude, acc_id)?;
+            // Trong sandbox không dùng app_data_dir() vì bị HOME riêng che (spike S1 §2);
+            // spec_for_short_query đặt chdir = host_home và bật --die-with-parent.
+            let spec = cli_sandbox::spec_for_short_query(CliKind::Claude, &profile);
+            cli_sandbox::wrap_cli_command(CliKind::Claude, acc_id, &bin, args, &spec)?
+        }
+    };
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -214,41 +242,48 @@ pub(super) fn start() -> Result<String, String> {
         return Err("Claude CLI không trả link đăng nhập".to_string());
     };
     let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
-    *active_lock() = Some(Active {
-        id,
-        shared: Arc::clone(&shared),
-        child,
-        url: url.clone(),
-    });
-    thread::spawn(move || wait_completion(id, shared));
+    let prev = active_lock().insert(
+        key.clone(),
+        Active {
+            id,
+            shared: Arc::clone(&shared),
+            child,
+            url: url.clone(),
+        },
+    );
+    if let Some(prev) = prev {
+        prev.close();
+    }
+    thread::spawn(move || wait_completion(key, id, shared));
     Ok(url)
 }
 
-/// Chờ CLI báo đăng nhập xong (hoặc hết giờ / bị hủy), rồi cập nhật trạng thái
-fn wait_completion(id: u64, shared: Arc<Shared>) {
+/// Chờ CLI báo đăng nhập xong (hoặc hết giờ / bị hủy), rồi cập nhật trạng thái của đúng tài khoản
+fn wait_completion(account: Option<String>, id: u64, shared: Arc<Shared>) {
     let result = shared.request("claude_oauth_wait_for_completion", json!({}), LOGIN_TTL);
     let taken = {
-        let mut slot = active_lock();
-        if slot.as_ref().is_some_and(|a| a.id == id) {
-            slot.take()
+        let mut map = active_lock();
+        if map.get(&account).is_some_and(|a| a.id == id) {
+            map.remove(&account)
         } else {
             None
         }
     };
     // Đã bị hủy hoặc đã thay bằng phiên khác: không cập nhật gì
-    let Some(mut active) = taken else {
+    let Some(active) = taken else {
         return;
     };
-    shared.close_stdin();
-    let _ = active.child.kill();
-    let _ = active.child.wait();
+    active.close();
     match result {
         Ok(_) => {
-            let info = login::cli_auth_status().unwrap_or_default();
+            let info = login::cli_auth_status_fresh_for(account.as_deref()).unwrap_or_default();
             if info.logged_in {
-                // Đăng nhập xong: lấy danh sách model từ API và lưu vào DB để UI dùng sau này
-                crate::claude::code::save_claude_model_ids_from_api();
-                publish(
+                // Chỉ tài khoản chính mới cập nhật danh sách model Main trong DB
+                if account.is_none() {
+                    crate::claude::code::save_claude_model_ids_from_api();
+                }
+                publish_for(
+                    account.as_deref(),
                     "logged_in",
                     true,
                     &info.email,
@@ -257,7 +292,8 @@ fn wait_completion(id: u64, shared: Arc<Shared>) {
                     "",
                 );
             } else {
-                publish(
+                publish_for(
+                    account.as_deref(),
                     "failed",
                     false,
                     "",
@@ -267,7 +303,8 @@ fn wait_completion(id: u64, shared: Arc<Shared>) {
                 );
             }
         }
-        Err(e) => publish(
+        Err(e) => publish_for(
+            account.as_deref(),
             "failed",
             false,
             "",
@@ -278,17 +315,18 @@ fn wait_completion(id: u64, shared: Arc<Shared>) {
     }
 }
 
-/// Gửi mã xác thực người dùng dán vào (dạng `code#state`, hoặc chỉ `code`)
-pub(super) fn submit(raw: &str) -> Result<(), String> {
+/// Gửi mã xác thực người dùng dán vào (dạng `code#state`, hoặc chỉ `code`) cho đúng tài khoản
+pub(super) fn submit_for(account: Option<&str>, raw: &str) -> Result<(), String> {
+    let key = normalize_account_id(account);
     let raw = raw.trim();
     if raw.is_empty() {
         return Err("Thiếu mã xác thực.".to_string());
     }
     let (code, state) = raw.split_once('#').unwrap_or((raw, ""));
     let (shared, url) = {
-        let slot = active_lock();
-        let active = slot
-            .as_ref()
+        let map = active_lock();
+        let active = map
+            .get(&key)
             .ok_or("Chưa có phiên đăng nhập đang chờ. Hãy bấm đăng nhập để lấy link mới.")?;
         (Arc::clone(&active.shared), active.url.clone())
     };
@@ -297,17 +335,26 @@ pub(super) fn submit(raw: &str) -> Result<(), String> {
         json!({ "authorizationCode": code, "state": state }),
         REQUEST_TIMEOUT,
     )?;
-    publish("verifying", false, "", "", &url, "");
+    publish_for(key.as_deref(), "verifying", false, "", "", &url, "");
     Ok(())
 }
 
-/// Hủy phiên đăng nhập đang chờ: đóng CLI. Không có thì không làm gì.
-pub(super) fn cancel() {
-    let taken = active_lock().take();
-    if let Some(mut active) = taken {
-        active.shared.close_stdin();
-        let _ = active.child.kill();
-        let _ = active.child.wait();
-        publish("cancelled", false, "", "", "", "");
+/// Hủy phiên đăng nhập đang chờ của tài khoản `account`: đóng CLI. Không có thì không làm gì.
+pub(super) fn cancel_for(account: Option<&str>) {
+    let key = normalize_account_id(account);
+    let taken = active_lock().remove(&key);
+    if let Some(active) = taken {
+        active.close();
+        publish_for(key.as_deref(), "cancelled", false, "", "", "", "");
+    }
+}
+
+/// Quên phiên RPC đang chờ của tài khoản sandbox khi xóa tài khoản (không phát event).
+pub(super) fn forget_account(id: &str) {
+    let Some(id) = normalize_account_id(Some(id)) else {
+        return;
+    };
+    if let Some(active) = active_lock().remove(&Some(id)) {
+        active.close();
     }
 }

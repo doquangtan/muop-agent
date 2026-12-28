@@ -24,12 +24,15 @@ Tài liệu này mô tả toàn bộ REST API và sự kiện Socket.IO do Rust 
 10. [File trên server](#10-file-trên-server)
 11. [Đăng nhập agy](#11-đăng-nhập-agy)
 12. [Đăng nhập Claude Code](#12-đăng-nhập-claude-code)
+    - [Đăng nhập Codex](#12b-đăng-nhập-codex)
+    - [Tài khoản sandbox Claude và Codex](#12c-tài-khoản-sandbox-claude-và-codex)
 13. [Khởi tạo server (setup)](#13-khởi-tạo-server-setup)
 14. [Máy SSH](#14-máy-ssh)
 15. [Language server và mã nguồn](#15-language-server-và-mã-nguồn)
 16. [Docker qua SSH](#16-docker-qua-ssh)
 17. [Socket.IO](#17-socketio)
 26. [Cập nhật OTA (`/api/update/*` & `release-*` CLI)](#26-cập-nhật-ota-apiupdate--release--cli)
+27. [Thùng rác](#27-thùng-rác)
 
 ---
 
@@ -37,11 +40,13 @@ Tài liệu này mô tả toàn bộ REST API và sự kiện Socket.IO do Rust 
 
 ### `GET /api/sessions`
 
-`{ "sessions": [SessionSummary] }`: tóm tắt mọi conversation (không kèm steps, files, lanes). Tối đa 500.
+`{ "sessions": [SessionSummary] }`: tóm tắt mọi conversation (không kèm steps, files, lanes). Tối đa 500. Mỗi mục Claude/Codex sandbox có `cliAccountId` (`sb-...`). Trường này được bỏ qua với Main và các provider khác. agy dùng `agyAccountId`.
 
 ### `GET /api/meta`
 
 `MetaPayload`: `projects`, `availableModels`, `agySandboxModels` (`[{accountId, label, modelIds}]`: model agy của từng tài khoản sandbox đang đăng nhập, lấy qua `agy acp` của đúng tài khoản; rỗng nếu chưa có), `effortLevels`, `modelLabels`, `modelContextLimits`, `hostname`, `lanIps`, `port`, `timestamp`. Khi chưa sẵn sàng trả `{ "error": "meta không sẵn sàng" }`.
+
+REST trả thêm `claudeSandboxModels` và `codexSandboxModels`. Mỗi trường là mảng `[{ accountId, label, modelIds, modelLabels }]`, rỗng khi chưa có model trong cache. `label` là nhãn tài khoản, `modelIds` chứa id model gốc và `modelLabels` ánh xạ id gốc sang tên hiển thị. Khi gửi model sandbox, ghép `@<accountId>` vào id sau hậu tố mức. Dùng REST để lấy hai mảng này. Payload `meta:update` hiện chưa chứa hai trường đó.
 
 `effortLevels` là các mức suy nghĩ CLI `claude` hỗ trợ, đọc từ `claude --help` (ví dụ `low, medium, high, xhigh, max`). Model Claude được phát dạng `claude-cli:<model>-<mức>`; khi chạy server tách hậu tố và truyền `--effort <mức>`. Rỗng nếu không đọc được CLI.
 
@@ -68,23 +73,21 @@ Kiểm tra server sống:
 
 ### `GET /api/quota`
 
-`QuotaSnapshot`: `{ "agy": QuotaReport, "claude": QuotaReport, "codex": QuotaReport }`. Ba nguồn lấy song song; nguồn lỗi thì `error` ghi lý do, nguồn còn lại vẫn có dữ liệu. Quota agy lấy từ hub do server quản lý; chưa có trong DB thì server hỏi hub ngay (lần đầu có thể tới khoảng 60 giây). Quota Codex gọi `account/rateLimits/read` (xem `GET /api/quota/codex`).
+`QuotaSnapshot` có dạng `{ "agy": QuotaReport, "claude": QuotaReport, "codex": QuotaReport }` và chứa quota Main của ba provider. Các route quota đọc dữ liệu đã lưu. Watcher, lượt chat và thông báo từ CLI cập nhật dữ liệu nền.
 
-`QuotaReport`: `{ "provider": "agy" | "claude" | "codex", "groups": [ModelQuotaGroup], "error": "" }`. `ModelQuotaGroup`: `{ displayName, description, buckets: [ModelQuotaBucket] }`. `ModelQuotaBucket`: `{ bucketId, displayName, description, window, remainingFraction, remainingPercent, resetTime }`.
-
-Không có dữ liệu thì `groups` rỗng và `error` ghi lý do; server không trả số cũ hay số mặc định.
+`QuotaReport` có dạng `{ "provider": "agy" | "claude" | "codex", "groups": [ModelQuotaGroup], "error": "" }`. `ModelQuotaGroup` gồm `{ displayName, description, buckets: [ModelQuotaBucket] }`. `ModelQuotaBucket` gồm `{ bucketId, displayName, description, window, remainingFraction, remainingPercent, resetTime }`. Khi thiếu dữ liệu, `groups` rỗng và `error` ghi lý do.
 
 ### `GET /api/quota/agy`
 
-Quota Antigravity, đọc từ bảng `agy_account` (hub do server quản lý). Không còn đọc TUI. Query tùy chọn `accountId`: thiếu hoặc rỗng = tài khoản Main; `accountId=sb-...` = quota của đúng tài khoản sandbox (id sai định dạng hoặc không tồn tại trả `error` tiếng Việt, HTTP 200). Xem mục 11.1.
+Đọc quota Antigravity đã lưu từ hub. Query tùy chọn `accountId` chọn tài khoản như mục 11.1.
 
 ### `GET /api/quota/claude`
 
-Quota Claude Code CLI, đọc từ endpoint usage của Anthropic (không phụ thuộc tiến trình).
+Đọc quota Claude đã lưu từ kênh control `get_usage` và sự kiện rate limit. Query `accountId` thiếu, rỗng hoặc `main` chọn Main. Mã `sb-...` chọn tài khoản Claude sandbox. Mã sai định dạng hoặc tài khoản không tồn tại trả HTTP 200, `groups: []` và `error` tiếng Việt.
 
 ### `GET /api/quota/codex`
 
-`QuotaReport` của Codex (ChatGPT), đọc `account/rateLimits/read` của codex app-server. Nhóm `Codex (<gói>)` có hai bucket: `five_hour` (cửa sổ ≤ 6 giờ, `window: "5h"`, nhãn "Phiên 5 giờ") và `seven_day` (cửa sổ ≥ 7 ngày, `window: "weekly"`, nhãn "Tuần"). `remainingPercent` = 100 − `usedPercent`; `resetTime` là RFC 3339 (rỗng khi cửa sổ đã reset). Notification `account/rateLimits/updated` cập nhật báo cáo và đẩy `quotas:update`. Không đăng nhập hoặc lỗi thì `groups` rỗng và `error` ghi lý do.
+Đọc quota Codex đã lưu từ `account/rateLimits/read` hoặc `account/rateLimits/updated`. Query `accountId` là tùy chọn. Quy tắc chọn tài khoản và báo lỗi giống route Claude. Nhóm `Codex (<gói>)` có các bucket `five_hour` (cửa sổ ≤ 6 giờ, `window: "5h"`) và `seven_day` (cửa sổ ≥ 7 ngày, `window: "weekly"`) khi có dữ liệu. `remainingPercent` = 100 − `usedPercent`. `resetTime` dùng RFC 3339 và có thể rỗng.
 
 ---
 
@@ -95,6 +98,8 @@ Quota Claude Code CLI, đọc từ endpoint usage của Anthropic (không phụ 
 Alias: `GET /api/session/detail?id=<sessionId>`.
 
 Trả `ConversationSession`: `id`, `title`, `createdAt`, `updatedAt`, `status`, `currentPhase`, `steps` (tối đa 100 bước gần nhất), `subagentLanes`, `lanesLoaded`, `filesTouched`, `selectedModel`, `contextTokens`, `contextModel`, và các trường khác. Thiếu `id` trả 400 (`{"error": "Missing session id"}`), không tìm thấy trả 404.
+
+Chi tiết session Claude/Codex sandbox có thêm `cliAccountId`, cùng quy ước với `GET /api/sessions`. Route context ở mục này định tuyến theo session và tài khoản đã gắn.
 
 Lượt đang chạy được lấy từ stream hiện tại, nên trạng thái `running` đúng khi mở conversation.
 
@@ -227,9 +232,10 @@ Gửi một prompt tới agent. Body `ChatSendRequest`:
 | `projectPath` | string | Thư mục làm việc. |
 | `conversationId` | string | Để trống để tạo conversation mới. |
 | `agentName` | string | Ví dụ `Coordinator`. |
-| `model` | string | `claude-cli:<model-id>` hoặc `agy:<model>`. |
+| `model` | string | `claude-cli:<model-id>`, `codex:<model>-<mức>` hoặc `agy:<model>`. Hậu tố `@<accountId>` chỉ định sandbox. |
 | `images` | array | Đính kèm (ảnh và tệp bất kỳ): `[{ "name", "mimeType", "dataBase64" }]`. Tối đa 10 đính kèm mỗi tin, trong đó tối đa 6 ảnh; mỗi ảnh và mỗi tệp tối đa 20MB (ảnh tính trước khi thu nhỏ). Server phân loại theo NỘI DUNG THẬT (PNG/JPEG/WebP là ảnh, mọi thứ khác là tệp), không tin `mimeType`. Vượt giới hạn: HTTP 400 với lỗi tiếng Việt, không lưu gì. Tin chỉ có tệp mà không có chữ dùng câu mặc định "Hãy đọc các tệp đính kèm.". |
 | `agyAccountId` | string \| null | Tài khoản agy sandbox (`sb-...`) cho conversation MỚI của provider agy. Rỗng/thiếu = Main. Conversation đã có thì dùng tài khoản đã gắn; xem mục 11.1. |
+| `cliAccountId` | string \| null | Trường bổ sung của REST để chọn tài khoản Claude/Codex (`sb-...` hoặc `main`). Khi gửi vào conversation hiện có, đổi tài khoản có thể định tuyến qua bàn giao (mục 23). |
 | `clientMessageId` | string | Mã do app cấp, MỖI ý định gửi một mã (nút gửi, Enter và thử lại cùng một ý định dùng chung mã; hai tin giống hệt do người dùng chủ động gửi có hai mã khác nhau). Server đăng ký mã trước khi chạy provider: gửi lại cùng mã và cùng nội dung trả kết quả cũ, không chạy lượt thứ hai; cùng mã khác nội dung trả lỗi `clientMessageConflict`. Khóa giữ 7 ngày. |
 
 Phản hồi (dùng chung cho `POST /api/chat/send`, ack của socket `chat:send` và `GET /api/chat/message-status`):
@@ -283,6 +289,8 @@ Quyền `ask`/`full` của provider. Body POST: `{ "provider", "mode": "ask"|"fu
 - Phản hồi `agy` có thêm `accountId` (khóa tài khoản: `main` hoặc `sb-...`). Đã đối chiếu với `handle_permission_mode_get` (`api/chat.rs`); route thật là `/api/settings/permission`, không có `/api/permission-mode`. Daemon bản cũ chưa trả trường này (chưa kiểm chứng trên bản mới).
 - Sandbox thiếu hub (chưa có token trong keyring hoặc hub không chạy): `{ "ok": false, "error": "Tài khoản sandbox <nhãn> chưa có hub (cần đăng nhập lại để ghi token vào keyring)" }`. Không rơi về Main.
 - Id sai định dạng hoặc sandbox không tồn tại: `ok: false` với lỗi tiếng Việt.
+
+Với `claude` (alias `claude-cli`) và `codex`, liên kết sandbox của `conversationId` được ưu tiên trước `accountId`. Khi chưa có liên kết, `accountId` thiếu, rỗng hoặc `main` chọn Main. GET và POST thành công trả `accountId` đã chọn (`""` cho Main). `mode` dùng chung theo provider, nên POST đổi chế độ của cả Main và các sandbox cùng provider. Mã sandbox sai hoặc tài khoản không tồn tại trả `ok: false`.
 
 Lỗi nghiệp vụ trả HTTP 200 với `ok: false`. Steer và hủy lượt agy đi qua hub của tài khoản gắn với conversation, không đổi API.
 
@@ -349,9 +357,9 @@ Body `CreateProjectRequest`: `{ "name", "template": "standard", "description" }`
 
 Alias: `?name=<projectName>`. Phản hồi `ProjectAgentsResponse`: `{ "ok", "projectPath", "projectName", "availableAgents", "customAgents", "skills", "rules", "error" }`.
 
-### `GET /api/claude/extensions?path=<projectPath>`
+### `GET /api/claude/extensions?path=<projectPath>[&accountId=<id>]`
 
-Phản hồi `{ "ok", "items": [CustomAgentSpec] }`: skill, agent, command của Claude Code trong project.
+Phản hồi `{ "ok", "items": [CustomAgentSpec] }` gồm skill, agent và command. Ưu tiên `<projectPath>/.claude` rồi đến `.claude` trong HOME của tài khoản đã chọn. `accountId` thiếu, rỗng hoặc `main` dùng HOME Main. Mã sai định dạng trả 400, tài khoản không tồn tại trả 404, lỗi đọc hoặc quét trả 500 với `{ ok: false, items: [], error }`.
 
 ---
 
@@ -433,7 +441,7 @@ Hiệu lực khi mức quota 5h còn lại tối thiểu > 0:
 Chỉ đọc quota đã lưu (DB), không gọi CLI. `conversationId` là root hoặc thành viên của chuỗi (tool MCP nhận `parentConversationId`). Phản hồi `{ok, coordinatorModel, ceilingPct, providers, models, advice}`:
 
 - `coordinatorModel`, `ceilingPct`: điều phối viên hiện tại của cây và mức quota 5h còn lại tối thiểu (`coordinatorQuotaCeilingPct`, 0 = tắt).
-- `providers[]`: gộp theo nhóm quota thực (`claude-cli`, `agy-gemini`, `agy-claude-gpt`, `codex`; chỉ có khi đã có dữ liệu quota hoặc có model của CLI đó trong bảng Priority). Mỗi mục: `provider`, `label`, `sharedWithCoordinator`, `runningTasks` (task `queued`/`running` của cây dùng nhóm quota này), `remainingPct` (quota 5h còn lại, hoặc `null`), `fiveHour` và `weekly` (`{usedPct, remainingPct, resetsAt}` hoặc `null` khi không có dữ liệu; cửa sổ đã qua `resetsAt` coi như còn 100% và `resetsAt: null`), `blockedByCeiling` (quota 5h còn lại < mức tối thiểu), `reason` (rỗng khi không bị chặn).
+- `providers[]`: gộp theo nhóm quota thực (`claude-cli`, `agy-gemini`, `agy-claude-gpt`, `codex`; chỉ có khi đã có dữ liệu quota hoặc có model của CLI đó trong bảng Priority). Nhóm sandbox dùng khóa có hậu tố `@<accountId>` và nhãn tài khoản. Mỗi mục có `provider`, `label`, `sharedWithCoordinator`, `runningTasks` (task `queued`/`running` của cây dùng nhóm quota này), `remainingPct` (quota 5h còn lại, hoặc `null`), `fiveHour` và `weekly` (`{usedPct, remainingPct, resetsAt}` hoặc `null` khi không có dữ liệu; cửa sổ đã qua `resetsAt` coi như còn 100% và `resetsAt: null`), `blockedByCeiling` (quota 5h còn lại < mức tối thiểu), `reason` (rỗng khi không bị chặn).
 - `models[]`: bảng Priority hiện hành: `model`, `available`, `reason` (rỗng khi khả dụng; gồm lý do quota 5h còn lại dưới mức tối thiểu), `running`, `maxConcurrent`, `quotaPct` (quota còn lại, hoặc `null`), `remainingPct` (quota 5h còn lại, hoặc `null`).
 - `advice[]`: câu khuyên tiếng Việt (CLI của điều phối viên đang bị chặn do quota 5h còn lại thấp, CLI hết quota, CLI ít việc nhất không phải của điều phối viên, và nhắc quota chỉ là cổng chặn, không dồn việc vào một CLI chỉ vì còn nhiều quota).
 
@@ -527,7 +535,7 @@ Trường mới trong DTO kế hoạch:
 
 Đổi điều phối viên (PM) của kế hoạch đang chạy, ví dụ khi model điều phối bị giới hạn. Body `{conversationId, model, reason?, clientMessageId?}`. `conversationId` là root hoặc một thành viên của chuỗi conversation; `model` phải có trong danh sách model hiện có (`GET /api/meta`); `reason` mặc định là "không còn phản hồi / hết quota"; `clientMessageId` khử trùng khi gửi lại cùng yêu cầu.
 
-Quy trình: (1) kiểm tra root có kế hoạch PM `pending_approval`/`approved`/`executing`/`verifying`/`needs_fix`; (2) nếu chuỗi điều phối đang có lượt chạy thì dừng và chờ stream kết thúc tối đa 15 giây (không dừng worker con của kế hoạch); (3) gửi khối `<muop-pm-coordinator-takeover>` tới model mới bằng cùng đường với `POST /api/chat/send` (`pmMode: true`, mã tin `pm-coordinator:<root>:<…>`, được miễn khóa `pmLocked`): cùng provider chỉ đổi model của conversation, khác provider thì tạo thành viên chuỗi mới theo `POST /api/chat/handoff`; (4) lưu model vào `conversation_models` và ghi sự kiện `coordinator_changed`.
+Quy trình: (1) kiểm tra root có kế hoạch PM `pending_approval`/`approved`/`executing`/`verifying`/`needs_fix`; (2) nếu chuỗi điều phối đang có lượt chạy thì dừng và chờ stream kết thúc tối đa 15 giây (không dừng worker con của kế hoạch); (3) gửi khối `<muop-pm-coordinator-takeover>` tới model mới bằng cùng đường với `POST /api/chat/send` (`pmMode: true`, mã tin `pm-coordinator:<root>:<…>`, được miễn khóa `pmLocked`): cùng provider và cùng tài khoản thì dùng conversation hiện tại, khác provider hoặc tài khoản thì bàn giao theo mục 23; (4) lưu model vào `conversation_models` và ghi sự kiện `coordinator_changed`.
 
 Khối chuyển giao gồm `planId`, trạng thái và mục tiêu kế hoạch, danh sách task (id, tiêu đề, trạng thái, model, `taskId`), quyết định đang chờ và hạn, tối đa 20 sự kiện gần nhất (kể cả đã ack, đánh dấu sự kiện chưa ack), mốc `ackedSeq`, và `parentConversationId` BẮT BUỘC dùng là root của chuỗi (không phải id conversation thành viên). Việc cần làm ngay: `delegate_plan_status`, rồi `pm_next_event(parentConversationId=<root>, afterSeq=<ackedSeq>)` và tiếp tục vòng lặp.
 
@@ -647,6 +655,14 @@ Trả `{ "conversationId", "model" }`. Thiếu `id` trả 400.
 ### `POST /api/conversation/model`
 
 Body `{ "conversationId", "model" }`. Phản hồi `{ "ok", "conversationId", "model" }`. Thiếu một trong hai trả 400; lưu lỗi trả 500.
+
+### `GET /api/conversation/cli-account?id=<conversationId>`, `PUT /api/conversation/cli-account`
+
+GET đọc liên kết (chấp nhận alias query `conversationId`) và trả `{ ok: true, conversationId, provider, accountId }`. Khi chưa gắn, `provider` và `accountId` là `null`.
+
+PUT nhận `{ conversationId, provider?, accountId? }` và trả cùng dạng. Khi gắn sandbox, `provider` là `claude-cli` (alias `claude`) hoặc `codex`, `accountId` là `sb-...`. Khi gỡ, bỏ `accountId` hoặc gửi `null`, chuỗi rỗng hay `main`. Phản hồi PUT khi gỡ có `accountId: null` và trả provider chuẩn nếu đã gửi. PUT ghi liên kết trong DB. Đổi tài khoản của chat đã có lịch sử dùng luồng bàn giao ở mục 23.
+
+Lỗi trả `{ ok: false, error }` với 400 khi thiếu id hoặc tham số không hợp lệ, 404 khi sandbox không tồn tại, 409 khi conversation còn lượt chạy và 500 khi lỗi nội bộ.
 
 ### `POST /api/model/context-limit`
 
@@ -785,23 +801,27 @@ Lỗi nghiệp vụ của các route `auth/*` (id sai, tài khoản không có) 
 
 ## 12. Đăng nhập Claude Code
 
-`ClaudeAuthResponse`: `{ "ok", "loggedIn", "email", "subscriptionType", "loginUrl", "error" }`. `loginUrl` là link Anthropic đang chờ mã xác thực (rỗng nếu không có phiên đăng nhập).
+REST trả `{ "ok", "accountId", "loggedIn", "email", "subscriptionType", "loginUrl", "error" }`. `accountId` là `sb-...` cho sandbox hoặc `""` cho Main. `loginUrl` là link Anthropic đang chờ mã xác thực và rỗng khi chưa có link. Lỗi nghiệp vụ trả HTTP 200 với `ok: false` và `error`.
+
+Tất cả route và alias dưới đây nhận `?accountId=<id>`. POST cũng nhận trường tùy chọn `accountId` trong body JSON. Giá trị sandbox trong body ưu tiên hơn query. Thiếu, rỗng hay `main` ở cả hai nguồn chọn Main.
 
 | Method | Path | Ghi chú |
 | :--- | :--- | :--- |
 | GET | `/api/claude/auth/status` | Trạng thái đăng nhập. |
 | POST | `/api/claude/auth/logout` | Đăng xuất. |
 | POST | `/api/claude/auth/login/start` | Alias: `/api/claude/auth/start`. |
-| POST | `/api/claude/auth/login/submit` | Alias: `/api/claude/auth/submit`. Body `{ "code": "..." }`. |
+| POST | `/api/claude/auth/login/submit` | Alias: `/api/claude/auth/submit`. Body `{ "code": "...", "accountId"? }`. Kết quả xác thực đi qua `claude:auth:update`. |
 | POST | `/api/claude/auth/login/cancel` | Alias: `/api/claude/auth/cancel`. |
 
 ---
 
 ## 12b. Đăng nhập Codex
 
-`CodexAuthEvent`: `{ "ok", "phase", "loggedIn", "email", "planType", "loginUrl", "error" }`. `phase`: `idle | logged_out | waiting_login | logged_in | cancelled | failed`. Lỗi nghiệp vụ nằm trong `phase`/`error` với HTTP 200 (`ok: false` khi `phase` là `failed`). `loginUrl` là link ChatGPT đang chờ trình duyệt (rỗng nếu không có lần đăng nhập).
+`CodexAuthEvent` gồm `{ "ok", "accountId", "phase", "loggedIn", "email", "planType", "loginUrl", "error" }`. `phase`: `idle | logged_out | waiting_login | logged_in | cancelled | failed`. Lỗi nghiệp vụ nằm trong `phase`/`error` với HTTP 200 (`ok: false` khi `phase` là `failed`). `loginUrl` là link ChatGPT đang chờ trình duyệt (rỗng nếu không có lần đăng nhập).
 
-Trạng thái đọc bằng `account/read` của `codex app-server`. Đăng nhập ChatGPT: server gọi `account/login/start` rồi trả link; khi người dùng hoàn tất trên trình duyệt, app-server gửi notification `account/login/completed` và server đẩy `codex:auth:update` cùng `quotas:update`. Đăng nhập thành công thì server làm mới danh sách model `codex:*`. Đăng xuất xóa danh sách model và quota Codex đã lưu.
+Các route và alias nhận `accountId` tùy chọn như mục 12. Phản hồi dùng `accountId: ""` cho Main và `sb-...` cho sandbox. `account/read` đọc trạng thái qua app-server của tài khoản đó. `account/login/start` trả link OAuth ChatGPT. Server chỉ cho phép một phiên đăng nhập Codex chờ callback `127.0.0.1:1455` giữa Main và các sandbox. Nếu tài khoản khác đang chờ, phản hồi có `ok: false` và `error`.
+
+Notification `account/login/completed` đưa trạng thái của tài khoản vào `codex:auth:update`. Đăng nhập thành công kích hoạt làm mới model và quota. Đăng xuất xóa cache model và quota của tài khoản đã chọn.
 
 | Method | Path | Ghi chú |
 | :--- | :--- | :--- |
@@ -813,6 +833,27 @@ Trạng thái đọc bằng `account/read` của `codex app-server`. Đăng nh�
 Model `codex:*` xuất hiện trong `GET /api/meta` (và `modelLabels`) chỉ khi đã đăng nhập. Id có dạng `codex:<model>-<mức suy luận>`, lấy từ `model/list` (mỗi mức suy luận trong `supportedReasoningEfforts` là một id; model ẩn bỏ qua). Danh sách cache 10 phút.
 
 Công cụ `codex` được kiểm tra trong `GET /api/setup/status` (mục `tools`, nhóm `cli`) và chọn bằng `setup:select` / `POST /api/setup/select` cùng `agy` và `claude`. Codex không tự cài: hiển thị gợi ý `npm i -g @openai/codex`.
+
+---
+
+## 12c. Tài khoản sandbox Claude và Codex
+
+Dùng cùng hợp đồng cho `<cli>` là `claude` hoặc `codex`. Sandbox cần Linux và `bwrap`. Mỗi tài khoản có HOME riêng và mã mới dạng `sb-` + 12 ký tự hex thường. Kiến trúc và trạng thái kiểm thử ở [mục 8.32](handoff/8.32-cli-sandbox-claude-codex.md).
+
+- Phản hồi khả dụng gồm `{ supported, bwrapPath, reason }`. Ngoài Linux hoặc thiếu `bwrap`, `supported: false` và `reason` ghi lý do.
+- `CliSandboxAccount` gồm `{ id, label, provider, createdAt, loggedIn, email, plan, shareGit, shareSsh, processRunning, supported }`. `provider` là `claude-cli` hoặc `codex`. `createdAt` là RFC 3339. `processRunning` cho biết có tiến trình CLI của tài khoản đó.
+
+| Method | Path | Body | Phản hồi |
+| :--- | :--- | :--- | :--- |
+| GET | `/api/<cli>/sandbox` | — | Trạng thái khả dụng. |
+| GET | `/api/<cli>/sandbox/accounts` | — | Mảng `CliSandboxAccount`. |
+| POST | `/api/<cli>/sandbox/accounts` | `{ label }` | Tạo profile, gieo cấu hình mặc định và trả `CliSandboxAccount`. |
+| PATCH | `/api/<cli>/sandbox/accounts/:id` | `{ label?, shareGit?, shareSsh? }` | Trả `CliSandboxAccount` sau khi cập nhật. Bỏ trường để giữ nguyên. Nhãn rỗng chỉ hợp lệ khi gửi cờ chia sẻ. |
+| DELETE | `/api/<cli>/sandbox/accounts/:id` | — | `{ ok, id, provider, profileRemoved, transcriptsRemoved, message }`. Xóa liên kết DB và profile chứa transcript. Hai cờ là `false` nếu profile đã vắng trên đĩa. |
+
+Nhãn có từ 1 đến 60 ký tự sau khi bỏ khoảng trắng hai đầu và không chứa ký tự điều khiển. Hai cờ chia sẻ mặc định tắt. Khi cờ thay đổi, tiến trình của tài khoản được dừng để áp dụng bind mới ở lần khởi chạy sau. Lỗi nghiệp vụ trả `{ ok: false, error }` với 400 cho đầu vào sai, 404 cho tài khoản không tồn tại, 409 khi tạo trên máy thiếu hỗ trợ, trùng nhãn trong cùng provider (so không phân biệt hoa thường), hoặc xóa/đổi cờ trong khi còn lượt chạy. Lỗi nội bộ trả 500.
+
+Dùng các route `/api/<cli>/auth/*` với `accountId` để đăng nhập. Liên kết conversation dùng `/api/conversation/cli-account` (mục 9).
 
 ---
 
@@ -950,11 +991,9 @@ Ngay khi kết nối, server gửi: `retry:update`, `screen:status`, `setup:upda
 | `agy:auth:cancel` | | `AgyAuthEvent`. |
 | `agy:auth:logout` | | `AgyAuthEvent`. |
 | `accounts:status` | | `AgyAuthEvent`. |
-| `claude:auth:status` | | `ClaudeAuthResponse`. |
-| `claude:auth:start` | | `ClaudeAuthResponse`. |
-| `claude:auth:submit` | `{ "code" }` | `ClaudeAuthResponse`. |
-| `claude:auth:cancel` | | `ClaudeAuthResponse`. |
-| `claude:auth:logout` | | `ClaudeAuthResponse`. |
+| `claude:auth:status`, `claude:auth:start`, `claude:auth:cancel`, `claude:auth:logout` | `{ accountId? }` | `ClaudeAuthEvent` kèm `accountId`. |
+| `claude:auth:submit` | `{ code, accountId? }` | `ClaudeAuthEvent` kèm `accountId`. |
+| `codex:auth:status`, `codex:auth:start`, `codex:auth:cancel`, `codex:auth:logout` | `{ accountId? }` | `CodexAuthEvent` (mục 12b). |
 | `setup:status` | | `SetupStatus`. |
 | `setup:tool-path` | `{ tool, path }` | `SetupStatus` (ack). Cùng quy tắc với `POST /api/setup/tool-path`. |
 | `setup:workspace` | `{ path }` | `SetupStatus` (ack). Cùng quy tắc với `POST /api/setup/workspace`. |
@@ -978,8 +1017,8 @@ Ngay khi kết nối, server gửi: `retry:update`, `screen:status`, `setup:upda
 | `conversation:update` | Bước/trạng thái của conversation đổi (chỉ vào room `conversation:<rootId>`) | `{ rootId, fromCursor, toCursor, upserts: [AgentStep], removedStepIds, session? }`. `session` (metadata, không có `steps`) chỉ ở gói cuối của một đợt. Áp dụng khi `fromCursor` bằng cursor hiện có. |
 | `session:removed` | Conversation bị xóa khỏi đĩa | `{ "id" }`. |
 | `projects:update` | Danh sách project thay đổi | Mảng `ProjectWorkspace`. |
-| `quotas:update` | Số liệu quota đổi (và khi kết nối) | `QuotaSnapshot`: `{ "agy": QuotaReport, "claude": QuotaReport, "codex": QuotaReport }` (mục 1). `codex` chỉ có khi server đã có báo cáo Codex (sau `GET /api/quota*`, notification `account/rateLimits/updated`, hoặc đăng nhập/đăng xuất Codex). Watcher quota của chat chưa gộp Codex nên các lần phát đó không có `codex`. Client tải lại quota khi nhận. |
-| `codex:auth:update` | Khi kết nối và khi trạng thái đăng nhập Codex đổi (chỉ phát khi nội dung đổi) | `CodexAuthEvent` (mục 12b). Ack của `codex:auth:status`, `codex:auth:start`, `codex:auth:cancel`, `codex:auth:logout` cùng dạng. |
+| `quotas:update` | Khi kết nối hoặc cập nhật quota | `QuotaSnapshot` cho Main. Event riêng cho Claude/Codex sandbox chứa `{ accountId, provider, claude: QuotaReport }` hoặc `{ accountId, provider, codex: QuotaReport }`. `provider` lần lượt là `claude` hoặc `codex`. |
+| `codex:auth:update` | Khi kết nối và khi trạng thái đổi | `CodexAuthEvent` (mục 12b), gồm `accountId` (`""` cho Main). Khi kết nối gửi Main và các sandbox đã có trạng thái. |
 | `schedule:update` | Khi kết nối và mỗi lần lịch hẹn giờ đổi | Mảng `ScheduledSendDto` (xem `POST /api/chat/schedule`), sớm nhất trước. |
 | `schedule:result` | Khi máy chủ gửi xong một tin hẹn giờ | `{ id, conversationId, ok, error }`. |
 | `retry:decision:update` | Khi kết nối và mỗi lần quyết định chờ xác nhận đổi (auto retry tắt, lượt bị giới hạn) | Mảng `RetryDecisionDto`: `conversationId`, `provider`, `reason` (lỗi gốc), `attempt`, `maxAttempts`, `createdAt` (RFC3339). Lưu trong SQLite nên còn sau khi khởi động lại. |
@@ -992,7 +1031,7 @@ Ngay khi kết nối, server gửi: `retry:update`, `screen:status`, `setup:upda
 | `setup:update` | Khi kết nối và khi tiến trình cài đổi | `SetupStatus`, kèm `job.log` 300 dòng cuối. |
 | `update:status` | Khi kết nối và mỗi khi cấu hình, trạng thái hoặc tiến độ cập nhật OTA đổi | `UpdateStatus` (mục 26.1). |
 | `agy:auth:update` | Khi kết nối và khi trạng thái đăng nhập agy đổi (chỉ phát khi nội dung đổi) | `AgyAuthEvent`. |
-| `claude:auth:update` | Khi kết nối và khi trạng thái đăng nhập Claude đổi | `ClaudeAuthResponse`. |
+| `claude:auth:update` | Khi kết nối và khi trạng thái đổi | `ClaudeAuthEvent` gồm các trường của REST mục 12 và thêm `phase` (`idle`, `logged_out`, `waiting_code`, `verifying`, `logged_in`, `failed`, `cancelled`, `expired`). `accountId` là `""` cho Main, `sb-...` cho sandbox. Khi kết nối gửi Main và các sandbox đã có trạng thái. |
 | `ssh:data` | Đầu ra terminal SSH | `{ sessionId, data (base64) }`, phát vào room `ssh:<sessionId>`. |
 | `ssh:closed` | Phiên terminal kết thúc | `{ sessionId, exitCode }`. |
 | `ssh:password:request` | Prompt mật khẩu trên PTY cần người dùng nhập (ssh chưa có mật khẩu lưu, hoặc sudo trên "Máy này") | `{ sessionId, hostId, hostName, wrong, kind }`. `kind`: `ssh` \| `sudo`. `wrong: true` = lần trước bị từ chối. Phát vào room `ssh:<sessionId>`. |
@@ -1134,13 +1173,15 @@ Chưa chọn project thì lượt làm việc trong `ZaloBot_<id>`. Mỗi câu t
 
 Quy tắc xử lý (cũ, chỉ áp dụng cho nội dung): chỉ tin nhóm (`chat_type: GROUP`) từ user không phải bot. Nhóm mới tạo thư mục `<project>/ZaloBot_<chat_id>`. Mọi user gửi tin được ghi vào danh sách; chỉ user được chọn có prompt được chạy, các user khác bỏ qua. Conversation của nhóm được ghi khi lượt đầu tiên kết thúc. Lượt chạy trong lúc nhóm đang bận: tin mới bị từ chối bằng thông báo trong nhóm. Kết quả gửi lại nhóm qua `sendMessage` với `parse_mode: html` (xem `zalobot/html.rs`; markdown của agent được đổi sang thẻ `b`/`i`/`h4`/`div`, không dùng màu và code/`a`/`br`), tách thành nhiều tin khi dài hơn 1900 ký tự.
 
-## 23. Bàn giao khi đổi provider trong cùng conversation
+<a id="23-bàn-giao-khi-đổi-provider-trong-cùng-conversation"></a>
 
-Khi model được chọn khác provider với conversation đang mở (Claude ↔ agy), app gửi lượt qua `POST /api/chat/handoff` thay vì `chat/send`. Cùng provider thì vẫn dùng `chat/send` (đổi model theo từng lượt).
+## 23. Bàn giao khi đổi provider hoặc tài khoản trong conversation
 
-- `POST /api/chat/handoff` `{conversationId, prompt, projectPath, model, agentName, images, clientMessageId, agyAccountId?}` → `{ok, conversationId, projectPath, source, error}`. `conversationId` trả về là conversation đích; app chuyển sang đó (như lượt tạo conversation mới). Lỗi trả HTTP 400 với `error` tiếng Việt.
-- `agyAccountId` (tùy chọn, chỉ khi `model` là `agy:*`): tài khoản agy của đích (`main` = tài khoản chính, `sb-...` = sandbox, bỏ trống = giữ tài khoản của nguồn nếu nguồn cũng là agy, ngược lại tài khoản chính). Khóa liên kết bàn giao gồm cả tài khoản (`agy` / `agy@<id>`), nên agy chính ↔ agy sandbox (và sandbox ↔ sandbox) đi qua bàn giao như Claude ↔ agy: tạo hoặc tiếp tục conversation ở tài khoản đích và mang lịch sử sang. `POST /api/chat/send` thường vào conversation agy có `agyAccountId` khác tài khoản đang gắn cũng được định tuyến qua bàn giao.
-- Lần đầu sang provider đó: tạo conversation đích, prompt kèm ngữ cảnh của conversation nguồn (`build_handoff_prompt`, lược theo ngân sách, có link trang chi tiết).
+App dùng `POST /api/chat/handoff` khi đổi CLI hoặc tài khoản. Server cũng định tuyến lượt `chat/send` vào luồng bàn giao khi cần. Đổi model trong cùng provider và tài khoản có thể tiếp tục conversation đang hoạt động.
+
+- `POST /api/chat/handoff` nhận `{ conversationId, prompt, projectPath, model, agentName, images, clientMessageId, agyAccountId?, accountId? }` và trả `{ ok, conversationId, projectPath, source, error }`. `conversationId` là id để app mở hội thoại. Khi bàn giao trong chuỗi, app tiếp tục hiển thị root. Lỗi trả HTTP 400 với `error` tiếng Việt.
+- Claude/Codex chọn tài khoản đích bằng `accountId` (alias `cliAccountId`), rồi hậu tố `@<id>` của model. agy ưu tiên `agyAccountId`, sau đó dùng cùng thứ tự. `main` chọn tài khoản chính, `sb-...` chọn sandbox. Nếu bỏ qua cả hai cách chỉ định, giữ tài khoản nguồn khi cùng provider và dùng Main khi khác provider.
+- Khóa liên kết của sandbox có dạng `agy@<id>`, `claude-cli@<id>` hoặc `codex@<id>`. Lần đầu tới khóa đích, tạo conversation với prompt kèm ngữ cảnh nguồn đã rút gọn theo ngân sách (`build_handoff_prompt`).
 - Các lần sau: tiếp tục đúng conversation đích đã liên kết, chỉ kèm các bước mới của nguồn kể từ mốc `src_synced_step` (`build_delta_prompt`).
 - Liên kết lưu trong bảng `local_handoffs(src_conversation_id, target_provider, target_conversation_id, src_synced_step)`. Mỗi lần bàn giao tạo hai dòng (nguồn → đích và đích → nguồn); mỗi chiều có mốc riêng.
 - Chờ conversation đích: lượt được gắn mã `handoff:<mã app>`; `TurnCtx::register` báo conversation id khi lộ ra (`chat::handoff::on_conversation_known`), tối đa 60 giây.
@@ -1630,3 +1671,11 @@ muop-agent-server release-sign --key <muop-update-ed25519.key> --manifest <lates
 muop-agent-server release-verify --pub builtin --manifest <latest.json> --sig <latest.json.sig>
 muop-agent-server release-verify --pub <muop-update-ed25519.pub> --manifest <latest.json> --sig <latest.json.sig>
 ```
+
+---
+
+## 27. Thùng rác
+
+`GET /api/trash` trả `{ ok: true, conversations, projects }`. Mỗi mục conversation gồm `{ id, title, projectName, projectPath, source, hiddenAt, accountId?, accountLabel? }`. `accountId` là mã sandbox và `accountLabel` là nhãn đã lưu. Trường rỗng được bỏ qua, kể cả khi thiếu nhãn. Với Main, hai trường này được bỏ qua. Mỗi mục project gồm `{ name, projectPath, sessionCount, hiddenAt }`.
+
+`POST /api/trash/restore` và `POST /api/trash/purge` nhận `{ kind, id }`, với `kind` là `conversation` hoặc `project`. `id` là mã conversation hoặc tên project. `POST /api/trash/purge-all` không cần body. Purge xóa dữ liệu trên đĩa và dọn liên kết tài khoản của conversation đã xóa. Các thao tác này suy tài khoản từ dữ liệu conversation.

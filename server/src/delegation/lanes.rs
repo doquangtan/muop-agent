@@ -12,7 +12,9 @@ const MAX_LANE_STEPS: usize = 25;
 const DETAIL_MAX_STEPS: usize = 200;
 
 pub fn short_model_label(model: &str) -> String {
-    let clean = model
+    // Hậu tố tài khoản sandbox (`@<id>`) chỉ chọn tài khoản, không thuộc tên model hiển thị
+    let clean = crate::chat::provider::split_account(model)
+        .0
         .trim()
         .trim_start_matches("claude-cli:")
         .trim_start_matches("agy:")
@@ -36,8 +38,26 @@ pub fn extract_reasoning_effort(model: &str) -> String {
     }
 }
 
+/// Mức suy luận của rollout Codex của worker, đọc đúng gốc của tài khoản trong hậu tố model (`@<id>`);
+/// không có hậu tố thì đọc rollout của tài khoản chính.
+fn codex_session_effort(model: &str, conversation_id: &str) -> String {
+    use crate::scanner::codex_rollout;
+    match crate::chat::provider::account_of(model) {
+        Some((crate::chat::provider::Provider::Codex, account)) => {
+            codex_rollout::codex_home_for(Some(&account))
+                .map(|root| {
+                    codex_rollout::session_effort_in_root(&root, Some(&account), conversation_id)
+                })
+                .unwrap_or_default()
+        }
+        // Claude/agy sandbox không có rollout Codex
+        Some(_) => String::new(),
+        None => codex_rollout::session_effort(conversation_id),
+    }
+}
+
 pub fn provider_of_model(model: &str, fallback: &str) -> String {
-    let trimmed = model.trim();
+    let trimmed = crate::chat::provider::split_account(model).0;
     if trimmed.starts_with("claude-cli:") || trimmed.starts_with("claude-") {
         return "claude-cli".to_string();
     }
@@ -102,6 +122,34 @@ mod short_label_tests {
         assert_eq!(short_model_label("agy:gemini-2.5-pro"), "gemini-2.5-pro");
         assert_eq!(short_model_label("claude-cli:sonnet"), "sonnet");
         assert_eq!(short_model_label("  "), "auto");
+    }
+
+    #[test]
+    fn account_suffix_is_not_part_of_label_effort_or_provider() {
+        assert_eq!(
+            short_model_label("claude-cli:claude-sonnet-5-5-high@sb-dev"),
+            "claude-sonnet-5-5-high"
+        );
+        assert_eq!(
+            short_model_label("codex:gpt-6-sol-xhigh@sb-dev"),
+            "gpt-6-sol-xhigh"
+        );
+        assert_eq!(
+            extract_reasoning_effort("codex:gpt-6-sol-xhigh@sb-dev"),
+            "xhigh"
+        );
+        assert_eq!(
+            extract_reasoning_effort("claude-cli:claude-opus-5-5-high@sb-dev"),
+            "high"
+        );
+        assert_eq!(
+            provider_of_model("codex:gpt-6-sol-high@sb-dev", ""),
+            "codex-cli"
+        );
+        assert_eq!(
+            provider_of_model("claude-cli:claude-opus-5-5@sb-dev", ""),
+            "claude-cli"
+        );
     }
 
     #[test]
@@ -246,7 +294,7 @@ pub fn build_delegated_lanes(
             let mut reasoning_effort = extract_reasoning_effort(&row.assigned_model);
             if reasoning_effort.is_empty() && !row.child_conversation_id.is_empty() {
                 reasoning_effort =
-                    crate::scanner::codex_rollout::session_effort(&row.child_conversation_id);
+                    codex_session_effort(&row.assigned_model, &row.child_conversation_id);
             }
 
             SubagentLane {
@@ -398,8 +446,7 @@ fn detail_from_delegated_row(
         reasoning_effort = extract_reasoning_effort(&executed_model);
     }
     if reasoning_effort.is_empty() && !row.child_conversation_id.is_empty() {
-        reasoning_effort =
-            crate::scanner::codex_rollout::session_effort(&row.child_conversation_id);
+        reasoning_effort = codex_session_effort(&row.assigned_model, &row.child_conversation_id);
     }
     let prompt = linked_pm
         .as_ref()

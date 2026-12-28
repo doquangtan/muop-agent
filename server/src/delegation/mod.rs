@@ -202,25 +202,31 @@ pub fn current_quota_pct_map() -> HashMap<String, u8> {
             }
         }
     }
-    // Quota riêng của từng tài khoản agy sandbox có model trong bảng Priority (chỉ đọc quota đã lưu)
+    // Quota riêng của từng tài khoản sandbox (agy, Claude, Codex) có model trong bảng Priority (chỉ đọc
+    // quota đã lưu): hạn mức độc lập với tài khoản chính nên không dùng lại báo cáo của Main.
     let mut sandbox_reports: HashMap<String, crate::models::QuotaReport> = HashMap::new();
     for rule in get_settings().models {
         let (provider, model) = chat::provider::resolve_model(&rule.model);
         let account = chat::provider::split_account(&rule.model).1;
-        if let (Provider::Agy, Some(account)) = (provider, account) {
+        let key = account.map(|a| format!("{}@{a}", provider_source_of_model(&rule.model)));
+        if let (Some(account), Some(key)) = (account, &key) {
             sandbox_reports
-                .entry(account.to_string())
-                .or_insert_with(|| {
-                    crate::scanner::agy_quota_report_for_account(Some(account), false)
+                .entry(key.clone())
+                .or_insert_with(|| match provider {
+                    Provider::Agy => {
+                        crate::scanner::agy_quota_report_for_account(Some(account), false)
+                    }
+                    Provider::ClaudeCli => crate::scanner::claude_quota_report_for(Some(account)),
+                    Provider::Codex => crate::scanner::codex_quota_cached_for(Some(account)),
                 });
         }
-        let report = match provider {
-            Provider::Agy => match account {
-                Some(account) => &sandbox_reports[account],
-                None => &snap.agy,
+        let report = match &key {
+            Some(key) => &sandbox_reports[key],
+            None => match provider {
+                Provider::Agy => &snap.agy,
+                Provider::ClaudeCli => &snap.claude,
+                Provider::Codex => &codex,
             },
-            Provider::ClaudeCli => &snap.claude,
-            Provider::Codex => &codex,
         };
         let pct = report
             .groups
@@ -876,7 +882,11 @@ async fn start_task_inner(
     let now = Utc::now().to_rfc3339();
     let task_id = format!("dt-{}", Uuid::new_v4().simple());
     let title = if req.title.trim().is_empty() {
-        let label = if let Some(slug) = chosen_model.strip_prefix("codex:") {
+        // Bỏ hậu tố tài khoản sandbox (`@<id>`) trước khi tách mức suy luận và lấy tên hiển thị
+        let label = if let Some(slug) = chat::provider::split_account(&chosen_model)
+            .0
+            .strip_prefix("codex:")
+        {
             let (base, _) = crate::chat::split_codex_effort(slug);
             crate::scanner::codex_display_name(&base, "")
         } else {
@@ -949,6 +959,38 @@ async fn start_task_inner(
     .map_err(|_| (500, "Không cập nhật được task đã giao".to_string()))?
 }
 
+/// Tài khoản sandbox của `model` khác tài khoản đang gắn với conversation của worker thì trả lỗi 409 (tiếng
+/// Việt); `None` khi trùng. Thiếu hậu tố hoặc `main` = tài khoản chính. Áp dụng cho agy, Claude và Codex.
+fn reply_account_mismatch(model: &str, child_conversation_id: &str) -> Option<String> {
+    use chat::provider::Provider;
+    let (provider, _) = chat::provider::resolve_model(model);
+    let want = chat::provider::split_account(model).1.unwrap_or_default();
+    let (have, name) = match provider {
+        Provider::Agy => (
+            store::get_conversation_agy_account(child_conversation_id),
+            "agy",
+        ),
+        Provider::ClaudeCli => (
+            linked_cli_account(child_conversation_id, "claude-cli"),
+            "Claude",
+        ),
+        Provider::Codex => (linked_cli_account(child_conversation_id, "codex"), "Codex"),
+    };
+    if want == have.as_deref().unwrap_or_default() {
+        return None;
+    }
+    Some(format!(
+        "Chưa thể tiếp tục task sang tài khoản {name} khác mà vẫn giữ theo dõi worker. Hãy tạo task thay thế với model đó."
+    ))
+}
+
+/// Tài khoản Claude/Codex sandbox đang gắn với conversation (`conversation_cli_account`) của đúng provider.
+fn linked_cli_account(conversation_id: &str, provider_key: &str) -> Option<String> {
+    store::get_conversation_cli_account(conversation_id)
+        .filter(|link| link.provider == provider_key)
+        .map(|link| link.account_id)
+}
+
 pub async fn reply_task(
     state: AppState,
     req: DelegationReplyRequest,
@@ -1000,13 +1042,9 @@ pub async fn reply_task(
         if provider_source_of_model(model) != row.child_provider {
             return Err((409, "Chưa thể tiếp tục task qua provider khác mà vẫn giữ theo dõi worker. Hãy tạo task thay thế với model đó.".to_string()));
         }
-        // Dữ liệu hội thoại agy nằm riêng theo tài khoản: không đổi tài khoản của worker đang có
-        if provider_source_of_model(model) == "agy" {
-            let want = chat::provider::split_account(model).1.map(str::to_string);
-            let have = store::get_conversation_agy_account(&row.child_conversation_id);
-            if want.unwrap_or_default() != have.unwrap_or_default() {
-                return Err((409, "Chưa thể tiếp tục task sang tài khoản agy khác mà vẫn giữ theo dõi worker. Hãy tạo task thay thế với model đó.".to_string()));
-            }
+        // Dữ liệu hội thoại nằm riêng theo tài khoản (agy, Claude, Codex): không đổi tài khoản của worker đang có
+        if let Some(error) = reply_account_mismatch(model, &row.child_conversation_id) {
+            return Err((409, error));
         }
         let running = plan::begin_reply(&state, &row, model)?;
         let registration = mapping
@@ -2256,6 +2294,94 @@ mod tests {
         );
         assert!(other.get("recommendations").is_none());
         assert!(other.get("fixHint").is_none());
+    }
+
+    fn reply_row(root: &str, child: &str, model: &str, provider: &str) -> DelegatedTaskRow {
+        let now = Utc::now().to_rfc3339();
+        DelegatedTaskRow {
+            task_id: format!("dt-{}", Uuid::new_v4().simple()),
+            root_conversation_id: root.to_string(),
+            parent_conversation_id: root.to_string(),
+            parent_member_source: String::new(),
+            parent_step_index: 0,
+            depth: 1,
+            child_conversation_id: child.to_string(),
+            child_provider: provider.to_string(),
+            requested_model: String::new(),
+            assigned_model: model.to_string(),
+            title: "reply account".into(),
+            role: "worker".into(),
+            prompt_brief: "p".into(),
+            project_path: "/tmp".into(),
+            status: "failed".into(),
+            summary: String::new(),
+            error: "boom".into(),
+            fallback_attempts: 0,
+            fallback_history_json: "[]".into(),
+            retries_used: 0,
+            spawned_at: now.clone(),
+            finished_at: Some(now.clone()),
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn reply_account_mismatch_covers_agy_claude_and_codex() {
+        let child = format!("reply-acc-{}", Uuid::new_v4());
+        // Worker chạy ở tài khoản chính (chưa gắn): chỉ model của tài khoản chính được tiếp tục
+        for (main, sandbox, name) in [
+            (
+                "agy:gemini-4-neon-high",
+                "agy:gemini-4-neon-high@sb-aaaaaaaaaaaa",
+                "agy",
+            ),
+            (
+                "claude-cli:claude-opus-5-5-high",
+                "claude-cli:claude-opus-5-5-high@sb-aaaaaaaaaaaa",
+                "Claude",
+            ),
+            (
+                "codex:gpt-6-sol-high",
+                "codex:gpt-6-sol-high@sb-aaaaaaaaaaaa",
+                "Codex",
+            ),
+        ] {
+            assert_eq!(reply_account_mismatch(main, &child), None, "{main}");
+            let error = reply_account_mismatch(sandbox, &child).expect(sandbox);
+            assert!(error.contains(&format!("tài khoản {name} khác")), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reply_to_a_worker_with_a_different_claude_or_codex_account_is_conflict() {
+        let (_, io) = socketioxide::SocketIo::new_layer();
+        io.ns("/", || {});
+        for (provider, model) in [
+            (
+                "claude-cli",
+                "claude-cli:claude-opus-5-5-high@sb-bbbbbbbbbbbb",
+            ),
+            (chat::CODEX_SOURCE, "codex:gpt-6-sol-high@sb-bbbbbbbbbbbb"),
+        ] {
+            let root = format!("reply-acc-root-{}", Uuid::new_v4());
+            let child = format!("{root}-worker");
+            let row = reply_row(&root, &child, model, provider);
+            assert!(store::insert_delegated_task(&row));
+            // Worker chạy ở tài khoản chính nhưng task gán model của tài khoản sandbox
+            let result = reply_task(
+                AppState::new(io.clone()),
+                DelegationReplyRequest {
+                    task_id: row.task_id.clone(),
+                    prompt: "tiếp tục".into(),
+                    model: None,
+                },
+            )
+            .await;
+            store::cleanup_pm_recovery_test(&root, std::slice::from_ref(&child));
+            let (code, error) = result.expect_err(model);
+            assert_eq!(code, 409, "{error}");
+            assert!(error.contains("tài khoản"), "{error}");
+        }
     }
 
     struct LocalWorker {

@@ -1,12 +1,29 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
+use std::sync::Arc;
+
 /// Chu kỳ lấy usage từ CLI (lấy limit qua API, nhóm 60 giây). Chỉ watcher nền (`scanner::quota_refresh`) đọc hằng này.
 pub(super) const USAGE_REFRESH_EVERY: Duration = Duration::from_secs(60);
 /// Sau lỗi khi lấy usage từ CLI (không chạy được, định dạng lạ...), chờ trước khi thử lại
 pub(super) const USAGE_ERROR_BACKOFF: Duration = Duration::from_secs(60);
-/// Khoá `app_settings` lưu trạng thái usage (cửa sổ đã biết, backoff, lỗi gần nhất) để sống qua khởi động lại
+/// Khoá `app_settings` lưu trạng thái usage của tài khoản Main (giữ nguyên khoá cũ để tương thích ngược).
+/// Tài khoản sandbox dùng khoá `claude_usage_state@<id>`.
 const USAGE_STATE_KEY: &str = "claude_usage_state";
+
+/// Chuẩn hóa mã tài khoản Claude: `None`, rỗng, `"main"` (không phân biệt hoa thường) đều là Main (`None`).
+fn norm_account(account: Option<&str>) -> Option<String> {
+    crate::claude_auth::normalize_account_id(account)
+}
+
+/// Khóa `app_settings` lưu trạng thái usage cho đúng tài khoản:
+/// Main giữ khóa cũ `"claude_usage_state"`, sandbox là `"claude_usage_state@<id>"`.
+pub(crate) fn usage_state_key(account: Option<&str>) -> String {
+    match norm_account(account) {
+        None => USAGE_STATE_KEY.to_string(),
+        Some(id) => format!("{USAGE_STATE_KEY}@{id}"),
+    }
+}
 
 /// Một cửa sổ limit của tài khoản Claude (phiên 5 giờ, tuần, tuần Sonnet, theo model...)
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -49,14 +66,52 @@ struct PersistedUsage {
 }
 
 pub(super) static LIMITS_STATE: OnceLock<Mutex<LimitsState>> = OnceLock::new();
+static SANDBOX_LIMITS_STATES: OnceLock<Mutex<HashMap<String, Arc<Mutex<LimitsState>>>>> =
+    OnceLock::new();
 
 pub(super) fn limits_state() -> &'static Mutex<LimitsState> {
-    LIMITS_STATE.get_or_init(|| Mutex::new(load_persisted()))
+    LIMITS_STATE.get_or_init(|| Mutex::new(load_persisted_for(None)))
 }
 
-/// Đọc trạng thái đã lưu trong DB (lần đầu dùng sau khi khởi động)
-fn load_persisted() -> LimitsState {
-    let saved: PersistedUsage = crate::infra::store::get_app_setting(USAGE_STATE_KEY)
+fn sandbox_limits_states() -> &'static Mutex<HashMap<String, Arc<Mutex<LimitsState>>>> {
+    SANDBOX_LIMITS_STATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+enum StateSlot {
+    Main(&'static Mutex<LimitsState>),
+    Sandbox(Arc<Mutex<LimitsState>>),
+}
+
+impl StateSlot {
+    fn for_account(account: Option<&str>) -> Self {
+        match norm_account(account) {
+            None => Self::Main(limits_state()),
+            Some(id) => {
+                let mut map = sandbox_limits_states()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let arc = map
+                    .entry(id.clone())
+                    .or_insert_with(|| Arc::new(Mutex::new(load_persisted_for(Some(&id)))))
+                    .clone();
+                Self::Sandbox(arc)
+            }
+        }
+    }
+
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, LimitsState>> {
+        match self {
+            Self::Main(m) => m.lock(),
+            Self::Sandbox(m) => m.lock(),
+        }
+    }
+}
+
+/// Đọc trạng thái đã lưu trong DB của đúng tài khoản (lần đầu dùng sau khi khởi động)
+fn load_persisted_for(account: Option<&str>) -> LimitsState {
+    let key = usage_state_key(account);
+    let saved: PersistedUsage = crate::infra::store::get_app_setting(&key)
+        .filter(|raw| !raw.is_empty())
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
     LimitsState {
@@ -68,8 +123,8 @@ fn load_persisted() -> LimitsState {
     }
 }
 
-/// Ghi trạng thái hiện tại vào DB. Gọi khi đang giữ khoá `LIMITS_STATE`.
-fn persist(s: &LimitsState) {
+/// Ghi trạng thái hiện tại vào DB theo đúng tài khoản. Gọi khi đang giữ khoá của tài khoản đó.
+fn persist_for(account: Option<&str>, s: &LimitsState) {
     let saved = PersistedUsage {
         windows: s.windows.clone(),
         backoff_until_ms: s.backoff_until_ms,
@@ -77,8 +132,21 @@ fn persist(s: &LimitsState) {
         last_error_at_ms: s.last_error_at_ms,
     };
     if let Ok(raw) = serde_json::to_string(&saved) {
-        crate::infra::store::set_app_setting(USAGE_STATE_KEY, &raw);
+        crate::infra::store::set_app_setting(&usage_state_key(account), &raw);
     }
+}
+
+/// Xóa trạng thái usage của một tài khoản sandbox (RAM và DB `claude_usage_state@<id>`).
+/// Gọi với `""` hoặc `"main"` là no-op để không bao giờ xóa nhầm trạng thái Main.
+#[allow(dead_code)]
+pub fn forget_limits_state(id: &str) {
+    let Some(id) = norm_account(Some(id)) else {
+        return;
+    };
+    if let Ok(mut map) = sandbox_limits_states().lock() {
+        map.remove(&id);
+    }
+    crate::infra::store::set_app_setting(&usage_state_key(Some(&id)), "");
 }
 
 /// Nhãn và loại cửa sổ theo khoá của `rate_limit_info.unifiedWindows` / `rate_limits`
@@ -180,25 +248,39 @@ pub fn windows_from_rate_limit_event(event: &Value, now_ms: i64) -> Vec<LimitWin
     windows_from_rate_limit_info(info, now_ms)
 }
 
-/// Ghi nhận `rate_limit_info` vào bộ nhớ và DB (dùng cho `rate_limit_event` và `api_error_params`)
+/// Ghi nhận `rate_limit_info` vào bộ nhớ và DB của tài khoản chính Main
 pub fn ingest_rate_limit_info(info: &Value) {
+    ingest_rate_limit_info_for(None, info);
+}
+
+/// Ghi nhận `rate_limit_info` vào bộ nhớ và DB của đúng tài khoản (`None` / `"main"` = Main, `Some(id)` = sandbox).
+#[allow(dead_code)]
+pub fn ingest_rate_limit_info_for(account: Option<&str>, info: &Value) {
+    let norm = norm_account(account);
     let now_ms = chrono::Utc::now().timestamp_millis();
     let windows = windows_from_rate_limit_info(info, now_ms);
     if windows.is_empty() {
         return;
     }
-    if let Ok(mut s) = limits_state().lock() {
+    let slot = StateSlot::for_account(norm.as_deref());
+    if let Ok(mut s) = slot.lock() {
         for w in windows {
             upsert_window(&mut s.windows, w);
         }
-        persist(&s);
-    }
+        persist_for(norm.as_deref(), &s);
+    };
 }
 
-/// Xử lý sự kiện `rate_limit_event` trong stream-json của Claude CLI (gọi sau mỗi lượt chat)
+/// Xử lý sự kiện `rate_limit_event` trong stream-json của tài khoản chính Main
 pub fn ingest_rate_limit_event(event: &Value) {
+    ingest_rate_limit_event_for(None, event);
+}
+
+/// Xử lý sự kiện `rate_limit_event` trong stream-json cho đúng tài khoản (`None` / `"main"` = Main, `Some(id)` = sandbox).
+#[allow(dead_code)]
+pub fn ingest_rate_limit_event_for(account: Option<&str>, event: &Value) {
     if let Some(info) = event.get("rate_limit_info") {
-        ingest_rate_limit_info(info);
+        ingest_rate_limit_info_for(account, info);
     }
 }
 
@@ -291,10 +373,16 @@ pub fn windows_from_usage(usage: &Value, now_ms: i64) -> Vec<LimitWindow> {
     out
 }
 
-/// Đã đến lúc lấy usage từ CLI chưa: chưa lấy lần nào, hoặc đã qua `USAGE_REFRESH_EVERY`, và không trong backoff.
+/// Đã đến lúc lấy usage từ CLI cho tài khoản chính Main chưa.
 /// Chỉ watcher nền dùng hàm này. Đường đọc quota không bao giờ chạy CLI.
 pub fn usage_refresh_due() -> bool {
-    let Ok(s) = limits_state().lock() else {
+    usage_refresh_due_for(None)
+}
+
+/// Đã đến lúc lấy usage từ CLI cho đúng tài khoản (`None` / `"main"` = Main, `Some(id)` = sandbox) chưa.
+pub fn usage_refresh_due_for(account: Option<&str>) -> bool {
+    let slot = StateSlot::for_account(account);
+    let Ok(s) = slot.lock() else {
         return false;
     };
     if chrono::Utc::now().timestamp_millis() < s.backoff_until_ms {
@@ -304,27 +392,34 @@ pub fn usage_refresh_due() -> bool {
         .is_some_and(|t| t.elapsed() < USAGE_REFRESH_EVERY)
 }
 
-/// Lấy usage từ CLI ngay rồi ghi state và DB (lượt chat gọi khi bắt đầu/kết thúc; watcher gọi khi đến hạn).
+/// Lấy usage từ CLI cho tài khoản chính Main ngay rồi ghi state và DB.
+pub fn refresh_usage_now() {
+    refresh_usage_now_for(None);
+}
+
+/// Lấy usage từ CLI cho đúng tài khoản ngay rồi ghi state và DB (lượt chat gọi khi bắt đầu/kết thúc; watcher gọi khi đến hạn).
 /// Không kiểm tra chu kỳ. Vẫn tôn trọng backoff (DB, còn hiệu lực sau restart) và bỏ qua khi chưa đăng nhập.
 /// Không giữ lock khi chạy CLI.
-pub fn refresh_usage_now() {
-    if !claude_account().0 {
+pub fn refresh_usage_now_for(account: Option<&str>) {
+    let norm = norm_account(account);
+    let slot = StateSlot::for_account(norm.as_deref());
+    if !claude_account_for(norm.as_deref()).0 {
         // Chưa đăng nhập: đánh dấu đã thử để watcher không hỏi `claude auth status` mỗi nhịp
-        if let Ok(mut s) = limits_state().lock() {
+        if let Ok(mut s) = slot.lock() {
             s.usage_fetched_at = Some(Instant::now());
         }
         return;
     }
     {
-        let Ok(s) = limits_state().lock() else {
+        let Ok(s) = slot.lock() else {
             return;
         };
         if chrono::Utc::now().timestamp_millis() < s.backoff_until_ms {
             return;
         }
     }
-    let result = fetch_usage();
-    let Ok(mut s) = limits_state().lock() else {
+    let result = fetch_usage_for(norm.as_deref());
+    let Ok(mut s) = slot.lock() else {
         return;
     };
     s.usage_fetched_at = Some(Instant::now());
@@ -344,13 +439,31 @@ pub fn refresh_usage_now() {
             s.last_error_at_ms = now_ms;
         }
     }
-    persist(&s);
+    persist_for(norm.as_deref(), &s);
 }
 
-/// `rate_limits` của `get_usage` (kênh điều khiển của CLI, cùng nguồn với `/usage` của Claude Code).
-/// Không gọi model và không đọc token OAuth: CLI tự giữ đăng nhập và tự làm mới token.
+fn init_reports_unauthenticated(init: &Value) -> bool {
+    init.get("tokenSource")
+        .or_else(|| init.get("account").and_then(|a| a.get("tokenSource")))
+        .and_then(Value::as_str)
+        == Some("none")
+}
+
+/// `rate_limits` của `get_usage` cho tài khoản chính Main.
+#[cfg(test)]
 pub(super) fn fetch_usage() -> Result<Value, String> {
-    let replies = super::control::query(&["get_usage"])?;
+    fetch_usage_for(None)
+}
+
+/// `rate_limits` của `get_usage` (kênh điều khiển của CLI, cùng nguồn với `/usage` của Claude Code)
+/// cho đúng tài khoản (`None` / `"main"` = Main, `Some(id)` = sandbox bọc bwrap qua `control::query_for`).
+/// Không gọi model và không đọc token OAuth: CLI tự giữ đăng nhập và tự làm mới token.
+pub(super) fn fetch_usage_for(account: Option<&str>) -> Result<Value, String> {
+    let replies = super::control::query_for(account, &["get_usage"])?;
+    // Spike S1 §6.1: kênh control trả `success` ngay cả khi chưa đăng nhập (`tokenSource: none`, `rate_limits: null`).
+    if init_reports_unauthenticated(&replies.init) {
+        return Err("Chưa đăng nhập Claude Code CLI".to_string());
+    }
     let (_, reply) = replies
         .replies
         .into_iter()
@@ -362,6 +475,33 @@ pub(super) fn fetch_usage() -> Result<Value, String> {
         .filter(|v| v.is_object())
         .cloned()
         .ok_or_else(|| "CLI không trả giới hạn sử dụng".to_string())
+}
+
+/// Danh sách model đầy đủ (`claude-cli:<base>[-<effort>]`) từ `initialize` của kênh điều khiển cho đúng tài khoản.
+/// Dùng cho `scanner::catalog` vì `mod control` là riêng tư trong `claude::code`.
+/// Khi chưa đăng nhập (`tokenSource: none`), trả lỗi thay vì danh sách giả.
+pub fn fetch_claude_models_for(account: Option<&str>) -> Result<Vec<String>, String> {
+    let norm = norm_account(account);
+    let replies = super::control::query_for(norm.as_deref(), &[])?;
+    if init_reports_unauthenticated(&replies.init) {
+        return Err("Chưa đăng nhập Claude Code CLI".to_string());
+    }
+    let base = super::cli::parse_init_model_ids(&replies.init);
+    if base.is_empty() {
+        return Err("CLI trả danh sách model rỗng".to_string());
+    }
+    let levels = super::cli::effort_levels_for(norm.as_deref());
+    let mut ids = Vec::new();
+    for model in base {
+        if levels.is_empty() {
+            ids.push(format!("claude-cli:{model}"));
+        } else {
+            for level in &levels {
+                ids.push(format!("claude-cli:{model}-{level}"));
+            }
+        }
+    }
+    Ok(ids)
 }
 
 /// Thứ tự hiển thị các cửa sổ: phiên 5 giờ, tuần tất cả model, tuần Sonnet/Opus, theo model
@@ -422,22 +562,37 @@ pub fn build_limit_group(
     }
 }
 
-/// Claude Code CLI đã đăng nhập chưa, và gói (ví dụ "pro") từ `~/.claude/.credentials.json`
+/// Claude Code CLI tài khoản chính đã đăng nhập chưa, và gói (ví dụ "pro").
 pub fn claude_account() -> (bool, String) {
-    // Hỏi `claude auth status --json` (native, đúng cả trên macOS: token nằm trong Keychain, không có file
-    // credentials), qua cache chung của `claude_auth` để không spawn CLI mỗi lần.
-    match crate::claude_auth::cli_auth_status() {
+    claude_account_for(None)
+}
+
+/// Claude Code CLI của tài khoản `account` (`None` / `"main"` = Main, `Some(id)` = sandbox) đã đăng nhập chưa, và gói.
+pub fn claude_account_for(account: Option<&str>) -> (bool, String) {
+    // Hỏi `claude auth status --json` qua cache chung của `claude_auth` để không spawn CLI mỗi lần.
+    match crate::claude_auth::cli_auth_status_for(account) {
         Ok(info) if info.logged_in => (true, info.subscription_type),
         _ => (false, String::new()),
     }
 }
 
-/// Limit Claude Code CLI dưới dạng `ModelQuotaGroup` để dùng chung luồng quota với Antigravity.
-/// Dữ liệu gộp từ hai nguồn đã lưu: sự kiện `rate_limit_event` của các lượt chat và `get_usage` của CLI
-/// (ghi bởi `refresh_usage_now`). Chỉ đọc state, không chạy CLI. Trả về `None` khi chưa đăng nhập và chưa có cửa sổ nào đã lưu.
+/// Limit Claude Code CLI tài khoản chính dưới dạng `ModelQuotaGroup`.
 pub fn fetch_limit_group() -> Option<ModelQuotaGroup> {
-    let (logged_in, plan) = claude_account();
-    let (windows, last_error) = match limits_state().lock() {
+    fetch_limit_group_for(None)
+}
+
+/// Limit Claude Code CLI của đúng tài khoản (`None` / `"main"` = Main, `Some(id)` = sandbox) dưới dạng `ModelQuotaGroup`.
+/// Dữ liệu gộp từ hai nguồn đã lưu: sự kiện `rate_limit_event` của các lượt chat và `get_usage` của CLI
+/// (ghi bởi `refresh_usage_now_for`). Chỉ đọc state, không chạy CLI.
+/// Với tài khoản sandbox: chưa đăng nhập thì luôn trả `None` (không trả quota của tài khoản đã đăng xuất).
+pub fn fetch_limit_group_for(account: Option<&str>) -> Option<ModelQuotaGroup> {
+    let norm = norm_account(account);
+    let (logged_in, plan) = claude_account_for(norm.as_deref());
+    if norm.is_some() && !logged_in {
+        return None;
+    }
+    let slot = StateSlot::for_account(norm.as_deref());
+    let (windows, last_error) = match slot.lock() {
         Ok(s) => (s.windows.clone(), s.last_error.clone()),
         Err(_) => (Vec::new(), String::new()),
     };
@@ -678,5 +833,86 @@ mod usage_persistence_tests {
         );
         let windows = windows_from_usage(&usage, chrono::Utc::now().timestamp_millis());
         assert!(windows.iter().any(|w| w.key == "five_hour"));
+    }
+
+    #[test]
+    fn usage_state_db_key_separates_main_and_sandbox_accounts() {
+        assert_eq!(usage_state_key(None), "claude_usage_state");
+        assert_eq!(usage_state_key(Some("")), "claude_usage_state");
+        assert_eq!(usage_state_key(Some("   ")), "claude_usage_state");
+        assert_eq!(usage_state_key(Some("main")), "claude_usage_state");
+        assert_eq!(usage_state_key(Some("MAIN")), "claude_usage_state");
+        assert_eq!(
+            usage_state_key(Some("sb-0123456789ab")),
+            "claude_usage_state@sb-0123456789ab"
+        );
+        assert_eq!(
+            usage_state_key(Some(" sb-aaaaaaaaaaaa ")),
+            "claude_usage_state@sb-aaaaaaaaaaaa"
+        );
+    }
+
+    #[test]
+    fn rate_limit_event_routes_to_matching_account_only() {
+        let acc_a = format!("sb-qt-a-{}", std::process::id());
+        let acc_b = format!("sb-qt-b-{}", std::process::id());
+        forget_limits_state(&acc_a);
+        forget_limits_state(&acc_b);
+
+        let main_before = limits_state().lock().unwrap().windows.clone();
+
+        let ev_a = serde_json::json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "unifiedWindows": {
+                    "five_hour": {"utilization": 0.42, "resetsAt": 4_102_444_800i64, "status": "allowed"}
+                }
+            }
+        });
+        let ev_b = serde_json::json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "unifiedWindows": {
+                    "five_hour": {"utilization": 0.87, "resetsAt": 4_102_444_800i64, "status": "allowed"}
+                }
+            }
+        });
+
+        ingest_rate_limit_event_for(Some(&acc_a), &ev_a);
+        ingest_rate_limit_event_for(Some(&acc_b), &ev_b);
+
+        let slot_a = StateSlot::for_account(Some(&acc_a));
+        let slot_b = StateSlot::for_account(Some(&acc_b));
+        let wa = slot_a.lock().unwrap().windows.clone();
+        let wb = slot_b.lock().unwrap().windows.clone();
+        let main_after = limits_state().lock().unwrap().windows.clone();
+
+        assert_eq!(wa.len(), 1);
+        assert!((wa[0].utilization - 42.0).abs() < 1e-9);
+        assert_eq!(wb.len(), 1);
+        assert!((wb[0].utilization - 87.0).abs() < 1e-9);
+        assert_eq!(
+            main_after, main_before,
+            "sự kiện của sandbox không được ghi vào state của Main"
+        );
+
+        // Xóa state của A không ảnh hưởng B
+        forget_limits_state(&acc_a);
+        let slot_a_after = StateSlot::for_account(Some(&acc_a));
+        assert!(slot_a_after.lock().unwrap().windows.is_empty());
+        assert!((slot_b.lock().unwrap().windows[0].utilization - 87.0).abs() < 1e-9);
+
+        forget_limits_state(&acc_a);
+        forget_limits_state(&acc_b);
+    }
+
+    #[test]
+    fn unauthenticated_control_init_is_detected() {
+        let unauth = serde_json::json!({ "account": { "tokenSource": "none" }, "models": [] });
+        assert!(init_reports_unauthenticated(&unauth));
+        let top = serde_json::json!({ "tokenSource": "none" });
+        assert!(init_reports_unauthenticated(&top));
+        let auth = serde_json::json!({ "account": { "tokenSource": "claude.ai" } });
+        assert!(!init_reports_unauthenticated(&auth));
     }
 }

@@ -85,12 +85,26 @@ pub struct BindSpec {
     pub extra_rw_binds: Vec<PathBuf>,
     /// Đường dẫn binary `agy` đã dò được, gắn chỉ đọc (`--ro-bind`) sang đúng đường dẫn đó.
     pub agy_bin: Option<PathBuf>,
+    /// Đường dẫn binary CLI tổng quát (ví dụ `claude`, bản đã `canonicalize` của `codex`), gắn chỉ đọc
+    /// (`--ro-bind`) sang đúng đường dẫn đó và đưa thư mục chứa nó vào `PATH`.
+    pub cli_bin: Option<PathBuf>,
     /// Đường dẫn binary `muop-agent-server` (MCP), gắn chỉ đọc (`--ro-bind-try`) nếu ngoài project.
     pub mcp_server_bin: Option<PathBuf>,
     /// Gắn chỉ đọc `~/.gitconfig` để `git` trong sandbox nhận đúng danh tính commit.
     pub bind_gitconfig: bool,
     /// Các đường dẫn chỉ đọc bổ sung (`--ro-bind-try`), thường là toolchain dưới `HOME`.
     pub ro_binds: Vec<PathBuf>,
+    /// Các đường dẫn chỉ đọc bổ sung thêm (`--ro-bind-try`), ví dụ đích symlink của binary CLI.
+    pub extra_ro_binds: Vec<PathBuf>,
+    /// Biến môi trường bổ sung đưa vào `Command::env` qua `build_env` (không đưa lên `--setenv`/argv;
+    /// caller `extra_env` có thể ghi đè; không bao giờ ghi đè `HOME`).
+    pub extra_env: Vec<(String, String)>,
+    /// Các biến đánh dấu KHÔNG BÍ MẬT đưa thêm vào `--setenv` trong argv (ví dụ `("MUOP_CLI_HOST", "1")`).
+    /// Tuyệt đối không đặt token/secret vào đây vì argv hiển thị trên `/proc/<pid>/cmdline`.
+    pub setenv_markers: Vec<(String, String)>,
+    /// Kế thừa các biến `AGY_*`, `ANTIGRAVITY_*`, `MUOP_AGY_HOST`, `AGY_ENABLE_HUB` từ env host.
+    /// Mặc định `true` để giữ nguyên hành vi agy; các CLI khác (Claude/Codex) đặt `false`.
+    pub inherit_agy_env: bool,
     /// Gắn X11 (`/tmp/.X11-unix` + `XAUTHORITY`) khi cần mở trình duyệt có cửa sổ.
     pub x11: Option<X11Bind>,
     /// Gắn Wayland (`<XDG_RUNTIME_DIR>/<WAYLAND_DISPLAY>`) khi cần mở trình duyệt có cửa sổ.
@@ -125,9 +139,14 @@ impl Default for BindSpec {
             project_dirs: Vec::new(),
             extra_rw_binds: Vec::new(),
             agy_bin: None,
+            cli_bin: None,
             mcp_server_bin: None,
             bind_gitconfig: true,
             ro_binds: Vec::new(),
+            extra_ro_binds: Vec::new(),
+            extra_env: Vec::new(),
+            setenv_markers: Vec::new(),
+            inherit_agy_env: true,
             x11: None,
             wayland: None,
             ssh_auth_sock: None,
@@ -315,13 +334,13 @@ pub fn path_ro_binds(
 }
 
 #[cfg(target_os = "linux")]
-fn current_uid() -> Option<u32> {
+pub fn current_uid() -> Option<u32> {
     // SAFETY: getuid không có điều kiện tiền đề và không bao giờ lỗi.
     Some(unsafe { libc::getuid() })
 }
 
 #[cfg(not(target_os = "linux"))]
-fn current_uid() -> Option<u32> {
+pub fn current_uid() -> Option<u32> {
     None
 }
 
@@ -352,7 +371,7 @@ fn valid_abs_str(path: &Path) -> Option<String> {
 /// Kiểm tra đường dẫn có an toàn để gắn đè lên `HOME` sandbox hay không:
 /// chặn `/` , `host_home`, mọi thư mục cha của `host_home`, thư mục cha của `profile.home_dir()`,
 /// và mọi đường dẫn nằm bên trong `profile.root_dir()` (tránh phá vỡ cô lập HOME hoặc lộ sandbox khác).
-fn is_safe_overlay_path(path: &Path, profile: &SandboxProfile) -> bool {
+pub fn is_safe_overlay_path(path: &Path, profile: &SandboxProfile) -> bool {
     if path.as_os_str().is_empty() || !path.is_absolute() || path == Path::new("/") {
         return false;
     }
@@ -476,11 +495,11 @@ pub fn build_argv(profile: &SandboxProfile, spec: &BindSpec) -> Vec<String> {
         }
     }
 
-    // 5. Binary agy chỉ đọc sang đúng đường dẫn đã dò được
+    // 5. Binary agy/CLI chỉ đọc sang đúng đường dẫn đã dò được
     let mut seen_ro: HashSet<String> = HashSet::new();
-    if let Some(agy) = &spec.agy_bin {
-        if is_safe_overlay_path(agy, profile) {
-            if let Some(s) = valid_abs_str(agy) {
+    for bin in [&spec.agy_bin, &spec.cli_bin].into_iter().flatten() {
+        if is_safe_overlay_path(bin, profile) {
+            if let Some(s) = valid_abs_str(bin) {
                 if seen_ro.insert(s.clone()) {
                     argv.push("--ro-bind".to_string());
                     argv.push(s.clone());
@@ -517,7 +536,7 @@ pub fn build_argv(profile: &SandboxProfile, spec: &BindSpec) -> Vec<String> {
     }
 
     // Toolchain và đường dẫn chỉ đọc bổ sung
-    for ro in &spec.ro_binds {
+    for ro in spec.ro_binds.iter().chain(spec.extra_ro_binds.iter()) {
         if !is_safe_overlay_path(ro, profile) {
             continue;
         }
@@ -613,11 +632,20 @@ pub fn build_argv(profile: &SandboxProfile, spec: &BindSpec) -> Vec<String> {
         }
     }
 
-    // 7. HOME trỏ về đường dẫn HOME thật trong sandbox và thư mục làm việc ban đầu
+    // 7. HOME trỏ về đường dẫn HOME thật trong sandbox, biến đánh dấu không bí mật và thư mục làm việc
     if let Some(home_str) = valid_abs_str(profile.host_home()) {
         argv.push("--setenv".to_string());
         argv.push("HOME".to_string());
         argv.push(home_str);
+    }
+
+    for (k, v) in &spec.setenv_markers {
+        if k.is_empty() || k == "HOME" || v.is_empty() {
+            continue;
+        }
+        argv.push("--setenv".to_string());
+        argv.push(k.clone());
+        argv.push(v.clone());
     }
 
     if let Some(chdir) = &spec.chdir {
@@ -650,8 +678,8 @@ fn sandbox_path(host_home: &Path, spec: &BindSpec) -> String {
             dirs.push(host_home.join(bin_rel));
         }
     }
-    if let Some(agy) = &spec.agy_bin {
-        if let Some(parent) = agy.parent() {
+    for bin in [&spec.agy_bin, &spec.cli_bin].into_iter().flatten() {
+        if let Some(parent) = bin.parent() {
             if parent.is_absolute() && !parent.as_os_str().is_empty() {
                 dirs.push(parent.to_path_buf());
             }
@@ -719,9 +747,10 @@ where
             continue;
         }
         let keep = INHERITED_SAFE_ENV.contains(&k.as_str())
-            || INHERITED_HUB_ENV.contains(&k.as_str())
-            || k.starts_with("AGY_")
-            || k.starts_with("ANTIGRAVITY_");
+            || (spec.inherit_agy_env
+                && (INHERITED_HUB_ENV.contains(&k.as_str())
+                    || k.starts_with("AGY_")
+                    || k.starts_with("ANTIGRAVITY_")));
         if keep {
             env.insert(k.clone(), v.clone());
         }
@@ -753,6 +782,13 @@ where
         if let Some(s) = valid_abs_str(sock) {
             env.insert("SSH_AUTH_SOCK".to_string(), s);
         }
+    }
+
+    for (k, v) in &spec.extra_env {
+        if k.is_empty() || k == "HOME" {
+            continue;
+        }
+        env.insert(k.clone(), v.clone());
     }
 
     for (k, v) in extra_env {
@@ -1706,5 +1742,77 @@ mod tests {
         };
         spec.apply_sharing(false, false, None);
         assert!(spec.share_git && !spec.share_ssh);
+    }
+
+    #[test]
+    fn cli_extensions_do_not_leak_agy_env_or_put_extra_env_in_argv() {
+        let profile = test_profile();
+        let spec = BindSpec {
+            cli_bin: Some(PathBuf::from("/home/tester/.nvm/v22/bin/claude")),
+            extra_ro_binds: vec![PathBuf::from(
+                "/home/tester/.local/share/claude/versions/2.1.327",
+            )],
+            extra_env: vec![
+                ("MUOP_CLI_HOST".into(), "1".into()),
+                ("ANTHROPIC_API_KEY".into(), "sk-ant-top-secret".into()),
+                ("HOME".into(), "/evil".into()),
+            ],
+            setenv_markers: vec![("MUOP_CLI_HOST".into(), "1".into())],
+            inherit_agy_env: false,
+            use_keyring: false,
+            ..BindSpec::default()
+        };
+        let argv = build_argv(&profile, &spec);
+        assert!(find_seq(
+            &argv,
+            &[
+                "--ro-bind",
+                "/home/tester/.nvm/v22/bin/claude",
+                "/home/tester/.nvm/v22/bin/claude",
+            ]
+        )
+        .is_some());
+        assert!(find_seq(
+            &argv,
+            &[
+                "--ro-bind-try",
+                "/home/tester/.local/share/claude/versions/2.1.327",
+                "/home/tester/.local/share/claude/versions/2.1.327",
+            ]
+        )
+        .is_some());
+        assert!(find_seq(&argv, &["--setenv", "MUOP_CLI_HOST", "1"]).is_some());
+        assert!(!argv.iter().any(|a| a.contains("sk-ant-top-secret")));
+        assert!(!argv.iter().any(|a| a == "ANTHROPIC_API_KEY"));
+
+        let host_env = vec![
+            ("LANG".into(), "en_US.UTF-8".into()),
+            ("MUOP_AGY_HOST".into(), "1".into()),
+            ("AGY_ENABLE_HUB".into(), "1".into()),
+            ("ANTIGRAVITY_SERVER_CSRF_TOKEN".into(), "agy-secret".into()),
+            ("OPENAI_API_KEY".into(), "sk-host-openai".into()),
+        ];
+        let env = build_env(&profile, &spec, &host_env, [("CUSTOM", "val")]);
+        assert_eq!(env.get("HOME").map(String::as_str), Some("/home/tester"));
+        assert_eq!(env.get("MUOP_CLI_HOST").map(String::as_str), Some("1"));
+        assert_eq!(
+            env.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("sk-ant-top-secret")
+        );
+        assert_eq!(env.get("CUSTOM").map(String::as_str), Some("val"));
+        assert!(env
+            .get("PATH")
+            .is_some_and(|p| p.contains("/home/tester/.nvm/v22/bin")));
+        for blocked in [
+            "MUOP_AGY_HOST",
+            "AGY_ENABLE_HUB",
+            "ANTIGRAVITY_SERVER_CSRF_TOKEN",
+            "OPENAI_API_KEY",
+        ] {
+            assert!(
+                !env.contains_key(blocked),
+                "{blocked} không được rò sang CLI khác"
+            );
+        }
     }
 }

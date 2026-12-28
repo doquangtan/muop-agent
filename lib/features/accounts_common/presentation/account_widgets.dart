@@ -1,3 +1,5 @@
+import 'package:flutter/services.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/theme/app_theme.dart';
@@ -132,7 +134,7 @@ class AccountStatusCard extends StatelessWidget {
                 switchInCurve: Curves.easeOutCubic,
                 switchOutCurve: Curves.easeInCubic,
                 child: showQuota
-                    ? _AccountQuotaBlock(
+                    ? AccountQuotaBlock(
                         key: ValueKey(
                           'quota-${quota!.provider}-${quota!.loading}-${quota!.hasData}',
                         ),
@@ -150,12 +152,8 @@ class AccountStatusCard extends StatelessWidget {
 }
 
 /// Khối hiển thị quota bên trong thẻ tài khoản đã đăng nhập.
-class _AccountQuotaBlock extends StatelessWidget {
-  const _AccountQuotaBlock({
-    super.key,
-    required this.report,
-    this.onRefresh,
-  });
+class AccountQuotaBlock extends StatelessWidget {
+  const AccountQuotaBlock({super.key, required this.report, this.onRefresh});
 
   final QuotaReport report;
   final VoidCallback? onRefresh;
@@ -182,11 +180,7 @@ class _AccountQuotaBlock extends StatelessWidget {
         ),
         Row(
           children: [
-            Icon(
-              Icons.speed_rounded,
-              size: 15,
-              color: scheme.onSurfaceVariant,
-            ),
+            Icon(Icons.speed_rounded, size: 15, color: scheme.onSurfaceVariant),
             const SizedBox(width: 6),
             Expanded(
               child: Text(
@@ -397,6 +391,173 @@ class AccountLogoutButton extends StatelessWidget {
             : const Icon(Icons.logout_rounded),
         label: const Text('Đăng xuất'),
       ),
+    );
+  }
+}
+
+/// Panel dùng chung cho tài khoản chính và sandbox. Claude nhận mã,
+/// Codex chờ callback từ trình duyệt trên máy chạy CLI.
+class AccountLoginPanel extends StatefulWidget {
+  const AccountLoginPanel({
+    super.key,
+    required this.id,
+    required this.url,
+    required this.busy,
+    required this.onCancel,
+    this.busyLabel,
+    this.codeController,
+    this.onSubmit,
+  }) : assert((codeController == null) == (onSubmit == null));
+
+  final String id;
+  final String url;
+  final bool busy;
+  final String? busyLabel;
+  final VoidCallback onCancel;
+  final TextEditingController? codeController;
+  final VoidCallback? onSubmit;
+
+  @override
+  State<AccountLoginPanel> createState() => _AccountLoginPanelState();
+}
+
+class _AccountLoginPanelState extends State<AccountLoginPanel> {
+  String? _linkBusy;
+  String? _error;
+
+  Future<void> _useLink({required bool copy}) async {
+    if (widget.busy || _linkBusy != null) return;
+    setState(() {
+      _linkBusy = copy ? 'Đang sao chép…' : 'Đang mở link…';
+      _error = null;
+    });
+    const timeout = Duration(seconds: 10);
+    try {
+      if (copy) {
+        await Clipboard.setData(ClipboardData(text: widget.url))
+            .timeout(timeout);
+        if (mounted) {
+          ScaffoldMessenger.maybeOf(context)
+              ?.showSnackBar(const SnackBar(content: Text('Đã sao chép link')));
+        }
+      } else {
+        final uri = Uri.parse(widget.url);
+        if (!['http', 'https'].contains(uri.scheme) ||
+            !await launchUrl(
+              uri,
+              mode: LaunchMode.externalApplication,
+            ).timeout(timeout)) {
+          throw StateError('Không mở được link');
+        }
+      }
+    } catch (_) {
+      _error = copy
+          ? 'Không sao chép được link. Hãy chọn và sao chép thủ công.'
+          : 'Không mở được trình duyệt. Hãy sao chép link rồi mở thủ công.';
+    } finally {
+      if (mounted) setState(() => _linkBusy = null);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = context.scheme;
+    final style = Theme.of(context).textTheme.bodySmall;
+    final code = widget.codeController != null;
+    final disabled = widget.busy || _linkBusy != null;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          code
+              ? '1. Mở link và đăng nhập tài khoản Anthropic (Claude) của bạn.\n'
+                    '2. Sao chép mã xác thực hoặc URL trang callback và dán bên dưới.\n'
+                    '3. Mã hết hạn sau ít phút, vui lòng gửi sớm.'
+              : 'Đang chờ đăng nhập trên trình duyệt. Mở link trên máy chạy Codex và đăng nhập ChatGPT. Trạng thái sẽ tự cập nhật.',
+          style: style?.copyWith(color: scheme.onSurfaceVariant),
+        ),
+        const SizedBox(height: 10),
+        Material(
+          color: scheme.surfaceContainerLow,
+          borderRadius: BorderRadius.circular(12),
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (widget.url.isEmpty)
+                  const Text('Đang chờ link đăng nhập từ máy chủ…')
+                else ...[
+                  SelectableText(
+                    widget.url,
+                    maxLines: 3,
+                    style: style?.copyWith(fontFamily: 'monospace'),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      FilledButton.tonalIcon(
+                        key: Key('${widget.id}-open-link'),
+                        onPressed: disabled
+                            ? null
+                            : () => _useLink(copy: false),
+                        icon: const Icon(Icons.open_in_new_rounded, size: 18),
+                        label: const Text('Mở link'),
+                      ),
+                      OutlinedButton.icon(
+                        key: Key('${widget.id}-copy-link'),
+                        onPressed: disabled ? null : () => _useLink(copy: true),
+                        icon: const Icon(Icons.copy_rounded, size: 18),
+                        label: const Text('Sao chép'),
+                      ),
+                    ],
+                  ),
+                  if (_linkBusy != null) Text(_linkBusy!),
+                  if (_error != null)
+                    Text(_error!, style: style?.copyWith(color: scheme.error)),
+                ],
+              ],
+            ),
+          ),
+        ),
+        if (code) ...[
+          const SizedBox(height: 12),
+          TextField(
+            controller: widget.codeController,
+            enabled: !widget.busy,
+            minLines: 1,
+            maxLines: 3,
+            style: style?.copyWith(fontFamily: 'monospace'),
+            decoration: const InputDecoration(
+              labelText: 'Mã xác thực hoặc URL trang callback',
+              isDense: true,
+            ),
+            onSubmitted: widget.busy ? null : (_) => widget.onSubmit!(),
+          ),
+        ],
+        const SizedBox(height: 10),
+        Wrap(
+          alignment: WrapAlignment.end,
+          spacing: 8,
+          runSpacing: 6,
+          children: [
+            TextButton(
+              key: Key('${widget.id}-cancel-login'),
+              onPressed: widget.busy ? null : widget.onCancel,
+              child: Text(widget.busyLabel ?? 'Hủy đăng nhập'),
+            ),
+            if (code)
+              FilledButton(
+                onPressed: widget.busy ? null : widget.onSubmit,
+                child: widget.busy
+                    ? const ThrottledSpinner(size: 16, strokeWidth: 2)
+                    : const Text('Gửi mã'),
+              ),
+          ],
+        ),
+      ],
     );
   }
 }

@@ -21,15 +21,18 @@ use super::provider::Provider;
 use super::start::handle_claude_control;
 use super::state::AppState;
 use super::turn::{TurnCtx, TurnState};
+use crate::cli_sandbox::{self, CliKind};
 use crate::models::BackgroundTask;
 use serde_json::json;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 /// Không dùng quá khoảng này (không có lượt nào chạy) thì đóng stdin để tiến trình thoát
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -164,8 +167,10 @@ pub(crate) struct ClaudeSession {
     state: AppState,
     /// Conversation id (rỗng cho đến khi CLI báo `system/init` với cuộc hội thoại mới)
     cid: Mutex<String>,
-    /// Tham số khởi động (không gồm `--resume`) để biết có dùng lại được không
+    /// Tham số khởi động (không gồm `--resume`, đã gắn tài khoản khi qua [`spec_of_for`]) để biết có dùng lại được không
     spec: Vec<String>,
+    /// Tài khoản sandbox (`None` = Main, `Some(id)` = sandbox `bwrap`).
+    account: Option<String>,
     cwd: String,
     stdin: SharedStdin,
     pid: u32,
@@ -184,7 +189,10 @@ pub(crate) struct ClaudeSession {
     wait_epoch: AtomicU64,
 }
 
-type Registry = Mutex<HashMap<String, Arc<ClaudeSession>>>;
+/// Khóa định danh tiến trình trong registry: `(conversation_id, account)`.
+/// Tách theo tài khoản để hai tài khoản dù trùng `conversation_id` cũng không bao giờ dùng lẫn tiến trình.
+type SessionKey = (String, Option<String>);
+type Registry = Mutex<HashMap<SessionKey, Arc<ClaudeSession>>>;
 
 fn registry() -> &'static Registry {
     static REGISTRY: OnceLock<Registry> = OnceLock::new();
@@ -192,6 +200,14 @@ fn registry() -> &'static Registry {
 }
 
 static REAPER: Once = Once::new();
+
+/// Chuẩn hóa mã tài khoản cho phiên Claude: `None`, chuỗi rỗng hoặc `"main"` = tài khoản chính (`None`).
+pub(crate) fn normalize_account(account: Option<&str>) -> Option<String> {
+    account
+        .map(str::trim)
+        .filter(|a| !a.is_empty() && *a != "main")
+        .map(str::to_string)
+}
 
 /// Tham số khởi động để so sánh: bỏ cặp `--resume <id>` (id thay đổi theo cuộc hội thoại, không đổi cấu hình)
 pub(crate) fn spec_of(args: &[String]) -> Vec<String> {
@@ -209,6 +225,135 @@ pub(crate) fn spec_of(args: &[String]) -> Vec<String> {
         out.push(arg.clone());
     }
     out
+}
+
+/// Tham số khởi động kèm tài khoản để so sánh cấu hình phiên: đổi tài khoản luôn cho `spec` khác
+/// để đóng tiến trình cũ và spawn lại. `None` / `"main"` trả đúng [`spec_of`] (tương thích ngược).
+#[allow(dead_code)]
+pub(crate) fn spec_of_for(args: &[String], account: Option<&str>) -> Vec<String> {
+    let mut out = spec_of(args);
+    if let Some(id) = normalize_account(account) {
+        out.push(format!("--muop-account={id}"));
+    }
+    out
+}
+
+/// Dựng [`cli_sandbox::BindSpec`] cho tiến trình Claude chat trong sandbox của `profile`:
+/// gắn đọc-ghi `workspace_root` (nếu có) và `cwd` của project, không `--die-with-parent` để sống qua restart.
+fn claude_chat_sandbox_spec(
+    profile: &cli_sandbox::SandboxProfile,
+    cwd: &str,
+) -> cli_sandbox::BindSpec {
+    let mut project_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(ws) = crate::setup::workspace_root() {
+        project_dirs.push(ws);
+    }
+    let cwd_path = Path::new(cwd);
+    if !cwd.is_empty()
+        && cwd_path.is_absolute()
+        && !project_dirs.iter().any(|p| cwd_path.starts_with(p))
+    {
+        project_dirs.push(cwd_path.to_path_buf());
+    }
+    cli_sandbox::spec_for_claude_chat(profile, project_dirs, (!cwd.is_empty()).then_some(cwd_path))
+}
+
+/// Dựng lệnh khởi chạy Claude Code CLI cho tài khoản chính (`None`) hoặc sandbox `bwrap` (`Some(id)`).
+///
+/// - `None` (Main): giữ y nguyên đường cũ (`systemd-run --user --scope --quiet` nếu có, hoặc chạy
+///   trực tiếp `bin`), đặt env `CLAUDE_CODE_ENABLE_TODO_TOOLS`, `BASH_*_TIMEOUT_MS`, marker
+///   `MUOP_CLI_HOST=1` (để `recovery` nhận lại phiên sống), `current_dir(cwd)` và `process_group(0)`.
+/// - `Some(id)` (Sandbox): bọc qua [`cli_sandbox::wrap_cli_command`] (`CliKind::Claude`, `cwd` bind rw,
+///   `die_with_parent = false`, `process_group(0)` để `killpg` dọn sạch nhóm `bwrap`).
+#[allow(dead_code)]
+pub(crate) fn build_command(
+    bin: &str,
+    args: &[String],
+    cwd: &str,
+    account: Option<&str>,
+) -> Result<Command, String> {
+    let mut cmd = match normalize_account(account) {
+        None => {
+            let mut c = match crate::infra::tools::resolve("systemd-run") {
+                Some(systemd_run) => {
+                    let mut c = Command::new(systemd_run);
+                    c.arg("--user")
+                        .arg("--scope")
+                        .arg("--quiet")
+                        .arg(bin)
+                        .args(args);
+                    c
+                }
+                None => {
+                    let mut c = Command::new(bin);
+                    c.args(args);
+                    c
+                }
+            };
+            c.env("CLAUDE_CODE_ENABLE_TODO_TOOLS", "1");
+            let bash_ms = super::claude_bash_timeout_ms().to_string();
+            c.env("BASH_DEFAULT_TIMEOUT_MS", &bash_ms);
+            c.env("BASH_MAX_TIMEOUT_MS", &bash_ms);
+            c.env(cli_sandbox::CLI_MARK_ENV, "1");
+            c.env(
+                cli_sandbox::CLI_PROVIDER_ENV,
+                CliKind::Claude.provider_key(),
+            );
+            if !cwd.is_empty() {
+                c.current_dir(cwd);
+            }
+            c.process_group(0);
+            c
+        }
+        Some(id) => {
+            if !cli_sandbox::is_supported() {
+                return Err(cli_sandbox::LINUX_ONLY_ERR.to_string());
+            }
+            let profile = cli_sandbox::profile_for(CliKind::Claude, &id)?;
+            let spec = claude_chat_sandbox_spec(&profile, cwd);
+            let std_cmd = cli_sandbox::wrap_cli_command(CliKind::Claude, &id, bin, args, &spec)?;
+            let mut c = Command::from(std_cmd);
+            // Đặt cwd trên bwrap ngoài để /proc/<outer_pid>/cwd khớp thư mục project khi recovery quét
+            let cwd_path = Path::new(cwd);
+            if !cwd.is_empty() && cwd_path.is_dir() {
+                c.current_dir(cwd_path);
+            }
+            c
+        }
+    };
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(cmd)
+}
+
+/// Khởi chạy tiến trình Claude Code CLI sống nhiều lượt cho tài khoản chính (`None`) hoặc sandbox (`Some(id)`).
+#[allow(dead_code)]
+pub(crate) fn spawn(
+    bin: &str,
+    args: &[String],
+    cwd: &str,
+    account: Option<String>,
+) -> Result<Spawned, String> {
+    let mut cmd = build_command(bin, args, cwd, account.as_deref())?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Không thể khởi chạy Claude Code CLI ({bin}): {e}"))?;
+    let Some(stdin) = child.stdin.take() else {
+        let _ = child.start_kill();
+        return Err("Không mở được kênh ghi stdin tới Claude".to_string());
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.start_kill();
+        return Err("Không mở được kênh đọc stdout tới Claude".to_string());
+    };
+    let stderr = child.stderr.take();
+    Ok(Spawned {
+        child,
+        stdin,
+        stdout,
+        stderr,
+    })
 }
 
 /// Trạng thái đọc mới cho một lượt
@@ -241,39 +386,94 @@ pub(crate) struct Spawned {
     pub stderr: Option<ChildStderr>,
 }
 
-/// Tra cứu tiến trình của cuộc hội thoại cho lượt mới. Tiến trình rảnh nhưng khác cấu hình thì đóng luôn.
+/// Tra cứu tiến trình của cuộc hội thoại cho lượt mới trên tài khoản chính (`None`).
+/// Giữ chữ ký cũ cho `chat/start.rs`.
 pub(crate) async fn lookup(cid: &str, spec: &[String], cwd: &str) -> Lookup {
-    let existing = registry().lock().ok().and_then(|m| m.get(cid).cloned());
-    let Some(session) = existing else {
-        eprintln!("[CLAUDE_SESSION] conv='{cid}' chưa có tiến trình sống, spawn mới");
-        return Lookup::Spawn;
-    };
-    if session.is_busy() {
-        return Lookup::Busy(session);
-    }
-    if session.spec != spec || session.cwd != cwd {
-        eprintln!(
-            "[CLAUDE_SESSION] conv='{cid}' đổi cấu hình, đóng tiến trình cũ (pid {})",
-            session.pid
-        );
-        forget(cid, &session);
-        close_stdin(&session.stdin).await;
-        return Lookup::Spawn;
-    }
-    eprintln!(
-        "[CLAUDE_SESSION] conv='{cid}' dùng lại tiến trình (pid {})",
-        session.pid
-    );
-    Lookup::Reuse(session)
+    lookup_for(cid, spec, cwd, None).await
 }
 
-/// Đăng ký tiến trình của một cuộc hội thoại và bắt đầu đọc. Lượt đầu nằm trong `ctx`/`st`, ghi `payload` vào stdin.
+/// Tra cứu tiến trình của cuộc hội thoại cho một tài khoản cụ thể (`None` = Main, `Some(id)` = sandbox).
+///
+/// - Nếu đúng `(cid, account)` đang bận → [`Lookup::Busy`] (steer vào đúng tiến trình của tài khoản đó).
+/// - Nếu đúng `(cid, account)` rảnh nhưng khác `spec`/`cwd` → đóng tiến trình cũ và [`Lookup::Spawn`].
+/// - Nếu khác tài khoản: không bao giờ dùng lại hay chèn vào tiến trình của tài khoản khác; đóng các
+///   tiến trình rảnh của tài khoản cũ trên cùng `cid` rồi [`Lookup::Spawn`].
+pub(crate) async fn lookup_for(
+    cid: &str,
+    spec: &[String],
+    cwd: &str,
+    account: Option<&str>,
+) -> Lookup {
+    let target_account = normalize_account(account);
+    let key = (cid.to_string(), target_account.clone());
+    let existing = registry().lock().ok().and_then(|m| m.get(&key).cloned());
+    if let Some(session) = existing {
+        if session.is_busy() {
+            return Lookup::Busy(session);
+        }
+        if session.spec != spec || session.cwd != cwd || session.account != target_account {
+            eprintln!(
+                "[CLAUDE_SESSION] conv='{cid}' đổi cấu hình, đóng tiến trình cũ (pid {})",
+                session.pid
+            );
+            forget(cid, &session);
+            close_stdin(&session.stdin).await;
+            return Lookup::Spawn;
+        }
+        eprintln!(
+            "[CLAUDE_SESSION] conv='{cid}' dùng lại tiến trình (pid {})",
+            session.pid
+        );
+        return Lookup::Reuse(session);
+    }
+    // Đổi tài khoản cho cùng conversation: đóng các tiến trình rảnh của tài khoản khác trên cùng cid,
+    // nhưng tuyệt đối không dùng lại hay steer sang tiến trình đang bận của tài khoản khác.
+    let stale_other_accounts: Vec<Arc<ClaudeSession>> = registry()
+        .lock()
+        .map(|m| {
+            m.iter()
+                .filter(|((k_cid, k_acc), s)| {
+                    k_cid == cid && *k_acc != target_account && !s.is_busy()
+                })
+                .map(|(_, s)| Arc::clone(s))
+                .collect()
+        })
+        .unwrap_or_default();
+    for old in stale_other_accounts {
+        eprintln!(
+            "[CLAUDE_SESSION] conv='{cid}' đổi tài khoản ({:?} -> {:?}), đóng tiến trình cũ (pid {})",
+            old.account, target_account, old.pid
+        );
+        forget(cid, &old);
+        close_stdin(&old.stdin).await;
+    }
+    eprintln!(
+        "[CLAUDE_SESSION] conv='{cid}' account={target_account:?} chưa có tiến trình sống, spawn mới"
+    );
+    Lookup::Spawn
+}
+
+/// Đăng ký tiến trình của một cuộc hội thoại (tài khoản chính) và bắt đầu đọc. Giữ chữ ký cũ cho `chat/start.rs`.
 pub(crate) async fn adopt(
     ctx: TurnCtx,
     st: TurnState,
     spawned: Spawned,
     spec: Vec<String>,
     cwd: String,
+    payload: &str,
+) {
+    adopt_for(ctx, st, spawned, spec, cwd, None, payload).await;
+}
+
+/// Đăng ký tiến trình của một cuộc hội thoại (kèm `account`: `None` = Main, `Some(id)` = sandbox)
+/// và bắt đầu đọc. Lượt đầu nằm trong `ctx`/`st`, ghi `payload` vào stdin.
+pub(crate) async fn adopt_for(
+    ctx: TurnCtx,
+    st: TurnState,
+    spawned: Spawned,
+    spec: Vec<String>,
+    cwd: String,
+    account: Option<String>,
     payload: &str,
 ) {
     let Spawned {
@@ -290,10 +490,12 @@ pub(crate) async fn adopt(
     };
     let pid = child.id().unwrap_or(0);
     let template = ctx.for_autonomous();
+    let normalized_account = normalize_account(account.as_deref());
     let session = Arc::new(ClaudeSession {
         state: state.clone(),
         cid: Mutex::new(known.clone()),
         spec,
+        account: normalized_account,
         cwd,
         stdin: Arc::new(tokio::sync::Mutex::new(Some(stdin))),
         pid,
@@ -339,6 +541,11 @@ pub(crate) async fn adopt(
 impl ClaudeSession {
     pub(crate) fn pid(&self) -> u32 {
         self.pid
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn account(&self) -> Option<&str> {
+        self.account.as_deref()
     }
 
     fn is_busy(&self) -> bool {
@@ -893,12 +1100,26 @@ fn apply_background_event(tasks: &mut Vec<BackgroundTask>, subtype: &str, map: &
     }
 }
 
+/// Lấy mọi tiến trình đang đăng ký cho một `cid` (có thể thuộc tài khoản chính hoặc sandbox).
+fn sessions_for_cid(cid: &str) -> Vec<Arc<ClaudeSession>> {
+    registry()
+        .lock()
+        .map(|m| {
+            m.iter()
+                .filter(|((k_cid, _), _)| k_cid == cid)
+                .map(|(_, s)| Arc::clone(s))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Dừng mọi tác vụ nền của cuộc hội thoại. `false` khi không có tiến trình hoặc không có tác vụ nào.
 pub(crate) fn stop_background(cid: &str) -> bool {
-    let Some(session) = registry().lock().ok().and_then(|m| m.get(cid).cloned()) else {
-        return false;
-    };
-    session.stop_background_tasks()
+    let mut stopped = false;
+    for session in sessions_for_cid(cid) {
+        stopped |= session.stop_background_tasks();
+    }
+    stopped
 }
 
 fn is_placeholder(cid: &str) -> bool {
@@ -907,18 +1128,64 @@ fn is_placeholder(cid: &str) -> bool {
 
 fn register(cid: &str, session: &Arc<ClaudeSession>) {
     if let Ok(mut map) = registry().lock() {
-        map.insert(cid.to_string(), Arc::clone(session));
+        map.insert(
+            (cid.to_string(), session.account.clone()),
+            Arc::clone(session),
+        );
     }
 }
 
-/// Gỡ tiến trình khỏi bảng theo cuộc hội thoại (chỉ khi vẫn là tiến trình này) và gỡ kênh hỏi đáp
+/// Gỡ tiến trình khỏi bảng theo `(cid, account)` (chỉ khi vẫn là tiến trình này) và gỡ kênh hỏi đáp
 fn forget(cid: &str, session: &Arc<ClaudeSession>) {
+    let key = (cid.to_string(), session.account.clone());
     if let Ok(mut map) = registry().lock() {
-        if map.get(cid).is_some_and(|s| Arc::ptr_eq(s, session)) {
-            map.remove(cid);
+        if map.get(&key).is_some_and(|s| Arc::ptr_eq(s, session)) {
+            map.remove(&key);
         }
     }
     claude_channel::unregister(&session.state, cid, &session.stdin);
+}
+
+/// Tài khoản sandbox còn phiên nào đang chạy lượt hay không (dùng để trả 409 khi xóa tài khoản).
+#[allow(dead_code)]
+pub(crate) fn has_busy_session_for_account(account_id: &str) -> bool {
+    let Some(target) = normalize_account(Some(account_id)) else {
+        return false;
+    };
+    registry()
+        .lock()
+        .map(|m| {
+            m.iter()
+                .any(|((_, acc), s)| acc.as_deref() == Some(target.as_str()) && s.is_busy())
+        })
+        .unwrap_or(false)
+}
+
+/// Đóng và dừng mọi tiến trình Claude của một tài khoản sandbox (`killpg` SIGTERM → leo thang SIGKILL).
+#[allow(dead_code)]
+pub(crate) async fn shutdown_account(account_id: &str) -> usize {
+    let Some(target) = normalize_account(Some(account_id)) else {
+        return 0;
+    };
+    let sessions: Vec<Arc<ClaudeSession>> = registry()
+        .lock()
+        .map(|m| {
+            m.iter()
+                .filter(|((_, acc), _)| acc.as_deref() == Some(target.as_str()))
+                .map(|(_, s)| Arc::clone(s))
+                .collect()
+        })
+        .unwrap_or_default();
+    let count = sessions.len();
+    for session in sessions {
+        let cid = session.cid();
+        if !cid.is_empty() {
+            forget(&cid, &session);
+        }
+        close_stdin(&session.stdin).await;
+        super::finish::terminate_turn_process(session.pid);
+    }
+    count
 }
 
 async fn close_stdin(stdin: &SharedStdin) {
@@ -940,11 +1207,7 @@ pub(crate) fn interrupt_line(request_id: &str) -> String {
 /// Tiến trình Claude của cuộc hội thoại còn đang giữ một lượt (stream có thể đã chốt nhưng CLI chưa phát `result`).
 /// Lượt mới gửi vào lúc này sẽ bị chèn (steer) vào tiến trình cũ thay vì dựng lại với cấu hình mới.
 pub(crate) fn session_busy(cid: &str) -> bool {
-    registry()
-        .lock()
-        .ok()
-        .and_then(|m| m.get(cid).cloned())
-        .is_some_and(|s| s.is_busy())
+    sessions_for_cid(cid).into_iter().any(|s| s.is_busy())
 }
 
 /// Dừng lượt đang chạy của cuộc hội thoại bằng `control_request interrupt`. Tiến trình được GIỮ LẠI: CLI ghi
@@ -952,35 +1215,36 @@ pub(crate) fn session_busy(cid: &str) -> bool {
 /// lượt sau trong cùng ngữ cảnh. Nếu lượt chưa kết thúc sau [`INTERRUPT_WAIT`] thì dừng cả nhóm tiến trình.
 /// Trả `false` khi không có tiến trình nào đang chạy lượt của cuộc hội thoại này.
 pub(crate) fn interrupt(cid: &str) -> bool {
-    let Some(session) = registry().lock().ok().and_then(|m| m.get(cid).cloned()) else {
-        return false;
-    };
-    if !session.is_busy() {
-        return false;
+    let mut interrupted = false;
+    for session in sessions_for_cid(cid) {
+        if !session.is_busy() {
+            continue;
+        }
+        let seq = session.turn_seq.load(Ordering::SeqCst);
+        tokio::spawn(async move {
+            let line = interrupt_line(&format!("interrupt-{seq}"));
+            if let Err(e) = claude_channel::write_line(&session.stdin, &line).await {
+                eprintln!(
+                    "[CLAUDE_SESSION] conv='{}' không gửi được interrupt ({e}), dừng tiến trình {}",
+                    session.cid(),
+                    session.pid
+                );
+                super::finish::terminate_turn_process(session.pid);
+                return;
+            }
+            tokio::time::sleep(INTERRUPT_WAIT).await;
+            if session.turn_seq.load(Ordering::SeqCst) == seq && session.is_busy() {
+                eprintln!(
+                    "[CLAUDE_SESSION] conv='{}' lượt chưa dừng sau interrupt, dừng tiến trình {}",
+                    session.cid(),
+                    session.pid
+                );
+                super::finish::terminate_turn_process(session.pid);
+            }
+        });
+        interrupted = true;
     }
-    let seq = session.turn_seq.load(Ordering::SeqCst);
-    tokio::spawn(async move {
-        let line = interrupt_line(&format!("interrupt-{seq}"));
-        if let Err(e) = claude_channel::write_line(&session.stdin, &line).await {
-            eprintln!(
-                "[CLAUDE_SESSION] conv='{}' không gửi được interrupt ({e}), dừng tiến trình {}",
-                session.cid(),
-                session.pid
-            );
-            super::finish::terminate_turn_process(session.pid);
-            return;
-        }
-        tokio::time::sleep(INTERRUPT_WAIT).await;
-        if session.turn_seq.load(Ordering::SeqCst) == seq && session.is_busy() {
-            eprintln!(
-                "[CLAUDE_SESSION] conv='{}' lượt chưa dừng sau interrupt, dừng tiến trình {}",
-                session.cid(),
-                session.pid
-            );
-            super::finish::terminate_turn_process(session.pid);
-        }
-    });
-    true
+    interrupted
 }
 
 /// Yêu cầu `can_use_tool` cho tool `ExitPlanMode` (trình kế hoạch để người dùng duyệt)
@@ -993,20 +1257,20 @@ fn is_plan_request(map: &Value) -> bool {
 /// Người dùng đã trả lời kế hoạch (duyệt hoặc góp ý): CLI làm tiếp trong cùng tiến trình. Mở lại lượt để các sự kiện
 /// sau đó được hiển thị; không có tiến trình thì không làm gì.
 pub(crate) fn reopen_after_plan(cid: &str) {
-    let Some(session) = registry().lock().ok().and_then(|m| m.get(cid).cloned()) else {
-        return;
-    };
-    let Ok(mut turn) = session.turn.lock() else {
-        return;
-    };
-    if turn.is_some() {
-        return;
-    }
-    *turn = session.begin_autonomous_turn();
-    if let Some(active) = turn.as_ref() {
-        active
-            .ctx
-            .emit(cid, String::new(), "starting", String::new());
+    for session in sessions_for_cid(cid) {
+        let Ok(mut turn) = session.turn.lock() else {
+            continue;
+        };
+        if turn.is_some() {
+            continue;
+        }
+        *turn = session.begin_autonomous_turn();
+        if let Some(active) = turn.as_ref() {
+            active
+                .ctx
+                .emit(cid, String::new(), "starting", String::new());
+        }
+        break;
     }
 }
 
@@ -1082,7 +1346,11 @@ async fn reap_loop() {
         tokio::time::sleep(REAP_EVERY).await;
         let candidates: Vec<(String, Arc<ClaudeSession>)> = registry()
             .lock()
-            .map(|m| m.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect())
+            .map(|m| {
+                m.iter()
+                    .map(|((cid, _), v)| (cid.clone(), Arc::clone(v)))
+                    .collect()
+            })
             .unwrap_or_default();
         for (cid, session) in candidates {
             let idle = session
@@ -1356,5 +1624,234 @@ mod tests {
             wakeup_task(&bare).description,
             format!("Đánh thức lúc {at}")
         );
+    }
+
+    #[test]
+    fn spec_changes_when_account_changes_and_main_stays_compatible() {
+        let base = args(&["--model", "sonnet", "--resume", "conv-1", "--add-dir", "/p"]);
+        let main_none = spec_of_for(&base, None);
+        let main_lit = spec_of_for(&base, Some("main"));
+        let sb_a = spec_of_for(&base, Some("sb-111111111111"));
+        let sb_b = spec_of_for(&base, Some("sb-222222222222"));
+        assert_eq!(main_none, spec_of(&base));
+        assert_eq!(main_none, main_lit);
+        assert_ne!(main_none, sb_a);
+        assert_ne!(sb_a, sb_b);
+    }
+
+    #[test]
+    fn claude_chat_sandbox_spec_binds_project_rw_and_survives_restart() {
+        let profile = cli_sandbox::profile_with_base_dir(
+            CliKind::Claude,
+            "sb-0123456789ab",
+            Path::new("/var/lib/muop"),
+            PathBuf::from("/home/tester"),
+        )
+        .unwrap();
+        let spec = claude_chat_sandbox_spec(&profile, "/work/proj-a");
+        assert!(!spec.die_with_parent);
+        assert!(!spec.use_keyring);
+        assert_eq!(spec.chdir.as_deref(), Some(Path::new("/work/proj-a")));
+        assert!(spec
+            .project_dirs
+            .iter()
+            .any(|p| p == Path::new("/work/proj-a")));
+    }
+
+    fn dummy_session(
+        state: &AppState,
+        cid: &str,
+        spec: Vec<String>,
+        cwd: &str,
+        account: Option<&str>,
+        busy: bool,
+        pid: u32,
+    ) -> Arc<ClaudeSession> {
+        let turn = if busy {
+            let ctx = TurnCtx {
+                state: state.clone(),
+                pid,
+                cwd: cwd.to_string(),
+                prompt: "hi".to_string(),
+                started_at: chrono::Utc::now().to_rfc3339(),
+                model: "claude-sonnet-5-5".to_string(),
+                request: serde_json::from_value(json!({})).unwrap(),
+                attempt: 0,
+                provider: Provider::ClaudeCli,
+                autonomous: false,
+                delegated_root: None,
+            };
+            Some(ActiveTurn {
+                ctx,
+                st: fresh_state(cid.to_string(), None),
+            })
+        } else {
+            None
+        };
+        Arc::new(ClaudeSession {
+            state: state.clone(),
+            cid: Mutex::new(cid.to_string()),
+            spec,
+            account: normalize_account(account),
+            cwd: cwd.to_string(),
+            stdin: Arc::new(tokio::sync::Mutex::new(None)),
+            pid,
+            turn: Mutex::new(turn),
+            turn_seq: AtomicU64::new(1),
+            stderr_tail: Mutex::new(VecDeque::new()),
+            last_used: Mutex::new(Instant::now()),
+            template: Mutex::new(None),
+            bg_tasks: Mutex::new(Vec::new()),
+            wakeup: Mutex::new(None),
+            wait_epoch: AtomicU64::new(0),
+        })
+    }
+
+    #[tokio::test]
+    async fn lookup_for_closes_idle_session_on_account_switch() {
+        let (_layer, io) = socketioxide::SocketIo::new_layer();
+        let state = AppState::new(io);
+        let cid = format!("cl1-switch-{}", uuid::Uuid::new_v4().simple());
+        let base_args = args(&["--model", "sonnet", "--add-dir", "/p"]);
+        let spec_main = spec_of_for(&base_args, None);
+        let spec_sb = spec_of_for(&base_args, Some("sb-aaaaaaaaaaaa"));
+
+        let s_main = dummy_session(&state, &cid, spec_main.clone(), "/p", None, false, 90001);
+        register(&cid, &s_main);
+
+        // Cùng tài khoản Main + cùng cấu hình → dùng lại
+        assert!(matches!(
+            lookup_for(&cid, &spec_main, "/p", None).await,
+            Lookup::Reuse(ref s) if Arc::ptr_eq(s, &s_main)
+        ));
+
+        // Đổi sang tài khoản sandbox → đóng tiến trình cũ (gỡ khỏi registry) và yêu cầu Spawn
+        assert!(matches!(
+            lookup_for(&cid, &spec_sb, "/p", Some("sb-aaaaaaaaaaaa")).await,
+            Lookup::Spawn
+        ));
+        assert!(
+            sessions_for_cid(&cid).is_empty(),
+            "tiến trình cũ của Main phải đã được gỡ khi đổi tài khoản"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_accounts_with_same_conversation_id_never_share_process() {
+        let (_layer, io) = socketioxide::SocketIo::new_layer();
+        let state = AppState::new(io);
+        let cid = format!("cl1-iso-{}", uuid::Uuid::new_v4().simple());
+        let base_args = args(&["--model", "sonnet", "--add-dir", "/p"]);
+        let spec_a = spec_of_for(&base_args, Some("sb-111111111111"));
+        let spec_b = spec_of_for(&base_args, Some("sb-222222222222"));
+
+        // Tài khoản A đang bận trên `cid`
+        let s_a = dummy_session(
+            &state,
+            &cid,
+            spec_a.clone(),
+            "/p",
+            Some("sb-111111111111"),
+            true,
+            90101,
+        );
+        register(&cid, &s_a);
+
+        // Tài khoản B tra cứu cùng `cid` → KHÔNG nhận Busy(s_a) mà phải Spawn tiến trình riêng
+        assert!(matches!(
+            lookup_for(&cid, &spec_b, "/p", Some("sb-222222222222")).await,
+            Lookup::Spawn
+        ));
+        // Tài khoản A vẫn nhận đúng Busy(s_a)
+        assert!(matches!(
+            lookup_for(&cid, &spec_a, "/p", Some("sb-111111111111")).await,
+            Lookup::Busy(ref s) if Arc::ptr_eq(s, &s_a)
+        ));
+
+        // Đăng ký thêm tiến trình cho B trên cùng `cid`: cả hai cùng tồn tại, tra cứu không lẫn nhau
+        let s_b = dummy_session(
+            &state,
+            &cid,
+            spec_b.clone(),
+            "/p",
+            Some("sb-222222222222"),
+            false,
+            90102,
+        );
+        register(&cid, &s_b);
+
+        assert!(matches!(
+            lookup_for(&cid, &spec_b, "/p", Some("sb-222222222222")).await,
+            Lookup::Reuse(ref s) if Arc::ptr_eq(s, &s_b)
+        ));
+        assert!(matches!(
+            lookup_for(&cid, &spec_a, "/p", Some("sb-111111111111")).await,
+            Lookup::Busy(ref s) if Arc::ptr_eq(s, &s_a)
+        ));
+        assert_eq!(s_a.account(), Some("sb-111111111111"));
+        assert_eq!(s_b.account(), Some("sb-222222222222"));
+        assert!(has_busy_session_for_account("sb-111111111111"));
+        assert!(!has_busy_session_for_account("sb-222222222222"));
+
+        // Dọn registry sau test
+        forget(&cid, &s_a);
+        forget(&cid, &s_b);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminate_turn_process_cleans_up_bwrap_group_without_orphans() {
+        if cli_sandbox::bwrap_bin().is_err() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!(
+            "muop-cl1-killpg-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let proj = base.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let profile = cli_sandbox::profile_with_base_dir(
+            CliKind::Claude,
+            "sb-333333333333",
+            &base,
+            crate::infra::paths::home_dir(),
+        )
+        .unwrap();
+        profile.ensure_dirs().unwrap();
+        let spec = claude_chat_sandbox_spec(&profile, &proj.to_string_lossy());
+        let mut cmd = cli_sandbox::wrap_cli_command_for_profile(
+            CliKind::Claude,
+            &profile,
+            "/bin/sh",
+            ["-c", "sleep 60 & wait"],
+            &spec,
+            &[],
+        )
+        .unwrap();
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn bwrap");
+        let pid = child.id();
+        std::thread::sleep(Duration::from_millis(250));
+        crate::chat::finish::terminate_turn_process(pid);
+        let _ = child.wait();
+        std::thread::sleep(Duration::from_millis(200));
+        let left = std::process::Command::new("sh")
+            .args([
+                "-c",
+                &format!("pgrep -g {pid} >/dev/null && echo alive || echo dead"),
+            ])
+            .output()
+            .expect("pgrep");
+        assert_eq!(
+            String::from_utf8_lossy(&left.stdout).trim(),
+            "dead",
+            "nhóm bwrap phải được dọn sạch không còn tiến trình mồ côi"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

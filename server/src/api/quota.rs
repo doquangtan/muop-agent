@@ -14,12 +14,16 @@ pub struct QuotaAll {
     pub codex: QuotaReport,
 }
 
-/// Tham số của `GET /api/quota/agy`. `accountId` tùy chọn: thiếu hoặc rỗng = tài khoản Main.
+/// Tham số truy vấn quota theo tài khoản. `accountId` tùy chọn: thiếu hoặc rỗng hoặc `"main"` = Main.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AgyQuotaQuery {
+pub struct QuotaAccountQuery {
     pub account_id: Option<String>,
 }
+
+/// Tên cũ giữ tương thích cho các caller/test `GET /api/quota/agy`.
+#[allow(dead_code)]
+pub type AgyQuotaQuery = QuotaAccountQuery;
 
 /// Báo cáo khi tác vụ lấy quota không chạy xong (lỗi thread): để client hiện "không có dữ liệu"
 fn unavailable(provider: &str) -> QuotaReport {
@@ -31,13 +35,62 @@ fn unavailable(provider: &str) -> QuotaReport {
     }
 }
 
-/// Báo cáo agy chỉ có lỗi (không có nhóm quota).
-fn agy_error(error: &str) -> QuotaReport {
+/// Báo cáo chỉ có lỗi (không có nhóm quota) cho `provider`.
+fn provider_error(provider: &str, error: &str) -> QuotaReport {
     QuotaReport {
-        provider: "agy".to_string(),
+        provider: provider.to_string(),
         groups: Vec::new(),
         error: error.to_string(),
         verification_url: String::new(),
+    }
+}
+
+/// Báo cáo agy chỉ có lỗi (không có nhóm quota).
+fn agy_error(error: &str) -> QuotaReport {
+    provider_error("agy", error)
+}
+
+/// Chọn tài khoản CLI (Claude/Codex) theo `accountId` mà không đụng DB.
+/// Thiếu/rỗng/`main` (không phân biệt hoa thường) → `Ok(None)`; `sb-...` hợp lệ → `Ok(Some(id))`.
+fn cli_account_for_query(account_id: Option<&str>) -> Result<Option<String>, String> {
+    let Some(id) = crate::claude_auth::normalize_account_id(account_id) else {
+        return Ok(None);
+    };
+    crate::cli_sandbox::validate_id(&id)?;
+    Ok(Some(id))
+}
+
+/// Quota Claude theo `accountId` (đọc state/DB, gọi trong `spawn_blocking`).
+/// Main giữ nguyên đường cũ. Sandbox: id sai định dạng hoặc không tồn tại → báo lỗi tiếng Việt (HTTP 200).
+pub fn claude_quota_report_for_query(account_id: Option<&str>) -> QuotaReport {
+    match cli_account_for_query(account_id) {
+        Ok(None) => scanner::claude_quota_report(),
+        Ok(Some(id)) => match store::get_cli_sandbox_account("claude-cli", &id) {
+            Ok(Some(_)) => scanner::claude_quota_report_for(Some(&id)),
+            Ok(None) => provider_error("claude", "Không tìm thấy tài khoản Claude sandbox này"),
+            Err(e) => provider_error(
+                "claude",
+                &format!("Không đọc được tài khoản Claude sandbox: {e}"),
+            ),
+        },
+        Err(e) => provider_error("claude", &e),
+    }
+}
+
+/// Quota Codex theo `accountId` (đọc RAM/DB, gọi trong `spawn_blocking`).
+/// Main giữ nguyên đường cũ. Sandbox: id sai định dạng hoặc không tồn tại → báo lỗi tiếng Việt (HTTP 200).
+pub fn codex_quota_report_for_query(account_id: Option<&str>) -> QuotaReport {
+    match cli_account_for_query(account_id) {
+        Ok(None) => scanner::codex_quota_cached(),
+        Ok(Some(id)) => match store::get_cli_sandbox_account("codex", &id) {
+            Ok(Some(_)) => scanner::codex_quota_cached_for(Some(&id)),
+            Ok(None) => provider_error("codex", "Không tìm thấy tài khoản Codex sandbox này"),
+            Err(e) => provider_error(
+                "codex",
+                &format!("Không đọc được tài khoản Codex sandbox: {e}"),
+            ),
+        },
+        Err(e) => provider_error("codex", &e),
     }
 }
 
@@ -75,14 +128,19 @@ pub async fn handle_quota_all() -> impl IntoResponse {
     })
 }
 
-/// Quota Codex (ChatGPT): `GET /api/quota/codex`. Đọc dữ liệu đã lưu, kèm thời điểm reset.
-pub async fn handle_quota_codex() -> impl IntoResponse {
-    Json(scanner::codex_quota_cached())
+/// Quota Codex (ChatGPT): `GET /api/quota/codex[?accountId=<id>]`. Đọc dữ liệu đã lưu, kèm thời điểm reset.
+/// Không có `accountId` = tài khoản Main (như cũ); có `accountId` = quota của đúng tài khoản sandbox.
+pub async fn handle_quota_codex(Query(q): Query<QuotaAccountQuery>) -> impl IntoResponse {
+    Json(
+        tokio::task::spawn_blocking(move || codex_quota_report_for_query(q.account_id.as_deref()))
+            .await
+            .unwrap_or_else(|_| unavailable("codex")),
+    )
 }
 
 /// Quota Antigravity: `GET /api/quota/agy[?accountId=<id>]`. Đọc snapshot trong DB (không mở hub hay TUI khi đang đọc).
 /// Không có `accountId` = tài khoản Main (như cũ); có `accountId` = quota của đúng tài khoản sandbox.
-pub async fn handle_quota_agy(Query(q): Query<AgyQuotaQuery>) -> impl IntoResponse {
+pub async fn handle_quota_agy(Query(q): Query<QuotaAccountQuery>) -> impl IntoResponse {
     Json(
         tokio::task::spawn_blocking(move || agy_quota_report_for_query(q.account_id.as_deref()))
             .await
@@ -90,10 +148,11 @@ pub async fn handle_quota_agy(Query(q): Query<AgyQuotaQuery>) -> impl IntoRespon
     )
 }
 
-/// Quota Claude Code CLI: `GET /api/quota/claude`. Đọc trạng thái đã lưu, không chạy CLI.
-pub async fn handle_quota_claude() -> impl IntoResponse {
+/// Quota Claude Code CLI: `GET /api/quota/claude[?accountId=<id>]`. Đọc trạng thái đã lưu, không chạy CLI.
+/// Không có `accountId` = tài khoản Main (như cũ); có `accountId` = quota của đúng tài khoản sandbox.
+pub async fn handle_quota_claude(Query(q): Query<QuotaAccountQuery>) -> impl IntoResponse {
     Json(
-        tokio::task::spawn_blocking(scanner::claude_quota_report)
+        tokio::task::spawn_blocking(move || claude_quota_report_for_query(q.account_id.as_deref()))
             .await
             .unwrap_or_else(|_| unavailable("claude")),
     )
@@ -150,5 +209,28 @@ mod tests {
         assert!(r.groups.is_empty());
         assert!(!r.error.is_empty());
         assert!(r.verification_url.is_empty());
+    }
+
+    #[test]
+    fn cli_account_query_selects_main_or_valid_sandbox_and_rejects_bad_ids() {
+        assert_eq!(cli_account_for_query(None).unwrap(), None);
+        assert_eq!(cli_account_for_query(Some("")).unwrap(), None);
+        assert_eq!(cli_account_for_query(Some("   ")).unwrap(), None);
+        assert_eq!(cli_account_for_query(Some("main")).unwrap(), None);
+        assert_eq!(cli_account_for_query(Some("MAIN")).unwrap(), None);
+        assert_eq!(
+            cli_account_for_query(Some(" sb-0123456789ab ")).unwrap(),
+            Some("sb-0123456789ab".to_string())
+        );
+
+        let rc = claude_quota_report_for_query(Some("../bad"));
+        assert_eq!(rc.provider, "claude");
+        assert!(rc.groups.is_empty());
+        assert!(!rc.error.is_empty());
+
+        let rx = codex_quota_report_for_query(Some("../bad"));
+        assert_eq!(rx.provider, "codex");
+        assert!(rx.groups.is_empty());
+        assert!(!rx.error.is_empty());
     }
 }

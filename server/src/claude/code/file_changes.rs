@@ -280,4 +280,89 @@ mod deletion_tests {
             "rm failed, file still there"
         );
     }
+
+    #[test]
+    fn shared_bind_mounted_project_tracks_bash_changes_and_deletions() {
+        let base = std::env::temp_dir().join(format!(
+            "muop-claude-shared-repo-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let repo = base.join("shared-project");
+        fs::create_dir_all(&repo).unwrap();
+
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .args(["-C", &repo.to_string_lossy()])
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git command")
+        };
+        assert!(git(&["init"]).status.success());
+        fs::write(repo.join("keep.txt"), "v1\n").unwrap();
+        fs::write(repo.join("drop.txt"), "bye\n").unwrap();
+        assert!(git(&["add", "."]).status.success());
+        assert!(git(&["commit", "-m", "init"]).status.success());
+
+        let start = chrono::Utc::now() - chrono::Duration::seconds(2);
+        // Sandbox ghi sửa/tạo/xóa file trên cùng đường dẫn project bind rw
+        fs::write(repo.join("keep.txt"), "v2-from-sandbox\n").unwrap();
+        fs::write(repo.join("created.rs"), "fn hi() {}\n").unwrap();
+        fs::remove_file(repo.join("drop.txt")).unwrap();
+        let end = chrono::Utc::now() + chrono::Duration::seconds(2);
+
+        let repo_str = repo.to_string_lossy().to_string();
+        let mut files = Vec::new();
+        detect_bash_window(&repo_str, 1, start, end, &mut files);
+        assert!(
+            files
+                .iter()
+                .any(|f| f.path.ends_with("keep.txt") && f.action == "modified"),
+            "phải phát hiện keep.txt bị sửa trên project bind chung: {files:?}"
+        );
+        assert!(
+            files
+                .iter()
+                .any(|f| f.path.ends_with("created.rs") && f.action == "created"),
+            "phải phát hiện created.rs mới tạo trên project bind chung: {files:?}"
+        );
+
+        let mut args = HashMap::new();
+        args.insert("command".to_string(), serde_json::json!("rm drop.txt"));
+        let step = make_step(
+            2,
+            "PLANNER_RESPONSE",
+            "MODEL",
+            "Coordinator",
+            chrono::Utc::now().to_rfc3339(),
+            String::new(),
+            String::new(),
+            vec![ToolCallInfo {
+                name: "Bash".to_string(),
+                args,
+                summary_label: "Bash: rm drop.txt".to_string(),
+                target_path: None,
+                repo_tag: String::new(),
+                tool_use_id: "t-rm".to_string(),
+                result_brief: String::new(),
+                image_urls: Vec::new(),
+            }],
+            0,
+            0,
+            0,
+        );
+        detect_bash_deletions_in_step(&repo_str, &step, &mut files);
+        assert!(
+            files
+                .iter()
+                .any(|f| f.path.ends_with("drop.txt") && f.action == "deleted"),
+            "phải phát hiện drop.txt bị xóa trên project bind chung: {files:?}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

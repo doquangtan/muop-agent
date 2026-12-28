@@ -920,11 +920,14 @@ class _SubagentDetailViewState extends State<SubagentDetailView> {
               _DetailTab.actions => SubagentActionsTab(
                 key: const ValueKey('tab-actions'),
                 detail: _detail,
+                baseUrl: widget.serverAddress,
+                onDownloadFile: widget.onDownloadFile,
                 scrollController: widget.scrollController,
                 onTapAction: (action) => showAgentStepDetailSheet(
                   context,
                   action,
                   onInspectFileChange: _inspectFile,
+                  onDownloadFile: widget.onDownloadFile,
                 ),
               ),
               _DetailTab.files => SubagentFilesTab(

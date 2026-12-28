@@ -25,6 +25,10 @@ pub struct LiveTurn {
     pub pid: u32,
     pub start_ticks: u64,
     pub cwd: String,
+    /// Provider của tiến trình (`"claude-cli"`, `"agy"`, `"codex"`) nếu xác định được.
+    pub provider: Option<String>,
+    /// Mã tài khoản sandbox (từ `MUOP_CLI_ACCOUNT` hoặc argv `bwrap`) nếu là lượt sandbox.
+    pub account_id: Option<String>,
 }
 
 /// Thời điểm bắt đầu của tiến trình (jiffies kể từ lúc boot, trường `starttime` của `/proc/<pid>/stat`).
@@ -64,32 +68,185 @@ fn flag_value(argv: &[&str], flag: &str) -> Option<String> {
     None
 }
 
+fn is_claude_binary(arg: &str) -> bool {
+    matches!(basename(arg), "claude" | "claude.exe")
+}
+
+/// Kiểm tra tiến trình có phải lệnh `claude` (hoặc `node .../claude`) hay không.
+/// Chỉ xét vị trí lệnh (sau khi đã bóc `bwrap ... --`) để tránh nhầm đường dẫn cờ như `--add-dir /work/claude`.
+fn is_claude_command(argv: &[&str]) -> bool {
+    let Some(first) = argv.first() else {
+        return false;
+    };
+    if is_claude_binary(first) {
+        return true;
+    }
+    matches!(basename(first), "node" | "nodejs")
+        && argv.get(1).is_some_and(|second| is_claude_binary(second))
+}
+
+/// Phần cờ của `bwrap` (trước `--`) có mang `--setenv MUOP_CLI_HOST 1` không.
+fn bwrap_has_cli_mark(bwrap_opts: &[&str]) -> bool {
+    bwrap_opts
+        .windows(3)
+        .any(|w| w[0] == "--setenv" && w[1] == crate::cli_sandbox::CLI_MARK_ENV && w[2] == "1")
+}
+
+/// Lấy đường dẫn `--chdir <dir>` trong phần cờ `bwrap` trước `--` (nếu có).
+fn bwrap_chdir(argv: &[&str]) -> Option<String> {
+    let first = argv.first()?;
+    if basename(first) != "bwrap" {
+        return None;
+    }
+    let sep = argv.iter().position(|a| *a == "--")?;
+    flag_value(&argv[1..sep], "--chdir")
+}
+
+/// Suy ra `(provider, account_id)` từ phần cờ `bwrap` trước `--`:
+/// đọc `--bind <...>/<claude|codex>-sandboxes/<id>/home <dst>` (chỉ xét trước `--`).
+pub(crate) fn account_from_bwrap_argv(argv: &[&str]) -> Option<(String, String)> {
+    let first = argv.first()?;
+    if basename(first) != "bwrap" {
+        return None;
+    }
+    let sep = argv.iter().position(|a| *a == "--")?;
+    let opts = &argv[1..sep];
+    for w in opts.windows(3) {
+        if w[0] != "--bind" {
+            continue;
+        }
+        let src = w[1];
+        for kind in [
+            crate::cli_sandbox::CliKind::Claude,
+            crate::cli_sandbox::CliKind::Codex,
+        ] {
+            let needle = format!("/{}/", kind.dir_name());
+            if let Some((_, tail)) = src.rsplit_once(&needle) {
+                let mut parts = tail.split('/');
+                let id = parts.next().unwrap_or("");
+                let leaf = parts.next().unwrap_or("");
+                if leaf == "home"
+                    && parts.next().is_none()
+                    && crate::cli_sandbox::validate_id(id).is_ok()
+                {
+                    return Some((kind.provider_key().to_string(), id.to_string()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Suy ra provider từ lệnh CLI (sau khi đã bóc `bwrap ... --` nếu có).
+fn provider_from_argv(argv: &[&str]) -> Option<String> {
+    let first = argv.first()?;
+    if basename(first) == "bwrap" {
+        let sep = argv.iter().position(|a| *a == "--")?;
+        return provider_from_argv(argv.get(sep + 1..)?);
+    }
+    if is_claude_command(argv) {
+        return Some(
+            crate::cli_sandbox::CliKind::Claude
+                .provider_key()
+                .to_string(),
+        );
+    }
+    if argv.iter().any(|a| basename(a) == "agy") {
+        return Some("agy".to_string());
+    }
+    None
+}
+
+/// Đọc bộ marker CLI (`MUOP_CLI_HOST`, `MUOP_CLI_PROVIDER`, `MUOP_CLI_ACCOUNT`) từ byte `/proc/<pid>/environ`.
+pub(crate) fn parse_cli_environ(raw: &[u8]) -> (bool, Option<String>, Option<String>) {
+    let mark_entry = format!("{}=1", crate::cli_sandbox::CLI_MARK_ENV);
+    let prov_prefix = format!("{}=", crate::cli_sandbox::CLI_PROVIDER_ENV);
+    let acc_prefix = format!("{}=", crate::cli_sandbox::CLI_ACCOUNT_ENV);
+    let mut has_mark = false;
+    let mut provider: Option<String> = None;
+    let mut account: Option<String> = None;
+    for chunk in raw.split(|b| *b == 0) {
+        let Ok(entry) = std::str::from_utf8(chunk) else {
+            continue;
+        };
+        if entry == mark_entry {
+            has_mark = true;
+        } else if let Some(val) = entry.strip_prefix(&prov_prefix) {
+            let v = val.trim();
+            if !v.is_empty() {
+                provider = Some(v.to_string());
+            }
+        } else if let Some(val) = entry.strip_prefix(&acc_prefix) {
+            let v = val.trim();
+            if crate::cli_sandbox::validate_id(v).is_ok() {
+                account = Some(v.to_string());
+            }
+        }
+    }
+    (has_mark, provider, account)
+}
+
+fn read_cli_environ(pid: u32) -> (bool, Option<String>, Option<String>) {
+    match fs::read(format!("/proc/{pid}/environ")) {
+        Ok(raw) => parse_cli_environ(&raw),
+        Err(_) => (false, None, None),
+    }
+}
+
 /// Nhận diện một dòng lệnh (argv) là lượt chat do server sinh ra, trả về conversation id.
 ///
 /// - `agy`: `... --conversation <cid> -p <prompt>` (chỉ có khi resume)
-/// - `claude`: `-p <prompt> --output-format stream-json ... --resume <cid>` (chỉ có khi resume).
-///   Loại phiên của extension VSCode (dùng `--input-format stream-json`, không có `-p`).
+/// - `claude` chạy trực tiếp (không `bwrap`, không marker `MUOP_CLI_HOST`): `-p <prompt> --output-format
+///   stream-json ... --resume <cid>` (loại trừ extension VSCode dùng `--input-format stream-json`).
+/// - `claude` trong sandbox `bwrap ... -- claude ...` (hoặc có marker env `MUOP_CLI_HOST=1`): nhận cả
+///   phiên sống `--input-format stream-json --output-format stream-json ... --resume <cid>` lẫn dạng `-p`,
+///   loại trừ truy vấn control có `--no-session-persistence`.
 /// - Tiến trình `systemd-run` bọc ngoài bị bỏ qua để chỉ lấy đúng tiến trình CLI.
 pub fn conversation_from_argv(argv: &[&str]) -> Option<String> {
+    conversation_from_argv_inner(argv, false, false)
+}
+
+/// Giống [`conversation_from_argv`] nhưng biết tiến trình có mang marker `MUOP_CLI_HOST=1` trong `/proc/<pid>/environ`.
+pub(crate) fn conversation_from_argv_with_mark(
+    argv: &[&str],
+    has_cli_mark: bool,
+) -> Option<String> {
+    conversation_from_argv_inner(argv, false, has_cli_mark)
+}
+
+fn conversation_from_argv_inner(
+    argv: &[&str],
+    in_bwrap: bool,
+    has_cli_mark: bool,
+) -> Option<String> {
     let first = argv.first()?;
     if basename(first) == "systemd-run" {
         return None;
     }
-    // Lượt trong sandbox: `bwrap <cờ bind...> -- agy ...`. Chỉ xét phần sau `--` để đường dẫn bind
-    // (ví dụ project tên `agy`) không bị nhận nhầm là lệnh agy.
+    // Lượt trong sandbox: `bwrap <cờ bind...> -- <cli> ...`. Chỉ xét phần sau `--` để đường dẫn bind
+    // (ví dụ project tên `agy` hoặc `claude`) không bị nhận nhầm là lệnh CLI.
     if basename(first) == "bwrap" {
         let sep = argv.iter().position(|a| *a == "--")?;
-        return conversation_from_argv(argv.get(sep + 1..)?);
+        let marked_in_argv = bwrap_has_cli_mark(&argv[1..sep]);
+        return conversation_from_argv_inner(
+            argv.get(sep + 1..)?,
+            true,
+            has_cli_mark || marked_in_argv,
+        );
     }
     if argv.iter().any(|a| basename(a) == "agy") {
         return flag_value(argv, "--conversation");
     }
-    if argv.iter().any(|a| basename(a) == "claude")
-        && argv.contains(&"-p")
+    if is_claude_command(argv)
         && flag_value(argv, "--output-format").as_deref() == Some("stream-json")
-        && !argv.contains(&"--input-format")
+        && !argv.contains(&"--no-session-persistence")
     {
-        return flag_value(argv, "--resume");
+        let is_print_turn = argv.contains(&"-p") && !argv.contains(&"--input-format");
+        let is_live_session = (in_bwrap || has_cli_mark)
+            && flag_value(argv, "--input-format").as_deref() == Some("stream-json");
+        if is_print_turn || is_live_session {
+            return flag_value(argv, "--resume");
+        }
     }
     None
 }
@@ -128,28 +285,38 @@ pub fn scan_live_turns() -> Vec<LiveTurn> {
             continue;
         };
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let Some(cid) = conversation_from_argv(&refs) else {
+        let (has_mark, env_provider, env_account) = read_cli_environ(pid);
+        let Some(cid) = conversation_from_argv_with_mark(&refs, has_mark) else {
             continue;
         };
         let Some(start_ticks) = process_start_ticks(pid) else {
             continue;
         };
-        let cwd = fs::read_link(format!("/proc/{pid}/cwd"))
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let bwrap_acc = account_from_bwrap_argv(&refs);
+        let provider = env_provider
+            .or_else(|| bwrap_acc.as_ref().map(|(p, _)| p.clone()))
+            .or_else(|| provider_from_argv(&refs));
+        let account_id = env_account.or_else(|| bwrap_acc.map(|(_, a)| a));
+        let cwd = bwrap_chdir(&refs).unwrap_or_else(|| {
+            fs::read_link(format!("/proc/{pid}/cwd"))
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        });
         turns.push(LiveTurn {
             conversation_id: cid,
             pid,
             start_ticks,
             cwd,
+            provider,
+            account_id,
         });
     }
     dedupe_outermost(turns)
 }
 
-/// Mỗi conversation chỉ giữ một tiến trình: cái bắt đầu sớm nhất. Lượt trong sandbox gồm nhiều tiến trình cùng
-/// mang `--conversation` (bwrap ngoài, bwrap trong namespace, agy); bwrap ngoài là gốc nhóm tiến trình
-/// (`killpg`) nên phải là pid được nhận lại.
+/// Mỗi conversation chỉ giữ một tiến trình: cái bắt đầu sớm nhất (cùng tick thì giữ pid nhỏ nhất).
+/// Lượt trong sandbox gồm nhiều tiến trình cùng mang `--conversation`/`--resume` (bwrap ngoài, bwrap
+/// trong namespace, CLI); bwrap ngoài là gốc nhóm tiến trình (`killpg`) nên phải là pid được nhận lại.
 fn dedupe_outermost(turns: Vec<LiveTurn>) -> Vec<LiveTurn> {
     let mut out: Vec<LiveTurn> = Vec::with_capacity(turns.len());
     for turn in turns {
@@ -158,8 +325,23 @@ fn dedupe_outermost(turns: Vec<LiveTurn>) -> Vec<LiveTurn> {
             .find(|t| t.conversation_id == turn.conversation_id)
         {
             Some(existing) => {
-                if turn.start_ticks < existing.start_ticks {
+                if (turn.start_ticks, turn.pid) < (existing.start_ticks, existing.pid) {
+                    let prev_provider = existing.provider.take();
+                    let prev_account = existing.account_id.take();
                     *existing = turn;
+                    if existing.provider.is_none() {
+                        existing.provider = prev_provider;
+                    }
+                    if existing.account_id.is_none() {
+                        existing.account_id = prev_account;
+                    }
+                } else {
+                    if existing.provider.is_none() {
+                        existing.provider = turn.provider;
+                    }
+                    if existing.account_id.is_none() {
+                        existing.account_id = turn.account_id;
+                    }
                 }
             }
             None => out.push(turn),
@@ -174,12 +356,27 @@ pub fn adopt_live_turns(state: &AppState) -> usize {
     let mut found: Vec<LiveTurn> = Vec::new();
     for row in store::list_running_turns() {
         match process_start_ticks(row.pid) {
-            Some(ticks) if ticks == row.start_ticks => found.push(LiveTurn {
-                conversation_id: row.conversation_id,
-                pid: row.pid,
-                start_ticks: ticks,
-                cwd: row.cwd,
-            }),
+            Some(ticks) if ticks == row.start_ticks => {
+                let (_, env_provider, env_account) = read_cli_environ(row.pid);
+                let bwrap_acc = read_argv(row.pid).and_then(|argv| {
+                    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                    account_from_bwrap_argv(&refs)
+                });
+                let account_id = env_account.or_else(|| bwrap_acc.as_ref().map(|(_, a)| a.clone()));
+                let provider = if !row.provider.is_empty() {
+                    Some(row.provider)
+                } else {
+                    env_provider.or_else(|| bwrap_acc.map(|(p, _)| p))
+                };
+                found.push(LiveTurn {
+                    conversation_id: row.conversation_id,
+                    pid: row.pid,
+                    start_ticks: ticks,
+                    cwd: row.cwd,
+                    provider,
+                    account_id,
+                });
+            }
             // Tiến trình đã kết thúc (khi server đang tắt) hoặc pid bị tái sử dụng.
             // Với agy, nếu transcript chưa có phản hồi thì scanner sẽ hiện lượt là gián đoạn.
             _ => {
@@ -212,6 +409,15 @@ fn adopt_found(state: &AppState, found: Vec<LiveTurn>) -> usize {
         if busy_pid || busy_stream {
             continue;
         }
+        // Gắn lại tài khoản CLI sandbox cho conversation nếu tiến trình mang marker tài khoản
+        // và bảng liên kết chưa có (ví dụ server restart ngay sau init trước khi kịp ghi DB).
+        if let (Some(prov), Some(acc)) = (turn.provider.as_deref(), turn.account_id.as_deref()) {
+            if crate::cli_sandbox::CliKind::from_provider_key(prov).is_some()
+                && store::get_conversation_cli_account(&cid).is_none()
+            {
+                let _ = store::set_conversation_cli_account(&cid, prov, acc);
+            }
+        }
         if let Ok(mut pids) = state.running_pids.lock() {
             pids.insert(cid.clone(), turn.pid);
         }
@@ -236,6 +442,7 @@ fn adopt_found(state: &AppState, found: Vec<LiveTurn>) -> usize {
                     verification_url: String::new(),
                     permission_request: None,
                     background_tasks: Vec::new(),
+                    provider: turn.provider.clone().unwrap_or_default(),
                     ..Default::default()
                 },
             );
@@ -376,6 +583,8 @@ mod tests {
             pid,
             start_ticks: ticks,
             cwd: String::new(),
+            provider: None,
+            account_id: None,
         };
         let kept = dedupe_outermost(vec![
             turn("c1", 30, 300),
@@ -388,6 +597,211 @@ mod tests {
             kept.iter().find(|t| t.conversation_id == "c1").unwrap().pid,
             10
         );
+    }
+
+    #[test]
+    fn claude_live_session_inside_bwrap_is_recognized() {
+        // Phiên Claude sống nhiều lượt trong bwrap (khớp đúng argv thực tế đo ở spike S1 §7)
+        let live_argv = [
+            "/usr/bin/bwrap",
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--bind",
+            "/home/u/.local/share/muop-agent/claude-sandboxes/sb-0123456789ab/home",
+            "/home/u",
+            "--bind",
+            "/work/proj",
+            "/work/proj",
+            "--ro-bind",
+            "/home/u/.nvm/versions/node/v22/bin/claude",
+            "/home/u/.nvm/versions/node/v22/bin/claude",
+            "--setenv",
+            "HOME",
+            "/home/u",
+            "--setenv",
+            "MUOP_CLI_HOST",
+            "1",
+            "--chdir",
+            "/work/proj",
+            "--",
+            "/home/u/.nvm/versions/node/v22/bin/claude",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--resume",
+            "11111111-2222-3333-4444-555555555555",
+            "--add-dir",
+            "/work/proj",
+        ];
+        assert_eq!(
+            conversation_from_argv(&live_argv).as_deref(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+        assert_eq!(
+            account_from_bwrap_argv(&live_argv),
+            Some(("claude-cli".to_string(), "sb-0123456789ab".to_string()))
+        );
+        assert_eq!(bwrap_chdir(&live_argv).as_deref(), Some("/work/proj"));
+
+        // Dạng -p trong bwrap cũng được nhận diện
+        let print_argv = [
+            "bwrap",
+            "--unshare-pid",
+            "--",
+            "/home/u/.local/bin/claude",
+            "-p",
+            "hi",
+            "--output-format",
+            "stream-json",
+            "--resume",
+            "sess-p",
+        ];
+        assert_eq!(
+            conversation_from_argv(&print_argv).as_deref(),
+            Some("sess-p")
+        );
+    }
+
+    #[test]
+    fn bwrap_claude_bind_paths_and_control_queries_are_not_turns() {
+        // Đường dẫn bind có tên `claude` và `--resume` nằm trước `--`: không phải lượt
+        let fake_bind = [
+            "bwrap",
+            "--bind",
+            "/work/claude",
+            "/work/claude",
+            "--resume",
+            "fake",
+            "--output-format",
+            "stream-json",
+            "--input-format",
+            "stream-json",
+            "--",
+            "/usr/bin/true",
+        ];
+        assert_eq!(conversation_from_argv(&fake_bind), None);
+
+        // Lệnh sau `--` không phải `claude`, dù đối số có đường dẫn tên `claude`
+        let other_cmd = [
+            "bwrap",
+            "--setenv",
+            "MUOP_CLI_HOST",
+            "1",
+            "--",
+            "/usr/bin/true",
+            "--add-dir",
+            "/work/claude",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--resume",
+            "fake",
+        ];
+        assert_eq!(conversation_from_argv(&other_cmd), None);
+
+        // Truy vấn control (`--no-session-persistence`) trong bwrap KHÔNG phải lượt chat
+        let control_query = [
+            "/usr/bin/bwrap",
+            "--die-with-parent",
+            "--setenv",
+            "MUOP_CLI_HOST",
+            "1",
+            "--",
+            "/home/u/.local/bin/claude",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--input-format",
+            "stream-json",
+            "--no-session-persistence",
+            "--resume",
+            "sess-ctrl",
+        ];
+        assert_eq!(conversation_from_argv(&control_query), None);
+
+        // `claude auth login` trong bwrap cũng không phải lượt
+        let auth_login = [
+            "bwrap",
+            "--setenv",
+            "MUOP_CLI_HOST",
+            "1",
+            "--",
+            "/home/u/.local/bin/claude",
+            "auth",
+            "login",
+        ];
+        assert_eq!(conversation_from_argv(&auth_login), None);
+    }
+
+    #[test]
+    fn direct_claude_live_session_requires_cli_mark_to_exclude_vscode() {
+        let argv = [
+            "/home/john/.local/bin/claude",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--input-format",
+            "stream-json",
+            "--resume",
+            "sess-live",
+        ];
+        // Không marker env → bỏ qua (giữ loại trừ VSCode extension)
+        assert_eq!(conversation_from_argv_with_mark(&argv, false), None);
+        // Có marker `MUOP_CLI_HOST=1` → nhận ra phiên sống của server
+        assert_eq!(
+            conversation_from_argv_with_mark(&argv, true).as_deref(),
+            Some("sess-live")
+        );
+    }
+
+    #[test]
+    fn parse_cli_environ_reads_mark_provider_and_valid_account() {
+        let raw = b"HOME=/home/u\0MUOP_CLI_HOST=1\0MUOP_CLI_PROVIDER=claude-cli\0MUOP_CLI_ACCOUNT=sb-abcdef012345\0";
+        assert_eq!(
+            parse_cli_environ(raw),
+            (
+                true,
+                Some("claude-cli".to_string()),
+                Some("sb-abcdef012345".to_string())
+            )
+        );
+        // Giá trị account không hợp lệ bị bỏ qua
+        let bad = b"MUOP_CLI_HOST=1\0MUOP_CLI_ACCOUNT=../escape\0";
+        assert_eq!(parse_cli_environ(bad), (true, None, None));
+        // Thiếu marker
+        let plain = b"HOME=/home/u\0PATH=/usr/bin\0";
+        assert_eq!(parse_cli_environ(plain), (false, None, None));
+    }
+
+    #[test]
+    fn dedupe_outermost_breaks_same_tick_tie_by_pid_and_preserves_account() {
+        let kept = dedupe_outermost(vec![
+            LiveTurn {
+                conversation_id: "c1".into(),
+                pid: 102,
+                start_ticks: 500,
+                cwd: "/p".into(),
+                provider: Some("claude-cli".into()),
+                account_id: Some("sb-111111111111".into()),
+            },
+            LiveTurn {
+                conversation_id: "c1".into(),
+                pid: 100,
+                start_ticks: 500,
+                cwd: "/p".into(),
+                provider: None,
+                account_id: None,
+            },
+        ]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].pid, 100);
+        assert_eq!(kept[0].provider.as_deref(), Some("claude-cli"));
+        assert_eq!(kept[0].account_id.as_deref(), Some("sb-111111111111"));
     }
 
     #[test]

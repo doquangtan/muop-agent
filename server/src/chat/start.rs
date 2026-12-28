@@ -25,7 +25,7 @@ fn default_attachment_prompt(images: &[PreparedImage], files: &[PreparedFile]) -
 /// chạy không sandbox (`send_cascade_config`). Đặt `false` để quay về `agy acp --dangerously-skip-permissions`.
 const AGY_CHAT_VIA_HUB: bool = true;
 
-/// Tài khoản agy do client chọn khi bắt đầu conversation (`agyAccountId` trong `chat:send`/`/api/chat/send`).
+/// Tài khoản do client chọn khi bắt đầu conversation (`agyAccountId` / `cliAccountId` hoặc hậu tố `@id`).
 /// Rỗng hoặc thiếu = không yêu cầu gì (conversation cũ giữ tài khoản đã gắn, conversation mới dùng Main).
 fn requested_agy_account(req: &ChatSendRequest) -> Option<String> {
     req.agy_account_id
@@ -33,6 +33,68 @@ fn requested_agy_account(req: &ChatSendRequest) -> Option<String> {
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_string)
+}
+
+/// Kiểm tra tài khoản Claude/Codex sandbox tồn tại trong DB và đã đăng nhập trước khi khởi chạy lượt.
+/// Main (`None`) trả `Ok(None)` ngay. Thiếu tài khoản hoặc chưa đăng nhập trả lỗi tiếng Việt, KHÔNG rơi về Main.
+async fn verify_cli_account_ready(
+    kind: crate::cli_sandbox::CliKind,
+    account: Option<String>,
+) -> Result<Option<String>, String> {
+    let Some(id) = account else {
+        return Ok(None);
+    };
+    let lookup_id = id.clone();
+    let label = tokio::task::spawn_blocking(move || {
+        crate::infra::store::get_cli_sandbox_account(kind.provider_key(), &lookup_id)
+            .map_err(|e| {
+                format!(
+                    "Không kiểm tra được tài khoản {} sandbox '{lookup_id}': {e}",
+                    cli_provider_display_name(kind)
+                )
+            })
+            .and_then(|row| match row {
+                Some(r) => Ok(if r.label.trim().is_empty() {
+                    lookup_id.clone()
+                } else {
+                    r.label
+                }),
+                None => Err(cli_account_not_found_error(kind, &lookup_id)),
+            })
+    })
+    .await
+    .map_err(|e| format!("Lỗi nội bộ khi kiểm tra tài khoản sandbox: {e}"))??;
+
+    let logged_in = match kind {
+        crate::cli_sandbox::CliKind::Claude => {
+            let check_id = id.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::claude_auth::cli_auth_status_for(Some(&check_id)).map(|info| info.logged_in)
+            })
+            .await
+            .map_err(|e| format!("Lỗi nội bộ khi kiểm tra đăng nhập Claude sandbox: {e}"))??
+        }
+        crate::cli_sandbox::CliKind::Codex => {
+            if crate::codex::is_account_running(Some(&id))
+                && crate::codex_auth::current_for(Some(&id)).logged_in
+            {
+                true
+            } else {
+                let ev = crate::codex_auth::status_for(Some(&id)).await;
+                if ev.logged_in {
+                    true
+                } else if ev.phase == "failed" && !ev.error.is_empty() {
+                    return Err(ev.error);
+                } else {
+                    false
+                }
+            }
+        }
+    };
+    if !logged_in {
+        return Err(cli_account_not_logged_in_error(kind, &label));
+    }
+    Ok(Some(id))
 }
 
 /// Lỗi khi thiếu công cụ (agy, claude): trả về ngay, client hiển thị và hướng dẫn chọn đường dẫn
@@ -518,9 +580,9 @@ async fn launch_turn(
     attempt: u32,
     delegated_root: Option<String>,
 ) -> ChatSendResponse {
-    // Model của điều phối có dạng `agy:<model>@<tài khoản>`: tách tài khoản ra khỏi tên model
+    // Model của điều phối có dạng `<provider>:<model>@<tài khoản>`: tách tài khoản ra khỏi tên model
     super::provider::normalize_account_model(&mut req);
-    let request_snapshot = req.clone();
+    let mut request_snapshot = req.clone();
     let trimmed_prompt = req.prompt.trim().to_string();
     let images_in = std::mem::take(&mut req.images);
     if trimmed_prompt.is_empty() && images_in.is_empty() {
@@ -631,6 +693,43 @@ async fn launch_turn(
         crate::agy_account::AccountKey::Main
     };
 
+    // Tài khoản CLI sandbox của lượt Claude/Codex: conversation cũ giữ tài khoản đã gắn trong
+    // `conversation_cli_account`; mới dùng hậu tố `@id` hoặc `cliAccountId` (thiếu = Main).
+    // Tài khoản không tồn tại hoặc chưa đăng nhập báo lỗi tiếng Việt, KHÔNG rơi về Main.
+    let cli_account: Option<String> = match cli_kind_of(provider) {
+        Some(kind) => {
+            let linked = if is_resume {
+                linked_cli_account_of(kind, &clean_conv_id)
+            } else {
+                None
+            };
+            let resolved = match resolve_turn_account_for(
+                provider,
+                linked.as_deref(),
+                requested_agy_account(&req).as_deref(),
+                is_resume,
+            ) {
+                Ok(account) => account,
+                Err(e) => return tool_missing_response(&req, e),
+            };
+            match verify_cli_account_ready(kind, resolved).await {
+                Ok(account) => account,
+                Err(e) => return tool_missing_response(&req, e),
+            }
+        }
+        None => None,
+    };
+    if let Some(acc) = cli_account.as_ref() {
+        if request_snapshot
+            .agy_account_id
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            request_snapshot.agy_account_id = Some(acc.clone());
+        }
+    }
+
     // Khối `[Tệp đính kèm]` (đường dẫn tuyệt đối trên máy chạy lượt) đi vào prompt của mọi provider:
     // Claude (text của dòng user), agy (ACP và hub), Codex (text của lượt, kể cả steer)
     let prompt_with_files = format!("{user_text}{}", attachments::file_block(&files));
@@ -641,10 +740,23 @@ async fn launch_turn(
     } else {
         None
     };
-    // Codex ở PM Mode, cuộc hội thoại mới: tạo thread trước để ngữ cảnh PM có id thật (giống Claude)
+    // Codex ở PM Mode, cuộc hội thoại mới: tạo thread trước trên đúng tài khoản để ngữ cảnh PM có id thật
     let pre_codex_tid = if provider == Provider::Codex && !is_resume && req.pm_mode {
-        match codex_session::create_thread(&effective_cwd, &req.model).await {
-            Ok(tid) => Some(tid),
+        match codex_session::create_thread_for_account(
+            &effective_cwd,
+            &req.model,
+            cli_account.clone(),
+        )
+        .await
+        {
+            Ok(tid) => {
+                link_conversation_cli_account(
+                    crate::cli_sandbox::CliKind::Codex,
+                    cli_account.as_deref(),
+                    &tid,
+                );
+                Some(tid)
+            }
             Err(e) => {
                 eprintln!("[CODEX] không tạo được thread PM trước lượt: {e}");
                 None
@@ -854,17 +966,24 @@ async fn launch_turn(
         // Thread đã tạo trước (PM Mode) thì tiếp tục đúng thread đó
         let pre_created = pre_codex_tid.is_some();
         let resume = pre_codex_tid.or_else(|| resume_id.map(String::from));
-        return match codex_session::start_turn(
+        return match codex_session::start_turn_for_account(
             ctx,
             resume,
             pre_created,
             prompt_for_cli.clone(),
             images,
             client_id.clone(),
+            cli_account.clone(),
         )
         .await
         {
             Ok(cid) => {
+                link_conversation_cli_account(
+                    crate::cli_sandbox::CliKind::Codex,
+                    cli_account.as_deref(),
+                    &cid,
+                );
+                request_turn_quota_refresh(&state, provider, None, cli_account.as_deref());
                 if let Some(c) = pm_commit.clone() {
                     crate::delegation::commit_pm_context(c, &cid);
                 }
@@ -888,10 +1007,17 @@ async fn launch_turn(
         };
     }
 
-    // Claude: tiến trình của cuộc hội thoại còn sống và đúng cấu hình thì ghi lượt mới vào stdin, không spawn lại
+    // Claude: tiến trình của cuộc hội thoại còn sống và đúng cấu hình + đúng tài khoản thì ghi lượt mới vào stdin
     if provider == Provider::ClaudeCli && is_resume {
-        let spec = claude_session::spec_of(&args);
-        match claude_session::lookup(&clean_conv_id, &spec, &effective_cwd).await {
+        let spec = claude_session::spec_of_for(&args, cli_account.as_deref());
+        match claude_session::lookup_for(
+            &clean_conv_id,
+            &spec,
+            &effective_cwd,
+            cli_account.as_deref(),
+        )
+        .await
+        {
             claude_session::Lookup::Busy(session) => {
                 // Lượt đang chạy: xếp hàng tin nhắn vào tiến trình (như extension), không báo lỗi
                 let payload = stdin_payload.clone().unwrap_or_default();
@@ -937,6 +1063,7 @@ async fn launch_turn(
                 };
                 ctx.register(&clean_conv_id);
                 ctx.emit(&clean_conv_id, String::new(), "starting", String::new());
+                request_turn_quota_refresh(&state, provider, None, cli_account.as_deref());
                 let st = claude_session::fresh_state(clean_conv_id.clone(), None);
                 if let Err(error) = session.start_turn(ctx, st, &payload).await {
                     return ChatSendResponse {
@@ -973,6 +1100,109 @@ async fn launch_turn(
                 }
             }
         }
+    }
+
+    // Claude: spawn tiến trình sống qua `claude_session::spawn` (Main dùng systemd-run/host, sandbox bọc bwrap)
+    if provider == Provider::ClaudeCli {
+        let spawned = match claude_session::spawn(&bin, &args, &effective_cwd, cli_account.clone())
+        {
+            Ok(s) => s,
+            Err(error) => {
+                return ChatSendResponse {
+                    ok: false,
+                    conversation_id: clean_conv_id,
+                    project_path: effective_cwd,
+                    error,
+                    source: provider_source(provider).to_string(),
+                    delivery: String::new(),
+                };
+            }
+        };
+        let pid = spawned.child.id().unwrap_or(0);
+        if let Some(sid) = pre_claude_sid.as_deref() {
+            link_conversation_cli_account(
+                crate::cli_sandbox::CliKind::Claude,
+                cli_account.as_deref(),
+                sid,
+            );
+        }
+        let ctx = TurnCtx {
+            state: state.clone(),
+            pid,
+            cwd: effective_cwd.clone(),
+            prompt: user_text.clone(),
+            started_at: Utc::now().to_rfc3339(),
+            model: model.clone(),
+            request: request_snapshot,
+            attempt,
+            provider,
+            autonomous: false,
+            delegated_root,
+        };
+        request_turn_quota_refresh(&state, provider, None, cli_account.as_deref());
+        if !clean_conv_id.is_empty() {
+            ctx.register(&clean_conv_id);
+            ctx.emit(&clean_conv_id, String::new(), "starting", String::new());
+        }
+        let (tx, mut rx) = oneshot::channel::<String>();
+        let claude_spec = claude_session::spec_of_for(&args, cli_account.as_deref());
+        let claude_cwd = effective_cwd.clone();
+        let claude_account = cli_account.clone();
+        let initial_cid = clean_conv_id.clone();
+        let payload = stdin_payload.unwrap_or_default();
+        tokio::spawn(async move {
+            let st = claude_session::fresh_state(initial_cid, Some(tx));
+            claude_session::adopt_for(
+                ctx,
+                st,
+                spawned,
+                claude_spec,
+                claude_cwd,
+                claude_account,
+                &payload,
+            )
+            .await;
+        });
+
+        // Conversation mới của tài khoản sandbox: gắn tài khoản ngay khi có session id (kể cả khi init chậm > 4s)
+        let needs_link = !is_resume && cli_account.is_some();
+        let resolved_id = match timeout(Duration::from_secs(4), &mut rx).await {
+            Ok(Ok(cid)) => {
+                if needs_link {
+                    link_conversation_cli_account(
+                        crate::cli_sandbox::CliKind::Claude,
+                        cli_account.as_deref(),
+                        &cid,
+                    );
+                }
+                cid
+            }
+            Err(_) if needs_link => {
+                let late_account = cli_account.clone();
+                tokio::spawn(async move {
+                    if let Ok(cid) = rx.await {
+                        link_conversation_cli_account(
+                            crate::cli_sandbox::CliKind::Claude,
+                            late_account.as_deref(),
+                            &cid,
+                        );
+                    }
+                });
+                pre_claude_sid.unwrap_or(clean_conv_id)
+            }
+            _ => pre_claude_sid.unwrap_or(clean_conv_id),
+        };
+        if let Some(c) = pm_commit {
+            crate::delegation::commit_pm_context(c, &resolved_id);
+        }
+        return ChatSendResponse {
+            ok: true,
+            conversation_id: resolved_id,
+            project_path: effective_cwd,
+            error: String::new(),
+            source: provider_source(provider).to_string(),
+            delivery: String::new(),
+        };
     }
 
     // agy: lượt đi qua hub (RPC Cascade) khi `AGY_CHAT_VIA_HUB` bật, không chọn agent riêng và hub đang chạy.
@@ -1140,8 +1370,6 @@ async fn launch_turn(
         // Làm mới quota của đúng tài khoản chạy lượt (Main hoặc sandbox)
         crate::agy_account::request_refresh_for(&agy_account);
     }
-    // Claude và Codex: ghi quota của đúng provider vừa được gửi tới (chạy nền, không chặn lượt)
-    crate::scanner::quota_refresh::request(&state, provider);
     if !clean_conv_id.is_empty() {
         ctx.register(&clean_conv_id);
         ctx.emit(&clean_conv_id, String::new(), "starting", String::new());

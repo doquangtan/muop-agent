@@ -63,16 +63,104 @@ pub struct HandoffRequest {
     /// riêng của từng tài khoản nên không thể tiếp tục cùng một conversation.
     #[serde(default)]
     pub agy_account_id: Option<String>,
+    /// Tài khoản sandbox của conversation ĐÍCH (`sb-...`, hoặc `"main"` = tài khoản chính) cho mọi provider
+    /// (`claude-cli`, `codex`, `agy`). Chấp nhận alias `cliAccountId`.
+    #[serde(default, alias = "cliAccountId")]
+    pub account_id: Option<String>,
 }
 
-/// Khóa provider dùng để so sánh nguồn/đích và lưu liên kết bàn giao: tài khoản sandbox là một "provider" riêng
-/// (`agy@<id>`), còn Claude, Codex và agy tài khoản chính giữ nguyên tên.
+/// Khóa provider dùng để so sánh nguồn/đích và lưu liên kết bàn giao: tài khoản sandbox của cả ba provider
+/// là một "provider" riêng (`agy@<id>`, `claude-cli@<id>`, `codex@<id>`), tài khoản chính giữ nguyên tên.
 fn provider_key(provider: &str, account_id: &str) -> String {
-    if provider == "agy" && !account_id.trim().is_empty() && account_id.trim() != "main" {
-        format!("agy@{}", account_id.trim())
+    let acc = account_id.trim();
+    let supports_account =
+        matches!(provider, "agy" | "claude-cli") || provider == chat::CODEX_SOURCE;
+    if supports_account && !acc.is_empty() && !acc.eq_ignore_ascii_case("main") {
+        format!("{provider}@{acc}")
     } else {
         provider.to_string()
     }
+}
+
+/// Đọc tài khoản sandbox đã gắn với conversation cho đúng `provider` (rỗng = Main).
+fn stored_account_of(cid: &str, provider: &str) -> String {
+    match provider {
+        "agy" => store::get_conversation_agy_account(cid).unwrap_or_default(),
+        "claude-cli" => store::get_conversation_cli_account(cid)
+            .filter(|r| r.provider == crate::cli_sandbox::CliKind::Claude.provider_key())
+            .map(|r| r.account_id)
+            .unwrap_or_default(),
+        p if p == chat::CODEX_SOURCE => store::get_conversation_cli_account(cid)
+            .filter(|r| r.provider == crate::cli_sandbox::CliKind::Codex.provider_key())
+            .map(|r| r.account_id)
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+/// Chuẩn hóa tài khoản client yêu cầu: `None`/rỗng -> `None` (không chỉ định), `"main"` -> `Some("")`
+/// (chọn tài khoản chính tường minh), khác -> `Some(id)`.
+fn normalize_requested_account(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim).filter(|a| !a.is_empty()).map(|a| {
+        if a.eq_ignore_ascii_case("main") {
+            String::new()
+        } else {
+            a.to_string()
+        }
+    })
+}
+
+/// Chọn tài khoản đích cho lượt bàn giao theo đúng provider đích (hàm thuần để kiểm thử):
+/// - `agy`: ưu tiên `agyAccountId`, rồi `accountId`, rồi hậu tố `@id` trong model.
+/// - `claude-cli` / `codex`: ưu tiên `accountId` (hoặc `cliAccountId`), rồi hậu tố `@id`; không lấy nhầm `agyAccountId`.
+/// - Không chỉ định: cùng provider với nguồn thì giữ `src_account` (tránh vô tình rơi về Main); khác provider thì Main (`""`).
+fn resolve_handoff_target_account(
+    model_provider: &str,
+    src_provider: &str,
+    src_account: &str,
+    model_suffix: Option<&str>,
+    account_id: Option<&str>,
+    agy_account_id: Option<&str>,
+) -> String {
+    let explicit = if model_provider == "agy" {
+        normalize_requested_account(agy_account_id)
+            .or_else(|| normalize_requested_account(account_id))
+            .or_else(|| normalize_requested_account(model_suffix))
+    } else if model_provider == "claude-cli" || model_provider == chat::CODEX_SOURCE {
+        normalize_requested_account(account_id)
+            .or_else(|| normalize_requested_account(model_suffix))
+    } else {
+        None
+    };
+    explicit.unwrap_or_else(|| {
+        if src_provider == model_provider {
+            src_account.to_string()
+        } else {
+            String::new()
+        }
+    })
+}
+
+/// Quyết định một lượt gửi vào conversation đã có cần đi qua bàn giao không (hàm thuần để kiểm thử):
+/// - Thuộc chuỗi (`in_thread`): luôn qua bàn giao để định tuyến tới thành viên đang hoạt động.
+/// - Khác provider hoặc khác tài khoản cùng provider (Main↔sandbox, sandbox↔sandbox): đi qua bàn giao.
+fn needs_handoff_decision(
+    in_thread: bool,
+    src_provider: &str,
+    src_account: &str,
+    target_provider: &str,
+    requested_account: Option<&str>,
+) -> bool {
+    if in_thread {
+        return true;
+    }
+    if src_provider != target_provider {
+        return true;
+    }
+    let Some(want) = requested_account else {
+        return false;
+    };
+    provider_key(src_provider, src_account) != provider_key(target_provider, want)
 }
 
 /// Gọi khi lượt đã biết conversation của nó (`TurnCtx::register`). Nếu lượt là lượt bàn giao đang chờ
@@ -177,29 +265,18 @@ pub async fn send_routed_attempt(
     mut req: ChatSendRequest,
     attempt: u32,
 ) -> ChatSendResponse {
-    // Model của điều phối có dạng `agy:<model>@<tài khoản>`: tách tài khoản trước khi quyết định bàn giao
+    // Model của điều phối có dạng `<provider>:<model>@<tài khoản>`: tách tài khoản trước khi quyết định bàn giao
     chat::provider::normalize_account_model(&mut req);
     if let Some(res) = pm_lock_rejection(&state, &req, attempt).await {
         return res;
     }
     let cid = req.conversation_id.trim().to_string();
     let model = req.model.trim().to_string();
-    // Tài khoản agy mà người dùng chọn cho lượt này (`main` = tài khoản chính); rỗng là không chỉ định
-    let requested_account = req
-        .agy_account_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|a| !a.is_empty())
-        .map(|a| {
-            if a == "main" {
-                String::new()
-            } else {
-                a.to_string()
-            }
-        });
+    // Tài khoản mà người dùng chọn cho lượt này (`main` = tài khoản chính); rỗng là không chỉ định
+    let requested_account = normalize_requested_account(req.agy_account_id.as_deref());
     // Đi qua bàn giao khi conversation thuộc chuỗi, hoặc khi nó chạy provider khác model được chọn
     // (ví dụ conversation Claude nhận model agy: agy không mở được session Claude, báo "Session not found"),
-    // hoặc khi cùng là agy nhưng khác tài khoản (dữ liệu hội thoại nằm riêng theo tài khoản).
+    // hoặc khi cùng provider nhưng khác tài khoản (Main↔sandbox, sandbox↔sandbox: dữ liệu hội thoại nằm riêng).
     let needs_handoff = !cid.is_empty()
         && tokio::task::spawn_blocking(move || {
             if store::thread_member(&cid).is_some() {
@@ -212,22 +289,28 @@ pub async fn send_routed_attempt(
             else {
                 return false;
             };
+            let src_provider = provider_of(&session.source);
             let target_provider = source_of_model(&model);
-            if provider_of(&session.source) != target_provider {
-                return true;
-            }
-            match (&requested_account, target_provider) {
-                (Some(want), "agy") => {
-                    *want != store::get_conversation_agy_account(&cid).unwrap_or_default()
-                }
-                _ => false,
-            }
+            let src_account = stored_account_of(&cid, src_provider);
+            needs_handoff_decision(
+                false,
+                src_provider,
+                &src_account,
+                target_provider,
+                requested_account.as_deref(),
+            )
         })
         .await
         .unwrap_or(false);
     if !needs_handoff {
         return chat::start_chat_turn_attempt(state, req, attempt).await;
     }
+    let target_provider = source_of_model(&req.model);
+    let (agy_account_id, account_id) = if target_provider == "agy" {
+        (req.agy_account_id, None)
+    } else {
+        (None, req.agy_account_id)
+    };
     handoff(
         state,
         HandoffRequest {
@@ -240,7 +323,8 @@ pub async fn send_routed_attempt(
             // Lượt tự gửi lại (attempt > 0) không đăng ký lại mã tin nhắn của lượt gốc
             client_message_id: req.client_message_id.filter(|_| attempt == 0),
             pm_mode: req.pm_mode,
-            agy_account_id: req.agy_account_id,
+            agy_account_id,
+            account_id,
         },
     )
     .await
@@ -291,7 +375,9 @@ pub async fn handoff(state: AppState, req: HandoffRequest) -> ChatSendResponse {
 
 async fn handoff_inner(state: AppState, req: HandoffRequest) -> ChatSendResponse {
     let ui_cid = req.conversation_id.trim().to_string();
-    let model = req.model.trim().to_string();
+    let (clean_model, model_suffix) = chat::provider::split_account(&req.model);
+    let model = clean_model.trim().to_string();
+    let model_suffix = model_suffix.map(str::to_string);
     if ui_cid.is_empty() {
         return error("", "", "Chọn conversation trước khi đổi model");
     }
@@ -329,13 +415,15 @@ async fn handoff_inner(state: AppState, req: HandoffRequest) -> ChatSendResponse
         .map(|m| m.conversation_id.clone())
         .unwrap_or_else(|| ui_cid.clone());
 
-    // Đọc nguồn (và tài khoản agy đã gắn) ngoài luồng async
+    // Đọc nguồn và tài khoản đã gắn (agy / claude-cli / codex) ngoài luồng async
     let lookup_src = src.clone();
     let (src_sess, src_account) = match tokio::task::spawn_blocking(move || {
-        (
-            scanner::get_single_session_with_streams(&lookup_src, &HashMap::new()),
-            store::get_conversation_agy_account(&lookup_src).unwrap_or_default(),
-        )
+        let sess = scanner::get_single_session_with_streams(&lookup_src, &HashMap::new());
+        let acc = sess
+            .as_ref()
+            .map(|s| stored_account_of(&lookup_src, provider_of(&s.source)))
+            .unwrap_or_default();
+        (sess, acc)
     })
     .await
     {
@@ -348,31 +436,17 @@ async fn handoff_inner(state: AppState, req: HandoffRequest) -> ChatSendResponse
     let src_provider = provider_of(&src_sess.source);
     let src_key = provider_key(src_provider, &src_account);
 
-    // Tài khoản đích chỉ có nghĩa với agy. Không chỉ định thì giữ tài khoản của nguồn nếu nguồn cũng là agy
-    // (tránh vô tình chuyển về tài khoản chính); `main` là chọn tài khoản chính một cách tường minh.
-    let requested_account = req
-        .agy_account_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|a| !a.is_empty())
-        .map(|a| {
-            if a == "main" {
-                String::new()
-            } else {
-                a.to_string()
-            }
-        });
-    let target_account = if model_provider != "agy" {
-        String::new()
-    } else {
-        requested_account.unwrap_or_else(|| {
-            if src_provider == "agy" {
-                src_account.clone()
-            } else {
-                String::new()
-            }
-        })
-    };
+    // Tài khoản đích theo đúng provider (`accountId` / `agyAccountId` / hậu tố `@id`).
+    // Không chỉ định: cùng provider với nguồn thì giữ tài khoản nguồn (tránh vô tình rơi về Main);
+    // `main` chọn tài khoản chính một cách tường minh.
+    let target_account = resolve_handoff_target_account(
+        model_provider,
+        src_provider,
+        &src_account,
+        model_suffix.as_deref(),
+        req.account_id.as_deref(),
+        req.agy_account_id.as_deref(),
+    );
     let model_key = provider_key(model_provider, &target_account);
     let lookup_src = src.clone();
     let lookup_target = model_key.clone();
@@ -643,6 +717,152 @@ mod tests {
         assert_eq!(provider_key("agy", " sb-1 "), "agy@sb-1");
         assert_eq!(provider_key("claude", "sb-1"), "claude");
         assert_ne!(provider_key("agy", ""), provider_key("agy", "sb-1"));
+    }
+
+    #[test]
+    fn provider_key_separates_claude_and_codex_accounts() {
+        assert_eq!(provider_key("claude-cli", ""), "claude-cli");
+        assert_eq!(provider_key("claude-cli", "main"), "claude-cli");
+        assert_eq!(provider_key("claude-cli", " sb-1 "), "claude-cli@sb-1");
+        assert_ne!(
+            provider_key("claude-cli", ""),
+            provider_key("claude-cli", "sb-1")
+        );
+        assert_ne!(
+            provider_key("claude-cli", "sb-1"),
+            provider_key("claude-cli", "sb-2")
+        );
+
+        assert_eq!(provider_key("codex", ""), "codex");
+        assert_eq!(provider_key("codex", "MAIN"), "codex");
+        assert_eq!(provider_key("codex", "sb-a"), "codex@sb-a");
+        assert_ne!(provider_key("codex", ""), provider_key("codex", "sb-a"));
+        assert_ne!(provider_key("codex", "sb-a"), provider_key("codex", "sb-b"));
+    }
+
+    #[test]
+    fn handoff_request_accepts_account_id_cli_account_id_and_agy_account_id() {
+        let req: HandoffRequest = serde_json::from_str(
+            r#"{"conversationId":"c1","prompt":"hi","model":"claude-cli:sonnet","accountId":"sb-1"}"#,
+        )
+        .unwrap();
+        assert_eq!(req.account_id.as_deref(), Some("sb-1"));
+        assert!(req.agy_account_id.is_none());
+
+        let req_alias: HandoffRequest = serde_json::from_str(
+            r#"{"conversationId":"c1","prompt":"hi","model":"codex:gpt-6-sol","cliAccountId":"sb-2"}"#,
+        )
+        .unwrap();
+        assert_eq!(req_alias.account_id.as_deref(), Some("sb-2"));
+
+        let req_agy: HandoffRequest = serde_json::from_str(
+            r#"{"conversationId":"c1","prompt":"hi","model":"agy:gemini","agyAccountId":"sb-3"}"#,
+        )
+        .unwrap();
+        assert_eq!(req_agy.agy_account_id.as_deref(), Some("sb-3"));
+        assert!(req_agy.account_id.is_none());
+    }
+
+    #[test]
+    fn resolve_handoff_target_account_and_needs_handoff_cover_main_and_sandbox_switches() {
+        // Claude: Main -> sandbox, sandbox -> Main, sandbox A -> sandbox B
+        assert_eq!(
+            resolve_handoff_target_account(
+                "claude-cli",
+                "claude-cli",
+                "",
+                None,
+                Some("sb-1"),
+                None
+            ),
+            "sb-1"
+        );
+        assert_eq!(
+            resolve_handoff_target_account(
+                "claude-cli",
+                "claude-cli",
+                "sb-1",
+                None,
+                Some("main"),
+                None
+            ),
+            ""
+        );
+        assert_eq!(
+            resolve_handoff_target_account(
+                "claude-cli",
+                "claude-cli",
+                "sb-1",
+                None,
+                Some("sb-2"),
+                None
+            ),
+            "sb-2"
+        );
+        // Không chỉ định tài khoản khi cùng provider -> giữ tài khoản nguồn (không rơi về Main)
+        assert_eq!(
+            resolve_handoff_target_account("claude-cli", "claude-cli", "sb-1", None, None, None),
+            "sb-1"
+        );
+        // Hậu tố @id trên model được dùng khi không truyền accountId
+        assert_eq!(
+            resolve_handoff_target_account("codex", "codex", "", Some("sb-x"), None, None),
+            "sb-x"
+        );
+        // agyAccountId KHÔNG rò sang Claude/Codex
+        assert_eq!(
+            resolve_handoff_target_account(
+                "claude-cli",
+                "agy",
+                "sb-agy",
+                None,
+                None,
+                Some("sb-agy")
+            ),
+            ""
+        );
+        assert_eq!(
+            resolve_handoff_target_account("codex", "agy", "sb-agy", None, None, Some("sb-agy")),
+            ""
+        );
+        // agy nhận cả agyAccountId lẫn accountId
+        assert_eq!(
+            resolve_handoff_target_account("agy", "claude-cli", "sb-c", None, Some("sb-agy"), None),
+            "sb-agy"
+        );
+        assert_eq!(
+            resolve_handoff_target_account("agy", "agy", "sb-1", None, Some("sb-2"), Some("sb-3")),
+            "sb-3"
+        );
+
+        // Quyết định needs_handoff cho cùng provider khác tài khoản (Claude, Codex, Agy)
+        for prov in ["claude-cli", "codex", "agy"] {
+            assert!(needs_handoff_decision(false, prov, "", prov, Some("sb-1")));
+            assert!(needs_handoff_decision(false, prov, "sb-1", prov, Some("")));
+            assert!(needs_handoff_decision(
+                false,
+                prov,
+                "sb-1",
+                prov,
+                Some("main")
+            ));
+            assert!(needs_handoff_decision(
+                false,
+                prov,
+                "sb-1",
+                prov,
+                Some("sb-2")
+            ));
+            assert!(!needs_handoff_decision(
+                false,
+                prov,
+                "sb-1",
+                prov,
+                Some("sb-1")
+            ));
+            assert!(!needs_handoff_decision(false, prov, "sb-1", prov, None));
+            assert!(!needs_handoff_decision(false, prov, "", prov, Some("")));
+        }
     }
 
     fn lock_plan(root: &str, status: &str) -> crate::models::PmPlanDto {

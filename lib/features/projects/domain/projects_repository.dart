@@ -33,9 +33,12 @@ abstract class ProjectsRepository {
     String? projectName,
   });
 
+  /// Skill, agent và command của Claude Code. [accountId] rỗng/null = tài khoản chính (Main);
+  /// khác rỗng = tài khoản sandbox Claude đó (máy chủ đọc extension trong HOME của tài khoản).
   Future<List<CustomAgentSpec>?> fetchClaudeExtensions({
     required String address,
     String? projectPath,
+    String? accountId,
   });
 
   /// Tool MCP của máy chủ (`/api/mcp/tools`) cho menu "/" của app

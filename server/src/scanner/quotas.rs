@@ -67,9 +67,60 @@ pub fn agy_quota_report_for_account(account_id: Option<&str>, allow_host: bool) 
     }
 }
 
-/// Quota Claude Code CLI (`GET /api/quota/claude`)
+/// Báo cáo quota của một tài khoản sandbox (dùng cho Claude/Codex tương tự `SandboxQuota` của agy
+/// trong `delegation::quota_guard::ProviderReports`).
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct CliSandboxQuotaReport {
+    pub account_id: String,
+    pub label: String,
+    pub report: QuotaReport,
+}
+
+/// Quota Claude Code CLI tài khoản Main (`GET /api/quota/claude` không có `accountId`)
 pub fn claude_quota_report() -> QuotaReport {
     claude_report_from(crate::claude::code::fetch_limit_group())
+}
+
+/// Quota Claude Code CLI theo tham số `accountId` (`GET /api/quota/claude?accountId=<id>`).
+/// `None`, chuỗi rỗng hoặc `"main"` trả về Main; mã sandbox không hợp lệ trả báo cáo lỗi.
+pub fn claude_quota_report_for(account_id: Option<&str>) -> QuotaReport {
+    let Some(id) = crate::claude_auth::normalize_account_id(account_id) else {
+        return claude_quota_report();
+    };
+    if let Err(error) = crate::cli_sandbox::validate_id(&id) {
+        return QuotaReport {
+            provider: "claude".to_string(),
+            groups: Vec::new(),
+            error,
+            verification_url: String::new(),
+        };
+    }
+    claude_report_from(crate::claude::code::fetch_limit_group_for(Some(&id)))
+}
+
+/// Quota của mọi tài khoản Claude sandbox đang đăng nhập (chỉ đọc state đã lưu, không chạy CLI).
+/// Phục vụ tích hợp vào `delegation::quota_guard::ProviderReports`.
+#[allow(dead_code)]
+pub fn claude_sandbox_quota_reports() -> Vec<CliSandboxQuotaReport> {
+    let Ok(rows) = crate::infra::store::list_cli_sandbox_accounts(
+        crate::cli_sandbox::CliKind::Claude.provider_key(),
+    ) else {
+        return Vec::new();
+    };
+    rows.into_iter()
+        .filter_map(|row| {
+            let report = claude_quota_report_for(Some(&row.id));
+            if report.groups.is_empty() {
+                return None;
+            }
+            Some(CliSandboxQuotaReport {
+                account_id: row.id,
+                label: row.label,
+                report,
+            })
+        })
+        .collect()
 }
 
 /// Dựng báo cáo agy cho tài khoản Main từ kết quả lấy quota.
@@ -124,36 +175,88 @@ pub(super) fn claude_report_from(group: Option<ModelQuotaGroup>) -> QuotaReport 
     }
 }
 
-/// Khóa `app_settings` lưu dữ liệu Codex gần nhất (JSON dạng `{rateLimits: ...}` như `account/rateLimits/read`).
+/// Khóa `app_settings` lưu dữ liệu Codex Main gần nhất (JSON dạng `{rateLimits: ...}` như `account/rateLimits/read`).
+/// Tài khoản sandbox dùng khóa `codex_quota_state@<id>`.
 /// Lưu dữ liệu thô, không lưu báo cáo đã dựng: việc cửa sổ đã reset được tính lúc đọc, không lúc ghi.
 const CODEX_QUOTA_KEY: &str = "codex_quota_state";
 
-/// Bản RAM của dữ liệu thô Codex. `None` = chưa có (hoặc đã xóa khi đăng xuất); khi trống thì đọc lại DB.
+/// Bản RAM của dữ liệu thô Codex Main. `None` = chưa có (hoặc đã xóa khi đăng xuất); khi trống thì đọc lại DB.
 static CODEX_QUOTA: Mutex<Option<Value>> = Mutex::new(None);
+/// Bản RAM dữ liệu thô Codex riêng cho từng tài khoản sandbox theo `account_id`.
+static CODEX_SANDBOX_QUOTAS: OnceLock<Mutex<HashMap<String, Option<Value>>>> = OnceLock::new();
+
+fn codex_sandbox_quotas() -> &'static Mutex<HashMap<String, Option<Value>>> {
+    CODEX_SANDBOX_QUOTAS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn codex_account_id(account: Option<&str>) -> Option<String> {
+    crate::codex_auth::normalize_account_id(account)
+}
+
+/// Khóa `app_settings` cho quota Codex: Main giữ khóa cũ `"codex_quota_state"`, sandbox là `"codex_quota_state@<id>"`.
+pub(crate) fn codex_quota_key(account: Option<&str>) -> String {
+    match codex_account_id(account) {
+        None => CODEX_QUOTA_KEY.to_string(),
+        Some(id) => format!("{CODEX_QUOTA_KEY}@{id}"),
+    }
+}
 
 fn codex_quota_slot() -> std::sync::MutexGuard<'static, Option<Value>> {
     CODEX_QUOTA.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Dữ liệu Codex hiện có: RAM trước, rồi DB (sau khi khởi động lại server RAM trống).
-fn codex_raw() -> Option<Value> {
-    let mut slot = codex_quota_slot();
-    if slot.is_none() {
-        *slot = crate::infra::store::get_app_setting(CODEX_QUOTA_KEY)
-            .filter(|raw| !raw.is_empty())
-            .and_then(|raw| serde_json::from_str(&raw).ok());
-    }
-    slot.clone()
+fn load_codex_raw_from_db(key: &str) -> Option<Value> {
+    crate::infra::store::get_app_setting(key)
+        .filter(|raw| !raw.is_empty())
+        .and_then(|raw| serde_json::from_str(&raw).ok())
 }
 
-/// Ghi dữ liệu Codex vào RAM và DB. `None` xóa cả hai (đăng xuất).
-fn store_codex_raw(raw: Option<Value>) {
+/// Dữ liệu Codex hiện có của đúng tài khoản: RAM trước, rồi DB (sau khi khởi động lại server RAM trống).
+fn codex_raw_for(account: Option<&str>) -> Option<Value> {
+    match codex_account_id(account) {
+        None => {
+            let mut slot = codex_quota_slot();
+            if slot.is_none() {
+                *slot = load_codex_raw_from_db(CODEX_QUOTA_KEY);
+            }
+            slot.clone()
+        }
+        Some(id) => {
+            let mut map = codex_sandbox_quotas()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = map
+                .entry(id.clone())
+                .or_insert_with(|| load_codex_raw_from_db(&codex_quota_key(Some(&id))));
+            entry.clone()
+        }
+    }
+}
+
+/// Ghi dữ liệu Codex của đúng tài khoản vào RAM và DB. `None` xóa cả hai (đăng xuất / quên tài khoản).
+fn store_codex_raw_for(account: Option<&str>, raw: Option<Value>) {
+    let norm = codex_account_id(account);
     let text = raw
         .as_ref()
         .and_then(|v| serde_json::to_string(v).ok())
         .unwrap_or_default();
-    *codex_quota_slot() = raw;
-    crate::infra::store::set_app_setting(CODEX_QUOTA_KEY, &text);
+    let db_key = codex_quota_key(norm.as_deref());
+    match norm {
+        None => {
+            *codex_quota_slot() = raw;
+        }
+        Some(id) => {
+            let mut map = codex_sandbox_quotas()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if raw.is_some() {
+                map.insert(id, raw);
+            } else {
+                map.remove(&id);
+            }
+        }
+    }
+    crate::infra::store::set_app_setting(&db_key, &text);
 }
 
 /// Báo cáo Codex khi không lấy được dữ liệu: nhóm rỗng và lý do trong `error`
@@ -237,33 +340,99 @@ fn codex_bucket(slot: &str, window: &serde_json::Value, now: i64) -> Option<Mode
     })
 }
 
-/// Báo cáo Codex từ dữ liệu đã lưu (`GET /api/quota/codex`, socket, bot, retry). Chỉ đọc, không gọi app-server.
+/// Báo cáo Codex tài khoản Main từ dữ liệu đã lưu (`GET /api/quota/codex`, socket, bot, retry).
+/// Chỉ đọc, không gọi app-server.
 pub fn codex_quota_cached() -> QuotaReport {
-    match codex_raw() {
+    codex_quota_cached_for(None)
+}
+
+/// Báo cáo Codex theo `accountId` (`None`, rỗng hoặc `"main"` = Main; `Some(id)` = sandbox).
+/// Chỉ đọc dữ liệu đã lưu, không gọi app-server.
+pub fn codex_quota_cached_for(account_id: Option<&str>) -> QuotaReport {
+    let norm = codex_account_id(account_id);
+    if let Some(ref id) = norm {
+        if let Err(error) = crate::cli_sandbox::validate_id(id) {
+            return codex_error_report(error);
+        }
+    }
+    match codex_raw_for(norm.as_deref()) {
         Some(raw) => codex_report_from_rate_limits(&raw),
         None => codex_error_report("Chưa có dữ liệu hạn mức Codex"),
     }
 }
 
-/// Lấy hạn mức từ app-server rồi ghi DB. Chỉ `scanner::quota_refresh` gọi (lượt chat, watcher).
-/// Lỗi thì giữ dữ liệu đã lưu và trả lỗi; không xóa số cũ.
+/// Quota của mọi tài khoản Codex sandbox đã có dữ liệu hạn mức (chỉ đọc DB/RAM, không gọi app-server).
+/// Phục vụ tích hợp vào `delegation::quota_guard::ProviderReports`.
+#[allow(dead_code)]
+pub fn codex_sandbox_quota_reports() -> Vec<CliSandboxQuotaReport> {
+    let Ok(rows) = crate::infra::store::list_cli_sandbox_accounts(
+        crate::cli_sandbox::CliKind::Codex.provider_key(),
+    ) else {
+        return Vec::new();
+    };
+    rows.into_iter()
+        .filter_map(|row| {
+            let report = codex_quota_cached_for(Some(&row.id));
+            if report.groups.is_empty() {
+                return None;
+            }
+            Some(CliSandboxQuotaReport {
+                account_id: row.id,
+                label: row.label,
+                report,
+            })
+        })
+        .collect()
+}
+
+/// Lấy hạn mức Codex Main từ app-server rồi ghi DB. Chỉ `scanner::quota_refresh` gọi.
 pub async fn refresh_codex_quota() -> Result<(), String> {
-    let raw = crate::codex::shared()
+    refresh_codex_quota_for(None).await
+}
+
+/// Lấy hạn mức Codex của đúng tài khoản qua `account/rateLimits/read` của client tài khoản đó rồi ghi DB.
+/// Lỗi thì giữ dữ liệu đã lưu và trả lỗi; không xóa số cũ.
+pub async fn refresh_codex_quota_for(account_id: Option<&str>) -> Result<(), String> {
+    let norm = codex_account_id(account_id);
+    if let Some(ref id) = norm {
+        crate::cli_sandbox::validate_id(id)?;
+    }
+    let raw = crate::codex::client_for(norm.as_deref())
         .rate_limits_read()
         .await
         .map_err(|e| format!("Không lấy được hạn mức Codex: {e}"))?;
-    store_codex_raw(Some(raw));
+    store_codex_raw_for(norm.as_deref(), Some(raw));
     Ok(())
 }
 
-/// Ghi dữ liệu Codex từ notification `account/rateLimits/updated` (params có `rateLimits`) và lưu DB
+/// Ghi dữ liệu Codex Main từ notification `account/rateLimits/updated` (params có `rateLimits`) và lưu DB
 pub fn set_codex_quota_from_notification(params: &serde_json::Value) {
-    store_codex_raw(Some(params.clone()));
+    set_codex_quota_from_notification_for(None, params);
 }
 
-/// Xóa dữ liệu Codex (khi đăng xuất), cả RAM lẫn DB
+/// Ghi dữ liệu Codex của đúng tài khoản từ notification `account/rateLimits/updated` và lưu DB.
+#[allow(dead_code)]
+pub fn set_codex_quota_from_notification_for(account_id: Option<&str>, params: &serde_json::Value) {
+    store_codex_raw_for(account_id, Some(params.clone()));
+}
+
+/// Xóa dữ liệu Codex Main (khi đăng xuất), cả RAM lẫn DB
 pub fn clear_codex_quota() {
-    store_codex_raw(None);
+    clear_codex_quota_for(None);
+}
+
+/// Xóa dữ liệu Codex của đúng tài khoản (khi đăng xuất hoặc xóa tài khoản sandbox), cả RAM lẫn DB.
+pub fn clear_codex_quota_for(account_id: Option<&str>) {
+    store_codex_raw_for(account_id, None);
+}
+
+/// Xóa dữ liệu Codex của tài khoản sandbox (no-op nếu truyền `""` hoặc `"main"`).
+#[allow(dead_code)]
+pub fn forget_codex_quota(id: &str) {
+    let Some(id) = codex_account_id(Some(id)) else {
+        return;
+    };
+    store_codex_raw_for(Some(&id), None);
 }
 
 /// Đặt dữ liệu Codex chỉ trong RAM (test, không đụng DB thật)
@@ -272,10 +441,52 @@ pub(crate) fn apply_codex_raw_in_memory(raw: Value) {
     *codex_quota_slot() = Some(raw);
 }
 
+/// Đặt dữ liệu Codex theo tài khoản chỉ trong RAM (test, không đụng DB thật)
+#[cfg(test)]
+pub(crate) fn apply_codex_raw_in_memory_for(account_id: Option<&str>, raw: Value) {
+    match codex_account_id(account_id) {
+        None => apply_codex_raw_in_memory(raw),
+        Some(id) => {
+            codex_sandbox_quotas()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, Some(raw));
+        }
+    }
+}
+
 /// Xóa dữ liệu Codex chỉ trong RAM (test, không đụng DB thật)
 #[cfg(test)]
 pub(crate) fn forget_codex_raw_in_memory() {
     *codex_quota_slot() = None;
+}
+
+/// Xóa dữ liệu Codex theo tài khoản chỉ trong RAM (test, không đụng DB thật)
+#[cfg(test)]
+pub(crate) fn forget_codex_raw_in_memory_for(account_id: Option<&str>) {
+    match codex_account_id(account_id) {
+        None => forget_codex_raw_in_memory(),
+        Some(id) => {
+            codex_sandbox_quotas()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+        }
+    }
+}
+
+/// Payload `quotas:update` cho một tài khoản sandbox (luôn mang `accountId` và `provider`).
+pub fn sandbox_quota_update_payload(
+    provider: &str,
+    account_id: &str,
+    report: &QuotaReport,
+) -> serde_json::Value {
+    let mut payload = serde_json::json!({
+        "accountId": account_id,
+        "provider": provider,
+    });
+    payload[provider] = serde_json::to_value(report).unwrap_or_default();
+    payload
 }
 
 /// Quota mọi provider dạng JSON cho `quotas:update`: `agy` và `claude` như `QuotaSnapshot`, thêm `codex` từ cache
@@ -352,6 +563,72 @@ mod codex_quota_tests {
         let v = json!({"rateLimits": {"secondary": {"usedPercent": 10}}});
         let r = codex_report_from_rate_limits(&v);
         assert_eq!(r.groups[0].buckets[0].bucket_id, "seven_day");
+    }
+
+    #[test]
+    fn codex_quota_key_and_cache_isolate_main_and_sandboxes() {
+        assert_eq!(codex_quota_key(None), "codex_quota_state");
+        assert_eq!(codex_quota_key(Some("")), "codex_quota_state");
+        assert_eq!(codex_quota_key(Some("main")), "codex_quota_state");
+        assert_eq!(
+            codex_quota_key(Some("sb-0123456789ab")),
+            "codex_quota_state@sb-0123456789ab"
+        );
+
+        let sb_a = "sb-00000000aa01";
+        let sb_b = "sb-00000000bb02";
+        apply_codex_raw_in_memory_for(
+            None,
+            json!({"rateLimits": {"primary": {"usedPercent": 10, "windowDurationMins": 300, "resetsAt": FUTURE_RESET}}}),
+        );
+        apply_codex_raw_in_memory_for(
+            Some(sb_a),
+            json!({"rateLimits": {"primary": {"usedPercent": 40, "windowDurationMins": 300, "resetsAt": FUTURE_RESET}}}),
+        );
+        apply_codex_raw_in_memory_for(
+            Some(sb_b),
+            json!({"rateLimits": {"primary": {"usedPercent": 75, "windowDurationMins": 300, "resetsAt": FUTURE_RESET}}}),
+        );
+
+        let r_main = codex_quota_cached_for(None);
+        let r_a = codex_quota_cached_for(Some(sb_a));
+        let r_b = codex_quota_cached_for(Some(sb_b));
+        assert!((r_main.groups[0].buckets[0].remaining_percent - 90.0).abs() < 1e-9);
+        assert!((r_a.groups[0].buckets[0].remaining_percent - 60.0).abs() < 1e-9);
+        assert!((r_b.groups[0].buckets[0].remaining_percent - 25.0).abs() < 1e-9);
+
+        let payload = sandbox_quota_update_payload("codex", sb_a, &r_a);
+        assert_eq!(payload["accountId"], sb_a);
+        assert_eq!(payload["provider"], "codex");
+        assert_eq!(payload["codex"]["provider"], "codex");
+
+        // Xóa sb_a không ảnh hưởng Main và sb_b
+        forget_codex_raw_in_memory_for(Some(sb_a));
+        assert!(
+            (codex_quota_cached_for(None).groups[0].buckets[0].remaining_percent - 90.0).abs()
+                < 1e-9
+        );
+        assert!(
+            (codex_quota_cached_for(Some(sb_b)).groups[0].buckets[0].remaining_percent - 25.0)
+                .abs()
+                < 1e-9
+        );
+
+        forget_codex_raw_in_memory_for(None);
+        forget_codex_raw_in_memory_for(Some(sb_b));
+    }
+
+    #[test]
+    fn claude_and_codex_quota_reject_malformed_sandbox_id() {
+        let rc = claude_quota_report_for(Some("../bad"));
+        assert_eq!(rc.provider, "claude");
+        assert!(rc.groups.is_empty());
+        assert!(!rc.error.is_empty());
+
+        let rx = codex_quota_cached_for(Some("../bad"));
+        assert_eq!(rx.provider, "codex");
+        assert!(rx.groups.is_empty());
+        assert!(!rx.error.is_empty());
     }
 }
 

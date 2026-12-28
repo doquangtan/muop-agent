@@ -394,9 +394,11 @@ pub async fn launch_turn(
         }
     };
     let (project_path, project_name) = resolve_project(user);
-    let labels = tokio::task::spawn_blocking(crate::scanner::model_labels)
-        .await
-        .unwrap_or_default();
+    let labels = tokio::task::spawn_blocking(|| {
+        zc::labels_with(crate::scanner::model_labels(), &zc::sandbox_entries_now())
+    })
+    .await
+    .unwrap_or_default();
     let footer = tc::model_footer(&model, &labels);
     // Bản chờ trả lời trong DB: nếu server khởi động lại giữa lượt, lượt được nhận lại vẫn gửi được
     // Ảnh đính kèm: tải về trước khi tạo lượt. Lỗi thì báo người dùng và nhả đánh dấu bận
@@ -505,7 +507,7 @@ fn dir_name(path: &str) -> String {
 /// Các model chọn được (cùng nguồn với menu của app), kèm nhãn hiển thị; thiếu nhãn thì dùng id
 fn model_entries() -> Vec<ModelEntry> {
     let labels = crate::scanner::model_labels();
-    crate::scanner::default_models()
+    let mut entries: Vec<ModelEntry> = crate::scanner::default_models()
         .into_iter()
         .map(|id| {
             let label = labels
@@ -515,7 +517,10 @@ fn model_entries() -> Vec<ModelEntry> {
                 .unwrap_or_else(|| id.clone());
             ModelEntry { id, label }
         })
-        .collect()
+        .collect();
+    // Model Claude/Codex của tài khoản sandbox đã đăng nhập (id có hậu tố `@<tài khoản>`)
+    entries.extend(zc::sandbox_entries_now());
+    entries
 }
 
 /// Cuộc trò chuyện hiển thị của project `dir` (mới nhất trước), tối đa `LIST_MAX_CONVERSATIONS`, dùng cho `/l`
@@ -864,7 +869,8 @@ fn labels_for(user: Option<&TelegramUserRow>, model_id: &str) -> tc::MenuLabels 
     let model = if model_id.is_empty() {
         String::new()
     } else {
-        zc::model_parts(model_id, &crate::scanner::model_labels()).0
+        let labels = zc::labels_with(crate::scanner::model_labels(), &zc::sandbox_entries_now());
+        zc::model_parts(model_id, &labels).0
     };
     tc::menu_labels(&project, &conversation, &model)
 }

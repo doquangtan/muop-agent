@@ -14,7 +14,8 @@
 //! - Kết quả tool: `*_output` được gắn vào bước gọi tool theo `call_id` (giữ tối đa `MAX_TOOL_RESULTS`).
 
 mod images;
-pub use images::read_image;
+#[allow(unused_imports)]
+pub use images::{read_image, read_image_in_root};
 
 use crate::models::{
     AgentStep, ChatTurnStreamState, CommandExecutionRecord, ConversationSession, FileTouchRecord,
@@ -61,8 +62,89 @@ pub fn sessions_dir() -> PathBuf {
     codex_home().join("sessions")
 }
 
+/// Thư mục `CODEX_HOME` theo tài khoản (`None` hoặc `""` = tài khoản chính Main;
+/// `Some("sb-...")` = `<app_data>/codex-sandboxes/<id>/home/.codex`).
+/// Trả `None` nếu `account` không hợp lệ hoặc không dựng được profile (không rơi về Main).
+pub fn codex_home_for(account: Option<&str>) -> Option<PathBuf> {
+    let trimmed = account.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        return Some(codex_home());
+    }
+    let profile =
+        crate::cli_sandbox::profile_for(crate::cli_sandbox::CliKind::Codex, trimmed).ok()?;
+    Some(crate::cli_sandbox::codex_home_dir(&profile))
+}
+
+/// Thư mục `sessions/` bên trong `CODEX_HOME` của tài khoản.
+#[allow(dead_code)]
+pub fn sessions_dir_for(account: Option<&str>) -> Option<PathBuf> {
+    codex_home_for(account).map(|h| h.join("sessions"))
+}
+
+/// Xác định `account_id` tương ứng với `root` (`None` = Main).
+/// Ưu tiên khớp chính xác trong `scanner::cli_roots(CliKind::Codex)`, sau đó nhận diện
+/// bố cục chuẩn `<...>/codex-sandboxes/<id>/home/.codex`.
+pub(crate) fn infer_account_id(root: &Path) -> Option<String> {
+    if root == codex_home() {
+        return None;
+    }
+    if let Some(found) = crate::scanner::cli_roots(crate::cli_sandbox::CliKind::Codex)
+        .into_iter()
+        .find(|r| r.root == root)
+    {
+        return found.account_id;
+    }
+    let is_dot_codex = root.file_name().and_then(|n| n.to_str()) == Some(".codex");
+    let home = root.parent()?;
+    let is_home = home.file_name().and_then(|n| n.to_str()) == Some("home");
+    let profile_dir = home.parent()?;
+    let sandboxes_dir = profile_dir.parent()?;
+    let is_codex_sb = sandboxes_dir.file_name().and_then(|n| n.to_str())
+        == Some(crate::cli_sandbox::CliKind::Codex.dir_name());
+    if is_dot_codex && is_home && is_codex_sb {
+        let id = profile_dir.file_name()?.to_str()?;
+        if crate::cli_sandbox::validate_id(id).is_ok() {
+            return Some(id.to_string());
+        }
+    }
+    None
+}
+
+/// Khóa chỉ mục SQLite duy nhất theo `(root, account_id, id)`:
+/// - Main giữ nguyên `id` (tương thích hoàn toàn chỉ mục cũ).
+/// - Sandbox dùng `<account_id>::<id>` (đồng nhất `CliRoot::index_key`).
+/// - Gốc tùy ý khác Main chưa rõ tài khoản dùng tiền tố băm ổn định `root-<hex>::<id>`
+///   để hai gốc cùng thread id không bao giờ đè nhau.
+pub(crate) fn index_key_in_root(root: &Path, id: &str, account_id: Option<&str>) -> String {
+    if let Some(acc) = account_id.map(str::trim).filter(|a| !a.is_empty()) {
+        return format!("{acc}::{id}");
+    }
+    if let Some(acc) = infer_account_id(root) {
+        return format!("{acc}::{id}");
+    }
+    if root != codex_home() {
+        use sha2::{Digest, Sha256};
+        let digest = hex::encode(Sha256::digest(root.to_string_lossy().as_bytes()));
+        return format!("root-{}::{id}", &digest[..12]);
+    }
+    id.to_string()
+}
+
+/// Khóa chỉ mục SQLite cho `id` theo gốc được liên kết hoặc gốc chứa rollout.
+pub(crate) fn index_key(id: &str) -> String {
+    if let Some((root, _)) = resolve_root_of(id) {
+        return root.index_key(id);
+    }
+    if let Some(linked) = crate::infra::store::get_conversation_cli_account(id)
+        .filter(|r| r.provider == crate::cli_sandbox::CliKind::Codex.provider_key())
+    {
+        return format!("{}::{id}", linked.account_id);
+    }
+    id.to_string()
+}
+
 // ---------------------------------------------------------------------------
-// Danh mục rollout trên đĩa
+// Danh mục rollout trên đĩa (tách cache theo từng gốc)
 // ---------------------------------------------------------------------------
 
 struct RolloutFile {
@@ -77,10 +159,10 @@ struct Catalog {
     walked_at: Option<Instant>,
 }
 
-static CATALOG: OnceLock<Mutex<Catalog>> = OnceLock::new();
+static CATALOGS: OnceLock<Mutex<HashMap<PathBuf, Catalog>>> = OnceLock::new();
 
-fn catalog() -> &'static Mutex<Catalog> {
-    CATALOG.get_or_init(|| Mutex::new(Catalog::default()))
+fn catalogs() -> &'static Mutex<HashMap<PathBuf, Catalog>> {
+    CATALOGS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub(crate) fn is_uuid(s: &str) -> bool {
@@ -165,28 +247,37 @@ fn scan_rollouts(dir: &Path) -> Vec<RolloutFile> {
     files
 }
 
-/// Mọi rollout trong `CODEX_HOME`. Làm mới danh mục đường dẫn.
-fn rollout_files() -> Vec<RolloutFile> {
-    let files = scan_rollouts(&sessions_dir());
-    if let Ok(mut c) = catalog().lock() {
-        c.paths = files
+/// Mọi rollout trong `root/sessions`. Làm mới danh mục đường dẫn riêng của `root`.
+fn rollout_files_in_root(root: &Path) -> Vec<RolloutFile> {
+    let files = scan_rollouts(&root.join("sessions"));
+    if let Ok(mut map) = catalogs().lock() {
+        let entry = map.entry(root.to_path_buf()).or_default();
+        entry.paths = files
             .iter()
             .map(|f| (f.id.clone(), f.path.clone()))
             .collect();
-        c.walked_at = Some(Instant::now());
+        entry.walked_at = Some(Instant::now());
     }
     files
 }
 
-/// Đường dẫn rollout của một session. Id lạ (không phải Codex) chỉ được tra lại tối đa mỗi
-/// `WALK_MIN_INTERVAL` để các lần tra conversation Antigravity/Claude không quét thư mục liên tục.
-pub(crate) fn path_of(id: &str) -> Option<PathBuf> {
+/// Đường dẫn rollout của `id` trong `root/sessions`.
+/// Id lạ chỉ được tra lại tối đa mỗi `WALK_MIN_INTERVAL` cho mỗi gốc.
+pub(crate) fn path_of_in_root(root: &Path, id: &str) -> Option<PathBuf> {
+    if !root.is_dir() {
+        return None;
+    }
     let (cached, walk_due) = {
-        let c = catalog().lock().ok()?;
-        let due = c
-            .walked_at
-            .map_or(true, |t| t.elapsed() >= WALK_MIN_INTERVAL);
-        (c.paths.get(id).cloned(), due)
+        let map = catalogs().lock().ok()?;
+        match map.get(root) {
+            Some(c) => {
+                let due = c
+                    .walked_at
+                    .map_or(true, |t| t.elapsed() >= WALK_MIN_INTERVAL);
+                (c.paths.get(id).cloned(), due)
+            }
+            None => (None, true),
+        }
     };
     if let Some(p) = cached.filter(|p| p.is_file()) {
         return Some(p);
@@ -194,14 +285,50 @@ pub(crate) fn path_of(id: &str) -> Option<PathBuf> {
     if !walk_due {
         return None;
     }
-    rollout_files();
-    catalog()
+    rollout_files_in_root(root);
+    catalogs()
         .lock()
         .ok()?
+        .get(root)?
         .paths
         .get(id)
         .cloned()
         .filter(|p| p.is_file())
+}
+
+/// Tìm gốc Codex và đường dẫn rollout của `id`.
+/// - Nếu `id` được liên kết với tài khoản sandbox Codex trong store: chỉ tìm đúng gốc đó (không rơi về Main).
+/// - Nếu chưa liên kết: thử Main trước, rồi từng gốc sandbox trong `scanner::cli_roots(CliKind::Codex)`.
+pub fn resolve_root_of(id: &str) -> Option<(crate::scanner::CliRoot, PathBuf)> {
+    let provider = crate::cli_sandbox::CliKind::Codex.provider_key();
+    if let Some(linked) =
+        crate::infra::store::get_conversation_cli_account(id).filter(|r| r.provider == provider)
+    {
+        let home = codex_home_for(Some(&linked.account_id))?;
+        let path = path_of_in_root(&home, id)?;
+        return Some((
+            crate::scanner::CliRoot::sandbox(linked.account_id, home),
+            path,
+        ));
+    }
+    let main_home = codex_home();
+    if let Some(path) = path_of_in_root(&main_home, id) {
+        return Some((crate::scanner::CliRoot::main(main_home), path));
+    }
+    for root in crate::scanner::cli_roots(crate::cli_sandbox::CliKind::Codex) {
+        if root.is_main() || root.root == main_home {
+            continue;
+        }
+        if let Some(path) = path_of_in_root(&root.root, id) {
+            return Some((root, path));
+        }
+    }
+    None
+}
+
+/// Đường dẫn rollout của một session (ưu tiên tài khoản đã liên kết, sau đó Main và các gốc sandbox).
+pub(crate) fn path_of(id: &str) -> Option<PathBuf> {
+    resolve_root_of(id).map(|(_, path)| path)
 }
 
 // ---------------------------------------------------------------------------
@@ -254,6 +381,9 @@ pub struct CodexState {
     /// Token theo từng bước: step_index -> (input_tokens, output_tokens, cache_read_tokens)
     #[serde(default)]
     step_tokens: HashMap<usize, (u64, u64, u64)>,
+    /// Mã tài khoản sandbox Codex (`""` = Main). Giữ mặc định rỗng để state Main cũ vẫn tương thích.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    account_id: String,
 }
 
 /// Metadata session lưu trong `transcript_meta` (không có bước)
@@ -1174,16 +1304,24 @@ fn finish_session(
 // Đồng bộ chỉ mục với file và đọc bước
 // ---------------------------------------------------------------------------
 
-/// Đồng bộ chỉ mục của một rollout. Không đổi gì nếu dấu vết file còn khớp.
-fn sync(id: &str, path: &Path, fp: (u64, u64)) -> Option<()> {
+/// Đồng bộ chỉ mục của một rollout theo khóa chỉ mục `db_key`. Không đổi gì nếu dấu vết file còn khớp.
+fn sync_with_key(
+    id: &str,
+    db_key: &str,
+    account_id: Option<&str>,
+    path: &Path,
+    fp: (u64, u64),
+) -> Option<()> {
     let _guard = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let key = fp_key(fp);
-    if crate::infra::store::transcript_meta_get(KIND, id).is_some_and(|(stored, _)| stored == key) {
+    if crate::infra::store::transcript_meta_get(KIND, db_key)
+        .is_some_and(|(stored, _)| stored == key)
+    {
         return Some(());
     }
     let mut reset = true;
     let mut st = CodexState::default();
-    if let Some(saved) = load_state(id) {
+    if let Some(saved) = load_state(db_key) {
         // Chỉ tiếp tục khi file chỉ được nối thêm (không ngắn hơn phần đã xử lý)
         if saved.index_version == INDEX_VERSION
             && saved.indexed_bytes < fp.1
@@ -1194,6 +1332,7 @@ fn sync(id: &str, path: &Path, fp: (u64, u64)) -> Option<()> {
         }
     }
     st.index_version = INDEX_VERSION;
+    st.account_id = account_id.map(str::trim).unwrap_or("").to_string();
     let mut file = File::open(path).ok()?;
     file.seek(SeekFrom::Start(st.indexed_bytes)).ok()?;
     let base = st.indexed_bytes;
@@ -1209,8 +1348,22 @@ fn sync(id: &str, path: &Path, fp: (u64, u64)) -> Option<()> {
     };
     let meta_json = serde_json::to_string(&meta).ok()?;
     let state_json = serde_json::to_string(&st).ok()?;
-    crate::infra::store::codex_sync_write(id, &key, &meta_json, &state_json, &rows, reset)
+    crate::infra::store::codex_sync_write(db_key, &key, &meta_json, &state_json, &rows, reset)
         .then_some(())
+}
+
+/// Xác định `(account_id, db_key)` cho một cặp `(root, id)`.
+fn resolve_key(root: &Path, id: &str, account_id: Option<&str>) -> (Option<String>, String) {
+    let effective = account_id
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(str::to_string)
+        .or_else(|| infer_account_id(root));
+    let db_key = match effective.as_deref() {
+        Some(acc) => format!("{acc}::{id}"),
+        None => index_key_in_root(root, id, None),
+    };
+    (effective, db_key)
 }
 
 fn read_line_at(file: &mut File, offset: u64, len: usize) -> Option<Vec<u8>> {
@@ -1284,80 +1437,188 @@ fn read_steps(
 // API cho scanner
 // ---------------------------------------------------------------------------
 
-/// Danh sách session Codex (có bước cho phiên đang chạy và phiên mới nhất, như Claude)
+/// Danh sách session Codex của tài khoản chính Main (có bước cho phiên đang chạy và phiên mới nhất).
+/// Khi prune chỉ mục, giữ lại khóa của mọi gốc sandbox đang đăng ký để không xóa nhầm chỉ mục sandbox.
 pub fn scan_sessions(active: &HashMap<String, ChatTurnStreamState>) -> Vec<ConversationSession> {
-    let files = rollout_files();
-    let on_disk: HashSet<String> = files.iter().map(|f| f.id.clone()).collect();
-    crate::infra::store::transcript_meta_prune(KIND, &on_disk);
-
-    let mut indexed: Vec<(String, PathBuf, ConversationSession)> = Vec::new();
-    for f in files {
-        if sync(&f.id, &f.path, f.fp).is_none() {
+    let home = codex_home();
+    let files = rollout_files_in_root(&home);
+    let mut on_disk: HashSet<String> = files.iter().map(|f| f.id.clone()).collect();
+    for root in crate::scanner::cli_roots(crate::cli_sandbox::CliKind::Codex) {
+        if root.is_main() || root.root == home {
             continue;
         }
-        let Some(meta) = load_meta(&f.id) else {
+        for f in scan_rollouts(&root.root.join("sessions")) {
+            on_disk.insert(root.index_key(&f.id));
+        }
+    }
+    crate::infra::store::transcript_meta_prune(KIND, &on_disk);
+    index_and_finish_files(&home, None, files, active)
+}
+
+/// Danh sách session Codex tại đúng gốc `root` (không prune chỉ mục của các gốc khác).
+#[allow(dead_code)] // điểm móc TODO(XC4) trong scanner/list.rs
+pub fn scan_sessions_in_root(
+    root: &Path,
+    active: &HashMap<String, ChatTurnStreamState>,
+    account_id: Option<&str>,
+) -> Vec<ConversationSession> {
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let files = rollout_files_in_root(root);
+    index_and_finish_files(root, account_id, files, active)
+}
+
+/// Như [`scan_sessions_in_root`] nhưng bọc thêm `cliAccountId` cho từng session.
+#[allow(dead_code)]
+pub fn scan_sessions_in_root_with_account(
+    root: &Path,
+    active: &HashMap<String, ChatTurnStreamState>,
+    account_id: Option<&str>,
+) -> Vec<crate::scanner::ScannedSessionWithAccount> {
+    let effective = account_id
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(str::to_string)
+        .or_else(|| infer_account_id(root))
+        .unwrap_or_default();
+    scan_sessions_in_root(root, active, account_id)
+        .into_iter()
+        .map(|session| crate::scanner::ScannedSessionWithAccount {
+            session,
+            agy_account_id: String::new(),
+            cli_account_id: effective.clone(),
+        })
+        .collect()
+}
+
+fn index_and_finish_files(
+    root: &Path,
+    account_id: Option<&str>,
+    files: Vec<RolloutFile>,
+    active: &HashMap<String, ChatTurnStreamState>,
+) -> Vec<ConversationSession> {
+    let mut indexed: Vec<(String, String, PathBuf, ConversationSession)> = Vec::new();
+    for f in files {
+        let (effective, db_key) = resolve_key(root, &f.id, account_id);
+        if sync_with_key(&f.id, &db_key, effective.as_deref(), &f.path, f.fp).is_none() {
+            continue;
+        }
+        let Some(meta) = load_meta(&db_key) else {
             continue;
         };
         if meta.steps_count == 0 {
             continue;
         }
-        indexed.push((f.id, f.path, meta.session));
+        indexed.push((f.id, db_key, f.path, meta.session));
     }
     let newest = indexed
         .iter()
-        .max_by(|a, b| a.2.updated_at.cmp(&b.2.updated_at))
-        .map(|x| x.0.clone());
+        .max_by(|a, b| a.3.updated_at.cmp(&b.3.updated_at))
+        .map(|x| x.1.clone());
 
     indexed
         .into_iter()
-        .map(|(id, path, mut session)| {
+        .map(|(id, db_key, path, mut session)| {
             let running = active.get(&id).is_some_and(|s| s.is_running);
-            if running || newest.as_deref() == Some(id.as_str()) {
-                session.steps = tail_steps(&id, &path, TAIL_STEPS);
+            if running || newest.as_deref() == Some(db_key.as_str()) {
+                session.steps = tail_steps(&db_key, &path, TAIL_STEPS);
             }
             finish_session(&id, session, active)
         })
         .collect()
 }
 
-fn tail_steps(id: &str, path: &Path, limit: usize) -> Vec<AgentStep> {
-    match load_state(id) {
-        Some(st) => read_steps(id, path, &st, None, limit),
+fn tail_steps(db_key: &str, path: &Path, limit: usize) -> Vec<AgentStep> {
+    match load_state(db_key) {
+        Some(st) => read_steps(db_key, path, &st, None, limit),
         None => Vec::new(),
     }
 }
 
 /// Mức suy luận gần nhất đọc được từ `turn_context.payload.effort` của rollout Codex.
 pub fn session_effort(session_id: &str) -> String {
-    load_state(session_id).map(|s| s.effort).unwrap_or_default()
+    let key = index_key(session_id);
+    load_state(&key).map(|s| s.effort).unwrap_or_default()
 }
 
-/// Chi tiết một session (kèm `TAIL_STEPS` bước cuối). None nếu không phải rollout Codex.
+/// Mức suy luận của rollout Codex tại đúng gốc `root`.
+#[allow(dead_code)]
+pub fn session_effort_in_root(root: &Path, account_id: Option<&str>, session_id: &str) -> String {
+    let (_, db_key) = resolve_key(root, session_id, account_id);
+    load_state(&db_key).map(|s| s.effort).unwrap_or_default()
+}
+
+/// Chi tiết một session Codex của Main (kèm `TAIL_STEPS` bước cuối). None nếu không có ở Main.
 pub fn get_session(
     session_id: &str,
     active: &HashMap<String, ChatTurnStreamState>,
 ) -> Option<ConversationSession> {
-    let path = path_of(session_id)?;
+    get_session_in_root_for(&codex_home(), None, session_id, active)
+}
+
+/// Chi tiết một session Codex tại đúng gốc `root` (suy `account_id` từ `root`).
+#[allow(dead_code)] // điểm móc TODO(XC4) trong scanner/detail.rs
+pub fn get_session_in_root(
+    root: &Path,
+    session_id: &str,
+    active: &HashMap<String, ChatTurnStreamState>,
+) -> Option<ConversationSession> {
+    get_session_in_root_for(root, None, session_id, active)
+}
+
+/// Chi tiết một session Codex tại đúng gốc `root` với `account_id` tường minh.
+pub fn get_session_in_root_for(
+    root: &Path,
+    account_id: Option<&str>,
+    session_id: &str,
+    active: &HashMap<String, ChatTurnStreamState>,
+) -> Option<ConversationSession> {
+    let path = path_of_in_root(root, session_id)?;
     let fp = fingerprint(&path)?;
-    sync(session_id, &path, fp)?;
-    let meta = load_meta(session_id)?;
+    let (effective, db_key) = resolve_key(root, session_id, account_id);
+    sync_with_key(session_id, &db_key, effective.as_deref(), &path, fp)?;
+    let meta = load_meta(&db_key)?;
     let mut session = meta.session;
-    session.steps = tail_steps(session_id, &path, TAIL_STEPS);
+    session.steps = tail_steps(&db_key, &path, TAIL_STEPS);
     Some(finish_session(session_id, session, active))
 }
 
-/// Phân trang bước: `limit` bước ngay trước `before_step` (hoặc `limit` bước cuối). None nếu không phải Codex.
+/// Phân trang bước của session Codex ở Main. None nếu không có ở Main.
 pub fn get_steps_page(
     session_id: &str,
     before_step: Option<usize>,
     limit: usize,
 ) -> Option<SessionStepsPageResponse> {
-    let path = path_of(session_id)?;
+    get_steps_page_in_root_for(&codex_home(), None, session_id, before_step, limit)
+}
+
+/// Phân trang bước của session Codex tại đúng gốc `root` (suy `account_id` từ `root`).
+#[allow(dead_code)] // điểm móc TODO(XC4) trong scanner/detail.rs
+pub fn get_steps_page_in_root(
+    root: &Path,
+    session_id: &str,
+    before_step: Option<usize>,
+    limit: usize,
+) -> Option<SessionStepsPageResponse> {
+    get_steps_page_in_root_for(root, None, session_id, before_step, limit)
+}
+
+/// Phân trang bước của session Codex tại đúng gốc `root` với `account_id` tường minh.
+pub fn get_steps_page_in_root_for(
+    root: &Path,
+    account_id: Option<&str>,
+    session_id: &str,
+    before_step: Option<usize>,
+    limit: usize,
+) -> Option<SessionStepsPageResponse> {
+    let path = path_of_in_root(root, session_id)?;
     let fp = fingerprint(&path)?;
-    sync(session_id, &path, fp)?;
-    let meta = load_meta(session_id)?;
-    let st = load_state(session_id)?;
-    let steps = read_steps(session_id, &path, &st, before_step, limit);
+    let (effective, db_key) = resolve_key(root, session_id, account_id);
+    sync_with_key(session_id, &db_key, effective.as_deref(), &path, fp)?;
+    let meta = load_meta(&db_key)?;
+    let st = load_state(&db_key)?;
+    let steps = read_steps(&db_key, &path, &st, before_step, limit);
     let earliest = steps.first().map_or(0, |s| s.step_index);
     Some(SessionStepsPageResponse {
         session_id: session_id.to_string(),
@@ -1366,6 +1627,34 @@ pub fn get_steps_page(
         earliest_step_index: earliest,
         total_steps: meta.steps_count,
     })
+}
+
+/// Phân trang bước của session Codex tự dò gốc (ưu tiên tài khoản liên kết, rồi Main và sandbox).
+pub fn get_steps_page_any_root(
+    session_id: &str,
+    before_step: Option<usize>,
+    limit: usize,
+) -> Option<SessionStepsPageResponse> {
+    let (root, _) = resolve_root_of(session_id)?;
+    get_steps_page_in_root_for(
+        &root.root,
+        root.account_id.as_deref(),
+        session_id,
+        before_step,
+        limit,
+    )
+}
+
+/// Danh sách `(id, (mtime_ms, file_size))` của mọi rollout dưới `root/sessions` (cho watcher).
+#[allow(dead_code)] // điểm móc TODO(XC4) trong scanner/watch.rs
+pub fn list_rollout_fingerprints_in_root(root: &Path) -> Vec<(String, (u64, u64))> {
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    rollout_files_in_root(root)
+        .into_iter()
+        .map(|f| (f.id, f.fp))
+        .collect()
 }
 
 /// Kết quả so sánh rollout giữa hai lần quét (dùng cho watcher)
@@ -1381,7 +1670,7 @@ pub struct CodexChanges {
 
 /// So sánh fingerprint các rollout với lần trước (lưu trong `fingerprints`)
 pub fn detect_changes(fingerprints: &mut HashMap<String, (u64, u64)>) -> CodexChanges {
-    detect_changes_in(rollout_files(), fingerprints)
+    detect_changes_in(rollout_files_in_root(&codex_home()), fingerprints)
 }
 
 fn detect_changes_in(
@@ -1760,6 +2049,141 @@ mod tests {
                 .iter()
                 .any(|s| s.vietnamese_title == "Sửa tệp" && !s.vietnamese_detail.is_empty()),
             "apply_patch step should have Vietnamese title 'Sửa tệp' and detail"
+        );
+    }
+
+    #[test]
+    fn multi_root_same_thread_id_and_missing_root_are_isolated() {
+        if std::env::var_os("MUOP_CODEX_MULTIROOT_TEST").is_none() {
+            let home = temp_root("multi-home");
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "scanner::codex_rollout::tests::multi_root_same_thread_id_and_missing_root_are_isolated",
+                ])
+                .env("HOME", &home)
+                .env("CODEX_HOME", home.join(".codex"))
+                .env("MUOP_CODEX_MULTIROOT_TEST", &home)
+                .status()
+                .unwrap();
+            let _ = fs::remove_dir_all(&home);
+            assert!(status.success());
+            return;
+        }
+
+        let sb_id = "sb-aaaaaaaaaaaa";
+        let missing_id = "sb-bbbbbbbbbbbb";
+        let main_home = codex_home();
+        let sb_home = codex_home_for(Some(sb_id)).expect("sandbox codex home");
+        let missing_home = codex_home_for(Some(missing_id)).expect("missing codex home path");
+
+        assert_eq!(codex_home_for(None).as_deref(), Some(main_home.as_path()));
+        assert_eq!(
+            codex_home_for(Some("")).as_deref(),
+            Some(main_home.as_path())
+        );
+        assert!(codex_home_for(Some("../bad")).is_none());
+        assert_ne!(sb_home, main_home);
+
+        // Đăng ký hai tài khoản sandbox (một có thư mục, một thiếu thư mục)
+        for acc in [sb_id, missing_id] {
+            crate::infra::store::save_cli_sandbox_account(
+                &crate::infra::store::CliSandboxAccountRow {
+                    provider: "codex".into(),
+                    id: acc.into(),
+                    label: acc.into(),
+                    created_at: "2026-12-28T00:00:00Z".into(),
+                    share_git: false,
+                    share_ssh: false,
+                },
+            )
+            .unwrap();
+        }
+
+        // Rollout Main dùng user_message cũ; rollout sandbox dùng item_completed UserMessage (0.179)
+        let write_rollout = |home: &Path, lines: &[&str]| {
+            let dir = home.join("sessions/2026/12/28");
+            fs::create_dir_all(&dir).unwrap();
+            let p = dir.join(format!("rollout-2026-12-28T10-00-00-{ID}.jsonl"));
+            fs::write(&p, format!("{}\n", lines.join("\n"))).unwrap();
+            p
+        };
+
+        write_rollout(
+            &main_home,
+            &[
+                r#"{"timestamp":"2026-12-28T10:00:00Z","type":"session_meta","payload":{"id":"01a29d4c-34dd-7771-be86-4163df6ed0e6","cwd":"/work/main"}}"#,
+                r#"{"timestamp":"2026-12-28T10:00:01Z","type":"turn_context","payload":{"model":"model-main","effort":"low"}}"#,
+                r#"{"timestamp":"2026-12-28T10:00:02Z","type":"event_msg","payload":{"type":"user_message","message":"Main prompt","images":[],"local_images":[]}}"#,
+                r#"{"timestamp":"2026-12-28T10:00:03Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Main reply"}]}}"#,
+            ],
+        );
+        write_rollout(
+            &sb_home,
+            &[
+                r#"{"timestamp":"2026-12-28T10:00:00Z","type":"session_meta","payload":{"id":"01a29d4c-34dd-7771-be86-4163df6ed0e6","cwd":"/work/sb"}}"#,
+                r#"{"timestamp":"2026-12-28T10:00:01Z","type":"turn_context","payload":{"model":"model-sb","effort":"high"}}"#,
+                r#"{"timestamp":"2026-12-28T10:00:02Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u1","content":[{"type":"text","text":"Sandbox item_completed prompt"}]}}}"#,
+                r#"{"timestamp":"2026-12-28T10:00:03Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Sandbox reply"}]}}"#,
+            ],
+        );
+
+        let active = HashMap::new();
+        let main_list = scan_sessions(&active);
+        assert_eq!(main_list.len(), 1);
+        assert_eq!(main_list[0].title, "Main prompt");
+
+        // Chỉ mục Main giữ nguyên khóa cũ `ID` (không có tiền tố) và không chứa `account_id`
+        let main_state_raw =
+            crate::infra::store::transcript_state_get(KIND, ID).expect("main state key");
+        assert!(!main_state_raw.contains("account_id"));
+
+        // Quét sandbox gắn cliAccountId và khóa riêng `<account>::<id>`
+        let sb_list = scan_sessions_in_root_with_account(&sb_home, &active, Some(sb_id));
+        assert_eq!(sb_list.len(), 1);
+        assert_eq!(sb_list[0].cli_account_id, sb_id);
+        assert_eq!(sb_list[0].session.title, "Sandbox item_completed prompt");
+        let sb_key = format!("{sb_id}::{ID}");
+        assert!(crate::infra::store::transcript_state_get(KIND, &sb_key).is_some());
+
+        // Quét lại Main không prune hoặc ghi đè chỉ mục sandbox
+        let main_again = scan_sessions(&active);
+        assert_eq!(main_again[0].title, "Main prompt");
+        assert!(crate::infra::store::transcript_state_get(KIND, &sb_key).is_some());
+
+        // Đọc chi tiết và phân trang theo đúng gốc
+        assert_eq!(get_session(ID, &active).unwrap().title, "Main prompt");
+        assert_eq!(
+            get_session_in_root(&sb_home, ID, &active).unwrap().title,
+            "Sandbox item_completed prompt"
+        );
+        let main_page = get_steps_page(ID, None, 10).unwrap();
+        let sb_page = get_steps_page_in_root(&sb_home, ID, None, 10).unwrap();
+        assert_eq!(main_page.steps[0].content, "Main prompt");
+        assert_eq!(main_page.steps[1].content, "Main reply");
+        assert_eq!(sb_page.steps[0].content, "Sandbox item_completed prompt");
+        assert_eq!(sb_page.steps[1].content, "Sandbox reply");
+
+        // Fingerprint theo gốc: gốc có dữ liệu trả đúng id; gốc thiếu trả rỗng, không lỗi
+        assert_eq!(list_rollout_fingerprints_in_root(&sb_home).len(), 1);
+        assert!(list_rollout_fingerprints_in_root(&missing_home).is_empty());
+        assert!(scan_sessions_in_root(&missing_home, &active, Some(missing_id)).is_empty());
+        assert!(get_session_in_root(&missing_home, ID, &active).is_none());
+
+        // Liên kết sang gốc sandbox thiếu: KHÔNG rơi về Main
+        crate::infra::store::set_conversation_cli_account(ID, "codex", missing_id).unwrap();
+        assert!(resolve_root_of(ID).is_none());
+        assert!(get_steps_page_any_root(ID, None, 10).is_none());
+
+        // Liên kết sang gốc sandbox có dữ liệu: resolve đúng gốc sandbox và effort riêng
+        crate::infra::store::set_conversation_cli_account(ID, "codex", sb_id).unwrap();
+        let (resolved, _) = resolve_root_of(ID).expect("resolved sandbox");
+        assert_eq!(resolved.account_id.as_deref(), Some(sb_id));
+        assert_eq!(index_key(ID), sb_key);
+        assert_eq!(session_effort(ID), "high");
+        assert_eq!(
+            get_steps_page_any_root(ID, None, 10).unwrap().steps[0].content,
+            "Sandbox item_completed prompt"
         );
     }
 }

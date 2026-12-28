@@ -1395,6 +1395,533 @@ pub fn register_agy_in_home(
     Ok(AgyHomeRegistration::Added)
 }
 
+/// File `.claude.json` của Claude Code trong một thư mục HOME tùy ý: `<home>/.claude.json`.
+pub fn claude_config_in_home(home: &std::path::Path) -> std::path::PathBuf {
+    home.join(".claude.json")
+}
+
+/// Kết quả đăng ký MCP `muop-agent` trong cấu hình của một HOME.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HomeRegistration {
+    /// Đã thêm mục `muop-agent` mới.
+    Added,
+    /// Đã cập nhật mục `muop-agent` (khi đường dẫn binary, đối số hoặc `env.PORT` đổi).
+    Updated,
+    /// Mục `muop-agent` đã có sẵn (giữ nguyên, không ghi lại file).
+    AlreadyPresent,
+}
+
+/// Mục `mcpServers.muop-agent` chuẩn cho Claude Code (stdio, kèm `env.PORT`).
+pub(crate) fn claude_mcp_entry(exe: &str, port: u16) -> Value {
+    json!({
+        "type": "stdio",
+        "command": exe,
+        "args": ["mcp"],
+        "env": { "PORT": port.to_string() }
+    })
+}
+
+fn read_claude_config_json(path: &std::path::Path) -> Result<Value, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(format!(
+                "{} không phải file thường (không ghi đè)",
+                path.display()
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(e) => return Err(format!("Không đọc được {}: {e}", path.display())),
+        Ok(_) => {}
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("Không đọc được {}: {e}", path.display()))?;
+    serde_json::from_str(&text)
+        .map_err(|e| format!(".claude.json không đọc được (không ghi đè): {e}"))
+}
+
+/// Thêm mục `muop-agent` (chạy `<exe> mcp`, kèm `env.PORT`) vào `<home>/.claude.json`.
+///
+/// Ghi trực tiếp JSON thay vì gọi `claude mcp add`, vì lệnh đó chỉ ghi vào HOME hiện tại.
+/// Idempotent: nếu đã có mục `muop-agent` thì giữ nguyên (không đè chỉnh sửa tay).
+/// File có JSON hỏng hoặc cấu trúc lạ thì trả lỗi và KHÔNG ghi đè.
+pub fn register_claude_in_home(
+    home: &std::path::Path,
+    exe: &str,
+    port: u16,
+) -> Result<HomeRegistration, String> {
+    let path = claude_config_in_home(home);
+    let mut root = read_claude_config_json(&path)?;
+    let top = root
+        .as_object_mut()
+        .ok_or_else(|| ".claude.json không phải object JSON (không ghi đè)".to_string())?;
+    let servers = top.entry("mcpServers").or_insert_with(|| json!({}));
+    let map = servers
+        .as_object_mut()
+        .ok_or_else(|| "mcpServers không phải object (không ghi đè)".to_string())?;
+    if map.contains_key(SERVER_NAME) {
+        return Ok(HomeRegistration::AlreadyPresent);
+    }
+    map.insert(SERVER_NAME.to_string(), claude_mcp_entry(exe, port));
+    write_json_atomic_0600(&path, &root)?;
+    Ok(HomeRegistration::Added)
+}
+
+/// Đảm bảo mục `muop-agent` trong `<home>/.claude.json` trỏ đúng binary `exe`, đối số `["mcp"]`
+/// và `env.PORT = port`.
+///
+/// Dùng khi server khởi động để cập nhật lại đường dẫn binary cho mọi tài khoản sandbox Claude
+/// (sau khi build/cài lại). Chỉ ghi JSON trong `home`, KHÔNG gọi CLI `claude`.
+/// Giữ nguyên toàn bộ khóa khác trong `.claude.json`, các MCP server khác và biến `env` phụ.
+/// File có JSON hỏng hoặc cấu trúc lạ thì trả lỗi và KHÔNG ghi đè.
+pub fn ensure_claude_entry_in_home(
+    home: &std::path::Path,
+    exe: &str,
+    port: u16,
+) -> Result<HomeRegistration, String> {
+    let path = claude_config_in_home(home);
+    let mut root = read_claude_config_json(&path)?;
+    let top = root
+        .as_object_mut()
+        .ok_or_else(|| ".claude.json không phải object JSON (không ghi đè)".to_string())?;
+    let servers = top.entry("mcpServers").or_insert_with(|| json!({}));
+    let map = servers
+        .as_object_mut()
+        .ok_or_else(|| "mcpServers không phải object (không ghi đè)".to_string())?;
+    let port_str = port.to_string();
+
+    let Some(existing) = map.get_mut(SERVER_NAME) else {
+        map.insert(SERVER_NAME.to_string(), claude_mcp_entry(exe, port));
+        write_json_atomic_0600(&path, &root)?;
+        return Ok(HomeRegistration::Added);
+    };
+
+    let matches = existing.get("type").and_then(Value::as_str) == Some("stdio")
+        && existing.get("command").and_then(Value::as_str) == Some(exe)
+        && existing
+            .get("args")
+            .and_then(Value::as_array)
+            .is_some_and(|args| args.len() == 1 && args[0].as_str() == Some("mcp"))
+        && existing.pointer("/env/PORT").and_then(Value::as_str) == Some(port_str.as_str());
+    if matches {
+        return Ok(HomeRegistration::AlreadyPresent);
+    }
+
+    if let Some(obj) = existing.as_object_mut() {
+        obj.insert("type".to_string(), json!("stdio"));
+        obj.insert("command".to_string(), json!(exe));
+        obj.insert("args".to_string(), json!(["mcp"]));
+        let env = obj.entry("env").or_insert_with(|| json!({}));
+        if let Some(env_map) = env.as_object_mut() {
+            env_map.insert("PORT".to_string(), json!(port_str));
+        } else {
+            *env = json!({ "PORT": port_str });
+        }
+    } else {
+        *existing = claude_mcp_entry(exe, port);
+    }
+    write_json_atomic_0600(&path, &root)?;
+    Ok(HomeRegistration::Updated)
+}
+
+const CODEX_MCP_PATH: [&str; 2] = ["mcp_servers", SERVER_NAME];
+const CODEX_ENV_PATH: [&str; 3] = ["mcp_servers", SERVER_NAME, "env"];
+const CODEX_TOML_ERROR: &str = "Không nhận diện được cấu hình MCP trong config.toml";
+
+#[derive(Clone, Copy)]
+struct TomlInsertion {
+    offset: usize,
+    depth: usize,
+    // Trong bảng inline, cờ cho biết đã có mục đứng trước điểm chèn.
+    inline: Option<bool>,
+}
+
+#[derive(Default)]
+struct CodexMcpEdits {
+    insertions: std::collections::BTreeMap<Vec<String>, TomlInsertion>,
+    values: std::collections::BTreeMap<Vec<String>, std::ops::Range<usize>>,
+    has_server: bool,
+}
+
+fn codex_toml_tokens(text: &str) -> Vec<regex::Match<'_>> {
+    static TOKENS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    // Chuỗi và chú thích được đọc nguyên khối để dấu ngoặc hay tên bảng bên trong
+    // chúng không bị nhận nhầm là cấu trúc TOML.
+    TOKENS
+        .get_or_init(|| {
+            regex::Regex::new(
+                r#"(?s)#[^\r\n]*|"{3}(?:\\.|[^"\\]|"{1,2}(?:\\.|[^"\\]))*?"{3,5}|'{3}.*?'{3,5}|"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*'|[a-zA-Z0-9_-]+|[^ \r\t]"#,
+            )
+            .expect("biểu thức tách token TOML hợp lệ")
+        })
+        .find_iter(text)
+        .filter(|token| !token.as_str().starts_with('#'))
+        .collect()
+}
+
+fn toml_string(token: &str) -> Option<String> {
+    let (quote, multiline) = match token.as_bytes() {
+        [b'\'', b'\'', b'\'', ..] if token.len() >= 6 => ("'''", true),
+        [b'"', b'"', b'"', ..] if token.len() >= 6 => ("\"\"\"", true),
+        [b'\'', ..] => ("'", false),
+        [b'"', ..] => ("\"", false),
+        _ => return None,
+    };
+    let inner = token.strip_prefix(quote)?.strip_suffix(quote)?;
+    let inner = if multiline {
+        inner
+            .strip_prefix("\r\n")
+            .or_else(|| inner.strip_prefix('\n'))
+            .unwrap_or(inner)
+            .replace("\r\n", "\n")
+    } else {
+        inner.to_string()
+    };
+    if quote.starts_with('\'') {
+        return Some(inner);
+    }
+    if let Ok(value) = serde_json::from_str(token) {
+        return Some(value);
+    }
+    let mut chars = inner.chars().peekable();
+    let mut decoded = String::new();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            decoded.push(ch);
+            continue;
+        }
+        let escape = chars.next()?;
+        decoded.push(match escape {
+            '"' | '\\' => escape,
+            'b' => '\u{08}',
+            't' => '\t',
+            'n' => '\n',
+            'f' => '\u{0c}',
+            'r' => '\r',
+            'e' => '\u{1b}',
+            'u' | 'U' | 'x' => {
+                let digits = match escape {
+                    'u' => 4,
+                    'U' => 8,
+                    _ => 2,
+                };
+                let mut code = 0;
+                for _ in 0..digits {
+                    code = code * 16 + chars.next()?.to_digit(16)?;
+                }
+                char::from_u32(code)?
+            }
+            ' ' | '\t' | '\n' if multiline => {
+                if escape != '\n' {
+                    while chars.next_if(|c| matches!(c, ' ' | '\t')).is_some() {}
+                    if chars.next()? != '\n' {
+                        return None;
+                    }
+                }
+                while chars.next_if(|c| matches!(c, ' ' | '\t' | '\n')).is_some() {}
+                continue;
+            }
+            _ => return None,
+        });
+    }
+    Some(decoded)
+}
+
+fn toml_key_path(tokens: &[regex::Match<'_>]) -> Result<Vec<String>, &'static str> {
+    if tokens.len() % 2 == 0 {
+        return Err(CODEX_TOML_ERROR);
+    }
+    tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(i, token)| {
+            let token = token.as_str();
+            if i % 2 == 1 {
+                return (token != ".").then_some(Err(CODEX_TOML_ERROR));
+            }
+            Some(if token.starts_with(['"', '\'']) {
+                toml_string(token).ok_or(CODEX_TOML_ERROR)
+            } else if token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                Ok(token.to_string())
+            } else {
+                Err(CODEX_TOML_ERROR)
+            })
+        })
+        .collect()
+}
+
+/// Tìm điểm kết thúc của giá trị, bỏ qua dấu phân cách trong mảng và bảng inline.
+fn toml_value_end(tokens: &[regex::Match<'_>], delimiter: &str) -> Result<usize, &'static str> {
+    let mut closers = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        let token = token.as_str();
+        if token == delimiter && closers.is_empty() {
+            return Ok(i);
+        }
+        match token {
+            "[" => closers.push("]"),
+            "{" => closers.push("}"),
+            "]" | "}" if closers.pop() != Some(token) => return Err(CODEX_TOML_ERROR),
+            "\"" | "'" => return Err(CODEX_TOML_ERROR),
+            _ => {}
+        }
+    }
+    if closers.is_empty() {
+        Ok(tokens.len())
+    } else {
+        Err(CODEX_TOML_ERROR)
+    }
+}
+
+impl CodexMcpEdits {
+    fn read_assignment(
+        &mut self,
+        parent: &[String],
+        insertion: TomlInsertion,
+        tokens: &[regex::Match<'_>],
+    ) -> Result<(), &'static str> {
+        let equals = tokens
+            .iter()
+            .position(|token| token.as_str() == "=")
+            .ok_or(CODEX_TOML_ERROR)?;
+        let mut key = parent.to_vec();
+        key.extend(toml_key_path(&tokens[..equals])?);
+        let value = &tokens[equals + 1..];
+        let (Some(first), Some(last)) = (value.first(), value.last()) else {
+            return Err(CODEX_TOML_ERROR);
+        };
+        self.has_server |= key.get(..2).is_some_and(|path| path == CODEX_MCP_PATH);
+        // Khóa chấm định nghĩa các bảng ngầm. Khi thiếu khóa cùng bảng, dùng
+        // điểm chèn của khóa chấm để tránh khai báo lại bảng bằng tiêu đề.
+        for depth in parent.len() + 1..key.len().min(CODEX_ENV_PATH.len() + 1) {
+            if key[..depth] == CODEX_ENV_PATH[..depth] {
+                self.insertions
+                    .entry(key[..depth].to_vec())
+                    .or_insert(insertion);
+            }
+        }
+        if CODEX_ENV_PATH
+            .get(..key.len())
+            .is_some_and(|path| key == path)
+        {
+            if first.as_str() != "{" || last.as_str() != "}" {
+                return Err(CODEX_TOML_ERROR);
+            }
+            let inline = TomlInsertion {
+                offset: last.start(),
+                depth: key.len(),
+                inline: Some(value.len() > 2),
+            };
+            self.insertions.insert(key.clone(), inline);
+            let mut remaining = &value[1..value.len() - 1];
+            while !remaining.is_empty() {
+                remaining = &remaining[remaining
+                    .iter()
+                    .take_while(|token| token.as_str() == "\n")
+                    .count()..];
+                if remaining.is_empty() {
+                    break;
+                }
+                let end = toml_value_end(remaining, ",")?;
+                self.read_assignment(&key, inline, &remaining[..end])?;
+                remaining = remaining.get(end + 1..).unwrap_or_default();
+            }
+        } else if key == ["mcp_servers", SERVER_NAME, "command"]
+            || key == ["mcp_servers", SERVER_NAME, "args"]
+            || key == ["mcp_servers", SERVER_NAME, "env", "PORT"]
+        {
+            if self.values.insert(key, first.start()..last.end()).is_some() {
+                return Err(CODEX_TOML_ERROR);
+            }
+        }
+        Ok(())
+    }
+
+    fn read(text: &str) -> Result<Self, &'static str> {
+        let mut edits = Self::default();
+        let tokens = codex_toml_tokens(text);
+        let mut remaining = tokens.as_slice();
+        let mut table = Vec::new();
+        let mut insertion = TomlInsertion {
+            offset: 0,
+            depth: 0,
+            inline: None,
+        };
+
+        while !remaining.is_empty() {
+            let header = remaining[0].as_str() == "[";
+            let end = toml_value_end(remaining, "\n")?;
+            if header {
+                let line = &remaining[..end];
+                let array_table = line.get(1).is_some_and(|token| token.as_str() == "[");
+                let brackets = if array_table { 2 } else { 1 };
+                let key = line
+                    .get(brackets..line.len().saturating_sub(brackets))
+                    .filter(|_| line.last().is_some_and(|token| token.as_str() == "]"))
+                    .ok_or(CODEX_TOML_ERROR)?;
+                table = toml_key_path(key)?;
+                edits.has_server |= table.get(..2).is_some_and(|path| path == CODEX_MCP_PATH);
+                if table.len() <= CODEX_ENV_PATH.len() && table == CODEX_ENV_PATH[..table.len()] {
+                    if array_table {
+                        return Err(CODEX_TOML_ERROR);
+                    }
+                    insertion = TomlInsertion {
+                        offset: remaining.get(end).map_or(text.len(), |token| token.end()),
+                        depth: table.len(),
+                        inline: None,
+                    };
+                    edits.insertions.insert(table.clone(), insertion);
+                }
+            } else if end != 0 {
+                edits.read_assignment(&table, insertion, &remaining[..end])?;
+            }
+            remaining = remaining.get(end + 1..).unwrap_or_default();
+        }
+        Ok(edits)
+    }
+}
+
+fn toml_mcp_value_matches(value: &str, expected: &str, array: bool) -> bool {
+    if !array {
+        return toml_string(value).as_deref() == Some(expected);
+    }
+    let tokens = codex_toml_tokens(value);
+    let tokens: Vec<_> = tokens
+        .iter()
+        .map(|token| token.as_str())
+        .filter(|token| *token != "\n")
+        .collect();
+    match tokens.as_slice() {
+        ["[", arg, "]"] | ["[", arg, ",", "]"] => toml_string(arg).as_deref() == Some(expected),
+        _ => false,
+    }
+}
+
+fn update_codex_mcp(
+    text: &str,
+    exe: &str,
+    port: u16,
+) -> Result<(String, HomeRegistration), &'static str> {
+    let edits = CodexMcpEdits::read(text)?;
+    let port = port.to_string();
+    let mut changes = Vec::new();
+    let mut inserted = std::collections::BTreeMap::<usize, String>::new();
+    let mut new_tables = std::collections::BTreeMap::<&[&str], String>::new();
+    for (table, name, expected, array) in [
+        (&CODEX_MCP_PATH[..], "command", exe, false),
+        (&CODEX_MCP_PATH[..], "args", "mcp", true),
+        (&CODEX_ENV_PATH[..], "PORT", port.as_str(), false),
+    ] {
+        let mut key: Vec<String> = table.iter().map(|part| (*part).to_string()).collect();
+        key.push(name.to_string());
+        let mut value = serde_json::Value::String(expected.to_string())
+            .to_string()
+            .replace('\u{7f}', "\\u007F");
+        if array {
+            value = format!("[{value}]");
+        }
+        let parent = &key[..key.len() - 1];
+        if let Some(range) = edits.values.get(&key) {
+            if !toml_mcp_value_matches(&text[range.clone()], expected, array) {
+                changes.push((range.clone(), value));
+            }
+        } else if let Some(insertion) = edits.insertions.get(parent).or_else(|| {
+            (1..parent.len())
+                .rev()
+                .filter_map(|depth| edits.insertions.get(&parent[..depth]))
+                .find(|scope| scope.inline.is_some())
+        }) {
+            let assignment = format!("{} = {value}", key[insertion.depth..].join("."));
+            let addition = inserted.entry(insertion.offset).or_default();
+            if let Some(nonempty) = insertion.inline {
+                if nonempty || !addition.is_empty() {
+                    addition.push_str(", ");
+                }
+                addition.push_str(&assignment);
+            } else {
+                if insertion.offset == text.len() && !text.ends_with('\n') && addition.is_empty() {
+                    addition.push('\n');
+                }
+                addition.push_str(&assignment);
+                addition.push('\n');
+            }
+        } else {
+            new_tables
+                .entry(table)
+                .or_default()
+                .push_str(&format!("{name} = {value}\n"));
+        }
+    }
+    if !new_tables.is_empty() {
+        let addition = inserted.entry(text.len()).or_default();
+        for (table, entries) in new_tables {
+            if (!text.is_empty() || !addition.is_empty()) && !addition.ends_with("\n\n") {
+                if addition.is_empty() && !text.ends_with('\n') {
+                    addition.push('\n');
+                }
+                addition.push('\n');
+            }
+            addition.push_str(&format!("[{}]\n{entries}", table.join(".")));
+        }
+    }
+    changes.extend(inserted.into_iter().map(|(at, value)| (at..at, value)));
+    if changes.is_empty() {
+        return Ok((String::new(), HomeRegistration::AlreadyPresent));
+    }
+    changes.sort_by_key(|(range, _)| (range.start, range.end));
+    let mut output = text.to_string();
+    for (range, value) in changes.into_iter().rev() {
+        output.replace_range(range, &value);
+    }
+    let result = if edits.has_server {
+        HomeRegistration::Updated
+    } else {
+        HomeRegistration::Added
+    };
+    Ok((output, result))
+}
+
+/// Cập nhật mục muop-agent trong config.toml của profile, giữ nguyên các thiết lập khác.
+fn ensure_codex_entry(
+    path: &std::path::Path,
+    exe: &str,
+    port: u16,
+) -> Result<HomeRegistration, String> {
+    let codex_dir = path.parent().expect("config.toml có thư mục cha");
+    match std::fs::symlink_metadata(codex_dir) {
+        Ok(meta) if !meta.is_dir() => {
+            return Err(format!("{} không phải thư mục thật", codex_dir.display()));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder
+                .create(codex_dir)
+                .map_err(|e| format!("Không tạo được {}: {e}", codex_dir.display()))?;
+        }
+        Err(e) => return Err(format!("Không đọc được {}: {e}", codex_dir.display())),
+        _ => {}
+    }
+    let current = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => std::fs::read_to_string(path)
+            .map_err(|e| format!("Không đọc được {}: {e}", path.display()))?,
+        Ok(_) => return Err(format!("{} không phải file thường", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("Không đọc được {}: {e}", path.display())),
+    };
+    let (updated, result) = update_codex_mcp(&current, exe, port)?;
+    if result != HomeRegistration::AlreadyPresent {
+        write_config_atomic_0600(path, &updated)?;
+    }
+    Ok(result)
+}
+
 /// Ghi JSON qua file tạm rồi đổi tên, tạo thư mục cha nếu thiếu.
 fn write_json_atomic(path: &std::path::Path, value: &Value) -> Result<(), String> {
     if let Some(parent) = path.parent() {
@@ -1406,6 +1933,142 @@ fn write_json_atomic(path: &std::path::Path, value: &Value) -> Result<(), String
     std::fs::write(&tmp, format!("{text}\n"))
         .map_err(|e| format!("Không ghi được file tạm: {e}"))?;
     std::fs::rename(&tmp, path).map_err(|e| format!("Không đổi được tên file cấu hình: {e}"))
+}
+
+/// Ghi JSON qua file tạm với quyền `0600` (trên Unix) rồi đổi tên nguyên tử.
+pub(crate) fn write_json_atomic_0600(path: &std::path::Path, value: &Value) -> Result<(), String> {
+    let text =
+        serde_json::to_string_pretty(value).map_err(|e| format!("Không chuyển được JSON: {e}"))?;
+    write_config_atomic_0600(path, &format!("{text}\n"))
+}
+
+fn write_config_atomic_0600(path: &std::path::Path, text: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Không tạo được thư mục: {e}"))?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4().simple()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("Không mở được file tạm: {e}"))?;
+    let result = (|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("Không đặt được quyền 0600 cho file tạm: {e}"))?;
+        }
+        file.write_all(text.as_bytes())
+            .map_err(|e| format!("Không ghi được file tạm: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("Không đồng bộ được file tạm: {e}"))?;
+        drop(file);
+        std::fs::rename(&tmp, path).map_err(|e| format!("Không đổi được tên file cấu hình: {e}"))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+#[cfg(test)]
+mod claude_home_tests {
+    use super::*;
+
+    fn temp_home(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "muop-mcp-claude-home-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn register_claude_creates_entry_with_port_0600_and_is_idempotent() {
+        let home = temp_home("create");
+        let r = register_claude_in_home(&home, "/opt/muop/muop-agent-server", 9911).unwrap();
+        assert_eq!(r, HomeRegistration::Added);
+        let path = claude_config_in_home(&home);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        let entry = &v["mcpServers"][SERVER_NAME];
+        assert_eq!(entry["type"], "stdio");
+        assert_eq!(entry["command"], "/opt/muop/muop-agent-server");
+        assert_eq!(entry["args"], json!(["mcp"]));
+        assert_eq!(entry["env"]["PORT"], "9911");
+
+        // Lần hai với exe/cổng khác: giữ nguyên chỉnh sửa / mục đã có
+        let r2 = register_claude_in_home(&home, "/other/exe", 1).unwrap();
+        assert_eq!(r2, HomeRegistration::AlreadyPresent);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn ensure_claude_entry_updates_when_binary_or_port_changes_and_preserves_others() {
+        let home = temp_home("update");
+        let path = claude_config_in_home(&home);
+        std::fs::write(
+            &path,
+            r#"{
+                "hasCompletedOnboarding": true,
+                "theme": "dark",
+                "mcpServers": {
+                    "other": {"type": "stdio", "command": "/bin/other", "args": ["x"]},
+                    "muop-agent": {"type": "stdio", "command": "/old/exe", "args": ["mcp"], "env": {"PORT": "8787", "EXTRA": "keep"}}
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let r = ensure_claude_entry_in_home(&home, "/new/exe", 9911).unwrap();
+        assert_eq!(r, HomeRegistration::Updated);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["hasCompletedOnboarding"], true);
+        assert_eq!(v["theme"], "dark");
+        assert_eq!(v["mcpServers"]["other"]["command"], "/bin/other");
+        assert_eq!(v["mcpServers"][SERVER_NAME]["command"], "/new/exe");
+        assert_eq!(v["mcpServers"][SERVER_NAME]["args"], json!(["mcp"]));
+        assert_eq!(v["mcpServers"][SERVER_NAME]["env"]["PORT"], "9911");
+        assert_eq!(v["mcpServers"][SERVER_NAME]["env"]["EXTRA"], "keep");
+
+        // Gọi lại đúng exe + cổng: không ghi lại file
+        let r2 = ensure_claude_entry_in_home(&home, "/new/exe", 9911).unwrap();
+        assert_eq!(r2, HomeRegistration::AlreadyPresent);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn claude_home_refuses_to_overwrite_broken_json() {
+        let home = temp_home("broken");
+        let path = claude_config_in_home(&home);
+        std::fs::write(&path, "{ not json").unwrap();
+        assert!(register_claude_in_home(&home, "/exe", 8787).is_err());
+        assert!(ensure_claude_entry_in_home(&home, "/exe", 8787).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }
 
 #[cfg(test)]

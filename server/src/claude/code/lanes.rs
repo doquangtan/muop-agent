@@ -105,11 +105,26 @@ const MAX_LANES: usize = 200;
 /// `agentId` nên được ghép theo prompt giao việc.
 /// `turn_start`: chỉ số lần gọi đầu tiên của lượt hiện tại; các lần gọi trước đó là lịch sử
 /// (lane không hiện "đang chạy" trừ khi là lần gọi của lượt này).
+#[allow(dead_code)]
 pub(super) fn build_subagent_lanes(
     session_path: &Path,
     spawns: &[SpawnedAgent],
     project_name: &str,
     turn_start: usize,
+) -> Vec<SubagentLane> {
+    build_subagent_lanes_in_root(None, session_path, spawns, project_name, turn_start, None)
+}
+
+/// Dựng cây sub-agent của một session tại đúng gốc `root` / tài khoản `account_id`.
+/// Transcript con đọc từ `<session_path>/subagents/agent-<id>.jsonl` và chỉ mục SQLite
+/// của từng sub-agent được khóa tách theo đúng gốc/tài khoản.
+pub(super) fn build_subagent_lanes_in_root(
+    root: Option<&Path>,
+    session_path: &Path,
+    spawns: &[SpawnedAgent],
+    project_name: &str,
+    turn_start: usize,
+    account_id: Option<&str>,
 ) -> Vec<SubagentLane> {
     if spawns.is_empty() {
         return Vec::new();
@@ -128,6 +143,8 @@ pub(super) fn build_subagent_lanes(
         .map(|s| s.tool_use_id.clone())
         .collect();
     let mut builder = LaneBuilder {
+        root,
+        account_id,
         dir,
         files,
         used: HashSet::new(),
@@ -140,6 +157,8 @@ pub(super) fn build_subagent_lanes(
 }
 
 struct LaneBuilder<'a> {
+    root: Option<&'a Path>,
+    account_id: Option<&'a str>,
     dir: PathBuf,
     files: Vec<PathBuf>,
     used: HashSet<PathBuf>,
@@ -169,7 +188,8 @@ impl LaneBuilder<'_> {
                 spawn.step_index,
                 self.current_ids.contains(&spawn.tool_use_id),
             ));
-            let child = transcript.and_then(|p| parse_session_parts(&p, true));
+            let child = transcript
+                .and_then(|p| parse_session_parts_in_root(self.root, &p, true, self.account_id));
             let (child_session, child_spawns) = match child {
                 Some((session, spawns)) => (Some(session), spawns),
                 None => (None, Vec::new()),
@@ -347,12 +367,43 @@ fn build_lane(
 }
 
 /// Chi tiết đầy đủ cho một sub-agent Claude Code native (prompt gốc không bị cắt 500 ký tự, đầy đủ diff & token).
+/// Tự dò gốc theo tài khoản liên kết (Main trước nếu chưa liên kết, rồi sandbox).
 pub fn claude_subagent_detail(
     parent_id: &str,
     lane_id: &str,
 ) -> Option<crate::models::SubagentDetailDto> {
-    let session_path = find_session_file(parent_id)?;
-    let (parent_session, spawns) = parse_session_parts(&session_path, false)?;
+    let (root, _) = resolve_root_of(parent_id)?;
+    claude_subagent_detail_in_root(&root.root, root.account_id.as_deref(), parent_id, lane_id)
+}
+
+/// Chi tiết đầy đủ cho một sub-agent Claude Code native theo tài khoản (`None` = Main, `Some(id)` = sandbox).
+#[allow(dead_code)]
+pub fn claude_subagent_detail_for(
+    account: Option<&str>,
+    parent_id: &str,
+    lane_id: &str,
+) -> Option<crate::models::SubagentDetailDto> {
+    let root = projects_dir_for(account)?;
+    claude_subagent_detail_in_root(&root, account, parent_id, lane_id)
+}
+
+/// Chi tiết đầy đủ cho một sub-agent Claude Code native tại đúng gốc `projects_root`.
+pub fn claude_subagent_detail_in_root(
+    projects_root: &Path,
+    account_id: Option<&str>,
+    parent_id: &str,
+    lane_id: &str,
+) -> Option<crate::models::SubagentDetailDto> {
+    let session_path = find_session_file_in_root(projects_root, parent_id)?;
+    let effective = cli::normalize_account_id(account_id)
+        .map(str::to_string)
+        .or_else(|| infer_account_id(projects_root));
+    let (parent_session, spawns) = parse_session_parts_in_root(
+        Some(projects_root),
+        &session_path,
+        false,
+        effective.as_deref(),
+    )?;
     let dir = subagent_dir(&session_path);
     let files: Vec<PathBuf> = fs::read_dir(&dir)
         .map(|rd| {
@@ -364,6 +415,8 @@ pub fn claude_subagent_detail(
         .unwrap_or_default();
     let mut used = HashSet::new();
     find_claude_detail_level(
+        Some(projects_root),
+        effective.as_deref(),
         &dir,
         &files,
         &mut used,
@@ -377,6 +430,8 @@ pub fn claude_subagent_detail(
 
 #[allow(clippy::too_many_arguments)]
 fn find_claude_detail_level(
+    root: Option<&Path>,
+    account_id: Option<&str>,
     dir: &Path,
     files: &[PathBuf],
     used: &mut HashSet<PathBuf>,
@@ -413,7 +468,8 @@ fn find_claude_detail_level(
         }
     }
     for (spawn, transcript) in spawns.iter().zip(transcripts) {
-        let child = transcript.and_then(|p| parse_session_parts(&p, true));
+        let child =
+            transcript.and_then(|p| parse_session_parts_in_root(root, &p, true, account_id));
         let (child_session, child_spawns) = match child {
             Some((session, spawns)) => (Some(session), spawns),
             None => (None, Vec::new()),
@@ -499,6 +555,8 @@ fn find_claude_detail_level(
         }
         if (depth as usize) < MAX_LANE_DEPTH && !child_spawns.is_empty() {
             if let Some(found) = find_claude_detail_level(
+                root,
+                account_id,
                 dir,
                 files,
                 used,

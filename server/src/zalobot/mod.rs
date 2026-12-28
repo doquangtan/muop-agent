@@ -17,7 +17,7 @@ pub mod html;
 pub mod reply;
 pub mod webhook;
 
-use crate::chat::{AGY_PREFIX, CLAUDE_PREFIX};
+use crate::chat::{AGY_PREFIX, CLAUDE_PREFIX, CODEX_PREFIX};
 use crate::infra::store;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -258,16 +258,20 @@ pub fn validate_secret(secret: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Model của conversation nhóm: rỗng = mặc định; chỉ nhận id có tiền tố provider
+/// Model của conversation nhóm: rỗng = mặc định; chỉ nhận id có tiền tố provider.
+/// Giữ nguyên hậu tố tài khoản sandbox (`claude-cli:<m>@<id>`, `codex:<m>@<id>`): chat::start tách và chọn tài khoản.
 pub fn resolve_model(raw: &str) -> Result<String, String> {
     let model = raw.trim();
     if model.is_empty() {
         return Ok(DEFAULT_MODEL.to_string());
     }
-    if model.starts_with(CLAUDE_PREFIX) || model.starts_with(AGY_PREFIX) {
+    if model.starts_with(CLAUDE_PREFIX)
+        || model.starts_with(AGY_PREFIX)
+        || model.starts_with(CODEX_PREFIX)
+    {
         Ok(model.to_string())
     } else {
-        Err("Model phải có dạng claude-cli:<id> hoặc agy:<id>".to_string())
+        Err("Model phải có dạng claude-cli:<id>, codex:<id> hoặc agy:<id>".to_string())
     }
 }
 
@@ -397,6 +401,20 @@ pub fn state(ok: bool, error: impl Into<String>) -> ZaloBotState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_model_accepts_codex_and_keeps_sandbox_account() {
+        assert_eq!(
+            resolve_model("codex:gpt-6-sol-high@sb-1").as_deref(),
+            Ok("codex:gpt-6-sol-high@sb-1")
+        );
+        assert_eq!(
+            resolve_model("claude-cli:claude-opus@sb-1").as_deref(),
+            Ok("claude-cli:claude-opus@sb-1")
+        );
+        assert_eq!(resolve_model("").as_deref(), Ok(DEFAULT_MODEL));
+        assert!(resolve_model("ollama:llama").is_err());
+    }
 
     #[test]
     fn turn_meta_is_found_through_handoff_prefix() {

@@ -69,6 +69,30 @@ pub(crate) fn drop_pending_work(state: &AppState, cid: &str) {
     }
 }
 
+/// Lưu metadata lúc ẩn: ưu tiên đọc đúng gốc tài khoản sandbox (nếu có liên kết).
+/// Khi file transcript không còn trên đĩa nhưng vẫn còn liên kết tài khoản, giữ `source` để thùng rác và purge nhận đúng provider.
+fn hidden_info_for_conversation(
+    cid: &str,
+    streams: &HashMap<String, ChatTurnStreamState>,
+) -> HiddenConversationInfo {
+    if let Some(found) = scanner::get_single_session_with_account(cid, streams) {
+        return HiddenConversationInfo {
+            title: found.session.title,
+            project_name: found.session.project_name,
+            project_path: found.session.project_path,
+            source: found.session.source,
+        };
+    }
+    let source = store::get_conversation_cli_account(cid)
+        .map(|r| r.provider)
+        .or_else(|| store::get_conversation_agy_account(cid).map(|_| "agy".to_string()))
+        .unwrap_or_default();
+    HiddenConversationInfo {
+        source,
+        ..Default::default()
+    }
+}
+
 /// `POST /api/conversation/delete` `{conversationId}`
 pub async fn handle_conversation_delete(
     State(state): State<AppState>,
@@ -99,15 +123,8 @@ pub async fn handle_conversation_delete(
             crate::delegation::on_parent_deleted(&st, m, false);
         }
         for m in &members {
-            // Lưu metadata lúc ẩn để thùng rác hiển thị được sau này
-            let info = scanner::get_single_session_with_streams(m, &streams)
-                .map(|s| HiddenConversationInfo {
-                    title: s.title,
-                    project_name: s.project_name,
-                    project_path: s.project_path,
-                    source: s.source,
-                })
-                .unwrap_or_default();
+            // Lưu metadata lúc ẩn để thùng rác hiển thị được sau này (không gỡ liên kết tài khoản khi xóa mềm)
+            let info = hidden_info_for_conversation(m, &streams);
             if !store::hide_conversation(m, &info) {
                 return Err((
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -298,12 +315,12 @@ pub async fn handle_conversation_clean(
                         source: s.source.clone(),
                     }
                 } else {
-                    scanner::get_single_session_with_streams(m, &streams)
-                        .map(|ms| HiddenConversationInfo {
-                            title: ms.title,
-                            project_name: ms.project_name,
-                            project_path: ms.project_path,
-                            source: ms.source,
+                    scanner::get_single_session_with_account(m, &streams)
+                        .map(|found| HiddenConversationInfo {
+                            title: found.session.title,
+                            project_name: found.session.project_name,
+                            project_path: found.session.project_path,
+                            source: found.session.source,
                         })
                         .unwrap_or_else(|| HiddenConversationInfo {
                             title: s.title.clone(),

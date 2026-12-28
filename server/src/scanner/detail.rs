@@ -28,34 +28,148 @@ pub fn get_single_session_with_streams(
     session_id: &str,
     active_streams: &HashMap<String, ChatTurnStreamState>,
 ) -> Option<ConversationSession> {
-    let session = get_single_session_inner(session_id, active_streams)?;
-    Some(enrich_single_session(session, session_id, active_streams))
+    Some(get_single_session_with_account(session_id, active_streams)?.session)
 }
 
-/// Đọc đầy đủ session kèm `agyAccountId` (`""` = Main hoặc không phải agy).
-#[allow(dead_code)] // API cho tác vụ tích hợp DTO `agyAccountId` ở `models.rs` / `api/sessions.rs`
+/// Đọc session cùng tài khoản đã cung cấp dữ liệu, kể cả khi chưa có liên kết trong DB.
 pub fn get_single_session_with_account(
     session_id: &str,
     active_streams: &HashMap<String, ChatTurnStreamState>,
 ) -> Option<ScannedSessionWithAccount> {
-    if let Some(session) = crate::claude::code::get_session(session_id, active_streams) {
-        return Some(ScannedSessionWithAccount {
-            session: enrich_single_session(session, session_id, active_streams),
-            agy_account_id: String::new(),
-        });
+    let mut found = get_single_session_inner(session_id, active_streams)?;
+    found.session = enrich_single_session(found.session, session_id, active_streams);
+    Some(found)
+}
+
+/// Chi tiết và phân trang phải chọn cùng gốc. Nếu đã gắn sandbox thì không
+/// đọc nhầm bản Main trùng id khi file sandbox chưa có hoặc đã bị xóa.
+fn read_cli_session<T>(
+    session_id: &str,
+    mut read: impl FnMut(CliKind, &CliRoot) -> Option<T>,
+) -> Option<T> {
+    if let Some(linked) = crate::infra::store::get_conversation_cli_account(session_id) {
+        let kind = CliKind::from_provider_key(&linked.provider)?;
+        return read(kind, &cli_root_for_account(kind, &linked.account_id)?);
     }
-    if let Some(session) = codex_rollout::get_session(session_id, active_streams) {
-        return Some(ScannedSessionWithAccount {
-            session: enrich_single_session(session, session_id, active_streams),
-            agy_account_id: String::new(),
-        });
+    let kinds = [CliKind::Claude, CliKind::Codex];
+    for kind in kinds {
+        if let Some(value) = read(kind, &CliRoot::main(cli_main_root(kind))) {
+            return Some(value);
+        }
     }
-    let root = resolve_agy_root_for_session(session_id)?;
-    let session = get_single_session_in_root(&root, session_id, active_streams)?;
+    for kind in kinds {
+        for root in cli_roots(kind).into_iter().filter(|r| !r.is_main()) {
+            if let Some(value) = read(kind, &root) {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+fn get_single_cli_session_in_root_with<F>(
+    root: &CliRoot,
+    session_id: &str,
+    active_streams: &HashMap<String, ChatTurnStreamState>,
+    read_root: F,
+) -> Option<ScannedSessionWithAccount>
+where
+    F: FnOnce(&CliRoot, &str) -> Option<ConversationSession>,
+{
+    if !root.root.is_dir() {
+        return None;
+    }
+    let session = read_root(root, session_id)?;
     Some(ScannedSessionWithAccount {
         session: enrich_single_session(session, session_id, active_streams),
-        agy_account_id: root.account_id,
+        agy_account_id: String::new(),
+        cli_account_id: root.account_id_str().to_string(),
     })
+}
+
+fn read_cli_detail(
+    kind: CliKind,
+    root: &CliRoot,
+    id: &str,
+    streams: &HashMap<String, ChatTurnStreamState>,
+) -> Option<ConversationSession> {
+    let main = root.is_main() && root.root == cli_main_root(kind);
+    match kind {
+        CliKind::Claude if main => crate::claude::code::get_session(id, streams),
+        CliKind::Codex if main => codex_rollout::get_session(id, &codex_streams_for(streams, "")),
+        CliKind::Claude => crate::claude::code::get_session_in_root(&root.root, id, streams),
+        CliKind::Codex => codex_rollout::get_session_in_root(
+            &root.root,
+            id,
+            &codex_streams_for(streams, root.account_id_str()),
+        ),
+    }
+}
+
+/// Đọc chi tiết tại đúng gốc, không tự tìm lại theo id.
+pub fn get_single_cli_session_in_root(
+    kind: CliKind,
+    root: &CliRoot,
+    session_id: &str,
+    active_streams: &HashMap<String, ChatTurnStreamState>,
+) -> Option<ScannedSessionWithAccount> {
+    get_single_cli_session_in_root_with(root, session_id, active_streams, |r, sid| {
+        read_cli_detail(kind, r, sid, active_streams)
+    })
+}
+
+/// Đọc session Claude Code / Codex theo `(kind, account_id, session_id)`.
+/// `account_id = ""` là tài khoản chính (Main); `"sb-..."` là tài khoản sandbox.
+#[allow(dead_code)] // API cho tác vụ tích hợp định tuyến theo tài khoản sandbox
+pub fn get_single_cli_session_for_account(
+    kind: CliKind,
+    account_id: &str,
+    session_id: &str,
+    active_streams: &HashMap<String, ChatTurnStreamState>,
+) -> Option<ScannedSessionWithAccount> {
+    let root = cli_root_for_account(kind, account_id)?;
+    get_single_cli_session_in_root(kind, &root, session_id, active_streams)
+}
+
+/// Phân trang bước lịch sử Claude Code / Codex tại đúng gốc `root`.
+pub fn get_cli_steps_page_in_root(
+    kind: CliKind,
+    root: &CliRoot,
+    session_id: &str,
+    before_step: Option<usize>,
+    limit: usize,
+) -> Option<SessionStepsPageResponse> {
+    if !root.root.is_dir() {
+        return None;
+    }
+    let main = root.is_main() && root.root == cli_main_root(kind);
+    let mut page = match kind {
+        CliKind::Claude if main => {
+            crate::claude::code::get_steps_page(session_id, before_step, limit)
+        }
+        CliKind::Codex if main => codex_rollout::get_steps_page(session_id, before_step, limit),
+        CliKind::Claude => {
+            crate::claude::code::get_steps_page_in_root(&root.root, session_id, before_step, limit)
+        }
+        CliKind::Codex => {
+            codex_rollout::get_steps_page_in_root(&root.root, session_id, before_step, limit)
+        }
+    }?;
+    strip_pm_context_in_steps(&mut page.steps);
+    Some(page)
+}
+
+/// Chèn cliAccountId vào chi tiết và metadata đồng bộ. Main bỏ qua trường này.
+pub fn insert_cli_account_id_json(body: &mut Value, cli_account_id: &str) {
+    if cli_account_id.is_empty() {
+        return;
+    }
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert(
+            "cliAccountId".to_string(),
+            Value::String(cli_account_id.to_string()),
+        );
+    }
 }
 
 /// Đọc đầy đủ session agy tại đúng gốc tài khoản (`""` = Main; `"sb-..."` = sandbox).
@@ -76,7 +190,7 @@ pub fn get_single_session_raw_no_redirect(
     session_id: &str,
     active_streams: &HashMap<String, ChatTurnStreamState>,
 ) -> Option<ConversationSession> {
-    let mut session = get_single_session_inner(session_id, active_streams)?;
+    let mut session = get_single_session_inner(session_id, active_streams)?.session;
     strip_pm_context_in_steps(&mut session.steps);
     Some(session)
 }
@@ -274,18 +388,25 @@ Bạn TIẾP QUẢN vai trò điều phối viên.\n\
     }
 }
 
-pub(super) fn get_single_session_inner(
+fn get_single_session_inner(
     session_id: &str,
     active_streams: &HashMap<String, ChatTurnStreamState>,
-) -> Option<ConversationSession> {
-    if let Some(session) = crate::claude::code::get_session(session_id, active_streams) {
-        return Some(session);
-    }
-    if let Some(session) = codex_rollout::get_session(session_id, active_streams) {
-        return Some(session);
+) -> Option<ScannedSessionWithAccount> {
+    if let Some(found) = read_cli_session(session_id, |kind, root| {
+        Some(ScannedSessionWithAccount {
+            session: read_cli_detail(kind, root, session_id, active_streams)?,
+            agy_account_id: String::new(),
+            cli_account_id: root.account_id_str().to_owned(),
+        })
+    }) {
+        return Some(found);
     }
     let root = resolve_agy_root_for_session(session_id)?;
-    get_single_session_in_root(&root, session_id, active_streams)
+    Some(ScannedSessionWithAccount {
+        session: get_single_session_in_root(&root, session_id, active_streams)?,
+        agy_account_id: root.account_id,
+        cli_account_id: String::new(),
+    })
 }
 
 pub(super) fn get_single_session_in_root(
@@ -506,12 +627,9 @@ pub fn get_session_steps_page(
     before_step: Option<usize>,
     limit: usize,
 ) -> Option<SessionStepsPageResponse> {
-    if let Some(mut page) = crate::claude::code::get_steps_page(session_id, before_step, limit) {
-        strip_pm_context_in_steps(&mut page.steps);
-        return Some(page);
-    }
-    if let Some(mut page) = codex_rollout::get_steps_page(session_id, before_step, limit) {
-        strip_pm_context_in_steps(&mut page.steps);
+    if let Some(page) = read_cli_session(session_id, |kind, root| {
+        get_cli_steps_page_in_root(kind, root, session_id, before_step, limit)
+    }) {
         return Some(page);
     }
     let root = resolve_agy_root_for_session(session_id)?;
@@ -862,6 +980,87 @@ mod multi_root_detail_tests {
         });
 
         prune_summary_cache_roots(&[]);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_detail_hook_reads_exact_root_and_injects_cli_account_id_json() {
+        let base = temp_dir("cli-detail");
+        let main_dir = base.join("main");
+        let sb_dir = base.join("sb-x");
+        let missing_dir = base.join("missing");
+        fs::create_dir_all(&main_dir).unwrap();
+        fs::create_dir_all(&sb_dir).unwrap();
+
+        let main = CliRoot::main(main_dir);
+        let sb = CliRoot::sandbox("sb-x", sb_dir);
+        let missing = CliRoot::sandbox("sb-missing", missing_dir);
+
+        let fake = |title: &str| ConversationSession {
+            id: "same-id".to_string(),
+            title: title.to_string(),
+            created_at: "2026-12-28T10:00:00Z".to_string(),
+            updated_at: "2026-12-28T10:00:00Z".to_string(),
+            status: "completed".to_string(),
+            current_phase: "completed".to_string(),
+            steps: Vec::new(),
+            subagent_lanes: Vec::new(),
+            lanes_loaded: false,
+            files_touched: Vec::new(),
+            commands_run: Vec::new(),
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            total_cache_tokens: 0,
+            project_name: "p".to_string(),
+            project_path: "/tmp/p".to_string(),
+            is_simulated: false,
+            pending_plans: Vec::new(),
+            git_sync_status: None,
+            is_interrupted: false,
+            interrupted_reason: None,
+            custom_agents: Vec::new(),
+            available_agents: Vec::new(),
+            has_parallel_flow: false,
+            source: "claude-cli".to_string(),
+            context_tokens: 0,
+            context_model: String::new(),
+            selected_model: String::new(),
+            pinned: false,
+            merged_members: Vec::new(),
+        };
+
+        let got_main =
+            get_single_cli_session_in_root_with(&main, "same-id", &HashMap::new(), |_, _| {
+                Some(fake("Main"))
+            })
+            .unwrap();
+        assert_eq!(got_main.session.title, "Main");
+        assert_eq!(got_main.cli_account_id, "");
+
+        let got_sb =
+            get_single_cli_session_in_root_with(&sb, "same-id", &HashMap::new(), |_, _| {
+                Some(fake("Sandbox"))
+            })
+            .unwrap();
+        assert_eq!(got_sb.session.title, "Sandbox");
+        assert_eq!(got_sb.cli_account_id, "sb-x");
+
+        assert!(get_single_cli_session_in_root_with(
+            &missing,
+            "same-id",
+            &HashMap::new(),
+            |_, _| { panic!("missing root must return None") }
+        )
+        .is_none());
+
+        let mut json_main = serde_json::json!({ "id": "same-id" });
+        insert_cli_account_id_json(&mut json_main, &got_main.cli_account_id);
+        assert!(json_main.get("cliAccountId").is_none());
+
+        let mut json_sb = serde_json::json!({ "id": "same-id" });
+        insert_cli_account_id_json(&mut json_sb, &got_sb.cli_account_id);
+        assert_eq!(json_sb["cliAccountId"], "sb-x");
+
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -183,7 +183,7 @@ class _CoordinatorSwitchSheetState extends State<CoordinatorSwitchSheet> {
     final currentParsed = widget.currentModel.trim().isEmpty
         ? null
         : parseModelId(
-            splitAccountModel(widget.currentModel).base,
+            splitSandboxModel(widget.currentModel).base,
             levels: levels,
           );
     final initialEffort = currentParsed?.effort;
@@ -373,7 +373,7 @@ class _CoordinatorSwitchSheetState extends State<CoordinatorSwitchSheet> {
   String _currentModelLabel() {
     final raw = widget.currentModel.trim();
     if (raw.isEmpty) return 'Chưa xác định';
-    final split = splitAccountModel(raw);
+    final split = splitSandboxModel(raw);
     final display = formatModelDisplay(
       split.base,
       labels: _labels,

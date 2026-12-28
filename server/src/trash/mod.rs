@@ -4,8 +4,10 @@
 //! Mọi đường dẫn đều được kiểm tra trước khi xóa: id và tên phải hợp lệ, không được là liên kết mềm.
 //! Không giới hạn theo thư mục project: người dùng tự chịu trách nhiệm.
 
-use crate::scanner::codex_rollout;
+use crate::scanner::{codex_rollout, CliRoot};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use std::{fs, io};
 
 /// Conversation id hợp lệ: chỉ chữ/số, `-`, `_`; tối đa 128 ký tự. Chặn path traversal khi ghép đường dẫn.
@@ -85,6 +87,268 @@ pub fn purge_agy_root(antigravity: &Path, cid: &str) -> Result<usize, String> {
         remove_path(p)?;
     }
     Ok(paths.len())
+}
+
+/// Khóa chỉ mục SQLite theo gốc tài khoản: Main giữ nguyên `cid`, sandbox dùng `<account_id>::<cid>`
+/// (đồng nhất với `CliRoot::index_key` và `AgyRoot::index_key`).
+pub fn cli_index_key(account_id: Option<&str>, cid: &str) -> String {
+    match account_id.map(str::trim).filter(|a| !a.is_empty()) {
+        Some(acc) => format!("{acc}::{cid}"),
+        None => cid.to_string(),
+    }
+}
+
+/// Tên tệp/thư mục trong `todos/` hoặc `tool-results/` có thuộc đúng conversation `cid` không.
+/// Chặn khớp tiền tố nhầm (ví dụ `cid-1` không khớp `cid-10.json` hay `cid-1-extra.json`).
+fn is_claude_aux_entry_for(name: &OsStr, cid: &str) -> bool {
+    let Some(s) = name.to_str() else {
+        return false;
+    };
+    if s == cid {
+        return true;
+    }
+    let Some(rest) = s.strip_prefix(cid) else {
+        return false;
+    };
+    rest == ".json" || rest == ".jsonl" || rest.starts_with("-agent-")
+}
+
+fn collect_claude_aux_dir(dir: &Path, cid: &str, paths: &mut Vec<PathBuf>) -> Result<(), String> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("Không đọc được {}: {e}", dir.display())),
+    };
+    if meta.file_type().is_symlink() {
+        // Chỉ báo lỗi nếu bên trong liên kết mềm thực sự có mục trùng `cid`.
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if is_claude_aux_entry_for(&entry.file_name(), cid) {
+                    return Err(format!(
+                        "{} là liên kết mềm, không xóa để tránh xóa nhầm nơi khác",
+                        dir.display()
+                    ));
+                }
+            }
+        }
+        return Ok(());
+    }
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("Không đọc được {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Không đọc được {}: {e}", dir.display()))?;
+        if is_claude_aux_entry_for(&entry.file_name(), cid) {
+            let path = entry.path();
+            let entry_meta = fs::symlink_metadata(&path)
+                .map_err(|e| format!("Không đọc được {}: {e}", path.display()))?;
+            if entry_meta.file_type().is_symlink() {
+                return Err(format!(
+                    "{} là liên kết mềm, không xóa để tránh xóa nhầm nơi khác",
+                    path.display()
+                ));
+            }
+            paths.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Tìm mọi đường dẫn Claude của `cid` trong MỘT gốc `<home>/.claude/projects`:
+/// - `projects/<slug>/<cid>.jsonl`
+/// - `projects/<slug>/<cid>/` (gồm `subagents/`, `tool-results/` bên trong session)
+/// - `<home>/.claude/todos/` và `<home>/.claude/tool-results/` khớp `cid` (nếu nằm cạnh `projects/`)
+///
+/// Từ chối đi theo liên kết mềm nếu phát hiện mục trùng `cid` qua symlink.
+pub fn claude_root_paths(claude_projects: &Path, cid: &str) -> Result<Vec<PathBuf>, String> {
+    let mut paths = Vec::new();
+    match fs::symlink_metadata(claude_projects) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "{} là liên kết mềm, không xóa để tránh xóa nhầm nơi khác",
+                    claude_projects.display()
+                ));
+            }
+            if meta.is_dir() {
+                let entries = fs::read_dir(claude_projects)
+                    .map_err(|e| format!("Không đọc được {}: {e}", claude_projects.display()))?;
+                for entry in entries {
+                    let entry = entry.map_err(|e| {
+                        format!("Không đọc được {}: {e}", claude_projects.display())
+                    })?;
+                    let dir = entry.path();
+                    let dir_meta = fs::symlink_metadata(&dir)
+                        .map_err(|e| format!("Không đọc được {}: {e}", dir.display()))?;
+                    let candidates = [dir.join(format!("{cid}.jsonl")), dir.join(cid)];
+                    if dir_meta.file_type().is_symlink() {
+                        if candidates.iter().any(|p| fs::symlink_metadata(p).is_ok()) {
+                            return Err(format!(
+                                "{} là liên kết mềm, không xóa để tránh xóa nhầm nơi khác",
+                                dir.display()
+                            ));
+                        }
+                        continue;
+                    }
+                    if !dir_meta.is_dir() {
+                        continue;
+                    }
+                    for candidate in candidates {
+                        if let Ok(m) = fs::symlink_metadata(&candidate) {
+                            if m.file_type().is_symlink() {
+                                return Err(format!(
+                                    "{} là liên kết mềm, không xóa để tránh xóa nhầm nơi khác",
+                                    candidate.display()
+                                ));
+                            }
+                            paths.push(candidate);
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!("Không đọc được {}: {e}", claude_projects.display()));
+        }
+    }
+
+    if claude_projects.file_name() == Some(OsStr::new("projects")) {
+        if let Some(claude_dir) = claude_projects.parent() {
+            collect_claude_aux_dir(&claude_dir.join("todos"), cid, &mut paths)?;
+            collect_claude_aux_dir(&claude_dir.join("tool-results"), cid, &mut paths)?;
+        }
+    }
+    Ok(paths)
+}
+
+/// Xóa dữ liệu Claude của một conversation trong MỘT gốc `<home>/.claude/projects` (Main hoặc sandbox).
+/// Kiểm tra hết đường dẫn và symlink trước khi xóa để không xóa dở khi gặp symlink.
+pub fn purge_claude_root(claude_projects: &Path, cid: &str) -> Result<usize, String> {
+    if !is_safe_conversation_id(cid) {
+        return Err("Conversation id không hợp lệ".to_string());
+    }
+    let paths = claude_root_paths(claude_projects, cid)?;
+    for p in &paths {
+        remove_path(p)?;
+    }
+    Ok(paths.len())
+}
+
+/// Xóa rollout Codex của một conversation trong MỘT gốc `CODEX_HOME` (Main hoặc sandbox):
+/// gồm cả `sessions/` và `archived_sessions/`.
+pub fn purge_codex_root(codex_home: &Path, cid: &str) -> Result<usize, String> {
+    if !is_safe_conversation_id(cid) {
+        return Err("Conversation id không hợp lệ".to_string());
+    }
+    let paths = codex_rollout_paths(cid, codex_home)?;
+    for p in &paths {
+        remove_path(p)?;
+    }
+    Ok(paths.len())
+}
+
+fn purge_cli_roots_for_account(
+    roots: &[CliRoot],
+    account_id: Option<&str>,
+    cid: &str,
+    purge_one: fn(&Path, &str) -> Result<usize, String>,
+) -> Result<usize, String> {
+    if !is_safe_conversation_id(cid) {
+        return Err("Conversation id không hợp lệ".to_string());
+    }
+    let target = account_id.map(str::trim).filter(|a| !a.is_empty());
+    let mut removed = 0usize;
+    for root in roots {
+        if root.account_id.as_deref() != target {
+            continue;
+        }
+        removed += purge_one(&root.root, cid)?;
+    }
+    Ok(removed)
+}
+
+/// Xóa dữ liệu Claude chỉ ở các gốc thuộc đúng `account_id` (`None` = Main, `Some(id)` = sandbox).
+pub fn purge_claude_roots_for_account(
+    roots: &[CliRoot],
+    account_id: Option<&str>,
+    cid: &str,
+) -> Result<usize, String> {
+    purge_cli_roots_for_account(roots, account_id, cid, purge_claude_root)
+}
+
+/// Xóa dữ liệu Codex chỉ ở các gốc thuộc đúng `account_id` (`None` = Main, `Some(id)` = sandbox).
+pub fn purge_codex_roots_for_account(
+    roots: &[CliRoot],
+    account_id: Option<&str>,
+    cid: &str,
+) -> Result<usize, String> {
+    purge_cli_roots_for_account(roots, account_id, cid, purge_codex_root)
+}
+
+fn table_exists(conn: &rusqlite::Connection, name: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        rusqlite::params![name],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|v| v != 0)
+    .map_err(|e| format!("Không kiểm tra được bảng {name}: {e}"))
+}
+
+/// Xóa chỉ mục SQLite cho đúng một khóa `(kind, index_key)` trong file DB chỉ định.
+/// Không ảnh hưởng khóa của tài khoản khác (ví dụ xóa `sb-a::cid` giữ nguyên `cid` của Main và `sb-b::cid`).
+pub fn remove_transcript_index_in(
+    db_path: &Path,
+    kind: &str,
+    index_key: &str,
+) -> Result<usize, String> {
+    let lines_table = match kind {
+        "agy" => "agy_transcript_lines",
+        "claude" => "claude_transcript_lines",
+        "codex" => "codex_transcript_lines",
+        _ => return Err(format!("Loại chỉ mục không hợp lệ: {kind}")),
+    };
+    if index_key.trim().is_empty() || !db_path.exists() {
+        return Ok(0);
+    }
+    let mut conn = rusqlite::Connection::open(db_path)
+        .map_err(|e| format!("Không mở được chỉ mục {}: {e}", db_path.display()))?;
+    conn.busy_timeout(Duration::from_secs(5))
+        .map_err(|e| format!("Không đặt được busy_timeout: {e}"))?;
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Không mở được transaction chỉ mục: {e}"))?;
+    let mut removed = 0usize;
+    if table_exists(&tx, "transcript_meta")? {
+        removed += tx
+            .execute(
+                "DELETE FROM transcript_meta WHERE kind = ?1 AND conversation_id = ?2",
+                rusqlite::params![kind, index_key],
+            )
+            .map_err(|e| format!("Không xóa được transcript_meta: {e}"))?;
+    }
+    if table_exists(&tx, "transcript_state")? {
+        removed += tx
+            .execute(
+                "DELETE FROM transcript_state WHERE kind = ?1 AND conversation_id = ?2",
+                rusqlite::params![kind, index_key],
+            )
+            .map_err(|e| format!("Không xóa được transcript_state: {e}"))?;
+    }
+    if table_exists(&tx, lines_table)? {
+        removed += tx
+            .execute(
+                &format!("DELETE FROM {lines_table} WHERE conversation_id = ?1"),
+                rusqlite::params![index_key],
+            )
+            .map_err(|e| format!("Không xóa được {lines_table}: {e}"))?;
+    }
+    tx.commit()
+        .map_err(|e| format!("Không commit được xóa chỉ mục: {e}"))?;
+    Ok(removed)
 }
 
 /// Tìm mọi rollout trùng UUID, kể cả bản lưu trữ và bản trùng tên phiên ở ngày khác.
@@ -421,5 +685,288 @@ mod tests {
         fs::write(d.join("sub/x"), b"x").unwrap();
         remove_path(&d).unwrap();
         assert!(!d.exists());
+    }
+
+    #[test]
+    fn purges_claude_sandbox_root_only_and_preserves_main_and_other_sandbox() {
+        let t = TempDir::new("claude-sandbox");
+        let cid = "01900000-0000-7000-8000-0000000000aa";
+        let main_projects = t.path().join("main/.claude/projects");
+        let sb_a_projects = t.path().join("sb-a/.claude/projects");
+        let sb_b_projects = t.path().join("sb-b/.claude/projects");
+
+        let seed = |projects: &Path| {
+            let claude_dir = projects.parent().unwrap();
+            let p1 = projects.join("-work-alpha");
+            let p2 = projects.join("-work-beta");
+            fs::create_dir_all(p1.join(cid).join("subagents")).unwrap();
+            fs::create_dir_all(p1.join(cid).join("tool-results")).unwrap();
+            fs::create_dir_all(&p2).unwrap();
+            fs::write(p1.join(format!("{cid}.jsonl")), b"{}").unwrap();
+            fs::write(p1.join(cid).join("subagents/agent-1.jsonl"), b"{}").unwrap();
+            fs::write(p1.join(cid).join("tool-results/call-1.txt"), b"out").unwrap();
+            fs::write(p2.join(format!("{cid}.jsonl")), b"{}").unwrap();
+            // Conversation khác có tiền tố gần giống không được đụng
+            fs::write(p1.join(format!("{cid}2.jsonl")), b"keep").unwrap();
+            fs::create_dir_all(claude_dir.join("todos")).unwrap();
+            fs::write(claude_dir.join(format!("todos/{cid}.json")), b"[]").unwrap();
+            fs::write(
+                claude_dir.join(format!("todos/{cid}-agent-sub1.json")),
+                b"[]",
+            )
+            .unwrap();
+            fs::write(claude_dir.join(format!("todos/{cid}2.json")), b"keep").unwrap();
+            fs::write(claude_dir.join(format!("todos/{cid}-extra.json")), b"keep").unwrap();
+            fs::create_dir_all(claude_dir.join("tool-results").join(cid)).unwrap();
+            fs::write(claude_dir.join(format!("tool-results/{cid}/res.txt")), b"r").unwrap();
+            fs::create_dir_all(claude_dir.join("tool-results").join(format!("{cid}2"))).unwrap();
+        };
+        seed(&main_projects);
+        seed(&sb_a_projects);
+        seed(&sb_b_projects);
+
+        let roots = vec![
+            CliRoot::main(main_projects.clone()),
+            CliRoot::sandbox("sb-aaaaaaaaaaaa", sb_a_projects.clone()),
+            CliRoot::sandbox("sb-bbbbbbbbbbbb", sb_b_projects.clone()),
+        ];
+
+        // 2 file jsonl + 1 thư mục session (gồm subagents + tool-results) + 2 file todos + 1 thư mục tool-results
+        let removed = purge_claude_roots_for_account(&roots, Some("sb-aaaaaaaaaaaa"), cid).unwrap();
+        assert_eq!(removed, 6);
+
+        // sb-a đã xóa đúng dữ liệu của cid
+        let sb_a_claude = sb_a_projects.parent().unwrap();
+        assert!(!sb_a_projects
+            .join("-work-alpha")
+            .join(format!("{cid}.jsonl"))
+            .exists());
+        assert!(!sb_a_projects.join("-work-alpha").join(cid).exists());
+        assert!(!sb_a_projects
+            .join("-work-beta")
+            .join(format!("{cid}.jsonl"))
+            .exists());
+        assert!(!sb_a_claude.join(format!("todos/{cid}.json")).exists());
+        assert!(!sb_a_claude
+            .join(format!("todos/{cid}-agent-sub1.json"))
+            .exists());
+        assert!(!sb_a_claude.join("tool-results").join(cid).exists());
+
+        // Conversation khác tiền tố giống trong sb-a giữ nguyên
+        assert!(sb_a_projects
+            .join("-work-alpha")
+            .join(format!("{cid}2.jsonl"))
+            .exists());
+        assert!(sb_a_claude.join(format!("todos/{cid}2.json")).exists());
+        assert!(sb_a_claude.join(format!("todos/{cid}-extra.json")).exists());
+        assert!(sb_a_claude
+            .join("tool-results")
+            .join(format!("{cid}2"))
+            .exists());
+
+        // Main và sb-b trùng id còn nguyên vẹn 100%
+        for keep_projects in [&main_projects, &sb_b_projects] {
+            let keep_claude = keep_projects.parent().unwrap();
+            assert!(keep_projects
+                .join("-work-alpha")
+                .join(format!("{cid}.jsonl"))
+                .exists());
+            assert!(keep_projects
+                .join("-work-alpha")
+                .join(cid)
+                .join("subagents/agent-1.jsonl")
+                .exists());
+            assert!(keep_projects
+                .join("-work-alpha")
+                .join(cid)
+                .join("tool-results/call-1.txt")
+                .exists());
+            assert!(keep_claude.join(format!("todos/{cid}.json")).exists());
+            assert!(keep_claude.join("tool-results").join(cid).exists());
+        }
+
+        // Xóa lặp lại an toàn và gốc không tồn tại không lỗi
+        assert_eq!(
+            purge_claude_roots_for_account(&roots, Some("sb-aaaaaaaaaaaa"), cid).unwrap(),
+            0
+        );
+        assert_eq!(
+            purge_claude_root(&t.path().join("missing/projects"), cid).unwrap(),
+            0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_purge_refuses_symlinked_project_or_todos_without_partial_delete() {
+        let t = TempDir::new("claude-symlink");
+        let cid = "cid-sym";
+        let projects = t.path().join("home/.claude/projects");
+        let claude_dir = projects.parent().unwrap();
+        let outside = t.path().join("outside");
+        fs::create_dir_all(projects.join("-real")).unwrap();
+        fs::write(projects.join(format!("-real/{cid}.jsonl")), b"keep").unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join(format!("{cid}.json")), b"precious").unwrap();
+        std::os::unix::fs::symlink(&outside, claude_dir.join("todos")).unwrap();
+
+        assert!(purge_claude_root(&projects, cid).is_err());
+        assert!(outside.join(format!("{cid}.json")).exists());
+        assert!(
+            projects.join(format!("-real/{cid}.jsonl")).exists(),
+            "lỗi symlink không được xóa dở file hợp lệ trước đó"
+        );
+    }
+
+    #[test]
+    fn purges_codex_sandbox_root_only_and_preserves_main_and_other_sandbox() {
+        let t = TempDir::new("codex-sandbox");
+        let cid = "01900000-0000-7000-8000-0000000000bb";
+        let name = format!("rollout-2026-12-28T10-00-00-{cid}.jsonl");
+        let main_home = t.path().join("main/.codex");
+        let sb_a_home = t.path().join("sb-a/.codex");
+        let sb_b_home = t.path().join("sb-b/.codex");
+
+        for home in [&main_home, &sb_a_home, &sb_b_home] {
+            let active = home.join("sessions/2026/12/28").join(&name);
+            let archived = home.join("archived_sessions").join(&name);
+            for p in [&active, &archived] {
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(p, b"{}").unwrap();
+            }
+            let other = active.with_file_name(
+                "rollout-2026-12-28T10-00-00-01900000-0000-7000-8000-0000000000cc.jsonl",
+            );
+            fs::write(other, b"{}").unwrap();
+        }
+
+        let roots = vec![
+            CliRoot::main(main_home.clone()),
+            CliRoot::sandbox("sb-aaaaaaaaaaaa", sb_a_home.clone()),
+            CliRoot::sandbox("sb-bbbbbbbbbbbb", sb_b_home.clone()),
+        ];
+
+        assert_eq!(
+            purge_codex_roots_for_account(&roots, Some("sb-aaaaaaaaaaaa"), cid).unwrap(),
+            2
+        );
+        assert!(!sb_a_home.join("sessions/2026/12/28").join(&name).exists());
+        assert!(!sb_a_home.join("archived_sessions").join(&name).exists());
+        assert!(sb_a_home
+            .join("sessions/2026/12/28/rollout-2026-12-28T10-00-00-01900000-0000-7000-8000-0000000000cc.jsonl")
+            .exists());
+        for keep_home in [&main_home, &sb_b_home] {
+            assert!(keep_home.join("sessions/2026/12/28").join(&name).exists());
+            assert!(keep_home.join("archived_sessions").join(&name).exists());
+        }
+    }
+
+    #[test]
+    fn remove_transcript_index_isolates_sandbox_key_from_main_and_other_sandbox() {
+        let t = TempDir::new("index-isolate");
+        let db = t.path().join("idx.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE transcript_meta (kind TEXT NOT NULL, conversation_id TEXT NOT NULL, fingerprint TEXT, meta_json TEXT, updated_at TEXT, PRIMARY KEY (kind, conversation_id));
+             CREATE TABLE transcript_state (kind TEXT NOT NULL, conversation_id TEXT NOT NULL, state_json TEXT, PRIMARY KEY (kind, conversation_id));
+             CREATE TABLE claude_transcript_lines (conversation_id TEXT NOT NULL, step_index INTEGER NOT NULL, PRIMARY KEY (conversation_id, step_index));
+             CREATE TABLE codex_transcript_lines (conversation_id TEXT NOT NULL, step_index INTEGER NOT NULL, PRIMARY KEY (conversation_id, step_index));",
+        )
+        .unwrap();
+
+        let cid = "01900000-0000-7000-8000-0000000000dd";
+        let main_key = cli_index_key(None, cid);
+        let sb_a_key = cli_index_key(Some("sb-aaaaaaaaaaaa"), cid);
+        let sb_b_key = cli_index_key(Some("sb-bbbbbbbbbbbb"), cid);
+
+        for kind in ["claude", "codex"] {
+            let table = if kind == "claude" {
+                "claude_transcript_lines"
+            } else {
+                "codex_transcript_lines"
+            };
+            for key in [&main_key, &sb_a_key, &sb_b_key] {
+                conn.execute(
+                    "INSERT INTO transcript_meta VALUES (?1, ?2, 'fp', '{}', 'now')",
+                    rusqlite::params![kind, key],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO transcript_state VALUES (?1, ?2, '{}')",
+                    rusqlite::params![kind, key],
+                )
+                .unwrap();
+                conn.execute(
+                    &format!("INSERT INTO {table} VALUES (?1, 0)"),
+                    rusqlite::params![key],
+                )
+                .unwrap();
+            }
+        }
+        drop(conn);
+
+        assert_eq!(
+            remove_transcript_index_in(&db, "claude", &sb_a_key).unwrap(),
+            3
+        );
+        assert_eq!(
+            remove_transcript_index_in(&db, "codex", &sb_a_key).unwrap(),
+            3
+        );
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let count = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> i64 {
+            conn.query_row(sql, params, |r| r.get(0)).unwrap()
+        };
+        for kind in ["claude", "codex"] {
+            let table = if kind == "claude" {
+                "claude_transcript_lines"
+            } else {
+                "codex_transcript_lines"
+            };
+            assert_eq!(
+                count(
+                    "SELECT COUNT(*) FROM transcript_meta WHERE kind=?1 AND conversation_id=?2",
+                    &[&kind, &sb_a_key]
+                ),
+                0
+            );
+            assert_eq!(
+                count(
+                    "SELECT COUNT(*) FROM transcript_state WHERE kind=?1 AND conversation_id=?2",
+                    &[&kind, &sb_a_key]
+                ),
+                0
+            );
+            assert_eq!(
+                count(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE conversation_id=?1"),
+                    &[&sb_a_key]
+                ),
+                0
+            );
+            for keep in [&main_key, &sb_b_key] {
+                assert_eq!(
+                    count(
+                        "SELECT COUNT(*) FROM transcript_meta WHERE kind=?1 AND conversation_id=?2",
+                        &[&kind, keep]
+                    ),
+                    1
+                );
+                assert_eq!(
+                    count(
+                        &format!("SELECT COUNT(*) FROM {table} WHERE conversation_id=?1"),
+                        &[keep]
+                    ),
+                    1
+                );
+            }
+        }
+        // Loại sai bị từ chối; DB chưa tồn tại trả về 0
+        assert!(remove_transcript_index_in(&db, "invalid", &sb_a_key).is_err());
+        assert_eq!(
+            remove_transcript_index_in(&t.path().join("missing.db"), "codex", &sb_a_key).unwrap(),
+            0
+        );
     }
 }

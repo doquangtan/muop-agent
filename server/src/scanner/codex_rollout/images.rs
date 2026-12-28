@@ -1,5 +1,5 @@
 //! Chỉ lưu vị trí dòng có ảnh trong chỉ mục, không chép base64 vào SQLite hay snapshot.
-use super::{load_state, path_of, read_line_at, resolve_path, str_field};
+use super::{load_state, read_line_at, resolve_path, str_field};
 use crate::chat::attachments::{
     agy_attachment_url, is_image_path, pct_encode, ATTACHMENT_URL_PREFIX, MAX_IMAGE_BYTES,
 };
@@ -219,9 +219,13 @@ fn decode(v: &Value, index: usize) -> Option<(Vec<u8>, String)> {
     Some((bytes, mime.to_owned()))
 }
 
-/// Chỉ tra dòng ảnh đã được lập chỉ mục của session, không nhận vị trí byte từ client.
-pub fn read_image(cid: &str, key: &str, index: usize) -> Option<(Vec<u8>, String)> {
-    let st = load_state(cid)?;
+fn read_image_from_key_and_path(
+    db_key: &str,
+    path: &Path,
+    key: &str,
+    index: usize,
+) -> Option<(Vec<u8>, String)> {
+    let st = load_state(db_key)?;
     let line = st.images.lines.get(key)?;
     if !line
         .images
@@ -230,9 +234,30 @@ pub fn read_image(cid: &str, key: &str, index: usize) -> Option<(Vec<u8>, String
     {
         return None;
     }
-    let mut file = File::open(path_of(cid)?).ok()?;
+    let mut file = File::open(path).ok()?;
     let raw = read_line_at(&mut file, line.offset, line.len)?;
     decode(&serde_json::from_slice(&raw).ok()?, index)
+}
+
+/// Chỉ tra dòng ảnh đã được lập chỉ mục của session tại đúng gốc `root`.
+#[allow(dead_code)]
+pub fn read_image_in_root(
+    root: &Path,
+    account_id: Option<&str>,
+    cid: &str,
+    key: &str,
+    index: usize,
+) -> Option<(Vec<u8>, String)> {
+    let path = super::path_of_in_root(root, cid)?;
+    let (_, db_key) = super::resolve_key(root, cid, account_id);
+    read_image_from_key_and_path(&db_key, &path, key, index)
+}
+
+/// Chỉ tra dòng ảnh đã được lập chỉ mục của session, không nhận vị trí byte từ client.
+pub fn read_image(cid: &str, key: &str, index: usize) -> Option<(Vec<u8>, String)> {
+    let (root, path) = super::resolve_root_of(cid)?;
+    let db_key = root.index_key(cid);
+    read_image_from_key_and_path(&db_key, &path, key, index)
 }
 
 #[cfg(test)]

@@ -83,61 +83,103 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     return null;
   }
 
-  /// Một nhóm model cho mỗi tài khoản agy sandbox đang đăng nhập. Id nhóm có tiền tố `<tài khoản>|` để không lẫn
-  /// với nhóm của tài khoản chính; id model (`agy:<model>`) giữ nguyên để gửi lên server.
+  /// Tài khoản sandbox đã đăng nhập của từng CLI: agy, Claude Code, Codex. `id` của CLI là khóa `local:<provider>`.
+  List<
+    ({
+      String cliId,
+      String label,
+      String provider,
+      List<AgySandboxModelSet> sets,
+    })
+  >
+  get _sandboxSources => [
+    (
+      cliId: 'local:claude',
+      label: 'Claude',
+      provider: 'claude',
+      sets: widget.claudeSandboxModels,
+    ),
+    (
+      cliId: 'local:agy',
+      label: 'Agy',
+      provider: 'agy',
+      sets: widget.agySandboxModels,
+    ),
+    (
+      cliId: 'local:codex',
+      label: 'Codex',
+      provider: 'codex',
+      sets: widget.codexSandboxModels,
+    ),
+  ];
+
+  /// Một nhóm model cho mỗi tài khoản sandbox đang đăng nhập của từng CLI. Id nhóm có tiền tố `<tài khoản>|` để
+  /// không lẫn với nhóm của tài khoản chính; id model (`agy:<model>`, `claude-cli:<model>`, `codex:<model>`) giữ
+  /// nguyên, hậu tố `@<tài khoản>` chỉ được gắn lúc gửi.
   List<_CliModelBucket> _buildSandboxBuckets() {
     final out = <_CliModelBucket>[];
-    for (final set in widget.agySandboxModels) {
-      if (set.modelIds.isEmpty) continue;
-      final groups =
-          sortModelGroupsForSelection(
-                groupModels(
-                  set.modelIds,
-                  widget.modelLabels,
-                  effortLevels: resolveEffortLevels(widget.effortLevels),
-                ),
-              )
-              .map(
-                (g) => ModelGroup(
-                  id: '${set.accountId}|${g.id}',
-                  label: g.label,
-                  options: g.options,
-                ),
-              )
-              .toList();
-      if (groups.isEmpty) continue;
-      out.add(
-        _CliModelBucket(
-          id: 'local:agy@${set.accountId}',
-          label: 'Agy · ${set.label}',
-          provider: 'agy',
-          groups: groups,
-          accountId: set.accountId,
-        ),
-      );
+    for (final source in _sandboxSources) {
+      for (final set in source.sets) {
+        if (set.modelIds.isEmpty) continue;
+        final groups =
+            sortModelGroupsForSelection(
+                  groupModels(
+                    set.modelIds,
+                    widget.modelLabels,
+                    effortLevels: resolveEffortLevels(widget.effortLevels),
+                  ),
+                )
+                .map(
+                  (g) => ModelGroup(
+                    id: '${set.accountId}|${g.id}',
+                    label: g.label,
+                    options: g.options,
+                  ),
+                )
+                .toList();
+        if (groups.isEmpty) continue;
+        out.add(
+          _CliModelBucket(
+            id: '${source.cliId}@${set.accountId}',
+            label: '${source.label} · ${set.label}',
+            provider: source.provider,
+            groups: groups,
+            accountId: set.accountId,
+          ),
+        );
+      }
     }
     return out;
   }
 
-  /// Chèn nhóm sandbox ngay sau CLI `Agy` của tài khoản chính (hoặc cuối nếu không có)
+  /// Chèn nhóm sandbox ngay sau CLI tương ứng của tài khoản chính (`Claude`, `Agy`, `Codex`);
+  /// CLI không có nhóm chính thì nhóm sandbox nằm cuối.
   List<_CliModelBucket> _insertSandboxBuckets(
     List<_CliModelBucket> main,
     List<_CliModelBucket> sandbox,
   ) {
     if (sandbox.isEmpty) return main;
-    final at = main.indexWhere((b) => b.id == 'local:agy');
     final out = [...main];
-    out.insertAll(at < 0 ? out.length : at + 1, sandbox);
+    for (final source in _sandboxSources) {
+      final mine = [
+        for (final b in sandbox)
+          if (b.provider == source.provider) b,
+      ];
+      if (mine.isEmpty) continue;
+      final at = out.indexWhere((b) => b.id == source.cliId);
+      out.insertAll(at < 0 ? out.length : at + 1, mine);
+    }
     return out;
   }
 
-  /// Nhóm đang chọn trong các nhóm của tài khoản sandbox [accountId]
+  /// Nhóm đang chọn trong các nhóm của tài khoản sandbox [accountId] thuộc CLI [provider]
   ModelGroup? _sandboxGroupOfSelected(
     List<_CliModelBucket> sandbox,
     String accountId,
+    String provider,
   ) {
     for (final b in sandbox) {
-      if (b.accountId != accountId) continue;
+      if (b.accountId != accountId || b.provider != provider) continue;
       for (final g in b.groups) {
         if (g.options.any((o) => o.id == widget.selectedModel)) return g;
       }
@@ -210,11 +252,12 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     final accountSel = (widget.agyAccountId ?? '').trim().isEmpty
         ? null
         : widget.agyAccountId!.trim();
+    final selectedProvider = _providerKeyOfModel(widget.selectedModel);
     final current = accountSel == null
         ? _groupOfSelected(groups)
-        : _sandboxGroupOfSelected(sandboxBuckets, accountSel);
+        : _sandboxGroupOfSelected(sandboxBuckets, accountSel, selectedProvider);
     final currentCliId = accountSel != null && sandboxBuckets.isNotEmpty
-        ? 'local:agy@$accountSel'
+        ? 'local:$selectedProvider@$accountSel'
         : () {
             final id = current?.id ?? widget.selectedModel;
             return 'local:${_providerKeyOfModel(id)}';
@@ -283,8 +326,10 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
           selectedGroupId: current?.id,
           currentCliId: currentCli?.id,
           // Dashboard không truyền repository: dùng repository mặc định như thanh quota đầu chat,
-          // nếu không thẻ Agy · <tên> không có nguồn quota và hiện `—`
-          sandboxRepository: _sandboxRepo,
+          // nếu không thẻ Agy/Claude/Codex · <tên> không có nguồn quota và hiện `—`
+          fetchAccountQuota: _fetchAccountQuota,
+          // Số đang hiện ở thanh đầu chat của tài khoản đang chọn: thẻ giữ số này cho tới khi có số mới
+          seedReports: _activeSandboxSeedReports,
         ),
       ],
       child: Row(
@@ -292,11 +337,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
         children: [
           // Mobile: bỏ icon để cụm model nhỏ gọn, nhường chỗ cho quota
           if (!isMobile) ...[
-            Icon(
-              Icons.memory_rounded,
-              size: 13.5,
-              color: colorScheme.primary,
-            ),
+            Icon(Icons.memory_rounded, size: 13.5, color: colorScheme.primary),
             const SizedBox(width: 5),
           ],
           if (isMobile) Flexible(child: name) else name,
@@ -387,8 +428,8 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     );
   }
 
-  /// Tài khoản agy sandbox đang dùng cho thanh quota đầu chat (chỉ khi model là `agy:*` cục bộ).
-  /// `null` nghĩa là dùng quota theo provider thông thường (Main / Claude / Codex).
+  /// Tài khoản sandbox đang dùng cho thanh quota đầu chat (model `agy:*`, `claude-cli:*` hoặc `codex:*`).
+  /// `null` nghĩa là dùng quota theo provider thông thường của tài khoản chính.
   String? get _activeSandboxQuotaAccountId {
     final raw = (widget.agyAccountId ?? '').trim();
     if (raw.isEmpty || raw == 'main') return null;
@@ -396,8 +437,23 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
         widget.selectedModel.isNotEmpty && widget.selectedModel != 'default'
         ? widget.selectedModel
         : widget.quotaModel;
-    if (!isAgyChatModel(model)) return null;
+    if (!modelSupportsAccount(model)) return null;
     return raw;
+  }
+
+  /// Phạm vi quota (`agy`, `claude`, `codex`) của tài khoản sandbox đang chọn
+  String get _activeSandboxQuotaScope =>
+      _quotaProvider.isEmpty ? kQuotaProviderAgy : _quotaProvider;
+
+  /// Nhãn tài khoản sandbox [accountId] của CLI [scope] (từ danh sách model sandbox); rỗng nếu không biết
+  String _sandboxAccountLabel(String scope, String accountId) {
+    for (final source in _sandboxSources) {
+      if (source.provider != scope) continue;
+      for (final set in source.sets) {
+        if (set.accountId == accountId) return set.label;
+      }
+    }
+    return '';
   }
 
   AgySandboxRepository get _sandboxRepo =>
@@ -406,13 +462,41 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
         AppDependencies.socket,
       ));
 
+  QuotaAccountRepository get _quotaRepo =>
+      widget.quotaRepository ?? AppDependencies.quota;
+
+  /// Đọc quota của một tài khoản sandbox: agy qua `AgySandboxRepository`, Claude/Codex qua
+  /// `GET /api/quota/<provider>?accountId=`.
+  Future<QuotaReport?> _fetchAccountQuota(String scope, String accountId) {
+    final server = widget.serverBaseUrl.trim();
+    if (scope == kQuotaProviderAgy) {
+      return _sandboxRepo.fetchQuota(server, accountId);
+    }
+    return _quotaRepo.fetchProviderForAccount(server, scope, accountId);
+  }
+
+  /// Số quota đang hiện ở thanh đầu chat của tài khoản sandbox đang chọn, khóa theo `<scope>@<tài khoản>`
+  Map<String, QuotaReport> get _activeSandboxSeedReports {
+    final sbId = _activeSandboxQuotaAccountId;
+    final report = _sandboxQuotaReport;
+    if (sbId == null ||
+        report == null ||
+        report.loading ||
+        _sandboxQuotaAccountId != sbId ||
+        _sandboxQuotaScope != _activeSandboxQuotaScope) {
+      return const {};
+    }
+    return {'$_activeSandboxQuotaScope@$sbId': report};
+  }
+
   /// Báo cáo quota cho thanh đầu chat. Khi đang chọn tài khoản sandbox tuyệt đối không rơi về số của Main.
   QuotaReport? get _activeQuotaReport {
     final sbId = _activeSandboxQuotaAccountId;
     if (sbId != null) {
-      return _sandboxQuotaAccountId == sbId
+      return _sandboxQuotaAccountId == sbId &&
+              _sandboxQuotaScope == _activeSandboxQuotaScope
           ? _sandboxQuotaReport
-          : QuotaReport.loading(kQuotaProviderAgy);
+          : QuotaReport.loading(_activeSandboxQuotaScope);
     }
     return widget.quotaReports[_quotaProvider];
   }
@@ -423,11 +507,13 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     bool allowSetState = true,
   }) async {
     final sbId = _activeSandboxQuotaAccountId;
+    final scope = _activeSandboxQuotaScope;
     if (sbId == null) {
       if (_sandboxQuotaAccountId != null || _sandboxQuotaReport != null) {
         _sandboxQuotaSeq++;
         void clear() {
           _sandboxQuotaAccountId = null;
+          _sandboxQuotaScope = null;
           _sandboxQuotaReport = null;
         }
 
@@ -439,15 +525,20 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
       }
       return;
     }
-    if (!force && _sandboxQuotaAccountId == sbId) return;
+    if (!force &&
+        _sandboxQuotaAccountId == sbId &&
+        _sandboxQuotaScope == scope) {
+      return;
+    }
 
     final seq = ++_sandboxQuotaSeq;
     final server = widget.serverBaseUrl.trim();
     if (server.isEmpty) {
       void missing() {
         _sandboxQuotaAccountId = sbId;
+        _sandboxQuotaScope = scope;
         _sandboxQuotaReport = QuotaReport.missing(
-          kQuotaProviderAgy,
+          scope,
           'Chưa kết nối máy chủ để đọc quota tài khoản sandbox',
         );
       }
@@ -463,9 +554,12 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     void begin() {
       // Làm mới lại cùng tài khoản thì giữ số đang hiện cho tới khi có số mới (không nháy "đang tải")
       final keep =
-          _sandboxQuotaAccountId == sbId && _sandboxQuotaReport != null;
+          _sandboxQuotaAccountId == sbId &&
+          _sandboxQuotaScope == scope &&
+          _sandboxQuotaReport != null;
       _sandboxQuotaAccountId = sbId;
-      if (!keep) _sandboxQuotaReport = QuotaReport.loading(kQuotaProviderAgy);
+      _sandboxQuotaScope = scope;
+      if (!keep) _sandboxQuotaReport = QuotaReport.loading(scope);
     }
 
     if (allowSetState) {
@@ -476,10 +570,10 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
 
     QuotaReport? fetched;
     try {
-      fetched = await _sandboxRepo.fetchQuota(server, sbId);
+      fetched = await _fetchAccountQuota(scope, sbId);
     } catch (_) {
       fetched = QuotaReport.missing(
-        kQuotaProviderAgy,
+        scope,
         'Không đọc được quota tài khoản sandbox',
       );
     }
@@ -487,12 +581,12 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
 
     final next = fetched == null
         ? QuotaReport.missing(
-            kQuotaProviderAgy,
+            scope,
             'Không lấy được dữ liệu quota tài khoản sandbox',
           )
         : (!fetched.hasData && fetched.error.trim().isEmpty
               ? QuotaReport.missing(
-                  kQuotaProviderAgy,
+                  scope,
                   'Tài khoản sandbox chưa có dữ liệu quota',
                 )
               : fetched);
@@ -1090,13 +1184,23 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
   void _showQuotaSheet(BuildContext context) {
     final sbId = _activeSandboxQuotaAccountId;
     if (sbId != null) {
-      showQuotaDetailSheet(context, [
-        _activeQuotaReport ??
-            QuotaReport.missing(
-              kQuotaProviderAgy,
-              'Chưa lấy được dữ liệu quota tài khoản sandbox',
-            ),
-      ], onRecheckAgyVerification: widget.onRecheckAgyVerification);
+      final scope = _activeSandboxQuotaScope;
+      // Claude/Codex: tiêu đề nêu đúng tài khoản (`Claude · Work`); agy giữ tiêu đề như trước
+      final accountLabel = scope == kQuotaProviderAgy
+          ? ''
+          : _sandboxAccountLabel(scope, sbId);
+      showQuotaDetailSheet(
+        context,
+        [
+          _activeQuotaReport ??
+              QuotaReport.missing(
+                scope,
+                'Chưa lấy được dữ liệu quota tài khoản sandbox',
+              ),
+        ],
+        onRecheckAgyVerification: widget.onRecheckAgyVerification,
+        accountLabel: accountLabel,
+      );
       return;
     }
     final providers = _quotaProvider.isEmpty
@@ -1123,7 +1227,7 @@ class _CliModelBucket {
   final String provider;
   final List<ModelGroup> groups;
 
-  /// Tài khoản agy sandbox của nhóm này; null với tài khoản chính
+  /// Tài khoản sandbox của nhóm này (agy, Claude Code hoặc Codex); null với tài khoản chính
   final String? accountId;
 
   String get quotaScope {
@@ -1150,7 +1254,8 @@ class _TwoStepModelMenuEntry extends PopupMenuEntry<String> {
     required this.serverBaseUrl,
     required this.selectedGroupId,
     required this.currentCliId,
-    this.sandboxRepository,
+    this.fetchAccountQuota,
+    this.seedReports = const {},
   });
 
   final List<_CliModelBucket> buckets;
@@ -1159,8 +1264,12 @@ class _TwoStepModelMenuEntry extends PopupMenuEntry<String> {
   final String? selectedGroupId;
   final String? currentCliId;
 
-  /// Đọc quota của từng tài khoản sandbox (`GET /api/quota/agy?accountId=`)
-  final AgySandboxRepository? sandboxRepository;
+  /// Đọc quota của từng tài khoản sandbox theo CLI (`GET /api/quota/<provider>?accountId=`)
+  final Future<QuotaReport?> Function(String scope, String accountId)?
+  fetchAccountQuota;
+
+  /// Số quota đã có của tài khoản sandbox (khóa `<provider>@<tài khoản>`), hiện tạm khi thẻ đang tải số mới
+  final Map<String, QuotaReport> seedReports;
 
   @override
   double get height => kMinInteractiveDimension;
@@ -1192,13 +1301,17 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
     Future<QuotaSnapshot?>? local;
     for (final bucket in widget.buckets) {
       final scope = bucket.quotaScope;
-      _reports.putIfAbsent(scope, () => QuotaReport.loading(scope));
+      // Có số cũ thì giữ hiện cho tới khi số mới về, không nháy "đang tải"
+      _reports.putIfAbsent(
+        scope,
+        () => widget.seedReports[scope] ?? QuotaReport.loading(scope),
+      );
       final Future<QuotaReport?> request;
       if (bucket.accountId != null) {
-        final repo = widget.sandboxRepository;
-        request = repo == null
+        final fetch = widget.fetchAccountQuota;
+        request = fetch == null
             ? Future.value(null)
-            : repo.fetchQuota(widget.serverBaseUrl, bucket.accountId!);
+            : fetch(bucket.provider, bucket.accountId!);
       } else {
         local ??= AppDependencies.quota.fetchAll(widget.serverBaseUrl);
         request = local.then(

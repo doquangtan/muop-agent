@@ -42,11 +42,52 @@ pub(super) fn breakdown(
             "Chưa có số liệu context cho conversation này (provider chưa báo số token)",
         );
     }
-    if let Some(rollout) = crate::scanner::codex_rollout::path_of(&session.id) {
-        let codex_home = crate::scanner::codex_rollout::codex_home();
-        if let Some(parsed) = parse_codex_rollout(session, &rollout, &codex_home, limits) {
+    if let Some((root, rollout)) = crate::scanner::codex_rollout::resolve_root_of(&session.id) {
+        if let Some(parsed) = parse_codex_rollout(session, &rollout, &root.root, limits) {
             return parsed;
         }
+    }
+    // Nếu conversation đã liên kết với tài khoản sandbox Codex nhưng gốc thiếu/chưa có rollout,
+    // không rơi về `estimate::from_session_with_files` (vì hàm đó đọc `AGENTS*.md` của Main).
+    if crate::infra::store::get_conversation_cli_account(&session.id)
+        .is_some_and(|r| r.provider == crate::cli_sandbox::CliKind::Codex.provider_key())
+    {
+        return ContextBreakdown::failure(
+            &session.id,
+            "Không tìm thấy dữ liệu rollout Codex cho tài khoản sandbox của hội thoại này",
+        );
+    }
+    estimate::from_session_with_files(session, limits, "codex")
+}
+
+/// Phân rã cửa sổ ngữ cảnh Codex theo đúng gốc tài khoản (`None` / `""` = Main; `"sb-..."` = sandbox).
+#[allow(dead_code)]
+pub(super) fn breakdown_for_account(
+    session: &ConversationSession,
+    account_id: Option<&str>,
+    limits: &HashMap<String, u64>,
+) -> ContextBreakdown {
+    if session.context_tokens == 0 {
+        return ContextBreakdown::failure(
+            &session.id,
+            "Chưa có số liệu context cho conversation này (provider chưa báo số token)",
+        );
+    }
+    let is_sandbox = account_id.is_some_and(|a| !a.trim().is_empty());
+    if let Some(codex_home) = crate::scanner::codex_rollout::codex_home_for(account_id) {
+        if let Some(rollout) =
+            crate::scanner::codex_rollout::path_of_in_root(&codex_home, &session.id)
+        {
+            if let Some(parsed) = parse_codex_rollout(session, &rollout, &codex_home, limits) {
+                return parsed;
+            }
+        }
+    }
+    if is_sandbox {
+        return ContextBreakdown::failure(
+            &session.id,
+            "Không tìm thấy dữ liệu rollout Codex cho tài khoản sandbox đã chọn",
+        );
     }
     estimate::from_session_with_files(session, limits, "codex")
 }
@@ -1326,5 +1367,122 @@ mod tests {
         assert!(b.sources.iter().all(|s| s.id != "system:unlogged"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn breakdown_uses_account_codex_home_for_agents_md() {
+        if std::env::var_os("MUOP_CODEX_CTX_ACCOUNT_TEST").is_none() {
+            let home = temp_dir("account-home");
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "context_usage::codex::tests::breakdown_uses_account_codex_home_for_agents_md",
+                ])
+                .env("HOME", &home)
+                .env("CODEX_HOME", home.join(".codex"))
+                .env("MUOP_CODEX_CTX_ACCOUNT_TEST", &home)
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            assert!(status.success());
+            return;
+        }
+
+        let cid = "01a29d4c-34dd-7771-be86-4163df6ed0e6";
+        let sb_id = "sb-cccccccccccc";
+        let missing_id = "sb-dddddddddddd";
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        let proj = home.join("proj");
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+
+        let main_codex = crate::scanner::codex_rollout::codex_home();
+        let sb_codex = crate::scanner::codex_rollout::codex_home_for(Some(sb_id)).unwrap();
+        std::fs::create_dir_all(main_codex.join("sessions")).unwrap();
+        std::fs::create_dir_all(sb_codex.join("sessions")).unwrap();
+
+        for acc in [sb_id, missing_id] {
+            crate::infra::store::save_cli_sandbox_account(
+                &crate::infra::store::CliSandboxAccountRow {
+                    provider: "codex".into(),
+                    id: acc.into(),
+                    label: acc.into(),
+                    created_at: "2026-12-28T00:00:00Z".into(),
+                    share_git: false,
+                    share_ssh: false,
+                },
+            )
+            .unwrap();
+        }
+
+        let main_rule = format!("MAIN_ONLY_RULE_{}", "m".repeat(400));
+        let sb_rule = format!("SANDBOX_ONLY_RULE_{}", "s".repeat(400));
+        std::fs::write(main_codex.join("AGENTS.md"), &main_rule).unwrap();
+        std::fs::write(sb_codex.join("AGENTS.md"), &sb_rule).unwrap();
+
+        let write_for = |codex_home: &Path, rule: &str| {
+            let instr = format!(
+                "# AGENTS.md instructions for {}\n\n<INSTRUCTIONS>\n{rule}\n</INSTRUCTIONS>",
+                proj.display()
+            );
+            let p = codex_home
+                .join("sessions")
+                .join(format!("rollout-2026-12-28T10-00-00-{cid}.jsonl"));
+            let lines = [
+                json!({"type": "session_meta", "payload": {"id": cid, "cwd": proj.display().to_string()}}),
+                json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": instr}]}}),
+            ];
+            let mut f = File::create(&p).unwrap();
+            for l in lines {
+                writeln!(f, "{l}").unwrap();
+            }
+        };
+        write_for(&main_codex, &main_rule);
+        write_for(&sb_codex, &sb_rule);
+
+        let mut session = crate::context_usage::blank_session(cid, "codex");
+        session.project_path = proj.display().to_string();
+        session.context_tokens = 2_000;
+        session.context_model = "codex:gpt-6".into();
+        let limits = HashMap::new();
+
+        let main_b = breakdown_for_account(&session, None, &limits);
+        assert!(main_b
+            .sources
+            .iter()
+            .any(|s| s.path == main_codex.join("AGENTS.md").display().to_string()));
+        assert!(!main_b
+            .sources
+            .iter()
+            .any(|s| s.path == sb_codex.join("AGENTS.md").display().to_string()));
+
+        let sb_b = breakdown_for_account(&session, Some(sb_id), &limits);
+        assert!(sb_b
+            .sources
+            .iter()
+            .any(|s| s.path == sb_codex.join("AGENTS.md").display().to_string()));
+        assert!(!sb_b
+            .sources
+            .iter()
+            .any(|s| s.path == main_codex.join("AGENTS.md").display().to_string()));
+
+        // Liên kết cid -> sandbox: breakdown() tự dùng CODEX_HOME của sandbox
+        crate::infra::store::set_conversation_cli_account(cid, "codex", sb_id).unwrap();
+        let auto_b = breakdown(&session, &limits);
+        assert!(auto_b
+            .sources
+            .iter()
+            .any(|s| s.path == sb_codex.join("AGENTS.md").display().to_string()));
+        assert!(!auto_b
+            .sources
+            .iter()
+            .any(|s| s.path == main_codex.join("AGENTS.md").display().to_string()));
+
+        // Gốc thiếu không được rơi về AGENTS.md của Main
+        let missing_b = breakdown_for_account(&session, Some(missing_id), &limits);
+        assert!(!missing_b.ok);
+        assert!(!missing_b
+            .sources
+            .iter()
+            .any(|s| s.path == main_codex.join("AGENTS.md").display().to_string()));
     }
 }

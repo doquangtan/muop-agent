@@ -34,8 +34,10 @@ class QuotaReport {
   });
 
   /// Báo cáo khi chưa có dữ liệu (chưa tải, không kết nối được server...)
-  factory QuotaReport.missing(String provider, [String error = 'Chưa lấy được dữ liệu quota']) =>
-      QuotaReport(provider: provider, groups: const [], error: error);
+  factory QuotaReport.missing(
+    String provider, [
+    String error = 'Chưa lấy được dữ liệu quota',
+  ]) => QuotaReport(provider: provider, groups: const [], error: error);
 
   /// Đang chờ server đọc quota (chưa có dữ liệu cũ để hiển thị)
   factory QuotaReport.loading(String provider) =>
@@ -86,25 +88,21 @@ class QuotaReport {
 
 /// Quota của các provider: `GET /api/quota`
 class QuotaSnapshot {
-  const QuotaSnapshot({
-    required this.agy,
-    required this.claude,
-    this.codex,
-  });
+  const QuotaSnapshot({required this.agy, required this.claude, this.codex});
 
   factory QuotaSnapshot.fromJson(Map<String, dynamic> json) => QuotaSnapshot(
-        agy: _reportOf(json, kQuotaProviderAgy),
-        claude: _reportOf(json, kQuotaProviderClaude),
-        codex: json['codex'] is Map
-            ? QuotaReport.fromJson(
-                kQuotaProviderCodex,
-                Map<String, dynamic>.from(json['codex'] as Map),
-              )
-            : QuotaReport.missing(
-                kQuotaProviderCodex,
-                'Không đọc được dữ liệu quota',
-              ),
-      );
+    agy: _reportOf(json, kQuotaProviderAgy),
+    claude: _reportOf(json, kQuotaProviderClaude),
+    codex: json['codex'] is Map
+        ? QuotaReport.fromJson(
+            kQuotaProviderCodex,
+            Map<String, dynamic>.from(json['codex'] as Map),
+          )
+        : QuotaReport.missing(
+            kQuotaProviderCodex,
+            'Không đọc được dữ liệu quota',
+          ),
+  );
 
   final QuotaReport agy;
   final QuotaReport claude;
@@ -116,5 +114,44 @@ class QuotaSnapshot {
       return QuotaReport.fromJson(provider, Map<String, dynamic>.from(value));
     }
     return QuotaReport.missing(provider, 'Không đọc được dữ liệu quota');
+  }
+}
+
+/// Đường dẫn REST quota của một provider; có `accountId` thì thêm `?accountId=` (tài khoản sandbox),
+/// rỗng hoặc `main` là tài khoản chính Main (không query, như cũ).
+String quotaProviderPath(String provider, {String accountId = ''}) {
+  final id = accountId.trim();
+  if (id.isEmpty || id.toLowerCase() == 'main') {
+    return '/api/quota/$provider';
+  }
+  return '/api/quota/$provider?accountId=${Uri.encodeQueryComponent(id)}';
+}
+
+/// Cập nhật quota của một tài khoản sandbox (socket `quotas:update` có `accountId` và `provider`).
+class QuotaAccountUpdate {
+  const QuotaAccountUpdate({
+    required this.accountId,
+    required this.provider,
+    required this.report,
+  });
+
+  final String accountId;
+  final String provider;
+  final QuotaReport report;
+
+  /// Bóc payload `quotas:update`. Trả `null` nếu là bản chụp của tài khoản chính Main
+  /// (không có `accountId`) hoặc payload thiếu `provider`/báo cáo.
+  static QuotaAccountUpdate? tryFromJson(Map<String, dynamic> json) {
+    final accountId = '${json['accountId'] ?? ''}'.trim();
+    if (accountId.isEmpty || accountId.toLowerCase() == 'main') return null;
+    final provider = '${json['provider'] ?? ''}'.trim();
+    if (provider.isEmpty) return null;
+    final raw = json[provider];
+    if (raw is! Map) return null;
+    return QuotaAccountUpdate(
+      accountId: accountId,
+      provider: provider,
+      report: QuotaReport.fromJson(provider, Map<String, dynamic>.from(raw)),
+    );
   }
 }

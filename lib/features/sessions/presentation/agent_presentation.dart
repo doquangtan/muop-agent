@@ -48,25 +48,54 @@ extension AgentStepUi on AgentStep {
       final first = toolCalls.first.name;
       switch (first) {
         case 'read_file':
+        case 'Read':
         case 'view_file_outline':
         case 'view_code_item':
+        case 'NotebookRead':
           return Icons.menu_book_rounded;
+        case 'view_image':
+          return Icons.image_outlined;
         case 'write_file':
+        case 'Write':
+        case 'write_to_file':
           return Icons.note_add_rounded;
         case 'edit_file':
+        case 'Edit':
+        case 'MultiEdit':
+        case 'NotebookEdit':
+        case 'apply_patch':
+        case 'replace_file_content':
+        case 'multi_replace_file_content':
           return Icons.edit_note_rounded;
         case 'run_command':
+        case 'Bash':
+        case 'shell':
+        case 'exec':
+        case 'exec_command':
+        case 'shell_command':
           return Icons.terminal_rounded;
         case 'invoke_subagent':
         case 'define_subagent':
+        case 'Agent':
+        case 'Task':
+        case 'spawn_agent':
           return Icons.account_tree_rounded;
         case 'send_message':
+        case 'send_input':
           return Icons.forward_to_inbox_rounded;
         case 'grep_search':
+        case 'Grep':
+        case 'Glob':
         case 'find_by_name':
           return Icons.manage_search_rounded;
+        case 'web_search':
+        case 'search_web':
+        case 'WebSearch':
+          return Icons.public_rounded;
         default:
-          return Icons.build_circle_rounded;
+          return first.startsWith('mcp__') || first == 'call_mcp_tool'
+              ? Icons.extension_outlined
+              : Icons.build_circle_rounded;
       }
     }
     if (type == 'GENERIC') return Icons.receipt_long_rounded;

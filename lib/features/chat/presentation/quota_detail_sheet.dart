@@ -64,10 +64,12 @@ String? formatQuotaResetCompact(String raw, {DateTime? now}) {
 }
 
 /// Mở bảng chi tiết quota dạng bottom sheet. Mỗi báo cáo là một provider (agy / Claude).
+/// [accountLabel] là tên tài khoản sandbox khi bảng chỉ có quota của tài khoản đó (`Claude · Work`).
 Future<void> showQuotaDetailSheet(
   BuildContext context,
   List<QuotaReport> reports, {
   Future<AgyVerificationRecheckResult> Function()? onRecheckAgyVerification,
+  String accountLabel = '',
 }) {
   final colorScheme = Theme.of(context).colorScheme;
   return showModalBottomSheet<void>(
@@ -82,6 +84,7 @@ Future<void> showQuotaDetailSheet(
       reports: reports,
       onClose: () => Navigator.of(ctx).pop(),
       onRecheckAgyVerification: onRecheckAgyVerification,
+      accountLabel: accountLabel,
     ),
   );
 }
@@ -94,10 +97,14 @@ class QuotaDetailSheet extends StatelessWidget {
     required this.reports,
     this.onClose,
     this.onRecheckAgyVerification,
+    this.accountLabel = '',
   });
 
   final List<QuotaReport> reports;
   final VoidCallback? onClose;
+
+  /// Tên tài khoản sandbox; có giá trị thì tiêu đề mỗi báo cáo là `<provider> · <tên>`
+  final String accountLabel;
   final Future<AgyVerificationRecheckResult> Function()?
   onRecheckAgyVerification;
 
@@ -144,6 +151,9 @@ class QuotaDetailSheet extends StatelessWidget {
                   for (final report in reports)
                     _QuotaReportSection(
                       report: report,
+                      title: accountLabel.trim().isEmpty
+                          ? report.providerLabel
+                          : '${_shortProviderLabel(report)} · ${accountLabel.trim()}',
                       onRecheckAgyVerification: onRecheckAgyVerification,
                     ),
                 ],
@@ -156,14 +166,23 @@ class QuotaDetailSheet extends StatelessWidget {
   }
 }
 
+/// Tên ngắn của CLI trong tiêu đề tài khoản sandbox: `Claude · Work`, `Codex · Dev`
+String _shortProviderLabel(QuotaReport report) => switch (report.provider) {
+  kQuotaProviderClaude => 'Claude',
+  kQuotaProviderCodex => 'Codex',
+  _ => 'Agy',
+};
+
 /// Một provider trong bảng: tiêu đề, rồi các nhóm quota, hoặc thông báo không có dữ liệu kèm lý do
 class _QuotaReportSection extends StatelessWidget {
   const _QuotaReportSection({
     required this.report,
+    required this.title,
     this.onRecheckAgyVerification,
   });
 
   final QuotaReport report;
+  final String title;
   final Future<AgyVerificationRecheckResult> Function()?
   onRecheckAgyVerification;
 
@@ -177,7 +196,7 @@ class _QuotaReportSection extends StatelessWidget {
         Padding(
           padding: const EdgeInsets.only(top: 8, bottom: 4),
           child: Text(
-            report.providerLabel,
+            title,
             style: textTheme.labelLarge?.copyWith(
               fontWeight: FontWeight.w800,
               color: colorScheme.onSurfaceVariant,

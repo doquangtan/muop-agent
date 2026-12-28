@@ -1,13 +1,13 @@
 import 'dart:async';
 
-import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
+import 'package:muop_agent/features/accounts_common/domain/cli_sandbox_entities.dart';
+import 'package:muop_agent/features/accounts_common/presentation/cli_sandbox_section.dart';
 import 'package:muop_agent/features/accounts_common/presentation/account_widgets.dart';
 import 'package:muop_agent/features/codex_auth/data/codex_auth_repository_impl.dart';
 import 'package:muop_agent/features/codex_auth/domain/codex_auth_entities.dart';
@@ -21,11 +21,13 @@ class CodexAuthSection extends StatefulWidget {
     super.key,
     required this.serverAddress,
     this.repository,
+    this.sandboxRepository,
     this.quotaRepository,
     this.showQuota = false,
   });
 
   final String serverAddress;
+  final CliSandboxRepository? sandboxRepository;
   final CodexAuthRepository? repository;
   final QuotaRepository? quotaRepository;
 
@@ -82,7 +84,12 @@ class CodexAuthSectionState extends State<CodexAuthSection> {
   }
 
   /// Tải lại trạng thái (nút làm mới của màn Tài khoản)
-  Future<void> reload() => _reload();
+  Future<void> reload() async {
+    _sandboxKey.currentState?.reload();
+    await _reload();
+  }
+
+  final _sandboxKey = GlobalKey<CliSandboxSectionState>();
 
   /// Làm mới quota nếu tài khoản Codex đang đăng nhập (gọi khi server phát `quotas:update`)
   void refreshQuotaIfLoggedIn() {
@@ -121,10 +128,7 @@ class CodexAuthSectionState extends State<CodexAuthSection> {
     setState(() {
       _quota =
           report ??
-          QuotaReport.missing(
-            kQuotaProviderCodex,
-            'Không kết nối được server',
-          );
+          QuotaReport.missing(kQuotaProviderCodex, 'Không kết nối được server');
     });
   }
 
@@ -255,20 +259,30 @@ class CodexAuthSectionState extends State<CodexAuthSection> {
     await _reconcileStatus(preserveError: !res.ok);
   }
 
-  Future<void> _openLink(String url) async {
-    final uri = Uri.tryParse(url);
-    final opened =
-        uri != null &&
-        await launchUrl(uri, mode: LaunchMode.externalApplication);
-    if (!mounted || opened) return;
-    setState(
-      () => _actionError =
-          'Không mở được trình duyệt. Hãy sao chép link rồi mở thủ công.',
+  @override
+  Widget build(BuildContext context) {
+    final repo = _repo;
+    if (widget.sandboxRepository == null ||
+        repo is! CodexSandboxAuthRepository) {
+      return _mainAccount(context);
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _mainAccount(context),
+        CliSandboxSection(
+          key: _sandboxKey,
+          provider: CliSandboxProvider.codex,
+          serverAddress: widget.serverAddress,
+          repository: widget.sandboxRepository,
+          codexAuth: repo,
+          quotaRepository: _quotaRepo,
+        ),
+      ],
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
+  Widget _mainAccount(BuildContext context) {
     final textTheme = Theme.of(context).textTheme;
     final animDuration = reduceMotionOf(context)
         ? Duration.zero
@@ -291,9 +305,7 @@ class CodexAuthSectionState extends State<CodexAuthSection> {
     }
     if (_state == null || !_state!.ok) {
       return _ErrorView(
-        message: _state?.error.isNotEmpty == true
-            ? _state!.error
-            : 'Không tải được trạng thái Codex. Nếu chưa cài CLI, chạy: npm i -g @openai/codex',
+        message: _state?.error.isNotEmpty == true ? _state!.error : 'Không tải được trạng thái Codex. Nếu chưa cài CLI, chạy: npm i -g @openai/codex',
         onRetry: reload,
         textTheme: textTheme,
       );
@@ -308,12 +320,12 @@ class CodexAuthSectionState extends State<CodexAuthSection> {
         onLogout: _confirmLogout,
       );
     } else if (state.awaitingLogin) {
-      actionBody = _WaitingLoginSection(
+      actionBody = AccountLoginPanel(
+        id: 'codex',
         key: const ValueKey('codex-waiting-login'),
         url: state.loginUrl,
         busy: _busy,
         busyLabel: _busyLabel,
-        onOpen: () => _openLink(state.loginUrl),
         onCancel: _cancelLogin,
       );
     } else {
@@ -385,116 +397,6 @@ class _LoggedOutSection extends StatelessWidget {
             : const Icon(Icons.login_rounded),
         label: Text(busyLabel ?? 'Đăng nhập bằng ChatGPT'),
       ),
-    );
-  }
-}
-
-class _WaitingLoginSection extends StatelessWidget {
-  const _WaitingLoginSection({
-    super.key,
-    required this.url,
-    required this.busy,
-    required this.busyLabel,
-    required this.onOpen,
-    required this.onCancel,
-  });
-
-  final String url;
-  final bool busy;
-  final String? busyLabel;
-  final VoidCallback onOpen;
-  final VoidCallback onCancel;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = context.scheme;
-    final textTheme = Theme.of(context).textTheme;
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Text(
-          '1. Mở link và đăng nhập tài khoản ChatGPT của bạn.\n'
-          '2. Sau khi hoàn tất trên trình duyệt, trạng thái sẽ tự cập nhật qua máy chủ.',
-          style: textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
-        ),
-        const SizedBox(height: 10),
-        Material(
-          color: scheme.surfaceContainerLow,
-          borderRadius: BorderRadius.circular(12),
-          child: Padding(
-            padding: const EdgeInsets.all(12),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (url.isNotEmpty) ...[
-                  SelectableText(
-                    url,
-                    maxLines: 3,
-                    style: textTheme.bodySmall?.copyWith(
-                      fontFamily: 'monospace',
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      FilledButton.tonalIcon(
-                        key: const Key('codex-open-link'),
-                        onPressed: busy ? null : onOpen,
-                        icon: const Icon(Icons.open_in_new_rounded, size: 18),
-                        label: const Text('Mở link'),
-                      ),
-                      OutlinedButton.icon(
-                        key: const Key('codex-copy-link'),
-                        onPressed: busy
-                            ? null
-                            : () {
-                                Clipboard.setData(ClipboardData(text: url));
-                                ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-                                  const SnackBar(
-                                    content: Text('Đã sao chép link'),
-                                  ),
-                                );
-                              },
-                        icon: const Icon(Icons.copy_rounded, size: 18),
-                        label: const Text('Sao chép'),
-                      ),
-                    ],
-                  ),
-                ] else
-                  Row(
-                    children: [
-                      const ThrottledSpinner(size: 16, strokeWidth: 2),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          'Đang chờ link đăng nhập từ máy chủ…',
-                          style: textTheme.bodySmall?.copyWith(
-                            color: scheme.onSurfaceVariant,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-              ],
-            ),
-          ),
-        ),
-        const SizedBox(height: 10),
-        Align(
-          alignment: Alignment.centerRight,
-          child: TextButton.icon(
-            key: const Key('codex-cancel-login'),
-            onPressed: busy ? null : onCancel,
-            icon: busy
-                ? const ThrottledSpinner(size: 14, strokeWidth: 2)
-                : const Icon(Icons.close_rounded, size: 18),
-            label: Text(busyLabel ?? 'Hủy đăng nhập'),
-          ),
-        ),
-      ],
     );
   }
 }

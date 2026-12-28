@@ -7,6 +7,8 @@ class TrashConversation {
     required this.projectPath,
     required this.source,
     required this.hiddenAt,
+    this.accountId = '',
+    this.accountLabel = '',
   });
 
   final String id;
@@ -20,6 +22,15 @@ class TrashConversation {
   /// Thời điểm ẩn (RFC3339, UTC)
   final String hiddenAt;
 
+  /// Mã tài khoản sandbox (agy, Claude hoặc Codex) của conversation; rỗng = tài khoản chính
+  final String accountId;
+
+  /// Nhãn tài khoản sandbox (ví dụ `Dev`); rỗng khi là tài khoản chính
+  final String accountLabel;
+
+  /// Conversation thuộc tài khoản sandbox (không phải tài khoản chính)
+  bool get isSandbox => accountId.isNotEmpty;
+
   factory TrashConversation.fromJson(Map<String, dynamic> json) {
     return TrashConversation(
       id: '${json['id'] ?? ''}',
@@ -28,6 +39,8 @@ class TrashConversation {
       projectPath: '${json['projectPath'] ?? ''}',
       source: '${json['source'] ?? ''}',
       hiddenAt: '${json['hiddenAt'] ?? ''}',
+      accountId: '${json['accountId'] ?? ''}'.trim(),
+      accountLabel: '${json['accountLabel'] ?? ''}'.trim(),
     );
   }
 }

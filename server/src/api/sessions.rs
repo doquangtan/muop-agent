@@ -57,20 +57,30 @@ pub async fn handle_session_detail(
     .ok()
     .flatten();
     if let Some(sess) = sess {
-        let account_id = sess.id.clone();
-        let is_agy = sess.source == "agy";
+        let sid_for_lookup = sess.id.clone();
+        let source = sess.source.clone();
         let mut body = serde_json::to_value(&sess).unwrap_or_default();
-        // `ConversationSession` chưa có trường này: chèn `agyAccountId` vào JSON chi tiết (rỗng = Main)
-        let account = if is_agy {
-            tokio::task::spawn_blocking(move || scanner::agy_session_account_id(&account_id))
-                .await
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        if let Some(obj) = body.as_object_mut() {
-            obj.insert("agyAccountId".to_string(), json!(account));
-        }
+        // `ConversationSession` chưa có hai trường này: chèn `agyAccountId` (rỗng = Main) và
+        // `cliAccountId` (bỏ qua khi rỗng, khớp `SessionSummary` và `scanner::insert_cli_account_id_json`).
+        let (agy_account, cli_account) = tokio::task::spawn_blocking(move || {
+            let agy = if source == "agy" {
+                scanner::agy_session_account_id(&sid_for_lookup)
+            } else {
+                String::new()
+            };
+            let cli = if crate::cli_sandbox::CliKind::from_provider_key(&source).is_some() {
+                crate::infra::store::get_conversation_cli_account(&sid_for_lookup)
+                    .filter(|row| row.provider == source)
+                    .map(|row| row.account_id)
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            (agy, cli)
+        })
+        .await
+        .unwrap_or_default();
+        inject_session_account_ids(&mut body, &agy_account, &cli_account);
         (StatusCode::OK, Json(body))
     } else {
         (
@@ -276,4 +286,43 @@ pub async fn handle_session_context(
         crate::context_usage::ContextBreakdown::failure("", "Không tính được context (lỗi nội bộ)")
     });
     (StatusCode::OK, Json(json!(result)))
+}
+
+fn inject_session_account_ids(
+    body: &mut serde_json::Value,
+    agy_account_id: &str,
+    cli_account_id: &str,
+) {
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("agyAccountId".to_string(), json!(agy_account_id));
+    }
+    scanner::insert_cli_account_id_json(body, cli_account_id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inject_session_account_ids_sets_agy_and_optional_cli_account_id() {
+        let mut main_cli = json!({ "id": "c1", "source": "claude-cli" });
+        inject_session_account_ids(&mut main_cli, "", "");
+        assert_eq!(main_cli["agyAccountId"], "");
+        assert!(main_cli.get("cliAccountId").is_none());
+
+        let mut sb_claude = json!({ "id": "c2", "source": "claude-cli" });
+        inject_session_account_ids(&mut sb_claude, "", "sb-0123456789ab");
+        assert_eq!(sb_claude["agyAccountId"], "");
+        assert_eq!(sb_claude["cliAccountId"], "sb-0123456789ab");
+
+        let mut sb_codex = json!({ "id": "c3", "source": "codex" });
+        inject_session_account_ids(&mut sb_codex, "", "sb-fedcba987654");
+        assert_eq!(sb_codex["agyAccountId"], "");
+        assert_eq!(sb_codex["cliAccountId"], "sb-fedcba987654");
+
+        let mut sb_agy = json!({ "id": "a1", "source": "agy" });
+        inject_session_account_ids(&mut sb_agy, "sb-111111111111", "");
+        assert_eq!(sb_agy["agyAccountId"], "sb-111111111111");
+        assert!(sb_agy.get("cliAccountId").is_none());
+    }
 }

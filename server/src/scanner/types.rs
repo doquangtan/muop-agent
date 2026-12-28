@@ -1,5 +1,50 @@
 use super::*;
 
+/// Gốc dữ liệu hội thoại của Claude Code hoặc Codex (tài khoản chính hoặc tài khoản sandbox).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CliRoot {
+    /// `None` = tài khoản chính (Main); `Some(id)` = mã tài khoản sandbox (`sb-...`).
+    pub account_id: Option<String>,
+    /// Claude: `<home>/.claude/projects`; Codex: `<home>/.codex` (hoặc `$CODEX_HOME` cho Main).
+    pub root: PathBuf,
+}
+
+impl CliRoot {
+    pub fn main(root: PathBuf) -> Self {
+        Self {
+            account_id: None,
+            root,
+        }
+    }
+
+    pub fn sandbox(account_id: impl Into<String>, root: PathBuf) -> Self {
+        let id = account_id.into();
+        let trimmed = id.trim();
+        Self {
+            account_id: (!trimmed.is_empty()).then(|| trimmed.to_string()),
+            root,
+        }
+    }
+
+    pub fn is_main(&self) -> bool {
+        self.account_id.is_none()
+    }
+
+    /// Mã tài khoản dạng chuỗi cho DTO (`""` = Main; `"sb-..."` = sandbox).
+    pub fn account_id_str(&self) -> &str {
+        self.account_id.as_deref().unwrap_or("")
+    }
+
+    /// Khóa chỉ mục duy nhất theo gốc: Main giữ nguyên `id`, sandbox dùng `<account_id>::<id>`
+    /// (đồng nhất quy ước với `AgyRoot::index_key`).
+    pub fn index_key(&self, id: &str) -> String {
+        match self.account_id.as_deref() {
+            Some(acc) if !acc.is_empty() => format!("{acc}::{id}"),
+            _ => id.to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct DbConversationMeta {
     pub title: String,

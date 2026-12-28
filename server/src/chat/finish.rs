@@ -29,6 +29,44 @@ fn finish_agy_account(
     }
 }
 
+/// Chọn tài khoản CLI (Claude/Codex) của lượt từ liên kết đã lưu (ưu tiên) hoặc tài khoản client yêu cầu.
+/// Trả `Ok(None)` = Main, `Ok(Some(id))` = sandbox, `Err` khi id không hợp lệ (không rơi về Main).
+fn pick_finish_cli_account(
+    linked: Option<&str>,
+    requested: Option<&str>,
+) -> Result<Option<String>, String> {
+    let linked = linked.map(str::trim).filter(|s| !s.is_empty());
+    let requested = requested.map(str::trim).filter(|s| !s.is_empty());
+    normalize_cli_account(linked.or(requested))
+}
+
+/// Tài khoản CLI (Claude/Codex) của lượt vừa kết thúc:
+/// - `Some(None)` = Main
+/// - `Some(Some(id))` = Sandbox `id` (tự gắn lại liên kết `conversation_cli_account` phòng khi init chậm/hết hạn)
+/// - `None` = không xác định được (id lỗi; không bao giờ tự rơi về Main)
+fn finish_cli_account(
+    kind: crate::cli_sandbox::CliKind,
+    cid: &str,
+    requested: Option<&str>,
+) -> Option<Option<String>> {
+    let linked = linked_cli_account_of(kind, cid);
+    match pick_finish_cli_account(linked.as_deref(), requested) {
+        Ok(account) => {
+            if let Some(id) = account.as_deref() {
+                link_conversation_cli_account(kind, Some(id), cid);
+            }
+            Some(account)
+        }
+        Err(e) => {
+            eprintln!(
+                "[CHAT] không xác định được tài khoản {} của '{cid}' khi kết thúc lượt: {e}",
+                kind.provider_key()
+            );
+            None
+        }
+    }
+}
+
 /// Chốt trạng thái cuối của lượt chat, phát session mới và làm mới quota/limit
 pub(super) fn finish_turn(
     ctx: &TurnCtx,
@@ -88,6 +126,11 @@ pub(super) fn finish_turn(
     } else {
         None
     };
+    // Tài khoản Claude/Codex của lượt: gắn lại liên kết nếu conversation mới init chậm/hết hạn,
+    // và dùng để gán lỗi quota + làm mới quota đúng tài khoản (không chạm Main khi chạy sandbox).
+    let cli_account = cli_kind_of(provider).and_then(|kind| {
+        finish_cli_account(kind, &st.tracked_id, ctx.request.agy_account_id.as_deref())
+    });
     let verification = match (&agy_account, stopped) {
         (Some(account), false) => {
             if is_ok {
@@ -120,8 +163,8 @@ pub(super) fn finish_turn(
         if no_answer || (raw.trim().is_empty() && st.rate_limited) {
             match provider {
                 Provider::Agy => agy_no_answer_reason(),
-                Provider::ClaudeCli => claude_no_answer_reason(),
-                Provider::Codex => no_answer_reason_for("Codex", &[]),
+                Provider::ClaudeCli => claude_no_answer_reason_for(cli_account.as_ref()),
+                Provider::Codex => codex_no_answer_reason_for(cli_account.as_ref()),
             }
         } else {
             friendly_error(&raw)
@@ -143,6 +186,9 @@ pub(super) fn finish_turn(
     if retry_scheduled {
         let mut request = ctx.request.clone();
         request.conversation_id = st.tracked_id.clone();
+        if let Some(Some(id)) = &cli_account {
+            request.agy_account_id = Some(id.clone());
+        }
         crate::chat::retry::schedule(
             state,
             request,
@@ -252,9 +298,11 @@ pub(super) fn finish_turn(
         if let Some(account) = &agy_account {
             crate::agy_account::request_refresh_for(account);
         }
+    } else if let Some(account) = &cli_account {
+        // Claude và Codex: chỉ làm mới quota Main khi lượt chạy trên Main; lượt sandbox KHÔNG gọi
+        // `quota_refresh::request` của Main (bài học agy).
+        request_turn_quota_refresh(state, provider, None, account.as_deref());
     }
-    // Claude và Codex: lượt vừa kết thúc thì ghi lại quota của đúng provider đó (nền, không chặn)
-    crate::scanner::quota_refresh::request(state, provider);
 
     let cleanup_state = state.clone();
     let cid_cleanup = st.tracked_id;
@@ -493,6 +541,36 @@ pub(super) fn agy_no_answer_reason() -> String {
 /// Lý do khi lượt Claude kết thúc với giới hạn mà không có thông điệp lỗi: nêu hạn mức đã cạn nếu có.
 pub(super) fn claude_no_answer_reason() -> String {
     quota_report_no_answer_reason("Claude", crate::scanner::claude_quota_report())
+}
+
+/// Lý do không có câu trả lời của Claude theo đúng tài khoản:
+/// Main dùng báo cáo quota Main; sandbox KHÔNG đọc nhầm quota Main (ghi nhãn tài khoản sandbox).
+pub(super) fn claude_no_answer_reason_for(account: Option<&Option<String>>) -> String {
+    match account {
+        Some(None) => claude_no_answer_reason(),
+        Some(Some(id)) => {
+            let label = format!(
+                "Claude · {}",
+                cli_account_label(crate::cli_sandbox::CliKind::Claude, id)
+            );
+            no_answer_reason_for(&label, &[])
+        }
+        None => no_answer_reason_for("Claude", &[]),
+    }
+}
+
+/// Lý do không có câu trả lời của Codex theo đúng tài khoản (sandbox ghi nhãn tài khoản).
+pub(super) fn codex_no_answer_reason_for(account: Option<&Option<String>>) -> String {
+    match account {
+        Some(Some(id)) => {
+            let label = format!(
+                "Codex · {}",
+                cli_account_label(crate::cli_sandbox::CliKind::Codex, id)
+            );
+            no_answer_reason_for(&label, &[])
+        }
+        _ => no_answer_reason_for("Codex", &[]),
+    }
 }
 
 #[cfg(test)]
@@ -807,5 +885,38 @@ mod account_pick_tests {
     #[test]
     fn invalid_account_id_is_error_not_main() {
         assert!(pick_finish_account(None, Some("Bad Id!")).is_err());
+    }
+
+    #[test]
+    fn cli_finish_account_picks_linked_over_requested_and_rejects_invalid() {
+        assert_eq!(
+            pick_finish_cli_account(Some("sb-111111111111"), Some("sb-222222222222")).unwrap(),
+            Some("sb-111111111111".to_string())
+        );
+        assert_eq!(
+            pick_finish_cli_account(None, Some("sb-222222222222")).unwrap(),
+            Some("sb-222222222222".to_string())
+        );
+        assert_eq!(
+            pick_finish_cli_account(Some("  "), Some("sb-222222222222")).unwrap(),
+            Some("sb-222222222222".to_string())
+        );
+        assert_eq!(pick_finish_cli_account(None, None).unwrap(), None);
+        assert_eq!(pick_finish_cli_account(None, Some("main")).unwrap(), None);
+        // Id lỗi không bao giờ rơi về Main
+        assert!(pick_finish_cli_account(None, Some("../bad")).is_err());
+    }
+
+    #[test]
+    fn cli_sandbox_no_answer_reason_names_sandbox_without_main_quota() {
+        let claude_sb = Some(Some("sb-0123456789ab".to_string()));
+        let reason = claude_no_answer_reason_for(claude_sb.as_ref());
+        assert!(reason.contains("Claude ·"), "{reason}");
+        assert!(reason.contains("sb-0123456789ab"), "{reason}");
+
+        let codex_sb = Some(Some("sb-abcdef012345".to_string()));
+        let reason = codex_no_answer_reason_for(codex_sb.as_ref());
+        assert!(reason.contains("Codex ·"), "{reason}");
+        assert!(reason.contains("sb-abcdef012345"), "{reason}");
     }
 }

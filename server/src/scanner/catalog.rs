@@ -112,11 +112,17 @@ pub(crate) fn codex_display_name(slug: &str, display_name: &str) -> String {
 
 /// Lấy model từ app-server. Chưa đăng nhập thì danh sách rỗng (không có model Codex để chọn).
 async fn fetch_codex_models() -> Result<Vec<CodexModel>, String> {
-    let account = crate::codex_auth::read_account().await?;
-    if !account.logged_in {
+    fetch_codex_models_for(None).await
+}
+
+/// Lấy model từ app-server của đúng tài khoản (`None` = Main, `Some(id)` = sandbox).
+/// Spike S2 §6.1: `model/list` vẫn trả model khi chưa đăng nhập, nên luôn kiểm tra `account/read` trước.
+async fn fetch_codex_models_for(account: Option<&str>) -> Result<Vec<CodexModel>, String> {
+    let account_info = crate::codex_auth::read_account_for(account).await?;
+    if !account_info.logged_in {
         return Ok(Vec::new());
     }
-    let v = crate::codex::shared().model_list().await?;
+    let v = crate::codex::client_for(account).model_list().await?;
     Ok(parse_codex_models(&v))
 }
 
@@ -409,6 +415,12 @@ pub fn model_labels() -> HashMap<String, String> {
     for sb in agy_sandbox_models() {
         labels.extend(sb.models.into_iter().map(|m| (m.id, m.label)));
     }
+    for sb in claude_sandbox_models() {
+        labels.extend(sb.models.into_iter().map(|m| (m.id, m.label)));
+    }
+    for sb in codex_sandbox_models() {
+        labels.extend(sb.models.into_iter().map(|m| (m.id, m.label)));
+    }
     // Nhãn model Claude suy ra từ id (không bảng cố định); khóa là id đầy đủ có mức suy luận
     for id in crate::claude::code::claude_model_ids() {
         let model = id.strip_prefix("claude-cli:").unwrap_or(&id);
@@ -634,4 +646,372 @@ pub fn agy_sandbox_models() -> Vec<SandboxAgyModels> {
         });
     }
     out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Model của từng tài khoản Claude Code và Codex sandbox (cache 10 phút, thử lại 60s khi lỗi)
+// ---------------------------------------------------------------------------------------------
+
+const CLI_SANDBOX_MODELS_TTL: Duration = Duration::from_secs(600);
+const CLI_SANDBOX_MODELS_RETRY: Duration = Duration::from_secs(60);
+
+/// Một model của tài khoản Claude/Codex sandbox: id đầy đủ (`claude-cli:...` hoặc `codex:...`) và nhãn hiển thị.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SandboxCliModel {
+    pub id: String,
+    pub label: String,
+}
+
+/// Nhóm model của một tài khoản Claude/Codex sandbox đã đăng nhập.
+#[derive(Debug, Clone)]
+pub struct SandboxCliModels {
+    pub account_id: String,
+    pub label: String,
+    pub models: Vec<SandboxCliModel>,
+}
+
+struct CliModelsCacheEntry {
+    fetched_at: Option<Instant>,
+    retry_at: Option<Instant>,
+    models: Vec<SandboxCliModel>,
+    refreshing: bool,
+}
+
+static SANDBOX_CLAUDE_MODELS: OnceLock<Mutex<HashMap<String, CliModelsCacheEntry>>> =
+    OnceLock::new();
+static SANDBOX_CODEX_MODELS: OnceLock<Mutex<HashMap<String, CliModelsCacheEntry>>> =
+    OnceLock::new();
+
+fn sandbox_claude_models_cache() -> &'static Mutex<HashMap<String, CliModelsCacheEntry>> {
+    SANDBOX_CLAUDE_MODELS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn sandbox_codex_models_cache() -> &'static Mutex<HashMap<String, CliModelsCacheEntry>> {
+    SANDBOX_CODEX_MODELS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn persisted_cli_sandbox_models_key(kind: crate::cli_sandbox::CliKind, id: &str) -> String {
+    match kind {
+        crate::cli_sandbox::CliKind::Claude => format!("claude_sandbox_models:{id}"),
+        crate::cli_sandbox::CliKind::Codex => format!("codex_sandbox_models:{id}"),
+    }
+}
+
+fn load_persisted_cli_sandbox_models(
+    kind: crate::cli_sandbox::CliKind,
+    id: &str,
+) -> Vec<SandboxCliModel> {
+    crate::infra::store::get_app_setting(&persisted_cli_sandbox_models_key(kind, id))
+        .and_then(|raw| serde_json::from_str::<Vec<(String, String)>>(&raw).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, label)| SandboxCliModel { id, label })
+        .collect()
+}
+
+fn save_persisted_cli_sandbox_models(
+    kind: crate::cli_sandbox::CliKind,
+    id: &str,
+    models: &[SandboxCliModel],
+) {
+    let pairs: Vec<(&str, &str)> = models
+        .iter()
+        .map(|m| (m.id.as_str(), m.label.as_str()))
+        .collect();
+    let raw = serde_json::to_string(&pairs).unwrap_or_else(|_| "[]".into());
+    crate::infra::store::set_app_setting(&persisted_cli_sandbox_models_key(kind, id), &raw);
+}
+
+fn cli_sandbox_entry<'a>(
+    map: &'a mut HashMap<String, CliModelsCacheEntry>,
+    kind: crate::cli_sandbox::CliKind,
+    id: &str,
+) -> &'a mut CliModelsCacheEntry {
+    map.entry(id.to_string())
+        .or_insert_with(|| CliModelsCacheEntry {
+            fetched_at: None,
+            retry_at: None,
+            models: load_persisted_cli_sandbox_models(kind, id),
+            refreshing: false,
+        })
+}
+
+fn needs_cli_model_refresh(entry: &CliModelsCacheEntry, now: Instant) -> bool {
+    if entry.refreshing {
+        return false;
+    }
+    if let Some(retry_at) = entry.retry_at {
+        return now >= retry_at;
+    }
+    entry
+        .fetched_at
+        .map(|t| now.duration_since(t) >= CLI_SANDBOX_MODELS_TTL)
+        .unwrap_or(true)
+}
+
+fn apply_cli_model_fetch_result(
+    map: &mut HashMap<String, CliModelsCacheEntry>,
+    kind: crate::cli_sandbox::CliKind,
+    id: &str,
+    result: Result<Vec<SandboxCliModel>, String>,
+    now: Instant,
+) -> Option<Vec<SandboxCliModel>> {
+    let entry = cli_sandbox_entry(map, kind, id);
+    entry.refreshing = false;
+    match result {
+        // `Ok(vec![])` nghĩa là tài khoản đã xác nhận CHƯA đăng nhập -> xóa model cũ
+        Ok(models) => {
+            entry.fetched_at = Some(now);
+            entry.retry_at = if models.is_empty() {
+                Some(now + CLI_SANDBOX_MODELS_RETRY)
+            } else {
+                None
+            };
+            entry.models = models.clone();
+            Some(models)
+        }
+        // Lỗi tạm thời (CLI/RPC timeout) -> giữ model cũ và thử lại sau 60s
+        Err(_) => {
+            entry.retry_at = Some(now + CLI_SANDBOX_MODELS_RETRY);
+            None
+        }
+    }
+}
+
+/// Lấy danh sách model của tài khoản Claude sandbox `id` qua `control::query_for` (`initialize`).
+/// Chưa đăng nhập trả `Ok(Vec::new())` để không hiện model.
+pub fn fetch_sandbox_claude_models(id: &str) -> Result<Vec<SandboxCliModel>, String> {
+    crate::cli_sandbox::validate_id(id)?;
+    if !crate::claude::code::claude_account_for(Some(id)).0 {
+        return Ok(Vec::new());
+    }
+    let ids = crate::claude::code::fetch_claude_models_for(Some(id))?;
+    let levels = crate::claude::code::effort_levels_for(Some(id));
+    let models: Vec<SandboxCliModel> = ids
+        .into_iter()
+        .map(|full_id| {
+            let model = full_id.strip_prefix("claude-cli:").unwrap_or(&full_id);
+            let (base, _) = crate::claude::code::split_effort_with(model, &levels);
+            SandboxCliModel {
+                id: full_id,
+                label: crate::claude::code::claude_display_name(&base),
+            }
+        })
+        .collect();
+    Ok(models)
+}
+
+/// Lấy danh sách model của tài khoản Codex sandbox `id` qua `model/list` của client tài khoản đó.
+/// Chưa đăng nhập trả `Ok(Vec::new())` để không hiện model.
+pub fn fetch_sandbox_codex_models(id: &str) -> Result<Vec<SandboxCliModel>, String> {
+    crate::cli_sandbox::validate_id(id)?;
+    let fetched = crate::codex_auth::run_sync(async {
+        tokio::time::timeout(CODEX_FETCH_TIMEOUT, fetch_codex_models_for(Some(id)))
+            .await
+            .unwrap_or_else(|_| Err("hết thời gian chờ model Codex".to_string()))
+    })
+    .and_then(|r| r)?;
+    Ok(fetched
+        .into_iter()
+        .map(|m| SandboxCliModel {
+            id: m.id,
+            label: m.label,
+        })
+        .collect())
+}
+
+/// Lấy lại model của tài khoản Claude sandbox và ghi cache/DB (chặn luồng; gọi trong job nền).
+pub fn reload_sandbox_claude_models(id: &str) {
+    let result = fetch_sandbox_claude_models(id);
+    if let Err(ref e) = result {
+        eprintln!("[CLAUDE_MODELS] lấy model của tài khoản sandbox {id} lỗi: {e}");
+    }
+    let to_save = sandbox_claude_models_cache()
+        .lock()
+        .ok()
+        .and_then(|mut map| {
+            apply_cli_model_fetch_result(
+                &mut map,
+                crate::cli_sandbox::CliKind::Claude,
+                id,
+                result,
+                Instant::now(),
+            )
+        });
+    if let Some(models) = to_save {
+        save_persisted_cli_sandbox_models(crate::cli_sandbox::CliKind::Claude, id, &models);
+    }
+}
+
+/// Lấy lại model của tài khoản Codex sandbox và ghi cache/DB (chặn luồng; gọi trong job nền).
+pub fn reload_sandbox_codex_models(id: &str) {
+    let result = fetch_sandbox_codex_models(id);
+    if let Err(ref e) = result {
+        eprintln!("[CODEX_MODELS] lấy model của tài khoản sandbox {id} lỗi: {e}");
+    }
+    let to_save = sandbox_codex_models_cache()
+        .lock()
+        .ok()
+        .and_then(|mut map| {
+            apply_cli_model_fetch_result(
+                &mut map,
+                crate::cli_sandbox::CliKind::Codex,
+                id,
+                result,
+                Instant::now(),
+            )
+        });
+    if let Some(models) = to_save {
+        save_persisted_cli_sandbox_models(crate::cli_sandbox::CliKind::Codex, id, &models);
+    }
+}
+
+/// Bỏ model của một tài khoản Claude sandbox (khi đăng xuất hoặc xóa tài khoản).
+#[allow(dead_code)]
+pub fn forget_sandbox_claude_models(id: &str) {
+    if let Ok(mut map) = sandbox_claude_models_cache().lock() {
+        map.remove(id);
+    }
+    save_persisted_cli_sandbox_models(crate::cli_sandbox::CliKind::Claude, id, &[]);
+}
+
+/// Bỏ model của một tài khoản Codex sandbox (khi đăng xuất hoặc xóa tài khoản).
+#[allow(dead_code)]
+pub fn forget_sandbox_codex_models(id: &str) {
+    if let Ok(mut map) = sandbox_codex_models_cache().lock() {
+        map.remove(id);
+    }
+    save_persisted_cli_sandbox_models(crate::cli_sandbox::CliKind::Codex, id, &[]);
+}
+
+fn read_cli_sandbox_models(
+    kind: crate::cli_sandbox::CliKind,
+    cache: &'static Mutex<HashMap<String, CliModelsCacheEntry>>,
+    reload: fn(&str),
+) -> Vec<SandboxCliModels> {
+    let Ok(rows) = crate::infra::store::list_cli_sandbox_accounts(kind.provider_key()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut to_refresh: Vec<String> = Vec::new();
+    let isolated = crate::infra::isolation::is_isolated();
+    {
+        let Ok(mut map) = cache.lock() else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        for row in rows {
+            let entry = cli_sandbox_entry(&mut map, kind, &row.id);
+            if !isolated && needs_cli_model_refresh(entry, now) {
+                entry.refreshing = true;
+                to_refresh.push(row.id.clone());
+            }
+            if !entry.models.is_empty() {
+                out.push(SandboxCliModels {
+                    account_id: row.id,
+                    label: row.label,
+                    models: entry.models.clone(),
+                });
+            }
+        }
+    }
+    for id in to_refresh {
+        let job_key = format!("{}-sandbox-models-{id}", kind.provider_key());
+        crate::infra::jobs::submit(&job_key, move || {
+            reload(&id);
+            crate::agy_auth::push_meta_update();
+        });
+    }
+    out
+}
+
+/// Model của mọi tài khoản Claude sandbox đang đăng nhập. Chỉ đọc cache (không chặn `/api/meta`);
+/// tài khoản chưa có cache hoặc đã cũ hơn 10 phút sẽ được làm mới nền rồi đẩy `meta:update`.
+pub fn claude_sandbox_models() -> Vec<SandboxCliModels> {
+    read_cli_sandbox_models(
+        crate::cli_sandbox::CliKind::Claude,
+        sandbox_claude_models_cache(),
+        reload_sandbox_claude_models,
+    )
+}
+
+/// Model của mọi tài khoản Codex sandbox đang đăng nhập. Chỉ đọc cache (không chặn `/api/meta`);
+/// tài khoản chưa có cache hoặc đã cũ hơn 10 phút sẽ được làm mới nền rồi đẩy `meta:update`.
+pub fn codex_sandbox_models() -> Vec<SandboxCliModels> {
+    read_cli_sandbox_models(
+        crate::cli_sandbox::CliKind::Codex,
+        sandbox_codex_models_cache(),
+        reload_sandbox_codex_models,
+    )
+}
+
+#[cfg(test)]
+mod cli_sandbox_models_tests {
+    use super::*;
+    use crate::cli_sandbox::CliKind;
+
+    #[test]
+    fn persisted_keys_separate_claude_and_codex_accounts() {
+        assert_eq!(
+            persisted_cli_sandbox_models_key(CliKind::Claude, "sb-000000000001"),
+            "claude_sandbox_models:sb-000000000001"
+        );
+        assert_eq!(
+            persisted_cli_sandbox_models_key(CliKind::Codex, "sb-000000000001"),
+            "codex_sandbox_models:sb-000000000001"
+        );
+    }
+
+    #[test]
+    fn cache_ttl_retry_and_logout_clear_behave_properly() {
+        let mut map: HashMap<String, CliModelsCacheEntry> = HashMap::new();
+        let t0 = Instant::now();
+        let sample = vec![SandboxCliModel {
+            id: "claude-cli:claude-sonnet-5-5-high".into(),
+            label: "Claude Sonnet 5.5".into(),
+        }];
+
+        // Thành công -> lưu model, không retry, trong 10 phút không refresh lại
+        let saved =
+            apply_cli_model_fetch_result(&mut map, CliKind::Claude, "sb-1", Ok(sample.clone()), t0);
+        assert_eq!(saved, Some(sample.clone()));
+        assert!(!needs_cli_model_refresh(
+            &map["sb-1"],
+            t0 + Duration::from_secs(599)
+        ));
+        assert!(needs_cli_model_refresh(
+            &map["sb-1"],
+            t0 + CLI_SANDBOX_MODELS_TTL
+        ));
+
+        // Lỗi tạm thời -> giữ model cũ, chờ 60s mới thử lại
+        let saved_err = apply_cli_model_fetch_result(
+            &mut map,
+            CliKind::Claude,
+            "sb-1",
+            Err("timeout".into()),
+            t0 + CLI_SANDBOX_MODELS_TTL,
+        );
+        assert!(saved_err.is_none());
+        assert_eq!(map["sb-1"].models, sample);
+        assert!(!needs_cli_model_refresh(
+            &map["sb-1"],
+            t0 + CLI_SANDBOX_MODELS_TTL + Duration::from_secs(59)
+        ));
+        assert!(needs_cli_model_refresh(
+            &map["sb-1"],
+            t0 + CLI_SANDBOX_MODELS_TTL + CLI_SANDBOX_MODELS_RETRY
+        ));
+
+        // Chưa đăng nhập (Ok(vec![])) -> xóa model để không hiện model tài khoản đã đăng xuất
+        let cleared = apply_cli_model_fetch_result(
+            &mut map,
+            CliKind::Claude,
+            "sb-1",
+            Ok(Vec::new()),
+            t0 + Duration::from_secs(700),
+        );
+        assert_eq!(cleared, Some(Vec::new()));
+        assert!(map["sb-1"].models.is_empty());
+    }
 }

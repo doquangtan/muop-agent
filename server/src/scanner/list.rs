@@ -1,7 +1,8 @@
 use super::*;
 
-/// Phiên conversation kèm mã tài khoản agy đã quét (`agyAccountId`: rỗng = Main hoặc provider khác).
-/// Do `models.rs` thuộc phạm vi khác, dùng struct bọc này để trả kèm `agyAccountId` không đổi DTO cũ.
+/// Phiên conversation kèm mã tài khoản agy (`agyAccountId`) và mã tài khoản CLI sandbox
+/// (`cliAccountId`: rỗng = Main hoặc provider khác).
+/// Dùng struct bọc này để giữ nguyên `ConversationSession` (tránh thêm trường bắt buộc vào ~9 struct literal).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScannedSessionWithAccount {
@@ -9,6 +10,47 @@ pub struct ScannedSessionWithAccount {
     pub session: ConversationSession,
     #[serde(default)]
     pub agy_account_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cli_account_id: String,
+}
+
+/// Tra mã tài khoản CLI sandbox (`""` = Main / không tìm thấy; `"sb-..."` = sandbox) của một conversation.
+pub fn cli_session_account_id(session_id: &str) -> String {
+    if let Some(linked) = crate::infra::store::get_conversation_cli_account(session_id) {
+        return linked.account_id;
+    }
+    crate::claude::code::resolve_root_of(session_id)
+        .or_else(|| codex_rollout::resolve_root_of(session_id))
+        .and_then(|(root, _)| root.account_id)
+        .unwrap_or_default()
+}
+
+/// Quét và gộp phiên Claude Code / Codex trên danh sách `roots` (Main + mọi gốc sandbox).
+/// - Bỏ qua gốc không tồn tại trên đĩa.
+/// - Gắn `cli_account_id` đúng theo gốc đã quét.
+/// - Hai gốc trùng `session.id` vẫn được giữ thành hai phần tử riêng biệt (không ghi đè nhau).
+pub fn scan_cli_sessions_in_roots<F>(
+    roots: &[CliRoot],
+    mut read_root: F,
+) -> Vec<ScannedSessionWithAccount>
+where
+    F: FnMut(&CliRoot) -> Vec<ConversationSession>,
+{
+    let mut out = Vec::new();
+    for root in roots {
+        if !root.root.is_dir() {
+            continue;
+        }
+        let account_id = root.account_id_str().to_string();
+        for session in read_root(root) {
+            out.push(ScannedSessionWithAccount {
+                session,
+                agy_account_id: String::new(),
+                cli_account_id: account_id.clone(),
+            });
+        }
+    }
+    out
 }
 
 /// Tra mã tài khoản agy (`""` = Main / không tìm thấy; `"sb-..."` = sandbox) của một conversation.
@@ -420,6 +462,7 @@ pub(super) fn scan_agy_sessions_in_roots(
         let agy_ctx = agy_context_for(&parsed.id, &parsed.updated_at.to_rfc3339());
         sessions.push(ScannedSessionWithAccount {
             agy_account_id: root.account_id.clone(),
+            cli_account_id: String::new(),
             session: ConversationSession {
                 id: parsed.id.clone(),
                 title: parsed.title.clone(),
@@ -468,7 +511,7 @@ pub(super) fn scan_agy_sessions_in_roots(
     sessions
 }
 
-/// Mọi conversation trên đĩa (gộp Main + mọi tài khoản sandbox + Claude + Codex), kèm `agyAccountId`.
+/// Mọi conversation trên đĩa (gộp Main + mọi tài khoản sandbox + Claude + Codex), kèm mã tài khoản từng gốc.
 pub fn scan_all_sessions_unfiltered_with_accounts(
     active_streams: &HashMap<String, ChatTurnStreamState>,
     active_id: Option<&str>,
@@ -478,24 +521,34 @@ pub fn scan_all_sessions_unfiltered_with_accounts(
     let mut sessions =
         scan_agy_sessions_in_roots(&roots, active_streams, active_id, max_sessions, true);
 
-    // Session của Claude Code CLI (~/.claude/projects) được gộp chung vào danh sách
-    sessions.extend(
-        crate::claude::code::scan_sessions(active_streams)
-            .into_iter()
-            .map(|session| ScannedSessionWithAccount {
-                session,
-                agy_account_id: String::new(),
-            }),
-    );
-    // Session của Codex (~/.codex/sessions, rollout JSONL)
-    sessions.extend(
-        codex_rollout::scan_sessions(active_streams)
-            .into_iter()
-            .map(|session| ScannedSessionWithAccount {
-                session,
-                agy_account_id: String::new(),
-            }),
-    );
+    // scan_sessions của mỗi provider gom khóa của TẤT CẢ gốc (kể cả subagent
+    // Claude) rồi prune đúng một lần. Vẫn gọi khi Main chưa có thư mục.
+    for kind in [CliKind::Claude, CliKind::Codex] {
+        let main = match kind {
+            CliKind::Claude => crate::claude::code::scan_sessions(active_streams),
+            CliKind::Codex => codex_rollout::scan_sessions(&codex_streams_for(active_streams, "")),
+        };
+        sessions.extend(main.into_iter().map(|session| ScannedSessionWithAccount {
+            session,
+            agy_account_id: String::new(),
+            cli_account_id: String::new(),
+        }));
+        let mut sandboxes = cli_roots(kind);
+        sandboxes.retain(|root| !root.is_main());
+        sessions.extend(scan_cli_sessions_in_roots(&sandboxes, |root| {
+            let account = root.account_id.as_deref();
+            match kind {
+                CliKind::Claude => {
+                    crate::claude::code::scan_sessions_in_root(&root.root, active_streams, account)
+                }
+                CliKind::Codex => codex_rollout::scan_sessions_in_root(
+                    &root.root,
+                    &codex_streams_for(active_streams, root.account_id_str()),
+                    account,
+                ),
+            }
+        }));
+    }
     for item in &mut sessions {
         crate::scanner::strip_pm_context_in_steps(&mut item.session.steps);
     }
@@ -516,7 +569,7 @@ pub fn scan_all_sessions_unfiltered(
         .collect()
 }
 
-/// Conversation hiển thị trong muop kèm `agyAccountId`: bỏ conversation đã ẩn và project đã ẩn.
+/// Conversation hiển thị trong muop kèm mã tài khoản từng gốc: bỏ conversation đã ẩn và project đã ẩn.
 pub fn scan_all_sessions_with_accounts(
     active_streams: &HashMap<String, ChatTurnStreamState>,
     active_id: Option<&str>,
@@ -620,16 +673,51 @@ pub fn scan_all_sessions_with_accounts(
     sessions
 }
 
+/// Giữ gốc đã quét cho sessions:list. Các caller chỉ cần dữ liệu project
+/// vẫn có thể mượn slice hoặc lấy các session theo giá trị như trước.
+pub struct SessionList {
+    sessions: Vec<ConversationSession>,
+    accounts: Vec<(String, String)>,
+}
+
+impl std::ops::Deref for SessionList {
+    type Target = [ConversationSession];
+    fn deref(&self) -> &Self::Target {
+        &self.sessions
+    }
+}
+
+impl IntoIterator for SessionList {
+    type Item = ConversationSession;
+    type IntoIter = std::vec::IntoIter<Self::Item>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.sessions.into_iter()
+    }
+}
+
+impl SummarySource for SessionList {
+    fn entries_with_accounts(
+        &self,
+    ) -> impl Iterator<Item = (&ConversationSession, String, String)> {
+        self.sessions
+            .iter()
+            .zip(self.accounts.iter().cloned())
+            .map(|(s, (agy, cli))| (s, agy, cli))
+    }
+}
+
 /// Conversation hiển thị trong muop: bỏ conversation đã ẩn và conversation thuộc project đã ẩn
 pub fn scan_all_sessions(
     active_streams: &HashMap<String, ChatTurnStreamState>,
     active_id: Option<&str>,
     max_sessions: usize,
-) -> Vec<ConversationSession> {
-    scan_all_sessions_with_accounts(active_streams, active_id, max_sessions)
-        .into_iter()
-        .map(|s| s.session)
-        .collect()
+) -> SessionList {
+    let (sessions, accounts) =
+        scan_all_sessions_with_accounts(active_streams, active_id, max_sessions)
+            .into_iter()
+            .map(|s| (s.session, (s.agy_account_id, s.cli_account_id)))
+            .unzip();
+    SessionList { sessions, accounts }
 }
 
 #[cfg(test)]
@@ -818,6 +906,87 @@ mod multi_root_list_tests {
         assert_eq!(main_only.agy_account_id, "");
 
         prune_summary_cache_roots(&[]);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn fake_cli_session(id: &str, title: &str, source: &str) -> ConversationSession {
+        ConversationSession {
+            id: id.to_string(),
+            title: title.to_string(),
+            created_at: "2026-12-28T10:00:00Z".to_string(),
+            updated_at: "2026-12-28T10:00:00Z".to_string(),
+            status: "completed".to_string(),
+            current_phase: "completed".to_string(),
+            steps: Vec::new(),
+            subagent_lanes: Vec::new(),
+            lanes_loaded: false,
+            files_touched: Vec::new(),
+            commands_run: Vec::new(),
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            total_cache_tokens: 0,
+            project_name: "p".to_string(),
+            project_path: "/tmp/p".to_string(),
+            is_simulated: false,
+            pending_plans: Vec::new(),
+            git_sync_status: None,
+            is_interrupted: false,
+            interrupted_reason: None,
+            custom_agents: Vec::new(),
+            available_agents: Vec::new(),
+            has_parallel_flow: false,
+            source: source.to_string(),
+            context_tokens: 0,
+            context_model: String::new(),
+            selected_model: String::new(),
+            pinned: false,
+            merged_members: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn cli_scan_merges_main_and_sandbox_same_id_without_mixing_and_skips_missing_root() {
+        let base = temp_dir("cli-merge");
+        let main_dir = base.join("main");
+        let sb_dir = base.join("sb-claude");
+        let missing_dir = base.join("gone");
+        fs::create_dir_all(&main_dir).unwrap();
+        fs::create_dir_all(&sb_dir).unwrap();
+
+        let roots = vec![
+            CliRoot::main(main_dir),
+            CliRoot::sandbox("sb-claude", sb_dir),
+            CliRoot::sandbox("sb-gone", missing_dir),
+        ];
+
+        let scanned = scan_cli_sessions_in_roots(&roots, |root| match root.account_id.as_deref() {
+            None => vec![fake_cli_session("same-id", "Claude Main", "claude-cli")],
+            Some("sb-claude") => {
+                vec![fake_cli_session("same-id", "Claude Sandbox", "claude-cli")]
+            }
+            Some(_) => panic!("missing root must be skipped"),
+        });
+
+        assert_eq!(scanned.len(), 2);
+        let main_item = scanned
+            .iter()
+            .find(|s| s.session.id == "same-id" && s.cli_account_id.is_empty())
+            .expect("main item");
+        assert_eq!(main_item.session.title, "Claude Main");
+        assert_eq!(main_item.agy_account_id, "");
+
+        let sb_item = scanned
+            .iter()
+            .find(|s| s.session.id == "same-id" && s.cli_account_id == "sb-claude")
+            .expect("sandbox item");
+        assert_eq!(sb_item.session.title, "Claude Sandbox");
+        assert_eq!(sb_item.agy_account_id, "");
+
+        let main_json = serde_json::to_value(main_item).unwrap();
+        assert!(main_json.get("cliAccountId").is_none());
+        let sb_json = serde_json::to_value(sb_item).unwrap();
+        assert_eq!(sb_json["cliAccountId"], "sb-claude");
+
         let _ = fs::remove_dir_all(&base);
     }
 }

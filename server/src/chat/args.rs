@@ -305,6 +305,239 @@ pub(crate) fn link_conversation_account(account: &crate::agy_account::AccountKey
     }
 }
 
+// ---------------------------------------------------------------------------
+// Tài khoản CLI sandbox dùng chung cho Claude Code và Codex (Main hoặc bwrap)
+// ---------------------------------------------------------------------------
+
+/// Ánh xạ [`Provider`] sang [`crate::cli_sandbox::CliKind`] (`None` với agy).
+pub(crate) fn cli_kind_of(provider: Provider) -> Option<crate::cli_sandbox::CliKind> {
+    match provider {
+        Provider::ClaudeCli => Some(crate::cli_sandbox::CliKind::Claude),
+        Provider::Codex => Some(crate::cli_sandbox::CliKind::Codex),
+        Provider::Agy => None,
+    }
+}
+
+/// Tên hiển thị tiếng Việt ngắn của CLI sandbox (`Claude` / `Codex`).
+pub(crate) fn cli_provider_display_name(kind: crate::cli_sandbox::CliKind) -> &'static str {
+    match kind {
+        crate::cli_sandbox::CliKind::Claude => "Claude",
+        crate::cli_sandbox::CliKind::Codex => "Codex",
+    }
+}
+
+/// Lỗi khi cố đổi tài khoản Claude/Codex của conversation đã có lượt chạy.
+pub(crate) fn cli_account_change_error(kind: crate::cli_sandbox::CliKind) -> String {
+    format!(
+        "Không đổi được tài khoản {} của cuộc hội thoại đã có lượt chạy: lịch sử gắn với dữ liệu của tài khoản hiện tại, đổi sẽ mất lịch sử. Hãy tạo cuộc hội thoại mới để dùng tài khoản khác.",
+        cli_provider_display_name(kind)
+    )
+}
+
+/// Lỗi khi tài khoản Claude/Codex sandbox không tồn tại trong DB. Không bao giờ rơi về Main.
+pub(crate) fn cli_account_not_found_error(kind: crate::cli_sandbox::CliKind, id: &str) -> String {
+    format!(
+        "Không tìm thấy tài khoản {} sandbox '{id}'",
+        cli_provider_display_name(kind)
+    )
+}
+
+/// Lỗi khi tài khoản Claude/Codex sandbox chưa đăng nhập. Không bao giờ rơi về Main.
+pub(crate) fn cli_account_not_logged_in_error(
+    kind: crate::cli_sandbox::CliKind,
+    label: &str,
+) -> String {
+    format!(
+        "Tài khoản {} sandbox {label} chưa đăng nhập",
+        cli_provider_display_name(kind)
+    )
+}
+
+/// Nhãn hiển thị của tài khoản CLI sandbox (tên người dùng đặt, hoặc mã nếu chưa có/không đọc được).
+pub(crate) fn cli_account_label(kind: crate::cli_sandbox::CliKind, id: &str) -> String {
+    match crate::infra::store::get_cli_sandbox_account(kind.provider_key(), id) {
+        Ok(Some(row)) if !row.label.trim().is_empty() => row.label,
+        _ => id.to_string(),
+    }
+}
+
+/// Chuẩn hóa mã tài khoản CLI (`None`, rỗng hoặc `"main"` = Main -> `Ok(None)`; sandbox phải qua `validate_id`).
+pub(crate) fn normalize_cli_account(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(trimmed) = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("main"))
+    else {
+        return Ok(None);
+    };
+    crate::cli_sandbox::validate_id(trimmed)?;
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Đọc mã tài khoản CLI sandbox đã gắn với `conversation_id` cho đúng `kind` (`None` = Main hoặc provider khác).
+pub(crate) fn linked_cli_account_of(
+    kind: crate::cli_sandbox::CliKind,
+    conversation_id: &str,
+) -> Option<String> {
+    let cid = conversation_id.trim();
+    if cid.is_empty() {
+        return None;
+    }
+    crate::infra::store::get_conversation_cli_account(cid)
+        .filter(|row| row.provider == kind.provider_key())
+        .map(|row| row.account_id)
+}
+
+/// Chọn tài khoản cho lượt chat của cả ba provider (`Agy`, `ClaudeCli`, `Codex`) từ liên kết đã lưu
+/// và tài khoản client yêu cầu (`agyAccountId` / `cliAccountId` / hậu tố `@id`).
+///
+/// - Trả `Ok(None)` = Main, `Ok(Some(id))` = tài khoản sandbox hợp lệ.
+/// - Conversation cũ (`is_resume = true`) giữ tài khoản đã gắn; yêu cầu tài khoản khác bị từ chối.
+/// - Conversation mới dùng tài khoản được yêu cầu (thiếu = Main).
+pub(crate) fn resolve_turn_account_for(
+    provider: Provider,
+    linked: Option<&str>,
+    requested: Option<&str>,
+    is_resume: bool,
+) -> Result<Option<String>, String> {
+    match provider {
+        Provider::Agy => match resolve_turn_account(linked, requested, is_resume)? {
+            crate::agy_account::AccountKey::Main => Ok(None),
+            crate::agy_account::AccountKey::Sandbox(id) => Ok(Some(id)),
+        },
+        Provider::ClaudeCli | Provider::Codex => {
+            let kind = cli_kind_of(provider).expect("ClaudeCli/Codex luôn có CliKind");
+            let current = normalize_cli_account(linked)?;
+            let Some(req_raw) = requested.map(str::trim) else {
+                return Ok(current);
+            };
+            let wanted = normalize_cli_account(Some(req_raw))?;
+            if is_resume && wanted != current {
+                return Err(cli_account_change_error(kind));
+            }
+            Ok(wanted)
+        }
+    }
+}
+
+/// Kiểm tra tài khoản CLI sandbox tồn tại và đã đăng nhập (hàm thuần có thể tiêm backend để test).
+/// Main (`None`) trả `Ok(None)` ngay mà không chạm DB/CLI. Sandbox thiếu hoặc chưa đăng nhập trả lỗi
+/// tiếng Việt rõ ràng, KHÔNG BAO GIỜ rơi về Main.
+pub(crate) fn verify_cli_account_ready_with<F, G>(
+    kind: crate::cli_sandbox::CliKind,
+    account: Option<&str>,
+    lookup_label: F,
+    check_logged_in: G,
+) -> Result<Option<String>, String>
+where
+    F: FnOnce(&str) -> Result<Option<String>, String>,
+    G: FnOnce(&str) -> Result<bool, String>,
+{
+    let Some(id) = normalize_cli_account(account)? else {
+        return Ok(None);
+    };
+    let Some(raw_label) = lookup_label(&id)? else {
+        return Err(cli_account_not_found_error(kind, &id));
+    };
+    let label = if raw_label.trim().is_empty() {
+        id.clone()
+    } else {
+        raw_label
+    };
+    if !check_logged_in(&id)? {
+        return Err(cli_account_not_logged_in_error(kind, &label));
+    }
+    Ok(Some(id))
+}
+
+/// Ghi liên kết conversation → tài khoản CLI sandbox (Claude/Codex). Main không cần liên kết.
+pub(crate) fn link_conversation_cli_account(
+    kind: crate::cli_sandbox::CliKind,
+    account: Option<&str>,
+    cid: &str,
+) {
+    let Some(id) = account
+        .map(str::trim)
+        .filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case("main"))
+    else {
+        return;
+    };
+    let cid = cid.trim();
+    if cid.is_empty() || cid == "new" || cid.starts_with("sim-") {
+        return;
+    }
+    if let Some(existing) = crate::infra::store::get_conversation_cli_account(cid) {
+        if existing.provider == kind.provider_key() && existing.account_id == id {
+            return;
+        }
+    }
+    if let Err(e) = crate::infra::store::set_conversation_cli_account(cid, kind.provider_key(), id)
+    {
+        eprintln!(
+            "[CLI_ACCOUNT] không gắn conversation {cid} với tài khoản {} sandbox {id}: {e}",
+            kind.provider_key()
+        );
+    }
+}
+
+/// Quyết định đích làm mới quota khi một lượt bắt đầu hoặc kết thúc (hàm thuần để kiểm thử).
+/// Đảm bảo lượt sandbox của Claude/Codex KHÔNG BAO GIỜ kích hoạt làm mới quota của tài khoản Main.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum QuotaRefreshTarget {
+    Agy(crate::agy_account::AccountKey),
+    ClaudeMain,
+    CodexMain,
+    /// Tài khoản sandbox Claude/Codex: làm mới đúng tài khoản đó, không chạm Main
+    /// (`quota_refresh::request_for_cli_account`).
+    CliSandbox,
+    None,
+}
+
+pub(crate) fn quota_refresh_target(
+    provider: Provider,
+    agy_account: Option<&crate::agy_account::AccountKey>,
+    cli_account: Option<&str>,
+) -> QuotaRefreshTarget {
+    match provider {
+        Provider::Agy => match agy_account {
+            Some(account) => QuotaRefreshTarget::Agy(account.clone()),
+            None => QuotaRefreshTarget::None,
+        },
+        Provider::ClaudeCli => match normalize_cli_account(cli_account) {
+            Ok(None) => QuotaRefreshTarget::ClaudeMain,
+            Ok(Some(_)) => QuotaRefreshTarget::CliSandbox,
+            Err(_) => QuotaRefreshTarget::None,
+        },
+        Provider::Codex => match normalize_cli_account(cli_account) {
+            Ok(None) => QuotaRefreshTarget::CodexMain,
+            Ok(Some(_)) => QuotaRefreshTarget::CliSandbox,
+            Err(_) => QuotaRefreshTarget::None,
+        },
+    }
+}
+
+/// Làm mới quota cho đúng tài khoản chạy lượt (Main hoặc sandbox agy).
+/// Lượt Claude/Codex sandbox KHÔNG gọi `quota_refresh::request` của Main.
+pub(crate) fn request_turn_quota_refresh(
+    state: &AppState,
+    provider: Provider,
+    agy_account: Option<&crate::agy_account::AccountKey>,
+    cli_account: Option<&str>,
+) {
+    match quota_refresh_target(provider, agy_account, cli_account) {
+        QuotaRefreshTarget::Agy(account) => crate::agy_account::request_refresh_for(&account),
+        QuotaRefreshTarget::ClaudeMain => {
+            crate::scanner::quota_refresh::request(state, Provider::ClaudeCli)
+        }
+        QuotaRefreshTarget::CodexMain => {
+            crate::scanner::quota_refresh::request(state, Provider::Codex)
+        }
+        QuotaRefreshTarget::CliSandbox => {
+            crate::scanner::quota_refresh::request_for_cli_account(state, provider, cli_account)
+        }
+        QuotaRefreshTarget::None => {}
+    }
+}
+
 #[cfg(test)]
 mod account_routing_tests {
     use super::*;
@@ -407,6 +640,170 @@ mod account_routing_tests {
     #[test]
     fn invalid_account_id_is_rejected() {
         assert!(resolve_turn_account(None, Some("../etc"), false).is_err());
+    }
+
+    #[test]
+    fn resolve_turn_account_three_providers_new_and_resume() {
+        for provider in [Provider::Agy, Provider::ClaudeCli, Provider::Codex] {
+            // Conversation mới: thiếu / rỗng / main -> Main; sandbox hợp lệ -> Some(id)
+            assert_eq!(
+                resolve_turn_account_for(provider, None, None, false).unwrap(),
+                None
+            );
+            assert_eq!(
+                resolve_turn_account_for(provider, None, Some(""), false).unwrap(),
+                None
+            );
+            assert_eq!(
+                resolve_turn_account_for(provider, None, Some("main"), false).unwrap(),
+                None
+            );
+            assert_eq!(
+                resolve_turn_account_for(provider, None, Some("sb-0123456789ab"), false).unwrap(),
+                Some("sb-0123456789ab".to_string())
+            );
+            // Conversation cũ: giữ tài khoản đã gắn khi không yêu cầu; trùng thì cho qua
+            assert_eq!(
+                resolve_turn_account_for(provider, Some("sb-0123456789ab"), None, true).unwrap(),
+                Some("sb-0123456789ab".to_string())
+            );
+            assert_eq!(
+                resolve_turn_account_for(
+                    provider,
+                    Some("sb-0123456789ab"),
+                    Some("sb-0123456789ab"),
+                    true
+                )
+                .unwrap(),
+                Some("sb-0123456789ab".to_string())
+            );
+            assert_eq!(
+                resolve_turn_account_for(provider, None, Some("main"), true).unwrap(),
+                None
+            );
+            // Đổi tài khoản sau lượt đầu bị từ chối ở cả ba provider (Main↔sandbox và sandbox↔sandbox)
+            assert!(
+                resolve_turn_account_for(provider, None, Some("sb-0123456789ab"), true).is_err()
+            );
+            assert!(resolve_turn_account_for(
+                provider,
+                Some("sb-0123456789ab"),
+                Some("main"),
+                true
+            )
+            .is_err());
+            assert!(resolve_turn_account_for(
+                provider,
+                Some("sb-0123456789ab"),
+                Some("sb-fedcba987654"),
+                true
+            )
+            .is_err());
+            // Mã tài khoản không hợp lệ luôn bị từ chối, không rơi về Main
+            assert!(resolve_turn_account_for(provider, None, Some("../escape"), false).is_err());
+            assert!(resolve_turn_account_for(provider, None, Some("SB-UPPER"), false).is_err());
+        }
+    }
+
+    #[test]
+    fn verify_cli_account_ready_rejects_missing_or_logged_out_without_falling_back_to_main() {
+        use crate::cli_sandbox::CliKind;
+        for kind in [CliKind::Claude, CliKind::Codex] {
+            // Main không cần tra DB/auth
+            assert_eq!(
+                verify_cli_account_ready_with(
+                    kind,
+                    None,
+                    |_| unreachable!("Main không tra DB"),
+                    |_| unreachable!("Main không kiểm đăng nhập"),
+                )
+                .unwrap(),
+                None
+            );
+            assert_eq!(
+                verify_cli_account_ready_with(
+                    kind,
+                    Some("main"),
+                    |_| unreachable!("Main không tra DB"),
+                    |_| unreachable!("Main không kiểm đăng nhập"),
+                )
+                .unwrap(),
+                None
+            );
+            // Sandbox tồn tại và đã đăng nhập
+            assert_eq!(
+                verify_cli_account_ready_with(
+                    kind,
+                    Some("sb-0123456789ab"),
+                    |_| Ok(Some("Công việc".to_string())),
+                    |_| Ok(true),
+                )
+                .unwrap(),
+                Some("sb-0123456789ab".to_string())
+            );
+            // Sandbox không tồn tại -> lỗi tiếng Việt, KHÔNG rơi về Main
+            let err = verify_cli_account_ready_with(
+                kind,
+                Some("sb-000000000000"),
+                |_| Ok(None),
+                |_| unreachable!("không kiểm đăng nhập khi không tồn tại"),
+            )
+            .unwrap_err();
+            assert!(err.contains("Không tìm thấy tài khoản"), "{err}");
+            assert!(err.contains("sb-000000000000"), "{err}");
+
+            // Sandbox chưa đăng nhập -> lỗi tiếng Việt kèm nhãn, KHÔNG rơi về Main
+            let err = verify_cli_account_ready_with(
+                kind,
+                Some("sb-0123456789ab"),
+                |_| Ok(Some("Công việc".to_string())),
+                |_| Ok(false),
+            )
+            .unwrap_err();
+            assert!(err.contains("Công việc"), "{err}");
+            assert!(err.contains("chưa đăng nhập"), "{err}");
+
+            // Mã sai định dạng -> lỗi trước khi tra DB
+            assert!(verify_cli_account_ready_with(
+                kind,
+                Some("../bad"),
+                |_| unreachable!(),
+                |_| unreachable!(),
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn quota_refresh_target_never_hits_main_for_cli_sandbox() {
+        assert_eq!(
+            quota_refresh_target(Provider::ClaudeCli, None, None),
+            QuotaRefreshTarget::ClaudeMain
+        );
+        assert_eq!(
+            quota_refresh_target(Provider::ClaudeCli, None, Some("main")),
+            QuotaRefreshTarget::ClaudeMain
+        );
+        assert_eq!(
+            quota_refresh_target(Provider::ClaudeCli, None, Some("sb-0123456789ab")),
+            QuotaRefreshTarget::CliSandbox
+        );
+        assert_eq!(
+            quota_refresh_target(Provider::Codex, None, None),
+            QuotaRefreshTarget::CodexMain
+        );
+        assert_eq!(
+            quota_refresh_target(Provider::Codex, None, Some("sb-0123456789ab")),
+            QuotaRefreshTarget::CliSandbox
+        );
+        assert_eq!(
+            quota_refresh_target(Provider::Agy, Some(&AccountKey::Main), None),
+            QuotaRefreshTarget::Agy(AccountKey::Main)
+        );
+        assert_eq!(
+            quota_refresh_target(Provider::Agy, Some(&sandbox("sb-0123456789ab")), None),
+            QuotaRefreshTarget::Agy(sandbox("sb-0123456789ab"))
+        );
     }
 }
 

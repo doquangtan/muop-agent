@@ -327,6 +327,7 @@ lsof -i :8787
 | 8.6l | Đăng nhập/đăng xuất agy, hai hub agy, ACP, kẹt `verifying`, deadlock `*_slot()` | đụng đăng nhập agy, hub, email/quota agy | `docs/handoff/8.6l-dang-nhap-agy-hub.md` |
 | 8.6m | Wizard Khởi tạo, cài tool, apt/brew, thư mục project, "Máy này" | đụng wizard, cài tool, thư mục project | `docs/handoff/8.6m-khoi-tao-server-setup.md` |
 | 8.31 | Agy trong sandbox bwrap theo tài khoản: HOME riêng, hub và scanner theo tài khoản | đụng tài khoản sandbox, bwrap, hub theo tài khoản | `docs/handoff/8.31-agy-sandbox-bwrap.md` |
+| 8.32 | Sandbox Claude/Codex theo tài khoản, auth, app-server, scanner, PM, bot và Flutter | đụng tài khoản Claude/Codex sandbox | `docs/handoff/8.32-cli-sandbox-claude-codex.md` |
 
 **Bots**
 

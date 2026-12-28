@@ -139,6 +139,7 @@ pub fn merge_steps(parts: Vec<Vec<AgentStep>>) -> Vec<AgentStep> {
 pub fn provider_display_label(source: &str) -> String {
     match source {
         "claude-cli" => "Claude Code".to_string(),
+        "codex" => "Codex".to_string(),
         "agy" => "Antigravity".to_string(),
         other => other.to_string(),
     }
@@ -952,5 +953,50 @@ mod tests {
             merge_thread_sessions(claude.clone(), vec![(claude, false), (agy, true)], false);
         assert_eq!(merged.status, "running");
         assert!(!merged.is_interrupted);
+    }
+
+    #[test]
+    fn same_provider_sandbox_chain_keeps_root_and_tracks_latest_active_member() {
+        // Claude Main -> Claude sandbox 1 -> Claude sandbox 2 trong cùng chuỗi
+        let edges = vec![
+            edge("c-main", "c-sb1", "2026-12-28T10:00:00", 4),
+            edge("c-sb1", "c-main", "2026-12-28T10:00:00", -1),
+            edge("c-sb1", "c-sb2", "2026-12-28T11:00:00", 9),
+            edge("c-sb2", "c-sb1", "2026-12-28T11:00:00", -1),
+        ];
+        let mut infos = HashMap::new();
+        infos.insert(
+            "c-main".to_string(),
+            info("2026-12-28T09:00:00", "claude-cli"),
+        );
+        infos.insert(
+            "c-sb1".to_string(),
+            info("2026-12-28T10:00:00", "claude-cli"),
+        );
+        infos.insert(
+            "c-sb2".to_string(),
+            info("2026-12-28T11:00:00", "claude-cli"),
+        );
+
+        let plans = plan_threads(&edges, &infos);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].root, "c-main");
+        assert_eq!(plans[0].active, "c-sb2");
+        assert_eq!(plans[0].members.len(), 3);
+
+        // Codex Main + Codex sandbox gộp đúng nhãn và trạng thái
+        let codex_main = mk_session("x-main", "codex", "completed", Vec::new());
+        let codex_sb = mk_session("x-sb", "codex", "running", Vec::new());
+        let merged = merge_thread_sessions(
+            codex_main.clone(),
+            vec![(codex_sb, true), (codex_main, false)],
+            true,
+        );
+        assert_eq!(merged.merged_members.len(), 2);
+        assert_eq!(merged.merged_members[0].id, "x-main");
+        assert_eq!(merged.merged_members[0].label, "Codex");
+        assert_eq!(merged.merged_members[1].id, "x-sb");
+        assert_eq!(merged.merged_members[1].label, "Codex");
+        assert_eq!(merged.status, "running");
     }
 }

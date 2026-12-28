@@ -180,7 +180,8 @@ void main() {
       await tester.tap(find.text('1 action'));
       await tester.pumpAndSettle();
       expect(find.text('Phản hồi của Claude Code'), findsNothing);
-      await tester.tap(find.text('Bash: pwd'));
+      expect(find.text('Chạy lệnh'), findsOneWidget);
+      await tester.tap(find.text('pwd'));
       await tester.pumpAndSettle();
       expect(find.text('Bước #1212 • Bash'), findsOneWidget);
       expect(find.text('command: pwd'), findsOneWidget);

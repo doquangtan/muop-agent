@@ -37,7 +37,38 @@ Map<String, dynamic> buildChatSendPayload({
   );
 }
 
-class ChatRepositoryImpl implements AgyAccountAwareChatRepository {
+/// Dựng body `POST /api/chat/handoff`. `agyAccountId` chỉ gắn khi [model] là `agy:*` và khác rỗng.
+/// `accountId` là tài khoản sandbox của conversation ĐÍCH (`main` = tài khoản chính); rỗng/null thì không
+/// có trường, server giữ hành vi cũ.
+Map<String, dynamic> buildHandoffPayload({
+  required String conversationId,
+  required String prompt,
+  required String projectPath,
+  required String model,
+  String? agentName,
+  List<ChatImageAttachment> images = const [],
+  String? clientMessageId,
+  String agyAccountId = '',
+  String? accountId,
+}) {
+  final cliAccount = (accountId ?? '').trim();
+  return <String, dynamic>{
+    'conversationId': conversationId,
+    'prompt': prompt,
+    'projectPath': projectPath,
+    'model': model,
+    'agentName': agentName ?? '',
+    if (agyAccountId.isNotEmpty && isAgyChatModel(model))
+      'agyAccountId': agyAccountId,
+    if (cliAccount.isNotEmpty) 'accountId': cliAccount,
+    'images': images.map((image) => image.toJson()).toList(),
+    if (clientMessageId != null && clientMessageId.isNotEmpty)
+      'clientMessageId': clientMessageId,
+  };
+}
+
+class ChatRepositoryImpl
+    implements AgyAccountAwareChatRepository, CliAccountAwareChatRepository {
   // Giữ tham số gateway để tương thích DI; không còn đăng ký listener chung
   // `chat:stream` vì ChatView dùng `conversation:stream` theo room.
   ChatRepositoryImpl(SocketGateway _);
@@ -160,24 +191,71 @@ class ChatRepositoryImpl implements AgyAccountAwareChatRepository {
     String? agentName,
     List<ChatImageAttachment> images = const [],
     String? clientMessageId,
+  }) => _postHandoff(
+    address: address,
+    conversationId: conversationId,
+    prompt: prompt,
+    projectPath: projectPath,
+    model: model,
+    agentName: agentName,
+    images: images,
+    clientMessageId: clientMessageId,
+    agyAccountId: agyAccountId,
+  );
+
+  /// Bàn giao kèm `accountId` của conversation đích (`main` = tài khoản chính, `sb-...` = sandbox) cho
+  /// Claude/Codex. Thiếu tài khoản thì body không có trường `accountId`.
+  @override
+  Future<ChatSendResult> sendHandoffPromptWithCliAccount({
+    required String address,
+    required String conversationId,
+    required String prompt,
+    required String projectPath,
+    required String model,
+    required String accountId,
+    String? agentName,
+    List<ChatImageAttachment> images = const [],
+    String? clientMessageId,
+  }) => _postHandoff(
+    address: address,
+    conversationId: conversationId,
+    prompt: prompt,
+    projectPath: projectPath,
+    model: model,
+    agentName: agentName,
+    images: images,
+    clientMessageId: clientMessageId,
+    accountId: accountId,
+  );
+
+  Future<ChatSendResult> _postHandoff({
+    required String address,
+    required String conversationId,
+    required String prompt,
+    required String projectPath,
+    required String model,
+    String? agentName,
+    List<ChatImageAttachment> images = const [],
+    String? clientMessageId,
+    String agyAccountId = '',
+    String? accountId,
   }) async {
     final baseUrl = normalizeBaseUrl(address);
     try {
       final reply = await httpRequest(
         'POST',
         Uri.parse('$baseUrl/api/chat/handoff'),
-        json: {
-          'conversationId': conversationId,
-          'prompt': prompt,
-          'projectPath': projectPath,
-          'model': model,
-          'agentName': agentName ?? '',
-          if (agyAccountId.isNotEmpty && isAgyChatModel(model))
-            'agyAccountId': agyAccountId,
-          'images': images.map((image) => image.toJson()).toList(),
-          if (clientMessageId != null && clientMessageId.isNotEmpty)
-            'clientMessageId': clientMessageId,
-        },
+        json: buildHandoffPayload(
+          conversationId: conversationId,
+          prompt: prompt,
+          projectPath: projectPath,
+          model: model,
+          agentName: agentName,
+          images: images,
+          clientMessageId: clientMessageId,
+          agyAccountId: agyAccountId,
+          accountId: accountId,
+        ),
         timeout: const Duration(seconds: 90),
       );
       return _parseSendReply(

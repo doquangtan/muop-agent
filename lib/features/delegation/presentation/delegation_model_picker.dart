@@ -13,8 +13,9 @@ import 'package:muop_agent/features/delegation/domain/account_model.dart';
   Map<String, String> accountLabels = const {},
 }) {
   final levels = resolveEffortLevels(effortLevels);
-  // Model của tài khoản sandbox: tên theo model gốc, thêm nhãn tài khoản (ví dụ "Gemini 4 Neon · Dev")
-  final split = splitAccountModel(model);
+  // Model của tài khoản sandbox (agy, Claude, Codex): tên theo model gốc, thêm nhãn tài khoản
+  // (ví dụ "Gemini 4 Neon · Dev", "Claude Sonnet 5.5 · Dev")
+  final split = splitSandboxModel(model);
   final group = groupModels([split.base], labels, effortLevels: levels).first;
   final effort = parseModelId(split.base, levels: levels).effort;
   final account = split.account;
@@ -104,7 +105,7 @@ class DelegationModelPickerSheet extends StatefulWidget {
   final List<String> effortLevels;
   final Set<String> existing;
 
-  /// Nhãn tài khoản agy sandbox theo mã; model của tài khoản đó hiện trong nhóm Agy kèm nhãn (`· Dev`)
+  /// Nhãn tài khoản sandbox (agy, Claude, Codex) theo mã; model của tài khoản đó hiện trong nhóm CLI của nó kèm nhãn (`· Dev`)
   final Map<String, String> accountLabels;
 
   @override

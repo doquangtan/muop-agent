@@ -6,7 +6,7 @@
 //! - **Codex**: ước tính theo file và từng thành phần từ file rollout JSONL đầy đủ (`codex.rs`), khớp về
 //!   đúng tổng token thật của Codex (`context_tokens`).
 //!
-//! Việc gọi CLI/hub có thể mất 1–2 giây nên kết quả được nhớ ngắn hạn theo (conversation, thời điểm đổi, model).
+//! Việc gọi CLI/hub có thể mất 1–2 giây nên kết quả được nhớ ngắn hạn theo (conversation, provider, tài khoản, thời điểm đổi, model).
 
 use crate::models::ConversationSession;
 use serde::Serialize;
@@ -122,7 +122,7 @@ impl ContextBreakdown {
     }
 }
 
-type CacheKey = (String, String, String);
+type CacheKey = (String, String, String, String, String);
 type Cache = HashMap<CacheKey, (Instant, ContextBreakdown)>;
 static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
 
@@ -166,11 +166,15 @@ pub fn compute(
     force: bool,
 ) -> ContextBreakdown {
     let target = target_conversation_id(id);
-    let Some(session) = crate::scanner::get_single_session_with_streams(&target, streams) else {
+    let Some(found) = crate::scanner::get_single_session_with_account(&target, streams) else {
         return ContextBreakdown::failure(id, "Không tìm thấy conversation trên máy chủ này");
     };
+    let session = found.session;
+    let account = (!found.cli_account_id.is_empty()).then_some(found.cli_account_id.as_str());
     let key = (
-        target.clone(),
+        target,
+        session.source.clone(),
+        account.unwrap_or(&found.agy_account_id).to_owned(),
         session.updated_at.clone(),
         session.selected_model.clone(),
     );
@@ -180,7 +184,10 @@ pub fn compute(
         }
     }
     let mut out = match session.source.as_str() {
-        "claude-cli" => claude_breakdown(&session),
+        "claude-cli" => claude_breakdown(&session, account),
+        "codex" if account.is_some() => {
+            codex::breakdown_for_account(&session, account, &crate::infra::store::context_limits())
+        }
         "codex" => codex::breakdown(&session, &crate::infra::store::context_limits()),
         _ => agy::breakdown(&session, &crate::infra::store::context_limits()),
     };
@@ -192,7 +199,7 @@ pub fn compute(
     out
 }
 
-fn claude_breakdown(session: &ConversationSession) -> ContextBreakdown {
+fn claude_breakdown(session: &ConversationSession, account: Option<&str>) -> ContextBreakdown {
     let cwd = session.project_path.trim();
     if cwd.is_empty() || !std::path::Path::new(cwd).is_dir() {
         return ContextBreakdown::failure(
@@ -202,9 +209,13 @@ fn claude_breakdown(session: &ConversationSession) -> ContextBreakdown {
     }
     let model = claude_model_of(&session.selected_model, &session.context_model);
     let args = crate::chat::claude_context_args(&model, &session.id, cwd);
-    match crate::claude::code::context_usage_raw(&args, cwd) {
+    let usage = match account {
+        Some(_) => crate::claude::code::context_usage_raw_for(account, &args, cwd),
+        None => crate::claude::code::context_usage_raw(&args, cwd),
+    };
+    match usage {
         Ok(raw) => {
-            let instructions = crate::claude::code::find_session_file(&session.id)
+            let instructions = crate::claude::code::find_session_file_for(account, &session.id)
                 .and_then(|path| sources::read_instruction_files(&path));
             parse_claude_with(&session.id, &raw, instructions.as_ref())
         }
@@ -215,7 +226,9 @@ fn claude_breakdown(session: &ConversationSession) -> ContextBreakdown {
 /// Model gửi cho CLI: model đã chọn của conversation (bỏ tiền tố provider), rồi model của lượt gần nhất.
 fn claude_model_of(selected: &str, context: &str) -> String {
     for candidate in [selected, context] {
-        let m = candidate.trim().trim_start_matches("claude-cli:");
+        let m = crate::chat::split_account(candidate)
+            .0
+            .trim_start_matches("claude-cli:");
         if !m.is_empty() && !m.contains(':') {
             return m.to_string();
         }
@@ -585,6 +598,10 @@ mod tests {
     #[test]
     fn claude_model_prefers_selected_without_provider_prefix() {
         assert_eq!(
+            claude_model_of("claude-cli:claude-haiku-5-5-high@sb-123456789abc", "x"),
+            "claude-haiku-5-5-high"
+        );
+        assert_eq!(
             claude_model_of("claude-cli:claude-haiku-5-5-high", "x"),
             "claude-haiku-5-5-high"
         );
@@ -600,12 +617,22 @@ mod tests {
 
     #[test]
     fn cache_hits_only_for_same_key() {
-        let key = ("c1".to_string(), "t1".to_string(), "m".to_string());
+        let key: CacheKey = (
+            "c1".into(),
+            "claude-cli".into(),
+            String::new(),
+            "t1".into(),
+            "m".into(),
+        );
         let mut b = ContextBreakdown::failure("c1", "x");
         b.total_tokens = 7;
         cache_put(key.clone(), &b);
         assert_eq!(cache_get(&key).map(|v| v.total_tokens), Some(7));
-        let other = ("c1".to_string(), "t2".to_string(), "m".to_string());
+        let mut other = key.clone();
+        other.2 = "sb-123456789abc".into();
+        assert!(cache_get(&other).is_none());
+        let mut other = key;
+        other.3 = "t2".into();
         assert!(cache_get(&other).is_none());
     }
 }

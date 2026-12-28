@@ -901,8 +901,16 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
             "Projects & Trash",
             "getClaudeExtensions",
             "Danh sách skill/agent/command Claude Code",
-            "Quét extension Claude Code trong project và user scope.",
-            vec![q_param("path", "string", false, "Đường dẫn project")],
+            "Quét extension Claude Code trong project và user scope của tài khoản Main hoặc sandbox (`accountId`).",
+            vec![
+                q_param("path", "string", false, "Đường dẫn project"),
+                q_param(
+                    "accountId",
+                    "string",
+                    false,
+                    "Id tài khoản Claude sandbox (`sb-...`); bỏ trống hoặc `main` = tài khoản chính",
+                ),
+            ],
             None,
             json_ok_schema(
                 json!({ "type": "object", "properties": { "ok": { "type": "boolean" }, "items": { "type": "array", "items": { "type": "object" } } } }),
@@ -2159,6 +2167,90 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
             json_ok_schema(schema_ref("CodexAuthEvent")),
         ),
     );
+    for (provider_slug, tag_label, op_prefix) in [
+        ("claude", "Claude Code", "Claude"),
+        ("codex", "Codex", "Codex"),
+    ] {
+        add_path(
+            &mut paths,
+            &format!("/api/{provider_slug}/sandbox"),
+            "get",
+            op(
+                "Auth & Setup",
+                &format!("get{op_prefix}SandboxAvailability"),
+                &format!("Kiểm tra khả dụng sandbox bwrap cho {tag_label}"),
+                "Trả về supported=true chỉ trên Linux khi tìm thấy bwrap.",
+                vec![],
+                None,
+                json_ok_schema(schema_ref("CliSandboxAvailability")),
+            ),
+        );
+        add_path(
+            &mut paths,
+            &format!("/api/{provider_slug}/sandbox/accounts"),
+            "get",
+            op(
+                "Auth & Setup",
+                &format!("list{op_prefix}SandboxAccounts"),
+                &format!("Danh sách tài khoản sandbox {tag_label}"),
+                "Trả về danh sách CliSandboxAccount kèm trạng thái đăng nhập thật của từng tài khoản (không đọc từ Main).",
+                vec![],
+                None,
+                json_ok_schema(json!({
+                    "type": "array",
+                    "items": schema_ref("CliSandboxAccount")
+                })),
+            ),
+        );
+        add_path(
+            &mut paths,
+            &format!("/api/{provider_slug}/sandbox/accounts"),
+            "post",
+            op(
+                "Auth & Setup",
+                &format!("create{op_prefix}SandboxAccount"),
+                &format!("Tạo tài khoản sandbox {tag_label}"),
+                "Sinh id `sb-`+12 hex, kiểm tra nhãn không trùng trong provider, tạo thư mục profile 0700 và seed cấu hình; lỗi thì rollback bản ghi và thư mục.",
+                vec![],
+                Some(json_body(
+                    schema_ref("CliSandboxCreateRequest"),
+                    json!({ "label": "Công việc" }),
+                )),
+                json_ok_schema(schema_ref("CliSandboxAccount")),
+            ),
+        );
+        add_path(
+            &mut paths,
+            &format!("/api/{provider_slug}/sandbox/accounts/{{id}}"),
+            "patch",
+            op(
+                "Auth & Setup",
+                &format!("update{op_prefix}SandboxAccount"),
+                &format!("Đổi tên hoặc cờ chia sẻ git/ssh của tài khoản sandbox {tag_label}"),
+                "Đổi cờ chia sẻ bị từ chối 409 khi còn lượt chat chạy; nếu đổi thì dừng tiến trình để lần sau dựng lại bind mới.",
+                vec![p_param("id", "string", "Id tài khoản sandbox (`sb-...`)")],
+                Some(json_body(
+                    schema_ref("CliSandboxUpdateRequest"),
+                    json!({ "label": "Công việc mới", "shareGit": true, "shareSsh": false }),
+                )),
+                json_ok_schema(schema_ref("CliSandboxAccount")),
+            ),
+        );
+        add_path(
+            &mut paths,
+            &format!("/api/{provider_slug}/sandbox/accounts/{{id}}"),
+            "delete",
+            op(
+                "Auth & Setup",
+                &format!("delete{op_prefix}SandboxAccount"),
+                &format!("Xóa tài khoản sandbox {tag_label}"),
+                "Thứ tự: 409 nếu còn lượt chạy -> dừng tiến trình -> quên cache auth -> xóa profile (xóa cùng transcript bên trong) -> xóa bản ghi + liên kết -> làm mới watcher.",
+                vec![p_param("id", "string", "Id tài khoản sandbox (`sb-...`)")],
+                None,
+                json_ok_schema(schema_ref("CliSandboxDeleteResponse")),
+            ),
+        );
+    }
     add_path(
         &mut paths,
         "/api/setup/status",
@@ -3019,7 +3111,9 @@ fn build_schemas() -> Value {
                 "projectPath": { "type": "string" },
                 "status": { "type": "string" },
                 "source": { "type": "string" },
-                "updatedAt": { "type": "string" }
+                "updatedAt": { "type": "string" },
+                "agyAccountId": { "type": "string" },
+                "cliAccountId": { "type": "string" }
             }
         }),
     );
@@ -3072,6 +3166,8 @@ fn build_schemas() -> Value {
                 "projectPath": { "type": "string" },
                 "selectedModel": { "type": "string" },
                 "contextTokens": { "type": "integer" },
+                "agyAccountId": { "type": "string" },
+                "cliAccountId": { "type": "string" },
                 "steps": { "type": "array", "items": schema_ref("AgentStep") }
             }
         }),
@@ -3479,6 +3575,71 @@ fn build_schemas() -> Value {
                 "subscriptionType": { "type": "string" },
                 "loginUrl": { "type": "string" },
                 "error": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "CliSandboxAvailability",
+        json!({
+            "type": "object",
+            "properties": {
+                "supported": { "type": "boolean" },
+                "bwrapPath": { "type": "string" },
+                "reason": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "CliSandboxAccount",
+        json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "label": { "type": "string" },
+                "provider": { "type": "string", "enum": ["claude-cli", "codex"] },
+                "createdAt": { "type": "string" },
+                "loggedIn": { "type": "boolean" },
+                "email": { "type": "string" },
+                "plan": { "type": "string" },
+                "shareGit": { "type": "boolean" },
+                "shareSsh": { "type": "boolean" },
+                "processRunning": { "type": "boolean" },
+                "supported": { "type": "boolean" }
+            }
+        }),
+    );
+    put(
+        "CliSandboxCreateRequest",
+        json!({
+            "type": "object",
+            "required": ["label"],
+            "properties": {
+                "label": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "CliSandboxUpdateRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "label": { "type": "string" },
+                "shareGit": { "type": "boolean" },
+                "shareSsh": { "type": "boolean" }
+            }
+        }),
+    );
+    put(
+        "CliSandboxDeleteResponse",
+        json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "id": { "type": "string" },
+                "provider": { "type": "string", "enum": ["claude-cli", "codex"] },
+                "profileRemoved": { "type": "boolean" },
+                "transcriptsRemoved": { "type": "boolean" },
+                "message": { "type": "string" }
             }
         }),
     );

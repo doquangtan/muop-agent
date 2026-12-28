@@ -11,6 +11,35 @@ pub fn claude_bin() -> Result<String, String> {
     crate::infra::tools::require("claude")
 }
 
+/// Chuẩn hóa mã tài khoản Claude: `None`, chuỗi rỗng hoặc `"main"` đều là tài khoản chính (`None`).
+pub(crate) fn normalize_account_id(account: Option<&str>) -> Option<&str> {
+    account
+        .map(str::trim)
+        .filter(|a| !a.is_empty() && *a != "main")
+}
+
+/// Đường dẫn binary `claude` cho tài khoản chính (`None`) hoặc tài khoản sandbox (`Some(id)`).
+///
+/// - Tài khoản chính (`None` hoặc `"main"`): giữ nguyên [`claude_bin`].
+/// - Tài khoản sandbox (`Some(id)`): kiểm tra hợp lệ `id` và bảo đảm trả về đường dẫn tuyệt đối
+///   (nếu `MUOP_CLAUDE_BIN` là tên ngắn thì dò qua `infra::tools::resolve`) để `cli_sandbox::wrap`
+///   gắn `--ro-bind` cả binary lẫn đích symlink vào trong `bwrap`.
+pub fn claude_bin_for(account: Option<&str>) -> Result<String, String> {
+    let Some(id) = normalize_account_id(account) else {
+        return claude_bin();
+    };
+    crate::cli_sandbox::validate_id(id)?;
+    let raw = claude_bin()?;
+    let path = Path::new(&raw);
+    if path.is_absolute() {
+        return Ok(raw);
+    }
+    if let Some(resolved) = crate::infra::tools::resolve(&raw) {
+        return Ok(resolved.to_string_lossy().into_owned());
+    }
+    Ok(raw)
+}
+
 /// Model mặc định của Claude Code CLI (ID đầy đủ có version)
 pub const CLAUDE_DEFAULT_MODEL: &str = "claude-sonnet-5-5";
 
@@ -23,6 +52,13 @@ pub(super) static EFFORT_CACHE: Mutex<Option<(Instant, Vec<String>)>> = Mutex::n
 /// `(low, medium, high, xhigh, max)`. Không khai báo cứng: CLI thêm/bớt mức thì app tự theo.
 /// Trả về rỗng nếu không chạy được CLI; khi đó model không có hậu tố mức.
 pub fn effort_levels() -> Vec<String> {
+    effort_levels_for(None)
+}
+
+/// Giống [`effort_levels`] nhưng cho phép đọc từ tài khoản sandbox (dùng chung cache toàn cục
+/// vì mọi tài khoản chạy cùng binary `claude`). Khi `account` là `None`/`"main"`, chạy trực tiếp
+/// như đường cũ của tài khoản chính.
+pub fn effort_levels_for(account: Option<&str>) -> Vec<String> {
     if let Ok(guard) = EFFORT_CACHE.lock() {
         if let Some((at, levels)) = guard.as_ref() {
             let ttl = if levels.is_empty() {
@@ -35,15 +71,49 @@ pub fn effort_levels() -> Vec<String> {
             }
         }
     }
-    let levels = claude_bin()
-        .ok()
-        .and_then(|bin| Command::new(bin).arg("--help").output().ok())
-        .map(|out| parse_effort_levels(&String::from_utf8_lossy(&out.stdout)))
-        .unwrap_or_default();
+    let levels = fetch_effort_levels_for(account);
     if let Ok(mut guard) = EFFORT_CACHE.lock() {
         *guard = Some((Instant::now(), levels.clone()));
     }
     levels
+}
+
+fn fetch_effort_levels_for(account: Option<&str>) -> Vec<String> {
+    let Ok(bin) = claude_bin_for(account) else {
+        return Vec::new();
+    };
+    let mut cmd = match normalize_account_id(account) {
+        Some(id) => {
+            let Ok(profile) =
+                crate::cli_sandbox::profile_for(crate::cli_sandbox::CliKind::Claude, id)
+            else {
+                return Vec::new();
+            };
+            let spec = crate::cli_sandbox::spec_for_short_query(
+                crate::cli_sandbox::CliKind::Claude,
+                &profile,
+            );
+            match crate::cli_sandbox::wrap_cli_command(
+                crate::cli_sandbox::CliKind::Claude,
+                id,
+                &bin,
+                ["--help"],
+                &spec,
+            ) {
+                Ok(c) => c,
+                Err(_) => return Vec::new(),
+            }
+        }
+        None => {
+            let mut c = Command::new(&bin);
+            c.arg("--help");
+            c
+        }
+    };
+    cmd.output()
+        .ok()
+        .map(|out| parse_effort_levels(&String::from_utf8_lossy(&out.stdout)))
+        .unwrap_or_default()
 }
 
 /// Tách danh sách mức từ nội dung `claude --help`
@@ -209,6 +279,17 @@ mod effort_tests {
             "x".repeat(400)
         );
         assert!(parse_effort_levels(&help).is_empty());
+    }
+
+    #[test]
+    fn claude_bin_for_validates_sandbox_account_id() {
+        assert_eq!(normalize_account_id(None), None);
+        assert_eq!(normalize_account_id(Some("")), None);
+        assert_eq!(normalize_account_id(Some("  ")), None);
+        assert_eq!(normalize_account_id(Some("main")), None);
+        assert_eq!(normalize_account_id(Some(" sb-123 ")), Some("sb-123"));
+        assert!(claude_bin_for(Some("../escape")).is_err());
+        assert!(claude_bin_for(Some("BAD_UPPER")).is_err());
     }
 }
 

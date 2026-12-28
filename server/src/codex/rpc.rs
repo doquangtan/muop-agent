@@ -32,6 +32,42 @@ pub enum CodexEvent {
     },
 }
 
+/// Sự kiện từ `codex app-server` có gắn tài khoản nguồn (`None` = Main, `Some(id)` = sandbox).
+///
+/// Giữ nguyên enum [`CodexEvent`] để tương thích ngược với người nghe cũ (`codex_auth`,
+/// `chat/codex_session`), đồng thời gắn `account: Option<String>` cho bộ nghe đa tài khoản lọc đúng nguồn.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CodexAccountEvent {
+    /// Tài khoản phát sinh sự kiện (`None` = tài khoản chính Main, `Some(id)` = tài khoản sandbox).
+    pub account: Option<String>,
+    /// Nội dung sự kiện JSON-RPC (`Notification` hoặc `ServerRequest`).
+    pub event: CodexEvent,
+}
+
+impl CodexAccountEvent {
+    pub fn new(account: Option<String>, event: CodexEvent) -> Self {
+        Self { account, event }
+    }
+
+    /// Id tài khoản nguồn (`None` = tài khoản chính Main).
+    pub fn account(&self) -> Option<&str> {
+        self.account.as_deref()
+    }
+
+    /// Sự kiện phát ra từ tài khoản chính Main (`account.is_none()`).
+    pub fn is_main(&self) -> bool {
+        self.account.is_none()
+    }
+
+    /// Sự kiện khớp tài khoản đích sau chuẩn hóa (`None`/rỗng/`"main"` đều là Main).
+    pub fn matches_account(&self, target: Option<&str>) -> bool {
+        let norm = target
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("main"));
+        self.account.as_deref() == norm
+    }
+}
+
 /// Kết quả phân tích một dòng stdout
 #[derive(Debug, Clone, PartialEq)]
 pub enum Incoming {
@@ -206,5 +242,28 @@ mod tests {
         assert_eq!(parse_line("không phải JSON"), None);
         assert_eq!(parse_line("[1,2,3]"), None);
         assert_eq!(parse_line("{}"), None);
+    }
+
+    #[test]
+    fn account_event_matches_main_and_sandbox_accounts() {
+        let ev = CodexEvent::Notification {
+            method: "account/updated".into(),
+            params: json!({}),
+        };
+        let main_ev = CodexAccountEvent::new(None, ev.clone());
+        assert!(main_ev.is_main());
+        assert_eq!(main_ev.account(), None);
+        assert!(main_ev.matches_account(None));
+        assert!(main_ev.matches_account(Some("")));
+        assert!(main_ev.matches_account(Some("main")));
+        assert!(!main_ev.matches_account(Some("sb-a")));
+
+        let sb_ev = CodexAccountEvent::new(Some("sb-a".into()), ev);
+        assert!(!sb_ev.is_main());
+        assert_eq!(sb_ev.account(), Some("sb-a"));
+        assert!(sb_ev.matches_account(Some("sb-a")));
+        assert!(sb_ev.matches_account(Some(" sb-a ")));
+        assert!(!sb_ev.matches_account(None));
+        assert!(!sb_ev.matches_account(Some("sb-b")));
     }
 }

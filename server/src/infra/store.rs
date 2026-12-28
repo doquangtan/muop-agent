@@ -52,6 +52,24 @@ CREATE TABLE IF NOT EXISTS conversation_agy_account (
 CREATE INDEX IF NOT EXISTS idx_conversation_agy_account_account
     ON conversation_agy_account (account_id);";
 
+/// Tài khoản Claude/Codex chạy trong sandbox `bwrap` và liên kết conversation → (provider, tài khoản).
+const CLI_SANDBOX_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS cli_sandbox_account (
+    provider TEXT NOT NULL,
+    id TEXT NOT NULL,
+    label TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    share_git INTEGER NOT NULL DEFAULT 0,
+    share_ssh INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (provider, id)
+);
+CREATE TABLE IF NOT EXISTS conversation_cli_account (
+    conversation_id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    account_id TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_conversation_cli_account_provider_account
+    ON conversation_cli_account (provider, account_id);";
+
 fn db_path() -> PathBuf {
     super::paths::db_path()
 }
@@ -410,6 +428,7 @@ fn open() -> Option<Connection> {
     .ok()?;
     conn.execute_batch(PM_EVENT_SCHEMA).ok()?;
     conn.execute_batch(AGY_SANDBOX_SCHEMA).ok()?;
+    conn.execute_batch(CLI_SANDBOX_SCHEMA).ok()?;
     migrate_schema(&conn);
     import_legacy_agy_turn_models(&conn);
     seed_claude_context_limits(&conn);
@@ -439,8 +458,20 @@ const AGY_SANDBOX_EXTRA_COLUMNS: &[(&str, &str)] = &[
     ("share_ssh", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
+/// Cột tùy chọn trên bảng `cli_sandbox_account` (migration idempotent giống agy).
+const CLI_SANDBOX_EXTRA_COLUMNS: &[(&str, &str)] = &[
+    ("share_git", "INTEGER NOT NULL DEFAULT 0"),
+    ("share_ssh", "INTEGER NOT NULL DEFAULT 0"),
+];
+
 fn migrate_schema(conn: &Connection) {
     add_missing_columns(conn, "agy_sandbox_account", AGY_SANDBOX_EXTRA_COLUMNS);
+    add_missing_columns(conn, "cli_sandbox_account", CLI_SANDBOX_EXTRA_COLUMNS);
+    let _ = conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_conversation_cli_account_provider_account
+         ON conversation_cli_account (provider, account_id)",
+        [],
+    );
     add_missing_columns(conn, "chat_client_messages", CLIENT_MESSAGE_EXTRA_COLUMNS);
     let _ = conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_chat_client_messages_conversation
@@ -2052,6 +2083,297 @@ pub fn conversations_for_agy_account(account_id: &str) -> Vec<String> {
         Some(rows.flatten().collect())
     })
     .unwrap_or_default()
+}
+
+/// Một tài khoản Claude/Codex chạy trong sandbox `bwrap`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliSandboxAccountRow {
+    pub provider: String,
+    pub id: String,
+    pub label: String,
+    pub created_at: String,
+    /// Gắn chỉ đọc `~/.git-credentials` và `~/.config/git` vào sandbox (mặc định tắt).
+    pub share_git: bool,
+    /// Gắn chỉ đọc `~/.ssh` và socket `SSH_AUTH_SOCK` vào sandbox (mặc định tắt).
+    pub share_ssh: bool,
+}
+
+/// Liên kết conversation → tài khoản sandbox của Claude/Codex.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationCliAccount {
+    pub provider: String,
+    pub account_id: String,
+}
+
+const CLI_SANDBOX_COLUMNS: &str = "provider, id, label, created_at, share_git, share_ssh";
+
+fn map_cli_sandbox_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<CliSandboxAccountRow> {
+    Ok(CliSandboxAccountRow {
+        provider: r.get(0)?,
+        id: r.get(1)?,
+        label: r.get(2)?,
+        created_at: r.get(3)?,
+        share_git: r.get::<_, i64>(4)? != 0,
+        share_ssh: r.get::<_, i64>(5)? != 0,
+    })
+}
+
+/// Thêm tài khoản CLI sandbox mới. Cặp `(provider, id)` trùng bị từ chối (không ghi đè).
+fn insert_cli_sandbox_account_on(c: &Connection, row: &CliSandboxAccountRow) -> Result<(), String> {
+    match c.execute(
+        &format!(
+            "INSERT INTO cli_sandbox_account ({CLI_SANDBOX_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+        ),
+        params![
+            row.provider,
+            row.id,
+            row.label,
+            row.created_at,
+            row.share_git as i64,
+            row.share_ssh as i64,
+        ],
+    ) {
+        Ok(_) => Ok(()),
+        Err(rusqlite::Error::SqliteFailure(e, _))
+            if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            Err("Mã tài khoản sandbox đã tồn tại".to_string())
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn list_cli_sandbox_accounts_on(
+    c: &Connection,
+    provider: &str,
+) -> rusqlite::Result<Vec<CliSandboxAccountRow>> {
+    let mut stmt = c.prepare(&format!(
+        "SELECT {CLI_SANDBOX_COLUMNS} FROM cli_sandbox_account WHERE provider = ?1 ORDER BY created_at, id"
+    ))?;
+    let rows = stmt.query_map(params![provider], map_cli_sandbox_account)?;
+    rows.collect()
+}
+
+fn list_all_cli_sandbox_accounts_on(c: &Connection) -> rusqlite::Result<Vec<CliSandboxAccountRow>> {
+    let mut stmt = c.prepare(&format!(
+        "SELECT {CLI_SANDBOX_COLUMNS} FROM cli_sandbox_account ORDER BY provider, created_at, id"
+    ))?;
+    let rows = stmt.query_map([], map_cli_sandbox_account)?;
+    rows.collect()
+}
+
+fn get_cli_sandbox_account_on(
+    c: &Connection,
+    provider: &str,
+    id: &str,
+) -> rusqlite::Result<Option<CliSandboxAccountRow>> {
+    let mut stmt = c.prepare(&format!(
+        "SELECT {CLI_SANDBOX_COLUMNS} FROM cli_sandbox_account WHERE provider = ?1 AND id = ?2"
+    ))?;
+    let mut rows = stmt.query_map(params![provider, id], map_cli_sandbox_account)?;
+    rows.next().transpose()
+}
+
+/// Xóa tài khoản và mọi liên kết conversation → (provider, tài khoản) của nó trong một transaction.
+fn delete_cli_sandbox_account_on(
+    c: &Connection,
+    provider: &str,
+    id: &str,
+) -> rusqlite::Result<bool> {
+    let tx = c.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM conversation_cli_account WHERE provider = ?1 AND account_id = ?2",
+        params![provider, id],
+    )?;
+    let removed = tx.execute(
+        "DELETE FROM cli_sandbox_account WHERE provider = ?1 AND id = ?2",
+        params![provider, id],
+    )?;
+    tx.commit()?;
+    Ok(removed > 0)
+}
+
+fn rename_cli_sandbox_account_on(
+    c: &Connection,
+    provider: &str,
+    id: &str,
+    label: &str,
+) -> rusqlite::Result<bool> {
+    c.execute(
+        "UPDATE cli_sandbox_account SET label = ?3 WHERE provider = ?1 AND id = ?2",
+        params![provider, id, label],
+    )
+    .map(|n| n > 0)
+}
+
+fn set_cli_sandbox_sharing_on(
+    c: &Connection,
+    provider: &str,
+    id: &str,
+    share_git: Option<bool>,
+    share_ssh: Option<bool>,
+) -> rusqlite::Result<bool> {
+    c.execute(
+        "UPDATE cli_sandbox_account
+         SET share_git = COALESCE(?3, share_git), share_ssh = COALESCE(?4, share_ssh)
+         WHERE provider = ?1 AND id = ?2",
+        params![
+            provider,
+            id,
+            share_git.map(i64::from),
+            share_ssh.map(i64::from),
+        ],
+    )
+    .map(|n| n > 0)
+}
+
+/// Gắn tài khoản CLI sandbox cho conversation (thay liên kết cũ). Tài khoản phải tồn tại.
+fn set_conversation_cli_account_on(
+    c: &Connection,
+    conversation_id: &str,
+    provider: &str,
+    account_id: &str,
+) -> Result<(), String> {
+    let exists = get_cli_sandbox_account_on(c, provider, account_id)
+        .map_err(|e| e.to_string())?
+        .is_some();
+    if !exists {
+        return Err("Không tìm thấy tài khoản sandbox".to_string());
+    }
+    c.execute(
+        "INSERT INTO conversation_cli_account (conversation_id, provider, account_id)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(conversation_id) DO UPDATE
+         SET provider = excluded.provider, account_id = excluded.account_id",
+        params![conversation_id, provider, account_id],
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+fn get_conversation_cli_account_on(
+    c: &Connection,
+    conversation_id: &str,
+) -> Option<ConversationCliAccount> {
+    c.query_row(
+        "SELECT provider, account_id FROM conversation_cli_account WHERE conversation_id = ?1",
+        params![conversation_id],
+        |r| {
+            Ok(ConversationCliAccount {
+                provider: r.get(0)?,
+                account_id: r.get(1)?,
+            })
+        },
+    )
+    .ok()
+}
+
+fn clear_conversation_cli_account_on(
+    c: &Connection,
+    conversation_id: &str,
+) -> rusqlite::Result<()> {
+    c.execute(
+        "DELETE FROM conversation_cli_account WHERE conversation_id = ?1",
+        params![conversation_id],
+    )
+    .map(|_| ())
+}
+
+fn conversations_for_cli_account_on(
+    c: &Connection,
+    provider: &str,
+    account_id: &str,
+) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = c.prepare(
+        "SELECT conversation_id FROM conversation_cli_account WHERE provider = ?1 AND account_id = ?2",
+    )?;
+    let rows = stmt.query_map(params![provider, account_id], |r| r.get::<_, String>(0))?;
+    rows.collect()
+}
+
+/// Thêm tài khoản CLI sandbox. `Err` khi cặp `(provider, id)` đã tồn tại hoặc DB lỗi.
+#[allow(dead_code)]
+pub fn save_cli_sandbox_account(row: &CliSandboxAccountRow) -> Result<(), String> {
+    with_db_result(|c| Ok(insert_cli_sandbox_account_on(c, row)))?
+}
+
+/// Liệt kê các tài khoản CLI sandbox của một `provider` (`"claude-cli"` hoặc `"codex"`).
+#[allow(dead_code)]
+pub fn list_cli_sandbox_accounts(provider: &str) -> Result<Vec<CliSandboxAccountRow>, String> {
+    with_db_result(|c| list_cli_sandbox_accounts_on(c, provider))
+}
+
+/// Liệt kê toàn bộ tài khoản CLI sandbox của mọi provider.
+#[allow(dead_code)]
+pub fn list_all_cli_sandbox_accounts() -> Result<Vec<CliSandboxAccountRow>, String> {
+    with_db_result(list_all_cli_sandbox_accounts_on)
+}
+
+/// Lấy một tài khoản CLI sandbox theo `(provider, id)`.
+#[allow(dead_code)]
+pub fn get_cli_sandbox_account(
+    provider: &str,
+    id: &str,
+) -> Result<Option<CliSandboxAccountRow>, String> {
+    with_db_result(|c| get_cli_sandbox_account_on(c, provider, id))
+}
+
+/// Xóa tài khoản CLI sandbox và toàn bộ liên kết conversation của nó trong một transaction.
+#[allow(dead_code)]
+pub fn delete_cli_sandbox_account(provider: &str, id: &str) -> Result<bool, String> {
+    with_db_result(|c| delete_cli_sandbox_account_on(c, provider, id))
+}
+
+/// Đổi nhãn tài khoản CLI sandbox. `Ok(false)` nếu không tồn tại.
+#[allow(dead_code)]
+pub fn rename_cli_sandbox_account(provider: &str, id: &str, label: &str) -> Result<bool, String> {
+    with_db_result(|c| rename_cli_sandbox_account_on(c, provider, id, label))
+}
+
+/// Đặt cờ chia sẻ git/ssh (`None` giữ nguyên). `Ok(false)` nếu không tồn tại.
+#[allow(dead_code)]
+pub fn set_cli_sandbox_sharing(
+    provider: &str,
+    id: &str,
+    share_git: Option<bool>,
+    share_ssh: Option<bool>,
+) -> Result<bool, String> {
+    with_db_result(|c| set_cli_sandbox_sharing_on(c, provider, id, share_git, share_ssh))
+}
+
+/// Gắn conversation với tài khoản CLI sandbox. `Err` khi tài khoản không tồn tại.
+#[allow(dead_code)]
+pub fn set_conversation_cli_account(
+    conversation_id: &str,
+    provider: &str,
+    account_id: &str,
+) -> Result<(), String> {
+    with_db_result(|c| {
+        Ok(set_conversation_cli_account_on(
+            c,
+            conversation_id,
+            provider,
+            account_id,
+        ))
+    })?
+}
+
+/// Tài khoản CLI sandbox đang gắn cho conversation (nếu có).
+#[allow(dead_code)]
+pub fn get_conversation_cli_account(conversation_id: &str) -> Option<ConversationCliAccount> {
+    with_db(|c| get_conversation_cli_account_on(c, conversation_id))
+}
+
+/// Gỡ tài khoản CLI sandbox khỏi conversation.
+#[allow(dead_code)]
+pub fn clear_conversation_cli_account(conversation_id: &str) -> Result<(), String> {
+    with_db_result(|c| clear_conversation_cli_account_on(c, conversation_id))
+}
+
+/// Các conversation đang gắn với một tài khoản CLI sandbox `(provider, account_id)`.
+#[allow(dead_code)]
+pub fn conversations_for_cli_account(provider: &str, account_id: &str) -> Vec<String> {
+    with_db(|c| conversations_for_cli_account_on(c, provider, account_id).ok()).unwrap_or_default()
 }
 
 /// Cấu hình tự gửi lại đã lưu của một conversation, None nếu chưa từng đặt
@@ -5264,6 +5586,260 @@ mod agy_sandbox_account_tests {
             )
             .unwrap();
         assert_eq!(acc, "acc-1");
+        drop(c);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("db-wal"));
+        let _ = fs::remove_file(path.with_extension("db-shm"));
+    }
+}
+
+#[cfg(test)]
+mod cli_sandbox_account_tests {
+    use super::*;
+
+    fn mem() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(CLI_SANDBOX_SCHEMA).unwrap();
+        c
+    }
+
+    fn row(provider: &str, id: &str, label: &str) -> CliSandboxAccountRow {
+        CliSandboxAccountRow {
+            provider: provider.to_string(),
+            id: id.to_string(),
+            label: label.to_string(),
+            created_at: "2026-12-28T10:00:00+00:00".to_string(),
+            share_git: false,
+            share_ssh: false,
+        }
+    }
+
+    #[test]
+    fn crud_is_scoped_by_provider_and_rejects_duplicate() {
+        let c = mem();
+        insert_cli_sandbox_account_on(&c, &row("claude-cli", "sb-000000000001", "Work")).unwrap();
+        insert_cli_sandbox_account_on(&c, &row("claude-cli", "sb-000000000002", "Personal"))
+            .unwrap();
+        // Cùng id nhưng khác provider được phép vì khóa chính là (provider, id)
+        insert_cli_sandbox_account_on(&c, &row("codex", "sb-000000000001", "Codex Work")).unwrap();
+
+        let claude = list_cli_sandbox_accounts_on(&c, "claude-cli").unwrap();
+        assert_eq!(
+            claude.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+            ["sb-000000000001", "sb-000000000002"]
+        );
+        let codex = list_cli_sandbox_accounts_on(&c, "codex").unwrap();
+        assert_eq!(codex.len(), 1);
+        assert_eq!(codex[0].label, "Codex Work");
+        assert_eq!(list_all_cli_sandbox_accounts_on(&c).unwrap().len(), 3);
+
+        // Trùng (provider, id) bị từ chối và không ghi đè
+        let err =
+            insert_cli_sandbox_account_on(&c, &row("claude-cli", "sb-000000000001", "Ghi đè"))
+                .unwrap_err();
+        assert!(err.contains("đã tồn tại"), "{err}");
+        assert_eq!(
+            get_cli_sandbox_account_on(&c, "claude-cli", "sb-000000000001")
+                .unwrap()
+                .unwrap()
+                .label,
+            "Work"
+        );
+        assert!(get_cli_sandbox_account_on(&c, "claude-cli", "nope")
+            .unwrap()
+            .is_none());
+
+        // Đổi tên chỉ ảnh hưởng đúng (provider, id)
+        assert!(
+            rename_cli_sandbox_account_on(&c, "claude-cli", "sb-000000000001", "Work Mới").unwrap()
+        );
+        assert!(!rename_cli_sandbox_account_on(&c, "codex", "missing", "X").unwrap());
+        assert_eq!(
+            get_cli_sandbox_account_on(&c, "claude-cli", "sb-000000000001")
+                .unwrap()
+                .unwrap()
+                .label,
+            "Work Mới"
+        );
+        assert_eq!(
+            get_cli_sandbox_account_on(&c, "codex", "sb-000000000001")
+                .unwrap()
+                .unwrap()
+                .label,
+            "Codex Work"
+        );
+
+        // Xóa đúng (provider, id)
+        assert!(delete_cli_sandbox_account_on(&c, "claude-cli", "sb-000000000001").unwrap());
+        assert!(!delete_cli_sandbox_account_on(&c, "claude-cli", "sb-000000000001").unwrap());
+        assert_eq!(
+            list_cli_sandbox_accounts_on(&c, "claude-cli")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(list_cli_sandbox_accounts_on(&c, "codex").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sharing_flags_default_off_and_preserve_unset() {
+        let c = mem();
+        insert_cli_sandbox_account_on(&c, &row("claude-cli", "sb-111111111111", "A")).unwrap();
+        insert_cli_sandbox_account_on(&c, &row("codex", "sb-111111111111", "B")).unwrap();
+
+        let got = get_cli_sandbox_account_on(&c, "claude-cli", "sb-111111111111")
+            .unwrap()
+            .unwrap();
+        assert!(!got.share_git && !got.share_ssh);
+
+        assert!(
+            set_cli_sandbox_sharing_on(&c, "claude-cli", "sb-111111111111", Some(true), None)
+                .unwrap()
+        );
+        let got = get_cli_sandbox_account_on(&c, "claude-cli", "sb-111111111111")
+            .unwrap()
+            .unwrap();
+        assert!(got.share_git && !got.share_ssh);
+        // Provider khác cùng id không bị đổi
+        let other = get_cli_sandbox_account_on(&c, "codex", "sb-111111111111")
+            .unwrap()
+            .unwrap();
+        assert!(!other.share_git && !other.share_ssh);
+
+        assert!(
+            set_cli_sandbox_sharing_on(&c, "claude-cli", "sb-111111111111", None, Some(true))
+                .unwrap()
+        );
+        let got = get_cli_sandbox_account_on(&c, "claude-cli", "sb-111111111111")
+            .unwrap()
+            .unwrap();
+        assert!(got.share_git && got.share_ssh);
+
+        assert!(
+            set_cli_sandbox_sharing_on(&c, "claude-cli", "sb-111111111111", Some(false), None)
+                .unwrap()
+        );
+        let got = get_cli_sandbox_account_on(&c, "claude-cli", "sb-111111111111")
+            .unwrap()
+            .unwrap();
+        assert!(!got.share_git && got.share_ssh);
+        assert!(!set_cli_sandbox_sharing_on(&c, "claude-cli", "nope", Some(true), None).unwrap());
+    }
+
+    #[test]
+    fn conversation_link_set_replace_clear_and_cascade_on_delete() {
+        let c = mem();
+        insert_cli_sandbox_account_on(&c, &row("claude-cli", "sb-aaaaaaaaaaaa", "C1")).unwrap();
+        insert_cli_sandbox_account_on(&c, &row("codex", "sb-aaaaaaaaaaaa", "X1")).unwrap();
+        insert_cli_sandbox_account_on(&c, &row("claude-cli", "sb-bbbbbbbbbbbb", "C2")).unwrap();
+
+        // Từ chối tài khoản không tồn tại
+        assert!(set_conversation_cli_account_on(&c, "conv-1", "claude-cli", "ghost").is_err());
+
+        // Gắn và ghi đè liên kết
+        set_conversation_cli_account_on(&c, "conv-1", "claude-cli", "sb-aaaaaaaaaaaa").unwrap();
+        set_conversation_cli_account_on(&c, "conv-1", "claude-cli", "sb-bbbbbbbbbbbb").unwrap();
+        set_conversation_cli_account_on(&c, "conv-2", "claude-cli", "sb-aaaaaaaaaaaa").unwrap();
+        set_conversation_cli_account_on(&c, "conv-3", "codex", "sb-aaaaaaaaaaaa").unwrap();
+
+        assert_eq!(
+            get_conversation_cli_account_on(&c, "conv-1"),
+            Some(ConversationCliAccount {
+                provider: "claude-cli".into(),
+                account_id: "sb-bbbbbbbbbbbb".into(),
+            })
+        );
+        assert_eq!(
+            conversations_for_cli_account_on(&c, "claude-cli", "sb-aaaaaaaaaaaa").unwrap(),
+            vec!["conv-2".to_string()]
+        );
+
+        // Xóa tài khoản Claude sb-aaaa... xóa luôn liên kết conv-2 nhưng GIỮ conv-3 của Codex cùng id
+        assert!(delete_cli_sandbox_account_on(&c, "claude-cli", "sb-aaaaaaaaaaaa").unwrap());
+        assert_eq!(get_conversation_cli_account_on(&c, "conv-2"), None);
+        assert_eq!(
+            get_conversation_cli_account_on(&c, "conv-3"),
+            Some(ConversationCliAccount {
+                provider: "codex".into(),
+                account_id: "sb-aaaaaaaaaaaa".into(),
+            })
+        );
+
+        // Gỡ liên kết thủ công
+        clear_conversation_cli_account_on(&c, "conv-1").unwrap();
+        assert_eq!(get_conversation_cli_account_on(&c, "conv-1"), None);
+    }
+
+    #[test]
+    fn migration_runs_repeatedly_without_error_and_preserves_rows() {
+        let c = Connection::open_in_memory().unwrap();
+        // Bảng đời cũ chưa có share_git / share_ssh
+        c.execute_batch(
+            "CREATE TABLE cli_sandbox_account (
+                provider TEXT NOT NULL,
+                id TEXT NOT NULL,
+                label TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (provider, id));
+             INSERT INTO cli_sandbox_account (provider, id, label, created_at)
+             VALUES ('claude-cli', 'sb-123456789abc', 'Cũ', '2026-12-28T00:00:00Z');",
+        )
+        .unwrap();
+
+        // Chạy schema + migration lặp lại 3 lần đều không lỗi
+        for _ in 0..3 {
+            c.execute_batch(CLI_SANDBOX_SCHEMA).unwrap();
+            add_missing_columns(&c, "cli_sandbox_account", CLI_SANDBOX_EXTRA_COLUMNS);
+        }
+
+        let got = get_cli_sandbox_account_on(&c, "claude-cli", "sb-123456789abc")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.label, "Cũ");
+        assert!(!got.share_git && !got.share_ssh);
+
+        let col_count: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('cli_sandbox_account') WHERE name = 'share_git'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(col_count, 1);
+
+        let idx_count: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_conversation_cli_account_provider_account'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_count, 1);
+    }
+
+    #[test]
+    fn accounts_and_links_survive_reopen() {
+        let path = std::env::temp_dir().join(format!(
+            "muop-cli-sandbox-test-{}-{}.db",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(CLI_SANDBOX_SCHEMA).unwrap();
+            insert_cli_sandbox_account_on(&c, &row("codex", "sb-abcdef012345", "Dev")).unwrap();
+            set_conversation_cli_account_on(&c, "conv-x", "codex", "sb-abcdef012345").unwrap();
+        }
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(CLI_SANDBOX_SCHEMA).unwrap();
+        assert_eq!(list_cli_sandbox_accounts_on(&c, "codex").unwrap().len(), 1);
+        assert_eq!(
+            get_conversation_cli_account_on(&c, "conv-x"),
+            Some(ConversationCliAccount {
+                provider: "codex".into(),
+                account_id: "sb-abcdef012345".into(),
+            })
+        );
         drop(c);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(path.with_extension("db-wal"));

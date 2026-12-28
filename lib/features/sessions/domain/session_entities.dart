@@ -1243,6 +1243,27 @@ class AgySandboxModelSet {
   final List<String> modelIds;
 }
 
+/// Bóc danh sách model theo tài khoản sandbox (`agySandboxModels`, `claudeSandboxModels`,
+/// `codexSandboxModels`). Thiếu trường hoặc sai kiểu thì trả danh sách rỗng.
+List<AgySandboxModelSet> parseSandboxModelSets(Object? raw) {
+  if (raw is! List) return const [];
+  final sets = <AgySandboxModelSet>[];
+  for (final item in raw) {
+    if (item is! Map) continue;
+    sets.add(
+      AgySandboxModelSet(
+        accountId: '${item['accountId'] ?? ''}',
+        label: '${item['label'] ?? ''}',
+        modelIds: [
+          if (item['modelIds'] is List)
+            for (final m in item['modelIds'] as List) '$m',
+        ],
+      ),
+    );
+  }
+  return sets;
+}
+
 class ServerMeta {
   const ServerMeta({
     required this.projects,
@@ -1256,6 +1277,8 @@ class ServerMeta {
     this.workspaceRoot = '',
     this.homeDir = '',
     this.agySandboxModels = const [],
+    this.claudeSandboxModels = const [],
+    this.codexSandboxModels = const [],
   });
 
   final List<ProjectWorkspace> projects;
@@ -1263,6 +1286,12 @@ class ServerMeta {
 
   /// Model của từng tài khoản agy sandbox (rỗng nếu không có tài khoản nào đăng nhập)
   final List<AgySandboxModelSet> agySandboxModels;
+
+  /// Model của từng tài khoản Claude Code sandbox đã đăng nhập (`claudeSandboxModels`, cùng dạng agy)
+  final List<AgySandboxModelSet> claudeSandboxModels;
+
+  /// Model của từng tài khoản Codex sandbox đã đăng nhập (`codexSandboxModels`, cùng dạng agy)
+  final List<AgySandboxModelSet> codexSandboxModels;
 
   /// Nhãn hiển thị theo id model, lấy từ `agy models`
   final Map<String, String> modelLabels;
@@ -1311,22 +1340,9 @@ class ServerMeta {
     if (json['lanIps'] is List) {
       ips.addAll((json['lanIps'] as List).map((e) => '$e'));
     }
-    final sandboxSets = <AgySandboxModelSet>[];
-    if (json['agySandboxModels'] is List) {
-      for (final item in json['agySandboxModels'] as List) {
-        if (item is! Map) continue;
-        sandboxSets.add(
-          AgySandboxModelSet(
-            accountId: '${item['accountId'] ?? ''}',
-            label: '${item['label'] ?? ''}',
-            modelIds: [
-              if (item['modelIds'] is List)
-                for (final m in item['modelIds'] as List) '$m',
-            ],
-          ),
-        );
-      }
-    }
+    final sandboxSets = parseSandboxModelSets(json['agySandboxModels']);
+    final claudeSets = parseSandboxModelSets(json['claudeSandboxModels']);
+    final codexSets = parseSandboxModelSets(json['codexSandboxModels']);
     return ServerMeta(
       projects: projects,
       availableModels: models,
@@ -1342,6 +1358,8 @@ class ServerMeta {
       workspaceRoot: '${json['workspaceRoot'] ?? ''}',
       homeDir: '${json['homeDir'] ?? ''}',
       agySandboxModels: sandboxSets,
+      claudeSandboxModels: claudeSets,
+      codexSandboxModels: codexSets,
     );
   }
 }
@@ -1403,6 +1421,7 @@ class SessionSummary {
     this.isInterrupted = false,
     this.filesCount = 0,
     this.pendingPlans = const [],
+    this.cliAccountId = '',
   });
 
   final String id;
@@ -1423,6 +1442,10 @@ class SessionSummary {
   final int filesCount;
   final List<PlanArtifactInfo> pendingPlans;
 
+  /// Tài khoản Claude/Codex sandbox gắn với conversation (`sb-...`); rỗng = tài khoản chính Main.
+  /// Server cũ không trả trường này nên mặc định rỗng.
+  final String cliAccountId;
+
   SessionSummary copyWith({
     String? id,
     String? title,
@@ -1441,6 +1464,7 @@ class SessionSummary {
     bool? isInterrupted,
     int? filesCount,
     List<PlanArtifactInfo>? pendingPlans,
+    String? cliAccountId,
   }) {
     return SessionSummary(
       id: id ?? this.id,
@@ -1460,6 +1484,7 @@ class SessionSummary {
       isInterrupted: isInterrupted ?? this.isInterrupted,
       filesCount: filesCount ?? this.filesCount,
       pendingPlans: pendingPlans ?? this.pendingPlans,
+      cliAccountId: cliAccountId ?? this.cliAccountId,
     );
   }
 
@@ -1598,6 +1623,7 @@ class SessionSummary {
                 )
                 .toList()
           : const [],
+      cliAccountId: '${json['cliAccountId'] ?? ''}'.trim(),
     );
   }
 }

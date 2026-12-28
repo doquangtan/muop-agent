@@ -12,35 +12,105 @@ pub(super) const UNFINISHED_STATUS: &str = "unfinished";
 pub(super) const INTERRUPTED_REASON: &str =
     "Lượt trả lời bị gián đoạn: tiến trình Claude CLI đã dừng trước khi hoàn tất (thường do máy chủ khởi động lại).";
 
+fn linked_claude_account(session_id: &str) -> Option<String> {
+    crate::infra::store::get_conversation_cli_account(session_id)
+        .filter(|r| r.provider == crate::cli_sandbox::CliKind::Claude.provider_key())
+        .map(|r| r.account_id)
+}
+
+/// Kiểm tra một stream trong `active_streams` có thuộc đúng tài khoản Claude `session_account`
+/// hay không (ưu tiên hậu tố `@<account>` trên `stream.model`, sau đó tài khoản liên kết trong DB).
+pub(super) fn stream_belongs_to_account(
+    stream: &ChatTurnStreamState,
+    session_account: Option<&str>,
+    linked_account: Option<&str>,
+) -> bool {
+    if !stream.provider.is_empty() && stream.provider != "claude-cli" {
+        return false;
+    }
+    let target = cli::normalize_account_id(session_account);
+    let model_acc = crate::chat::provider::split_account(&stream.model)
+        .1
+        .and_then(|a| cli::normalize_account_id(Some(a)));
+    let stream_acc = model_acc.or_else(|| cli::normalize_account_id(linked_account));
+    stream_acc == target
+}
+
+/// Có stream đang chạy thuộc đúng `(session_id, account_id)` không (dùng khi chọn session nạp full).
+pub(super) fn stream_matches_running(
+    session_id: &str,
+    active_streams: &HashMap<String, ChatTurnStreamState>,
+    account_id: Option<&str>,
+) -> bool {
+    let Some(stream) = active_streams.get(session_id) else {
+        return false;
+    };
+    if !stream.is_running {
+        return false;
+    }
+    let linked = linked_claude_account(session_id);
+    stream_belongs_to_account(stream, account_id, linked.as_deref())
+}
+
+#[allow(dead_code)]
 pub(super) fn apply_live_status(
     session: ConversationSession,
     active_streams: &HashMap<String, ChatTurnStreamState>,
     muop_conversations: &HashSet<String>,
 ) -> ConversationSession {
-    apply_live_status_at(session, active_streams, muop_conversations)
+    apply_live_status_for(session, active_streams, muop_conversations, None)
 }
 
-/// Áp trạng thái đang chạy cho session:
-/// - có stream đang chạy trên server → `running`;
-/// - lượt do server này chạy mà chưa xong và không còn stream → `interrupted`. Stream luôn còn khi
-///   lượt đang chạy, nên mất stream nghĩa là tiến trình đã dừng (thường do server khởi động lại);
-/// - phiên tương tác (chạy từ terminal/VSCode) chưa xong → giữ `completed`, vì không xác định được tiến trình có còn chạy không.
+/// Áp trạng thái đang chạy/gián đoạn theo đúng tài khoản (`None` = Main, `Some(id)` = sandbox).
+pub(super) fn apply_live_status_for(
+    session: ConversationSession,
+    active_streams: &HashMap<String, ChatTurnStreamState>,
+    muop_conversations: &HashSet<String>,
+    account_id: Option<&str>,
+) -> ConversationSession {
+    let linked = linked_claude_account(&session.id);
+    apply_live_status_for_account(
+        session,
+        active_streams,
+        muop_conversations,
+        account_id,
+        linked.as_deref(),
+    )
+}
+
+/// Áp trạng thái đang chạy cho session (Main, không gắn tài khoản sandbox): giữ chữ ký cho test cũ.
+#[cfg(test)]
 pub(super) fn apply_live_status_at(
-    mut session: ConversationSession,
+    session: ConversationSession,
     active_streams: &HashMap<String, ChatTurnStreamState>,
     muop_conversations: &HashSet<String>,
 ) -> ConversationSession {
-    let running = active_streams
+    apply_live_status_for_account(session, active_streams, muop_conversations, None, None)
+}
+
+/// Áp trạng thái đang chạy cho session thuộc `account_id`:
+/// - chỉ stream thuộc đúng tài khoản (`@<account>` hoặc liên kết DB) mới cho `running` hoặc
+///   `awaiting_approval`;
+/// - lượt do server này chạy mà chưa xong và không còn stream thuộc đúng tài khoản → `interrupted`;
+/// - phiên tương tác (chạy từ terminal/VSCode) chưa xong → giữ `completed`.
+pub(super) fn apply_live_status_for_account(
+    mut session: ConversationSession,
+    active_streams: &HashMap<String, ChatTurnStreamState>,
+    muop_conversations: &HashSet<String>,
+    account_id: Option<&str>,
+    linked_account: Option<&str>,
+) -> ConversationSession {
+    let target = cli::normalize_account_id(account_id);
+    let matching_stream = active_streams
         .get(&session.id)
-        .map(|s| s.is_running)
-        .unwrap_or(false);
+        .filter(|s| stream_belongs_to_account(s, target, linked_account));
+    let running = matching_stream.is_some_and(|s| s.is_running);
     let unfinished = session.status == UNFINISHED_STATUS;
-    let muop_driven = muop_conversations.contains(&session.id);
+    let muop_driven = muop_conversations.contains(&session.id)
+        && cli::normalize_account_id(linked_account) == target;
     // Lượt đã trình kế hoạch (ExitPlanMode) hoặc xin quyền và đang chờ người dùng: stream đã dừng nhưng
     // tiến trình còn sống và yêu cầu duyệt vẫn được giữ trên stream. Đây không phải gián đoạn.
-    let awaiting_approval = active_streams
-        .get(&session.id)
-        .is_some_and(|s| s.permission_request.is_some());
+    let awaiting_approval = matching_stream.is_some_and(|s| s.permission_request.is_some());
 
     if running {
         session.status = "running".to_string();
@@ -205,5 +275,86 @@ mod unfinished_turn_tests {
         let out = apply_live_status_at(s, &streams, &muop_set(&["live_stream"]));
         assert_eq!(out.status, "running");
         assert!(!out.is_interrupted);
+    }
+
+    #[test]
+    fn sandbox_stream_only_marks_matching_account_running() {
+        let s_main = parse("same_cid", &[USER]);
+        let s_sb = parse("same_cid", &[USER]);
+        let mut streams = live_stream("same_cid");
+        streams.get_mut("same_cid").unwrap().provider = "claude-cli".to_string();
+        streams.get_mut("same_cid").unwrap().model =
+            "claude-cli:claude-sonnet-5-5@sb-work123456".to_string();
+
+        let out_sb = apply_live_status_for_account(
+            s_sb,
+            &streams,
+            &muop_set(&["same_cid"]),
+            Some("sb-work123456"),
+            Some("sb-work123456"),
+        );
+        assert_eq!(out_sb.status, "running");
+        assert!(!out_sb.is_interrupted);
+
+        // Main cùng session id KHÔNG được gắn running hoặc interrupted từ stream/DB của sandbox
+        let out_main = apply_live_status_for_account(
+            s_main,
+            &streams,
+            &muop_set(&["same_cid"]),
+            None,
+            Some("sb-work123456"),
+        );
+        assert_eq!(out_main.status, "completed");
+        assert!(!out_main.is_interrupted);
+    }
+
+    #[test]
+    fn recovered_sandbox_stream_uses_linked_account_and_isolates_interrupted() {
+        // Stream nhận lại sau restart có model rỗng, liên kết DB gắn sb-work123456
+        let s_sb_live = parse("rec_cid", &[USER]);
+        let s_main_live = parse("rec_cid", &[USER]);
+        let mut streams = live_stream("rec_cid");
+        streams.get_mut("rec_cid").unwrap().provider = "claude-cli".to_string();
+
+        let out_sb = apply_live_status_for_account(
+            s_sb_live,
+            &streams,
+            &muop_set(&["rec_cid"]),
+            Some("sb-work123456"),
+            Some("sb-work123456"),
+        );
+        assert_eq!(out_sb.status, "running");
+
+        let out_main = apply_live_status_for_account(
+            s_main_live,
+            &streams,
+            &muop_set(&["rec_cid"]),
+            None,
+            Some("sb-work123456"),
+        );
+        assert_eq!(out_main.status, "completed");
+
+        // Khi tiến trình sandbox dừng (không còn stream): chỉ sandbox bị interrupted, Main giữ completed
+        let s_sb_dead = parse("rec_cid", &[USER]);
+        let s_main_dead = parse("rec_cid", &[USER]);
+        let out_sb_dead = apply_live_status_for_account(
+            s_sb_dead,
+            &HashMap::new(),
+            &muop_set(&["rec_cid"]),
+            Some("sb-work123456"),
+            Some("sb-work123456"),
+        );
+        assert_eq!(out_sb_dead.status, "interrupted");
+        assert!(out_sb_dead.is_interrupted);
+
+        let out_main_dead = apply_live_status_for_account(
+            s_main_dead,
+            &HashMap::new(),
+            &muop_set(&["rec_cid"]),
+            None,
+            Some("sb-work123456"),
+        );
+        assert_eq!(out_main_dead.status, "completed");
+        assert!(!out_main_dead.is_interrupted);
     }
 }

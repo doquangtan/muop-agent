@@ -464,18 +464,52 @@ pub(super) fn current_model(root: &str) -> String {
     let model = store::conversation_model(&active)
         .or_else(|| store::conversation_model(root))
         .unwrap_or_default();
-    // Điều phối viên chạy ở tài khoản agy sandbox: gắn tài khoản vào id model để quota và so sánh dùng chung
-    // đúng tài khoản (hạn mức tài khoản Dev độc lập với tài khoản chính)
-    let account = store::get_conversation_agy_account(&active)
-        .or_else(|| store::get_conversation_agy_account(root));
+    if model.trim().is_empty() {
+        return model;
+    }
+    // Điều phối viên chạy ở tài khoản sandbox (agy, Claude hoặc Codex): gắn tài khoản vào id model để quota và
+    // so sánh dùng chung đúng tài khoản (hạn mức tài khoản Dev độc lập với tài khoản chính)
+    let account =
+        conversation_account(&model, &active).or_else(|| conversation_account(&model, root));
     chat::provider::qualify_account(&model, account.as_deref())
+}
+
+/// Tài khoản sandbox gắn với conversation `cid` cho provider của `model` (agy: `conversation_agy_account`;
+/// Claude/Codex: `conversation_cli_account` đúng provider). `None` = tài khoản chính.
+fn conversation_account(model: &str, cid: &str) -> Option<String> {
+    use chat::provider::Provider;
+    let provider_key = match chat::provider::resolve_model(model).0 {
+        Provider::Agy => return store::get_conversation_agy_account(cid),
+        Provider::ClaudeCli => "claude-cli",
+        Provider::Codex => "codex",
+    };
+    store::get_conversation_cli_account(cid)
+        .filter(|link| link.provider == provider_key)
+        .map(|link| link.account_id)
+}
+
+/// Id model (có hậu tố `@<tài khoản>`) của mọi tài khoản sandbox agy, Claude và Codex đã đăng nhập: các model
+/// điều phối viên được phép đổi sang ngoài danh sách của tài khoản chính.
+fn sandbox_qualified_model_ids() -> Vec<String> {
+    let mut models = crate::scanner::agy_sandbox_qualified_model_ids();
+    for set in crate::scanner::claude_sandbox_models()
+        .into_iter()
+        .chain(crate::scanner::codex_sandbox_models())
+    {
+        models.extend(
+            set.models
+                .into_iter()
+                .map(|m| chat::provider::qualify_account(&m.id, Some(&set.account_id))),
+        );
+    }
+    models
 }
 
 /// Đổi điều phối viên với model và thao tác dừng/gửi thật
 pub async fn switch(state: &AppState, req: SwitchRequest) -> Result<SwitchOutcome, Failure> {
     let available = tokio::task::spawn_blocking(|| {
         let mut models = crate::scanner::default_models();
-        models.extend(crate::scanner::agy_sandbox_qualified_model_ids());
+        models.extend(sandbox_qualified_model_ids());
         models
     })
     .await
@@ -1009,6 +1043,118 @@ mod tests {
             "plan_closed",
         ];
         assert!(!wake_kinds.contains(&EVENT_KIND));
+    }
+
+    /// Tài khoản CLI sandbox tạm trong DB, tự xóa (kèm liên kết conversation) khi hết phạm vi
+    struct TempCliAccount {
+        provider: &'static str,
+        id: String,
+    }
+
+    impl TempCliAccount {
+        fn new(provider: &'static str) -> Self {
+            let id = format!("sb-{}", &Uuid::new_v4().simple().to_string()[..12]);
+            store::save_cli_sandbox_account(&store::CliSandboxAccountRow {
+                provider: provider.to_string(),
+                id: id.clone(),
+                label: "Tạm".to_string(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+                share_git: false,
+                share_ssh: false,
+            })
+            .expect("tạo tài khoản sandbox tạm");
+            Self { provider, id }
+        }
+    }
+
+    impl Drop for TempCliAccount {
+        fn drop(&mut self) {
+            let _ = store::delete_cli_sandbox_account(self.provider, &self.id);
+        }
+    }
+
+    #[test]
+    fn current_model_qualifies_the_claude_or_codex_sandbox_account_of_the_conversation() {
+        let claude = TempCliAccount::new("claude-cli");
+        let codex = TempCliAccount::new("codex");
+        let root_claude = format!("co-root-{}", Uuid::new_v4());
+        let root_codex = format!("co-root-{}", Uuid::new_v4());
+        let root_mismatch = format!("co-root-{}", Uuid::new_v4());
+        let root_main = format!("co-root-{}", Uuid::new_v4());
+        let _cleanups =
+            [&root_claude, &root_codex, &root_mismatch, &root_main].map(|r| Cleanup(r.to_string()));
+        store::set_conversation_model(&root_claude, "claude-cli:claude-opus-5-5-high");
+        store::set_conversation_cli_account(&root_claude, "claude-cli", &claude.id).unwrap();
+        store::set_conversation_model(&root_codex, "codex:gpt-6-sol-high");
+        store::set_conversation_cli_account(&root_codex, "codex", &codex.id).unwrap();
+        // Liên kết của provider khác không được ghép vào model này
+        store::set_conversation_model(&root_mismatch, "claude-cli:claude-opus-5-5-high");
+        store::set_conversation_cli_account(&root_mismatch, "codex", &codex.id).unwrap();
+        // Không có liên kết = tài khoản chính
+        store::set_conversation_model(&root_main, "codex:gpt-6-sol-high");
+
+        assert_eq!(
+            current_model(&root_claude),
+            format!("claude-cli:claude-opus-5-5-high@{}", claude.id)
+        );
+        assert_eq!(
+            current_model(&root_codex),
+            format!("codex:gpt-6-sol-high@{}", codex.id)
+        );
+        assert_eq!(
+            current_model(&root_mismatch),
+            "claude-cli:claude-opus-5-5-high"
+        );
+        assert_eq!(current_model(&root_main), "codex:gpt-6-sol-high");
+        // Điều phối viên khác tài khoản thì không dùng chung quota với worker của tài khoản chính
+        assert!(!super::super::quota_guard::shares_quota_with_coordinator(
+            &current_model(&root_claude),
+            "claude-cli:claude-haiku-5-5-low"
+        ));
+    }
+
+    #[tokio::test]
+    async fn switch_accepts_claude_and_codex_sandbox_models_and_keeps_the_account_suffix() {
+        for model in [
+            "claude-cli:claude-opus-5-5-high@sb-111111111111",
+            "codex:gpt-6-sol-high@sb-222222222222",
+        ] {
+            let root = format!("co-root-{}", Uuid::new_v4());
+            let _cleanup = Cleanup(root.clone());
+            let p = plan(&root, &root, "executing");
+            assert!(store::upsert_pm_plan(&p, None, &[]));
+            let captured: Arc<Mutex<Option<ChatSendRequest>>> = Arc::default();
+            let slot = captured.clone();
+            let mut available = models();
+            available.push(model.to_string());
+            let out = switch_with(
+                &state(),
+                request(&root, model),
+                &available,
+                |_, _| false,
+                move |_, r| async move {
+                    *slot.lock().unwrap() = Some(r);
+                    ok_response("ignored")
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(out.model, model);
+            assert_eq!(store::conversation_model(&root).as_deref(), Some(model));
+            let sent = captured.lock().unwrap().take().expect("đã gửi");
+            assert_eq!(sent.model, model, "hậu tố tài khoản đi tiếp tới chat");
+            // Model sandbox chưa đăng nhập (không có trong danh sách) thì bị từ chối
+            let rejected = switch_with(
+                &state(),
+                request(&root, &model.replace("sb-", "sb-9")),
+                &available,
+                |_, _| false,
+                |_, _| async { ok_response("ignored") },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(rejected.0, 400);
+        }
     }
 
     #[tokio::test]

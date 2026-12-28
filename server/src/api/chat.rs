@@ -81,10 +81,58 @@ pub async fn handle_chat_handoff(
     (status, Json(send_result_value(&client_id, &result)))
 }
 
+/// Payload HTTP cho `POST /api/chat/send`: giữ toàn bộ trường của [`ChatSendRequest`] và nhận thêm
+/// `cliAccountId` (tài khoản sandbox của Claude/Codex).
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSendHttpRequest {
+    #[serde(flatten)]
+    pub inner: ChatSendRequest,
+    /// Tài khoản CLI sandbox (`sb-...`, hoặc `"main"` = tài khoản chính) cho Claude Code / Codex.
+    #[serde(default)]
+    pub cli_account_id: Option<String>,
+}
+
+impl ChatSendHttpRequest {
+    /// Chuyển thành [`ChatSendRequest`] theo đúng provider đích:
+    /// - `agy`: giữ `agyAccountId`, bỏ qua `cliAccountId`.
+    /// - `claude-cli` / `codex`: ưu tiên `cliAccountId` (nếu có); không mang nhầm `agyAccountId` sang.
+    pub(crate) fn into_request(self) -> ChatSendRequest {
+        let mut req = self.inner;
+        let cli_acc = self
+            .cli_account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let model_trimmed = req.model.trim();
+        if !model_trimmed.is_empty() {
+            let (provider, _) = crate::chat::resolve_model(model_trimmed);
+            match provider {
+                crate::chat::Provider::Agy => {}
+                crate::chat::Provider::ClaudeCli | crate::chat::Provider::Codex => {
+                    req.agy_account_id = cli_acc;
+                }
+            }
+        } else if let Some(acc) = cli_acc {
+            let has_agy = req
+                .agy_account_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if !has_agy {
+                req.agy_account_id = Some(acc);
+            }
+        }
+        req
+    }
+}
+
 pub async fn handle_chat_send(
     State(state): State<AppState>,
-    Json(req): Json<ChatSendRequest>,
+    Json(req): Json<ChatSendHttpRequest>,
 ) -> impl IntoResponse {
+    let req = req.into_request();
     // Chỉ cần mã tin nhắn để dựng phản hồi: không giữ thêm bản sao nội dung và ảnh
     let client_id = req.client_message_id.clone().unwrap_or_default();
     let result = crate::chat::handoff::send_routed(state.clone(), req).await;
@@ -103,6 +151,187 @@ pub async fn handle_chat_send(
         StatusCode::BAD_REQUEST
     };
     (status, Json(send_result_value(&client_id, &result)))
+}
+
+/// Yêu cầu gắn/gỡ tài khoản CLI sandbox cho conversation: `PUT /api/conversation/cli-account`.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationCliAccountRequest {
+    #[serde(default)]
+    pub conversation_id: String,
+    /// `"claude-cli"` (chấp nhận alias `"claude"`) hoặc `"codex"`. Bắt buộc khi gắn `accountId`.
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// Mã tài khoản sandbox (`sb-...`); rỗng, `null` hoặc `"main"` để gỡ về tài khoản chính.
+    #[serde(default)]
+    pub account_id: Option<String>,
+}
+
+fn parse_cli_provider(
+    raw: Option<&str>,
+) -> Result<Option<crate::cli_sandbox::CliKind>, &'static str> {
+    let Some(p) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match p {
+        "claude-cli" | "claude" => Ok(Some(crate::cli_sandbox::CliKind::Claude)),
+        "codex" => Ok(Some(crate::cli_sandbox::CliKind::Codex)),
+        _ => Err("provider phải là claude-cli hoặc codex"),
+    }
+}
+
+fn update_conversation_cli_account_with(
+    cid: &str,
+    provider_raw: Option<&str>,
+    account_raw: Option<&str>,
+    is_running: impl FnOnce() -> bool,
+    account_exists: impl FnOnce(crate::cli_sandbox::CliKind, &str) -> Result<bool, String>,
+    set_link: impl FnOnce(&str, &str, &str) -> Result<(), String>,
+    clear_link: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<(Option<&'static str>, Option<String>), (StatusCode, String)> {
+    let cid = cid.trim();
+    if cid.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Thiếu conversationId".to_string()));
+    }
+    let provider =
+        parse_cli_provider(provider_raw).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let account_id = account_raw
+        .map(str::trim)
+        .filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case("main"))
+        .map(str::to_string);
+    if let Some(a) = &account_id {
+        if crate::cli_sandbox::validate_id(a).is_err() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Mã tài khoản sandbox không hợp lệ".to_string(),
+            ));
+        }
+        if provider.is_none() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Thiếu provider (claude-cli hoặc codex)".to_string(),
+            ));
+        }
+    }
+    if is_running() {
+        return Err((
+            StatusCode::CONFLICT,
+            "Conversation đang có lượt chạy, hãy chờ xong hoặc dừng lượt rồi đổi tài khoản"
+                .to_string(),
+        ));
+    }
+    match (provider, account_id) {
+        (Some(kind), Some(a)) => {
+            if !account_exists(kind, &a).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))? {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    "Không tìm thấy tài khoản sandbox".to_string(),
+                ));
+            }
+            set_link(cid, kind.provider_key(), &a)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            Ok((Some(kind.provider_key()), Some(a)))
+        }
+        (kind_opt, None) => {
+            clear_link(cid).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            Ok((kind_opt.map(|k| k.provider_key()), None))
+        }
+        (None, Some(_)) => unreachable!("đã kiểm tra thiếu provider phía trên"),
+    }
+}
+
+/// `GET /api/conversation/cli-account?id=<cid>`: đọc liên kết tài khoản Claude/Codex sandbox của conversation.
+#[allow(dead_code)]
+pub async fn handle_conversation_cli_account_get(
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let cid = params
+        .get("id")
+        .or_else(|| params.get("conversationId"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if cid.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Thiếu id conversation" })),
+        );
+    }
+    let lookup = cid.clone();
+    match tokio::task::spawn_blocking(move || store::get_conversation_cli_account(&lookup)).await {
+        Ok(Some(row)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "conversationId": cid,
+                "provider": row.provider,
+                "accountId": row.account_id,
+            })),
+        ),
+        Ok(None) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "conversationId": cid,
+                "provider": Value::Null,
+                "accountId": Value::Null,
+            })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("Lỗi nội bộ: {e}") })),
+        ),
+    }
+}
+
+/// `PUT /api/conversation/cli-account` `{conversationId, provider, accountId}`: gắn hoặc gỡ tài khoản CLI
+/// sandbox cho conversation; trả 409 khi conversation đang có lượt chạy.
+#[allow(dead_code)]
+pub async fn handle_conversation_cli_account_set(
+    State(state): State<AppState>,
+    Json(req): Json<ConversationCliAccountRequest>,
+) -> impl IntoResponse {
+    let streams = state
+        .active_streams
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let cid = req.conversation_id.trim().to_string();
+    let provider_raw = req.provider.clone();
+    let account_raw = req.account_id.clone();
+    let cid_for_task = cid.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        update_conversation_cli_account_with(
+            &cid_for_task,
+            provider_raw.as_deref(),
+            account_raw.as_deref(),
+            || {
+                crate::api::deletion::is_turn_running(&streams, &cid_for_task)
+                    || crate::chat::claude_session_busy(&cid_for_task)
+            },
+            |kind, id| {
+                store::get_cli_sandbox_account(kind.provider_key(), id).map(|row| row.is_some())
+            },
+            store::set_conversation_cli_account,
+            store::clear_conversation_cli_account,
+        )
+    })
+    .await;
+    match res {
+        Ok(Ok((provider, account_id))) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "conversationId": cid,
+                "provider": provider,
+                "accountId": account_id,
+            })),
+        ),
+        Ok(Err((status, error))) => (status, Json(json!({ "ok": false, "error": error }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("Lỗi nội bộ: {e}") })),
+        ),
+    }
 }
 
 /// Mã lỗi ổn định cho các lỗi của khử trùng (client không nên so chữ tiếng Việt)
@@ -624,6 +853,33 @@ pub struct ChatPlanAnswerRequest {
     pub feedback: String,
 }
 
+/// Tìm conversation thật đang giữ yêu cầu quyền/kế hoạch `request_id`: kiểm tra chính `cid` trước,
+/// sau đó dò các thành viên trong chuỗi bàn giao (`thread::chain_conversation_ids`) để nút duyệt từ
+/// giao diện (vốn gửi id root) luôn đi tới đúng phiên Main/sandbox đang chờ.
+fn resolve_permission_target_cid(state: &AppState, cid: &str, request_id: &str) -> String {
+    let has_match = |id: &str| {
+        state
+            .active_streams
+            .lock()
+            .ok()
+            .and_then(|m| {
+                m.get(id)
+                    .and_then(|s| s.permission_request.as_ref())
+                    .map(|p| p.request_id == request_id)
+            })
+            .unwrap_or(false)
+    };
+    if has_match(cid) {
+        return cid.to_string();
+    }
+    for member in crate::chat::thread::chain_conversation_ids(cid) {
+        if member != cid && has_match(&member) {
+            return member;
+        }
+    }
+    cid.to_string()
+}
+
 pub async fn handle_chat_plan_answer(
     State(state): State<AppState>,
     Json(req): Json<ChatPlanAnswerRequest>,
@@ -639,13 +895,9 @@ pub async fn handle_chat_plan_answer(
             );
         }
     };
-    match crate::chat::answer_claude_plan(
-        &state,
-        req.conversation_id.trim(),
-        req.request_id.trim(),
-        answer,
-    )
-    .await
+    let target_cid =
+        resolve_permission_target_cid(&state, req.conversation_id.trim(), req.request_id.trim());
+    match crate::chat::answer_claude_plan(&state, &target_cid, req.request_id.trim(), answer).await
     {
         Ok(()) => Json(json!({"ok": true, "error": ""})),
         Err(error) => Json(json!({"ok": false, "error": error})),
@@ -668,9 +920,11 @@ pub async fn handle_chat_permission(
     } else {
         req.message.trim()
     };
+    let target_cid =
+        resolve_permission_target_cid(&state, req.conversation_id.trim(), req.request_id.trim());
     match crate::chat::answer_claude_permission(
         &state,
-        req.conversation_id.trim(),
+        &target_cid,
         req.request_id.trim(),
         allow,
         reason,
@@ -777,17 +1031,109 @@ fn resolve_permission_account(
     Ok(account)
 }
 
-pub async fn handle_permission_mode_get(Query(q): Query<PermissionModeQuery>) -> impl IntoResponse {
-    match q.provider.trim() {
-        "claude" => {
-            let mode = if crate::chat::claude_full_access() {
+/// Chọn tài khoản CLI (Claude/Codex) cho route quyền (hàm thuần, có test).
+/// Liên kết của conversation ưu tiên hơn `accountId`; rỗng/`main` = Main (`Ok(None)`).
+pub(crate) fn pick_cli_permission_account(
+    linked: Option<&str>,
+    requested: Option<&str>,
+) -> Result<Option<String>, String> {
+    let linked = linked.map(str::trim).filter(|s| !s.is_empty());
+    crate::chat::normalize_cli_account(linked.or(requested))
+}
+
+/// Xác thực tài khoản CLI sandbox cho route quyền (tách hàm kiểm tra tồn tại để test thuần).
+/// Không bao giờ rơi về Main khi id sai hoặc tài khoản không tồn tại.
+fn resolve_cli_permission_account_with(
+    kind: crate::cli_sandbox::CliKind,
+    linked: Option<&str>,
+    requested: Option<&str>,
+    exists_fn: impl FnOnce(&str) -> Result<bool, String>,
+) -> Result<Option<String>, String> {
+    let account = pick_cli_permission_account(linked, requested)?;
+    if let Some(id) = account.as_deref() {
+        if !exists_fn(id)? {
+            return Err(crate::chat::cli_account_not_found_error(kind, id));
+        }
+    }
+    Ok(account)
+}
+
+/// Đọc liên kết `conversation_cli_account`, chọn tài khoản và kiểm tra sandbox còn tồn tại.
+fn resolve_cli_permission_account(
+    kind: crate::cli_sandbox::CliKind,
+    conversation_id: &str,
+    requested: Option<&str>,
+) -> Result<Option<String>, String> {
+    let linked = crate::chat::linked_cli_account_of(kind, conversation_id);
+    resolve_cli_permission_account_with(kind, linked.as_deref(), requested, |id| {
+        crate::infra::store::get_cli_sandbox_account(kind.provider_key(), id)
+            .map(|row| row.is_some())
+    })
+}
+
+/// Dựng JSON phản hồi cho `GET /api/settings/permission` của Claude/Codex (chế độ dùng chung D6 + `accountId`).
+fn cli_permission_get_value(
+    provider: &str,
+    account: Result<Option<String>, String>,
+    shared_mode: Result<bool, String>,
+) -> Value {
+    let account_id = match account {
+        Ok(acc) => acc.unwrap_or_default(),
+        Err(error) => {
+            return json!({
+                "ok": false,
+                "provider": provider,
+                "mode": "",
+                "accountId": "",
+                "editable": false,
+                "error": error,
+            });
+        }
+    };
+    match shared_mode {
+        Ok(full) => {
+            let mode = if full {
                 crate::chat::CLAUDE_PERMISSION_FULL
             } else {
                 crate::chat::CLAUDE_PERMISSION_ASK
             };
-            Json(
-                json!({"ok": true, "provider": "claude", "mode": mode, "editable": true, "error": ""}),
-            )
+            json!({
+                "ok": true,
+                "provider": provider,
+                "mode": mode,
+                "accountId": account_id,
+                "editable": true,
+                "error": "",
+            })
+        }
+        Err(error) => json!({
+            "ok": false,
+            "provider": provider,
+            "mode": "",
+            "accountId": account_id,
+            "editable": false,
+            "error": error,
+        }),
+    }
+}
+
+pub async fn handle_permission_mode_get(Query(q): Query<PermissionModeQuery>) -> impl IntoResponse {
+    match q.provider.trim() {
+        "claude" | "claude-cli" => {
+            let conversation_id = q.conversation_id;
+            let requested = q.account_id;
+            let account = tokio::task::spawn_blocking(move || {
+                resolve_cli_permission_account(
+                    crate::cli_sandbox::CliKind::Claude,
+                    &conversation_id,
+                    Some(requested.as_str()),
+                )
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            // Chế độ quyền Claude dùng chung theo provider (D6)
+            let shared_mode = Ok(crate::chat::claude_full_access());
+            Json(cli_permission_get_value("claude", account, shared_mode))
         }
         "agy" => {
             let conversation_id = q.conversation_id;
@@ -826,22 +1172,25 @@ pub async fn handle_permission_mode_get(Query(q): Query<PermissionModeQuery>) ->
                 ),
             }
         }
-        // Quyền Codex đọc từ cấu hình Codex dùng chung (cũng là cấu hình của extension VS Code)
-        "codex" => match crate::chat::codex_permission_read().await {
-            Ok(full) => {
-                let mode = if full {
-                    crate::chat::CLAUDE_PERMISSION_FULL
-                } else {
-                    crate::chat::CLAUDE_PERMISSION_ASK
-                };
-                Json(
-                    json!({"ok": true, "provider": "codex", "mode": mode, "editable": true, "error": ""}),
+        // Quyền Codex đọc từ cấu hình Codex dùng chung (D6, cũng là cấu hình của extension VS Code)
+        "codex" => {
+            let conversation_id = q.conversation_id;
+            let requested = q.account_id;
+            let account = tokio::task::spawn_blocking(move || {
+                resolve_cli_permission_account(
+                    crate::cli_sandbox::CliKind::Codex,
+                    &conversation_id,
+                    Some(requested.as_str()),
                 )
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            if account.is_err() {
+                return Json(cli_permission_get_value("codex", account, Ok(false)));
             }
-            Err(error) => Json(
-                json!({"ok": false, "provider": "codex", "mode": "", "editable": false, "error": error}),
-            ),
-        },
+            let shared_mode = crate::chat::codex_permission_read().await;
+            Json(cli_permission_get_value("codex", account, shared_mode))
+        }
         _ => Json(json!({"ok": false, "error": "provider phải là claude, agy hoặc codex"})),
     }
 }
@@ -864,11 +1213,30 @@ pub async fn handle_permission_mode_set(
         crate::chat::CLAUDE_PERMISSION_ASK
     };
     match provider.as_str() {
-        "claude" => {
+        "claude" | "claude-cli" => {
+            let conversation_id = req.conversation_id.unwrap_or_default();
+            let requested = req.account_id;
+            let account = tokio::task::spawn_blocking(move || {
+                resolve_cli_permission_account(
+                    crate::cli_sandbox::CliKind::Claude,
+                    &conversation_id,
+                    requested.as_deref(),
+                )
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            let account_id = match account {
+                Ok(acc) => acc.unwrap_or_default(),
+                Err(error) => {
+                    return Json(json!({"ok": false, "provider": "claude", "error": error}))
+                }
+            };
             if !crate::chat::set_claude_full_access(full) {
                 return Json(json!({"ok": false, "error": "Không lưu được chế độ quyền"}));
             }
-            Json(json!({"ok": true, "provider": "claude", "mode": mode, "error": ""}))
+            Json(
+                json!({"ok": true, "provider": "claude", "mode": mode, "accountId": account_id, "error": ""}),
+            )
         }
         // Quyền agy là preset toàn cục của hub: đặt trên hub đang chạy (dùng chung với Antigravity IDE)
         // Preset của đúng tài khoản (conversation gắn sandbox thì đổi quyền của sandbox đó, không đổi Main)
@@ -894,16 +1262,37 @@ pub async fn handle_permission_mode_set(
                 Err(e) => Json(json!({"ok": false, "provider": "agy", "error": e.to_string()})),
             }
         }
-        "codex" => match crate::chat::codex_permission_write(full).await {
-            Ok(()) => {
-                // Đổi sang toàn quyền thì duyệt luôn các yêu cầu đang treo của lượt Codex đang chạy
-                if full {
-                    crate::chat::allow_pending_codex_approvals(&state);
+        "codex" => {
+            let conversation_id = req.conversation_id.unwrap_or_default();
+            let requested = req.account_id;
+            let account = tokio::task::spawn_blocking(move || {
+                resolve_cli_permission_account(
+                    crate::cli_sandbox::CliKind::Codex,
+                    &conversation_id,
+                    requested.as_deref(),
+                )
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            let account_id = match account {
+                Ok(acc) => acc.unwrap_or_default(),
+                Err(error) => {
+                    return Json(json!({"ok": false, "provider": "codex", "error": error}))
                 }
-                Json(json!({"ok": true, "provider": "codex", "mode": mode, "error": ""}))
+            };
+            match crate::chat::codex_permission_write(full).await {
+                Ok(()) => {
+                    // Đổi sang toàn quyền thì duyệt luôn các yêu cầu đang treo của lượt Codex đang chạy
+                    if full {
+                        crate::chat::allow_pending_codex_approvals(&state);
+                    }
+                    Json(
+                        json!({"ok": true, "provider": "codex", "mode": mode, "accountId": account_id, "error": ""}),
+                    )
+                }
+                Err(error) => Json(json!({"ok": false, "provider": "codex", "error": error})),
             }
-            Err(error) => Json(json!({"ok": false, "provider": "codex", "error": error})),
-        },
+        }
         _ => Json(json!({"ok": false, "error": "provider phải là claude, agy hoặc codex"})),
     }
 }
@@ -1050,6 +1439,245 @@ mod permission_account_tests {
         assert_eq!(q.provider, "agy");
         assert!(q.account_id.is_empty());
         assert!(q.conversation_id.is_empty());
+    }
+
+    #[test]
+    fn cli_permission_route_returns_account_id_and_shared_mode_without_falling_back_to_main() {
+        use crate::cli_sandbox::CliKind;
+        for (provider, kind) in [("claude", CliKind::Claude), ("codex", CliKind::Codex)] {
+            // Main (rỗng / main) -> accountId rỗng, chế độ dùng chung
+            let acc_main = resolve_cli_permission_account_with(kind, None, Some(""), |_| {
+                unreachable!("Main không tra DB")
+            });
+            let v = cli_permission_get_value(provider, acc_main, Ok(true));
+            assert_eq!(v["ok"], true);
+            assert_eq!(v["provider"], provider);
+            assert_eq!(v["mode"], "full");
+            assert_eq!(v["accountId"], "");
+
+            // Sandbox tồn tại -> trả đúng accountId + chế độ dùng chung (D6)
+            let acc_sb =
+                resolve_cli_permission_account_with(kind, None, Some("sb-0123456789ab"), |id| {
+                    Ok(id == "sb-0123456789ab")
+                });
+            let v = cli_permission_get_value(provider, acc_sb, Ok(false));
+            assert_eq!(v["ok"], true);
+            assert_eq!(v["provider"], provider);
+            assert_eq!(v["mode"], "ask");
+            assert_eq!(v["accountId"], "sb-0123456789ab");
+            assert_eq!(v["editable"], true);
+
+            // Conversation đã gắn thắng accountId trên query
+            let acc_linked = resolve_cli_permission_account_with(
+                kind,
+                Some("sb-111111111111"),
+                Some("main"),
+                |id| Ok(id == "sb-111111111111"),
+            );
+            assert_eq!(acc_linked.unwrap().as_deref(), Some("sb-111111111111"));
+
+            // Sandbox không tồn tại -> lỗi tiếng Việt, KHÔNG rơi về Main
+            let acc_missing =
+                resolve_cli_permission_account_with(kind, None, Some("sb-000000000000"), |_| {
+                    Ok(false)
+                });
+            let v = cli_permission_get_value(provider, acc_missing, Ok(true));
+            assert_eq!(v["ok"], false);
+            assert_eq!(v["editable"], false);
+            assert!(
+                v["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Không tìm thấy tài khoản"),
+                "{v}"
+            );
+
+            // Id không hợp lệ -> lỗi, không rơi về Main
+            let acc_bad =
+                resolve_cli_permission_account_with(kind, None, Some("../bad"), |_| unreachable!());
+            assert!(acc_bad.is_err());
+        }
+    }
+
+    #[test]
+    fn chat_send_http_request_accepts_cli_account_id_without_affecting_agy() {
+        // Claude nhận cliAccountId và bỏ qua agyAccountId lạc vào
+        let req: ChatSendHttpRequest = serde_json::from_str(
+            r#"{"prompt":"hi","model":"claude-cli:sonnet","cliAccountId":"sb-1","agyAccountId":"sb-agy"}"#,
+        )
+        .unwrap();
+        let out = req.into_request();
+        assert_eq!(out.agy_account_id.as_deref(), Some("sb-1"));
+
+        // Codex nhận cliAccountId ("main" giữ nguyên để báo đổi về Main tường minh)
+        let req: ChatSendHttpRequest = serde_json::from_str(
+            r#"{"prompt":"hi","model":"codex:gpt-6-sol","cliAccountId":"main"}"#,
+        )
+        .unwrap();
+        let out = req.into_request();
+        assert_eq!(out.agy_account_id.as_deref(), Some("main"));
+
+        // Claude không có cliAccountId nhưng có hậu tố @id -> để trống để normalize_account_model tách
+        let req: ChatSendHttpRequest = serde_json::from_str(
+            r#"{"prompt":"hi","model":"claude-cli:sonnet@sb-2","agyAccountId":"sb-agy"}"#,
+        )
+        .unwrap();
+        let mut out = req.into_request();
+        assert_eq!(out.agy_account_id, None);
+        crate::chat::provider::normalize_account_model(&mut out);
+        assert_eq!(out.model, "claude-cli:sonnet");
+        assert_eq!(out.agy_account_id.as_deref(), Some("sb-2"));
+
+        // Agy giữ nguyên agyAccountId, không bị cliAccountId ghi đè
+        let req: ChatSendHttpRequest = serde_json::from_str(
+            r#"{"prompt":"hi","model":"agy:gemini","agyAccountId":"sb-agy","cliAccountId":"sb-cli"}"#,
+        )
+        .unwrap();
+        let out = req.into_request();
+        assert_eq!(out.agy_account_id.as_deref(), Some("sb-agy"));
+
+        // Payload cũ không có cliAccountId vẫn parse bình thường
+        let req: ChatSendHttpRequest =
+            serde_json::from_str(r#"{"prompt":"hi","model":"claude-cli:sonnet"}"#).unwrap();
+        let out = req.into_request();
+        assert_eq!(out.agy_account_id, None);
+    }
+
+    #[test]
+    fn conversation_cli_account_update_handles_validation_409_404_and_success() {
+        // Thiếu conversationId -> 400
+        let err = update_conversation_cli_account_with(
+            " ",
+            Some("claude-cli"),
+            Some("sb-0123456789ab"),
+            || false,
+            |_, _| Ok(true),
+            |_, _, _| Ok(()),
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        // Id sandbox không hợp lệ -> 400
+        let err = update_conversation_cli_account_with(
+            "c1",
+            Some("claude-cli"),
+            Some("../bad"),
+            || false,
+            |_, _| Ok(true),
+            |_, _, _| Ok(()),
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        // Thiếu provider khi gắn sandbox -> 400
+        let err = update_conversation_cli_account_with(
+            "c1",
+            None,
+            Some("sb-0123456789ab"),
+            || false,
+            |_, _| Ok(true),
+            |_, _, _| Ok(()),
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        // Đang có lượt chạy -> 409 CONFLICT
+        let err = update_conversation_cli_account_with(
+            "c1",
+            Some("claude-cli"),
+            Some("sb-0123456789ab"),
+            || true,
+            |_, _| unreachable!("không kiểm DB khi đang có lượt chạy"),
+            |_, _, _| unreachable!(),
+            |_| unreachable!(),
+        )
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+
+        // Tài khoản sandbox không tồn tại -> 404 NOT_FOUND
+        let err = update_conversation_cli_account_with(
+            "c1",
+            Some("codex"),
+            Some("sb-000000000000"),
+            || false,
+            |_, _| Ok(false),
+            |_, _, _| unreachable!(),
+            |_| unreachable!(),
+        )
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+
+        // Gắn thành công (chấp nhận alias "claude" -> "claude-cli" và "codex")
+        let linked = std::cell::RefCell::new(None);
+        let ok = update_conversation_cli_account_with(
+            "c1",
+            Some("claude"),
+            Some("sb-0123456789ab"),
+            || false,
+            |k, id| Ok(k == crate::cli_sandbox::CliKind::Claude && id == "sb-0123456789ab"),
+            |cid, prov, acc| {
+                *linked.borrow_mut() = Some((cid.to_string(), prov.to_string(), acc.to_string()));
+                Ok(())
+            },
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(
+            ok,
+            (Some("claude-cli"), Some("sb-0123456789ab".to_string()))
+        );
+        assert_eq!(
+            *linked.borrow(),
+            Some((
+                "c1".to_string(),
+                "claude-cli".to_string(),
+                "sb-0123456789ab".to_string()
+            ))
+        );
+
+        // Gỡ về Main (rỗng hoặc "main")
+        let cleared = Cell::new(false);
+        let ok = update_conversation_cli_account_with(
+            "c1",
+            None,
+            Some("main"),
+            || false,
+            |_, _| unreachable!(),
+            |_, _, _| unreachable!(),
+            |_| {
+                cleared.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(ok, (None, None));
+        assert!(cleared.get());
+    }
+
+    #[test]
+    fn resolve_permission_target_cid_matches_direct_stream_request() {
+        let (_layer, io) = socketioxide::SocketIo::new_layer();
+        let state = AppState::new(io);
+        state.active_streams.lock().unwrap().insert(
+            "conv-sb".to_string(),
+            ChatTurnStreamState {
+                conversation_id: "conv-sb".to_string(),
+                permission_request: Some(PermissionRequest {
+                    request_id: "req-42".to_string(),
+                    tool_name: "Bash".to_string(),
+                    input: json!({}),
+                    created_at: String::new(),
+                }),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            resolve_permission_target_cid(&state, "conv-sb", "req-42"),
+            "conv-sb"
+        );
     }
 }
 

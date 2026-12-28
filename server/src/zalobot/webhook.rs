@@ -220,9 +220,14 @@ pub async fn handle_event(state: AppState, payload: Value, event_id: Option<i64>
     };
     let (project_path, project_name) = resolve_project(&group, &inc.chat_id);
     // Nhãn của câu trả lời: tên project và @model - mức suy nghĩ (dùng khi lượt kết thúc)
-    let labels = tokio::task::spawn_blocking(crate::scanner::model_labels)
-        .await
-        .unwrap_or_default();
+    let labels = tokio::task::spawn_blocking(|| {
+        commands::labels_with(
+            crate::scanner::model_labels(),
+            &commands::sandbox_entries_now(),
+        )
+    })
+    .await
+    .unwrap_or_default();
     let footer = super::commands::model_footer(&model, &labels);
     // Ghi bản chờ trả lời trong DB: nếu server khởi động lại giữa lượt, lượt được nhận lại vẫn gửi được
     store::zalo_pending_upsert(&client_id, &inc.chat_id, &project_name, &footer, &model);
@@ -302,7 +307,7 @@ const BUSY_COMMAND: &str =
 /// Các model chọn được (cùng nguồn với menu của app), kèm nhãn hiển thị; thiếu nhãn thì dùng id
 fn model_entries() -> Vec<commands::ModelEntry> {
     let labels = crate::scanner::model_labels();
-    crate::scanner::default_models()
+    let mut entries: Vec<commands::ModelEntry> = crate::scanner::default_models()
         .into_iter()
         .map(|id| {
             let label = labels
@@ -312,7 +317,10 @@ fn model_entries() -> Vec<commands::ModelEntry> {
                 .unwrap_or_else(|| id.clone());
             commands::ModelEntry { id, label }
         })
-        .collect()
+        .collect();
+    // Model Claude/Codex của tài khoản sandbox đã đăng nhập (id có hậu tố `@<tài khoản>`)
+    entries.extend(commands::sandbox_entries_now());
+    entries
 }
 
 /// Cuộc trò chuyện hiển thị của project `dir` (mới nhất trước), tối đa `LIST_MAX_CONVERSATIONS`, dùng cho `/l`.

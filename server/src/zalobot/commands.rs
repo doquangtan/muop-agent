@@ -17,6 +17,9 @@
 //! ```
 
 use super::html::{b, esc, i, line, notice};
+use crate::chat::provider::{qualify_account, split_account};
+use crate::chat::{CLAUDE_PREFIX, CODEX_PREFIX};
+use crate::scanner::{SandboxCliModel, SandboxCliModels};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -360,16 +363,16 @@ pub fn model_groups(all: &[ModelEntry]) -> Vec<ModelEntry> {
         .iter()
         .map(|e| (e.id.clone(), e.label.clone()))
         .collect();
-    let mut seen: HashSet<&str> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut groups = Vec::new();
     for e in all {
         let (base, _) = split_effort(&e.id);
-        if !seen.insert(base) {
+        if !seen.insert(base.clone()) {
             continue;
         }
         let (name, _) = model_parts(&e.id, &labels);
         groups.push(ModelEntry {
-            id: base.to_string(),
+            id: base,
             label: name,
         });
     }
@@ -417,8 +420,16 @@ pub fn resolve_model_choice(arg: &str, stored: &[ModelEntry]) -> Result<ModelEnt
     Ok(stored[n - 1].clone())
 }
 
-/// Tách mức suy nghĩ khỏi id model: `claude-cli:claude-sonnet-5-5-low` → (`claude-cli:claude-sonnet-5-5`, `low`)
-pub fn split_effort(model: &str) -> (&str, Option<&'static str>) {
+/// Tách mức suy nghĩ khỏi id model: `claude-cli:claude-sonnet-5-5-low` → (`claude-cli:claude-sonnet-5-5`, `low`).
+/// Hậu tố tài khoản sandbox giữ trong phần gốc: `codex:gpt-6-high@sb-1` → (`codex:gpt-6@sb-1`, `high`).
+pub fn split_effort(model: &str) -> (String, Option<&'static str>) {
+    let (plain, account) = split_account(model);
+    let (base, effort) = strip_effort(plain);
+    (qualify_account(base, account), effort)
+}
+
+/// Tách mức suy nghĩ khỏi id model không có hậu tố tài khoản
+fn strip_effort(model: &str) -> (&str, Option<&'static str>) {
     let codex_only = ["none", "minimal"];
     let codex = model.starts_with("codex:");
     for level in EFFORT_LEVELS
@@ -470,12 +481,22 @@ pub fn model_footer(model: &str, labels: &HashMap<String, String>) -> String {
 pub fn model_parts(model: &str, labels: &HashMap<String, String>) -> (String, String) {
     let (base, effort) = split_effort(model);
     let label = labels.get(model).filter(|l| !l.trim().is_empty());
-    let name = if let Some(slug) = base.strip_prefix("codex:") {
-        crate::scanner::codex_display_name(slug, label.map_or("", |l| strip_effort_label(l)))
-    } else {
-        match label {
-            Some(label) => strip_effort_label(label).to_string(),
-            None => base.rsplit(':').next().unwrap_or(base).to_string(),
+    let (plain, account) = split_account(&base);
+    let name = match label {
+        // Model của tài khoản sandbox: nhãn đã ghép `· Claude|Codex · <tên tài khoản>`, dùng nguyên
+        Some(label) if account.is_some() => strip_effort_label(label).to_string(),
+        _ => {
+            if let Some(slug) = plain.strip_prefix("codex:") {
+                crate::scanner::codex_display_name(
+                    slug,
+                    label.map_or("", |l| strip_effort_label(l)),
+                )
+            } else {
+                match label {
+                    Some(label) => strip_effort_label(label).to_string(),
+                    None => plain.rsplit(':').next().unwrap_or(plain).to_string(),
+                }
+            }
         }
     };
     let mood = match effort {
@@ -483,6 +504,191 @@ pub fn model_parts(model: &str, labels: &HashMap<String, String>) -> (String, St
         None => "Mặc định".to_string(),
     };
     (name, mood)
+}
+
+/// Tên provider hiển thị của model Claude/Codex (`None` với provider khác)
+fn provider_kind(id: &str) -> Option<&'static str> {
+    if id.starts_with(CLAUDE_PREFIX) {
+        Some("Claude")
+    } else if id.starts_with(CODEX_PREFIX) {
+        Some("Codex")
+    } else {
+        None
+    }
+}
+
+/// Mục `/m` cho model Claude/Codex của các tài khoản sandbox đã đăng nhập: id có hậu tố `@<tài khoản>`,
+/// nhãn `<tên model> · Claude|Codex · <tên tài khoản>`. Tài khoản có id không hợp lệ bị bỏ
+/// (nếu không sẽ rơi về Main khi gửi lượt).
+pub fn sandbox_model_entries(groups: &[SandboxCliModels]) -> Vec<ModelEntry> {
+    let mut out = Vec::new();
+    for group in groups {
+        // `main` là hợp lệ về cú pháp nhưng là tài khoản chính: mục của nó trùng model Main, bỏ qua
+        if group.account_id == "main" || crate::cli_sandbox::validate_id(&group.account_id).is_err()
+        {
+            continue;
+        }
+        let account_label = match group.label.trim() {
+            "" => group.account_id.as_str(),
+            label => label,
+        };
+        for model in &group.models {
+            let Some(kind) = provider_kind(&model.id) else {
+                continue;
+            };
+            let name = strip_effort_label(&model.label);
+            let name = if name.is_empty() {
+                strip_effort(&model.id).0.rsplit(':').next().unwrap_or("")
+            } else {
+                name
+            };
+            out.push(ModelEntry {
+                id: qualify_account(&model.id, Some(&group.account_id)),
+                label: format!("{name} · {kind} · {account_label}"),
+            });
+        }
+    }
+    out
+}
+
+/// Model Claude/Codex của tài khoản sandbox hiện có (chỉ đọc cache của scanner, không chặn)
+pub fn sandbox_entries_now() -> Vec<ModelEntry> {
+    let groups = [
+        crate::scanner::claude_sandbox_models(),
+        crate::scanner::codex_sandbox_models(),
+    ]
+    .concat();
+    sandbox_model_entries(&groups)
+}
+
+/// Bảng nhãn cho `model_parts`/`model_footer`: nhãn của scanner cộng nhãn các model sandbox
+/// (khóa là id có hậu tố tài khoản, đúng id lượt dùng)
+pub fn labels_with(
+    mut labels: HashMap<String, String>,
+    sandbox: &[ModelEntry],
+) -> HashMap<String, String> {
+    labels.extend(sandbox.iter().map(|e| (e.id.clone(), e.label.clone())));
+    labels
+}
+
+#[cfg(test)]
+mod sandbox_model_tests {
+    use super::*;
+
+    fn group(account: &str, label: &str, models: &[(&str, &str)]) -> SandboxCliModels {
+        SandboxCliModels {
+            account_id: account.into(),
+            label: label.into(),
+            models: models
+                .iter()
+                .map(|(id, label)| SandboxCliModel {
+                    id: (*id).into(),
+                    label: (*label).into(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn split_effort_keeps_account_in_base() {
+        assert_eq!(
+            split_effort("claude-cli:claude-sonnet-5-5-high@sb-1"),
+            (
+                "claude-cli:claude-sonnet-5-5@sb-1".to_string(),
+                Some("high")
+            )
+        );
+        assert_eq!(
+            split_effort("codex:gpt-6-sol-none@sb-1"),
+            ("codex:gpt-6-sol@sb-1".to_string(), Some("none"))
+        );
+        assert_eq!(
+            split_effort("claude-cli:claude-opus@main"),
+            ("claude-cli:claude-opus".to_string(), None)
+        );
+    }
+
+    #[test]
+    fn sandbox_entries_use_account_suffix_and_label() {
+        let groups = [group(
+            "sb-1",
+            "Tài khoản A",
+            &[
+                (
+                    "claude-cli:claude-sonnet-5-5-high",
+                    "Claude Sonnet 5.5 (High)",
+                ),
+                ("codex:gpt-6-sol-low", "GPT-6 Sol (Low)"),
+            ],
+        )];
+        let entries = sandbox_model_entries(&groups);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].id, "claude-cli:claude-sonnet-5-5-high@sb-1");
+        assert_eq!(entries[0].label, "Claude Sonnet 5.5 · Claude · Tài khoản A");
+        assert_eq!(entries[1].id, "codex:gpt-6-sol-low@sb-1");
+        assert_eq!(entries[1].label, "GPT-6 Sol · Codex · Tài khoản A");
+    }
+
+    #[test]
+    fn sandbox_entries_skip_invalid_accounts_and_empty_labels_fall_back() {
+        let groups = [
+            group("main", "Main", &[("claude-cli:claude-opus", "Opus")]),
+            group("../bad", "Xấu", &[("claude-cli:claude-opus", "Opus")]),
+            group("sb-2", "", &[("claude-cli:claude-opus-high", "")]),
+        ];
+        let entries = sandbox_model_entries(&groups);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "claude-cli:claude-opus-high@sb-2");
+        assert_eq!(entries[0].label, "claude-opus · Claude · sb-2");
+    }
+
+    #[test]
+    fn sandbox_models_group_by_account_and_effort() {
+        let groups = [
+            group(
+                "sb-1",
+                "A",
+                &[
+                    ("claude-cli:claude-opus-low", "Opus (Low)"),
+                    ("claude-cli:claude-opus-high", "Opus (High)"),
+                ],
+            ),
+            group(
+                "sb-2",
+                "B",
+                &[("claude-cli:claude-opus-high", "Opus (High)")],
+            ),
+        ];
+        let all = sandbox_model_entries(&groups);
+        let grouped = model_groups(&all);
+        assert_eq!(grouped.len(), 2, "{grouped:?}");
+        assert_eq!(grouped[0].id, "claude-cli:claude-opus@sb-1");
+        assert_eq!(grouped[0].label, "Opus · Claude · A");
+        assert_eq!(grouped[1].id, "claude-cli:claude-opus@sb-2");
+        assert_eq!(model_efforts(&all, &grouped[0].id).len(), 2);
+    }
+
+    #[test]
+    fn footer_names_sandbox_model_with_its_account() {
+        let all = sandbox_model_entries(&[group(
+            "sb-1",
+            "Tài khoản A",
+            &[("codex:gpt-6-sol-high", "GPT-6 Sol (High)")],
+        )]);
+        let labels = labels_with(HashMap::new(), &all);
+        assert_eq!(
+            model_parts("codex:gpt-6-sol-high@sb-1", &labels),
+            (
+                "GPT-6 Sol · Codex · Tài khoản A".to_string(),
+                "High".to_string()
+            )
+        );
+        // Không có nhãn: lấy tên từ id, bỏ hậu tố tài khoản và mức
+        assert_eq!(
+            model_parts("claude-cli:claude-opus-low@sb-1", &HashMap::new()),
+            ("claude-opus".to_string(), "Low".to_string())
+        );
+    }
 }
 
 /// Ghép câu trả lời theo định dạng: `[Tên Project]`, nội dung, `@Tên model - Mức suy nghĩ`

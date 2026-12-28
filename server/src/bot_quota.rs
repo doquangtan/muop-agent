@@ -4,9 +4,34 @@
 //! Claude từ các cửa sổ limit (`five_hour` = 5h, `seven_day` = tuần), agy từ nhóm quota của họ model,
 //! Codex từ hạn mức `account/rateLimits/read` (cùng tên cửa sổ `five_hour` / `seven_day`).
 
+use crate::chat::provider::split_account;
 use crate::chat::retry::agy_family_keywords;
 use crate::models::{ModelQuotaBucket, ModelQuotaGroup};
 use chrono::{DateTime, Local};
+
+/// Loại provider có quota trong tin trả lời của bot
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotaKind {
+    Claude,
+    Codex,
+    Agy,
+}
+
+/// Nguồn quota của một model: loại provider và tài khoản sandbox (`None` = Main).
+/// Hậu tố `@<id>` chọn tài khoản; `@main` hoặc không hậu tố là Main. Model không hỗ trợ → `None`.
+pub fn quota_target(model: &str) -> Option<(QuotaKind, Option<String>)> {
+    let (plain, account) = split_account(model);
+    let kind = if plain.starts_with("claude-cli:") {
+        QuotaKind::Claude
+    } else if plain.starts_with("codex:") {
+        QuotaKind::Codex
+    } else if plain.starts_with("agy:") {
+        QuotaKind::Agy
+    } else {
+        return None;
+    };
+    Some((kind, account.map(str::to_string)))
+}
 
 /// Cửa sổ hiển thị theo thứ tự: khóa `window` của agy/Claude và nhãn hiển thị
 const WINDOWS: [(&str, &str); 2] = [("weekly", "Tuần"), ("5h", "5 Giờ")];
@@ -19,17 +44,20 @@ const BAR_CELLS: usize = 10;
 /// `Tuần: ■■■■■■■□□□ 62%` rồi `↻ 20/12 08:00`.
 /// Danh sách rỗng khi provider không hỗ trợ hoặc không lấy được quota.
 pub fn quota_lines(model: &str) -> Vec<String> {
-    let (agy, groups) = if model.starts_with("claude-cli:") {
-        (false, crate::scanner::claude_quota_report().groups)
-    } else if model.starts_with("codex:") {
-        // Codex dùng cùng quy ước cửa sổ `five_hour` / `seven_day` như Claude
-        (false, crate::scanner::codex_quota_cached().groups)
-    } else if model.starts_with("agy:") {
-        (true, crate::scanner::agy_quota_report(false).groups)
-    } else {
+    let Some((kind, account)) = quota_target(model) else {
         return Vec::new();
     };
-    format_lines(&groups, model, agy)
+    let acc = account.as_deref();
+    // Quota theo đúng tài khoản của model (sandbox hoặc Main); Codex dùng cùng quy ước cửa sổ như Claude
+    let (agy, groups) = match kind {
+        QuotaKind::Claude => (false, crate::scanner::claude_quota_report_for(acc).groups),
+        QuotaKind::Codex => (false, crate::scanner::codex_quota_cached_for(acc).groups),
+        QuotaKind::Agy => (
+            true,
+            crate::scanner::agy_quota_report_for_account(acc, false).groups,
+        ),
+    };
+    format_lines(&groups, split_account(model).0, agy)
 }
 
 /// Dựng các dòng quota từ danh sách nhóm đã có (tách riêng để kiểm thử)
@@ -196,6 +224,28 @@ mod tests {
             "{}",
             lines[1]
         );
+    }
+
+    #[test]
+    fn quota_target_picks_the_account_of_the_model() {
+        assert_eq!(
+            quota_target("claude-cli:claude-opus-high@sb-1"),
+            Some((QuotaKind::Claude, Some("sb-1".to_string())))
+        );
+        assert_eq!(
+            quota_target("codex:gpt-6-sol-high@sb-1"),
+            Some((QuotaKind::Codex, Some("sb-1".to_string())))
+        );
+        // Không hậu tố hoặc `@main`: tài khoản Main
+        assert_eq!(
+            quota_target("codex:gpt-6-sol-high"),
+            Some((QuotaKind::Codex, None))
+        );
+        assert_eq!(
+            quota_target("agy:gemini-4-hydrogen-high@main"),
+            Some((QuotaKind::Agy, None))
+        );
+        assert_eq!(quota_target("ollama:llama@sb-1"), None);
     }
 
     #[test]

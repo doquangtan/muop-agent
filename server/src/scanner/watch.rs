@@ -29,6 +29,123 @@ fn brain_entries(root: &AgyRoot) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
+/// Danh sách gốc Claude Code và Codex đang được watcher theo dõi động.
+/// Được nạp lười ở lần gọi đầu và làm mới ngay khi gọi [`refresh_roots`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WatchedCliRoots {
+    pub claude: Vec<CliRoot>,
+    pub codex: Vec<CliRoot>,
+}
+
+impl WatchedCliRoots {
+    pub fn from_store() -> Self {
+        Self {
+            claude: cli_roots(crate::cli_sandbox::CliKind::Claude),
+            codex: cli_roots(crate::cli_sandbox::CliKind::Codex),
+        }
+    }
+}
+
+static WATCHED_CLI_ROOTS: OnceLock<Mutex<Option<WatchedCliRoots>>> = OnceLock::new();
+
+fn watched_cli_roots_slot() -> &'static Mutex<Option<WatchedCliRoots>> {
+    WATCHED_CLI_ROOTS.get_or_init(|| Mutex::new(None))
+}
+
+/// Làm mới danh sách gốc theo dõi động từ store (gọi khi thêm/xóa tài khoản CLI sandbox).
+pub fn refresh_roots() -> WatchedCliRoots {
+    refresh_roots_from(WatchedCliRoots::from_store)
+}
+
+pub(crate) fn refresh_roots_from(load: impl FnOnce() -> WatchedCliRoots) -> WatchedCliRoots {
+    let fresh = load();
+    if let Ok(mut guard) = watched_cli_roots_slot().lock() {
+        *guard = Some(fresh.clone());
+    }
+    fresh
+}
+
+/// Lấy bản chụp danh sách gốc Claude Code và Codex đang được theo dõi.
+/// Tự nạp từ store nếu chưa từng gọi [`refresh_roots`].
+pub fn current_cli_roots() -> WatchedCliRoots {
+    if let Ok(guard) = watched_cli_roots_slot().lock() {
+        if let Some(existing) = guard.as_ref() {
+            return existing.clone();
+        }
+    }
+    refresh_roots()
+}
+
+/// Kết quả phát hiện thay đổi trên một tập gốc Claude/Codex.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CliRootChanges {
+    pub changed_ids: Vec<String>,
+    pub removed_ids: Vec<String>,
+    pub added: bool,
+}
+
+/// Theo dõi danh sách gốc `roots` của Claude/Codex bằng khóa `<account>::<id>` (Main giữ nguyên `<id>`).
+/// - Gốc không tồn tại trên đĩa được bỏ qua êm.
+/// - Hai gốc trùng `id` có hai khóa riêng biệt nên không đè fingerprint nhau.
+/// - Khi gỡ một gốc khỏi `roots`, các khóa của gốc đó bị xóa và chỉ báo `removed_ids` nếu
+///   không còn gốc nào khác giữ cùng `id`.
+pub(crate) fn detect_cli_changes_in_roots<F>(
+    roots: &[CliRoot],
+    fingerprints: &mut HashMap<String, (u64, u64)>,
+    mut list_root: F,
+) -> CliRootChanges
+where
+    F: FnMut(&CliRoot) -> Vec<(String, (u64, u64))>,
+{
+    let mut changes = CliRootChanges::default();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut changed_ids: HashSet<String> = HashSet::new();
+
+    for root in roots {
+        if !root.root.is_dir() {
+            continue;
+        }
+        for (id, fp) in list_root(root) {
+            let key = root.index_key(&id);
+            seen_keys.insert(key.clone());
+            match fingerprints.get(&key) {
+                Some(prev) if *prev == fp => {}
+                Some(_) => {
+                    changed_ids.insert(id);
+                }
+                None => {
+                    changes.added = true;
+                    changed_ids.insert(id);
+                }
+            }
+            fingerprints.insert(key, fp);
+        }
+    }
+
+    let removed_keys: Vec<String> = fingerprints
+        .keys()
+        .filter(|k| !seen_keys.contains(*k))
+        .cloned()
+        .collect();
+    fingerprints.retain(|k, _| seen_keys.contains(k));
+
+    let still_present: HashSet<&str> = seen_keys.iter().map(|k| plain_id(k)).collect();
+    let mut removed_ids: Vec<String> = removed_keys
+        .iter()
+        .map(|k| plain_id(k))
+        .filter(|id| !still_present.contains(id))
+        .map(str::to_string)
+        .collect();
+    removed_ids.sort();
+    removed_ids.dedup();
+
+    let mut sorted_changed: Vec<String> = changed_ids.into_iter().collect();
+    sorted_changed.sort();
+    changes.changed_ids = sorted_changed;
+    changes.removed_ids = removed_ids;
+    changes
+}
+
 /// Bộ theo dõi dấu vết thay đổi từng session độc lập để phát event nhỏ gọn (Granular Events)
 #[derive(Debug, Clone, Default)]
 pub struct SessionChangeTracker {
@@ -38,10 +155,14 @@ pub struct SessionChangeTracker {
     pub sqlite_mtime: u64,
     /// mtime DB tóm tắt của từng gốc sandbox, theo mã tài khoản
     pub sandbox_sqlite_mtimes: HashMap<String, u64>,
-    /// Fingerprint (mtime, size) của các file session Claude Code CLI
+    /// Fingerprint (mtime, size) của các file session Claude Code CLI (Main)
     pub claude_fingerprints: HashMap<String, (u64, u64)>,
-    /// Fingerprint (mtime, size) của các rollout Codex, theo session id
+    /// Fingerprint (mtime, size) của các file session Claude Code CLI sandbox (`<account>::<id>`)
+    pub claude_sandbox_fingerprints: HashMap<String, (u64, u64)>,
+    /// Fingerprint (mtime, size) của các rollout Codex (Main), theo session id
     pub codex_fingerprints: HashMap<String, (u64, u64)>,
+    /// Fingerprint (mtime, size) của các rollout Codex sandbox (`<account>::<id>`)
+    pub codex_sandbox_fingerprints: HashMap<String, (u64, u64)>,
 }
 
 pub fn init_session_change_tracker() -> SessionChangeTracker {
@@ -97,28 +218,84 @@ pub fn invalidate_quota_cache() {
 /// được nhận ngay không cần restart; gốc thiếu thư mục bị bỏ qua êm.
 pub fn detect_changed_sessions(tracker: &mut SessionChangeTracker) -> DetectedChanges {
     let roots = all_agy_roots();
-    let Some(mut changes) = detect_agy_changes_in_roots(tracker, &roots) else {
-        return DetectedChanges::default();
-    };
+    // Máy chỉ dùng Claude/Codex có thể chưa có brain/ của agy.
+    let mut changes = detect_agy_changes_in_roots(tracker, &roots).unwrap_or_default();
     let mut changed_top_ids: HashSet<String> = changes.changed_sessions.drain(..).collect();
 
-    // 1c. Session của Claude Code CLI
+    // Thư mục projects/ có thể chỉ xuất hiện sau lượt đầu, sau lần thêm tài khoản.
+    let cli_watched = refresh_roots();
+
+    // 1c. Session của Claude Code CLI (Main + mọi gốc sandbox đang theo dõi động)
     let claude_changes = crate::claude::code::detect_changes(&mut tracker.claude_fingerprints);
     changed_top_ids.extend(claude_changes.changed_ids);
+    let claude_sb_roots: Vec<CliRoot> = cli_watched
+        .claude
+        .into_iter()
+        .filter(|r| !r.is_main())
+        .collect();
+    let claude_sb_changes = detect_cli_changes_in_roots(
+        &claude_sb_roots,
+        &mut tracker.claude_sandbox_fingerprints,
+        |root| crate::claude::code::list_session_fingerprints_in_root(&root.root),
+    );
+    changed_top_ids.extend(claude_sb_changes.changed_ids);
+    let claude_still_present: HashSet<&str> = tracker
+        .claude_fingerprints
+        .keys()
+        .chain(tracker.claude_sandbox_fingerprints.keys())
+        .map(|k| plain_id(k))
+        .collect();
     if claude_changes.removed {
-        changes
-            .removed_ids
-            .extend(claude_changes.removed_ids.iter().cloned());
+        changes.removed_ids.extend(
+            claude_changes
+                .removed_ids
+                .into_iter()
+                .filter(|id| !claude_still_present.contains(id.as_str())),
+        );
     }
-    if claude_changes.added {
+    changes.removed_ids.extend(
+        claude_sb_changes
+            .removed_ids
+            .into_iter()
+            .filter(|id| !claude_still_present.contains(id.as_str())),
+    );
+    if claude_changes.added || claude_sb_changes.added {
         changes.projects_changed = true;
     }
 
-    // 1d. Rollout của Codex (~/.codex/sessions)
+    // 1d. Rollout của Codex (Main + mọi gốc sandbox đang theo dõi động)
     let codex_changes = codex_rollout::detect_changes(&mut tracker.codex_fingerprints);
     changed_top_ids.extend(codex_changes.changed_ids);
-    changes.removed_ids.extend(codex_changes.removed_ids);
-    if codex_changes.added {
+    let codex_sb_roots: Vec<CliRoot> = cli_watched
+        .codex
+        .into_iter()
+        .filter(|r| !r.is_main())
+        .collect();
+    let codex_sb_changes = detect_cli_changes_in_roots(
+        &codex_sb_roots,
+        &mut tracker.codex_sandbox_fingerprints,
+        |root| codex_rollout::list_rollout_fingerprints_in_root(&root.root),
+    );
+    changed_top_ids.extend(codex_sb_changes.changed_ids);
+    let codex_still_present: HashSet<&str> = tracker
+        .codex_fingerprints
+        .keys()
+        .chain(tracker.codex_sandbox_fingerprints.keys())
+        .map(|k| plain_id(k))
+        .collect();
+    changes.removed_ids.extend(
+        codex_changes
+            .removed_ids
+            .into_iter()
+            .filter(|id| !codex_still_present.contains(id.as_str())),
+    );
+    changes.removed_ids.extend(
+        codex_sb_changes
+            .removed_ids
+            .into_iter()
+            .filter(|id| !codex_still_present.contains(id.as_str())),
+    );
+    if codex_changes.added || codex_sb_changes.added {
         changes.projects_changed = true;
     }
 
@@ -411,5 +588,91 @@ mod sandbox_watch_tests {
         let sb = AgyRoot::sandbox("sb-x", base.join("sb-x/.gemini/antigravity"));
         let mut tracker = SessionChangeTracker::default();
         assert!(detect_agy_changes_in_roots(&mut tracker, &[main, sb]).is_none());
+    }
+
+    #[test]
+    fn cli_watch_refresh_adds_and_removes_roots_without_mixing_same_id() {
+        let base = temp_dir("cli-watch");
+        let main_dir = base.join("main");
+        let sb_dir = base.join("sb-w");
+        let missing_dir = base.join("missing");
+        fs::create_dir_all(&main_dir).unwrap();
+        fs::create_dir_all(&sb_dir).unwrap();
+
+        let main = CliRoot::main(main_dir);
+        let sb = CliRoot::sandbox("sb-w", sb_dir);
+        let missing = CliRoot::sandbox("sb-gone", missing_dir);
+
+        // Lưu lại trạng thái slot toàn cục để test không ảnh hưởng test khác
+        let prev = watched_cli_roots_slot().lock().unwrap().clone();
+
+        // 1. Refresh chỉ có Main
+        let initial = refresh_roots_from(|| WatchedCliRoots {
+            claude: vec![main.clone()],
+            codex: Vec::new(),
+        });
+        assert_eq!(initial.claude, vec![main.clone()]);
+        assert_eq!(current_cli_roots().claude, vec![main.clone()]);
+
+        let mut fps: HashMap<String, (u64, u64)> = HashMap::new();
+        let c1 = detect_cli_changes_in_roots(&initial.claude, &mut fps, |root| {
+            if root.is_main() {
+                vec![("shared".to_string(), (100, 10))]
+            } else {
+                Vec::new()
+            }
+        });
+        assert!(c1.added);
+        assert_eq!(c1.changed_ids, vec!["shared".to_string()]);
+        assert!(fps.contains_key("shared"));
+
+        // 2. Thêm tài khoản sandbox + gốc thiếu: refresh cập nhật ngay, gốc thiếu bị bỏ qua
+        let with_sb = refresh_roots_from(|| WatchedCliRoots {
+            claude: vec![main.clone(), sb.clone(), missing.clone()],
+            codex: Vec::new(),
+        });
+        assert_eq!(current_cli_roots().claude.len(), 3);
+        let c2 = detect_cli_changes_in_roots(&with_sb.claude, &mut fps, |root| {
+            match root.account_id.as_deref() {
+                None => vec![("shared".to_string(), (100, 10))],
+                Some("sb-w") => vec![
+                    ("shared".to_string(), (200, 20)),
+                    ("sb-only".to_string(), (300, 30)),
+                ],
+                Some(_) => panic!("missing root must be skipped"),
+            }
+        });
+        assert!(c2.added);
+        assert_eq!(
+            c2.changed_ids,
+            vec!["sb-only".to_string(), "shared".to_string()]
+        );
+        assert!(fps.contains_key("shared"));
+        assert!(fps.contains_key("sb-w::shared"));
+        assert!(fps.contains_key("sb-w::sb-only"));
+
+        // 3. Gỡ gốc sandbox: khóa sandbox bị dọn, `shared` còn ở Main nên KHÔNG báo xóa `shared`
+        let after_remove = refresh_roots_from(|| WatchedCliRoots {
+            claude: vec![main.clone()],
+            codex: Vec::new(),
+        });
+        assert_eq!(current_cli_roots().claude, vec![main.clone()]);
+        let c3 = detect_cli_changes_in_roots(&after_remove.claude, &mut fps, |root| {
+            if root.is_main() {
+                vec![("shared".to_string(), (100, 10))]
+            } else {
+                Vec::new()
+            }
+        });
+        assert_eq!(c3.removed_ids, vec!["sb-only".to_string()]);
+        assert!(fps.contains_key("shared"));
+        assert!(!fps.contains_key("sb-w::shared"));
+        assert!(!fps.contains_key("sb-w::sb-only"));
+
+        // Khôi phục slot
+        if let Ok(mut guard) = watched_cli_roots_slot().lock() {
+            *guard = prev;
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 }

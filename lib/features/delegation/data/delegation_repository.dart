@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:muop_agent/core/config/server_config.dart';
 import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/core/network/rest_client.dart';
+import 'package:muop_agent/features/chat/domain/model_groups.dart';
 import 'package:muop_agent/features/delegation/domain/account_model.dart';
 import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
 
@@ -23,8 +24,9 @@ List<String> delegationModelsFromMeta(Object? raw) {
       .toList();
 }
 
-/// Model của các tài khoản agy sandbox (`agySandboxModels` của `/api/meta`) ở dạng id có hậu tố tài khoản
-/// (`agy:<model>@<accountId>`) và nhãn tài khoản theo mã. Rỗng khi chưa có tài khoản nào đăng nhập.
+/// Model của các tài khoản sandbox (`agySandboxModels`, `claudeSandboxModels`, `codexSandboxModels` của
+/// `/api/meta`) ở dạng id có hậu tố tài khoản (`<provider>:<model>@<accountId>`) và nhãn tài khoản theo mã.
+/// Rỗng khi chưa có tài khoản nào đăng nhập.
 ({List<String> models, Map<String, String> accountLabels})
 sandboxModelsFromMeta(Object? raw) {
   final models = <String>[];
@@ -37,12 +39,44 @@ sandboxModelsFromMeta(Object? raw) {
       if (account.isEmpty || ids is! List) continue;
       labels[account] = '${item['label'] ?? ''}'.trim();
       for (final id in ids) {
-        final q = qualifyAccountModel('$id', account);
-        if (q.startsWith('agy:') && !models.contains(q)) models.add(q);
+        final q = qualifySandboxModel('$id', account);
+        if (modelSupportsAccount(q) && !models.contains(q)) models.add(q);
       }
     }
   }
   return (models: models, accountLabels: labels);
+}
+
+/// Đọc `/api/meta` thành [DelegationModelMeta]: model Claude/agy/Codex chung cộng model của mọi tài khoản
+/// sandbox (`agySandboxModels`, `claudeSandboxModels`, `codexSandboxModels`). Cùng một id chỉ xuất hiện một lần.
+DelegationModelMeta delegationModelMetaFromBody(Map<dynamic, dynamic> body) {
+  final models = <String>[...delegationModelsFromMeta(body['availableModels'])];
+  final accountLabels = <String, String>{};
+  for (final sandbox in [
+    sandboxModelsFromMeta(body['agySandboxModels']),
+    sandboxModelsFromMeta(body['claudeSandboxModels']),
+    sandboxModelsFromMeta(body['codexSandboxModels']),
+  ]) {
+    for (final m in sandbox.models) {
+      if (!models.contains(m)) models.add(m);
+    }
+    accountLabels.addAll(sandbox.accountLabels);
+  }
+  final labels = <String, String>{};
+  final rawLabels = body['modelLabels'];
+  if (rawLabels is Map) {
+    rawLabels.forEach((k, v) => labels['$k'] = '$v');
+  }
+  final rawEfforts = body['effortLevels'];
+  final efforts = rawEfforts is List
+      ? [for (final e in rawEfforts) '$e']
+      : const <String>[];
+  return DelegationModelMeta(
+    models: models,
+    labels: labels,
+    effortLevels: efforts,
+    accountLabels: accountLabels,
+  );
 }
 
 class DelegationModelMeta {
@@ -58,7 +92,7 @@ class DelegationModelMeta {
   final Map<String, String> labels;
   final List<String> effortLevels;
 
-  /// Nhãn tài khoản agy sandbox theo mã (ví dụ `sb-1` → `Dev`)
+  /// Nhãn tài khoản sandbox (agy, Claude, Codex) theo mã (ví dụ `sb-1` → `Dev`)
   final Map<String, String> accountLabels;
 }
 
@@ -158,26 +192,7 @@ class DelegationRepository {
       if (reply.status != 200) return const DelegationModelMeta();
       final body = jsonDecode(reply.text);
       if (body is! Map) return const DelegationModelMeta();
-      final sandbox = sandboxModelsFromMeta(body['agySandboxModels']);
-      final models = [
-        ...delegationModelsFromMeta(body['availableModels']),
-        ...sandbox.models,
-      ];
-      final labels = <String, String>{};
-      final rawLabels = body['modelLabels'];
-      if (rawLabels is Map) {
-        rawLabels.forEach((k, v) => labels['$k'] = '$v');
-      }
-      final rawEfforts = body['effortLevels'];
-      final efforts = rawEfforts is List
-          ? [for (final e in rawEfforts) '$e']
-          : const <String>[];
-      return DelegationModelMeta(
-        models: models,
-        labels: labels,
-        effortLevels: efforts,
-        accountLabels: sandbox.accountLabels,
-      );
+      return delegationModelMetaFromBody(body);
     } catch (_) {
       return const DelegationModelMeta();
     }

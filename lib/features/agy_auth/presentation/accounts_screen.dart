@@ -7,6 +7,7 @@ import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/glass_scaffold.dart';
+import 'package:muop_agent/features/accounts_common/domain/cli_sandbox_entities.dart';
 import 'package:muop_agent/features/accounts_common/presentation/account_widgets.dart';
 import 'package:muop_agent/features/agy_auth/data/agy_verification_api.dart';
 import 'package:muop_agent/features/agy_auth/domain/agy_auth_entities.dart';
@@ -34,14 +35,18 @@ class AccountsScreen extends ConsumerWidget {
     this.repository,
     this.sandboxRepository,
     this.claudeRepository,
+    this.claudeSandboxRepository,
     this.codexRepository,
+    this.codexSandboxRepository,
     this.quotaRepository,
   });
 
   final AgyAuthRepository? repository;
   final AgySandboxRepository? sandboxRepository;
   final ClaudeAuthRepository? claudeRepository;
+  final CliSandboxRepository? claudeSandboxRepository;
   final CodexAuthRepository? codexRepository;
+  final CliSandboxRepository? codexSandboxRepository;
   final QuotaRepository? quotaRepository;
 
   @override
@@ -53,7 +58,9 @@ class AccountsScreen extends ConsumerWidget {
       repository: repository,
       sandboxRepository: sandboxRepository,
       claudeRepository: claudeRepository,
+      claudeSandboxRepository: claudeSandboxRepository,
       codexRepository: codexRepository,
+      codexSandboxRepository: codexSandboxRepository,
       quotaRepository: quotaRepository,
     );
   }
@@ -70,7 +77,9 @@ class AccountsScreenView extends StatefulWidget {
     this.repository,
     this.sandboxRepository,
     this.claudeRepository,
+    this.claudeSandboxRepository,
     this.codexRepository,
+    this.codexSandboxRepository,
     this.quotaRepository,
   });
 
@@ -84,9 +93,11 @@ class AccountsScreenView extends StatefulWidget {
 
   /// Repository đăng nhập Claude (mặc định của app; test có thể truyền bản giả)
   final ClaudeAuthRepository? claudeRepository;
+  final CliSandboxRepository? claudeSandboxRepository;
 
   /// Repository đăng nhập OpenAI Codex (mặc định của app; test có thể truyền bản giả)
   final CodexAuthRepository? codexRepository;
+  final CliSandboxRepository? codexSandboxRepository;
 
   /// Repository đọc quota (mặc định của app; test có thể truyền bản giả)
   final QuotaRepository? quotaRepository;
@@ -430,6 +441,8 @@ class _AccountsScreenState extends State<AccountsScreenView> {
           key: _claudeKey,
           serverAddress: widget.serverAddress,
           repository: widget.claudeRepository,
+          sandboxRepository:
+              widget.claudeSandboxRepository ?? AppDependencies.claudeSandbox,
           quotaRepository: widget.quotaRepository,
           showQuota: true,
         ),
@@ -447,6 +460,8 @@ class _AccountsScreenState extends State<AccountsScreenView> {
           key: _codexKey,
           serverAddress: widget.serverAddress,
           repository: widget.codexRepository,
+          sandboxRepository:
+              widget.codexSandboxRepository ?? AppDependencies.codexSandbox,
           quotaRepository: widget.quotaRepository,
           showQuota: true,
         ),

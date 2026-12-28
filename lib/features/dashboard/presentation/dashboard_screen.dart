@@ -22,10 +22,9 @@ import 'package:muop_agent/features/proxy_auth/presentation/proxy_global_banner.
 import 'package:muop_agent/features/settings/presentation/settings_screen.dart';
 import 'package:muop_agent/features/update/presentation/update_banner.dart';
 import 'package:muop_agent/features/chat/domain/chat_entities.dart';
-import 'package:muop_agent/features/chat/domain/handoff_model.dart';
 import 'package:muop_agent/features/chat/domain/chat_repository.dart';
 import 'package:muop_agent/features/chat/presentation/agy_account_picker.dart'
-    show RestConversationAgyAccountStore, isAgyChatModel;
+    show RestConversationAgyAccountStore;
 import 'package:muop_agent/features/chat/domain/model_groups.dart';
 import 'package:muop_agent/features/context_usage/presentation/context_usage_panel.dart';
 import 'package:muop_agent/features/context_usage/presentation/context_usage_screen.dart';
@@ -181,6 +180,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
   /// Model của từng tài khoản agy sandbox đang đăng nhập (từ `meta:update`)
   List<AgySandboxModelSet> _agySandboxModels = const [];
 
+  /// Model của từng tài khoản Claude Code / Codex sandbox đang đăng nhập (từ `meta:update`)
+  List<AgySandboxModelSet> _claudeSandboxModels = const [];
+  List<AgySandboxModelSet> _codexSandboxModels = const [];
+
   /// Mức suy nghĩ (effort) do CLI của server hỗ trợ; rỗng cho tới khi có meta
   List<String> _effortLevels = const [];
   Map<String, int> _modelContextLimits = {};
@@ -206,54 +209,101 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
   /// Mã bản nháp riêng cho mỗi lần mở chat mới (thay khóa chung `pending_optimistic`).
   String _currentDraftId = newDraftId();
 
-  /// Tài khoản agy sandbox đã chọn cho chat mới, gắn với `_agyAccountDraftId`; đổi bản nháp
-  /// (mở hội thoại khác, tạo chat mới, sau lượt đầu) thì lựa chọn tự trở về tài khoản chính.
-  String? _newChatAgyAccountId;
-  String _agyAccountDraftId = '';
+  /// Tài khoản sandbox (agy, Claude Code hoặc Codex) đã chọn cho chat mới, gắn với `_newChatAccountDraftId`;
+  /// đổi bản nháp (mở hội thoại khác, tạo chat mới, sau lượt đầu) thì lựa chọn tự trở về tài khoản chính.
+  String? _newChatAccountId;
+  String _newChatAccountDraftId = '';
 
-  String? get _pendingAgyAccountId =>
-      _isNewConversationMode && _agyAccountDraftId == _currentDraftId
-      ? _newChatAgyAccountId
+  String? get _pendingAccountId =>
+      _isNewConversationMode && _newChatAccountDraftId == _currentDraftId
+      ? _newChatAccountId
       : null;
 
-  /// Tài khoản agy đang gắn với từng hội thoại có sẵn (`''` = tài khoản chính), đọc từ máy chủ một lần
-  /// khi mở hội thoại agy hoặc biết sau lượt bàn giao.
-  final Map<String, String> _convAgyAccount = {};
+  /// Tài khoản đang gắn với từng hội thoại có sẵn (`''` = tài khoản chính), đọc từ máy chủ một lần
+  /// khi mở hội thoại hoặc biết sau lượt bàn giao. Mỗi hội thoại chỉ thuộc một provider nên một bảng đủ dùng.
+  final Map<String, String> _convAccount = {};
 
-  /// Tài khoản agy người dùng chọn trong menu model cho hội thoại có sẵn (`''` = tài khoản chính).
+  /// Tài khoản người dùng chọn trong menu model cho hội thoại có sẵn (`''` = tài khoản chính).
   /// Khác tài khoản đang gắn thì lượt kế đi qua bàn giao liên tục.
-  final Map<String, String> _chosenAgyAccount = {};
-  final Set<String> _agyAccountFetchTried = {};
+  final Map<String, String> _chosenAccount = {};
+  final Set<String> _accountFetchTried = {};
 
-  /// Tài khoản agy hiệu lực của hội thoại có sẵn: lựa chọn của người dùng, nếu không thì tài khoản đang gắn.
-  String _effectiveConvAgyAccount(String cid) =>
-      _chosenAgyAccount[cid] ?? _convAgyAccount[cid] ?? '';
+  /// Tài khoản hiệu lực của hội thoại có sẵn: lựa chọn của người dùng, nếu không thì tài khoản đang gắn.
+  String _effectiveConvAccount(String cid) =>
+      _chosenAccount[cid] ?? _convAccount[cid] ?? '';
 
-  /// Tài khoản agy truyền xuống menu model: chat mới dùng lựa chọn của bản nháp, chat có sẵn dùng tài
-  /// khoản hiệu lực của hội thoại (chỉ khi hội thoại là agy).
-  String? get _openAgyAccountId {
-    if (_isNewConversationMode) return _pendingAgyAccountId;
+  /// Provider hỗ trợ tài khoản sandbox (`agy`, `claude-cli`, `codex`).
+  bool _sourceSupportsAccount(String source) =>
+      source == 'agy' || source == 'claude-cli' || source == 'codex';
+
+  /// Tài khoản truyền xuống menu model: chat mới dùng lựa chọn của bản nháp, chat có sẵn dùng tài
+  /// khoản hiệu lực của hội thoại (chỉ khi hội thoại thuộc provider có tài khoản sandbox).
+  String? get _openAccountId {
+    if (_isNewConversationMode) return _pendingAccountId;
     final id = _selectedSessionId;
-    if (id == null || id.isEmpty || _sourceOfConversation(id) != 'agy') {
+    if (id == null ||
+        id.isEmpty ||
+        !_sourceSupportsAccount(_sourceOfConversation(id))) {
       return null;
     }
-    final account = _effectiveConvAgyAccount(id);
+    final account = _effectiveConvAccount(id);
     return account.isEmpty ? null : account;
   }
 
-  /// Đọc tài khoản agy đang gắn của hội thoại [cid] một lần (không lặp, không hẹn giờ).
-  Future<void> _loadConvAgyAccount(String cid) async {
+  /// Provider có tài khoản sandbox nào đang đăng nhập không (không có thì khỏi hỏi máy chủ tài khoản của hội thoại).
+  bool _hasSandboxAccounts(String source) => switch (source) {
+    'agy' => _agySandboxModels.isNotEmpty,
+    'claude-cli' => _claudeSandboxModels.isNotEmpty,
+    'codex' => _codexSandboxModels.isNotEmpty,
+    _ => false,
+  };
+
+  /// Tài khoản sandbox [accountId] có dùng được cho [model] không: chặn tài khoản đã biết là của provider khác
+  /// (ví dụ lượt chia sẻ lịch sử gửi model khác provider với nhóm đang chọn). Tài khoản chưa nằm trong
+  /// danh sách nào (vừa đăng xuất) vẫn được gửi để máy chủ báo lỗi rõ, không âm thầm rơi về tài khoản chính.
+  bool _accountFitsModel(String accountId, String model) {
+    final provider = _sourceFromModel(splitModelAccount(model).base);
+    final own = switch (provider) {
+      'claude-cli' => _claudeSandboxModels,
+      'codex' => _codexSandboxModels,
+      _ => _agySandboxModels,
+    };
+    if (own.any((s) => s.accountId == accountId)) return true;
+    final others = switch (provider) {
+      'claude-cli' => [..._codexSandboxModels, ..._agySandboxModels],
+      'codex' => [..._claudeSandboxModels, ..._agySandboxModels],
+      _ => [..._claudeSandboxModels, ..._codexSandboxModels],
+    };
+    return !others.any((s) => s.accountId == accountId);
+  }
+
+  /// Đọc tài khoản đang gắn của hội thoại [cid] một lần (không lặp, không hẹn giờ):
+  /// agy qua `/api/conversation/agy-account`, Claude/Codex qua `/api/conversation/cli-account`.
+  Future<void> _loadConvAccount(String cid, String source) async {
     if (cid.isEmpty ||
-        _convAgyAccount.containsKey(cid) ||
-        !_agyAccountFetchTried.add(cid)) {
+        _convAccount.containsKey(cid) ||
+        !_hasSandboxAccounts(source) ||
+        !_accountFetchTried.add(cid)) {
       return;
     }
-    final result = await const RestConversationAgyAccountStore().fetchAccount(
-      _serverAddress,
-      cid,
-    );
-    if (!mounted || !result.ok) return;
-    setState(() => _convAgyAccount[cid] = result.data ?? '');
+    final String? account;
+    if (source == 'agy') {
+      final result = await const RestConversationAgyAccountStore().fetchAccount(
+        _serverAddress,
+        cid,
+      );
+      if (!result.ok) return;
+      account = result.data ?? '';
+    } else {
+      final repo = source == 'codex'
+          ? AppDependencies.codexSandbox
+          : AppDependencies.claudeSandbox;
+      final result = await repo.getConversationAccount(_serverAddress, cid);
+      if (!result.ok) return;
+      account = result.data?.accountId ?? '';
+    }
+    if (!mounted) return;
+    setState(() => _convAccount[cid] = account ?? '');
   }
 
   /// Các tin đầu của phiên chat mới đang chờ ID hoặc tra cứu trạng thái, khóa theo `draftId`.
@@ -894,6 +944,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
         _modelContextLimits = meta.modelContextLimits;
       }
       _agySandboxModels = meta.agySandboxModels;
+      _claudeSandboxModels = meta.claudeSandboxModels;
+      _codexSandboxModels = meta.codexSandboxModels;
       _syncDefaultSelections();
     });
   }
@@ -1629,7 +1681,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
   }
 
   /// Gửi một lượt tới đúng đích theo model, dùng chung cho gửi mới và gửi lại tin lỗi:
-  /// gửi thẳng, hoặc bàn giao sang provider khác.
+  /// gửi thẳng, hoặc bàn giao sang provider/tài khoản khác (xem [dispatchChatPrompt]).
   Future<ChatSendResult> _dispatchPrompt({
     required String prompt,
     required String projectPath,
@@ -1638,86 +1690,37 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     required List<ChatImageAttachment> images,
     required String agentName,
     required String clientMessageId,
-    String agyAccountId = '',
-  }) {
-    // Model khác provider với conversation đang mở: lượt đi qua bàn giao (continuation) sang conversation
-    // của provider đó. Conversation đích trả về được giao diện chuyển sang, như lượt tạo conversation mới.
-    final source = _sourceOfConversation(conversationId);
-    // Hội thoại agy có sẵn: so tài khoản đang gắn với tài khoản người dùng chọn (null = chưa chọn)
-    final targetAccount = (conversationId.isNotEmpty && isAgyChatModel(model))
-        ? _chosenAgyAccount[conversationId]
-        : null;
-    if (needsHandoff(
-      model: model,
-      conversationId: conversationId,
-      conversationSource: source,
-      conversationAgyAccountId: _convAgyAccount[conversationId] ?? '',
-      targetAgyAccountId: targetAccount,
-    )) {
-      final handoffRepo = _chatRepo;
-      if (isAgyChatModel(model) &&
-          handoffRepo is AgyAccountAwareChatRepository) {
-        // `main` = chọn tài khoản chính một cách tường minh (rỗng nghĩa là giữ tài khoản của nguồn)
-        final want = targetAccount ?? '';
-        return handoffRepo
-            .sendHandoffPromptWithAgyAccount(
-              address: _serverAddress,
-              conversationId: conversationId,
-              prompt: prompt,
-              projectPath: projectPath,
-              model: model,
-              agyAccountId: want.isEmpty ? 'main' : want,
-              agentName: agentName,
-              images: images,
-              clientMessageId: clientMessageId,
-            )
-            .then((r) {
-              if (r.ok && r.conversationId.isNotEmpty) {
-                // Hội thoại đích mang đúng tài khoản đã chọn; hội thoại nguồn giữ tài khoản cũ
-                _convAgyAccount[r.conversationId] = want;
-                _chosenAgyAccount.remove(conversationId);
-              }
-              return r;
-            });
-      }
-      return _chatRepo.sendHandoffPrompt(
-        address: _serverAddress,
-        conversationId: conversationId,
-        prompt: prompt,
-        projectPath: projectPath,
-        model: model,
-        agentName: agentName,
-        images: images,
-        clientMessageId: clientMessageId,
-      );
-    }
-    final repo = _chatRepo;
-    if (agyAccountId.isNotEmpty &&
-        isAgyChatModel(model) &&
-        conversationId.isEmpty &&
-        repo is AgyAccountAwareChatRepository) {
-      return repo.sendRemoteChatPromptWithAgyAccount(
-        address: _serverAddress,
-        prompt: prompt,
-        projectPath: projectPath,
-        agyAccountId: agyAccountId,
-        conversationId: conversationId,
-        agentName: agentName,
-        model: model,
-        images: images,
-        clientMessageId: clientMessageId,
-      );
-    }
-    return _chatRepo.sendRemoteChatPrompt(
+    String accountId = '',
+  }) async {
+    // Model khác provider với conversation đang mở, hoặc cùng provider nhưng khác tài khoản (Main ↔ sandbox,
+    // sandbox ↔ sandbox): lượt đi qua bàn giao (continuation). Conversation đích trả về được giao diện chuyển sang.
+    final outcome = await dispatchChatPrompt(
+      repo: _chatRepo,
       address: _serverAddress,
       prompt: prompt,
       projectPath: projectPath,
       conversationId: conversationId,
-      agentName: agentName,
       model: model,
+      conversationSource: _sourceOfConversation(conversationId),
+      conversationAccountId: _convAccount[conversationId] ?? '',
+      chosenAccountId: conversationId.isEmpty
+          ? null
+          : _chosenAccount[conversationId],
+      newChatAccountId: accountId,
+      agentName: agentName,
       images: images,
       clientMessageId: clientMessageId,
     );
+    final r = outcome.result;
+    if (outcome.handedOff &&
+        outcome.accountId != null &&
+        r.ok &&
+        r.conversationId.isNotEmpty) {
+      // Hội thoại đích mang đúng tài khoản đã chọn; hội thoại nguồn giữ tài khoản cũ
+      _convAccount[r.conversationId] = outcome.accountId!;
+      _chosenAccount.remove(conversationId);
+    }
+    return r;
   }
 
   /// Conversation đang mở, tra đúng theo id (ưu tiên bản đầy đủ từ [ConversationSyncController]).
@@ -1791,9 +1794,15 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     final clientMessageId = newOutgoingId();
     if (_outgoingState.isBlockedFromSubmit(clientMessageId)) return;
 
-    // Chỉ lượt đầu của chat agy mới mang tài khoản sandbox; tài khoản chính thì không gửi trường.
-    final agyAccountId = (isNewChat && isAgyChatModel(effectiveModel))
-        ? (_pendingAgyAccountId?.trim() ?? '')
+    // Chỉ lượt đầu của chat mới mang tài khoản sandbox (agy gửi `agyAccountId`, Claude/Codex gửi model có hậu
+    // tố `@id`); tài khoản chính thì không gửi. Tài khoản phải thuộc đúng provider của model đang gửi.
+    final pendingAccount = _pendingAccountId?.trim() ?? '';
+    final newChatAccountId =
+        (isNewChat &&
+            pendingAccount.isNotEmpty &&
+            modelSupportsAccount(effectiveModel) &&
+            _accountFitsModel(pendingAccount, effectiveModel))
+        ? pendingAccount
         : '';
 
     final now = DateTime.now();
@@ -1811,7 +1820,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
           : '',
       draftId: isNewChat ? draftId : '',
       serverAddress: _serverAddress,
-      agyAccountId: agyAccountId,
+      agyAccountId: newChatAccountId,
     );
 
     _sendDispatchBusy = true;
@@ -1845,7 +1854,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
         images: images,
         agentName: _selectedAgent,
         clientMessageId: clientMessageId,
-        agyAccountId: agyAccountId,
+        accountId: newChatAccountId,
       );
     } finally {
       _sendDispatchBusy = false;
@@ -1858,9 +1867,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     if (isNewChat &&
         result.ok &&
         result.conversationId.isNotEmpty &&
-        agyAccountId.isNotEmpty) {
+        newChatAccountId.isNotEmpty) {
       // Biết sẵn tài khoản của hội thoại vừa tạo, khỏi hỏi máy chủ
-      _convAgyAccount[result.conversationId] = agyAccountId;
+      _convAccount[result.conversationId] = newChatAccountId;
     }
     _applySendOrStatusResult(
       result,
@@ -2142,10 +2151,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
         : (failed.effectiveRoomId.isNotEmpty
               ? failed.effectiveRoomId
               : failed.targetKey);
-    if (!_canSubmitChatPrompt(
-      isNewChat: isNewChat,
-      targetConvId: convId,
-    )) {
+    if (!_canSubmitChatPrompt(isNewChat: isNewChat, targetConvId: convId)) {
       return;
     }
 
@@ -2187,7 +2193,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
         images: failed.images,
         agentName: failed.agentName,
         clientMessageId: failed.id,
-        agyAccountId: failed.agyAccountId,
+        accountId: failed.agyAccountId,
       );
     } finally {
       _sendDispatchBusy = false;
@@ -2238,10 +2244,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
         ? s.projectPath == source.projectPath
         : s.projectName == source.projectName;
     final targets = _sessions
-        .where(
-          (s) =>
-              s.id != source.id && sameProject(s),
-        )
+        .where((s) => s.id != source.id && sameProject(s))
         .toList();
 
     final req = await showShareHistorySheet(
@@ -2710,12 +2713,32 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     );
   }
 
+  /// Tài khoản Claude sandbox của hội thoại đang mở (null = Main). Chỉ khi model là Claude Code;
+  /// chat mới dùng lựa chọn của bản nháp, chat có sẵn dùng tài khoản hiệu lực của hội thoại.
+  String? get _claudeExtensionsAccountId {
+    if (_isNewConversationMode) {
+      if (_sourceFromModel(splitModelAccount(_selectedModel).base) !=
+          'claude-cli') {
+        return null;
+      }
+      final account = _pendingAccountId;
+      return (account == null || account.isEmpty) ? null : account;
+    }
+    final id = _selectedSessionId;
+    if (id == null || id.isEmpty || _sourceOfConversation(id) != 'claude-cli') {
+      return null;
+    }
+    final account = _effectiveConvAccount(id);
+    return account.isEmpty ? null : account;
+  }
+
   Future<List<CustomAgentSpec>?> _handleFetchClaudeExtensions(
     String projectPath,
   ) {
     return _projectsRepo.fetchClaudeExtensions(
       address: _serverAddress,
       projectPath: projectPath,
+      accountId: _claudeExtensionsAccountId,
     );
   }
 
@@ -4430,9 +4453,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     if (!_isNewConversationMode &&
         openCid != null &&
         openCid.isNotEmpty &&
-        _sourceOfConversation(openCid) == 'agy') {
-      // Cần biết hội thoại thuộc tài khoản agy nào để menu model đánh dấu đúng CLI; đọc một lần
-      unawaited(_loadConvAgyAccount(openCid));
+        _sourceSupportsAccount(_sourceOfConversation(openCid))) {
+      // Cần biết hội thoại thuộc tài khoản sandbox nào để menu model đánh dấu đúng CLI; đọc một lần
+      unawaited(_loadConvAccount(openCid, _sourceOfConversation(openCid)));
     }
     return ChatCanvasView(
       outgoingMessages: _outgoingState.visibleFor(_outgoingKeyForView),
@@ -4489,19 +4512,21 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
       onStartNewConversation: () =>
           _startNewConversationInProject(_activeChatProject),
       onSendMessage: _handleSendPrompt,
-      agyAccountId: _openAgyAccountId,
-      // Luôn truyền: chat có sẵn đổi tài khoản agy thì lượt kế đi qua bàn giao liên tục
+      agyAccountId: _openAccountId,
+      // Luôn truyền: chat có sẵn đổi tài khoản (agy, Claude Code, Codex) thì lượt kế đi qua bàn giao liên tục
       agySandboxModels: _agySandboxModels,
+      claudeSandboxModels: _claudeSandboxModels,
+      codexSandboxModels: _codexSandboxModels,
       onAgyAccountChanged: (id) {
         if (!_isNewConversationMode) {
           final cid = _selectedSessionId;
           if (cid == null || cid.isEmpty) return;
-          setState(() => _chosenAgyAccount[cid] = id ?? '');
+          setState(() => _chosenAccount[cid] = id ?? '');
           return;
         }
         setState(() {
-          _newChatAgyAccountId = id;
-          _agyAccountDraftId = _currentDraftId;
+          _newChatAccountId = id;
+          _newChatAccountDraftId = _currentDraftId;
         });
       },
       serverBaseUrl: normalizeBaseUrl(_serverAddress),

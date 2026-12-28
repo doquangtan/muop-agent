@@ -555,6 +555,7 @@ class _FakeProjectsRepo implements ProjectsRepository {
   Future<List<CustomAgentSpec>?> fetchClaudeExtensions({
     required String address,
     String? projectPath,
+    String? accountId,
   }) async => const [];
 
   @override

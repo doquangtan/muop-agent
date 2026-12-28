@@ -151,10 +151,50 @@ fn plan_file_path(input: &Value) -> Option<PathBuf> {
     (path.contains(PLAN_FILE_DIR) && path.ends_with(".md")).then(|| PathBuf::from(path))
 }
 
+/// Ánh xạ đường dẫn file plan ghi trong transcript sang đường dẫn thật trên máy chủ theo HOME
+/// của tài khoản:
+/// - Main (`claude_home = None`): giữ nguyên đường dẫn ghi trong transcript (tương thích ngược).
+/// - Sandbox (`claude_home = Some(home)`): trong `bwrap`, HOME riêng gắn cùng đường dẫn HOME thật,
+///   nên transcript ghi `/home/<user>/.claude/plans/<rel>`; trên máy chủ file nằm ở
+///   `<home>/.claude/plans/<rel>`. Từ chối đường dẫn chứa `..` hoặc thành phần tuyệt đối.
+fn resolve_plan_path(raw: &Path, claude_home: Option<&Path>) -> Option<PathBuf> {
+    let Some(home) = claude_home else {
+        return Some(raw.to_path_buf());
+    };
+    let s = raw.to_str()?;
+    let idx = s.find(PLAN_FILE_DIR)?;
+    let rel = &s[idx + PLAN_FILE_DIR.len()..];
+    if rel.is_empty() {
+        return None;
+    }
+    let rel_path = Path::new(rel);
+    if rel_path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    }) {
+        return None;
+    }
+    Some(home.join(".claude").join("plans").join(rel_path))
+}
+
 /// Tương tác đang chờ: tool_use gần nhất bị CLI từ chối ở chế độ `-p` (không có người trả lời)
 /// và chưa có tin nhắn người dùng nào sau đó. Ngoài ra, plan ghi ra file trong lượt plan mode
 /// được coi là đang chờ cho tới khi có tin nhắn người dùng tiếp theo.
+#[cfg(test)]
 fn scan_pending(path: &Path, conversation_id: &str) -> Option<PendingClaudeInteraction> {
+    scan_pending_in_home(path, conversation_id, None)
+}
+
+/// Giống [`scan_pending`] nhưng đọc file plan (`/.claude/plans/...`) trong `claude_home` của tài khoản.
+fn scan_pending_in_home(
+    path: &Path,
+    conversation_id: &str,
+    claude_home: Option<&Path>,
+) -> Option<PendingClaudeInteraction> {
     let file = File::open(path).ok()?;
     let mut candidate: Option<PendingClaudeInteraction> = None;
     let mut pending: Option<PendingClaudeInteraction> = None;
@@ -272,7 +312,8 @@ fn scan_pending(path: &Path, conversation_id: &str) -> Option<PendingClaudeInter
     }
 
     let file_pending = file_plan.and_then(|fp| {
-        let plan = std::fs::read_to_string(&fp.path).ok()?;
+        let resolved = resolve_plan_path(&fp.path, claude_home)?;
+        let plan = std::fs::read_to_string(&resolved).ok()?;
         (!plan.trim().is_empty()).then(|| PendingClaudeInteraction {
             plan,
             ..fp.interaction
@@ -281,29 +322,72 @@ fn scan_pending(path: &Path, conversation_id: &str) -> Option<PendingClaudeInter
     pending.or(file_pending)
 }
 
+type CacheKey = (PathBuf, Option<PathBuf>);
 type CacheEntry = ((u64, u64), Option<PendingClaudeInteraction>);
 
-static CACHE: OnceLock<Mutex<HashMap<PathBuf, CacheEntry>>> = OnceLock::new();
+static CACHE: OnceLock<Mutex<HashMap<CacheKey, CacheEntry>>> = OnceLock::new();
 
-fn cache() -> &'static Mutex<HashMap<PathBuf, CacheEntry>> {
+fn cache() -> &'static Mutex<HashMap<CacheKey, CacheEntry>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub fn pending_for_session(session_id: &str) -> Option<PendingClaudeInteraction> {
-    let path = crate::claude::code::find_session_file(session_id)?;
-    let fp = crate::claude::code::fingerprint(&path)?;
+fn pending_for_file(
+    path: &Path,
+    session_id: &str,
+    claude_home: Option<&Path>,
+) -> Option<PendingClaudeInteraction> {
+    let fp = crate::claude::code::fingerprint(path)?;
+    let key = (path.to_path_buf(), claude_home.map(Path::to_path_buf));
     if let Ok(map) = cache().lock() {
-        if let Some((cached_fp, cached)) = map.get(&path) {
+        if let Some((cached_fp, cached)) = map.get(&key) {
             if *cached_fp == fp {
                 return cached.clone();
             }
         }
     }
-    let pending = scan_pending(&path, session_id);
+    let pending = scan_pending_in_home(path, session_id, claude_home);
     if let Ok(mut map) = cache().lock() {
-        map.insert(path, (fp, pending.clone()));
+        map.insert(key, (fp, pending.clone()));
     }
     pending
+}
+
+/// Tương tác đang chờ của `session_id` (tự dò gốc theo tài khoản liên kết, rồi Main và sandbox).
+pub fn pending_for_session(session_id: &str) -> Option<PendingClaudeInteraction> {
+    let (root, path) = crate::claude::code::resolve_root_of(session_id)?;
+    let claude_home = if root.is_main() {
+        None
+    } else {
+        crate::claude::code::claude_home_from_projects_root(&root.root)
+            .or_else(|| crate::claude::code::claude_home_for(root.account_id.as_deref()))
+    };
+    pending_for_file(&path, session_id, claude_home.as_deref())
+}
+
+/// Tương tác đang chờ của `session_id` theo đúng tài khoản (`None` = Main, `Some(id)` = sandbox).
+#[allow(dead_code)]
+pub fn pending_for_session_for(
+    account: Option<&str>,
+    session_id: &str,
+) -> Option<PendingClaudeInteraction> {
+    let home = crate::claude::code::claude_home_for(account)?;
+    let projects_root = home.join(".claude/projects");
+    let path = crate::claude::code::find_session_file_in_root(&projects_root, session_id)?;
+    let claude_home = crate::claude::code::projects_dir()
+        .ne(&projects_root)
+        .then_some(home.as_path());
+    pending_for_file(&path, session_id, claude_home)
+}
+
+/// Tương tác đang chờ của `session_id` tại gốc `projects_root` và HOME `claude_home` chỉ định.
+#[allow(dead_code)]
+pub fn pending_for_session_in_root(
+    projects_root: &Path,
+    claude_home: Option<&Path>,
+    session_id: &str,
+) -> Option<PendingClaudeInteraction> {
+    let path = crate::claude::code::find_session_file_in_root(projects_root, session_id)?;
+    pending_for_file(&path, session_id, claude_home)
 }
 
 fn format_answer_prompt(
@@ -427,5 +511,121 @@ mod tests {
             &rows.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
         );
         assert!(scan_pending(&transcript, "cid").is_none());
+    }
+
+    #[test]
+    fn sandbox_plan_reads_from_account_home_and_never_falls_back_to_main() {
+        let base = std::env::temp_dir().join(format!(
+            "muop-claude-q-sb-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let host_home = base.join("host-home");
+        let sb_home = base.join("sb-home");
+        let host_plan = host_home.join(".claude/plans/sprint.md");
+        let sb_plan = sb_home.join(".claude/plans/sprint.md");
+        std::fs::create_dir_all(host_plan.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(sb_plan.parent().unwrap()).unwrap();
+        std::fs::write(&host_plan, "# Main plan").unwrap();
+        std::fs::write(&sb_plan, "# Sandbox plan\n- bước sandbox").unwrap();
+
+        // Trong bwrap, HOME riêng gắn cùng đường dẫn host_home nên transcript ghi host_plan
+        let rows = [user_text("plan", "lập plan"), write_plan(&host_plan)];
+        let sb_projects = sb_home.join(".claude/projects");
+        let transcript = sb_projects.join("proj").join("conv-sb.jsonl");
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(&transcript, rows.join("\n")).unwrap();
+
+        let found = pending_for_session_in_root(&sb_projects, Some(&sb_home), "conv-sb")
+            .expect("phải đọc được plan trong HOME sandbox");
+        assert_eq!(found.kind, KIND_PLAN);
+        assert!(found.plan.contains("bước sandbox"));
+        assert!(!found.plan.contains("Main plan"));
+
+        // Nếu file plan thiếu trong sandbox: KHÔNG rơi về file của Main
+        std::fs::remove_file(&sb_plan).unwrap();
+        assert!(scan_pending_in_home(&transcript, "conv-sb", Some(&sb_home)).is_none());
+
+        // Đường dẫn chứa traversal (`..`) bị từ chối
+        let evil = PathBuf::from("/home/u/.claude/plans/../../etc/passwd.md");
+        assert!(resolve_plan_path(&evil, Some(&sb_home)).is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ask_user_question_pending_and_response_work_in_sandbox_root() {
+        let base = std::env::temp_dir().join(format!(
+            "muop-claude-q-ask-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let sb_home = base.join("sb-home");
+        let sb_projects = sb_home.join(".claude/projects");
+        let transcript = sb_projects.join("proj").join("conv-ask.jsonl");
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        let rows = [
+            user_text("normal", "hỏi tôi đi"),
+            serde_json::json!({
+                "type": "assistant",
+                "timestamp": "2026-12-28T10:00:00Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "toolu_ask1",
+                        "name": "AskUserQuestion",
+                        "input": {
+                            "questions": [{
+                                "question": "Chọn môi trường?",
+                                "header": "Env",
+                                "multiSelect": false,
+                                "options": [{"label": "Dev", "description": "Thử nghiệm"}]
+                            }]
+                        }
+                    }]
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "user",
+                "timestamp": "2026-12-28T10:00:01Z",
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_ask1",
+                        "is_error": true,
+                        "content": "Answer questions? (waiting)"
+                    }]
+                }
+            })
+            .to_string(),
+        ];
+        std::fs::write(&transcript, rows.join("\n")).unwrap();
+
+        let pending = pending_for_session_in_root(&sb_projects, Some(&sb_home), "conv-ask")
+            .expect("AskUserQuestion phải đang chờ");
+        assert_eq!(pending.kind, KIND_QUESTION);
+        assert_eq!(pending.questions.len(), 1);
+        assert_eq!(pending.questions[0].question, "Chọn môi trường?");
+
+        let req = ClaudeInteractionResponse {
+            conversation_id: "conv-ask".into(),
+            tool_use_id: "toolu_ask1".into(),
+            project_path: "/work/proj".into(),
+            model: "claude-cli:claude-sonnet-5-5@sb-111122223333".into(),
+            answers: vec![ClaudeQuestionAnswer {
+                question: "Chọn môi trường?".into(),
+                answer: "Dev".into(),
+            }],
+            decision: String::new(),
+            feedback: String::new(),
+        };
+        let prompt = build_response_prompt(&pending, &req).expect("response prompt");
+        assert!(prompt.contains("Chọn môi trường?"));
+        assert!(prompt.contains("Dev"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
