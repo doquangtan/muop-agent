@@ -43,6 +43,9 @@ pub(super) struct ClaudeState {
     pub(super) ai_title: Option<String>,
     pub(super) first_user_text: String,
     pub(super) last_record: Option<LastRecord>,
+    /// Boundary và bản tóm tắt có thể được đọc ở hai lần đồng bộ khác nhau.
+    #[serde(default)]
+    manual_compact_pending: bool,
     pub(super) total_in: u64,
     pub(super) total_out: u64,
     pub(super) total_cache: u64,
@@ -77,7 +80,8 @@ pub(super) fn session_id_of(path: &Path) -> Option<String> {
 /// Phiên bản cách dựng chỉ mục transcript Claude. Tăng khi đổi cách đọc dòng (làm chỉ mục cũ không còn đúng).
 /// v9: duyệt kế hoạch (`ExitPlanMode`) dựng thành bước người dùng `approved`.
 /// v10: bản tóm tắt nén ngữ cảnh (`isCompactSummary`) thành bước SYSTEM_MESSAGE, không còn là USER_INPUT.
-pub(super) const INDEX_VERSION: u32 = 11;
+/// v12: /compact thủ công là một cặp lệnh và phản hồi, kể cả trong lịch sử cũ.
+pub(super) const INDEX_VERSION: u32 = 12;
 
 /// Khóa fingerprint lưu trong metadata. Có phiên bản nên đổi `INDEX_VERSION` làm mọi chỉ mục cũ bị dựng lại.
 pub(super) fn fp_key(fp: (u64, u64)) -> String {
@@ -211,7 +215,6 @@ fn parse_ts(s: &str) -> Option<DateTime<Utc>> {
 }
 
 /// Thư mục project đã phân giải (tên, đường dẫn): ưu tiên bản ghi lúc bắt đầu lượt, sau đó theo cwd.
-/// Conversation chạy trong mount thì thêm tiền tố "Mount - ".
 fn resolve_project(state: &ClaudeState, path: &Path, session_id: &str) -> (String, String) {
     let project_path = if state.cwd.is_empty() {
         path.parent()
@@ -231,19 +234,13 @@ fn resolve_project(state: &ClaudeState, path: &Path, session_id: &str) -> (Strin
             project_path,
         ),
     };
-    let project_name =
-        if crate::fsmount::is_mount_path(&project_path) && !project_name.starts_with("Mount - ") {
-            format!("Mount - {project_name}")
-        } else {
-            project_name
-        };
     (project_name, project_path)
 }
 
-/// Repo để suy ra thay đổi từ Bash: None với project trên mount (git đi qua mạng quá chậm)
+/// Repo để suy ra thay đổi từ Bash: None khi chưa biết project
 fn detection_repo(state: &ClaudeState, path: &Path, session_id: &str) -> Option<String> {
     let (_, project_path) = resolve_project(state, path, session_id);
-    if project_path.is_empty() || crate::fsmount::is_mount_path(&project_path) {
+    if project_path.is_empty() {
         None
     } else {
         Some(project_path)
@@ -360,13 +357,54 @@ fn build_compact_step(idx: usize, ts_str: String) -> AgentStep {
     )
 }
 
-/// Dựng bước USER_INPUT từ dòng người dùng (đã qua các kiểm tra: không phải isMeta/task-notification, text không rỗng)
+/// Khôi phục prompt để sổ gửi ghép đúng clientMessageId theo nội dung và giờ gửi.
+fn compact_prompt(text: &str) -> Option<String> {
+    let args = text
+        .strip_prefix("<command-name>/compact</command-name>")?
+        .trim_start()
+        .strip_prefix("<command-message>compact</command-message>")?
+        .trim_start()
+        .strip_prefix("<command-args>")?
+        .strip_suffix("</command-args>")?
+        .trim();
+    Some(if args.is_empty() {
+        "/compact".to_string()
+    } else {
+        format!("/compact {args}")
+    })
+}
+
+/// Claude ghi cả lệnh và kết quả lệnh cục bộ dưới role user.
 fn build_user_step(v: &Value, idx: usize, ts_str: String, session_id: &str) -> Option<AgentStep> {
     if is_compact_summary(v) {
         return Some(build_compact_step(idx, ts_str));
     }
     let msg = v.get("message")?;
-    let mut text = crate::chat::attachments::strip_bridge_context(&user_text(msg));
+    let mut text = crate::chat::attachments::strip_handoff_context(&user_text(msg));
+    if let Some(prompt) = compact_prompt(&text) {
+        text = prompt;
+    } else if text
+        .strip_prefix("<local-command-stdout>")
+        .and_then(|s| s.strip_suffix("</local-command-stdout>"))
+        .map(str::trim)
+        == Some("Compacted")
+    {
+        let mut step = make_step(
+            idx,
+            "PLANNER_RESPONSE",
+            "MODEL",
+            "Coordinator",
+            ts_str,
+            "Đã nén ngữ cảnh.".to_string(),
+            String::new(),
+            Vec::new(),
+            0,
+            0,
+            0,
+        );
+        step.provider = "claude-cli".to_string();
+        return Some(step);
+    }
     if text.is_empty() {
         text = ask_answer_text(v);
     }
@@ -487,7 +525,7 @@ fn build_queue_step(v: &Value, idx: usize, ts_str: String) -> Option<AgentStep> 
 
 /// Bước USER_INPUT cho tin nhắn gửi khi lượt đang chạy (xem [`queued_user_text`]). Không mở lượt mới.
 fn build_queued_user_step(v: &Value, idx: usize, ts_str: String) -> Option<AgentStep> {
-    let text = crate::chat::attachments::strip_bridge_context(&queued_user_text(v)?);
+    let text = crate::chat::attachments::strip_handoff_context(&queued_user_text(v)?);
     if text.is_empty() {
         return None;
     }
@@ -717,6 +755,9 @@ fn advance(
         };
 
         match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+            "system" if v["subtype"] == "compact_boundary" => {
+                state.manual_compact_pending = v["compactMetadata"]["trigger"] == "manual";
+            }
             "ai-title" => {
                 if let Some(t) = v.get("aiTitle").and_then(|x| x.as_str()) {
                     state.ai_title = Some(t.to_string());
@@ -724,6 +765,11 @@ fn advance(
             }
             "user" => {
                 if is_compact_summary(&v) {
+                    // Nén thủ công đã có kết quả riêng sau lệnh. Bản tóm tắt đứng
+                    // trước lệnh trong file nên sẽ tạo thêm một action ở lượt cũ.
+                    if std::mem::take(&mut state.manual_compact_pending) {
+                        continue;
+                    }
                     // Nén ngữ cảnh: không đổi trạng thái lượt (lượt AI vẫn tiếp tục sau bản tóm tắt)
                     let idx = state.steps_count;
                     let step = build_compact_step(idx, ts_str);
@@ -766,7 +812,7 @@ fn advance(
                     if !text.starts_with("<local-command") {
                         state.turn_spawn_start = state.spawns.len();
                     }
-                    let clean_first = crate::chat::attachments::strip_bridge_context(&text);
+                    let clean_first = crate::chat::attachments::strip_handoff_context(&text);
                     if state.first_user_text.is_empty()
                         && !clean_first.is_empty()
                         && !clean_first.starts_with('<')
@@ -776,6 +822,11 @@ fn advance(
                 }
                 let idx = state.steps_count;
                 if let Some(step) = build_user_step(&v, idx, ts_str, session_id) {
+                    if step.step_type == "PLANNER_RESPONSE" {
+                        state.last_record = Some(LastRecord::Assistant {
+                            stop_reason: "end_turn".to_string(),
+                        });
+                    }
                     push_step(
                         state,
                         rows,
@@ -1287,6 +1338,51 @@ mod ask_answer_tests {
     }
 
     #[test]
+    fn manual_compact_keeps_one_prompt_then_one_reply_across_index_updates() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("{}.jsonl", uuid::Uuid::new_v4()));
+        let mut file = fs::File::create(&path).unwrap();
+        let mut state = ClaudeState::default();
+        let mut rows = Vec::new();
+        // Thứ tự ghi của CLI khác thứ tự thời gian. Mỗi dòng có thể đến ở một lần quét riêng.
+        for line in [
+            json!({"type":"system","subtype":"compact_boundary","compactMetadata":{"trigger":"manual"}}),
+            json!({"type":"user","isCompactSummary":true,"timestamp":"2026-12-28T02:13:32Z","message":{"content":"Summary..."}}),
+            json!({"type":"user","isMeta":true,"message":{"content":"<local-command-caveat>...</local-command-caveat>"}}),
+            json!({"type":"user","timestamp":"2026-12-28T02:12:40Z","message":{"content":"<command-name>/compact</command-name>\n  <command-message>compact</command-message>\n  <command-args></command-args>"}}),
+            json!({"type":"user","timestamp":"2026-12-28T02:13:33Z","message":{"content":"<local-command-stdout>Compacted </local-command-stdout>"}}),
+        ] {
+            writeln!(file, "{line}").unwrap();
+            advance(&mut state, &path, "sid", &mut rows).unwrap();
+            state = serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+        }
+        let steps = read_steps(&path, "sid", &rows);
+        let (session, _) = build_session(&path, &state, steps, false);
+        fs::remove_file(path).unwrap();
+        assert_eq!(session.status, "completed");
+        assert_eq!(session.steps.len(), 2);
+        let prompt = &session.steps[0];
+        assert_eq!(prompt.step_type, "USER_INPUT");
+        assert_eq!(prompt.content, "/compact");
+        assert_eq!(prompt.created_at, "2026-12-28T02:12:40Z");
+        let reply = &session.steps[1];
+        assert_eq!(reply.step_type, "PLANNER_RESPONSE");
+        assert_eq!(reply.content, "Đã nén ngữ cảnh.");
+        assert!(reply.step_index > prompt.step_index);
+    }
+
+    #[test]
+    fn compact_prompt_keeps_arguments_and_ignores_quoted_commands() {
+        let text = "<command-name>/compact</command-name>\n<command-message>compact</command-message>\n<command-args>giữ kế hoạch</command-args>";
+        assert_eq!(
+            compact_prompt(text).as_deref(),
+            Some("/compact giữ kế hoạch")
+        );
+        assert_eq!(compact_prompt(&format!("Ví dụ {text}")), None);
+        assert_eq!(compact_prompt(&text.replace("compact", "help")), None);
+    }
+
+    #[test]
     fn plan_approval_becomes_approved_user_step() {
         let v = plan_approval_line(json!(
             "User has approved your plan. You can now start coding.\n\nApproved Plan:\n# Kế hoạch"
@@ -1468,6 +1564,7 @@ mod tool_result_tests {
             image_count: 0,
             image_urls: Vec::new(),
             file_names: Vec::new(),
+            agy_result: None,
             pm_mode: false,
         }];
         attach_tool_results(&mut steps, &results);

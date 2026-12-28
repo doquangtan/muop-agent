@@ -191,7 +191,7 @@ ThemeData _theme() => buildAppTheme(
 
 void main() {
   testWidgets(
-    'nút Đổi điều phối viên trên banner và sơ đồ chỉ hiện khi plan active và không phải máy phụ',
+    'nút Đổi điều phối viên trên banner và sơ đồ chỉ hiện khi plan active',
     (tester) async {
       _setSize(tester, _desktop);
       final planCtrl = StreamController<dynamic>.broadcast();
@@ -202,7 +202,7 @@ void main() {
       addTearDown(connectCtrl.close);
       final repo = _FakeDelegationRepo();
 
-      // Banner khi active + không phải máy phụ → hiện nút
+      // Banner khi active → hiện nút
       await tester.pumpWidget(
         MaterialApp(
           theme: _theme(),
@@ -223,41 +223,19 @@ void main() {
       expect(find.byKey(const Key('pm-plan-switch-coordinator-btn')), findsOneWidget);
       expect(find.byTooltip('Đổi điều phối viên'), findsOneWidget);
 
-      // Banner khi isPeerSession == true → ẩn nút
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: _theme(),
-          home: Scaffold(
-            body: PmPlanBannerCard(
-              serverAddress: 'http://127.0.0.1:8787',
-              conversationId: 'conv-1',
-              initialPlan: _makePlan('executing'),
-              repository: repo,
-              planStream: planCtrl.stream,
-              eventStream: eventCtrl.stream,
-              connectEvents: connectCtrl.stream,
-              isPeerSession: true,
-            ),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      expect(find.byKey(const Key('pm-plan-switch-coordinator-btn')), findsNothing);
-
-      // Sơ đồ khi active → hiện nút; khi completed → ẩn nút; khi máy phụ → ẩn nút
+      // Sơ đồ khi active → hiện nút; khi completed/cancelled/unresolved → ẩn nút
       for (final c in [
-        (status: 'executing', peer: false, visible: true),
-        (status: 'completed', peer: false, visible: false),
-        (status: 'cancelled', peer: false, visible: false),
-        (status: 'unresolved', peer: false, visible: false),
-        (status: 'executing', peer: true, visible: false),
+        (status: 'executing', visible: true),
+        (status: 'completed', visible: false),
+        (status: 'cancelled', visible: false),
+        (status: 'unresolved', visible: false),
       ]) {
         repo.plan = _makePlan(c.status);
         await tester.pumpWidget(
           MaterialApp(
             theme: _theme(),
             home: PmPlanMapScreen(
-              key: ValueKey('map-${c.status}-${c.peer}'),
+              key: ValueKey('map-${c.status}'),
               serverAddress: 'http://127.0.0.1:8787',
               initialPlan: _makePlan(c.status),
               repository: repo,
@@ -265,7 +243,6 @@ void main() {
               childStream: const Stream.empty(),
               eventStream: eventCtrl.stream,
               connectEvents: connectCtrl.stream,
-              isPeerSession: c.peer,
             ),
           ),
         );
@@ -273,7 +250,7 @@ void main() {
         expect(
           find.byKey(const Key('pm-plan-map-switch-coordinator')),
           c.visible ? findsOneWidget : findsNothing,
-          reason: 'status=${c.status}, peer=${c.peer}',
+          reason: 'status=${c.status}',
         );
       }
     },

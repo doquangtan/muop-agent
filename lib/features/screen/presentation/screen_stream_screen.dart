@@ -12,11 +12,8 @@ import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/glass_scaffold.dart';
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
-import 'package:muop_agent/features/bridge/domain/bridge_entities.dart';
-import 'package:muop_agent/features/bridge/domain/bridge_repository.dart';
 import 'package:muop_agent/features/desktop/domain/desktop_entities.dart';
 import 'package:muop_agent/features/desktop/domain/desktop_repository.dart';
-import 'package:muop_agent/features/screen/data/screen_repository_impl.dart';
 import 'package:muop_agent/features/screen/domain/remote_host_check.dart';
 import 'package:muop_agent/features/screen/domain/screen_entities.dart';
 import 'package:muop_agent/features/screen/domain/screen_repository.dart';
@@ -27,28 +24,20 @@ import 'package:muop_agent/features/screen/presentation/screen_window_picker_she
 import 'package:muop_agent/features/screen/presentation/tile_canvas_controller.dart';
 import 'package:muop_agent/features/settings/presentation/settings_screen.dart';
 
-/// Màn hình máy chủ đang được quay, hỗ trợ chuyển nhanh sang màn hình của máy cầu nối (Bridge)
-/// và điều khiển chuột/bàn phím từ xa khi kết nối sang thiết bị khác không phải IP máy hiện tại.
+/// Màn hình máy chủ đang được quay, hỗ trợ điều khiển chuột/bàn phím từ xa khi kết nối sang
+/// thiết bị khác không phải IP máy hiện tại.
 class ScreenStreamScreen extends ConsumerWidget {
   const ScreenStreamScreen({
     super.key,
     this.repository,
-    this.bridgeRepository,
     this.desktopRepository,
-    this.peerRepositoryFactory,
   });
 
   /// Cho phép test truyền repository giả; mặc định dùng [AppDependencies.screen]
   final ScreenRepository? repository;
 
-  /// Cho phép test truyền bridge repository giả; mặc định dùng [AppDependencies.bridge]
-  final BridgeRepository? bridgeRepository;
-
   /// Cho phép test truyền desktop repository giả; mặc định dùng [AppDependencies.desktop]
   final DesktopRepository? desktopRepository;
-
-  /// Tạo repository kết nối trực tiếp tới máy cầu nối; mặc định [ScreenRepositoryImpl.connectDirect]
-  final ScreenRepository Function(String peerUrl)? peerRepositoryFactory;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -57,10 +46,7 @@ class ScreenStreamScreen extends ConsumerWidget {
       key: ValueKey(address),
       serverAddress: address,
       mainRepository: repository ?? AppDependencies.screen,
-      bridgeRepository: bridgeRepository ?? AppDependencies.bridge,
       desktopRepository: desktopRepository ?? AppDependencies.desktop,
-      peerRepositoryFactory:
-          peerRepositoryFactory ?? ScreenRepositoryImpl.connectDirect,
     );
   }
 }
@@ -70,35 +56,19 @@ class _ScreenStreamView extends StatefulWidget {
     super.key,
     required this.serverAddress,
     required this.mainRepository,
-    required this.bridgeRepository,
     required this.desktopRepository,
-    required this.peerRepositoryFactory,
   });
 
   final String serverAddress;
   final ScreenRepository mainRepository;
-  final BridgeRepository bridgeRepository;
   final DesktopRepository desktopRepository;
-  final ScreenRepository Function(String peerUrl) peerRepositoryFactory;
 
   @override
   State<_ScreenStreamView> createState() => _ScreenStreamViewState();
 }
 
 class _ScreenStreamViewState extends State<_ScreenStreamView> {
-  late ScreenRepository _activeRepo;
-  ScreenRepository? _ownedPeerRepo;
-
-  /// Thông tin máy cầu nối (Bridge) lấy từ máy chủ chính
-  BridgeStatus? _bridgeStatus;
-  String _bridgeHostname = '';
-  StreamSubscription<BridgeEvent>? _bridgeSub;
-
-  /// `false` = đang xem máy chính; `true` = đang xem & điều khiển máy cầu nối
-  bool _viewingBridge = false;
-  bool _loadingTarget = false;
-  String _targetError = '';
-  int _switchToken = 0;
+  ScreenRepository get _activeRepo => widget.mainRepository;
 
   late ScreenStatus _status;
   StreamSubscription<ScreenStatus>? _statusSub;
@@ -160,22 +130,6 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
     debugLabel: 'RemoteScreenSurface',
   );
 
-  String get _targetAddress =>
-      _viewingBridge && (_bridgeStatus?.url.isNotEmpty ?? false)
-      ? _bridgeStatus!.url
-      : widget.serverAddress;
-
-  bool get _hasBridgePeer =>
-      _bridgeStatus != null &&
-      _bridgeStatus!.configured &&
-      _bridgeStatus!.url.trim().isNotEmpty;
-
-  String get _bridgeDisplayName {
-    if (_bridgeHostname.isNotEmpty) return _bridgeHostname;
-    final host = extractServerHost(_bridgeStatus?.url ?? '');
-    return host.isNotEmpty ? host : 'Máy cầu nối';
-  }
-
   String get _mainDisplayName {
     final host = extractServerHost(widget.serverAddress);
     if (host.isEmpty || host == 'localhost' || host == '127.0.0.1') {
@@ -187,73 +141,25 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
   @override
   void initState() {
     super.initState();
-    _activeRepo = widget.mainRepository;
     _status = _activeRepo.current;
     _serverIsRemote = _activeRepo.isRemoteClient;
-    _attachActiveRepo(_activeRepo);
+    _attachActiveRepo();
     _loadLocalIps();
-    _initBridgeWatcher();
   }
 
-  void _initBridgeWatcher() {
-    unawaited(_refreshBridgeInfo());
-    _bridgeSub = widget.bridgeRepository.watchEvents().listen((event) {
-      if (!mounted) return;
-      if (event.name == 'bridge:status' && event.data is Map) {
-        final next = BridgeStatus.fromJson(
-          Map<String, dynamic>.from(event.data! as Map),
-        );
-        final urlChanged = next.url != (_bridgeStatus?.url ?? '');
-        setState(() => _bridgeStatus = next);
-        if (next.connected && (_bridgeHostname.isEmpty || urlChanged)) {
-          unawaited(_fetchBridgeHostname());
-        }
-        // Nếu người dùng xoá cầu nối khi đang xem máy bridge thì quay lại máy chính
-        if (!next.configured && _viewingBridge) {
-          unawaited(_switchTarget(toBridge: false));
-        } else if (urlChanged && next.configured && _viewingBridge) {
-          unawaited(_switchTarget(toBridge: true, forceReconnect: true));
-        }
-      }
-    });
-  }
-
-  Future<void> _refreshBridgeInfo() async {
-    final st = await widget.bridgeRepository.fetchStatus(widget.serverAddress);
-    if (!mounted) return;
-    if (!st.ok) return;
-    setState(() => _bridgeStatus = st);
-    if (st.configured && st.connected) {
-      await _fetchBridgeHostname();
-    }
-  }
-
-  Future<void> _fetchBridgeHostname() async {
-    final meta = await widget.bridgeRepository.fetchPeerMeta(
-      widget.serverAddress,
-    );
-    if (!mounted) return;
-    final name = meta.hostname.trim();
-    if (name.isNotEmpty && name != _bridgeHostname) {
-      setState(() => _bridgeHostname = name);
-    }
-  }
-
-  void _attachActiveRepo(ScreenRepository repo) {
+  void _attachActiveRepo() {
+    final repo = _activeRepo;
     _statusSub?.cancel();
     _remoteSub?.cancel();
     _inputBlockedSub?.cancel();
-    _activeRepo = repo;
     _status = repo.current;
     _lastActiveScreen = _status.activeScreen;
     _serverIsRemote = repo.isRemoteClient;
     repo.refresh();
     _statusSub = repo.statusStream.listen((s) {
-      if (!mounted || _activeRepo != repo) return;
+      if (!mounted) return;
       setState(() {
         _status = s;
-        _loadingTarget = false;
-        _targetError = '';
         if (s.controlAvailable) {
           _enableControlError = '';
         } else if (_controlling) {
@@ -263,7 +169,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
       _syncPlayback();
     });
     _remoteSub = repo.remoteClientStream.listen((isRemote) {
-      if (!mounted || _activeRepo != repo) return;
+      if (!mounted) return;
       setState(() {
         _serverIsRemote = isRemote;
         if (!_isRemoteTarget && _controlling) {
@@ -272,7 +178,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
       });
     });
     _inputBlockedSub = repo.inputBlockedStream.listen((event) {
-      if (!mounted || _activeRepo != repo) return;
+      if (!mounted) return;
       final message = event.error.isNotEmpty
           ? event.error
           : 'Máy chủ đang tắt quyền dùng chuột. Hãy dùng chế độ Không chiếm chuột hoặc bật lại trong Cài đặt.';
@@ -286,81 +192,6 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
       _surfaceFocusNode.unfocus();
     });
     _syncPlayback();
-  }
-
-  /// Chuyển đổi giữa màn hình máy chính và máy cầu nối (Bridge) ngay trong màn hình này.
-  Future<void> _switchTarget({
-    required bool toBridge,
-    bool forceReconnect = false,
-  }) async {
-    if (!forceReconnect && toBridge == _viewingBridge && _targetError.isEmpty) {
-      return;
-    }
-    if (toBridge && !_hasBridgePeer) return;
-
-    final token = ++_switchToken;
-    // Quy tắc 00.1 & 00.6: nhả phím/chuột đang giữ, phản hồi bận ngay, dọn khung cũ
-    _pointerAuthToken++;
-    _stopControlInternal(notifyServer: true);
-    _stopFrames();
-    _statusSub?.cancel();
-    _remoteSub?.cancel();
-    _inputBlockedSub?.cancel();
-    _ownedPeerRepo?.dispose();
-    _ownedPeerRepo = null;
-
-    setState(() {
-      _viewingBridge = toBridge;
-      _loadingTarget = true;
-      _targetError = '';
-      _enablingControl = false;
-      _enableControlError = '';
-      _authorizingPointer = false;
-      _pointerDeniedError = '';
-      _pointerDeniedPolicy = null;
-      _switchingScreen = false;
-      _switchingScreenLabel = '';
-      _screenSelectError = '';
-      _status = const ScreenStatus();
-      _serverIsRemote = null;
-    });
-
-    final ScreenRepository nextRepo;
-    if (toBridge) {
-      final peerUrl = _bridgeStatus!.url;
-      final peerRepo = widget.peerRepositoryFactory(peerUrl);
-      _ownedPeerRepo = peerRepo;
-      nextRepo = peerRepo;
-    } else {
-      nextRepo = widget.mainRepository;
-    }
-
-    _attachActiveRepo(nextRepo);
-
-    // Quy tắc 00.4: đối soát trạng thái thật từ REST của máy đích (không chỉ dựa vào socket)
-    try {
-      final latest = await nextRepo.fetchStatus();
-      if (!mounted || token != _switchToken) return;
-      setState(() {
-        _status = latest;
-        _loadingTarget = false;
-        _targetError = '';
-      });
-      _syncPlayback();
-    } catch (e) {
-      if (!mounted || token != _switchToken) return;
-      // Nếu socket đã kịp trả trạng thái live thì không báo lỗi
-      if (_status.streaming || _status.starting) {
-        setState(() => _loadingTarget = false);
-        return;
-      }
-      setState(() {
-        _loadingTarget = false;
-        _targetError = toBridge
-            ? 'Không kết nối được máy cầu nối ($_bridgeDisplayName). Kiểm tra máy chủ trên máy đó đã chạy chưa.'
-            : 'Không lấy được trạng thái màn hình từ máy chính: $e';
-      });
-    }
   }
 
   Future<void> _loadLocalIps() async {
@@ -382,13 +213,10 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
     }
     // Rời màn hình luôn trả về chiều dọc, kể cả khi đang không phóng to
     _applyOrientation(false);
-    _bridgeSub?.cancel();
     _statusSub?.cancel();
     _frameSub?.cancel();
     _remoteSub?.cancel();
     _inputBlockedSub?.cancel();
-    _ownedPeerRepo?.dispose();
-    _ownedPeerRepo = null;
     _canvasController.dispose();
     _surfaceFocusNode.dispose();
     super.dispose();
@@ -401,7 +229,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
   bool get _isRemoteTarget {
     if (!_localIpsLoaded) return false;
     return canUseRemoteControl(
-      serverAddress: _targetAddress,
+      serverAddress: widget.serverAddress,
       localIps: _localIps,
       serverReportsRemote: _serverIsRemote,
     );
@@ -1039,7 +867,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
                             : (_) => _selectScreen(s.index),
                       ),
                     ),
-                if (_live || (!windowMode && _targetError.isEmpty))
+                if (_live || !windowMode)
                   _bannerIcon(
                     key: const Key('screen-window-picker'),
                     tooltip: windowMode
@@ -1064,7 +892,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
                   if (control.isNotEmpty) _bannerDivider(colorScheme),
                   ...control,
                 ],
-                if (_targetError.isEmpty) ...[
+                ...[
                   if (_live) _bannerDivider(colorScheme),
                   _bannerIcon(
                     key: const Key('screen-hybrid-toggle-chip'),
@@ -1190,7 +1018,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
       duration: duration,
       curve: Curves.easeOutCubic,
       alignment: Alignment.topCenter,
-      child: _hybridMode && _targetError.isEmpty
+      child: _hybridMode
           ? Padding(
               key: const Key('screen-hybrid-toggle-bar'),
               padding: const EdgeInsets.only(top: 8),
@@ -1200,66 +1028,21 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
                   Padding(
                     padding: const EdgeInsets.only(bottom: 6, left: 4),
                     child: Text(
-                      'Đang mở bảng điều khiển ngữ nghĩa (${_viewingBridge ? _bridgeDisplayName : _mainDisplayName})',
+                      'Đang mở bảng điều khiển ngữ nghĩa ($_mainDisplayName)',
                       style: textTheme.bodySmall?.copyWith(
                         color: colorScheme.onSurfaceVariant,
                       ),
                     ),
                   ),
                   DesktopHybridPanel(
-                    key: ValueKey('hybrid-$_targetAddress'),
-                    serverAddress: _targetAddress,
+                    key: ValueKey('hybrid-${widget.serverAddress}'),
+                    serverAddress: widget.serverAddress,
                     repository: widget.desktopRepository,
                   ),
                 ],
               ),
             )
           : const SizedBox.shrink(),
-    );
-  }
-
-  /// Thanh chuyển nhanh giữa máy chính và máy cầu nối (chỉ hiện khi server có cấu hình Bridge)
-  Widget _buildMachineSwitcher(ColorScheme colorScheme, TextTheme textTheme) {
-    if (!_hasBridgePeer) return const SizedBox.shrink();
-    final bridgeConnected = _bridgeStatus?.connected == true;
-    return Container(
-      key: const Key('screen-machine-switcher'),
-      padding: const EdgeInsets.all(4),
-      decoration: BoxDecoration(
-        color: colorScheme.surfaceContainerHigh,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: colorScheme.outlineVariant),
-      ),
-      child: Row(
-        children: [
-          Expanded(
-            child: _MachineTabButton(
-              key: const Key('screen-switch-main'),
-              label: _mainDisplayName,
-              icon: Icons.computer_rounded,
-              selected: !_viewingBridge,
-              onTap: _loadingTarget && !_viewingBridge
-                  ? null
-                  : () => _switchTarget(toBridge: false),
-            ),
-          ),
-          const SizedBox(width: 4),
-          Expanded(
-            child: _MachineTabButton(
-              key: const Key('screen-switch-bridge'),
-              label: _bridgeDisplayName,
-              icon: Icons.hub_rounded,
-              statusDotColor: bridgeConnected
-                  ? context.status.success
-                  : colorScheme.onSurfaceVariant.withAlpha(140),
-              selected: _viewingBridge,
-              onTap: _loadingTarget && _viewingBridge
-                  ? null
-                  : () => _switchTarget(toBridge: true),
-            ),
-          ),
-        ],
-      ),
     );
   }
 
@@ -1467,21 +1250,6 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
               icon: _switchingScreen
                   ? const ThrottledSpinner(size: 18, strokeWidth: 2)
                   : const Icon(Icons.monitor_rounded, size: 20),
-            ),
-          if (_hasBridgePeer)
-            IconButton(
-              key: const Key('fullscreen-switch-machine'),
-              tooltip: _viewingBridge
-                  ? 'Chuyển sang $_mainDisplayName'
-                  : 'Chuyển sang $_bridgeDisplayName',
-              visualDensity: VisualDensity.compact,
-              onPressed: _loadingTarget
-                  ? null
-                  : () => _switchTarget(toBridge: !_viewingBridge),
-              icon: Icon(
-                _viewingBridge ? Icons.computer_rounded : Icons.hub_rounded,
-                size: 20,
-              ),
             ),
           if (!_hybridMode && _isRemoteTarget && _status.controlAvailable) ...[
             IconButton(
@@ -1715,9 +1483,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
             const SizedBox(width: 10),
             Expanded(
               child: Text(
-                _hasBridgePeer
-                    ? 'Đang xem máy hiện tại — chuyển sang "$_bridgeDisplayName" phía trên để điều khiển chuột và bàn phím từ xa.'
-                    : 'Đang kết nối máy hiện tại — điều khiển chuột và bàn phím chỉ bật khi kết nối sang thiết bị khác.',
+                'Đang kết nối máy hiện tại — điều khiển chuột và bàn phím chỉ bật khi kết nối sang thiết bị khác.',
                 style: textTheme.bodySmall?.copyWith(
                   color: colorScheme.onSurfaceVariant,
                 ),
@@ -1750,7 +1516,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
                         Expanded(
                           child: Text(
                             _surfaceFocused
-                                ? 'Chuột và bàn phím đang gửi trực tiếp tới ${_viewingBridge ? _bridgeDisplayName : "máy chủ từ xa"}.'
+                                ? 'Chuột và bàn phím đang gửi trực tiếp tới máy chủ từ xa.'
                                 : 'Bấm vào khung màn hình để gửi phím trực tiếp, hoặc dùng nút Bàn phím.',
                             style: textTheme.bodySmall?.copyWith(
                               color: colorScheme.onSurfaceVariant,
@@ -1856,19 +1622,9 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
 
     final String message;
     final IconData icon;
-    if (_loadingTarget) {
-      icon = Icons.sync_rounded;
-      message = _viewingBridge
-          ? 'Đang kết nối tới $_bridgeDisplayName…'
-          : 'Đang tải trạng thái màn hình…';
-    } else if (_targetError.isNotEmpty) {
-      icon = Icons.cloud_off_rounded;
-      message = _targetError;
-    } else if (_live) {
+    if (_live) {
       icon = Icons.cast_connected_rounded;
-      message = _viewingBridge
-          ? 'Đang phát trực tiếp ${_status.height}p từ $_bridgeDisplayName.'
-          : 'Đang phát trực tiếp ${_status.height}p.';
+      message = 'Đang phát trực tiếp ${_status.height}p.';
     } else if (_status.starting) {
       icon = Icons.hourglass_top_rounded;
       message = 'Đang chờ xác nhận chia sẻ màn hình trên máy chủ.';
@@ -1877,9 +1633,8 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
       message = _status.error;
     } else {
       icon = Icons.cast_rounded;
-      message = _viewingBridge
-          ? 'Máy cầu nối ($_bridgeDisplayName) chưa bật quay màn hình. Hãy bật "Quay màn hình" trên khay hệ thống / menu bar của máy đó.'
-          : 'Chưa bật quay màn hình. Bật bằng checkbox "Stream màn hình" trên khay hệ thống của máy chủ.';
+      message =
+          'Chưa bật quay màn hình. Bật bằng checkbox "Stream màn hình" trên khay hệ thống của máy chủ.';
     }
 
     final showZoomed = _zoomed && _live;
@@ -1891,9 +1646,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
       child: showZoomed
           ? Scaffold(body: _buildZoomed(colorScheme, textTheme))
           : GlassScreenScaffold(
-              title: _viewingBridge
-                  ? 'Màn hình · $_bridgeDisplayName'
-                  : 'Màn hình máy chủ',
+              title: 'Màn hình máy chủ',
               body: _buildPanel(colorScheme, textTheme, url, icon, message),
             ),
     );
@@ -1957,97 +1710,63 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
       children: [
-        if (_loadingTarget) ...[
-          const SizedBox(height: 24),
-          const Center(child: ThrottledSpinner(size: 32, strokeWidth: 2)),
+        if (!_live && !_status.starting && _status.isWindowSource) ...[
+          _buildWindowEnded(colorScheme, textTheme),
           const SizedBox(height: 12),
-          Text(
-            message,
-            textAlign: TextAlign.center,
-            style: textTheme.bodyMedium?.copyWith(
-              color: colorScheme.onSurfaceVariant,
-            ),
-          ),
+        ],
+        if (!_live && _status.starting) ...[
+          const Center(child: ThrottledSpinner(size: 32, strokeWidth: 2)),
         ] else ...[
-          if (!_live && !_status.starting && _status.isWindowSource) ...[
-            _buildWindowEnded(colorScheme, textTheme),
-            const SizedBox(height: 12),
-          ],
-          if (!_live && _status.starting && _targetError.isEmpty) ...[
-            const Center(child: ThrottledSpinner(size: 32, strokeWidth: 2)),
-          ] else ...[
-            Icon(
-              icon,
-              size: 40,
-              color: _targetError.isNotEmpty
-                  ? colorScheme.error
-                  : colorScheme.onSurfaceVariant,
-            ),
-          ],
-          const SizedBox(height: 8),
-          Text(
-            message,
-            textAlign: TextAlign.center,
-            style: textTheme.bodyMedium?.copyWith(
-              color: _targetError.isNotEmpty
-                  ? colorScheme.error
-                  : colorScheme.onSurfaceVariant,
+          Icon(icon, size: 40, color: colorScheme.onSurfaceVariant),
+        ],
+        const SizedBox(height: 8),
+        Text(
+          message,
+          textAlign: TextAlign.center,
+          style: textTheme.bodyMedium?.copyWith(
+            color: colorScheme.onSurfaceVariant,
+          ),
+        ),
+        if (!_live && _status.starting) ...[
+          const SizedBox(height: 14),
+          Center(
+            child: Wrap(
+              key: const Key('screen-starting-actions'),
+              spacing: 10,
+              runSpacing: 8,
+              alignment: WrapAlignment.center,
+              children: [
+                OutlinedButton.icon(
+                  key: const Key('screen-cancel-start-btn'),
+                  onPressed: _stoppingScreen ? null : _stopScreen,
+                  icon: _stoppingScreen
+                      ? const ThrottledSpinner(size: 16, strokeWidth: 2)
+                      : const Icon(Icons.cancel_outlined, size: 18),
+                  label: Text(_stoppingScreen ? 'Đang hủy chờ…' : 'Hủy chờ'),
+                ),
+              ],
             ),
           ),
-          if (_targetError.isNotEmpty) ...[
-            const SizedBox(height: 12),
-            Center(
-              child: FilledButton.tonalIcon(
-                key: const Key('screen-retry-target-btn'),
-                onPressed: () => _switchTarget(
-                  toBridge: _viewingBridge,
-                  forceReconnect: true,
-                ),
-                icon: const Icon(Icons.refresh_rounded, size: 18),
-                label: const Text('Thử lại'),
-              ),
-            ),
-          ] else if (!_live && _status.starting) ...[
-            const SizedBox(height: 14),
-            Center(
-              child: Wrap(
-                key: const Key('screen-starting-actions'),
-                spacing: 10,
-                runSpacing: 8,
-                alignment: WrapAlignment.center,
-                children: [
-                  OutlinedButton.icon(
-                    key: const Key('screen-cancel-start-btn'),
-                    onPressed: _stoppingScreen ? null : _stopScreen,
-                    icon: _stoppingScreen
-                        ? const ThrottledSpinner(size: 16, strokeWidth: 2)
-                        : const Icon(Icons.cancel_outlined, size: 18),
-                    label: Text(_stoppingScreen ? 'Đang hủy chờ…' : 'Hủy chờ'),
-                  ),
-                ],
-              ),
-            ),
-          ] else if (!_live) ...[
-            const SizedBox(height: 14),
-            Center(
-              child: Text(
-                key: const Key('screen-start-hint'),
-                'Chọn một cửa sổ để quay riêng. Để quay toàn màn hình, dùng menu trên máy chủ.',
-                textAlign: TextAlign.center,
-                style: textTheme.bodyMedium?.copyWith(
-                  color: colorScheme.onSurfaceVariant,
-                ),
-              ),
-            ),
-          ],
-          if (!_live && _screenSelectError.isNotEmpty) ...[
-            const SizedBox(height: 10),
-            Text(
-              _screenSelectError,
+        ] else if (!_live) ...[
+          const SizedBox(height: 14),
+          Center(
+            child: Text(
+              key: const Key('screen-start-hint'),
+              'Chọn một cửa sổ để quay riêng. Để quay toàn màn hình, dùng menu trên máy chủ.',
               textAlign: TextAlign.center,
-              style: textTheme.bodySmall?.copyWith(color: colorScheme.error),
+              style: textTheme.bodyMedium?.copyWith(
+                color: colorScheme.onSurfaceVariant,
+              ),
             ),
-          ],
+          ),
+        ],
+        if (!_live && _screenSelectError.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          Text(
+            _screenSelectError,
+            textAlign: TextAlign.center,
+            style: textTheme.bodySmall?.copyWith(color: colorScheme.error),
+          ),
         ],
       ],
     );
@@ -2077,98 +1796,21 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    if (_hasBridgePeer) ...[
-                      _buildMachineSwitcher(colorScheme, textTheme),
-                      const SizedBox(height: 8),
-                    ],
-                    if (!_loadingTarget) ...[
-                      _buildBanner(colorScheme, textTheme),
-                      _buildBannerStatus(colorScheme, textTheme),
-                      _buildHybridPanel(colorScheme, textTheme),
-                    ],
+                    _buildBanner(colorScheme, textTheme),
+                    _buildBannerStatus(colorScheme, textTheme),
+                    _buildHybridPanel(colorScheme, textTheme),
                   ],
                 ),
               ),
             ),
             Expanded(
-              child: !_loadingTarget && _targetError.isEmpty && _live
+              child: _live
                   ? _buildLiveArea(colorScheme, textTheme)
                   : _buildStateList(colorScheme, textTheme, icon, message),
             ),
           ],
         );
       },
-    );
-  }
-}
-
-class _MachineTabButton extends StatelessWidget {
-  const _MachineTabButton({
-    super.key,
-    required this.label,
-    required this.icon,
-    required this.selected,
-    this.statusDotColor,
-    this.onTap,
-  });
-
-  final String label;
-  final IconData icon;
-  final bool selected;
-  final Color? statusDotColor;
-  final VoidCallback? onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final textTheme = Theme.of(context).textTheme;
-    return Material(
-      color: selected ? colorScheme.primaryContainer : Colors.transparent,
-      borderRadius: BorderRadius.circular(8),
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(8),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(
-                icon,
-                size: 16,
-                color: selected
-                    ? colorScheme.onPrimaryContainer
-                    : colorScheme.onSurfaceVariant,
-              ),
-              const SizedBox(width: 6),
-              Flexible(
-                child: Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: textTheme.labelMedium?.copyWith(
-                    color: selected
-                        ? colorScheme.onPrimaryContainer
-                        : colorScheme.onSurfaceVariant,
-                    fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                  ),
-                ),
-              ),
-              if (statusDotColor != null) ...[
-                const SizedBox(width: 6),
-                Container(
-                  width: 6,
-                  height: 6,
-                  decoration: BoxDecoration(
-                    color: statusDotColor,
-                    shape: BoxShape.circle,
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
-      ),
     );
   }
 }

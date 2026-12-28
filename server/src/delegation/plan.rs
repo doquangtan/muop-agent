@@ -237,6 +237,17 @@ fn prepare_task(
             format!("Task '{id}' thiếu title hoặc prompt chi tiết."),
         ));
     }
+    // Điều phối viên phải tự chọn model cho từng task (theo bảng Priority + `delegate_quota`);
+    // server không tự điền hộ khi thiếu.
+    if t.model.trim().is_empty() {
+        return Err((
+            400,
+            format!(
+                "Task '{id}' thiếu `model`. Điều phối viên phải tự chọn model cho từng task \
+                 (theo bảng Priority và `delegate_quota`), không để trống cho server tự chọn."
+            ),
+        ));
+    }
     let role = if t.role.trim().is_empty() {
         "worker".to_string()
     } else {
@@ -440,10 +451,15 @@ pub fn override_task_model(
 ) -> Result<PmPlanDto, (u16, String)> {
     let _guard = lock_plans();
     let mut plan = load_plan(plan_id)?;
-    if !matches!(plan.status.as_str(), "pending_approval" | "approved") {
+    // Kế hoạch đang chạy cũng đổi được model của task CHƯA khởi chạy (`planned`): `reserve_task`
+    // đặt `running` dưới cùng khóa `lock_plans`, nên không đua với việc giao việc.
+    if !matches!(
+        plan.status.as_str(),
+        "pending_approval" | "approved" | "executing" | "needs_fix"
+    ) {
         return Err((
             409,
-            "Chỉ đổi được model khi kế hoạch đang chờ duyệt.".to_string(),
+            "Chỉ đổi được model khi kế hoạch đang chờ duyệt hoặc đang chạy.".to_string(),
         ));
     }
     let clean_model = model.trim();
@@ -451,6 +467,10 @@ pub fn override_task_model(
         return Err((400, "Thiếu tên model".to_string()));
     }
     let settings = get_settings();
+    let ctx = selection_context(&settings, &plan.root_conversation_id);
+    if let Some(error) = selector::explicit_block(&ctx, clean_model) {
+        return Err((409, format!("Task '{}': {error}", plan_task_id.trim())));
+    }
     let Some(task) = plan.tasks.iter_mut().find(|t| t.id == plan_task_id.trim()) else {
         return Err((404, format!("Không tìm thấy task {plan_task_id}")));
     };
@@ -673,18 +693,15 @@ fn apply_task_edit(
         if let Some(error) = selector::explicit_block(ctx, model) {
             return Err((409, format!("Task '{id}': {error}")));
         }
-        let assigned = if model.is_empty() {
-            let sel_ctx = selector::SelectionContext {
-                requested_model: String::new(),
-                preferred_role_hint: task.preferred_role_hint.clone(),
-                complexity: task.estimated_complexity.clone(),
-                ..ctx.clone()
-            };
-            selector::select_next_model(settings, &sel_ctx)
-                .map_err(|e| (409, format!("Task '{id}': {}", e.message())))?
-        } else {
-            model.to_string()
-        };
+        if model.is_empty() {
+            return Err((
+                400,
+                format!(
+                    "Task '{id}': `model` không được để trống; điều phối viên phải chọn model cụ thể."
+                ),
+            ));
+        }
+        let assigned = model.to_string();
         task.requested_model = model.to_string();
         task.priority_rank = priority_rank_of(settings, &assigned);
         task.assigned_model = assigned;
@@ -1534,6 +1551,36 @@ pub async fn add_task(
     load_plan(plan_id)
 }
 
+/// Điều phối viên sửa MỘT task chưa khởi chạy (`planned`) của kế hoạch đang chạy: title, prompt, role,
+/// model, scopeFiles, dependsOn, acceptanceCriteria, estimatedComplexity (trường không gửi thì giữ nguyên).
+/// Nguyên tử: lỗi (task đã chạy, model bị chặn, `dependsOn` sai/vòng lặp) thì không ghi gì. `reserve_task`
+/// đặt `running` dưới cùng khóa `lock_plans` nên không đua với việc giao việc.
+pub async fn edit_task(
+    state: &AppState,
+    plan_id: &str,
+    edit: crate::models::PmPlanTaskEdit,
+) -> PlanResult<PmPlanDto> {
+    let settings = get_settings();
+    let root = load_plan(plan_id)?.root_conversation_id;
+    let ctx = selection_context(&settings, &root);
+    {
+        let _guard = lock_plans();
+        let mut plan = load_plan(plan_id)?;
+        check_editable(&plan)?;
+        let id = edit.id.trim().to_string();
+        let idx = task_index(&plan, &id)?;
+        let before = serde_json::to_value(&plan.tasks[idx]).unwrap_or(Value::Null);
+        apply_task_edit(&mut plan.tasks[idx], &edit, &settings, &ctx)?;
+        if serde_json::to_value(&plan.tasks[idx]).unwrap_or(Value::Null) == before {
+            return Err((400, "Yêu cầu sửa không có thay đổi nào.".to_string()));
+        }
+        set_waves(&mut plan.tasks)?;
+        save_plan(Some(state), &mut plan, Vec::new())?;
+    }
+    dispatch_ready_tasks(state.clone(), plan_id.trim()).await;
+    load_plan(plan_id)
+}
+
 fn apply_skip(
     plan: &mut PmPlanDto,
     id: &str,
@@ -2275,8 +2322,13 @@ mod tests {
         assert!(
             error.contains("bị chặn") && error.contains("quota 5h còn lại 15% < mức tối thiểu 20%")
         );
-        // Để trống: server tự chọn model của CLI khác
-        let task = prepare_task(&settings, &ctx, input(""), "T1".into()).unwrap();
+        // Để trống: bị từ chối, điều phối viên phải tự chọn model
+        let (code, error) = prepare_task(&settings, &ctx, input(""), "T1".into()).unwrap_err();
+        assert_eq!(code, 400);
+        assert!(error.contains("thiếu `model`"));
+        // Model của CLI khác không bị chặn
+        let task =
+            prepare_task(&settings, &ctx, input("codex:gpt-6-sol-low"), "T1".into()).unwrap();
         assert_eq!(task.assigned_model, "codex:gpt-6-sol-low");
         // Còn 72% >= mức tối thiểu 20%: chỉ định rõ model cùng CLI không bị chặn
         let ctx_ok = selector::SelectionContext {

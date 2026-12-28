@@ -26,10 +26,7 @@ Iterable<String> _actionImageUrls(AgentStep step) sync* {
 String? _toolImageUrl(ToolCallInfo call) {
   final raw = call.targetPath ?? call.args['image_url'] ?? call.args['path'];
   if (raw is! String || raw.isEmpty) return null;
-  if (raw.startsWith('/api/chat/attachment?') ||
-      raw.startsWith('/api/bridge/attachment?')) {
-    return raw;
-  }
+  if (raw.startsWith('/api/chat/attachment?')) return raw;
   final uri = Uri.tryParse(raw);
   if (uri == null || (uri.hasScheme && uri.scheme != 'file')) return null;
   final file = uri.scheme == 'file' ? '/${uri.pathSegments.join('/')}' : raw;

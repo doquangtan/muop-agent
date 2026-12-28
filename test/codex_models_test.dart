@@ -142,35 +142,26 @@ void main() {
   });
 
   group('Codex: thứ tự khối trong menu chọn model', () {
-    test(
-      'Claude → Antigravity → Codex của máy chính, rồi cùng thứ tự của máy phụ',
-      () {
-        final groups = groupModels(
-          const [
-            'peer:codex:gpt-6-sol-high',
-            'codex:gpt-6-sol-high',
-            'agy:gemini-4-argon-low',
-            'peer:agy:gemini-4-argon-low',
-            'claude-cli:claude-sonnet-5-5',
-            'peer:claude-cli:claude-haiku-5-5',
-          ],
-          const {},
-          effortLevels: _codexLevels,
-        );
-
-        final sorted = sortModelGroupsForSelection(groups)
-            .map((g) => g.id)
-            .toList();
-
-        expect(sorted, [
+    test('Claude → Antigravity → Codex', () {
+      final groups = groupModels(
+        const [
+          'codex:gpt-6-sol-high',
+          'agy:gemini-4-argon-low',
           'claude-cli:claude-sonnet-5-5',
-          'agy:gemini-4-argon',
-          'codex:gpt-6-sol',
-          'peer:claude-cli:claude-haiku-5-5',
-          'peer:agy:gemini-4-argon',
-          'peer:codex:gpt-6-sol',
-        ]);
-      },
-    );
+        ],
+        const {},
+        effortLevels: _codexLevels,
+      );
+
+      final sorted = sortModelGroupsForSelection(groups)
+          .map((g) => g.id)
+          .toList();
+
+      expect(sorted, [
+        'claude-cli:claude-sonnet-5-5',
+        'agy:gemini-4-argon',
+        'codex:gpt-6-sol',
+      ]);
+    });
   });
 }

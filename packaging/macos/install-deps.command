@@ -1,6 +1,6 @@
 #!/bin/bash
-# Cài các gói máy chủ Mướp Agents cần trên macOS: Homebrew, ffmpeg (quay màn hình), FUSE-T (mount project máy khác).
-# Gói .pkg mở file này trong Terminal sau khi cài nếu còn thiếu. Cài Homebrew và FUSE-T cần mật khẩu admin
+# Cài các gói máy chủ Mướp Agents cần trên macOS: Homebrew, ffmpeg (quay màn hình).
+# Gói .pkg mở file này trong Terminal sau khi cài nếu còn thiếu. Cài Homebrew cần mật khẩu admin
 # của Mac: nhập trực tiếp trong Terminal (installer không lưu mật khẩu).
 # MUOP_DEPS_CHECK_ONLY=1: chỉ in trạng thái, không cài (dùng để kiểm tra).
 
@@ -12,13 +12,10 @@ FFMPEG_OK=0
 for candidate in /opt/homebrew/bin/ffmpeg /usr/local/bin/ffmpeg; do
   if [ -x "$candidate" ]; then FFMPEG_OK=1; break; fi
 done
-FUSE_OK=0
-if [ -e /usr/local/lib/libfuse-t.dylib ] || [ -e /opt/homebrew/lib/libfuse-t.dylib ]; then FUSE_OK=1; fi
 
 status() {
   echo "Homebrew : $([ -n "$BREW" ] && echo "có ($BREW)" || echo "CHƯA CÓ")"
   echo "ffmpeg   : $([ "$FFMPEG_OK" = 1 ] && echo "có" || echo "CHƯA CÓ")"
-  echo "FUSE-T   : $([ "$FUSE_OK" = 1 ] && echo "có" || echo "CHƯA CÓ")"
 }
 
 echo "== Mướp Agents: kiểm tra gói cần thiết cho máy chủ"
@@ -47,26 +44,20 @@ else
     echo "-- Cài ffmpeg"
     "$BREW" install ffmpeg
   fi
-  if [ "$FUSE_OK" != 1 ]; then
-    echo ""
-    echo "-- Cài FUSE-T (cần mật khẩu Mac)"
-    "$BREW" install --cask fuse-t
-  fi
 fi
 
 echo ""
 echo "== Trạng thái sau khi cài"
-FFMPEG_OK=0; FUSE_OK=0; BREW=""
+FFMPEG_OK=0; BREW=""
 for candidate in /opt/homebrew/bin/brew /usr/local/bin/brew; do
   if [ -x "$candidate" ]; then BREW="$candidate"; break; fi
 done
 for candidate in /opt/homebrew/bin/ffmpeg /usr/local/bin/ffmpeg; do
   if [ -x "$candidate" ]; then FFMPEG_OK=1; break; fi
 done
-if [ -e /usr/local/lib/libfuse-t.dylib ] || [ -e /opt/homebrew/lib/libfuse-t.dylib ]; then FUSE_OK=1; fi
 status
 echo ""
-echo "Nếu vừa cài FUSE-T hoặc ffmpeg, khởi động lại máy chủ để nhận: launchctl kickstart -k gui/$(id -u)/vn.muop.agent-server"
+echo "Nếu vừa cài ffmpeg, khởi động lại máy chủ để nhận: launchctl kickstart -k gui/$(id -u)/vn.muop.agent-server"
 echo ""
 read -r -n 1 -p "Nhấn phím bất kỳ để đóng cửa sổ này..." _
 echo ""

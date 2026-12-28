@@ -1,6 +1,5 @@
 import 'package:material_ui/material_ui.dart';
 
-import 'package:muop_agent/features/bridge/domain/peer_models.dart';
 import 'package:muop_agent/features/chat/domain/model_groups.dart';
 
 /// Bộ chọn model hai cấp: nhóm model (ví dụ "Claude Sonnet 5.5") và mức suy luận (Low, Medium...).
@@ -44,9 +43,6 @@ class ModelSelectFields extends StatelessWidget {
         .where((o) => o.id == selectedModel)
         .firstOrNull
         ?.effort;
-    String groupLabel(ModelGroup g) =>
-        isPeerModel(g.id) ? '${g.label} (máy phụ)' : g.label;
-
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -68,7 +64,7 @@ class ModelSelectFields extends StatelessWidget {
                 DropdownMenuItem(
                   value: g.id,
                   child: Text(
-                    groupLabel(g),
+                    g.label,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),

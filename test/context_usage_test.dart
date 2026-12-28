@@ -386,7 +386,7 @@ void main() {
     },
   );
 
-  testWidgets('chưa có conversation hoặc có lý do thì không gọi máy chủ', (
+  testWidgets('chưa có conversation thì không gọi máy chủ', (
     tester,
   ) async {
     final repo = _FakeRepo((id, _) async => ContextUsage.fromJson(_json()));
@@ -402,19 +402,6 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('context-usage-empty')), findsOneWidget);
     expect(find.textContaining('Chưa có conversation để đo'), findsOneWidget);
-
-    await tester.pumpWidget(
-      _host(
-        ContextUsageView(
-          serverAddress: 'x',
-          conversationId: 'c1',
-          unavailableReason: 'Máy phụ chưa hỗ trợ',
-          repository: repo,
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    expect(find.text('Máy phụ chưa hỗ trợ'), findsOneWidget);
     expect(repo.calls, isEmpty);
   });
 

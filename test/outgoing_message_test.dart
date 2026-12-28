@@ -113,7 +113,7 @@ void main() {
     }
   });
 
-  test('Máy phụ thiếu mã tin chỉ ghép mỗi bước mới với một tin đã gửi', () {
+  test('Bước thiếu mã tin chỉ ghép mỗi bước mới với một tin đã gửi', () {
     final old = _userStep(0, 'Trùng');
     final first = _userStep(1, 'Trùng');
     final second = _userStep(2, 'Trùng');
@@ -144,7 +144,7 @@ void main() {
     expect(state.visibleFor('room-1'), isEmpty);
   });
 
-  test('Máy phụ thiếu mã tin: bước đã ghép cho tin 1 không làm mất tin 2 vẫn đang sending', () {
+  test('Bước thiếu mã tin: bước đã ghép cho tin 1 không làm mất tin 2 vẫn đang sending', () {
     final old = _userStep(0, 'Trùng');
     final first = _userStep(1, 'Trùng');
     final second = _userStep(2, 'Trùng');

@@ -1,4 +1,9 @@
 use super::*;
+use serde::Deserialize;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+
+/// Đổi phiên bản khi cần dựng lại cả metadata, lịch sử đồng bộ và cache transcript con.
+pub(super) const AGY_INDEX_VERSION: u32 = 4;
 
 /// Chuỗi là JSON mảng hoặc đối tượng hợp lệ (tham số có cấu trúc đã được agy mã hóa thành chuỗi)
 fn is_json_container(s: &str) -> bool {
@@ -6,6 +11,38 @@ fn is_json_container(s: &str) -> bool {
         serde_json::from_str::<Value>(s.trim()),
         Ok(Value::Array(_)) | Ok(Value::Object(_))
     )
+}
+
+/// Chỉ đọc tiêu đề thời gian ở đầu kết quả. Bản agy cũ có thể lặp lại cùng một tiêu đề.
+/// Không cắt các mốc thời gian của log được công cụ trả về trong phần thân.
+pub(super) fn split_agy_result(content: &str) -> Option<(crate::models::AgyToolResult, &str)> {
+    fn field<'a>(text: &'a str, label: &str) -> Option<(&'a str, &'a str)> {
+        let line = text.strip_prefix(label)?;
+        let (value, rest) = line.split_once('\n').unwrap_or((line, ""));
+        Some((value.trim(), rest))
+    }
+    let (start, mut body) = field(content.trim_start(), "Created At:")?;
+    DateTime::parse_from_rfc3339(start).ok()?;
+    let mut meta = crate::models::AgyToolResult::default();
+    loop {
+        if let Some((end, rest)) = field(body, "Completed At:") {
+            if DateTime::parse_from_rfc3339(end).is_ok() {
+                meta.completed_at = end.to_owned();
+                body = rest;
+            }
+        }
+        if let Some((duration, rest)) = field(body, "Duration:") {
+            if duration.ends_with('s') && duration.starts_with(|c: char| c.is_ascii_digit()) {
+                meta.duration = duration.to_owned();
+                body = rest;
+            }
+        }
+        match field(body, "Created At:") {
+            Some((duplicate, rest)) if duplicate == start => body = rest,
+            _ => break,
+        }
+    }
+    Some((meta, body))
 }
 
 pub(super) fn parse_single_agent_step(
@@ -112,26 +149,32 @@ pub(super) fn parse_single_agent_step(
         }
     }
 
-    let phase = determine_step_phase(&step_type, &tool_calls, &content);
+    // Giữ số token ước lượng trên dữ liệu gốc, tách tiêu đề trước khi dựng nhãn và nội dung.
+    let (agy_result, content) = match (step_type.as_str(), source.as_str()) {
+        ("GENERIC", "MODEL") => split_agy_result(&content)
+            .map(|(meta, body)| (Some(meta), body))
+            .unwrap_or((None, content.as_str())),
+        _ => (None, content.as_str()),
+    };
+    let phase = determine_step_phase(&step_type, &tool_calls, content);
     let (vn_title, vn_detail) =
-        describe_step_vietnamese(&step_type, &tool_calls, &content, &thinking);
-    let step_agent = classify_step_agent(&step_type, &tool_calls, &content, &thinking);
+        describe_step_vietnamese(&step_type, &tool_calls, content, &thinking);
+    let step_agent = classify_step_agent(&step_type, &tool_calls, content, &thinking);
     // Agy ghi khối ảnh đính kèm vào prompt: tách ra để hiển thị chữ sạch và đếm số ảnh
     let (user_content, image_paths, file_names) = if step_type == "USER_INPUT" {
         let (text, paths) = crate::chat::attachments::split_agy_attachments(
-            &clean_user_request_envelope(&step_type, &content),
+            &clean_user_request_envelope(&step_type, content),
         );
-        let clean = crate::chat::attachments::strip_agy_workdir_note(&text);
-        // Khối `[Tệp đính kèm]` nằm trước ghi chú thư mục và khối ảnh nên còn lại sau hai bước trên
-        let (clean, files) = crate::chat::attachments::split_file_block(&clean);
+        // Khối `[Tệp đính kèm]` nằm trước khối ảnh nên còn lại sau bước tách ảnh
+        let (clean, files) = crate::chat::attachments::split_file_block(&text);
         (
-            crate::chat::attachments::strip_bridge_context(&clean),
+            crate::chat::attachments::strip_handoff_context(&clean),
             paths,
             crate::chat::attachments::file_names_of(&files),
         )
     } else {
         (
-            clean_user_request_envelope(&step_type, &content),
+            clean_user_request_envelope(&step_type, content),
             Vec::new(),
             Vec::new(),
         )
@@ -152,6 +195,7 @@ pub(super) fn parse_single_agent_step(
         image_count,
         image_urls,
         file_names,
+        agy_result,
         thinking,
         tool_calls,
         input_tokens: in_tok,
@@ -207,67 +251,126 @@ fn has_truncated_update_steps_tool(map: &Value) -> bool {
         })
 }
 
-/// Khôi phục nội dung agy đã cắt bớt trong `transcript.jsonl`.
-///
-/// Khi nội dung dài (ví dụ kế hoạch gần 10.000 ký tự, hoặc danh sách câu hỏi `ask_question` dài),
-/// agy ghi `truncated_fields` và giữ bản đầy đủ trong `transcript_full.jsonl` cùng thư mục.
-/// Không có bản đầy đủ thì giữ nguyên bản đã cắt.
-pub(super) fn restore_truncated_fields(map: &mut Value, step_index: usize, transcript: &Path) {
-    let wanted: Vec<&str> = match map.get("truncated_fields").and_then(|v| v.as_array()) {
-        Some(list) => {
-            let truncated: Vec<&str> = list.iter().filter_map(|v| v.as_str()).collect();
-            let mut fields: Vec<&str> = RESTORABLE_FIELDS
-                .into_iter()
-                .filter(|f| truncated.contains(f))
-                .collect();
-            // Chỉ khôi phục `tool_calls` bị cắt cho bước hỏi người dùng hoặc `update_steps` bị cắt JSON,
-            // tránh đọc file đầy đủ và phình payload cho các bước write_file/edit_file lớn.
-            if truncated.contains(&"tool_calls")
-                && (has_ask_question_tool(map) || has_truncated_update_steps_tool(map))
-            {
-                fields.push("tool_calls");
+/// agy có thể ghi lại cùng step_index cho nhiều lượt xen kẽ, kể cả trong cùng giây.
+#[derive(Deserialize, PartialEq, Eq, Hash)]
+struct StepIdentity {
+    step_index: usize,
+    source: Option<String>,
+    #[serde(rename = "type")]
+    step_type: Option<String>,
+    created_at: Option<String>,
+}
+
+/// Chỉ lưu vị trí byte trong một lần đọc. Nếu khóa vẫn trùng, giữ nguyên bản rút gọn.
+struct FullStepIndex {
+    file: fs::File,
+    offsets: HashMap<StepIdentity, Option<(u64, usize)>>,
+}
+
+impl FullStepIndex {
+    fn open(path: &Path) -> Option<Self> {
+        let file = fs::File::open(path.with_file_name("transcript_full.jsonl")).ok()?;
+        let mut reader = BufReader::new(&file);
+        let mut offsets = HashMap::new();
+        let mut line = Vec::new();
+        let mut offset = 0;
+        loop {
+            line.clear();
+            let len = reader.read_until(b'\n', &mut line).ok()?;
+            if len == 0 {
+                break;
             }
-            fields
+            if let Ok(key) = serde_json::from_slice::<StepIdentity>(&line) {
+                offsets
+                    .entry(key)
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some((offset, len)));
+            }
+            offset += len as u64;
         }
-        None => return,
-    };
-    if wanted.is_empty() {
-        return;
-    }
-    let Some(full) = full_step_map(transcript, step_index) else {
-        return;
-    };
-    let Some(obj) = map.as_object_mut() else {
-        return;
-    };
-    for field in wanted {
-        if let Some(value) = full.get(field) {
-            obj.insert(field.to_string(), value.clone());
-        }
+        Some(Self { file, offsets })
     }
 }
 
-/// Bản đầy đủ của bước `step_index` trong `transcript_full.jsonl` (cùng thư mục với `transcript`).
-/// Chỉ được gọi cho bước có trường bị cắt nên số lần đọc file thường rất ít.
-fn full_step_map(transcript: &Path, step_index: usize) -> Option<Value> {
-    let text = std::fs::read_to_string(transcript.with_file_name("transcript_full.jsonl")).ok()?;
-    text.lines()
-        .rev()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find(|v| v.get("step_index").and_then(|s| s.as_u64()) == Some(step_index as u64))
+pub(super) struct FullTranscript<'a> {
+    path: &'a Path,
+    index: std::cell::OnceCell<Option<FullStepIndex>>,
+}
+
+impl<'a> FullTranscript<'a> {
+    pub(super) fn new(path: &'a Path) -> Self {
+        Self {
+            path,
+            index: Default::default(),
+        }
+    }
+
+    fn full_step(&self, map: &Value) -> Option<Value> {
+        let key = StepIdentity::deserialize(map).ok()?;
+        let index = self
+            .index
+            .get_or_init(|| FullStepIndex::open(self.path))
+            .as_ref()?;
+        let &(offset, len) = index.offsets.get(&key)?.as_ref()?;
+        let mut file = &index.file;
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut buf = vec![0; len];
+        file.read_exact(&mut buf).ok()?;
+        // File có thể bị ghi lại sau khi lập chỉ mục.
+        let full: Value = serde_json::from_slice(&buf).ok()?;
+        (StepIdentity::deserialize(&full).ok()? == key).then_some(full)
+    }
+
+    /// Khôi phục nội dung agy đã cắt bớt trong `transcript.jsonl`.
+    ///
+    /// Khi nội dung dài (ví dụ kế hoạch gần 10.000 ký tự, hoặc danh sách câu hỏi `ask_question` dài),
+    /// agy ghi `truncated_fields` và giữ bản đầy đủ trong `transcript_full.jsonl` cùng thư mục.
+    /// Không có bản đầy đủ thì giữ nguyên bản đã cắt.
+    pub(super) fn restore(&self, map: &mut Value) {
+        let wanted: Vec<&str> = match map.get("truncated_fields").and_then(|v| v.as_array()) {
+            Some(list) => {
+                let truncated: Vec<&str> = list.iter().filter_map(|v| v.as_str()).collect();
+                let mut fields: Vec<&str> = RESTORABLE_FIELDS
+                    .into_iter()
+                    .filter(|f| truncated.contains(f))
+                    .collect();
+                // Chỉ khôi phục `tool_calls` bị cắt cho bước hỏi người dùng hoặc `update_steps` bị cắt JSON,
+                // tránh đọc file đầy đủ và phình payload cho các bước write_file/edit_file lớn.
+                if truncated.contains(&"tool_calls")
+                    && (has_ask_question_tool(map) || has_truncated_update_steps_tool(map))
+                {
+                    fields.push("tool_calls");
+                }
+                fields
+            }
+            None => return,
+        };
+        if wanted.is_empty() {
+            return;
+        }
+        let Some(Value::Object(mut full)) = self.full_step(map) else {
+            return;
+        };
+        let Some(obj) = map.as_object_mut() else {
+            return;
+        };
+        for field in wanted {
+            if let Some(value) = full.remove(field) {
+                obj.insert(field.to_string(), value);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod file_block_tests {
     use super::*;
-    use crate::chat::attachments::{agy_prompt, agy_workdir_note, FILE_BLOCK_HEADER};
+    use crate::chat::attachments::{agy_prompt, FILE_BLOCK_HEADER};
 
     #[test]
     fn agy_user_step_hides_file_block_and_lists_file_names() {
         let prompt = format!(
-            "Tóm tắt giúp{}\n\n{FILE_BLOCK_HEADER}\n- báo cáo.pdf (1.5 KB) -> /u/files/1/bao cao.pdf\n- ghi chú.txt (12 B) -> /u/files/2/ghi chu.txt\nHãy đọc các tệp trên bằng công cụ đọc file trước khi trả lời.{}",
-            "",
-            agy_workdir_note("/mnt/p")
+            "Tóm tắt giúp\n\n{FILE_BLOCK_HEADER}\n- báo cáo.pdf (1.5 KB) -> /u/files/1/bao cao.pdf\n- ghi chú.txt (12 B) -> /u/files/2/ghi chu.txt\nHãy đọc các tệp trên bằng công cụ đọc file trước khi trả lời."
         );
         let prompt = agy_prompt(&prompt, &[]);
         let map = serde_json::json!({
@@ -344,6 +447,41 @@ mod restore_truncated_tests {
     }
 
     #[test]
+    fn agy_result_headers_are_separate_from_payload_only_for_tool_output() {
+        let header =
+            "Created At: 2026-12-25T19:48:34+07:00\r\nCompleted At: 2026-12-25T19:48:37+07:00\r\n";
+        let payload = "Report\nCreated At: 2025-01-01T00:00:00Z\nDuration: 3s";
+        let raw = format!("{header}{header}Duration: 3s\n{payload}");
+        let mut row = serde_json::json!({
+            "step_index":112,"type":"GENERIC","source":"MODEL","content":raw,
+            "created_at":"2026-12-25T12:48:34Z"
+        });
+        let step = parse_single_agent_step(&row, 112, Utc::now());
+        assert_eq!(step.content, payload);
+        let json = serde_json::to_value(step).unwrap();
+        assert_eq!(
+            json["agyResult"]["completedAt"],
+            "2026-12-25T19:48:37+07:00"
+        );
+        assert_eq!(json["agyResult"]["duration"], "3s");
+        assert!(!json["vietnameseDetail"]
+            .as_str()
+            .unwrap()
+            .starts_with("Created At:"));
+        for kind in ["USER_INPUT", "PLANNER_RESPONSE", "SYSTEM_MESSAGE"] {
+            row["type"] = kind.into();
+            let step = parse_single_agent_step(&row, 112, Utc::now());
+            assert!(step.agy_result.is_none());
+            assert_eq!(step.content, raw);
+        }
+        let (running, body) =
+            split_agy_result("Created At: 2026-12-25T12:48:34Z\nWorking").unwrap();
+        assert_eq!(body, "Working");
+        assert!(running.completed_at.is_empty());
+        assert!(split_agy_result("Created At: test\nbody").is_none());
+    }
+
+    #[test]
     fn restores_truncated_content_from_full_file() {
         let dir = logs_dir();
         let transcript = dir.join("transcript.jsonl");
@@ -357,9 +495,76 @@ mod restore_truncated_tests {
             "content": "ĐẦ",
             "truncated_fields": ["content"]
         });
-        restore_truncated_fields(&mut map, 2, &transcript);
+        FullTranscript::new(&transcript).restore(&mut map);
         assert_eq!(map["content"], "ĐẦY ĐỦ");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn duplicate_step_index_does_not_copy_tool_output_into_pm_prompt() {
+        let dir = logs_dir();
+        let transcript = dir.join("transcript.jsonl");
+        let mut event = serde_json::json!({
+            "step_index":108, "source":"USER_EXPLICIT", "type":"USER_INPUT",
+            "created_at":"2026-12-25T12:48:10Z",
+            "content":"<USER_REQUEST>\n<muop-pm-context>PM</muop-pm-context>\n<muop-pm-event version=\"1\" fromSeq=\"53399\" toSeq=\"53399\">[{\"seq\":53399}]</muop-pm-event>\n</USER_REQUEST>"
+        });
+        let result = serde_json::json!({
+            "step_index":108, "source":"MODEL", "type":"GENERIC",
+            "created_at":"2026-12-25T12:48:11Z",
+            "content":"Created At: 2026-12-25T19:48:11+07:00\n{\"nextSeq\":53399}"
+        });
+        std::fs::write(
+            dir.join("transcript_full.jsonl"),
+            format!("{event}\n{result}\n"),
+        )
+        .unwrap();
+        event["truncated_fields"] = serde_json::json!(["content"]);
+        event["content"] = serde_json::json!("<USER_REQUEST>\n<muop-pm-context>...");
+        std::fs::write(&transcript, format!("{event}\n{result}\n")).unwrap();
+        let page = read_steps_page_from_file(&transcript, "pm", None, 10, 2, Utc::now()).unwrap();
+        assert_eq!(page.steps.len(), 2);
+        assert_eq!(page.steps[0].step_type, "PM_EVENT");
+        assert_eq!(page.steps[0].content, r#"[{"seq":53399}]"#);
+        assert_eq!(page.steps[1].step_type, "GENERIC");
+        assert_eq!(page.steps[1].content, r#"{"nextSeq":53399}"#);
+        assert!(page.steps[1].agy_result.is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn restore_requires_one_match_including_source_type_and_time() {
+        let dir = logs_dir();
+        let transcript = dir.join("transcript.jsonl");
+        let mut row = serde_json::json!({
+            "step_index":8, "source":"USER_EXPLICIT", "type":"USER_INPUT",
+            "created_at":"2026-12-25T12:48:10Z", "content":"Tin đầy đủ"
+        });
+        let mut full = format!("{row}\n");
+        for (field, value) in [
+            ("source", "MODEL"),
+            ("type", "GENERIC"),
+            ("created_at", "2026-12-25T12:48:11Z"),
+        ] {
+            let mut other = row.clone();
+            other[field] = value.into();
+            other["content"] = "Dòng khác".into();
+            full.push_str(&format!("{other}\n"));
+        }
+        let path = dir.join("transcript_full.jsonl");
+        std::fs::write(&path, &full).unwrap();
+        let mut short = row.clone();
+        short["truncated_fields"] = serde_json::json!(["content"]);
+        short["content"] = "Tin...".into();
+        FullTranscript::new(&transcript).restore(&mut short);
+        assert_eq!(short["content"], "Tin đầy đủ");
+
+        row["content"] = "Không rõ dòng nào".into();
+        std::fs::write(path, format!("{full}{row}\n")).unwrap();
+        short["content"] = "Tin...".into();
+        FullTranscript::new(&transcript).restore(&mut short);
+        assert_eq!(short["content"], "Tin...");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -370,7 +575,7 @@ mod restore_truncated_tests {
             "content": "cắt",
             "truncated_fields": ["content"]
         });
-        restore_truncated_fields(&mut map, 2, &dir.join("transcript.jsonl"));
+        FullTranscript::new(&dir.join("transcript.jsonl")).restore(&mut map);
         assert_eq!(map["content"], "cắt");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -384,7 +589,7 @@ mod restore_truncated_tests {
         )
         .unwrap();
         let mut map = serde_json::json!({ "step_index": 3, "content": "gốc" });
-        restore_truncated_fields(&mut map, 3, &dir.join("transcript.jsonl"));
+        FullTranscript::new(&dir.join("transcript.jsonl")).restore(&mut map);
         assert_eq!(map["content"], "gốc");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -419,7 +624,7 @@ mod restore_truncated_tests {
             }],
             "truncated_fields": ["tool_calls"]
         });
-        restore_truncated_fields(&mut map, 61, &transcript);
+        FullTranscript::new(&transcript).restore(&mut map);
         let step = parse_single_agent_step(&map, 61, Utc::now());
         let raw = step.tool_calls[0]
             .args
@@ -446,7 +651,7 @@ mod restore_truncated_tests {
             "tool_calls": [{"name": "write_file", "args": {"Content": "CUT\n<truncated 99 bytes>"}}],
             "truncated_fields": ["tool_calls"]
         });
-        restore_truncated_fields(&mut map, 10, &transcript);
+        FullTranscript::new(&transcript).restore(&mut map);
         assert_eq!(
             map["tool_calls"][0]["args"]["Content"],
             "CUT\n<truncated 99 bytes>"
@@ -460,6 +665,7 @@ mod restore_truncated_tests {
         let transcript = dir.join("transcript.jsonl");
         let full = serde_json::json!({
             "step_index": 72,
+            "type": "PLANNER_RESPONSE",
             "tool_calls": [{
                 "name": "update_steps",
                 "args": {
@@ -480,7 +686,7 @@ mod restore_truncated_tests {
             }],
             "truncated_fields": ["tool_calls"]
         });
-        restore_truncated_fields(&mut map, 72, &transcript);
+        FullTranscript::new(&transcript).restore(&mut map);
         let step = parse_single_agent_step(&map, 72, Utc::now());
         let raw = step.tool_calls[0]
             .args
@@ -543,7 +749,7 @@ pub(super) fn derive_status(
     (session_status, current_phase)
 }
 
-/// Gắn metadata với DB (tiêu đề, project, nhóm mount) và tính trạng thái theo thời điểm hiện tại.
+/// Gắn metadata với DB (tiêu đề, project) và tính trạng thái theo thời điểm hiện tại.
 /// `steps`, `files_touched`, `commands_run` rỗng khi chỉ cần metadata (session không active).
 pub(super) fn finish(
     id: &str,
@@ -586,11 +792,6 @@ pub(super) fn finish(
         }
     }
 
-    // Conversation chạy trong mount (project của máy khác): nhóm riêng, nhãn "Mount - <tên project>"
-    if crate::fsmount::is_mount_path(&project_path) && !project_name.starts_with("Mount - ") {
-        project_name = format!("Mount - {project_name}");
-    }
-
     let (status, phase) = derive_status(
         meta.last_step.as_ref(),
         updated_at,
@@ -622,7 +823,7 @@ pub(super) fn finish(
     }
 }
 
-/// Dấu hiệu thay đổi của transcript: mtime (nano giây) và độ dài file
+/// Dấu hiệu thay đổi của transcript gồm phiên bản chỉ mục, mtime (nano giây) và độ dài file.
 pub(super) fn transcript_fingerprint(path: &Path) -> Option<String> {
     let m = fs::metadata(path).ok()?;
     let nanos = m
@@ -631,7 +832,7 @@ pub(super) fn transcript_fingerprint(path: &Path) -> Option<String> {
         .duration_since(SystemTime::UNIX_EPOCH)
         .ok()?
         .as_nanos();
-    Some(format!("{nanos}:{}", m.len()))
+    Some(format!("v{AGY_INDEX_VERSION}:{nanos}:{}", m.len()))
 }
 
 /// Parse đầy đủ một transcript cho session đang xem chi tiết hoặc đang chạy: metadata + tối đa

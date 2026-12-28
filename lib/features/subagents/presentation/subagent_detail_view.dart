@@ -921,9 +921,9 @@ class _SubagentDetailViewState extends State<SubagentDetailView> {
                 key: const ValueKey('tab-actions'),
                 detail: _detail,
                 scrollController: widget.scrollController,
-                onTapStep: (step) => showAgentStepDetailSheet(
+                onTapAction: (action) => showAgentStepDetailSheet(
                   context,
-                  step,
+                  action,
                   onInspectFileChange: _inspectFile,
                 ),
               ),

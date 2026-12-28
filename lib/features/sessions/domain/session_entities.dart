@@ -89,6 +89,7 @@ class ToolCallInfo {
     this.targetPath,
     required this.repoTag,
     this.resultBrief = '',
+    this.toolUseId = '',
     this.imageUrls = const [],
   });
 
@@ -98,6 +99,7 @@ class ToolCallInfo {
   final String? targetPath;
   final String repoTag;
   final String resultBrief;
+  final String toolUseId;
 
   /// Ảnh trong kết quả tool (server đọc từ transcript, còn xem được khi tệp gốc đã xóa).
   final List<String> imageUrls;
@@ -108,6 +110,7 @@ class ToolCallInfo {
     'summaryLabel': summaryLabel,
     'targetPath': targetPath,
     'repoTag': repoTag,
+    if (toolUseId.isNotEmpty) 'toolUseId': toolUseId,
     if (resultBrief.isNotEmpty) 'resultBrief': resultBrief,
     if (imageUrls.isNotEmpty) 'imageUrls': imageUrls,
   };
@@ -124,11 +127,37 @@ class ToolCallInfo {
       summaryLabel: '${json['summaryLabel'] ?? ''}',
       targetPath: json['targetPath'] as String?,
       repoTag: '${json['repoTag'] ?? 'system'}',
+      toolUseId: '${json['toolUseId'] ?? ''}',
       resultBrief: '${json['resultBrief'] ?? ''}',
       imageUrls:
           (json['imageUrls'] as List?)?.map((e) => '$e').toList() ?? const [],
     );
   }
+}
+
+/// Phần thời gian của một bước GENERIC agy. Bắt đầu tại AgentStep.createdAt.
+class AgyToolResult {
+  const AgyToolResult({
+    this.toolUseId = '',
+    this.completedAt,
+    this.duration = '',
+  });
+
+  final String toolUseId;
+  final DateTime? completedAt;
+  final String duration;
+
+  factory AgyToolResult.fromJson(Map<String, dynamic> json) => AgyToolResult(
+    toolUseId: '${json['toolUseId'] ?? ''}',
+    completedAt: DateTime.tryParse('${json['completedAt'] ?? ''}'),
+    duration: '${json['duration'] ?? ''}',
+  );
+
+  Map<String, dynamic> toJson() => {
+    if (toolUseId.isNotEmpty) 'toolUseId': toolUseId,
+    if (completedAt != null) 'completedAt': completedAt!.toIso8601String(),
+    if (duration.isNotEmpty) 'duration': duration,
+  };
 }
 
 class AgentStep {
@@ -154,6 +183,7 @@ class AgentStep {
     this.imageCount = 0,
     this.imageUrls = const [],
     this.fileNames = const [],
+    this.agyResult,
     this.pmMode = false,
     this.stepId = '',
     this.clientMessageId = '',
@@ -167,6 +197,7 @@ class AgentStep {
   final String content;
   final String thinking;
   final List<ToolCallInfo> toolCalls;
+  final AgyToolResult? agyResult;
   final int inputTokens;
   final int outputTokens;
   final int cacheReadTokens;
@@ -179,7 +210,7 @@ class AgentStep {
   final String model;
   final String modelEffort;
 
-  /// Provider đã trả lời (`claude-cli`, `agy`, `codex`, `codex-cli`, `peer:...`), rỗng nếu không rõ
+  /// Provider đã trả lời (`claude-cli`, `agy`, `codex`, `codex-cli`), rỗng nếu không rõ
   final String provider;
 
   /// Số ảnh đính kèm trong tin người dùng hoặc kết quả công cụ
@@ -209,6 +240,7 @@ class AgentStep {
     String? content,
     String? thinking,
     List<ToolCallInfo>? toolCalls,
+    AgyToolResult? agyResult,
     int? inputTokens,
     int? outputTokens,
     int? cacheReadTokens,
@@ -235,6 +267,7 @@ class AgentStep {
       content: content ?? this.content,
       thinking: thinking ?? this.thinking,
       toolCalls: toolCalls ?? this.toolCalls,
+      agyResult: agyResult ?? this.agyResult,
       inputTokens: inputTokens ?? this.inputTokens,
       outputTokens: outputTokens ?? this.outputTokens,
       cacheReadTokens: cacheReadTokens ?? this.cacheReadTokens,
@@ -262,6 +295,7 @@ class AgentStep {
     'createdAt': createdAt.toIso8601String(),
     'content': content,
     'thinking': thinking,
+    if (agyResult != null) 'agyResult': agyResult!.toJson(),
     'toolCalls': toolCalls.map((e) => e.toJson()).toList(),
     'inputTokens': inputTokens,
     'outputTokens': outputTokens,
@@ -303,6 +337,11 @@ class AgentStep {
       content: '${json['content'] ?? ''}',
       thinking: '${json['thinking'] ?? ''}',
       toolCalls: tools,
+      agyResult: json['agyResult'] is Map
+          ? AgyToolResult.fromJson(
+              Map<String, dynamic>.from(json['agyResult'] as Map),
+            )
+          : null,
       inputTokens: (json['inputTokens'] as num?)?.toInt() ?? 0,
       outputTokens: (json['outputTokens'] as num?)?.toInt() ?? 0,
       cacheReadTokens: (json['cacheReadTokens'] as num?)?.toInt() ?? 0,
@@ -703,8 +742,8 @@ class CommandExecutionRecord {
   }
 }
 
-/// Tóm tắt một conversation thành viên trong cuộc hội thoại ghép (bàn giao giữa các provider hoặc
-/// tiếp nối máy phụ), dùng để vẽ các nút gốc song song trên sơ đồ Agent map cùng cây sub-agent của nó.
+/// Tóm tắt một conversation thành viên trong cuộc hội thoại ghép (bàn giao giữa các provider),
+/// dùng để vẽ các nút gốc song song trên sơ đồ Agent map cùng cây sub-agent của nó.
 class MergedMemberSummary {
   const MergedMemberSummary({
     required this.id,
@@ -864,7 +903,7 @@ class ConversationSession {
   /// Conversation được ghim trong project. Trạng thái nằm trên máy chủ, mọi client thấy cùng một giá trị.
   final bool pinned;
 
-  /// Các conversation thành viên khi đây là conversation ghép (thread bàn giao / bridge continuation).
+  /// Các conversation thành viên khi đây là conversation ghép (chuỗi conversation `thread`).
   /// Có từ 2 phần tử trở lên thì Agent map vẽ song song mỗi thành viên một nút gốc.
   final List<MergedMemberSummary> mergedMembers;
 

@@ -60,7 +60,4 @@ abstract class ScreenRepository {
 
   /// Địa chỉ trang xem cho app: giữ cổng server báo, nhưng lấy host từ địa chỉ server đang kết nối.
   String viewerUrl(String serverViewerUrl);
-
-  /// Giải phóng tài nguyên nếu repository này sở hữu kết nối riêng (ví dụ kết nối trực tiếp tới máy bridge).
-  void dispose() {}
 }

@@ -310,21 +310,18 @@ class ChatImageThumbs extends StatelessWidget {
     super.key,
     required this.urls,
     required this.baseUrl,
-    this.isPeer = false,
     this.alignEnd = true,
   }) : images = const [];
 
   const ChatImageThumbs.outgoing({super.key, required this.images})
     : urls = const [],
       baseUrl = '',
-      isPeer = false,
       alignEnd = true;
 
   final List<String> urls;
   final List<ChatImageAttachment> images;
   final String baseUrl;
   final bool alignEnd;
-  final bool isPeer;
 
   static const double _size = 120;
 
@@ -424,14 +421,8 @@ class ChatImageThumbs extends StatelessWidget {
         errorBuilder: (ctx, e, _) => error(ctx, e),
       );
     }
-    final url = isPeer
-        ? urls[i].replaceFirst(
-            '/api/chat/attachment?',
-            '/api/bridge/attachment?',
-          )
-        : urls[i];
     return AuthenticatedNetworkImage(
-      url: '$baseUrl$url',
+      url: '$baseUrl${urls[i]}',
       width: size,
       height: size,
       fit: fit,

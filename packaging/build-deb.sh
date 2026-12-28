@@ -123,7 +123,7 @@ python3 -I -c "from PIL import Image; Image.open('$ROOT/assets/logo.png').conver
 SERVER_DEPENDS="$(shlib_depends "$OUT/shlibs-server" "" "$SERVER_STAGE/usr/bin/muop-agent-server")"
 # Công cụ mà server dùng trực tiếp (wizard cũng kiểm tra các gói này)
 write_control "$SERVER_STAGE" "$SERVER_PKG" \
-    "$SERVER_DEPENDS, fuse3, git, curl, openssh-client" \
+    "$SERVER_DEPENDS, git, curl, openssh-client" \
     "Mướp Agent server (dịch vụ nền, cổng 8787)
  muop-agent-server chạy nền qua systemd --user, phục vụ REST và Socket.IO (cổng 8787),
  và bản web Flutter (/usr/share/muop-agent/web, cổng 8788). Không bắt buộc cài ứng dụng

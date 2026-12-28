@@ -307,7 +307,11 @@ fn linked_task(id: &str, row: &DelegatedTaskRow) -> PmPlanTaskDto {
 }
 
 fn input(id: &str) -> PmPlanSubmitTask {
-    serde_json::from_value(json!({"id": id, "title": id, "prompt": "Run the replacement"})).unwrap()
+    let model = settings().unwrap().models[0].model.clone();
+    serde_json::from_value(
+        json!({"id": id, "title": id, "model": model, "prompt": "Run the replacement"}),
+    )
+    .unwrap()
 }
 
 async fn eventually(mut condition: impl FnMut() -> bool) {
@@ -1215,4 +1219,111 @@ async fn peek_never_acks_or_registers_waiter_or_idle_poll() {
     assert_eq!(body["idlePolls"], 1);
     assert_eq!(store::pm_event_cursor(&f.root), event.seq);
     assert!(events::waiter_seen_within(&f.root, Duration::from_secs(60)));
+}
+
+#[tokio::test]
+async fn running_plan_can_change_the_model_of_a_waiting_task_only() {
+    let f = Fixture::new();
+    f.save(&f.plan(
+        "executing",
+        vec![
+            task("T1", "completed", &[]),
+            task("T2", "planned", &["T1"]),
+            task("T3", "running", &[]),
+        ],
+    ));
+    let other = settings().unwrap().models[1].model.clone();
+    let plan = plan::override_task_model(&f.state, &f.plan_id(), "T2", &other).unwrap();
+    assert_eq!(plan.tasks[1].assigned_model, other);
+    assert_eq!(plan.tasks[1].requested_model, other);
+    assert_eq!(f.read_plan().tasks[1].assigned_model, other);
+    // Task đã chạy / đã xong: từ chối, không đổi gì.
+    for id in ["T1", "T3"] {
+        let err = plan::override_task_model(&f.state, &f.plan_id(), id, &other).unwrap_err();
+        assert_eq!(err.0, 409, "{id}: {err:?}");
+    }
+    assert_ne!(f.read_plan().tasks[0].assigned_model, other);
+    // Model rỗng: 400.
+    assert_eq!(
+        plan::override_task_model(&f.state, &f.plan_id(), "T2", " ")
+            .unwrap_err()
+            .0,
+        400
+    );
+    // Kế hoạch đã đóng: 409.
+    f.save(&f.plan("completed", vec![task("T2", "planned", &[])]));
+    assert_eq!(
+        plan::override_task_model(&f.state, &f.plan_id(), "T2", &other)
+            .unwrap_err()
+            .0,
+        409
+    );
+}
+
+fn task_edit(value: serde_json::Value) -> crate::models::PmPlanTaskEdit {
+    serde_json::from_value(value).unwrap()
+}
+
+#[tokio::test]
+async fn edit_task_changes_any_field_of_a_waiting_task_atomically() {
+    let f = Fixture::new();
+    f.save(&f.plan(
+        "executing",
+        vec![
+            task("T1", "running", &[]),
+            task("T2", "planned", &["T1"]),
+            task("T3", "planned", &["T2"]),
+        ],
+    ));
+    let other = settings().unwrap().models[1].model.clone();
+    let plan = plan::edit_task(
+        &f.state,
+        &f.plan_id(),
+        task_edit(json!({
+            "id": "T3", "model": other, "title": "Tên mới", "prompt": "Prompt mới",
+            "scopeFiles": ["a.rs"], "dependsOn": ["T1"], "acceptanceCriteria": ["ok"],
+            "estimatedComplexity": "large", "role": "reviewer"
+        })),
+    )
+    .await
+    .unwrap();
+    let t3 = &plan.tasks[2];
+    assert_eq!(t3.assigned_model, other);
+    assert_eq!(t3.requested_model, other);
+    assert_eq!(t3.title, "Tên mới");
+    assert_eq!(t3.prompt, "Prompt mới");
+    assert_eq!(t3.scope_files, ["a.rs"]);
+    assert_eq!(t3.depends_on, ["T1"]);
+    assert_eq!(t3.acceptance_criteria, ["ok"]);
+    assert_eq!(t3.estimated_complexity, "large");
+    assert_eq!(t3.role, "reviewer");
+    assert_eq!(t3.wave, plan.tasks[1].wave);
+    assert_eq!(f.read_plan().tasks[2].title, "Tên mới");
+
+    let before = serde_json::to_value(f.read_plan()).unwrap();
+    for (edit, code) in [
+        (json!({"id": "T1", "title": "x"}), 409),
+        (json!({"id": "T2", "model": " "}), 400),
+        (json!({"id": "T2", "dependsOn": ["T2"]}), 400),
+        (json!({"id": "T2", "dependsOn": ["nope"]}), 400),
+        (json!({"id": "T2", "title": " "}), 400),
+        (json!({"id": "T2"}), 400),
+        (json!({"id": "T9", "title": "x"}), 404),
+    ] {
+        let err = plan::edit_task(&f.state, &f.plan_id(), task_edit(edit.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, code, "{edit}: {err:?}");
+    }
+    assert_eq!(serde_json::to_value(f.read_plan()).unwrap(), before);
+
+    f.save(&f.plan("completed", vec![task("T2", "planned", &[])]));
+    let err = plan::edit_task(
+        &f.state,
+        &f.plan_id(),
+        task_edit(json!({"id": "T2", "title": "x"})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.0, 409);
 }

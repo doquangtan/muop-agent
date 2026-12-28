@@ -362,6 +362,11 @@ impl ToolBackend for RestBackend {
                 .post(format!("{}/api/delegation/plan/edit", self.base))
                 .json(args)
                 .send(),
+            "pm_edit_task" => self
+                .http
+                .post(format!("{}/api/delegation/plan/edit-task", self.base))
+                .json(args)
+                .send(),
             name if desktop::is_desktop_tool(name) => return self.call_desktop(name, args),
             other => return Err(format!("Không có tool {other}")),
         }
@@ -646,6 +651,36 @@ fn mcp_instructions() -> String {
 }
 
 /// Định nghĩa tool gửi cho client qua `tools/list`
+/// Định nghĩa tool `pm_edit_task` (sửa một task chưa khởi chạy, gọi `POST /api/delegation/plan/edit-task`).
+fn pm_edit_task_tool() -> Value {
+    json!({
+        "name": "pm_edit_task",
+        "description": "Sửa MỘT task CHƯA khởi chạy (status planned) của kế hoạch, kể cả khi kế hoạch đang chạy (executing): đổi model, title, role, prompt, scopeFiles, dependsOn, acceptanceCriteria, estimatedComplexity; trường không gửi thì giữ nguyên. Dùng sau mỗi task_completed: gọi delegate_quota, rà lại các task còn chờ rồi sửa nếu CLI sắp hết quota, bị chặn bởi mức tối thiểu, đang dồn tải, hoặc kết quả task trước làm prompt/phạm vi cần đổi. Task đã chạy/xong/lỗi bị từ chối (409): task lỗi dùng pm_add_task với replaces. model không được rỗng; model cùng CLI với điều phối viên mà quota 5h còn lại dưới mức tối thiểu bị 409; dependsOn sai hoặc tạo vòng lặp thì không ghi gì. Kế hoạch đang chờ duyệt dùng pm_edit_plan.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "planId": { "type": "string" },
+                "task": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "ID task cần sửa (đã có trong kế hoạch)." },
+                        "title": { "type": "string" },
+                        "role": { "type": "string" },
+                        "model": { "type": "string", "minLength": 1, "description": "Model ID đầy đủ do điều phối viên chọn; không được để trống." },
+                        "scopeFiles": { "type": "array", "items": { "type": "string" } },
+                        "dependsOn": { "type": "array", "items": { "type": "string" } },
+                        "prompt": { "type": "string" },
+                        "acceptanceCriteria": { "type": "array", "items": { "type": "string" } },
+                        "estimatedComplexity": { "type": "string", "enum": ["small", "medium", "large"] }
+                    },
+                    "required": ["id"]
+                }
+            },
+            "required": ["planId", "task"]
+        }
+    })
+}
+
 /// Định nghĩa tool `pm_edit_plan` (sửa kế hoạch đang chờ duyệt, gọi `POST /api/delegation/plan/edit`).
 fn pm_edit_plan_tool() -> Value {
     json!({
@@ -668,7 +703,7 @@ fn pm_edit_plan_tool() -> Value {
                             "id": { "type": "string" },
                             "title": { "type": "string" },
                             "role": { "type": "string" },
-                            "model": { "type": "string", "description": "Chuỗi rỗng để server tự chọn lại model." },
+                            "model": { "type": "string", "minLength": 1, "description": "Model ID đầy đủ do điều phối viên chọn; không được để trống." },
                             "scopeFiles": { "type": "array", "items": { "type": "string" } },
                             "dependsOn": { "type": "array", "items": { "type": "string" } },
                             "prompt": { "type": "string" },
@@ -946,11 +981,11 @@ pub fn tool_definitions() -> Value {
                     "title": { "type": "string", "description": "Tiêu đề ngắn gọn hiển thị trên Agent map." },
                     "prompt": { "type": "string", "description": "Yêu cầu chi tiết, phạm vi file và tiêu chí hoàn thành." },
                     "role": { "type": "string", "description": "Vai trò ngắn gọn: backend, frontend, review, test, worker..." },
-                    "model": { "type": "string", "description": "Tùy chọn: chỉ định model (để trống để tự chọn theo bảng priority)." },
+                    "model": { "type": "string", "description": "Model ID đầy đủ do điều phối viên tự chọn (theo bảng priority và delegate_quota)." },
                     "preferredRoleHint": { "type": "string", "description": "Tùy chọn: lọc ưu tiên model khớp roleHint." },
                     "parentStepIndex": { "type": "integer", "description": "Tùy chọn: chỉ số bước gọi trong transcript cha." }
                 },
-                "required": ["parentConversationId", "prompt"]
+                "required": ["parentConversationId", "prompt", "model"]
             }
         },
         {
@@ -1021,14 +1056,14 @@ pub fn tool_definitions() -> Value {
                                 "title": { "type": "string" },
                                 "role": { "type": "string" },
                                 "preferredRoleHint": { "type": "string" },
-                                "model": { "type": "string", "description": "Để trống để tự chọn theo Priority." },
+                                "model": { "type": "string", "minLength": 1, "description": "BẮT BUỘC: Model ID đầy đủ do điều phối viên tự chọn theo bảng Priority và delegate_quota; không được để trống." },
                                 "scopeFiles": { "type": "array", "items": { "type": "string" } },
                                 "dependsOn": { "type": "array", "items": { "type": "string" } },
                                 "prompt": { "type": "string" },
                                 "acceptanceCriteria": { "type": "array", "items": { "type": "string" } },
                                 "estimatedComplexity": { "type": "string", "enum": ["small", "medium", "large"] }
                             },
-                            "required": ["id", "title", "role", "scopeFiles", "prompt", "acceptanceCriteria"]
+                            "required": ["id", "title", "role", "model", "scopeFiles", "prompt", "acceptanceCriteria"]
                         }
                     }
                 },
@@ -1106,6 +1141,7 @@ pub fn tool_definitions() -> Value {
     };
     // Tách khỏi macro json! lớn để tránh vượt giới hạn đệ quy của compiler.
     delegation_tools.push(pm_edit_plan_tool());
+    delegation_tools.push(pm_edit_task_tool());
     tools.append(&mut delegation_tools);
     Value::Array(tools)
 }
@@ -1612,6 +1648,7 @@ mod tests {
                 "pm_skip_task",
                 "pm_report_verification",
                 "pm_edit_plan",
+                "pm_edit_task",
             ]
         );
     }
@@ -1662,7 +1699,7 @@ mod tests {
         assert_eq!(calls[0].1["projectPath"], "/x/y");
     }
 
-    fn pm_tool_calls() -> [(&'static str, &'static str, Value); 6] {
+    fn pm_tool_calls() -> [(&'static str, &'static str, Value); 7] {
         [
             (
                 "pm_next_event",
@@ -1700,6 +1737,13 @@ mod tests {
                     "parentConversationId": "parent", "planId": "plan", "goal": "Mục tiêu mới",
                     "tasks": [{"id": "T1", "prompt": "Sửa theo ghi chú"}],
                     "replies": [{"planTaskId": "T1", "reply": "Đã rút gọn phạm vi"}]
+                }),
+            ),
+            (
+                "pm_edit_task",
+                "/api/delegation/plan/edit-task",
+                json!({
+                    "planId": "plan", "task": {"id": "T2", "model": "codex:gpt-6.2-sol-high", "prompt": "Sửa theo kết quả T1"}
                 }),
             ),
             (
@@ -1853,6 +1897,7 @@ mod tests {
                 "mcp__muop-agent__pm_skip_task",
                 "mcp__muop-agent__pm_report_verification",
                 "mcp__muop-agent__pm_edit_plan",
+                "mcp__muop-agent__pm_edit_task",
             ]
         );
         assert!(items.iter().all(|i| i["kind"] == "mcp"));

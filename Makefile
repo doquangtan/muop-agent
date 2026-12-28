@@ -67,15 +67,6 @@ test-desktop:
 ## Build server cho macOS NGAY TRÊN máy Mac (rsync source qua SSH, cần Rust trên Mac).
 ## Không ảnh hưởng luồng Linux. Đặt MAC_HOST=user@ip (và MAC_SSH_KEY nếu dùng key riêng).
 MAC_BUILD_DIR ?= muop-install
-# Feature Cargo bật khi build trên Mac: mac-fuse để mount project máy khác bằng FUSE-T (mặc định bật).
-# Binary link YẾU tới libfuse-t (xem RUSTFLAGS bên dưới) nên server vẫn khởi động khi chưa cài FUSE-T;
-# FUSE-T là bắt buộc và được cài qua wizard (mục Gói Homebrew). Mount dùng API libfuse (server/src/fsmount/fuse_mac.rs).
-MAC_FEATURES ?= mac-fuse
-# Thư mục chứa fuse.pc (alias Name: fuse → -lfuse-t). Build tạo file này trên Mac nếu thiếu.
-MAC_PKG_CONFIG_PATH ?= $$HOME/$(MAC_BUILD_DIR)/pkgconfig
-# Thư mục lib của FUSE-T; pkg-config crate bỏ qua -Wl,-rpath nên phải đưa vào rpath của binary (không thì dyld không tìm thấy libfuse-t)
-MAC_FUSE_LIBDIR ?= /usr/local/lib
-comma := ,
 MAC_SSH = ssh -o BatchMode=yes -o ConnectTimeout=8 $(if $(MAC_SSH_KEY),-i $(MAC_SSH_KEY) -o IdentitiesOnly=yes)
 build-server-mac:
 	@test -n "$(MAC_HOST)" || (echo "Thiếu MAC_HOST, ví dụ: make build-server-mac MAC_HOST=user@192.168.1.10" && exit 1)
@@ -83,12 +74,11 @@ build-server-mac:
 	# server/src/update nhúng packaging/update/apply-*.sh bằng include_str! (../../../packaging/update): phải có cả thư mục này trên Mac
 	$(MAC_SSH) $(MAC_HOST) 'mkdir -p $(MAC_BUILD_DIR)/packaging/update'
 	rsync -az -e "$(MAC_SSH)" packaging/update/ $(MAC_HOST):$(MAC_BUILD_DIR)/packaging/update/
-	$(MAC_SSH) $(MAC_HOST) 'export PATH="/opt/homebrew/bin:$$PATH"; $(if $(findstring mac-fuse,$(MAC_FEATURES)),mkdir -p $(MAC_PKG_CONFIG_PATH) && printf "Name: fuse\nDescription: alias của FUSE-T\nVersion: 2.9.9\nLibs: -L$(MAC_FUSE_LIBDIR) -lfuse-t\nCflags: -D_FILE_OFFSET_BITS=64\n" > $(MAC_PKG_CONFIG_PATH)/fuse.pc && ,)cd $(MAC_BUILD_DIR)/server && . "$$HOME/.cargo/env" && MUOP_APP_VERSION=$(MUOP_APP_VERSION) MUOP_UPDATE_URL=$(MUOP_UPDATE_URL) $(if $(MAC_PKG_CONFIG_PATH),PKG_CONFIG_PATH=$(MAC_PKG_CONFIG_PATH) ,)$(if $(findstring mac-fuse,$(MAC_FEATURES)),RUSTFLAGS="-C link-arg=-L$(MAC_FUSE_LIBDIR) -C link-arg=-Wl$(comma)-rpath$(comma)$(MAC_FUSE_LIBDIR) -C link-arg=-Wl$(comma)-weak-lfuse-t" ,)cargo build --release $(if $(MAC_FEATURES),--features $(MAC_FEATURES),)'
+	$(MAC_SSH) $(MAC_HOST) 'export PATH="/opt/homebrew/bin:$$PATH"; cd $(MAC_BUILD_DIR)/server && . "$$HOME/.cargo/env" && MUOP_APP_VERSION=$(MUOP_APP_VERSION) MUOP_UPDATE_URL=$(MUOP_UPDATE_URL) cargo build --release'
 	@echo "✅ Binary macOS: $(MAC_HOST):$(MAC_BUILD_DIR)/server/target/release/muop-agent-server"
 
 # Gói cài đặt macOS (.pkg): app Flutter + máy chủ + tray menu bar, ký ad-hoc. Build trên Mac, kết quả kéo về thư mục gốc.
-# Ví dụ: make build-macos-app MAC_HOST=user@ip MAC_SSH_KEY=... MAC_FEATURES=mac-fuse 'MAC_PKG_CONFIG_PATH=/Users/<user>/muop-install/pkgconfig'
-# Lưu ý: MAC_PKG_CONFIG_PATH phải là đường dẫn tuyệt đối (make không mở rộng $HOME đúng trong biến này).
+# Ví dụ: make build-macos-app MAC_HOST=user@ip MAC_SSH_KEY=...
 MAC_APP_DIR ?= /Volumes/Untitled/muop-agent
 # Chứng chỉ ký cố định (p12 + mật khẩu) giữ ở máy Linux, ngoài repo. Gửi sang Mac mỗi lần build để ký đúng chữ ký.
 SIGN_CONFIG ?= ../config/signing

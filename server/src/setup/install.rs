@@ -7,7 +7,7 @@
 
 use crate::infra::tools;
 use serde::Serialize;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -30,17 +30,10 @@ struct ToolSpec {
     bin: &'static str,
     install_script: Option<&'static str>,
     hint: &'static str,
-    /// Điều kiện bổ sung ngoài việc có `bin` (ví dụ `/dev/fuse` của FUSE). None: không có.
-    extra_check: Option<fn() -> bool>,
 }
 
-/// FUSE cần cả `/dev/fuse` (kernel) và `fusermount3` (gói fuse3) thì mount được thư mục project của máy khác
-fn dev_fuse_present() -> bool {
-    Path::new("/dev/fuse").exists()
-}
-
-/// Công cụ chỉ có ý nghĩa trên Linux (systemd, FUSE, bản Linux Desktop). Trên macOS không hiện trong Khởi tạo.
-const LINUX_ONLY_TOOL_IDS: [&str; 3] = ["fuse", "systemd-run", "muop-agent"];
+/// Công cụ chỉ có ý nghĩa trên Linux (systemd, bản Linux Desktop). Trên macOS không hiện trong Khởi tạo.
+const LINUX_ONLY_TOOL_IDS: [&str; 2] = ["systemd-run", "muop-agent"];
 
 /// Công cụ chỉ có ý nghĩa trên macOS (Homebrew, ffmpeg cho quay màn hình). Linux không hiện.
 const MAC_ONLY_TOOL_IDS: [&str; 2] = ["brew", "ffmpeg"];
@@ -65,7 +58,7 @@ fn hint_for(t: &ToolSpec) -> &'static str {
             "Cài Xcode Command Line Tools: xcode-select --install"
         }
         "docker" => "Cài Docker Desktop (cung cấp lệnh docker), để quản lý container qua SSH",
-        "brew" => "Cài Homebrew theo hướng dẫn tại https://brew.sh (cần để cài ffmpeg và FUSE-T)",
+        "brew" => "Cài Homebrew theo hướng dẫn tại https://brew.sh (cần để cài ffmpeg)",
         _ => t.hint,
     }
 }
@@ -78,7 +71,6 @@ const TOOLS: &[ToolSpec] = &[
         bin: "git",
         install_script: None,
         hint: "sudo apt install git",
-        extra_check: None,
     },
     ToolSpec {
         id: "ssh",
@@ -87,7 +79,6 @@ const TOOLS: &[ToolSpec] = &[
         bin: "ssh",
         install_script: None,
         hint: "sudo apt install openssh-client",
-        extra_check: None,
     },
     ToolSpec {
         id: "curl",
@@ -96,7 +87,6 @@ const TOOLS: &[ToolSpec] = &[
         bin: "curl",
         install_script: None,
         hint: "sudo apt install curl",
-        extra_check: None,
     },
     ToolSpec {
         id: "agy",
@@ -105,7 +95,6 @@ const TOOLS: &[ToolSpec] = &[
         bin: "agy",
         install_script: Some("curl -fsSL https://antigravity.google/cli/install.sh | bash"),
         hint: "",
-        extra_check: None,
     },
     ToolSpec {
         id: "claude",
@@ -114,7 +103,6 @@ const TOOLS: &[ToolSpec] = &[
         bin: "claude",
         install_script: Some("curl -fsSL https://claude.ai/install.sh | bash"),
         hint: "",
-        extra_check: None,
     },
     // Codex CLI: chưa xác minh được script cài chính thức nên chỉ hiển thị gợi ý, không tự cài
     ToolSpec {
@@ -124,7 +112,6 @@ const TOOLS: &[ToolSpec] = &[
         bin: "codex",
         install_script: None,
         hint: "npm i -g @openai/codex",
-        extra_check: None,
     },
     ToolSpec {
         id: "docker",
@@ -133,16 +120,14 @@ const TOOLS: &[ToolSpec] = &[
         bin: "docker",
         install_script: None,
         hint: "sudo apt install docker.io, để quản lý container qua SSH",
-        extra_check: None,
     },
     ToolSpec {
         id: "brew",
-        label: "Homebrew (macOS, cài ffmpeg và FUSE-T)",
+        label: "Homebrew (macOS, cài ffmpeg)",
         group: "optional",
         bin: "brew",
         install_script: None,
         hint: "Cài Homebrew theo https://brew.sh",
-        extra_check: None,
     },
     ToolSpec {
         id: "ffmpeg",
@@ -151,7 +136,6 @@ const TOOLS: &[ToolSpec] = &[
         bin: "ffmpeg",
         install_script: None,
         hint: "brew install ffmpeg",
-        extra_check: None,
     },
     ToolSpec {
         id: "gopls",
@@ -160,7 +144,6 @@ const TOOLS: &[ToolSpec] = &[
         bin: "gopls",
         install_script: None,
         hint: "go install golang.org/x/tools/gopls@latest",
-        extra_check: None,
     },
     ToolSpec {
         id: "rust-analyzer",
@@ -169,7 +152,6 @@ const TOOLS: &[ToolSpec] = &[
         bin: "rust-analyzer",
         install_script: None,
         hint: "rustup component add rust-analyzer",
-        extra_check: None,
     },
     ToolSpec {
         id: "dart",
@@ -178,7 +160,6 @@ const TOOLS: &[ToolSpec] = &[
         bin: "dart",
         install_script: None,
         hint: "Cài Flutter SDK rồi thêm flutter/bin vào PATH",
-        extra_check: None,
     },
     ToolSpec {
         id: "python3",
@@ -187,7 +168,6 @@ const TOOLS: &[ToolSpec] = &[
         bin: "python3",
         install_script: None,
         hint: "sudo apt install python3, để đồng bộ session Antigravity IDE",
-        extra_check: None,
     },
     ToolSpec {
         id: "systemd-run",
@@ -196,7 +176,6 @@ const TOOLS: &[ToolSpec] = &[
         bin: "systemd-run",
         install_script: None,
         hint: "Có sẵn trên Ubuntu (systemd). Không có thì agent chạy trực tiếp, không tách khỏi server",
-        extra_check: None,
     },
     ToolSpec {
         id: "muop-agent",
@@ -205,21 +184,11 @@ const TOOLS: &[ToolSpec] = &[
         bin: "muop-agent",
         install_script: None,
         hint: "Cài file .deb (lệnh muop-agent), hoặc chọn tới tệp muop_agent của bản build dev",
-        extra_check: None,
-    },
-    ToolSpec {
-        id: "fuse",
-        label: "FUSE (fuse3, /dev/fuse)",
-        group: "base",
-        bin: "fusermount3",
-        install_script: None,
-        hint: "sudo apt install fuse3 (và /dev/fuse: sudo modprobe fuse), để mount project của máy khác",
-        extra_check: Some(dev_fuse_present),
     },
 ];
 
 /// Gói apt mà server quản lý. Thêm gói mới: thêm một dòng vào `APT_PACKAGES`.
-/// Gói được coi là có khi `bin` tìm thấy trên PATH và `extra_check` (nếu có) trả true.
+/// Gói được coi là có khi `bin` tìm thấy trên PATH.
 /// Server không tự chạy apt (cần root): chỉ tạo lệnh `sudo apt-get install -y ...` để người dùng chạy.
 pub struct AptPackage {
     pub package: &'static str,
@@ -229,7 +198,6 @@ pub struct AptPackage {
     /// Bắt buộc: chưa cài thì wizard không cho đi tiếp
     pub required: bool,
     pub bin: &'static str,
-    pub extra_check: Option<fn() -> bool>,
 }
 
 pub const APT_PACKAGES: &[AptPackage] = &[
@@ -239,7 +207,6 @@ pub const APT_PACKAGES: &[AptPackage] = &[
         note: "quản lý mã nguồn và xem thay đổi",
         required: true,
         bin: "git",
-        extra_check: None,
     },
     AptPackage {
         package: "openssh-client",
@@ -247,7 +214,6 @@ pub const APT_PACKAGES: &[AptPackage] = &[
         note: "SSH tới các máy đã lưu",
         required: true,
         bin: "ssh",
-        extra_check: None,
     },
     AptPackage {
         package: "curl",
@@ -255,15 +221,6 @@ pub const APT_PACKAGES: &[AptPackage] = &[
         note: "tải installer của CLI",
         required: true,
         bin: "curl",
-        extra_check: None,
-    },
-    AptPackage {
-        package: "fuse3",
-        label: "FUSE (fusermount3, /dev/fuse)",
-        note: "mount project của máy khác để agent làm việc trên đó",
-        required: true,
-        bin: "fusermount3",
-        extra_check: Some(dev_fuse_present),
     },
 ];
 
@@ -290,7 +247,7 @@ pub fn probe_apt() -> Vec<AptPackageStatus> {
             label: p.label,
             note: p.note,
             required: p.required,
-            installed: find_bin(p.bin).is_some() && p.extra_check.is_none_or(|check| check()),
+            installed: find_bin(p.bin).is_some(),
         })
         .collect()
 }
@@ -306,70 +263,6 @@ pub fn apt_install_command(packages: &[AptPackageStatus]) -> String {
         String::new()
     } else {
         format!("sudo apt-get install -y {}", missing.join(" "))
-    }
-}
-
-/// Gói Homebrew (cask) server quản lý trên macOS, hiển thị như danh sách apt bên Linux.
-/// Thêm gói mới: thêm một dòng vào `BREW_PACKAGES`. Server không tự cài (cask cần quyền admin):
-/// chỉ tạo lệnh `brew install --cask ...` để người dùng chạy trong terminal của máy.
-pub struct BrewPackage {
-    pub cask: &'static str,
-    pub label: &'static str,
-    /// Lý do cần gói, hiển thị cho người dùng
-    pub note: &'static str,
-    /// Bắt buộc: chưa cài thì wizard không cho đi tiếp
-    pub required: bool,
-    /// Dò đã cài (file cài của gói tồn tại)
-    pub installed: fn() -> bool,
-}
-
-pub const BREW_PACKAGES: &[BrewPackage] = &[BrewPackage {
-    cask: "fuse-t",
-    label: "FUSE-T",
-    note: "mount project của máy khác để agent làm việc trên đó (không cần kext)",
-    required: true,
-    installed: fuse_t_installed,
-}];
-
-/// FUSE-T cài `libfuse-t` vào thư mục lib của hệ thống (hoặc Homebrew)
-pub(crate) fn fuse_t_installed() -> bool {
-    [
-        "/usr/local/lib/libfuse-t.dylib",
-        "/opt/homebrew/lib/libfuse-t.dylib",
-    ]
-    .iter()
-    .any(|p| Path::new(p).exists())
-}
-
-/// Trạng thái các cask Homebrew do server quản lý. Chỉ có trên macOS; nơi khác trả về rỗng.
-pub fn probe_brew() -> Vec<AptPackageStatus> {
-    if !crate::infra::platform::IS_MACOS {
-        return Vec::new();
-    }
-    BREW_PACKAGES
-        .iter()
-        .map(|p| AptPackageStatus {
-            package: p.cask,
-            label: p.label,
-            note: p.note,
-            required: p.required,
-            installed: (p.installed)(),
-        })
-        .collect()
-}
-
-/// Lệnh cài các cask còn thiếu, rỗng nếu đã đủ hoặc chưa có Homebrew (`brew_available`).
-/// Chạy trong terminal của người dùng để họ nhập mật khẩu admin.
-pub fn brew_install_command(packages: &[AptPackageStatus], brew_available: bool) -> String {
-    let missing: Vec<&str> = packages
-        .iter()
-        .filter(|p| !p.installed)
-        .map(|p| p.package)
-        .collect();
-    if missing.is_empty() || !brew_available {
-        String::new()
-    } else {
-        format!("brew install --cask {}", missing.join(" "))
     }
 }
 
@@ -471,12 +364,11 @@ pub fn probe_all() -> Vec<ToolStatus> {
         .filter(|t| tool_applies(t.id))
         .map(|t| {
             let (path, source) = locate_tool(t.bin);
-            let extra_ok = t.extra_check.is_none_or(|check| check());
             ToolStatus {
                 id: t.id,
                 label: t.label,
                 group: t.group,
-                installed: path.is_some() && extra_ok,
+                installed: path.is_some(),
                 path: path.map(|p| p.display().to_string()).unwrap_or_default(),
                 source,
                 overridden: tools::override_path(t.bin)
@@ -637,45 +529,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fuse_is_a_required_base_tool_that_needs_dev_fuse() {
-        let fuse = TOOLS.iter().find(|t| t.id == "fuse").expect("có mục fuse");
-        assert_eq!(fuse.group, "base");
-        assert_eq!(fuse.bin, "fusermount3");
-        assert!(fuse.install_script.is_none(), "apt cần root, chỉ báo lệnh");
-        assert!(fuse.hint.contains("apt install fuse3"));
-        assert!(fuse.extra_check.is_some());
-    }
-
-    #[test]
-    fn brew_command_lists_only_missing_casks() {
-        let st = |package: &'static str, installed: bool| AptPackageStatus {
-            package,
-            label: "x",
-            note: "",
-            required: false,
-            installed,
-        };
-        assert_eq!(brew_install_command(&[st("fuse-t", true)], true), "");
-        assert_eq!(
-            brew_install_command(&[st("fuse-t", false)], true),
-            "brew install --cask fuse-t"
-        );
-        // Chưa có Homebrew thì không tạo lệnh (người dùng cần cài brew trước)
-        assert_eq!(brew_install_command(&[st("fuse-t", false)], false), "");
-    }
-
-    #[test]
     fn apt_list_contains_required_packages_once() {
         let names: Vec<&str> = APT_PACKAGES.iter().map(|p| p.package).collect();
-        for want in ["git", "openssh-client", "curl", "fuse3"] {
+        for want in ["git", "openssh-client", "curl"] {
             assert_eq!(names.iter().filter(|n| **n == want).count(), 1, "{want}");
         }
-        assert!(APT_PACKAGES
-            .iter()
-            .find(|p| p.package == "fuse3")
-            .unwrap()
-            .extra_check
-            .is_some());
     }
 
     #[test]
@@ -688,12 +546,16 @@ mod tests {
             installed,
         };
         assert_eq!(
-            apt_install_command(&[st("git", true), st("fuse3", true)]),
+            apt_install_command(&[st("git", true), st("curl", true)]),
             ""
         );
         assert_eq!(
-            apt_install_command(&[st("git", true), st("curl", false), st("fuse3", false)]),
-            "sudo apt-get install -y curl fuse3"
+            apt_install_command(&[
+                st("git", true),
+                st("curl", false),
+                st("openssh-client", false)
+            ]),
+            "sudo apt-get install -y curl openssh-client"
         );
     }
 

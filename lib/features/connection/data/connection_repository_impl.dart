@@ -172,7 +172,7 @@ class ConnectionRepositoryImpl implements ConnectionRepository {
   /// Thăm `http://<ip>:8787/api/ping`; trả về server nếu đúng là muop-agent
   Future<LanServer?> _probeLanServer(String ip) async {
     try {
-      final uri = Uri.parse('http://$ip:$defaultBridgePort/api/ping');
+      final uri = Uri.parse('http://$ip:$defaultServerPort/api/ping');
       final reply = await httpRequest('GET', uri, timeout: _scanTimeout);
       if (reply.status != 200) return null;
       final decoded = jsonDecode(reply.text);

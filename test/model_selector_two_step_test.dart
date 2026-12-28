@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
@@ -18,7 +17,6 @@ Future<void> pumpCanvas(
   ValueChanged<String>? onSelected,
   Map<String, QuotaReport> reports = const {},
   List<String> extraModels = const [],
-  String peerHost = 'MacBook.local',
   String serverBaseUrl = '',
   Brightness brightness = Brightness.light,
   List<AgySandboxModelSet> agySandboxModels = const [],
@@ -42,15 +40,10 @@ Future<void> pumpCanvas(
               ...extraModels,
               'claude-cli:claude-sonnet-5-5',
               'agy:gemini-4-argon-medium',
-              'peer:claude-cli:claude-haiku-5-5-medium',
-              'peer:agy:gemini-4-hydrogen-medium',
             ],
             modelLabels: const {
               'claude-cli:claude-sonnet-5-5': 'Claude Sonnet 5.5',
               'agy:gemini-4-argon-medium': 'Gemini 4 Argon (Medium)',
-              'peer:claude-cli:claude-haiku-5-5-medium':
-                  'Claude Haiku 5.5 (Medium)',
-              'peer:agy:gemini-4-hydrogen-medium': 'Gemini 4 Hydrogen (Medium)',
             },
             quotaScope: quotaScopeFromModel(selectedModel),
             quotaModel: selectedModel,
@@ -63,9 +56,7 @@ Future<void> pumpCanvas(
             isNewConversationMode: true,
             isSending: false,
             activeStream: null,
-            peerHost: peerHost,
             serverBaseUrl: serverBaseUrl,
-            isPeerSession: false,
             onSelectProject: (_) {},
             onSelectAgent: (_) {},
             onSelectModel: (m) {
@@ -127,10 +118,9 @@ QuotaReport report(
 Finder cli(String id) => find.byKey(Key('cli-option-$id'));
 
 void main() {
-  testWidgets('Tải quota khi mở menu, máy phụ chậm không chặn chọn CLI', (
+  testWidgets('Tải quota một lần khi mở menu, đổi bậc không tải lại', (
     tester,
   ) async {
-    final peer = Completer<http.Response>();
     var localRequests = 0;
     final client = MockClient((req) async {
       if (req.url.path == '/api/quota') {
@@ -147,17 +137,12 @@ void main() {
           200,
         );
       }
-      if (req.url.path == '/api/bridge/quota' &&
-          req.url.queryParameters['provider'] == 'codex') {
-        return peer.future;
-      }
       return http.Response('{}', 503);
     });
     await http.runWithClient(() async {
       await pumpCanvas(
         tester,
         serverBaseUrl: 'http://test.local',
-        extraModels: const ['peer:codex:gpt-5-high'],
       );
       await tester.tap(find.byKey(const Key('model-selector-button')));
       await tester.pumpAndSettle();
@@ -166,10 +151,6 @@ void main() {
         find.descendant(of: cli('local:claude'), matching: find.text('61%')),
         findsOneWidget,
       );
-      expect(
-        find.descendant(of: cli('peer:codex'), matching: find.text('…')),
-        findsNWidgets(2),
-      );
       await tester.tap(cli('local:agy'));
       await tester.pumpAndSettle();
       expect(find.text('Gemini 4 Argon'), findsOneWidget);
@@ -177,16 +158,10 @@ void main() {
       await tester.tap(find.byKey(const Key('model-menu-back')));
       await tester.pumpAndSettle();
       expect(localRequests, 1);
-      expect(
-        find.descendant(of: cli('peer:codex'), matching: find.text('—')),
-        findsNWidgets(2),
-      );
-      peer.complete(http.Response('{}', 503));
-      await tester.pumpAndSettle();
     }, () => client);
   });
 
-  testWidgets('Hai vòng quota có giờ reset theo từng máy trong menu mobile', (
+  testWidgets('Hai vòng quota có giờ reset theo từng provider trong menu mobile', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(360, 780);
@@ -206,11 +181,9 @@ void main() {
       tester,
       brightness: Brightness.dark,
       selectedModel: 'agy:claude-sonnet-medium',
-      peerHost: 'Johns-Mac-Mini-654.local',
       extraModels: const [
         'agy:claude-sonnet-medium',
         'codex:gpt-5-high',
-        'peer:codex:gpt-5-high',
       ],
       reports: {
         'claude': report(
@@ -222,9 +195,6 @@ void main() {
         ),
         'agy': report('agy', 92, fiveHour: 83, thirdParty: 34),
         'codex': report('codex', 12, fiveHour: 54),
-        'peer:claude': report('claude', 0, fiveHour: 0),
-        'peer:agy': report('agy', 100, fiveHour: null, thirdParty: 22),
-        'peer:codex': report('codex', null, fiveHour: 40),
       },
     );
     await tester.tap(find.byKey(const Key('model-selector-button')));
@@ -235,9 +205,6 @@ void main() {
       'local:claude': [75, 10],
       'local:agy': [34, 83],
       'local:codex': [12, 54],
-      'peer:claude': [0, 0],
-      'peer:agy': [100, null],
-      'peer:codex': [null, 40],
     }.entries) {
       final row = cli(entry.key);
       final rect = tester.getRect(row);
@@ -304,46 +271,42 @@ void main() {
       greaterThanOrEqualTo(36),
     );
     expect(tester.takeException(), isNull);
-    await tester.tap(cli('peer:codex'));
+    await tester.tap(cli('local:codex'));
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('model-step-peer:codex')), findsOneWidget);
+    expect(find.byKey(const Key('model-step-local:codex')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
   testWidgets(
-    'chọn model 2 bậc: bậc 1 chọn CLI (Claude, Agy, Claude - host, Agy - host), bậc 2 chọn model và có thể quay lại',
+    'chọn model 2 bậc: bậc 1 chọn CLI (Claude, Agy), bậc 2 chọn model và có thể quay lại',
     (tester) async {
       String? selectedModel;
       await pumpCanvas(tester, onSelected: (model) => selectedModel = model);
 
-      // Mở menu: bậc 1 hiện đủ 4 CLI theo đúng thứ tự tên
+      // Mở menu: bậc 1 hiện đủ các CLI theo đúng thứ tự tên
       await tester.tap(find.text('Claude Sonnet 5.5'));
       await tester.pumpAndSettle();
       expect(find.text('Claude'), findsOneWidget);
       expect(find.text('Agy'), findsOneWidget);
-      expect(find.text('Claude - MacBook.local'), findsOneWidget);
-      expect(find.text('Agy - MacBook.local'), findsOneWidget);
-      expect(find.text('Gemini 4 Hydrogen'), findsNothing);
+      expect(find.text('Gemini 4 Argon'), findsNothing);
 
-      // Bấm chọn Agy -> bậc 2 chỉ hiện model của Agy máy chính
+      // Bấm chọn Agy -> bậc 2 hiện model của Agy
       await tester.tap(find.text('Agy'));
       await tester.pumpAndSettle();
       expect(find.text('Gemini 4 Argon'), findsOneWidget);
-      expect(find.text('Gemini 4 Hydrogen'), findsNothing);
 
-      // Bấm quay lại bậc 1 -> chọn Agy - MacBook.local
+      // Bấm quay lại bậc 1
       await tester.tap(find.byKey(const Key('model-menu-back')));
       await tester.pumpAndSettle();
-      expect(find.text('Agy - MacBook.local'), findsOneWidget);
+      expect(find.text('Agy'), findsOneWidget);
 
-      await tester.tap(find.text('Agy - MacBook.local'));
+      await tester.tap(find.text('Agy'));
       await tester.pumpAndSettle();
-      expect(find.text('Gemini 4 Hydrogen'), findsOneWidget);
 
-      // Chọn model máy phụ -> đóng menu và cập nhật model đang chọn
-      await tester.tap(find.text('Gemini 4 Hydrogen'));
+      // Chọn model -> đóng menu và cập nhật model đang chọn
+      await tester.tap(find.text('Gemini 4 Argon'));
       await tester.pumpAndSettle();
-      expect(selectedModel, 'peer:agy:gemini-4-hydrogen-medium');
+      expect(selectedModel, 'agy:gemini-4-argon-medium');
     },
   );
 }

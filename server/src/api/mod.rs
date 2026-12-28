@@ -1,6 +1,5 @@
 pub mod agy_auth;
 pub mod agy_sandbox;
-pub mod bridge;
 pub mod chat;
 pub mod claude;
 pub mod claude_auth;
@@ -10,8 +9,6 @@ pub mod deletion;
 pub mod desktop;
 pub mod docker;
 pub mod files;
-pub mod fsmount;
-pub mod fsops;
 pub mod git;
 pub mod local_auth;
 pub mod lsp;
@@ -395,6 +392,10 @@ pub fn router() -> Router<AppState> {
             post(delegation::handle_plan_add_task),
         )
         .route(
+            "/api/delegation/plan/edit-task",
+            post(delegation::handle_plan_edit_task),
+        )
+        .route(
             "/api/delegation/task/skip",
             post(delegation::handle_task_skip),
         )
@@ -552,24 +553,6 @@ pub fn router() -> Router<AppState> {
         )
         .route("/api/plan/pending", get(plans::handle_plan_pending))
         .route("/api/plan/action", post(plans::handle_plan_action))
-        .route("/api/fs/stat", get(fsops::handle_stat))
-        .route("/api/fs/list", get(fsops::handle_list))
-        .route("/api/fs/read", get(fsops::handle_read))
-        .route("/api/fs/write", put(fsops::handle_write))
-        .route("/api/fs/patch", put(fsops::handle_patch))
-        .route("/api/fs/mkdir", post(fsops::handle_mkdir))
-        .route("/api/fs/delete", post(fsops::handle_delete))
-        .route("/api/fs/rename", post(fsops::handle_rename))
-        .route("/api/fsmount/ensure", post(fsmount::handle_ensure))
-        .route("/api/fsmount/register", post(fsmount::handle_register))
-        .route("/api/fsmount/list", get(fsmount::handle_list))
-        .route("/api/fsmount/unmount", post(fsmount::handle_unmount))
-        .route("/api/bridge/fsmount", get(bridge::handle_peer_mounts))
-        .route("/api/bridge/fsmount/mount", post(bridge::handle_peer_mount))
-        .route(
-            "/api/bridge/fsmount/unmount",
-            post(bridge::handle_peer_unmount),
-        )
         .route("/api/files/list", get(files::handle_files_list))
         .route("/api/files/read", get(files::handle_file_read))
         .route("/api/files/download", get(files::handle_file_download))
@@ -581,21 +564,6 @@ pub fn router() -> Router<AppState> {
         .route("/api/claude/respond", post(claude::handle_claude_respond))
         .route("/api/ai-questions", get(claude::handle_ai_questions))
         .route("/api/ai-questions/answer", post(answer_in_conversation))
-        .route("/api/bridge/status", get(bridge::handle_status))
-        .route("/api/bridge/peer", post(bridge::handle_set_peer))
-        .route("/api/bridge/send", post(bridge::handle_send))
-        .route("/api/bridge/continue", post(bridge::handle_continue))
-        .route(
-            "/api/bridge/attachment",
-            get(bridge::handle_peer_attachment),
-        )
-        .route("/api/bridge/stop", post(bridge::handle_stop))
-        .route("/api/bridge/respond", post(bridge::handle_respond))
-        .route("/api/bridge/pending", get(bridge::handle_pending))
-        .route("/api/bridge/meta", get(bridge::handle_peer_meta))
-        .route("/api/bridge/quota", get(bridge::handle_peer_quota))
-        .route("/api/bridge/sessions", get(bridge::handle_peer_sessions))
-        .route("/api/bridge/session", get(bridge::handle_peer_session))
         // 3 tuyến ghép cặp Lớp 3 (6 số OTP local + dẫn xuất Key_X -> Edge_Token)
         .route(
             "/api/local-auth/status",

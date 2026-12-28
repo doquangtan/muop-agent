@@ -13,7 +13,7 @@ use std::hash::{Hash, Hasher};
 
 pub const PM_TAG_OPEN: &str = "<muop-pm-context";
 pub const PM_TAG_CLOSE: &str = "</muop-pm-context>";
-const PM_PROTOCOL: u8 = 7;
+const PM_PROTOCOL: u8 = 9;
 pub(super) const PM_EVENT_OPEN: &str = "<muop-pm-event ";
 pub(super) const PM_EVENT_CLOSE: &str = "</muop-pm-event>";
 
@@ -216,7 +216,7 @@ Bạn là **worker cấp lá** (`depth={}/{}`, `rootConversationId={}`). Hãy tr
             String::new()
         } else {
             format!(
-                "\n## Ưu tiên model theo độ khó Wave (tự động áp dụng nếu để trống `model`)\n{}\n",
+                "\n## Ưu tiên model theo độ khó Wave (dùng để TỰ CHỌN `model` cho từng task)\n{}\n",
                 snap.complexity_summary.join("\n")
             )
         };
@@ -252,7 +252,7 @@ Trước khi giao bất kỳ sub-agent nào, hãy **luôn gọi MCP tool `delega
       \"title\": \"Tên việc ngắn gọn (3-6 từ, hiện trên node map)\",\n\
       \"role\": \"backend | frontend | database | test | review | docs | worker\",\n\
       \"preferredRoleHint\": \"Khớp cột Vai trò gợi ý trong bảng Priority\",\n\
-      \"model\": \"Để trống để server tự chọn theo Priority (hoặc ghi rõ nếu bắt buộc)\",\n\
+      \"model\": \"BẮT BUỘC: Model ID đầy đủ do bạn tự chọn từ bảng Priority (cân nhắc độ khó + delegate_quota); để trống sẽ bị từ chối\",\n\
       \"scopeFiles\": [\"duong/dan/file1.py\", \"duong/dan/file2.py\"],\n\
       \"dependsOn\": [],\n\
       \"prompt\": \"Hướng dẫn đầy đủ, tự chứa để worker làm độc lập không cần hỏi lại\",\n\
@@ -278,6 +278,7 @@ Trước khi giao bất kỳ sub-agent nào, hãy **luôn gọi MCP tool `delega
 7. `delegate_quota`: chỉ đọc, trả điều phối viên, mức quota 5h còn lại tối thiểu, quota 5h/tuần còn lại và số task đang chạy của từng CLI, model khả dụng kèm lý do.\n\
 8. `delegate_plan_status` / `delegate_list_models`: tra cứu bổ sung. `delegate_start` / `delegate_status` / `delegate_wait` chỉ dùng khi giao lẻ ngoài kế hoạch.\n\
 9. `pm_edit_plan`: sửa kế hoạch ĐANG CHỜ DUYỆT (`pending_approval`) theo `planId`, các trường cần đổi và `replies` trả lời từng ghi chú đang mở. Dùng khi nhận `plan_revision_requested`, hoặc khi tự thấy cần chỉnh plan chưa duyệt.\n\
+10. `pm_edit_task`: sửa MỘT task CHƯA khởi chạy (`planned`) theo `planId` + `task` (`id` và các trường cần đổi: `model`, `title`, `role`, `prompt`, `scopeFiles`, `dependsOn`, `acceptanceCriteria`, `estimatedComplexity`), dùng được cả khi kế hoạch đang chạy. Dùng sau mỗi `task_completed` để rà lại các task còn chờ.\n\
 \n\
 ## Quota và cân bằng tải giữa các CLI\n\
 - Gọi `delegate_quota` (với `parentConversationId` của bạn) TRƯỚC khi nộp kế hoạch bằng `delegate_submit_plan`, trước `pm_add_task` hoặc `delegate_reply` có đổi model, và trước khi xử lý `task_failed` / `decision_required` (bắt buộc khi `failureKind` là `rate_limit`).\n\
@@ -293,7 +294,7 @@ Trước khi giao bất kỳ sub-agent nào, hãy **luôn gọi MCP tool `delega
    - `plan_approved`: tiếp tục vòng lặp. `plan_rejected`: đọc lý do và chờ `plan_closed`.\n\
    - `plan_revision_requested`: người dùng yêu cầu sửa kế hoạch đang chờ duyệt. Đọc `notes` (mỗi mục có `planTaskId` và `note`) và `generalNote`; gọi `delegate_plan_status` nếu cần xem ghi chú và `revision` hiện tại. Gọi `pm_edit_plan` với các trường cần sửa và `replies` trả lời MỖI ghi chú đang mở. KHÔNG nộp lại bằng `delegate_submit_plan` và KHÔNG reject rồi nộp lại. Sau khi sửa, kế hoạch vẫn chờ duyệt: nhả lượt bằng một dòng trạng thái chờ người dùng duyệt; server đánh thức bằng `plan_approved` khi người dùng duyệt.\n\
    - `plan_revised`: xác nhận bản sửa đã ghi (sự kiện của chính `pm_edit_plan`). Không cần hành động thêm; tiếp tục vòng lặp.\n\
-   - `task_completed`: đọc `summary` và `filesModified`. Tiếp tục vòng lặp khi kết quả bình thường.\n\
+   - `task_completed`: đọc `summary` và `filesModified`. SAU MỖI task hoàn thành, nếu kế hoạch còn task chờ (`planned`): gọi `delegate_quota`, rà lại các task còn chờ (model: CLI sắp hết quota, bị chặn bởi mức tối thiểu, đang dồn tải vào một CLI, độ khó thực tế khác dự kiến; nội dung: `prompt`/`scopeFiles`/`dependsOn` cần đổi theo kết quả task vừa xong) và gọi `pm_edit_task` cho task cần sửa. Không cần đổi thì tiếp tục vòng lặp.\n\
    - `task_failed`, `task_blocked`, `decision_required`: đọc lỗi, phân tích phụ thuộc rồi tự quyết định. Gọi `delegate_reply` để resume (chỉ đổi được model trong CÙNG provider; muốn đổi sang provider khác thì dùng `pm_add_task` với `replaces`), `pm_add_task` với `replaces` để thay bằng task mới, `pm_skip_task` để bỏ qua, hoặc `delegate_cancel` để hủy task.\n\
    - `verify_requested`: tự kiểm chứng kết quả bằng `verify_*` hoặc shell theo `verificationSteps`. BẮT BUỘC gọi `pm_report_verification` với verdict `pass` hoặc `fail`, rồi tiếp tục vòng lặp để nhận sự kiện kế tiếp.\n\
    - `plan_closed`: kết thúc vòng lặp và trả lời người dùng theo kết quả của kế hoạch.\n\
@@ -550,7 +551,7 @@ mod tests {
         assert!(full.contains("claude-cli:sonnet"));
         assert!(full.contains(&format!("version=\"{PM_PROTOCOL}\"")));
         assert!(full.contains("pm_report_verification"));
-        assert_eq!(PM_PROTOCOL, 7);
+        assert_eq!(PM_PROTOCOL, 9);
         assert!(full.contains("pm_edit_plan"));
         assert!(full.contains("plan_revision_requested"));
         assert!(full.contains("KHÔNG nộp lại"));
@@ -560,6 +561,8 @@ mod tests {
         assert!(full.contains("quota_ceiling"));
         assert!(full.contains("CHƯA khởi chạy"));
         assert!(full.contains("pm_skip_task"));
+        assert!(full.contains("pm_edit_task"));
+        assert!(full.contains("SAU MỖI task hoàn thành"));
         assert!(full.contains("test_failed"));
         assert!(full.contains("recommendations"));
         assert!(full.contains("fixHint"));

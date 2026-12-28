@@ -420,7 +420,7 @@ pub fn resolve_model_choice(arg: &str, stored: &[ModelEntry]) -> Result<ModelEnt
 /// Tách mức suy nghĩ khỏi id model: `claude-cli:claude-sonnet-5-5-low` → (`claude-cli:claude-sonnet-5-5`, `low`)
 pub fn split_effort(model: &str) -> (&str, Option<&'static str>) {
     let codex_only = ["none", "minimal"];
-    let codex = model.trim_start_matches("peer:").starts_with("codex:");
+    let codex = model.starts_with("codex:");
     for level in EFFORT_LEVELS
         .into_iter()
         .chain(codex_only.into_iter().filter(|_| codex))
@@ -470,7 +470,7 @@ pub fn model_footer(model: &str, labels: &HashMap<String, String>) -> String {
 pub fn model_parts(model: &str, labels: &HashMap<String, String>) -> (String, String) {
     let (base, effort) = split_effort(model);
     let label = labels.get(model).filter(|l| !l.trim().is_empty());
-    let name = if let Some(slug) = base.trim_start_matches("peer:").strip_prefix("codex:") {
+    let name = if let Some(slug) = base.strip_prefix("codex:") {
         crate::scanner::codex_display_name(slug, label.map_or("", |l| strip_effort_label(l)))
     } else {
         match label {

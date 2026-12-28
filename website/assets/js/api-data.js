@@ -214,8 +214,7 @@ window.MUOP_API = {
             ["conversationId", "string", false, "Để trống để tạo conversation mới"],
             ["agentName", "string", false, "Ví dụ `Coordinator`"],
             ["model", "string", true, "`claude-cli:<model>-<mức>` hoặc `agy:<model>`"],
-            ["images", "array", false, "Tối đa 6 ảnh: `{name, mimeType, dataBase64}`, mỗi ảnh tối đa 20MB trước khi thu nhỏ"],
-            ["remoteProject", "object", false, "Thư mục project nằm trên máy khác (do cầu nối gắn vào). Xem mục Mount project"]
+            ["images", "array", false, "Tối đa 6 ảnh: `{name, mimeType, dataBase64}`, mỗi ảnh tối đa 20MB trước khi thu nhỏ"]
           ],
           body: `{
   "prompt": "Liệt kê các file TODO trong project",
@@ -519,7 +518,7 @@ window.MUOP_API = {
         {
           m: "POST", p: "/api/ai-questions/answer",
           s: "Ghi câu trả lời cho câu hỏi của agent",
-          d: "Ghi nhận câu trả lời và phát `ai-question:answered`. Route này chỉ cập nhật trạng thái hiển thị; để agent nhận câu trả lời, gửi một lượt mới qua `/api/chat/send` (hoặc `/api/bridge/send`) vào cùng conversation.",
+          d: "Ghi nhận câu trả lời và phát `ai-question:answered`. Route này chỉ cập nhật trạng thái hiển thị; để agent nhận câu trả lời, gửi một lượt mới qua `/api/chat/send` vào cùng conversation.",
           b: [
             ["questionId", "string", true, "Id câu hỏi"],
             ["answer", "string", true, "Nội dung trả lời"]
@@ -600,110 +599,6 @@ window.MUOP_API = {
           curl: `curl -O "{BASE}/api/files/download?path=/home/user/projects/muop-agent/README.md"`
         }
       ]
-    },
-    {
-      id: "fs",
-      title: "Hệ thống file (/api/fs)",
-      desc: "API đọc và ghi file trong thư mục project đã cấu hình ở bước Khởi tạo. Đây là nền để máy khác mount project qua FUSE.",
-      note: "Mọi `path` phải là đường dẫn tuyệt đối, không chứa `..`, và sau khi giải symlink phải nằm trong thư mục project. Ngoài phạm vi trả 403 với `code: \"outside_root\"`. Xóa hoặc đổi tên symlink xử lý chính symlink, không theo vào đích. Không có xác thực.",
-      endpoints: [
-        {
-          m: "GET", p: "/api/fs/stat",
-          s: "Thông tin một đường dẫn",
-          q: [["path", "string", true, "Đường dẫn tuyệt đối"]],
-          res: `{ "ok": true, "path": "/home/user/projects/muop-agent/a.txt", "name": "a.txt", "isDir": false, "size": 5, "mtime": 1763892000, "mode": 420 }`
-        },
-        {
-          m: "GET", p: "/api/fs/list",
-          s: "Liệt kê thư mục",
-          q: [["path", "string", true, "Đường dẫn thư mục tuyệt đối"]],
-          res: `{ "ok": true, "path": "/home/user/projects/muop-agent", "entries": [ { "name": "lib", "isDir": true, "size": 4096, "mtime": 1763892000, "mode": 493 } ] }`,
-          note: "Sắp xếp theo tên."
-        },
-        {
-          m: "GET", p: "/api/fs/read",
-          s: "Đọc một đoạn nội dung file",
-          d: "Trả nhị phân. Đọc theo đoạn; mỗi lần tối đa 16MB.",
-          q: [
-            ["path", "string", true, "Đường dẫn file tuyệt đối"],
-            ["offset", "integer", false, "Byte bắt đầu, mặc định 0"],
-            ["length", "integer", false, "Số byte, tối đa 16MB"]
-          ],
-          res: `Nội dung nhị phân. Header: \`X-Fs-Size\` (kích thước file), \`X-Fs-Eof\` (\`true\` khi đã tới cuối).`
-        },
-        {
-          m: "PUT", p: "/api/fs/write",
-          s: "Ghi file",
-          d: "Body là nội dung file (nhị phân). Ghi qua file tạm rồi đổi tên, giữ quyền truy cập cũ.",
-          q: [["path", "string", true, "Đường dẫn file tuyệt đối"]],
-          res: `{ "ok": true, "path": "/home/user/projects/muop-agent/a.txt", "size": 5 }`,
-          curl: `curl -X PUT "{BASE}/api/fs/write?path=/home/user/projects/muop-agent/a.txt" --data-binary "hello"`
-        },
-        {
-          m: "POST", p: "/api/fs/mkdir",
-          s: "Tạo thư mục",
-          b: [["path", "string", true, "Đường dẫn thư mục cần tạo"]],
-          body: `{ "path": "/home/user/projects/muop-agent/docs/new" }`,
-          res: `{ "ok": true, "path": "/home/user/projects/muop-agent/docs/new" }`
-        },
-        {
-          m: "POST", p: "/api/fs/delete",
-          s: "Xóa file hoặc thư mục",
-          b: [
-            ["path", "string", true, "Đường dẫn cần xóa"],
-            ["recursive", "boolean", false, "Xóa thư mục chưa rỗng. Mặc định false"]
-          ],
-          body: `{ "path": "/home/user/projects/muop-agent/tmp", "recursive": true }`,
-          res: `{ "ok": true, "path": "/home/user/projects/muop-agent/tmp" }`,
-          err: "409 `not_empty` khi thư mục chưa rỗng và `recursive` là false."
-        },
-        {
-          m: "POST", p: "/api/fs/rename",
-          s: "Đổi tên hoặc di chuyển",
-          b: [
-            ["from", "string", true, "Đường dẫn nguồn"],
-            ["to", "string", true, "Đường dẫn đích"],
-            ["overwrite", "boolean", false, "Thay thế đích nếu đích là file. Đích là thư mục luôn bị từ chối"]
-          ],
-          body: `{ "from": "/home/user/projects/muop-agent/a.txt", "to": "/home/user/projects/muop-agent/b.txt", "overwrite": false }`,
-          res: `{ "ok": true, "from": "...a.txt", "to": "...b.txt" }`
-        }
-      ],
-      errors: "Lỗi có dạng `{ \"ok\": false, \"code\": \"...\", \"error\": \"...\" }`. Mã HTTP: 400 (`invalid`, `is_dir`, `not_dir`), 403 (`outside_root`), 404 (`not_found`), 409 (`exists`, `not_empty`), 500 (`io`)."
-    },
-    {
-      id: "fsmount",
-      title: "Mount project từ máy khác",
-      desc: "Cơ chế để agent trên máy này làm việc trực tiếp trên project của máy khác. Máy gửi gắn thông tin project vào lượt chat; máy nhận mount thư mục đó qua FUSE bằng `/api/fs/*`.",
-      endpoints: [
-        {
-          m: "POST", p: "/api/fsmount/register",
-          s: "Đăng ký máy gửi (kiểm tra kết nối)",
-          d: "Máy chính gọi endpoint này khi thêm máy này vào cầu nối. Máy này kiểm tra FUSE và kết nối tới máy chính, không mount gì.",
-          b: [
-            ["urls", "array", true, "Các địa chỉ `http://IP:PORT` của máy gửi, IP LAN trước"],
-            ["projectPath", "string", true, "Đường dẫn project trên máy gửi"],
-            ["originHost", "string", false, "Tên máy gửi"]
-          ],
-          body: `{ "urls": ["http://192.168.1.10:8787"], "projectPath": "/home/user/projects/muop-agent", "originHost": "may-chu" }`,
-          res: `{ "ok": true, "origin": "http://192.168.1.10:8787" }`,
-          err: "503 kèm `error` nếu thiếu FUSE hoặc không kết nối được."
-        },
-        {
-          m: "POST", p: "/api/fsmount/ensure",
-          s: "Kiểm tra và mount project từ máy gửi",
-          d: "Chạy đủ các bước: kiểm tra FUSE, chọn địa chỉ, mount tại `~/.local/share/muop-agent/mounts/<mã>`. Dùng để kiểm tra thủ công; lượt chat tự gọi bước này khi có `remoteProject`.",
-          b: [
-            ["urls", "array", true, "Như `register`"],
-            ["projectPath", "string", true, "Đường dẫn project trên máy gửi"],
-            ["originHost", "string", false, "Tên máy gửi (dùng để tính mã điểm mount)"]
-          ],
-          body: `{ "urls": ["http://192.168.1.10:8787", "http://127.0.0.1:8787"], "projectPath": "/home/user/projects/muop-agent", "originHost": "may-chu" }`,
-          res: `{ "ok": true, "mountPoint": "/home/user/.local/share/muop-agent/mounts/3f9a...", "origin": "http://192.168.1.10:8787" }`,
-          err: "503 kèm `error` khi lỗi."
-        }
-      ],
-      note: "Máy gửi chỉ cần biết địa chỉ máy nhận trong cầu nối. Khi gửi lượt chat qua `/api/bridge/send`, máy gửi tự thêm `remoteProject` vào yêu cầu. Lượt chat không có `remoteProject` chạy trên chính máy này. Cần `fuse3` (`/dev/fuse` và `fusermount3`)."
     },
     {
       id: "agy-auth",
@@ -1112,96 +1007,6 @@ window.MUOP_API = {
           res: `{ "ok": true, "error": "" }`
         }
       ]
-    },
-    {
-      id: "bridge",
-      title: "Cầu nối giữa hai máy",
-      desc: "Máy B (chạy server này) điều khiển agent trên máy A qua REST và Socket.IO của A. Địa chỉ máy A lưu trong cài đặt. Chưa có xác thực; chỉ dùng trong LAN hoặc VPN tin cậy.",
-      endpoints: [
-        {
-          m: "GET", p: "/api/bridge/status",
-          s: "Trạng thái kết nối tới máy A",
-          res: `{ "url": "http://192.168.1.10:8787", "connected": true, "error": "" }`
-        },
-        {
-          m: "POST", p: "/api/bridge/peer",
-          s: "Đặt hoặc ngắt máy A",
-          d: "Chỉ nhận `http://`. Gửi `url` rỗng để ngắt. Khi thêm máy, server gọi `/api/fsmount/register` trên máy A và trả thêm `registered`, `registerError`.",
-          b: [["url", "string", true, "`http://IP:8787` của máy A, hoặc rỗng"]],
-          body: `{ "url": "http://192.168.1.10:8787" }`,
-          res: `{ "url": "http://192.168.1.10:8787", "connected": true, "error": "", "registered": true, "registerError": "" }`
-        },
-        {
-          m: "POST", p: "/api/bridge/send",
-          s: "Gửi lượt chat tới máy A",
-          d: "Có cùng tham số với `/api/chat/send`. Máy B tự thêm `remoteProject` để máy A mount project của B. Ack là phản hồi của máy A.",
-          b: [
-            ["prompt", "string", false, "Nội dung prompt"],
-            ["projectPath", "string", true, "Đường dẫn project trên máy B"],
-            ["conversationId", "string", false, "Conversation cần tiếp tục"],
-            ["model", "string", true, "Model trên máy A"],
-            ["images", "array", false, "Như `/api/chat/send`"]
-          ],
-          body: `{ "prompt": "Thêm test cho module auth", "projectPath": "/home/user/projects/muop-agent", "model": "agy:gemini-4-argon-low" }`,
-          res: `{ "ok": true, "conversationId": "conv-456", "projectPath": "/tmp/mount/...", "error": "", "source": "agy" }`,
-          err: "503 khi không kết nối được máy A."
-        },
-        {
-          m: "POST", p: "/api/bridge/stop",
-          s: "Dừng lượt trên máy A",
-          b: [["conversationId", "string", true, "Conversation trên máy A"]],
-          body: `{ "conversationId": "conv-456" }`,
-          res: `{ "ok": true, "stopped": true }`,
-          err: "503 khi không kết nối được máy A."
-        },
-        {
-          m: "POST", p: "/api/bridge/respond",
-          s: "Trả lời tương tác Claude Code trên máy A",
-          d: "Proxy của `/api/claude/respond` trên máy A. Lỗi nghiệp vụ của máy A (ví dụ 409) được trả nguyên trong body.",
-          b: [
-            ["conversationId", "string", true, "Conversation trên máy A"],
-            ["toolUseId", "string", true, "Phải khớp tương tác đang chờ"],
-            ["answers", "array", false, "Như `/api/claude/respond`"],
-            ["decision", "string", false, "Như `/api/claude/respond`"]
-          ],
-          body: `{ "conversationId": "conv-456", "toolUseId": "toolu_01", "decision": "approve" }`,
-          err: "502 khi không kết nối được máy A."
-        },
-        {
-          m: "GET", p: "/api/bridge/pending",
-          s: "Tương tác đang chờ trên máy A",
-          d: "Proxy của `/api/claude/pending`. `pending` là `null` khi không có gì chờ.",
-          q: [["conversationId", "string", true, "Chỉ chứa chữ, số, `-` và `_`"]],
-          res: `{ "ok": true, "conversationId": "conv-456", "pending": null }`
-        },
-        {
-          m: "GET", p: "/api/bridge/meta",
-          s: "Model và thông tin của máy A",
-          d: "Proxy của `/api/meta` trên máy A, gồm `availableModels`, `modelLabels`, `hostname`.",
-          res: `{ "availableModels": ["agy:gemini-4-argon-low"], "modelLabels": {}, "hostname": "may-a" }`
-        },
-        {
-          m: "GET", p: "/api/bridge/quota",
-          s: "Quota của máy A",
-          q: [["provider", "string", true, "`agy` hoặc `claude`"]],
-          res: `{ "provider": "agy", "groups": [], "error": "" }`,
-          err: "400 nếu `provider` không hợp lệ."
-        },
-        {
-          m: "GET", p: "/api/bridge/sessions",
-          s: "Conversation trên máy A",
-          d: "Proxy của `/api/sessions` trên máy A (dạng tóm tắt).",
-          res: `{ "sessions": [ { "id": "conv-456", "title": "Thêm test", "projectPath": "/tmp/mount/...", "status": "running" } ] }`
-        },
-        {
-          m: "GET", p: "/api/bridge/session",
-          s: "Chi tiết conversation trên máy A",
-          d: "Proxy của `/api/session?id=` trên máy A, có đầy đủ steps.",
-          q: [["id", "string", true, "Id conversation trên máy A"]],
-          res: `{ "id": "conv-456", "title": "Thêm test", "steps": [ /* AgentStep */ ] }`
-        }
-      ],
-      note: "Trả lời câu hỏi agy: không có route riêng. Gửi lượt mới bằng `/api/bridge/send` với `conversationId` của conversation đó. Sự kiện của máy A được chuyển tiếp với tiền tố `bridge:` (xem mục Socket.IO)."
     }
   ],
 
@@ -1273,10 +1078,6 @@ window.MUOP_API = {
       { e: "docker:logs:end", w: "Luồng log kết thúc", p: "{ streamId, exitCode }" },
       { e: "explore:update", w: "Nội dung thư mục đang xem đổi (gom trong 300ms)", p: "{ room, path }. Client nạp lại thư mục đó" }
     ],
-    bridge: [
-      "bridge:chat:stream", "bridge:session:update", "bridge:streams:update",
-      "bridge:ai-question:answered", "bridge:retry:update", "bridge:quotas:update", "bridge:status"
-    ],
     notes: [
       "Socket.IO tách mảng cấp cao nhất của một event thành nhiều đối số. `sessions:list` nên được bọc trong object; `projects:update` là mảng, client đọc mọi đối số để ghép lại.",
       "Trạng thái các lượt đang chạy lấy từ `streams:update`, không suy ra từ các `chat:stream` đã nhận trước đó.",
@@ -1302,7 +1103,7 @@ window.MUOP_API = {
   /* ---------- Quy ước chung ---------- */
   conventions: [
     ["Địa chỉ", "`http://<ip-server>:8787`. Server lắng nghe trên `0.0.0.0`."],
-    ["Định dạng", "JSON, khóa camelCase. Ngoại lệ: các endpoint trả nội dung nhị phân (`/api/files/download`, `/api/fs/read`, `/api/chat/attachment`)."],
+    ["Định dạng", "JSON, khóa camelCase. Ngoại lệ: các endpoint trả nội dung nhị phân (`/api/files/download`, `/api/chat/attachment`)."],
     ["Kích thước body", "Tối đa 64MB, đủ cho ảnh đính kèm dạng base64."],
     ["Lỗi", "Phần lớn endpoint trả `{ \"ok\": false, \"error\": \"...\" }` kèm 400, 403, 404, 409, 500 tùy trường hợp. Đăng nhập và LSP trả 200 kèm `ok` và `error` để giao diện hiển thị."],
     ["CORS", "Cho phép mọi origin, để trình duyệt trong LAN gọi trực tiếp."],

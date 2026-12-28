@@ -16,7 +16,7 @@ pub fn antigravity_dir() -> PathBuf {
     home_dir().join(".gemini/antigravity")
 }
 
-/// Dữ liệu riêng của muop-agent (DB, uploads, mount, token màn hình)
+/// Dữ liệu riêng của muop-agent (DB, uploads, token màn hình)
 pub fn app_data_dir() -> PathBuf {
     home_dir().join(".local/share/muop-agent")
 }

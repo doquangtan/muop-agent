@@ -1,9 +1,9 @@
 //! Job kiểm tra (analyze / build / test) của project trên máy này, dùng cho các tool MCP `verify_*`.
 //!
-//! - Lệnh chạy là các bước suy ra từ manifest của project (`bridge::verify::detect_verify_steps`).
+//! - Lệnh chạy là các bước suy ra từ manifest của project (`steps::detect_verify_steps`).
 //!   Client không truyền lệnh vào.
 //! - Chỉ chạy khi các manifest/cấu hình công cụ khớp git HEAD: nếu không, một lệnh `make` hay build
-//!   script đã bị sửa qua mount có thể chạy mã tùy ý.
+//!   script đã bị sửa (chưa commit) có thể chạy mã tùy ý.
 //! - Mỗi project chỉ có một job tại một thời điểm.
 //! - Log ghi ra `app_data_dir()/verify/<id>.log`; trạng thái giữ trong bộ nhớ (mất khi server restart).
 
@@ -22,9 +22,9 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-pub mod route;
+mod steps;
 
-use crate::bridge::verify::{detect_verify_steps, VerifyStep};
+use steps::{detect_verify_steps, VerifyStep};
 
 /// Tổng thời gian tối đa của một job (mọi bước cộng lại)
 const JOB_TIMEOUT: Duration = Duration::from_secs(30 * 60);

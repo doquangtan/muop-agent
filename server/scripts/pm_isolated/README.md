@@ -154,7 +154,7 @@ nên phải restart; chế độ cô lập không có watcher quota nên số gi
 Cấu hình `coordinatorQuotaCeilingPct` đổi bằng `PUT /api/delegation/settings` (không cần restart). Điều phối viên là
 `claude-cli:fake-pm`, nên mọi worker `claude-cli:*` dùng chung quota với nó; `codex:fake-codex` là model của CLI khác chỉ để
 chứng minh không bị chặn/được gợi ý (không chạy worker codex). `ae` còn chạy `muop-agent-server mcp` qua stdio (helper `mcp_stdio`) và đọc
-`prompt_full` trong FAKE_LOG để kiểm khối `<muop-pm-context version="7">` có nhắc `delegate_quota` và `quota_ceiling`. `af` seed quota 90% đã dùng (còn 10%) ĐẦU ca ở mức 0, duyệt kế hoạch T1 (`sleep=5`) → T2 → T3, rồi bật mức 20 bằng `PUT /api/delegation/settings` lúc T1 đang `running` để kiểm task kế hoạch bị chặn lúc khởi chạy (`failed` `quota_ceiling`, không tạo dòng `delegated_tasks`, không tự đổi model, `options` không có `resume`, `quotaHint`, `suggestedModels` loại `claude-cli:`, T3 `blocked`, `decision_required`), hạ mức về 0 rồi `replaces` đến `plan_closed` `pass`, kèm pha đối chứng mức 0 từ đầu.
+`prompt_full` trong FAKE_LOG để kiểm khối `<muop-pm-context version="9">` có nhắc `delegate_quota` và `quota_ceiling`. `af` seed quota 90% đã dùng (còn 10%) ĐẦU ca ở mức 0, duyệt kế hoạch T1 (`sleep=5`) → T2 → T3, rồi bật mức 20 bằng `PUT /api/delegation/settings` lúc T1 đang `running` để kiểm task kế hoạch bị chặn lúc khởi chạy (`failed` `quota_ceiling`, không tạo dòng `delegated_tasks`, không tự đổi model, `options` không có `resume`, `quotaHint`, `suggestedModels` loại `claude-cli:`, T3 `blocked`, `decision_required`), hạ mức về 0 rồi `replaces` đến `plan_closed` `pass`, kèm pha đối chứng mức 0 từ đầu.
 
 ### Vòng tester báo lỗi rồi test lại (ca `ag` tester_failure_loop)
 
@@ -185,7 +185,7 @@ gọi `pm_edit_plan`, tool MCP qua stdio với lượt chat thật và giao di�
 
 - Server thử bị từ chối khởi động nếu `MUOP_ISOLATED=1` mà `PORT` là 8787/8788, bind khác `127.0.0.1`, hoặc
   `HOME`/`TMPDIR` không nằm trong `MUOP_ISOLATED_ROOT` (`server/src/infra/isolation.rs`). Ở chế độ này server
-  bỏ qua mọi bước khởi động có tác động ngoài dữ liệu chat (tray, bridge, MCP, quay màn hình, web...).
+  bỏ qua mọi bước khởi động có tác động ngoài dữ liệu chat (tray, MCP, quay màn hình, web...).
 - Thư mục gốc tạm tạo bằng `tempfile.mkdtemp` (`/tmp/muop-pmtest-*`, ngoài repo nên không cần `.gitignore`).
   `HOME`, `TMPDIR`, `XDG_*`, project, log đều nằm trong đó. Không truyền `DISPLAY`/`DBUS`.
 - `PATH` của server là thư mục `bin/` riêng chỉ có symlink công cụ hệ thống tối thiểu (`SAFE_TOOLS`); KHÔNG có

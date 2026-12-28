@@ -97,6 +97,7 @@ extension _CanvasExtTurns on _ChatCanvasViewState {
     tool.targetPath,
     tool.repoTag,
     tool.resultBrief,
+    tool.toolUseId,
     _deepValueSignature(tool.args),
   );
 
@@ -120,7 +121,12 @@ extension _CanvasExtTurns on _ChatCanvasViewState {
     step.vietnameseDetail,
     step.model,
     step.modelEffort,
-    step.provider,
+    Object.hash(
+      step.provider,
+      step.agyResult?.toolUseId,
+      step.agyResult?.completedAt,
+      step.agyResult?.duration,
+    ),
     step.imageCount,
     Object.hashAll(step.imageUrls),
   );
@@ -394,15 +400,12 @@ extension _CanvasExtTurns on _ChatCanvasViewState {
   }
 
   String _formatResponseModel(String raw, String effort) {
-    final label = formatModelDisplay(
+    return formatModelDisplay(
       raw,
       labels: widget.modelLabels,
       effortLevels: resolveEffortLevels(widget.effortLevels),
       explicitEffort: effort,
     );
-    if (!isPeerModel(raw)) return label;
-    final host = widget.peerHost.trim();
-    return host.isEmpty ? '$label · máy phụ' : '$label · $host';
   }
 
   String _lastLinesOf(String text, int count) {

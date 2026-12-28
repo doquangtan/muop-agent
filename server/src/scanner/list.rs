@@ -397,6 +397,7 @@ pub(super) fn scan_agy_sessions_in_roots(
                         image_count: 0,
                         image_urls: Vec::new(),
                         file_names: Vec::new(),
+                        agy_result: None,
                         pm_mode: false,
                     });
                 }

@@ -441,7 +441,6 @@ pub async fn launch_turn(
         agent_name: String::new(),
         model,
         images,
-        remote_project: None,
         client_message_id: Some(client_id.clone()),
         pm_mode: false,
         agy_account_id: None,

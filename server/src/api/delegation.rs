@@ -787,14 +787,14 @@ pub(crate) fn pm_plan_task_input_schema() -> Value {
             "title": { "type": "string" },
             "role": { "type": "string" },
             "preferredRoleHint": { "type": "string" },
-            "model": { "type": "string", "description": "Để trống để tự chọn theo Priority." },
+            "model": { "type": "string", "minLength": 1, "description": "BẮT BUỘC: Model ID đầy đủ do điều phối viên tự chọn theo Priority và delegate_quota." },
             "scopeFiles": { "type": "array", "items": { "type": "string" } },
             "dependsOn": { "type": "array", "items": { "type": "string" } },
             "prompt": { "type": "string" },
             "acceptanceCriteria": { "type": "array", "items": { "type": "string" } },
             "estimatedComplexity": { "type": "string", "enum": ["small", "medium", "large"] }
         },
-        "required": ["id", "title", "prompt"]
+        "required": ["id", "title", "model", "prompt"]
     })
 }
 
@@ -809,6 +809,27 @@ pub async fn handle_plan_add_task(
     }
     Ok(plan_response(
         delegation::plan::add_task(&state, &req.plan_id, req.task, req.replaces.as_deref()).await,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PmEditTaskRequest {
+    plan_id: String,
+    task: crate::models::PmPlanTaskEdit,
+}
+
+/// `POST /api/delegation/plan/edit-task` `{ planId, task: { id, ...trường cần sửa } }`
+pub async fn handle_plan_edit_task(
+    State(state): State<AppState>,
+    req: Result<Json<PmEditTaskRequest>, JsonRejection>,
+) -> Result<ApiResponse, ApiResponse> {
+    let Json(req) = req.map_err(json_error)?;
+    if req.plan_id.trim().is_empty() || req.task.id.trim().is_empty() {
+        return Err(api_error(400, "Thiếu planId hoặc task.id"));
+    }
+    Ok(plan_response(
+        delegation::plan::edit_task(&state, &req.plan_id, req.task).await,
     ))
 }
 
@@ -1190,6 +1211,10 @@ mod tests {
             (
                 "/api/delegation/plan/add-task",
                 Some(json!({"planId": "plan"})),
+            ),
+            (
+                "/api/delegation/plan/edit-task",
+                Some(json!({"planId": "plan", "task": {"id": " "}})),
             ),
             (
                 "/api/delegation/task/skip",

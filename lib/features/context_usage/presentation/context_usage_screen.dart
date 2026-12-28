@@ -10,13 +10,11 @@ class ContextUsageScreen extends StatelessWidget {
     required this.serverAddress,
     required this.conversationId,
     this.repository = const HttpContextUsageRepository(),
-    this.unavailableReason,
   });
 
   final String serverAddress;
   final String? conversationId;
   final ContextUsageRepository repository;
-  final String? unavailableReason;
 
   @override
   Widget build(BuildContext context) {
@@ -27,7 +25,6 @@ class ContextUsageScreen extends StatelessWidget {
           serverAddress: serverAddress,
           conversationId: conversationId,
           repository: repository,
-          unavailableReason: unavailableReason,
           showHeading: false,
         ),
       ),

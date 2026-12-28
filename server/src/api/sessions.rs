@@ -11,12 +11,11 @@ use std::collections::HashMap;
 
 /// Tóm tắt toàn bộ conversation (không kèm steps): `GET /api/sessions`
 pub async fn handle_sessions_list(State(state): State<AppState>) -> impl IntoResponse {
-    let mut streams = state
+    let streams = state
         .active_streams
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
-    streams.extend(crate::bridge::active_peer_streams());
     let list = tokio::task::spawn_blocking(move || {
         // Dùng bản quét kèm tài khoản: `agyAccountId` đúng theo gốc agy (Main rỗng, sandbox `sb-...`)
         let sessions = scanner::scan_all_sessions_with_accounts(&streams, None, 500);
@@ -42,12 +41,11 @@ pub async fn handle_session_detail(
     };
 
     // Phải truyền stream hiện tại: không có nó, lượt đang chạy (agy/claude) bị hiện là gián đoạn
-    let mut streams = state
+    let streams = state
         .active_streams
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
-    streams.extend(crate::bridge::active_peer_streams());
     let sess = tokio::task::spawn_blocking(move || {
         // Conversation đã xóa (ẩn) không còn tồn tại với muop
         if crate::infra::store::hidden_conversation_ids().contains(&session_id) {
@@ -59,10 +57,9 @@ pub async fn handle_session_detail(
     .ok()
     .flatten();
     if let Some(sess) = sess {
-        let enriched = crate::bridge::enrich_local_session_live(sess).await;
-        let account_id = enriched.id.clone();
-        let is_agy = enriched.source == "agy";
-        let mut body = serde_json::to_value(&enriched).unwrap_or_default();
+        let account_id = sess.id.clone();
+        let is_agy = sess.source == "agy";
+        let mut body = serde_json::to_value(&sess).unwrap_or_default();
         // `ConversationSession` chưa có trường này: chèn `agyAccountId` vào JSON chi tiết (rỗng = Main)
         let account = if is_agy {
             tokio::task::spawn_blocking(move || scanner::agy_session_account_id(&account_id))

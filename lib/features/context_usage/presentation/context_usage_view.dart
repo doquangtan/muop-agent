@@ -22,7 +22,6 @@ class ContextUsageView extends StatefulWidget {
     required this.conversationId,
     this.repository = const HttpContextUsageRepository(),
     this.refreshKey,
-    this.unavailableReason,
     this.onClose,
     this.showHeading = true,
   });
@@ -36,8 +35,6 @@ class ContextUsageView extends StatefulWidget {
   /// Đổi giá trị (khác null) thì tải lại ngầm. Dùng để làm mới khi một lượt vừa xong, không polling.
   final Object? refreshKey;
 
-  /// Có lý do thì không gọi máy chủ mà hiện lý do này (ví dụ conversation của máy phụ)
-  final String? unavailableReason;
   final VoidCallback? onClose;
 
   /// `false` khi nằm trong AppBar của màn hình riêng (đã có tiêu đề)
@@ -64,8 +61,7 @@ class _ContextUsageViewState extends State<ContextUsageView> {
   void didUpdateWidget(covariant ContextUsageView old) {
     super.didUpdateWidget(old);
     if (old.conversationId != widget.conversationId ||
-        old.serverAddress != widget.serverAddress ||
-        old.unavailableReason != widget.unavailableReason) {
+        old.serverAddress != widget.serverAddress) {
       _data = null;
       unawaited(_load());
     } else if (widget.refreshKey != null &&
@@ -74,9 +70,7 @@ class _ContextUsageViewState extends State<ContextUsageView> {
     }
   }
 
-  bool get _hasTarget =>
-      (widget.conversationId ?? '').isNotEmpty &&
-      (widget.unavailableReason ?? '').isEmpty;
+  bool get _hasTarget => (widget.conversationId ?? '').isNotEmpty;
 
   Future<void> _load({bool refresh = false}) async {
     final id = widget.conversationId ?? '';
@@ -135,13 +129,10 @@ class _ContextUsageViewState extends State<ContextUsageView> {
 
   Widget _buildBody(BuildContext context) {
     if (!_hasTarget) {
-      final reason = widget.unavailableReason;
-      return _Message(
-        key: const Key('context-usage-empty'),
+      return const _Message(
+        key: Key('context-usage-empty'),
         icon: Icons.data_usage_rounded,
-        text: (reason != null && reason.isNotEmpty)
-            ? reason
-            : 'Chưa có conversation để đo. Gửi tin nhắn đầu tiên rồi mở lại.',
+        text: 'Chưa có conversation để đo. Gửi tin nhắn đầu tiên rồi mở lại.',
       );
     }
     final d = _data;

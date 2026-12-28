@@ -520,31 +520,6 @@ async fn launch_turn(
 ) -> ChatSendResponse {
     // Model của điều phối có dạng `agy:<model>@<tài khoản>`: tách tài khoản ra khỏi tên model
     super::provider::normalize_account_model(&mut req);
-    // Project ở máy khác: mount về đây và chạy agent trên điểm mount. Làm trước khi chụp snapshot
-    // để lượt tự gửi lại (retry) dùng luôn điểm mount, không mount lại theo đường dẫn của máy gửi.
-    // Project gốc của máy gửi (trước khi đổi thành điểm mount): dùng để nhóm conversation đúng project
-    let origin_project = req
-        .remote_project
-        .as_ref()
-        .map(|r| r.project_path.trim().to_string())
-        .unwrap_or_default();
-    if let Some(remote) = req.remote_project.take() {
-        match crate::fsmount::resolve_chat_project(&remote).await {
-            Ok(mounted) => {
-                req.project_path = mounted.mount_point.to_string_lossy().into_owned();
-            }
-            Err(error) => {
-                return ChatSendResponse {
-                    ok: false,
-                    conversation_id: req.conversation_id,
-                    project_path: remote.project_path,
-                    error,
-                    source: String::new(),
-                    delivery: String::new(),
-                };
-            }
-        }
-    }
     let request_snapshot = req.clone();
     let trimmed_prompt = req.prompt.trim().to_string();
     let images_in = std::mem::take(&mut req.images);
@@ -656,23 +631,9 @@ async fn launch_turn(
         crate::agy_account::AccountKey::Main
     };
 
-    // Nếu conversation vừa chạy trên máy phụ rồi chuyển lại về máy chính: chèn phần ngữ cảnh mới.
-    // Mốc đồng bộ chỉ được ghi sau khi tiến trình khởi chạy (`peer_commits`), nên lượt lỗi hoặc gửi lại lấy lại delta.
-    let mut peer_commits: Vec<(String, i64)> = Vec::new();
-    let prompt_with_peer = if is_resume && origin_project.is_empty() {
-        match crate::bridge::take_peer_delta_for_local(&clean_conv_id).await {
-            Some(delta) if !delta.text.is_empty() => {
-                peer_commits = delta.commits;
-                format!("{}{user_text}", delta.text)
-            }
-            _ => user_text.clone(),
-        }
-    } else {
-        user_text.clone()
-    };
     // Khối `[Tệp đính kèm]` (đường dẫn tuyệt đối trên máy chạy lượt) đi vào prompt của mọi provider:
     // Claude (text của dòng user), agy (ACP và hub), Codex (text của lượt, kể cả steer)
-    let prompt_with_peer = format!("{prompt_with_peer}{}", attachments::file_block(&files));
+    let prompt_with_files = format!("{user_text}{}", attachments::file_block(&files));
     // Với cuộc hội thoại Claude mới ở PM Mode, cấp trước UUID (--session-id) để ngữ cảnh PM
     // ngay ở lượt đầu đã có `parentConversationId` thật (tránh model gửi kế hoạch với id "new").
     let pre_claude_sid = if provider == Provider::ClaudeCli && !is_resume && req.pm_mode {
@@ -699,7 +660,7 @@ async fn launch_turn(
     let (prompt_for_cli, pm_commit) = crate::delegation::maybe_inject_pm_context(
         pm_conv_id,
         &effective_cwd,
-        &prompt_with_peer,
+        &prompt_with_files,
         req.pm_mode,
         provider_source(provider),
     );
@@ -740,20 +701,11 @@ async fn launch_turn(
             (bin, built_args, payload)
         }
         Provider::Agy => {
-            // Project trên mount: nhắc agent dùng thư mục mount, vì conversation cũ có thể nhớ đường dẫn khác
-            let agy_text = if crate::fsmount::is_mount_path(&effective_cwd) {
-                format!(
-                    "{prompt_for_cli}{}",
-                    attachments::agy_workdir_note(&effective_cwd)
-                )
-            } else {
-                prompt_for_cli.clone()
-            };
             let bin = match agy_bin() {
                 Ok(bin) => bin,
                 Err(e) => return tool_missing_response(&req, e),
             };
-            agy_prompt = Some(attachments::agy_prompt(&agy_text, &images));
+            agy_prompt = Some(attachments::agy_prompt(&prompt_for_cli, &images));
             // Luôn toàn quyền: `agy acp --dangerously-skip-permissions` (agy không hỏi từng lệnh)
             (bin, agy_acp_args(req.agent_name.trim(), true), None)
         }
@@ -852,9 +804,6 @@ async fn launch_turn(
                     eprintln!(
                         "[CHAT_QUEUE] conv='{clean_conv_id}' chèn tin nhắn vào lượt Codex đang chạy (steer)"
                     );
-                    if !peer_commits.is_empty() {
-                        crate::bridge::commit_peer_delta(&clean_conv_id, &peer_commits);
-                    }
                     if let Some(c) = pm_commit.clone() {
                         crate::delegation::commit_pm_context(c, &clean_conv_id);
                     }
@@ -899,7 +848,6 @@ async fn launch_turn(
             request: request_snapshot,
             attempt,
             provider,
-            origin_project,
             autonomous: false,
             delegated_root: delegated_root.clone(),
         };
@@ -917,9 +865,6 @@ async fn launch_turn(
         .await
         {
             Ok(cid) => {
-                if !peer_commits.is_empty() {
-                    crate::bridge::commit_peer_delta(&cid, &peer_commits);
-                }
                 if let Some(c) = pm_commit.clone() {
                     crate::delegation::commit_pm_context(c, &cid);
                 }
@@ -963,9 +908,6 @@ async fn launch_turn(
                 eprintln!(
                     "[CLAUDE_SESSION] conv='{clean_conv_id}' chèn tin nhắn vào lượt đang chạy (steer)"
                 );
-                if !peer_commits.is_empty() {
-                    crate::bridge::commit_peer_delta(&clean_conv_id, &peer_commits);
-                }
                 if let Some(c) = pm_commit.clone() {
                     crate::delegation::commit_pm_context(c, &clean_conv_id);
                 }
@@ -990,7 +932,6 @@ async fn launch_turn(
                     request: request_snapshot,
                     attempt,
                     provider,
-                    origin_project,
                     autonomous: false,
                     delegated_root: delegated_root.clone(),
                 };
@@ -1006,9 +947,6 @@ async fn launch_turn(
                         source: provider_source(provider).to_string(),
                         delivery: String::new(),
                     };
-                }
-                if !peer_commits.is_empty() {
-                    crate::bridge::commit_peer_delta(&clean_conv_id, &peer_commits);
                 }
                 if let Some(c) = pm_commit.clone() {
                     crate::delegation::commit_pm_context(c, &clean_conv_id);
@@ -1067,7 +1005,6 @@ async fn launch_turn(
                         request: request_snapshot,
                         attempt,
                         provider,
-                        origin_project,
                         autonomous: false,
                         delegated_root: delegated_root.clone(),
                     };
@@ -1075,9 +1012,6 @@ async fn launch_turn(
                     ctx.emit(&cid, String::new(), "starting", String::new());
                     crate::agy_account::request_refresh_for(&agy_account);
                     spawn_agy_sync(cid.clone(), 2200);
-                    if !peer_commits.is_empty() {
-                        crate::bridge::commit_peer_delta(&cid, &peer_commits);
-                    }
                     if let Some(c) = pm_commit.clone() {
                         crate::delegation::commit_pm_context(c, &cid);
                     }
@@ -1185,10 +1119,6 @@ async fn launch_turn(
             };
         }
     };
-    // Tiến trình đã khởi chạy thành công: delta đã vào lượt này, ghi mốc đồng bộ
-    if !peer_commits.is_empty() {
-        crate::bridge::commit_peer_delta(&clean_conv_id, &peer_commits);
-    }
 
     let pid = child.id().unwrap_or(0);
     let ctx = TurnCtx {
@@ -1201,7 +1131,6 @@ async fn launch_turn(
         request: request_snapshot,
         attempt,
         provider,
-        origin_project,
         autonomous: false,
         delegated_root,
     };

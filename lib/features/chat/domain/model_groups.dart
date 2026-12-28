@@ -95,17 +95,14 @@ const List<String> kCodexEffortLevels = [
   'xhigh',
 ];
 
-String _localModelId(String id) =>
-    id.startsWith('peer:') ? id.substring('peer:'.length) : id;
-
 String _bareModelId(String id) {
-  final raw = _localModelId(id);
+  final raw = id;
   final colon = raw.indexOf(':');
   return colon < 0 ? raw : raw.substring(colon + 1);
 }
 
 bool isCodexModelId(String id) {
-  final raw = _localModelId(id).toLowerCase();
+  final raw = id.toLowerCase();
   return raw.startsWith('codex:') ||
       raw.startsWith('codex-cli:') ||
       RegExp(r'^(gpt[-_ ]|o[1-9](?:[-_ ]|$))').hasMatch(raw);
@@ -161,7 +158,7 @@ String _groupLabel(String groupId, String advertised, List<String> levels) {
   final bare = _bareModelId(groupId);
   final label = _stripEffortSuffixFromLabel(advertised, levels);
   if (bare.isEmpty) {
-    return switch (_localModelId(groupId)) {
+    return switch (groupId) {
       'codex:' || 'codex-cli:' => 'Codex',
       'claude-cli:' => 'Claude Code',
       'agy:' => 'Antigravity',
@@ -208,13 +205,12 @@ String formatModelDisplay(
 }) {
   final raw = id.trim();
   if (raw.isEmpty) return '';
-  final baseId = _localModelId(raw);
+  final baseId = raw;
   final levels = _effectiveLevelsFor(raw, effortLevels);
   final parsed = parseModelId(raw, levels: levels);
   final effort = explicitEffort.trim().isNotEmpty
       ? explicitEffort.trim().toLowerCase()
       : parsed.effort;
-  final peer = raw.startsWith('peer:');
   final qualified = baseId.contains(':')
       ? [baseId]
       : [
@@ -230,8 +226,6 @@ String formatModelDisplay(
       [
             raw,
             parsed.groupId,
-            if (peer)
-              for (final key in qualified) 'peer:$key',
             ...qualified,
           ]
           .map((key) => labels[key] ?? '')
@@ -303,7 +297,6 @@ int _effortRank(String? effort, List<String> levels) {
 /// Kiểm tra một nhóm model agy có phải họ Gemini (không phải Orchestrator) để xếp ưu tiên lên trên.
 bool isPriorityGeminiGroup(ModelGroup group) {
   var rawId = group.id.toLowerCase();
-  if (rawId.startsWith('peer:')) rawId = rawId.substring('peer:'.length);
   if (rawId.startsWith('agy:')) rawId = rawId.substring('agy:'.length);
   final lowerLabel = group.label.trim().toLowerCase();
   final isOrchestrator =
@@ -315,18 +308,16 @@ bool isPriorityGeminiGroup(ModelGroup group) {
 }
 
 int _selectionSectionRank(ModelGroup group) {
-  final peer = group.id.startsWith('peer:');
-  final raw = peer ? group.id.substring('peer:'.length) : group.id;
-  final providerRank = raw.startsWith('claude-cli:')
+  final raw = group.id;
+  return raw.startsWith('claude-cli:')
       ? 0
       : raw.startsWith('codex:')
       ? 2
       : 1;
-  return (peer ? 3 : 0) + providerRank;
 }
 
 /// Sắp xếp các nhóm model cho menu chọn model:
-/// - Giữ thứ tự 6 khối: Claude → Antigravity → Codex (máy chính), rồi Claude → Antigravity → Codex (máy phụ).
+/// - Giữ thứ tự 3 khối: Claude → Antigravity → Codex.
 /// - Trong mỗi khối Antigravity (agy), đưa các model Gemini lên trên trước các model khác,
 ///   giữ nguyên thứ tự tương đối trong từng nhóm con.
 List<ModelGroup> sortModelGroupsForSelection(List<ModelGroup> groups) {
@@ -337,8 +328,8 @@ List<ModelGroup> sortModelGroupsForSelection(List<ModelGroup> groups) {
     final secA = _selectionSectionRank(a.$2);
     final secB = _selectionSectionRank(b.$2);
     if (secA != secB) return secA.compareTo(secB);
-    // Trong khối Antigravity (rank 1 = máy chính, rank 4 = máy phụ): ưu tiên Gemini lên trên
-    if (secA == 1 || secA == 4) {
+    // Trong khối Antigravity (rank 1): ưu tiên Gemini lên trên
+    if (secA == 1) {
       final priA = isPriorityGeminiGroup(a.$2) ? 0 : 1;
       final priB = isPriorityGeminiGroup(b.$2) ? 0 : 1;
       if (priA != priB) return priA.compareTo(priB);

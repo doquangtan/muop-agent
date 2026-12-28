@@ -150,31 +150,39 @@ class UpdateConfigResult {
       UpdateConfigResult(ok: false, error: error);
 }
 
-/// Bản phát hành mới nhất cho app di động (`mobile` trong `UpdateStatus`).
-/// Độc lập với pha cập nhật của nhóm server + UI: lấy từ manifest, không phụ thuộc phiên bản máy chủ.
-class MobileRelease {
-  const MobileRelease({
+/// Bản phát hành mới nhất cho ứng dụng trên THIẾT BỊ ĐANG KẾT NỐI (`client` trong `UpdateStatus`).
+/// Độc lập với pha cập nhật của máy chủ + giao diện của máy đang kết nối: lấy từ manifest, không phụ thuộc
+/// phiên bản máy chủ. Máy chỉ cài client dùng các đường tải này để tự cập nhật.
+class ClientRelease {
+  const ClientRelease({
     this.latestVersion,
     this.publishedAt,
     this.notes = '',
     this.apkUrl,
+    this.linuxUiUrl,
+    this.macosPkgUrl,
   });
 
   final String? latestVersion;
   final String? publishedAt;
   final String notes;
   final String? apkUrl;
+  final String? linuxUiUrl;
+  final String? macosPkgUrl;
 
   /// Server đã kiểm tra manifest và có số phiên bản để so sánh.
   bool get hasVersion => latestVersion != null && latestVersion!.isNotEmpty;
 
-  factory MobileRelease.fromJson(Object? raw) {
-    if (raw is! Map) return const MobileRelease();
-    return MobileRelease(
+  /// Đọc khối `client`; máy chủ cũ chỉ có khối `mobile` (không có URL gói desktop) vẫn dùng được.
+  factory ClientRelease.fromJson(Object? raw) {
+    if (raw is! Map) return const ClientRelease();
+    return ClientRelease(
       latestVersion: _nullableString(raw['latestVersion']),
       publishedAt: _nullableString(raw['publishedAt']),
       notes: _cleanString(raw['notes']),
       apkUrl: _nullableString(raw['apkUrl']),
+      linuxUiUrl: _nullableString(raw['linuxUiUrl']),
+      macosPkgUrl: _nullableString(raw['macosPkgUrl']),
     );
   }
 }
@@ -197,7 +205,7 @@ class UpdateStatus {
     this.blockedReason,
     this.apkUrl,
     this.installCommand,
-    this.mobile = const MobileRelease(),
+    this.client = const ClientRelease(),
     this.config = const UpdateConfig(),
   });
 
@@ -217,8 +225,8 @@ class UpdateStatus {
   final String? apkUrl;
   final String? installCommand;
 
-  /// Bản phát hành cho app di động, tách khỏi `state`/`latestVersion` của nhóm server + UI.
-  final MobileRelease mobile;
+  /// Bản phát hành cho ứng dụng trên thiết bị đang kết nối, tách khỏi `state`/`latestVersion` của máy chủ.
+  final ClientRelease client;
   final UpdateConfig config;
 
   /// `state == idle` và `latestVersion == currentVersion` (hoặc không mới hơn) nghĩa là đã mới nhất.
@@ -270,7 +278,7 @@ class UpdateStatus {
       blockedReason: _nullableString(json['blockedReason']),
       apkUrl: _nullableString(json['apkUrl']),
       installCommand: _nullableString(json['installCommand']),
-      mobile: MobileRelease.fromJson(json['mobile']),
+      client: ClientRelease.fromJson(json['client'] ?? json['mobile']),
       config: UpdateConfig.fromJson(json['config']),
     );
   }
@@ -294,7 +302,7 @@ class UpdateStatus {
     Object? blockedReason = _sentinel,
     Object? apkUrl = _sentinel,
     Object? installCommand = _sentinel,
-    MobileRelease? mobile,
+    ClientRelease? client,
     UpdateConfig? config,
   }) {
     return UpdateStatus(
@@ -325,7 +333,7 @@ class UpdateStatus {
       installCommand: identical(installCommand, _sentinel)
           ? this.installCommand
           : installCommand as String?,
-      mobile: mobile ?? this.mobile,
+      client: client ?? this.client,
       config: config ?? this.config,
     );
   }
@@ -462,8 +470,8 @@ int compareVersions(String a, String b) {
   return 0;
 }
 
-/// `true` khi bản phát hành di động mới hơn app đang chạy ([appVersion] nên có dạng `1.1.26-26`).
-bool isMobileUpdateAvailable(String? appVersion, MobileRelease release) {
+/// `true` khi bản phát hành mới hơn app đang chạy ([appVersion] nên có dạng `1.1.26-26`).
+bool isClientUpdateAvailable(String? appVersion, ClientRelease release) {
   final app = appVersion?.trim() ?? '';
   final latest = release.latestVersion?.trim() ?? '';
   if (app.isEmpty || latest.isEmpty) return false;

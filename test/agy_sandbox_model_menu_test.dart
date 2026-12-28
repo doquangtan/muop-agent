@@ -47,9 +47,7 @@ Future<void> pumpCanvas(
             isNewConversationMode: isNewConversation,
             isSending: false,
             activeStream: null,
-            peerHost: 'MacBook.local',
             serverBaseUrl: '',
-            isPeerSession: false,
             onSelectProject: (_) {},
             onSelectAgent: (_) {},
             onSelectModel: (m) {

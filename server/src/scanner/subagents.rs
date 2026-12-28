@@ -1098,6 +1098,7 @@ mod lane_scope_tests {
             image_count: 0,
             image_urls: Vec::new(),
             file_names: Vec::new(),
+            agy_result: None,
             pm_mode: false,
         }
     }

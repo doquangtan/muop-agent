@@ -84,7 +84,7 @@ muop-agent/
 │       ├── main.rs · models.rs · api/ (REST) · socket/ (Socket.IO) · infra/ (store SQLite, tools, platform)
 │       ├── chat/ (lượt chat theo provider) · scanner/ (transcript, SQLite agy) · claude/ · codex/ · conversation_sync.rs
 │       ├── agy_account/ · agy_auth/ · agy_hub.rs · claude_auth/ · codex_auth/ · local_auth/
-│       ├── delegation/ (PM mode) · bridge/ · fsmount/ · mcp/ · verify_job/ · context_usage/
+│       ├── delegation/ (PM mode) · mcp/ · verify_job/ · context_usage/
 │       ├── screen/ · desktop/ · ssh/ · sftp/ · docker/ · processes/ · lsp/ · explore/ · git/ · files/
 │       └── setup/ · update/ (OTA) · telegram/ · zalobot/ · bot_http.rs · proxy_tunnel/ · trash/ · web.rs
 ├── lib/                     # Flutter Pure UI Client (không dart:io truy cập file máy chủ)
@@ -335,13 +335,12 @@ lsof -i :8787
 | 8.18 | Zalo Bot: webhook, quyền theo user, lệnh `/dir /s /l /m`, nhận lại lượt sau restart | đụng Zalo Bot | `docs/handoff/8.18-zalo-bot.md` |
 | 8.18b | Telegram Bot: nút inline, tin tạm, câu hỏi AI, ảnh, quota dưới `@model`, lệnh slash | đụng Telegram Bot | `docs/handoff/8.18b-telegram-bot.md` |
 
-**Bridge & PM**
+**MCP & PM**
 
 | Mục | Nội dung | Đọc khi | File |
 | :--- | :--- | :--- | :--- |
 | 8.6u | MCP `muop-agent`, job `verify_*`, đăng ký MCP khi khởi động | đụng MCP hoặc job kiểm tra | `docs/handoff/8.6u-mcp-muop-agent-verify.md` |
-| 8.6v | Ngân sách delta/bàn giao, mốc đồng bộ, link chi tiết | đụng delta giữa máy chính/phụ | `docs/handoff/8.6v-delta-va-ban-giao.md` |
-| 8.9 | Bridge máy chính/phụ, model `peer:`, mount FUSE project, treo mount, mount thủ công | đụng bridge, fsmount, máy phụ | `docs/handoff/8.9-bridge-hai-may-fsmount.md` |
+| 8.6v | Ngân sách delta/bàn giao, mốc đồng bộ, link chi tiết | đụng delta khi đổi provider | `docs/handoff/8.6v-delta-va-ban-giao.md` |
 | 8.22 | PM mode: sự kiện, ack, slot, quota tối thiểu, sửa plan chờ duyệt, tester `test_failed`, khóa chat, đổi điều phối viên | đụng PM mode, sub-agent, kế hoạch | `docs/handoff/8.22-pm-mode-theo-su-kien.md` |
 | 8.23 | Server cô lập `MUOP_ISOLATED=1`, CLI giả, 34 kịch bản live, cách chạy | viết/chạy test PM hoặc test cô lập | `docs/handoff/8.23-test-pm-mode-co-lap.md` |
 
@@ -357,7 +356,7 @@ lsof -i :8787
 | 8.6n | `make deb`/`deb-server`, cài bằng curl, tray không có UI | đụng đóng gói Linux | `docs/handoff/8.6n-dong-goi-deb.md` |
 | 8.6o | Không hardcode đường dẫn/user/IP; dò công cụ bằng `infra::tools` | thêm lệnh ngoài hoặc đường dẫn (QUY TẮC LUÔN ÁP DỤNG) | `docs/handoff/8.6o-duong-dan-cong-cu.md` |
 | 8.6p | `explore:watch`, watcher `notify`, room theo thư mục | đụng cây explorer | `docs/handoff/8.6p-theo-doi-thu-muc-explorer.md` |
-| 8.6q | Server trên macOS: FUSE-T, quay màn hình, menu bar, gói `.pkg`, ký, LaunchAgent | đụng macOS, `.pkg`, FUSE | `docs/handoff/8.6q-server-tren-macos.md` |
+| 8.6q | Server trên macOS: quay màn hình, menu bar, gói `.pkg`, ký, LaunchAgent | đụng macOS, `.pkg` | `docs/handoff/8.6q-server-tren-macos.md` |
 | 8.6s | Chỉ mục SQLite tăng dần cho transcript agy/Claude, cache, `malloc_trim` | đụng scanner, hiệu năng/bộ nhớ server | `docs/handoff/8.6s-bo-nho-server-chi-muc.md` |
 | 8.6t | Màn Tiến trình: đo CPU/RAM theo nhân, kill, sudo | đụng màn Tiến trình | `docs/handoff/8.6t-task-manager-tien-trinh.md` |
 | 8.7 | Skill `apple-design`, `design-uiux` | thiết kế chuyển động/giao diện | `docs/handoff/8.7-skill-lien-quan.md` |

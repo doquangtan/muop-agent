@@ -44,15 +44,7 @@ pub fn root_id(id: &str) -> String {
                     .map(|m| m.thread_id)
                     .filter(|p| p != &id)
             })
-            .or_else(|| scanner::agy_parent(&id))
-            .or_else(|| {
-                let peer = store::find_local_by_peer_conversation(&id)?;
-                // A local conversation with the same raw ID takes precedence.
-                if source_exists(&id) {
-                    return None;
-                }
-                Some(peer.local_conversation_id)
-            });
+            .or_else(|| scanner::agy_parent(&id));
         let Some(parent) = parent else { return id };
         id = parent;
     }
@@ -215,7 +207,7 @@ fn stage(db: &Connection, root: &str, member: &str, seq: usize, step: AgentStep)
             WHERE s.root=?1 AND s.member=?2 AND s.stamp=?3 AND s.body IS NOT NULL
               AND (s.seq=?5 OR EXISTS(
                   SELECT 1 FROM scanned m JOIN sources o ON o.member=m.member AND o.root=?1
-                  WHERE m.member=?2 AND (m.kind='peer' OR m.epoch<>o.epoch OR m.total<o.total)))
+                  WHERE m.member=?2 AND (m.epoch<>o.epoch OR m.total<o.total)))
               AND (substr(s.id,-3)=':pm')=?4 AND NOT EXISTS(SELECT 1 FROM incoming i WHERE i.id=s.id)
             ORDER BY (s.seq=?5) DESC, s.seq LIMIT 1")?
             .query_row(params![root,member,stamp,!suffix.is_empty(),seq],|r|r.get::<_,String>(0)).optional()?
@@ -396,23 +388,12 @@ fn stage_session(db: &Connection, session: &ConversationSession) -> Result<()> {
             && !session
                 .merged_members
                 .iter()
-                .any(|s| s.id == m.conversation_id && !s.source.starts_with("peer:"))
+                .any(|s| s.id == m.conversation_id)
     }) {
         return Err(RETRY.into());
     }
     for m in &session.merged_members {
-        if m.source.starts_with("peer:") {
-            // Bridge tails slide independently. Their absence in the next tail
-            // does not mean deletion, and their local IDs must never collide.
-            let member = format!("peer:{}", m.id);
-            db.execute(
-                "INSERT OR IGNORE INTO scanned VALUES(?, 'peer','',0,0,?)",
-                params![member, i64::MAX],
-            )?;
-            for (i, step) in m.steps.iter().enumerate() {
-                stage(db, root, &member, i, step.clone())?;
-            }
-        } else if m.id != *root {
+        if m.id != *root {
             members.push((&m.id, &m.source));
         }
     }
@@ -678,13 +659,11 @@ fn visible(root: &str, project: &str) -> bool {
 }
 
 fn streams(state: &AppState) -> HashMap<String, ChatTurnStreamState> {
-    let mut active = state
+    state
         .active_streams
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    active.extend(crate::bridge::active_peer_streams());
-    active
+        .clone()
 }
 
 fn refresh(
@@ -700,8 +679,7 @@ fn refresh(
     let session = match supplied.filter(|s| s.id == root) {
         Some(s) => s,
         None => {
-            let raw = thread::session_view(root, &streams(state)).ok_or(GONE)?;
-            loaded = crate::bridge::enrich_local_session_cached(raw);
+            loaded = thread::session_view(root, &streams(state)).ok_or(GONE)?;
             &loaded
         }
     };
@@ -1279,7 +1257,7 @@ mod tests {
     #[test]
     fn equal_timestamps_across_members_expiry_and_metadata_only_revision() {
         let mut db = init(Connection::open_in_memory().unwrap()).unwrap();
-        for id in ["r", "peer:r", "claude"] {
+        for id in ["r", "other", "claude"] {
             fixture(&db, id, 1, None);
         }
         let (h, _) = commit(&mut db, "r", META).unwrap();
@@ -1292,9 +1270,9 @@ mod tests {
             .iter()
             .map(|s| s["memberId"].as_str().unwrap())
             .collect();
-        assert_eq!(members, ["claude", "peer:r", "r"]);
+        assert_eq!(members, ["claude", "other", "r"]);
         db.execute("DELETE FROM incoming", []).unwrap();
-        for id in ["r", "peer:r", "claude"] {
+        for id in ["r", "other", "claude"] {
             fixture_rows(&db, id, 1, None);
         }
         let (h2, _) = commit(&mut db, "r", r#"{"projectName":"p","status":"running"}"#).unwrap();

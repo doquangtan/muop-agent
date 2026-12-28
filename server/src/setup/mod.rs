@@ -92,10 +92,6 @@ pub struct SetupStatus {
     pub apt_packages: Vec<install::AptPackageStatus>,
     /// Lệnh cài các gói apt còn thiếu (rỗng nếu đủ). Client chạy trong terminal, không tự ghép lệnh.
     pub apt_install_command: String,
-    /// Danh sách cask Homebrew server quản lý trên macOS (xem `install::BREW_PACKAGES`); rỗng ở nơi khác
-    pub brew_packages: Vec<install::AptPackageStatus>,
-    /// Lệnh `brew install --cask ...` cho các cask còn thiếu (rỗng nếu đủ hoặc chưa có Homebrew)
-    pub brew_install_command: String,
     pub job: Option<install::JobStatus>,
     /// SSH của máy này: điều kiện bắt buộc của màn cài đặt (`ssh.ready`)
     pub ssh: ssh::SshStatus,
@@ -161,9 +157,6 @@ pub fn status(ok: bool, error: impl Into<String>) -> SetupStatus {
         .collect();
     let apt_packages = install::probe_apt();
     let apt_install_command = install::apt_install_command(&apt_packages);
-    let brew_packages = install::probe_brew();
-    let brew_available = install::find_bin("brew").is_some();
-    let brew_install_command = install::brew_install_command(&brew_packages, brew_available);
     let workspace_root = configured_workspace();
     let workspace_ready = completed && !workspace_root.is_empty();
     SetupStatus {
@@ -178,8 +171,6 @@ pub fn status(ok: bool, error: impl Into<String>) -> SetupStatus {
         tools: install::probe_all(),
         apt_packages,
         apt_install_command,
-        brew_packages,
-        brew_install_command,
         job: install::current(),
         ssh: ssh::status(),
     }
@@ -220,13 +211,6 @@ pub fn complete() -> Result<SetupStatus, String> {
     // Bắt buộc có thư mục project trước khi khởi tạo xong: từ đây mới bắt đầu quét project
     if configured_workspace().is_empty() {
         return Err("Hãy chọn thư mục project trước khi hoàn tất khởi tạo".into());
-    }
-    // Gói Homebrew bắt buộc (FUSE-T trên macOS) phải cài qua wizard trước khi hoàn tất
-    if install::probe_brew()
-        .iter()
-        .any(|p| p.required && !p.installed)
-    {
-        return Err("Cần cài FUSE-T (mục Gói Homebrew) trước khi hoàn tất khởi tạo".into());
     }
     if !store::set_app_setting(KEY_COMPLETED, "1") {
         return Err("Không lưu được trạng thái khởi tạo".into());

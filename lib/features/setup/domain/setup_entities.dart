@@ -244,15 +244,13 @@ class SetupStatus {
     required this.ssh,
     this.aptPackages = const [],
     this.aptInstallCommand = '',
-    this.brewPackages = const [],
-    this.brewInstallCommand = '',
     this.workspaceRoot = '',
     this.workspaceReady = false,
     this.platform = 'linux',
   });
 
   /// Nền tảng của máy chạy server: `linux`, `macos` hoặc `other`. Quyết định nội dung màn Khởi tạo
-  /// (mục apt và FUSE chỉ có trên Linux; macOS dùng Xcode Command Line Tools).
+  /// (mục apt chỉ có trên Linux; macOS dùng Xcode Command Line Tools).
   final String platform;
 
   /// Server đang chạy trên macOS
@@ -272,12 +270,6 @@ class SetupStatus {
 
   /// Lệnh cài các gói còn thiếu (rỗng nếu đủ); server tạo, client chạy trong terminal
   final String aptInstallCommand;
-
-  /// Các cask Homebrew server quản lý trên macOS (FUSE-T...), kèm trạng thái đã cài
-  final List<SetupAptPackage> brewPackages;
-
-  /// Lệnh `brew install --cask ...` cho các cask còn thiếu (rỗng nếu đủ hoặc chưa có Homebrew)
-  final String brewInstallCommand;
 
   /// Đã vào màn hình chính ít nhất một lần (hoặc đã bỏ qua bước đăng nhập)
   final bool completed;
@@ -329,10 +321,6 @@ class SetupStatus {
           .map((e) => SetupAptPackage.fromJson(Map<String, dynamic>.from(e as Map)))
           .toList(),
       aptInstallCommand: json['aptInstallCommand'] as String? ?? '',
-      brewPackages: (json['brewPackages'] as List<dynamic>? ?? const [])
-          .map((e) => SetupAptPackage.fromJson(Map<String, dynamic>.from(e as Map)))
-          .toList(),
-      brewInstallCommand: json['brewInstallCommand'] as String? ?? '',
       workspaceRoot: json['workspaceRoot'] as String? ?? '',
       workspaceReady: json['workspaceReady'] as bool? ?? false,
       platform: json['platform'] as String? ?? 'linux',
@@ -359,7 +347,5 @@ class SetupStatus {
       workspaceRoot.isEmpty ||
       // Chỉ cần một CLI đã chọn được cài là đủ (chọn cả hai thì cài thêm sau cũng không chặn)
       !selectedClis.any(isInstalled) ||
-      tools.any((t) => t.group == 'base' && !t.installed) ||
-      // macOS: gói Homebrew bắt buộc (FUSE-T) phải cài qua wizard
-      brewPackages.any((p) => p.required && !p.installed);
+      tools.any((t) => t.group == 'base' && !t.installed);
 }

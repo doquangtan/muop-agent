@@ -1215,145 +1215,6 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
     // --- 7. Files & FS Ops ---
     add_path(
         &mut paths,
-        "/api/fs/stat",
-        "get",
-        op(
-            "Files & FS Ops",
-            "fsStat",
-            "Lấy metadata của tệp/thư mục trong workspace",
-            "Kiểm tra tồn tại, kích thước, mtime, mode (trong phạm vi workspaceRoot).",
-            vec![q_param("path", "string", true, "Đường dẫn tuyệt đối")],
-            None,
-            json_ok_schema(schema_ref("FsStatResponse")),
-        ),
-    );
-    add_path(
-        &mut paths,
-        "/api/fs/list",
-        "get",
-        op(
-            "Files & FS Ops",
-            "fsList",
-            "Liệt kê thư mục trong workspace",
-            "Sắp xếp theo tên.",
-            vec![q_param(
-                "path",
-                "string",
-                true,
-                "Đường dẫn thư mục tuyệt đối",
-            )],
-            None,
-            json_ok_schema(json!({ "type": "object" })),
-        ),
-    );
-    add_path(
-        &mut paths,
-        "/api/fs/read",
-        "get",
-        op(
-            "Files & FS Ops",
-            "fsRead",
-            "Đọc tệp dạng nhị phân theo offset/length",
-            "length tối đa 16MB mỗi lần; trả header X-Fs-Size và X-Fs-Eof.",
-            vec![
-                q_param("path", "string", true, "Đường dẫn tệp"),
-                q_param("offset", "integer", false, "Byte bắt đầu"),
-                q_param("length", "integer", false, "Số byte đọc (max 16MB)"),
-            ],
-            None,
-            binary_ok("application/octet-stream"),
-        ),
-    );
-    add_path(
-        &mut paths,
-        "/api/fs/write",
-        "put",
-        op(
-            "Files & FS Ops",
-            "fsWrite",
-            "Ghi nội dung nhị phân vào tệp",
-            "Ghi tệp tạm rồi rename atomic.",
-            vec![q_param("path", "string", true, "Đường dẫn tệp")],
-            Some(json!({
-                "required": true,
-                "content": { "application/octet-stream": { "schema": { "type": "string", "format": "binary" } } }
-            })),
-            json_ok_schema(schema_ref("OkResponse")),
-        ),
-    );
-    add_path(
-        &mut paths,
-        "/api/fs/patch",
-        "put",
-        op(
-            "Files & FS Ops",
-            "fsPatch",
-            "Ghi từng đoạn nhị phân tại chỗ (dùng cho FUSE mount)",
-            "Body gồm các khung offset(u64 LE) + length(u32 LE) + bytes.",
-            vec![
-                q_param("path", "string", true, "Đường dẫn tệp"),
-                q_param("truncate", "integer", false, "Kích thước cắt trước khi ghi"),
-            ],
-            Some(json!({
-                "required": true,
-                "content": { "application/octet-stream": { "schema": { "type": "string", "format": "binary" } } }
-            })),
-            json_ok_schema(schema_ref("OkResponse")),
-        ),
-    );
-    add_path(
-        &mut paths,
-        "/api/fs/mkdir",
-        "post",
-        op(
-            "Files & FS Ops",
-            "fsMkdir",
-            "Tạo thư mục mới",
-            "Tạo thư mục trong phạm vi workspace.",
-            vec![],
-            Some(json_body(
-                json!({ "type": "object", "required": ["path"], "properties": { "path": { "type": "string" } } }),
-                json!({ "path": "/path/to/dir" }),
-            )),
-            json_ok_schema(schema_ref("OkResponse")),
-        ),
-    );
-    add_path(
-        &mut paths,
-        "/api/fs/delete",
-        "post",
-        op(
-            "Files & FS Ops",
-            "fsDelete",
-            "Xóa tệp hoặc thư mục",
-            "recursive=false với thư mục có con sẽ trả 409 not_empty.",
-            vec![],
-            Some(json_body(
-                json!({ "type": "object", "required": ["path"], "properties": { "path": { "type": "string" }, "recursive": { "type": "boolean" } } }),
-                json!({ "path": "/path/to/target", "recursive": false }),
-            )),
-            json_ok_schema(schema_ref("OkResponse")),
-        ),
-    );
-    add_path(
-        &mut paths,
-        "/api/fs/rename",
-        "post",
-        op(
-            "Files & FS Ops",
-            "fsRename",
-            "Đổi tên hoặc di chuyển tệp/thư mục",
-            "Hỗ trợ overwrite=true cho tệp.",
-            vec![],
-            Some(json_body(
-                json!({ "type": "object", "required": ["from", "to"], "properties": { "from": { "type": "string" }, "to": { "type": "string" }, "overwrite": { "type": "boolean" } } }),
-                json!({ "from": "/path/a.txt", "to": "/path/b.txt", "overwrite": false }),
-            )),
-            json_ok_schema(schema_ref("OkResponse")),
-        ),
-    );
-    add_path(
-        &mut paths,
         "/api/files/list",
         "get",
         op(
@@ -1418,71 +1279,6 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
             vec![q_param("path", "string", true, "Đường dẫn tệp")],
             None,
             binary_ok("application/octet-stream"),
-        ),
-    );
-    add_path(
-        &mut paths,
-        "/api/fsmount/ensure",
-        "post",
-        op(
-            "Files & FS Ops",
-            "fsmountEnsure",
-            "Đảm bảo mount FUSE tới project máy khác",
-            "Kiểm tra FUSE và mount project về máy hiện tại.",
-            vec![],
-            Some(json_body(
-                schema_ref("RemoteProject"),
-                json!({ "urls": ["http://192.168.1.10:8787"], "projectPath": "/path/to/proj", "originHost": "host-a" }),
-            )),
-            json_ok_schema(json!({ "type": "object" })),
-        ),
-    );
-    add_path(
-        &mut paths,
-        "/api/fsmount/register",
-        "post",
-        op(
-            "Files & FS Ops",
-            "fsmountRegister",
-            "Đăng ký và thăm dò kết nối máy chính",
-            "Kiểm tra khả năng stat project trên máy chính.",
-            vec![],
-            Some(json_body(
-                schema_ref("RemoteProject"),
-                json!({ "urls": ["http://192.168.1.10:8787"], "projectPath": "/path/to/proj", "originHost": "host-a" }),
-            )),
-            json_ok_schema(json!({ "type": "object" })),
-        ),
-    );
-    add_path(
-        &mut paths,
-        "/api/fsmount/list",
-        "get",
-        op(
-            "Files & FS Ops",
-            "fsmountList",
-            "Danh sách điểm mount FUSE đang hoạt động",
-            "Liệt kê các mount đang mở trên máy chủ.",
-            vec![],
-            None,
-            json_ok_schema(json!({ "type": "object" })),
-        ),
-    );
-    add_path(
-        &mut paths,
-        "/api/fsmount/unmount",
-        "post",
-        op(
-            "Files & FS Ops",
-            "fsmountUnmount",
-            "Gỡ một điểm mount FUSE",
-            "Gỡ mount theo mountPoint.",
-            vec![],
-            Some(json_body(
-                json!({ "type": "object", "required": ["mountPoint"], "properties": { "mountPoint": { "type": "string" } } }),
-                json!({ "mountPoint": "/home/user/.local/share/muop-agent/mounts/abc" }),
-            )),
-            json_ok_schema(schema_ref("OkResponse")),
         ),
     );
 
@@ -2508,250 +2304,6 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
         ),
     );
 
-    // --- 12. Bridge ---
-    add_path(
-        &mut paths,
-        "/api/bridge/status",
-        "get",
-        op(
-            "Bridge",
-            "getBridgeStatus",
-            "Trạng thái cầu nối tới máy A",
-            "Trả url, connected, error.",
-            vec![],
-            None,
-            json_ok_schema(json!({ "type": "object" })),
-        ),
-    );
-    add_path(
-        &mut paths,
-        "/api/bridge/peer",
-        "post",
-        op(
-            "Bridge",
-            "setBridgePeer",
-            "Đặt hoặc ngắt địa chỉ máy A trong cầu nối",
-            "Truyền url rỗng để ngắt kết nối.",
-            vec![],
-            Some(json_body(
-                json!({ "type": "object", "required": ["url"], "properties": { "url": { "type": "string" } } }),
-                json!({ "url": "http://192.168.1.10:8787" }),
-            )),
-            json_ok_schema(json!({ "type": "object" })),
-        ),
-    );
-    add_path(
-        &mut paths,
-        "/api/bridge/send",
-        "post",
-        op(
-            "Bridge",
-            "bridgeSend",
-            "Gửi prompt tới máy A qua cầu nối",
-            "Tự gắn remoteProject để máy A mount workspace của máy B.",
-            vec![],
-            Some(json_body(
-                schema_ref("ChatSendRequest"),
-                json!({ "prompt": "Chạy kiểm tra trên máy A", "projectPath": "/path/to/project", "conversationId": "", "agentName": "Coordinator", "model": "claude-cli:claude-sonnet-4-5" }),
-            )),
-            json_ok_schema(schema_ref("ChatSendResponse")),
-        ),
-    );
-    add_path(
-        &mut paths,
-        "/api/bridge/continue",
-        "post",
-        op(
-            "Bridge",
-            "bridgeContinue",
-            "Chuyển tiếp conversation sang model trên máy A",
-            "Tự chèn ngữ cảnh tóm tắt lần đầu và giữ conversationId cục bộ.",
-            vec![],
-            Some(json_body(
-                schema_ref("ChatSendRequest"),
-                json!({ "conversationId": "conv-local", "prompt": "Làm tiếp bước 2", "projectPath": "/path/to/project", "model": "claude-cli:claude-sonnet-4-5" }),
-            )),
-            json_ok_schema(schema_ref("ChatSendResponse")),
-        ),
-    );
-    add_path(
-        &mut paths,
-        "/api/bridge/stop",
-        "post",
-        op(
-            "Bridge",
-            "bridgeStop",
-            "Dừng lượt chạy trên máy A",
-            "Proxy chat:stop sang máy A.",
-            vec![],
-            Some(json_body(
-                schema_ref("ConversationIdRequest"),
-                json!({ "conversationId": "conv-123" }),
-            )),
-            json_ok_schema(schema_ref("OkResponse")),
-        ),
-    );
-    add_path(
-        &mut paths,
-        "/api/bridge/respond",
-        "post",
-        op(
-            "Bridge",
-            "bridgeRespond",
-            "Proxy trả lời tương tác Claude trên máy A",
-            "Tương đương POST /api/claude/respond trên máy A.",
-            vec![],
-            Some(json_body(
-                schema_ref("ClaudeInteractionResponse"),
-                json!({ "conversationId": "conv-123", "toolUseId": "toolu_01", "decision": "approve" }),
-            )),
-            json_ok_schema(schema_ref("OkResponse")),
-        ),
-    );
-    add_path(
-        &mut paths,
-        "/api/bridge/pending",
-        "get",
-        op(
-            "Bridge",
-            "bridgePending",
-            "Proxy lấy tương tác chờ của máy A",
-            "Kiểm tra pending của conversation trên máy A.",
-            vec![q_param("conversationId", "string", true, "ID conversation")],
-            None,
-            json_ok_schema(json!({ "type": "object" })),
-        ),
-    );
-    add_path(
-        &mut paths,
-        "/api/bridge/meta",
-        "get",
-        op(
-            "Bridge",
-            "bridgeMeta",
-            "Proxy metadata model từ máy A",
-            "Lấy availableModels, modelLabels, hostname của máy A.",
-            vec![],
-            None,
-            json_ok_schema(schema_ref("MetaPayload")),
-        ),
-    );
-    add_path(
-        &mut paths,
-        "/api/bridge/quota",
-        "get",
-        op(
-            "Bridge",
-            "bridgeQuota",
-            "Proxy quota của máy A theo provider",
-            "provider: agy | claude | codex.",
-            vec![q_param(
-                "provider",
-                "string",
-                true,
-                "agy, claude hoặc codex",
-            )],
-            None,
-            json_ok_schema(schema_ref("QuotaReport")),
-        ),
-    );
-    add_path(
-        &mut paths,
-        "/api/bridge/sessions",
-        "get",
-        op(
-            "Bridge",
-            "bridgeSessions",
-            "Proxy danh sách conversation trên máy A",
-            "Trả về sessions summary của máy A.",
-            vec![],
-            None,
-            json_ok_schema(json!({ "type": "object" })),
-        ),
-    );
-    add_path(
-        &mut paths,
-        "/api/bridge/session",
-        "get",
-        op(
-            "Bridge",
-            "bridgeSession",
-            "Proxy chi tiết conversation từ máy A",
-            "Trả về ConversationSession từ máy A.",
-            vec![q_param("id", "string", true, "ID conversation")],
-            None,
-            json_ok_schema(schema_ref("ConversationSession")),
-        ),
-    );
-    add_path(
-        &mut paths,
-        "/api/bridge/attachment",
-        "get",
-        op(
-            "Bridge",
-            "bridgeAttachment",
-            "Proxy ảnh đính kèm của máy A",
-            "Truyền path, cid + uuid + i hoặc cid + codex + i.",
-            vec![
-                q_param("path", "string", false, "Đường dẫn ảnh (agy)"),
-                q_param("cid", "string", false, "Session ID (Claude hoặc Codex)"),
-                q_param("codex", "string", false, "Khóa ảnh trong rollout Codex"),
-                q_param("uuid", "string", false, "UUID bước user"),
-                q_param("i", "integer", false, "Chỉ số ảnh"),
-            ],
-            None,
-            binary_ok("image/*"),
-        ),
-    );
-    add_path(
-        &mut paths,
-        "/api/bridge/fsmount",
-        "get",
-        op(
-            "Bridge",
-            "bridgeFsmountList",
-            "Danh sách mount FUSE trên máy A",
-            "Proxy danh sách mount từ máy peer.",
-            vec![],
-            None,
-            json_ok_schema(json!({ "type": "object" })),
-        ),
-    );
-    add_path(
-        &mut paths,
-        "/api/bridge/fsmount/mount",
-        "post",
-        op(
-            "Bridge",
-            "bridgeFsmountMount",
-            "Mount workspace về máy A qua bridge",
-            "Yêu cầu máy A mount thư mục project.",
-            vec![],
-            Some(json_body(
-                schema_ref("RemoteProject"),
-                json!({ "urls": ["http://192.168.1.20:8787"], "projectPath": "/path/to/proj", "originHost": "host-b" }),
-            )),
-            json_ok_schema(json!({ "type": "object" })),
-        ),
-    );
-    add_path(
-        &mut paths,
-        "/api/bridge/fsmount/unmount",
-        "post",
-        op(
-            "Bridge",
-            "bridgeFsmountUnmount",
-            "Gỡ mount trên máy A qua bridge",
-            "Gỡ điểm mount theo mountPoint.",
-            vec![],
-            Some(json_body(
-                json!({ "type": "object", "required": ["mountPoint"], "properties": { "mountPoint": { "type": "string" } } }),
-                json!({ "mountPoint": "/path/to/mount" }),
-            )),
-            json_ok_schema(schema_ref("OkResponse")),
-        ),
-    );
-
     // --- 13. Update (OTA) ---
     add_path(
         &mut paths,
@@ -2876,12 +2428,11 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
             { "name": "Projects & Trash", "description": "Quản lý project, agent/extension, MCP tools và Thùng rác" },
             { "name": "Git", "description": "Lịch sử commit, trạng thái thay đổi và git push" },
             { "name": "Plans & Interactions", "description": "Duyệt kế hoạch (Plan) và trả lời câu hỏi AI" },
-            { "name": "Files & FS Ops", "description": "Đọc/ghi tệp trong workspace và FUSE mount" },
+            { "name": "Files & FS Ops", "description": "Đọc tệp trong workspace" },
             { "name": "LSP & Code", "description": "Go to definition, references, hover, symbols và semantic tokens" },
             { "name": "SSH, SFTP & Processes", "description": "Quản lý máy SSH, SFTP và tiến trình CPU/RAM" },
             { "name": "Docker & Screen", "description": "Quản lý container Docker qua SSH và luồng chia sẻ màn hình" },
             { "name": "Auth & Setup", "description": "Đăng nhập agy/Claude, wizard khởi tạo và job verify" },
-            { "name": "Bridge", "description": "Cầu nối điều khiển giữa máy B và máy A" },
             { "name": "Update", "description": "Cập nhật OTA cho máy chủ và giao diện (Linux, macOS)" }
         ],
         "paths": Value::Object(paths),
@@ -2899,9 +2450,6 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
                 { "event": "conversation:watch", "payload": "{ conversationId, viewId, cursor? }", "ack": "{ ok, rootId, viewId, mode, throughCursor, syncId, error?, errorCode? }; vào room conversation:<rootId> trước khi chốt cursor, rồi tải trang bằng GET /api/conversation/sync. Mỗi socket một ChatView: đăng ký mới thay đăng ký cũ" },
                 { "event": "conversation:unwatch", "payload": "{ conversationId, viewId }", "ack": "{ ok, viewId }; chỉ rời đúng đăng ký của viewId" },
                 { "event": "conversation:head", "payload": "{ conversationId, viewId }", "ack": "{ ok, rootId, throughCursor }; đối soát mốc hiện tại sau khi áp dụng bộ đệm" },
-                { "event": "conversation:client", "payload": "{ protocol: 2 }", "ack": "{ ok, protocol }; máy chính (bridge) báo hỗ trợ giao thức room, không nhận room legacy của chat:send" },
-                { "event": "bridge:watch", "payload": "{ conversationId }", "ack": "{ ok, conversationId, error? }; xem trực tiếp conversation máy phụ chưa liên kết, nhận bridge:conversation:* trong room riêng" },
-                { "event": "bridge:unwatch", "payload": null, "ack": "{ ok }" },
                 { "event": "ssh:open", "payload": "{ hostId, cols, rows }", "ack": "{ ok, sessionId, error }" },
                 { "event": "ssh:attach", "payload": "{ sessionId }", "ack": "{ ok, sessionId, hostName, buffer }" },
                 { "event": "docker:logs:open", "payload": "{ sessionId, containerId, tail }", "ack": "{ ok, streamId, error }" },
@@ -2914,11 +2462,6 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
                 { "event": "session:removed", "payload": "{ id }" },
                 { "event": "conversation:update", "payload": "{ rootId, fromCursor, toCursor, upserts: [AgentStep], removedStepIds: [string], session? } chỉ phát vào room conversation:<rootId>" },
                 { "event": "conversation:stream", "payload": "{ rootId, turnId, streamSeq, stream: ChatTurnStreamState } chỉ phát vào room conversation:<rootId>; bỏ gói có streamSeq cũ hơn trong cùng turnId" },
-                { "event": "bridge:session:summary", "payload": "SessionSummary của conversation máy phụ chưa liên kết (đã đổi về project của máy này)" },
-                { "event": "bridge:conversation:update", "payload": "Gói conversation:update của máy phụ, chỉ cho socket đã bridge:watch" },
-                { "event": "bridge:conversation:stream", "payload": "Gói conversation:stream của máy phụ, chỉ cho socket đã bridge:watch" },
-                { "event": "bridge:conversation:resync", "payload": "{ peerConversationId } dữ liệu có thể đã đổi trong lúc mất kết nối: tải lại GET /api/bridge/session" },
-                { "event": "bridge:conversation:gone", "payload": "{ peerConversationId }" },
                 { "event": "quotas:update", "payload": "QuotaSnapshot" },
                 { "event": "codex:auth:update", "payload": "CodexAuthEvent" },
                 { "event": "schedule:update", "payload": "[ScheduledSendDto]" },
@@ -3026,6 +2569,22 @@ fn add_pm_delegation_paths(paths: &mut Map<String, Value>) {
                 "properties": { "planId": { "type": "string" }, "task": schema_ref("PmPlanTaskInput"), "replaces": { "type": "string" } }
             }),
             json!({ "planId": "plan-123", "task": { "id": "T2", "title": "Sửa lỗi phân trang", "prompt": "Sửa truy vấn phân trang" }, "replaces": "T1" }),
+            plan_response.clone(),
+        ),
+        (
+            "/api/delegation/plan/edit-task",
+            "editPmTask",
+            "Sửa một task chưa khởi chạy của kế hoạch đang chạy",
+            "Chỉ task planned của kế hoạch executing/needs_fix. Trường không gửi thì giữ nguyên; model rỗng bị từ chối (400); model cùng CLI điều phối viên dưới mức quota tối thiểu bị 409.",
+            json!({
+                "type": "object", "required": ["planId", "task"],
+                "properties": { "planId": { "type": "string" }, "task": { "type": "object", "required": ["id"], "properties": {
+                    "id": { "type": "string" }, "title": { "type": "string" }, "role": { "type": "string" }, "model": { "type": "string" },
+                    "scopeFiles": { "type": "array", "items": { "type": "string" } }, "dependsOn": { "type": "array", "items": { "type": "string" } },
+                    "prompt": { "type": "string" }, "acceptanceCriteria": { "type": "array", "items": { "type": "string" } },
+                    "estimatedComplexity": { "type": "string", "enum": ["small", "medium", "large"] } } } }
+            }),
+            json!({ "planId": "plan-123", "task": { "id": "T3", "model": "codex:gpt-6.2-sol-high", "prompt": "Prompt đã chỉnh" } }),
             plan_response.clone(),
         ),
         (
@@ -3572,18 +3131,6 @@ fn build_schemas() -> Value {
         }),
     );
     put(
-        "RemoteProject",
-        json!({
-            "type": "object",
-            "required": ["urls", "projectPath", "originHost"],
-            "properties": {
-                "urls": { "type": "array", "items": { "type": "string" } },
-                "projectPath": { "type": "string" },
-                "originHost": { "type": "string" }
-            }
-        }),
-    );
-    put(
         "ChatSendRequest",
         json!({
             "type": "object",
@@ -3595,7 +3142,6 @@ fn build_schemas() -> Value {
                 "agentName": { "type": "string" },
                 "model": { "type": "string" },
                 "images": { "type": "array", "items": schema_ref("ChatImageAttachment") },
-                "remoteProject": schema_ref("RemoteProject"),
                 "clientMessageId": { "type": "string", "description": "Mã do app tạo cho mỗi ý định gửi; gửi lại cùng mã không tạo lượt trùng, cùng mã khác nội dung trả clientMessageConflict" },
                 "pmMode": { "type": "boolean" }
             }

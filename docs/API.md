@@ -29,7 +29,6 @@ Tài liệu này mô tả toàn bộ REST API và sự kiện Socket.IO do Rust 
 15. [Language server và mã nguồn](#15-language-server-và-mã-nguồn)
 16. [Docker qua SSH](#16-docker-qua-ssh)
 17. [Socket.IO](#17-socketio)
-18. [Bridge (máy B điều khiển máy A)](#18-bridge-máy-b-điều-khiển-máy-a)
 26. [Cập nhật OTA (`/api/update/*` & `release-*` CLI)](#26-cập-nhật-ota-apiupdate--release--cli)
 
 ---
@@ -164,7 +163,6 @@ Phân rã cửa sổ ngữ cảnh của conversation (giống lệnh `/context`)
 }
 ```
 
-Conversation của máy phụ (bridge) không có trên máy chủ này nên trả `ok: false`; app không gọi API này cho chúng.
 
 **`sources` và `hints` (Claude, agy và Codex)**: `sources` liệt kê token theo từng file hoặc thành phần (file hướng dẫn như AGENTS.md/CLAUDE.md/GEMINI.md, file bộ nhớ, skill, MCP server, tool, system prompt, tệp đã đọc trong hội thoại...), sắp giảm dần theo `tokens`. Mục có `tokens` = 0 không được liệt kê. `hints` là gợi ý tối ưu tiếng Việt cho các file hướng dẫn/bộ nhớ lớn, tối đa 5, cảnh báo (`warn`) đứng trước. Mỗi `ContextSource` có:
 
@@ -261,7 +259,6 @@ Lượt chat chạy bất đồng bộ. Tiến độ (`conversation:stream`) và
 Hãy đọc các tệp trên bằng công cụ đọc file trước khi trả lời.
 ```
 
-Tin gửi tới máy phụ qua bridge mang cùng trường `images`, nên tệp được lưu và đường dẫn trong prompt là đường dẫn trên máy chạy lượt.
 
 Trong lịch sử, bước `USER_INPUT` KHÔNG hiện khối này: nội dung đã gỡ khối và `steps[].fileNames` là danh sách tên gốc các tệp đính kèm (bỏ trống khi không có). Tệp chỉ có tên, không có URL tải về (`imageUrls` chỉ cho ảnh). Delta/bàn giao giữa các máy ghi `[kèm N tệp]` thay cho khối thô.
 
@@ -421,10 +418,10 @@ Hiệu lực khi mức quota 5h còn lại tối thiểu > 0:
 
 | Đường giao việc | Hành vi |
 | :--- | :--- |
-| Chọn model tự động (để trống `model`), fallback khi lỗi | Model bị chặn bị bỏ qua, chọn model kế tiếp theo Priority. Không còn model khả dụng: `delegate_start` trả 409, task của kế hoạch chuyển `failed` với `failureKind: "quota_ceiling"` (`options` không có `resume`, có `quotaHint` và `suggestedModels` đã loại nhóm quota bị chặn) rồi phát `decision_required` để PM xử lý (`replace`, `skip`, `cancel`) |
+| Fallback chọn model kế tiếp khi worker đang chạy lỗi (`model` của task KHÔNG được để trống, xem dưới) | Model bị chặn bị bỏ qua, chọn model kế tiếp theo Priority. Không còn model khả dụng: `delegate_start` trả 409, task của kế hoạch chuyển `failed` với `failureKind: "quota_ceiling"` (`options` không có `resume`, có `quotaHint` và `suggestedModels` đã loại nhóm quota bị chặn) rồi phát `decision_required` để PM xử lý (`replace`, `skip`, `cancel`) |
 | Khởi chạy task của kế hoạch đã gán `model` (kể cả sau `dependsOn`) | **Không** tự chọn lại model và không tạo worker: server trả lỗi `quota_ceiling` ngay, đánh dấu task `failed` với `failureKind: "quota_ceiling"`, `options` chỉ gồm `replace`, `skip`, `cancel` (không có `resume`), kèm `quotaHint` tiếng Việt và `suggestedModels` đã loại CLI/nhóm quota bị chặn, rồi phát `decision_required` để PM xử lý (gọi `delegate_quota`, rồi `pm_add_task` với `replaces` và model CLI khác, hoặc `pm_skip_task`, hoặc chờ quota hồi / hạ mức tối thiểu) |
 | `suggestedModels` của `task_failed` | Đã loại model bị chặn; với `rate_limit` và `quota_ceiling`, loại thêm mọi model cùng nhóm quota với model lỗi |
-| `POST /api/delegation/start`, `POST /api/delegation/plan` (task có `model`), `POST /api/delegation/plan/add-task` (kể cả `replaces`), `POST /api/delegation/plan/edit` (sửa/thêm task có `model`), `POST /api/delegation/reply` đổi `model` | Chỉ định rõ model bị chặn thì từ chối bằng HTTP 409 và KHÔNG tạo task: `Model <id> bị chặn: cùng CLI với điều phối viên và quota 5h còn lại X% < mức tối thiểu Y%. Chọn model của CLI khác hoặc để trống để server tự chọn.` |
+| `POST /api/delegation/start`, `POST /api/delegation/plan` (task có `model`), `POST /api/delegation/plan/add-task` (kể cả `replaces`), `POST /api/delegation/plan/edit` (sửa/thêm task có `model`), `POST /api/delegation/reply` đổi `model` | Chỉ định rõ model bị chặn thì từ chối bằng HTTP 409 và KHÔNG tạo task: `Model <id> bị chặn: cùng CLI với điều phối viên và quota 5h còn lại X% < mức tối thiểu Y%. Chọn model của CLI khác.` |
 | Bảng Priority trong `<muop-pm-context>` | Dòng model bị chặn ghi `Bỏ qua (cùng CLI điều phối, quota 5h còn lại X% < mức tối thiểu Y%)` |
 
 `GET /api/delegation/models` trả thêm `coordinatorQuotaCeilingPct`.
@@ -440,7 +437,11 @@ Chỉ đọc quota đã lưu (DB), không gọi CLI. `conversationId` là root h
 - `models[]`: bảng Priority hiện hành: `model`, `available`, `reason` (rỗng khi khả dụng; gồm lý do quota 5h còn lại dưới mức tối thiểu), `running`, `maxConcurrent`, `quotaPct` (quota còn lại, hoặc `null`), `remainingPct` (quota 5h còn lại, hoặc `null`).
 - `advice[]`: câu khuyên tiếng Việt (CLI của điều phối viên đang bị chặn do quota 5h còn lại thấp, CLI hết quota, CLI ít việc nhất không phải của điều phối viên, và nhắc quota chỉ là cổng chặn, không dồn việc vào một CLI chỉ vì còn nhiều quota).
 
-Khối `<muop-pm-context>` (`PM_PROTOCOL` 7, bổ sung hướng dẫn xử lý `quota_ceiling` và `test_failed` sau `pm_edit_plan` ở protocol 6) hướng dẫn model chính gọi `delegate_quota` trước khi nộp kế hoạch, trước khi đổi model (`pm_add_task`/`delegate_reply`) và trước khi xử lý `task_failed`/`decision_required`. Sự kiện `task_failed` với `failureKind: "rate_limit"` hoặc `"quota_ceiling"` có thêm `quotaHint` (chuỗi tiếng Việt: nhắc gọi `delegate_quota`, đổi sang CLI khác bằng `pm_add_task` với `replaces`; riêng `quota_ceiling` nói rõ task chưa khởi chạy, không có `resume`, có thể `pm_skip_task` hoặc chờ quota reset / hạ mức tối thiểu) và `suggestedModels` đã bỏ mọi model cùng nhóm quota bị ảnh hưởng. Với `quota_ceiling`, PM KHÔNG dùng `delegate_reply` và không ép model cùng CLI; với `test_failed`, PM đọc `issues`/`recommendations`/`fixHint`, tạo worker sửa lỗi (`role: coder`) rồi giao lại kiểm tra, không tự sửa mã sản xuất trong lượt PM.
+**`model` của mỗi task là BẮT BUỘC** ở `POST /api/delegation/plan`, `plan/add-task`, `plan/edit` (task thêm mới hoặc sửa `model`): điều phối viên tự chọn Model ID theo bảng Priority + `delegate_quota`; để trống trả 400 `Task '<id>' thiếu `model`…`, không ghi gì. Schema MCP `delegate_submit_plan`/`pm_add_task` đánh dấu `model` là `required`. Server chỉ còn tự chọn model khi fallback lúc worker đang chạy lỗi.
+
+`POST /api/delegation/plan/edit-task` `{ planId, task: { id, title?, role?, model?, scopeFiles?, dependsOn?, prompt?, acceptanceCriteria?, estimatedComplexity? } }` (MCP `pm_edit_task`): điều phối viên sửa MỘT task CHƯA khởi chạy (`planned`) của kế hoạch `executing`/`needs_fix`, trường không gửi thì giữ nguyên. Nguyên tử: task đã chạy/xong/lỗi hoặc kế hoạch không chạy 409; `model` rỗng, `dependsOn` sai/tự trỏ/vòng lặp, title/prompt rỗng, không có thay đổi: 400; model cùng CLI điều phối viên dưới mức quota tối thiểu: 409; không tồn tại task: 404. Sau khi ghi, server tính lại wave và giao việc cho task đã sẵn sàng. Kế hoạch chờ duyệt vẫn dùng `pm_edit_plan`.
+
+Khối `<muop-pm-context>` (`PM_PROTOCOL` 9 (thêm `pm_edit_task`; 8: bắt buộc điền `model` từng task; trước đó 7, bổ sung hướng dẫn xử lý `quota_ceiling` và `test_failed` sau `pm_edit_plan` ở protocol 6) hướng dẫn model chính gọi `delegate_quota` trước khi nộp kế hoạch, trước khi đổi model (`pm_add_task`/`delegate_reply`) và trước khi xử lý `task_failed`/`decision_required`. Sự kiện `task_failed` với `failureKind: "rate_limit"` hoặc `"quota_ceiling"` có thêm `quotaHint` (chuỗi tiếng Việt: nhắc gọi `delegate_quota`, đổi sang CLI khác bằng `pm_add_task` với `replaces`; riêng `quota_ceiling` nói rõ task chưa khởi chạy, không có `resume`, có thể `pm_skip_task` hoặc chờ quota reset / hạ mức tối thiểu) và `suggestedModels` đã bỏ mọi model cùng nhóm quota bị ảnh hưởng. Với `quota_ceiling`, PM KHÔNG dùng `delegate_reply` và không ép model cùng CLI; với `test_failed`, PM đọc `issues`/`recommendations`/`fixHint`, tạo worker sửa lỗi (`role: coder`) rồi giao lại kiểm tra, không tự sửa mã sản xuất trong lượt PM.
 
 ### `GET /api/delegation/pm-mode?conversationId=<id>`
 
@@ -929,7 +930,6 @@ Ngay khi kết nối, server gửi: `retry:update`, `screen:status`, `setup:upda
 | `screen:authorize-pointer` | | Ack `{ ok, policy?, error? }`. Xin cấp phép dùng chuột từ xa theo chính sách máy chủ (chặn `viewer` và máy cục bộ; xem mục 25.3). |
 | `chat:send` | `ChatSendRequest` (như REST) | `ChatSendResponse`. |
 | `chat:stop` | `{ "conversationId" }` | `{ "ok": true, "stopped": <bool> }`. |
-| `conversation:client` | `{ "protocol": 2 }` | Ack `{ ok, protocol }`. Máy chính (bridge) báo đã hỗ trợ giao thức room: socket này không còn nhận room legacy `chat:send` (mục 17.5). |
 | `conversation:watch` | `{ "conversationId", "viewId", "cursor"? }` | Ack `{ ok, rootId, viewId, mode, throughCursor, syncId, resetRequired?, reason?, error?, errorCode? }`. Vào room `conversation:<rootId>` rồi chốt cursor; tải dữ liệu bằng `GET /api/conversation/sync` (mục 17.5). |
 | `conversation:unwatch` | `{ "conversationId", "viewId" }` | Ack `{ ok, viewId }`. Chỉ rời nếu khớp đăng ký hiện tại của socket; lệnh rời của đăng ký cũ không hủy đăng ký mới. |
 | `conversation:head` | `{ "conversationId", "viewId" }` | Ack `{ ok, rootId, throughCursor }` của đăng ký hiện tại (chỉ đọc, dùng để biết còn thiếu thay đổi không). `ok: false` khi view không khớp hoặc hội thoại không còn. |
@@ -1056,7 +1056,7 @@ Mỗi ChatView một socket đăng ký một room `conversation:<rootId>`. Dữ 
 **Luồng mở / nối lại (client):**
 
 1. Gắn listener `conversation:update`, `conversation:stream` TRƯỚC khi watch; tạm giữ gói đến trước khi xong.
-2. `conversation:watch {conversationId, viewId, cursor?}`. `conversationId` có thể là id con/thành viên; server chuẩn hóa về `rootId` (chuỗi bàn giao, subagent PM, liên kết máy phụ). Server vào room TRƯỚC khi chốt cursor, nên gói phát sinh trong lúc tải không bị mất. Không có cursor, hoặc cursor không hợp lệ: `mode: "latest"` (100 bước cuối). Cursor hợp lệ: `mode: "delta"` (mọi thay đổi sau cursor đến `throughCursor`).
+2. `conversation:watch {conversationId, viewId, cursor?}`. `conversationId` có thể là id con/thành viên; server chuẩn hóa về `rootId` (chuỗi bàn giao, subagent PM). Server vào room TRƯỚC khi chốt cursor, nên gói phát sinh trong lúc tải không bị mất. Không có cursor, hoặc cursor không hợp lệ: `mode: "latest"` (100 bước cuối). Cursor hợp lệ: `mode: "delta"` (mọi thay đổi sau cursor đến `throughCursor`).
 3. `GET /api/conversation/sync?syncId=<syncId>[&pageToken=<token>]`, lặp theo `nextPageToken` tới khi `hasMore: false`. Mỗi trang tối đa 100 mục (`upserts` + `removedStepIds`). Trang cuối mang `session` (metadata không có `steps`) và `stream` (trạng thái lượt tại mốc; `null` nếu không có lượt chạy). Phản hồi trang: `{ ok, rootId, mode, throughCursor, upserts, removedStepIds, hasMore, nextPageToken?, session?, stream? }`. `syncId` sống 10 phút, tối đa 128 phiên; `pageToken` là offset (bội của 100), không đoán được.
 4. Áp dụng `upserts`/`removedStepIds` theo `stepId`; chỉ tiến cursor tới `throughCursor` sau khi áp dụng trọn các trang. Xả gói `conversation:update` đã giữ: gói có `fromCursor` bằng cursor hiện có thì áp dụng, gói trùng/cũ bỏ, gói thiếu (`fromCursor` lệch) thì bù lại từ mốc liên tục cuối (watch lại với cursor đó).
 5. `conversation:head` xác nhận `throughCursor` hiện tại sau khi xả bộ đệm; còn thiếu thì lấy tiếp.
@@ -1066,136 +1066,11 @@ Mỗi ChatView một socket đăng ký một room `conversation:<rootId>`. Dữ 
 
 **`stepId`.** `<memberId>:<ordinal 20 chữ số>:<createdAt>`, ổn định khi nội dung/trạng thái/toolCalls đổi (cùng ID trong trang cuối, delta, sự kiện); `stepIndex` chỉ để hiển thị, có thể trùng hoặc lùi (agy). Bước người dùng gửi qua `POST /api/chat/send` mang `clientMessageId` khi khớp được sổ gửi.
 
+**Kết quả công cụ agy.** Khi bước `GENERIC` của model có tiêu đề thời gian agy, `content` chỉ chứa phần kết quả. Giờ bắt đầu nằm ở `createdAt`. Đối tượng `agyResult` có thể chứa `completedAt` (RFC 3339), `duration` (chuỗi của CLI, ví dụ `10s`) và `toolUseId` (khớp `toolCalls[].toolUseId` trên bước gọi). Các trường con đều tùy chọn. Cặp bước vẫn có hai `stepId` riêng để đồng bộ và phân trang. Chỉ gộp khi có đúng một lệnh và một kết quả cùng mã trong lượt đang xem. Khi thiếu lệnh gọi, giữ bản ghi kết quả để ghép sau khi tải thêm. Actions chỉ liệt kê lệnh gọi và hiển thị kết quả trong chi tiết của lệnh đó.
+
 **Mã lỗi** (`errorCode`): `not_found` (không tồn tại/đã ẩn/đã xóa: client đóng đăng ký), `pending` (hội thoại vừa tạo: lượt đang chạy nhưng transcript chưa ghi xuống đĩa nên chưa đọc được; client thử lại watch theo khoảng ngắn, hết lượt thì báo lỗi có nút thử lại, KHÔNG đóng hội thoại; chỉ trả khi `not_found` xảy ra lúc có lượt đang chạy cho đúng id), `sync_expired` (syncId hết hạn hoặc không có: watch lại từ mốc đã áp dụng), `invalid_page` (pageToken sai), `sync_failed` (chỉ mục chưa đọc đủ, thử lại). Xóa conversation: server gỡ room và phát `session:removed {id}`.
 
-**Bridge.** B gọi `conversation:client {protocol: 2}` rồi `conversation:watch` trên A cho từng root đang có người xem; mỗi cặp (địa chỉ A, conversation) dùng chung một phiên watch có đếm tham chiếu và chỉ đóng khi người xem cuối rời. Client bridge hiện KHÔNG gọi `GET /api/conversation/sync` của A: sau ACK nó ghi cursor, rồi dựng lại bản sao bằng `GET` đầy đủ qua REST (`continuation::fetch_or_cached_peer_session`). Cursor bridge chỉ ở bộ nhớ (mất khi restart B, tối đa 512 mục).
-
-**Ngoài phạm vi đã kiểm chứng tự động:** thứ tự nhiều thành viên chuỗi bàn giao, subagent PM nhiều tầng, máy phụ thật; xem mục 8.28 của `AGENTS.md`.
-
-## 18. Bridge (máy B điều khiển máy A)
-
-Server máy B kết nối tới server máy A để gửi lệnh tới agent đang chạy trên A và nhận sự kiện của A. Mã nguồn: `server/src/bridge/` (kết nối, giao thức Socket.IO tối thiểu), `server/src/api/bridge.rs` (REST). Chỉ dùng WebSocket; chưa có xác thực (chỉ dùng trong LAN/VPN tin cậy).
-
-Địa chỉ máy A lưu trong bảng `app_settings` (cột `key` = `bridge_peer_url`, `value` = `http://IP:8787`) của DB `~/.local/share/muop-agent/muop-agent.db` (`$HOME` của user chạy server). Đặt hoặc đổi bằng `POST /api/bridge/peer` (xem 18.1), không cần sửa DB tay. Server tự kết nối lại khi khởi động và khi mất kết nối (backoff 1 → 30 giây).
-
-### 18.1. REST trên máy B
-
-| Route | Body | Phản hồi |
-| :--- | :--- | :--- |
-| `GET /api/bridge/status` | | `{ url, connected, error }` |
-| `POST /api/bridge/peer` | `{ "url": "http://IP:8787" }` (rỗng để ngắt) | Trạng thái mới. Chỉ nhận `http://`. |
-| `POST /api/bridge/send` | Như `POST /api/chat/send` của A (`prompt`, `conversationId`, `projectPath`, `model`, `images`) | Ack của A (`ChatSendResponse`). Tự gắn `remoteProject` (xem mục 19.2); A mount `projectPath` của B về A và chạy agent trên đó. |
-| `POST /api/bridge/continue` | `{ "conversationId", "prompt", "projectPath", "model", "agentName", "images" }` | Gọi model trên máy A tiếp tục thực thi conversation đang có trên B: lần đầu tự chèn ngữ cảnh tóm tắt (và link `/api/session/share`), các lượt sau nối tiếp conversation liên kết trên A; phản hồi giữ `conversationId` là id cục bộ của B. |
-| `GET /api/bridge/attachment` | Query như `/api/chat/attachment` (hỗ trợ ảnh Codex và Claude) | Proxy ảnh đính kèm của lượt chạy trên máy A. |
-| `POST /api/bridge/stop` | `{ "conversationId" }` | Ack của A (`chat:stop`). |
-| `POST /api/bridge/respond` | Như `POST /api/claude/respond` của A | Proxy phản hồi của A. |
-| `GET /api/bridge/meta` | | Proxy `GET /api/meta` của A: `availableModels`, `modelLabels`, `hostname`. Lỗi kết nối: 502. |
-| `GET /api/bridge/quota?provider=<agy\|claude\|codex>` | | Proxy quota của A cho một provider. Provider khác: 400. |
-| `GET /api/bridge/sessions` | | Proxy `GET /api/sessions` của A (`{sessions: [...]}`, dạng summary). |
-| `GET /api/bridge/session?id=<id>` | | Proxy `GET /api/session?id=` của A (đầy đủ steps). `id` kiểm tra như `pending`: khác là 400. |
-| `GET /api/bridge/pending?conversationId=<id>` | | Proxy `GET /api/claude/pending?id=` của A: `{ok, conversationId, pending}`, `pending` là `null` khi không có tương tác chờ. `conversationId` chỉ nhận chữ, số, `-`, `_` (khác: 400). |
-Lỗi kết nối tới A trả HTTP 503 (`send`, `stop`) hoặc 502 (`respond`) kèm `{ ok: false, error }`. Lỗi nghiệp vụ của A (ví dụ 409 khi tương tác không còn chờ) được trả nguyên trong body.
-
-`send` gửi `prompt` nguyên văn, không thêm nhãn nguồn.
-
-**Trả lời agy:** không có route riêng. `POST /api/ai-questions/answer` của A chỉ cập nhật trạng thái hiển thị và không gửi gì tới tiến trình agy. Muốn agent nhận câu trả lời, gửi lượt mới bằng `POST /api/bridge/send` với `conversationId` của conversation đó.
-
-### 18.2. Sự kiện trên máy B
-
-Các sự kiện của A được chuyển tiếp với tiền tố `bridge:`: `bridge:session:summary` (từ `session:summary` của A), `bridge:ai-question:answered`, `bridge:retry:update`, `bridge:quotas:update`, `bridge:fsmount:update`. `chat:stream` và `session:update` của A chỉ còn được đọc cho A bản cũ chưa có giao thức room. Chi tiết conversation của A KHÔNG đi qua kênh này: B đăng ký `conversation:watch` trên A cho từng conversation đang có người xem (mục 17.5) rồi gộp vào room của root cục bộ; conversation chưa liên kết xem qua socket `bridge:watch` (nhận `bridge:conversation:{update,stream,resync,gone}`). Không chuyển `sessions:list` và `meta:update` (payload hàng trăm KB).
-
-`bridge:status` (`{ url, connected, error }`) phát khi trạng thái kết nối đổi.
-
-### 18.3. Ghi chú kỹ thuật
-
-- Client Socket.IO tự viết trên `tokio-tungstenite`, không dùng `rust_socketio` 0.6: đã kiểm chứng với server này, bản đó không nhận được payload lớn qua polling và không nhận được gì qua WebSocket (spike ngoài repo).
-- Lệnh gửi tới A dùng ack với thời hạn 30 giây. Khi chưa kết nối, lệnh bị từ chối ngay (không xếp hàng).
-
----
-
-## 19. Đọc/ghi file qua API (`/api/fs/*`)
-
-Hai phần: (a) `/api/fs/*` là API đọc/ghi file trong hệ sinh thái, mã nguồn `server/src/api/fsops.rs`; (b) mount project của máy khác về máy này qua FUSE, mã nguồn `server/src/fsmount/` (mục 19.2 đến 19.4).
-
-### 19.0. Đăng ký máy chính (`POST /api/fsmount/register`)
-
-Khi máy chính thêm máy này vào cầu nối (`POST /api/bridge/peer`), máy chính gửi `{urls, projectPath, originHost}` tới đây. Máy này kiểm tra FUSE và kết nối tới máy chính (stat thư mục gốc hệ sinh thái của máy chính). Không mount gì. Trả `{ok, origin}`, hoặc 503 với `error`. Máy chính trả thêm `registered` và `registerError` trong phản hồi `POST /api/bridge/peer`.
-
-### 19.1. Route `/api/fs/*`
-
-**Phạm vi:** mọi `path` phải là đường dẫn tuyệt đối. Không còn giới hạn theo thư mục project hay điểm mount: đọc, ghi, xóa, đổi tên có thể tác động tới bất kỳ đường dẫn nào mà user server có quyền. Symlink được giải theo đích khi đọc và ghi; xóa hoặc đổi tên symlink xử lý chính symlink, không theo vào đích.
-
-**Không có xác thực** (đồng nhất với các endpoint khác trong LAN). Server chỉ dành cho chạy local; ai truy cập được cổng 8787 đọc, ghi và xóa được file mà user server có quyền.
-
-| Route | Tham số / body | Phản hồi |
-| :--- | :--- | :--- |
-| `GET /api/fs/stat?path=` | | `{ok, path, name, isDir, size, mtime, mode}` |
-| `GET /api/fs/list?path=` | | `{ok, path, entries: [{name, isDir, size, mtime, mode}]}` (sắp theo tên) |
-| `GET /api/fs/read?path=&offset=&length=` | `length` tối đa 16MB mỗi lần | Nhị phân. Header `X-Fs-Size` (kích thước tệp), `X-Fs-Eof` (`true` khi đã tới cuối) |
-| `PUT /api/fs/write?path=` | body = nội dung tệp (nhị phân) | `{ok, path, size}`. Ghi tệp tạm rồi đổi tên, giữ quyền truy cập cũ |
-| `PUT /api/fs/patch?path=&truncate=` | body = các khung ghi: mỗi khung là `offset` (u64 LE), `length` (u32 LE), rồi dữ liệu | `{ok, size}`. Ghi từng đoạn tại chỗ (giữ inode và quyền), tạo file nếu chưa có. `truncate` đặt kích thước trước khi ghi. Máy nhận dùng cho việc đẩy các đoạn đã đổi, không gửi lại cả file |
-| `POST /api/fs/mkdir` | `{path}` | `{ok, path}` |
-| `POST /api/fs/delete` | `{path, recursive}` | `{ok, path}`. `recursive=false` với thư mục chưa rỗng: `409 not_empty` |
-| `POST /api/fs/rename` | `{from, to, overwrite}` | `{ok, from, to}`. `overwrite=true` thay thế đích nếu là tệp (ngữ nghĩa POSIX); đích là thư mục luôn bị từ chối |
-
-**Lỗi:** `{ok: false, code, error}` với mã HTTP: `400` (`invalid`, `is_dir`, `not_dir`), `404` (`not_found`), `409` (`exists`, `not_empty`), `500` (`io`). Mã `outside_root` không còn được trả về.
-
-Ví dụ:
-```bash
-curl "http://192.168.31.96:8787/api/fs/list?path=/home/john/Documents/muop-ecosystem/muop-agent"
-curl -X PUT "http://192.168.31.96:8787/api/fs/write?path=/home/john/Documents/muop-ecosystem/muop-agent/a.txt" --data-binary "hello"
-```
-
-### 19.2. Chạy agent trên project của máy khác (không cần cấu hình)
-
-Máy B chỉ cần biết địa chỉ máy A trong cầu nối (mục 18). Khi B gửi lượt chat qua `POST /api/bridge/send`, B tự gắn vào lượt chat:
-
-```json
-"remoteProject": {
-  "urls": ["http://192.168.31.96:8787", "http://127.0.0.1:8787"],
-  "projectPath": "/home/john/Documents/muop-ecosystem/muop-agent",
-  "originHost": "ASRock-X99-Taichi-Server"
-}
-```
-
-`urls` là các địa chỉ của B (IP LAN trước, loopback sau). `ChatSendRequest` của A nhận trường này (`remote_project`, không bắt buộc). Khi có trường này, A làm như sau trước khi chạy agent:
-
-1. Kiểm tra FUSE: cần `/dev/fuse` và `fusermount3` (gói `fuse3`). Thiếu thì lượt chat lỗi với thông báo rõ.
-2. Chọn địa chỉ: ưu tiên địa chỉ cùng dải `/24` với A, các địa chỉ còn lại giữ thứ tự. Thăm dò `GET /api/fs/stat?path=<projectPath>` (timeout 3 giây). Máy B đáp nhưng từ chối project (không tồn tại, nằm ngoài phạm vi) thì báo lỗi ngay, không thử địa chỉ khác.
-3. Mount: điểm mount là `$HOME/.local/share/muop-agent/mounts/<mã>` với `<mã>` là FNV-1a 64 bit của `originHost` + `projectPath`. Nếu đã có mount sống tới cùng máy gửi thì dùng lại. Mount cũ (máy gửi đổi địa chỉ, phiên chết) được gỡ bằng `fusermount3 -uz` rồi mount lại.
-4. `projectPath` của lượt chat được thay bằng điểm mount. Agent chạy trong điểm mount, mọi thao tác đọc/ghi đi qua `/api/fs/*` của máy gửi và ghi thẳng vào project của máy gửi.
-
-Route `POST /api/fsmount/ensure` chạy đúng bước 1 đến 3 với body là `remoteProject` và trả `{ok, mountPoint, origin}`. Dùng để kiểm tra thủ công; lỗi trả 503 kèm `error`.
-
-| Tình huống | Kết quả |
-| :--- | :--- |
-| Lượt chat không có `remoteProject` | Chạy trên chính máy này, như cũ |
-| Không có `/dev/fuse` hoặc `fusermount3` | Lượt chat `ok:false`, `error` nêu cách cài `fuse3` |
-| Không địa chỉ nào trả lời | `ok:false`, `error` liệt kê số địa chỉ đã thử |
-| `projectPath` không tồn tại trên máy gửi | `ok:false`, `error` lấy từ máy gửi (ví dụ `không tìm thấy`) |
-| Tự gửi lại sau rate limit | Dùng luôn điểm mount đã phân giải, không mount lại theo đường dẫn của máy gửi |
-
-### 19.3. Hành vi của mount
-
-- Đọc: mỗi lần `read` gọi `GET /api/fs/read` theo đoạn. Thuộc tính cache 1 giây.
-- Đọc file chỉ đọc nhỏ (tối đa 64MB): nội dung được tải một lần lúc mở, các lần đọc sau dùng bộ đệm.
-- Ghi: các đoạn đã ghi được giữ trong bộ nhớ và chỉ đẩy phần đã đổi bằng `PUT /api/fs/patch` khi `flush`/`fsync`/`close` (hoặc khi phần chờ vượt 16MB). Mở với `O_TRUNC` thì cắt về 0 ngay. Giới hạn 512MB mỗi file (`EFBIG` nếu vượt).
-- Đổi tên: `POST /api/fs/rename` với `overwrite=true`, trừ khi có `RENAME_NOREPLACE` (khi đó kiểm tra đích trước, có thì `EEXIST`). Các cờ khác như `RENAME_EXCHANGE` bị từ chối (`EINVAL`).
-- Thư mục và xóa: `mkdir`, `delete` (xóa thư mục chưa rỗng bị `ENOTEMPTY`), `unlink` trên thư mục bị `EISDIR`.
-- Mã lỗi từ máy gửi được đổi sang errno: `not_found` → `ENOENT`, `exists` → `EEXIST`, `not_empty` → `ENOTEMPTY`, `is_dir` → `EISDIR`, `not_dir` → `ENOTDIR`, còn lại (kể cả mất kết nối) → `EIO`.
-- Quyền: mount dùng `default_permissions`, kernel kiểm tra quyền theo mode trả về từ máy gửi. `chmod`/`chown` được chấp nhận nhưng không gửi lên máy gửi.
-- Truy cập: ACL `owner`, chỉ user chạy server truy cập được mount (không cần `allow_other` hay sửa `/etc/fuse.conf`).
-- Không có `AutoUnmount`: khi server thoát đột ngột, mount sót ở trạng thái `ENOTCONN` cho tới lần `POST /api/fsmount/ensure` hoặc lượt chat kế tiếp dọn nó.
-- Khi máy gửi mất kết nối giữa chừng, thao tác trả `EIO`. Phiên mount được giữ cho tới khi có địa chỉ/project khác hoặc server thoát.
-
-### 19.4. Giới hạn đã biết
-
-- Không có xác thực (LAN tin cậy), giống mọi endpoint khác.
-- Không hỗ trợ xattr, nên `sed -i` có thể in cảnh báo `preserving permissions ... No data available`; lệnh vẫn thành công. Quyền file mới tạo bằng `sed -i`/`mv` là quyền mặc định (0644), không giữ quyền file đích.
-- Tệp rất lớn ghi qua mount sẽ tốn RAM của máy nhận (cả file được đệm).
-- Lệnh git chạy trong điểm mount (ví dụ `git status` của agent) có thể ghi vào `.git` của máy gửi qua mount (đã thấy thư mục `.git` bị đổi thời gian sau lượt chạy thử).
-
----
+**Ngoài phạm vi đã kiểm chứng tự động:** thứ tự nhiều thành viên chuỗi bàn giao, subagent PM nhiều tầng; xem mục 8.28 của `AGENTS.md`.
 
 ## 20. SFTP trên máy SSH đã lưu
 
@@ -1223,9 +1098,9 @@ Lúc khởi động, server thoát các kết nối ControlMaster còn sót (th�
 
 ## 21. Job kiểm tra (verify) cho MCP
 
-Route mới, phục vụ tool MCP `verify_*` của máy này và cũng là đích khi project là điểm mount (máy phụ chuyển sang máy gốc). Lỗi nghiệp vụ nằm trong JSON `{ok:false, error}`, HTTP 200. Lệnh chạy không do client truyền vào: máy chủ suy ra từ manifest của project và từ chối nếu manifest khác git HEAD.
+Route mới, phục vụ tool MCP `verify_*` của máy này. Lỗi nghiệp vụ nằm trong JSON `{ok:false, error}`, HTTP 200. Lệnh chạy không do client truyền vào: máy chủ suy ra từ manifest của project và từ chối nếu manifest khác git HEAD.
 
-- `POST /api/verify/start` `{projectPath}` → `{ok, jobId, steps:[{stage, dir, command, state, exitCode}]}`. Mã job có dạng `<địa chỉ máy gốc>#<id>` khi project là mount.
+- `POST /api/verify/start` `{projectPath}` → `{ok, jobId, steps:[{stage, dir, command, state, exitCode}]}`.
 - `GET /api/verify/status?id=<jobId>` → `{ok, jobId, state: running|passed|failed|cancelled, steps, startedAt, finishedAt, logTail}`. `logTail` là 200 dòng cuối.
 - `POST /api/verify/cancel` `{id}` → `{ok, cancelled, state}`.
 
@@ -1288,7 +1163,7 @@ Bàn giao tạo một **chuỗi** trên bảng `conversation_threads(conversatio
 Giới hạn:
 - Phân trang lịch sử của chuỗi dùng `before_at` (xem mục `/api/session/steps`) và đọc đủ lịch sử của mọi thành viên. Chi tiết (`GET /api/session`) vẫn chỉ gộp phần đuôi của mỗi thành viên (khoảng 100–150 bước); phần cũ hơn được tải khi cuộn lên.
 - Chia sẻ (`/api/session/share`) vẫn chỉ đọc steps của root, chưa gộp thành viên.
-- Hàng đợi tin nhắn (`steer`/`followUp`) và tin của máy phụ chưa đi qua chuỗi.
+- Hàng đợi tin nhắn (`steer`/`followUp`) chưa đi qua chuỗi.
 - Tệp thay đổi, token và lanes của root chỉ tính theo root, không cộng thành viên.
 
 ## Ghi chú
@@ -1341,7 +1216,7 @@ API điều khiển desktop qua AT-SPI trên Linux hoặc Accessibility trên ma
 
 ### 25.1. Quy tắc phân quyền, giới hạn và mã lỗi
 
-- **Mở cho ứng dụng Flutter (LAN / Bridge / Reverse Tunnel) & chặn `viewer` ghi:** `/api/desktop/*` được gắn trong `api::router()` (`server/src/api/mod.rs`) thay vì `local_admin_router()`, để ứng dụng Flutter kết nối qua LAN, Bridge hoặc Reverse Tunnel gọi trực tiếp. Middleware `guard` (`check_access` trong `server/src/api/desktop.rs`) kiểm tra `ProxyActorContext` **trước** khi đọc JSON:
+- **Mở cho ứng dụng Flutter (LAN / Reverse Tunnel) & chặn `viewer` ghi:** `/api/desktop/*` được gắn trong `api::router()` (`server/src/api/mod.rs`) thay vì `local_admin_router()`, để ứng dụng Flutter kết nối qua LAN hoặc Reverse Tunnel gọi trực tiếp. Middleware `guard` (`check_access` trong `server/src/api/desktop.rs`) kiểm tra `ProxyActorContext` **trước** khi đọc JSON:
   - Mọi yêu cầu ghi (`method != GET`, gồm toàn bộ route `POST /api/desktop/*`) từ vai trò `viewer` bị chặn ngay bằng HTTP `403` `{"ok": false, "error": "Vai trò viewer không được phép điều khiển desktop."}`.
   - Vai trò `viewer` vẫn được phép gọi các route chỉ đọc (`GET /api/desktop/status`, `GET /api/desktop/apps`, `GET /api/desktop/policy`).
   - Riêng `POST /api/screen/input` vẫn giữ quy tắc **chỉ loopback (MCP)** và chặn kết nối từ xa lẫn Reverse Tunnel Proxy (`via_proxy == true`) với HTTP `403`.
@@ -1599,7 +1474,7 @@ Chính sách chuột gồm 2 mức (`allow` mặc định | `deny`, không mở 
   - Thành công: `{ "ok": true, "pointer": true, "applied": 3, "status": { /* ScreenStatus */ } }`
   - Bị chặn bởi chính sách `deny`: `{ "ok": false, "pointer": true, "error": "Chính sách đang chặn dùng chuột. Hãy dùng các công cụ desk_* để thao tác trực tiếp." }`
 
-#### `POST /api/screen/authorize-pointer` (Flutter qua LAN / Bridge / Reverse Tunnel)
+#### `POST /api/screen/authorize-pointer` (Flutter qua LAN / Reverse Tunnel)
 
 Kiểm tra chính sách dùng chuột trên máy chủ trước khi bật điều khiển chuột từ xa trong ứng dụng Flutter (`server/src/api/screen.rs`). Không mở hộp thoại hỏi.
 
@@ -1661,6 +1536,14 @@ Mọi endpoint trạng thái và sự kiện Socket.IO **`update:status`** (serv
     "notes": "## Có gì mới\n- Cập nhật OTA",
     "apkUrl": "https://agents.muop.vn/assets/downloads/muop-agent-1.2.0-1.apk"
   },
+  "client": {
+    "latestVersion": "1.2.0-1",
+    "publishedAt": "2026-12-25T10:00:00Z",
+    "notes": "## Có gì mới\n- Cập nhật OTA",
+    "apkUrl": "https://agents.muop.vn/assets/downloads/muop-agent-1.2.0-1.apk",
+    "linuxUiUrl": "https://agents.muop.vn/assets/downloads/muop-agent-ui_1.2.0-1_amd64.deb",
+    "macosPkgUrl": "https://agents.muop.vn/assets/downloads/muop-agent-macos-1.2.0-1.pkg"
+  },
   "config": {
     "url": "https://agents.muop.vn",
     "autoCheck": true
@@ -1686,6 +1569,7 @@ Mọi endpoint trạng thái và sự kiện Socket.IO **`update:status`** (serv
 | `apkUrl` | `string \| null` | `<config.url>/assets/downloads/<file>` khi manifest khai báo asset `android-apk`; ngược lại `null`. |
 | `installCommand` | `string \| null` | `curl -fsSL <config.url>/install.sh | sh` cho máy khách cài thủ công; `null` khi `config.url` rỗng. |
 | `mobile` | `{ latestVersion, publishedAt, notes, apkUrl }` | Bản phát hành cho app di động (Android/iOS), TÁCH khỏi `state`/`latestVersion` của nhóm server + UI: luôn lấy từ manifest đã xác minh gần nhất (`latestVersion` là `version` của manifest, không bị ép về `currentVersion` khi server đã mới nhất). Các trường là `null`/rỗng khi chưa kiểm tra lần nào. `apkUrl` bằng `apkUrl` cấp trên. App tự so `latestVersion` với phiên bản của chính nó. |
+| `client` | `{ latestVersion, publishedAt, notes, apkUrl, linuxUiUrl, macosPkgUrl }` | Bản phát hành cho ỨNG DỤNG TRÊN THIẾT BỊ ĐANG KẾT NỐI (Android, iOS, Linux, macOS), tách khỏi `state`/`latestVersion` của máy chủ + giao diện của máy đang kết nối. Lấy từ manifest đã xác minh gần nhất; `latestVersion` là `version` thật của manifest. Mỗi URL là `<config.url>/assets/downloads/<file>` hoặc `null` khi manifest thiếu gói (`android-apk`, `linux-amd64-ui`, `macos-arm64-pkg`). Là phần mở rộng của `mobile` (giữ lại cho app cũ). Máy chỉ cài client dùng khối này để tự cập nhật. |
 | `config` | `{ url: string, autoCheck: bool }` | `url` CỐ ĐỊNH theo bản build: `https://agents.muop.vn`, chỉ đổi khi biên dịch với biến môi trường `MUOP_UPDATE_URL` (không đọc từ DB, app không sửa được). `autoCheck` lưu trong `app_settings` (`update.auto_check`). |
 
 ### 26.2. Phân quyền và mã lỗi chung

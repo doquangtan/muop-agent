@@ -6,17 +6,15 @@ class _TurnActionsSection extends StatefulWidget {
   const _TurnActionsSection({
     required this.actions,
     required this.baseUrl,
-    required this.isPeer,
     required this.initiallyExpanded,
-    required this.onTapStep,
+    required this.onTapAction,
     required this.onDownloadFile,
   });
 
   final List<TurnAction> actions;
   final String baseUrl;
-  final bool isPeer;
   final bool initiallyExpanded;
-  final ValueChanged<AgentStep> onTapStep;
+  final ValueChanged<TurnAction> onTapAction;
   final ValueChanged<String> onDownloadFile;
 
   @override
@@ -96,7 +94,7 @@ class _TurnActionsSectionState extends State<_TurnActionsSection> {
                         '${action.kind.name}-${action.toolCall?.name ?? ''}',
                       ),
                       borderRadius: BorderRadius.circular(6),
-                      onTap: () => widget.onTapStep(action.step),
+                      onTap: () => widget.onTapAction(action),
                       child: _buildAction(
                         context,
                         action,
@@ -137,7 +135,6 @@ class _TurnActionsSectionState extends State<_TurnActionsSection> {
             ChatImageThumbs(
               urls: urls,
               baseUrl: widget.baseUrl,
-              isPeer: widget.isPeer,
               alignEnd: false,
             ),
           ],
@@ -155,7 +152,7 @@ class _TurnActionsSectionState extends State<_TurnActionsSection> {
         );
       case TurnActionKind.text:
         return Text(
-          actionPreviewText(action.step.content),
+          action.step.content.trim(),
           maxLines: 2,
           overflow: TextOverflow.ellipsis,
           style: textTheme.bodySmall?.copyWith(
@@ -219,6 +216,10 @@ class _TurnActionsSectionState extends State<_TurnActionsSection> {
     final basename = path.isNotEmpty ? path.split('/').last : '';
 
     switch (tc.name) {
+      case 'call_mcp_tool':
+        actionVerb = 'MCP';
+        targetBadge = '${tc.args['ToolName'] ?? tc.summaryLabel}';
+        break;
       case 'read_file':
       case 'view_file_outline':
         icon = Icons.description_outlined;

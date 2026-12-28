@@ -49,7 +49,7 @@ class OutgoingMessage {
   final DateTime createdAt;
   final OutgoingStatus status;
 
-  /// Bước cuối trước khi gửi, để tránh nhận nhầm lịch sử cũ khi bridge thiếu clientMessageId.
+  /// Bước cuối trước khi gửi, để tránh nhận nhầm lịch sử cũ khi bước người dùng thiếu clientMessageId.
   final String afterStepKey;
   final String error;
   final String conversationId;
@@ -440,7 +440,7 @@ OutgoingDispatchState settleOutgoingFromSocket(
 }
 
 /// Đối soát các tin còn lại sau khi đã ghép theo clientMessageId.
-/// Một số máy phụ (hoặc bước trùng trong cùng cửa sổ thời gian) không trả mã tin.
+/// Một số bước (hoặc bước trùng trong cùng cửa sổ thời gian) không có mã tin.
 /// Chỉ dùng bước người dùng mới trong đúng room, khớp nội dung và số ảnh.
 /// Mỗi bước chỉ thay được đúng một tin đã gửi (lưu vĩnh viễn trong `claimedStepKeys`
 /// để tin gửi sau hoặc còn đang `sending` không ghép nhầm vào bước đã thuộc tin trước).

@@ -192,9 +192,6 @@
   document.getElementById("socketServer").innerHTML = table(["Sự kiện", "Khi nào", "Payload"], S.server.map(function (x) {
     return [x.e, x.w, x.p];
   }));
-  document.getElementById("bridgeEvents").innerHTML = S.bridge.map(function (x) {
-    return '<span class="tag" style="font-size:.8rem;padding:4px 9px">' + esc(x) + "</span>";
-  }).join("");
   document.getElementById("socketNotes").innerHTML = S.notes.map(function (x) {
     return "<li style='margin-bottom:8px'>" + md(x) + "</li>";
   }).join("");

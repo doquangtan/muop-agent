@@ -413,7 +413,7 @@ class ChatTurnStreamState {
   /// URL xác minh tài khoản Google khi agy báo `VALIDATION_REQUIRED` (Verification Required)
   final String verificationUrl;
 
-  /// Provider đang xử lý lượt (`claude-cli`, `agy`, `codex`, `codex-cli`, `peer:...`)
+  /// Provider đang xử lý lượt (`claude-cli`, `agy`, `codex`, `codex-cli`)
   final String provider;
 
   /// Model đang xử lý lượt

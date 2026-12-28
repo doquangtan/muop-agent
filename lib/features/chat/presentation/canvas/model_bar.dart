@@ -59,16 +59,12 @@ class _QuotaRingPainter extends CustomPainter {
 
 extension _CanvasExtModelBar on _ChatCanvasViewState {
   /// Model thuộc Claude Code CLI (id dạng `claude-cli:<alias>`).
-  /// Model máy phụ (`peer:` + id) được xét theo id gốc trên máy đó.
-  bool _isClaudeCliModel(String modelId) =>
-      remoteModelId(modelId).startsWith('claude-cli:');
+  bool _isClaudeCliModel(String modelId) => modelId.startsWith('claude-cli:');
 
   /// Model thuộc Claude Code CLI (`claude-cli:`), OpenAI Codex (`codex:`), hoặc Antigravity (`agy:`).
-  /// Model máy phụ (`peer:` + id) được xét theo id gốc trên máy đó.
   String _providerKeyOfModel(String modelId) {
-    final raw = remoteModelId(modelId);
-    if (raw.startsWith('claude-cli:')) return 'claude';
-    if (raw.startsWith('codex:')) return 'codex';
+    if (modelId.startsWith('claude-cli:')) return 'claude';
+    if (modelId.startsWith('codex:')) return 'codex';
     return 'agy';
   }
 
@@ -114,7 +110,6 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
         _CliModelBucket(
           id: 'local:agy@${set.accountId}',
           label: 'Agy · ${set.label}',
-          isPeer: false,
           provider: 'agy',
           groups: groups,
           accountId: set.accountId,
@@ -163,43 +158,24 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     return null;
   }
 
-  /// Nhóm theo 6 CLI theo thứ tự: `Claude`, `Agy`, `Codex`, và các bản máy phụ tương ứng.
-  /// Chỉ giữ các CLI có ít nhất một model.
+  /// Nhóm theo 3 CLI theo thứ tự: `Claude`, `Agy`, `Codex`. Chỉ giữ các CLI có ít nhất một model.
   List<_CliModelBucket> _buildCliBuckets(List<ModelGroup> groups) {
-    final host = widget.peerHost.trim();
-    final peerHost = host.isEmpty ? 'máy phụ' : host;
-    final defs = [
-      (id: 'local:claude', label: 'Claude', isPeer: false, provider: 'claude'),
-      (id: 'local:agy', label: 'Agy', isPeer: false, provider: 'agy'),
-      (id: 'local:codex', label: 'Codex', isPeer: false, provider: 'codex'),
-      (
-        id: 'peer:claude',
-        label: 'Claude - $peerHost',
-        isPeer: true,
-        provider: 'claude',
-      ),
-      (id: 'peer:agy', label: 'Agy - $peerHost', isPeer: true, provider: 'agy'),
-      (
-        id: 'peer:codex',
-        label: 'Codex - $peerHost',
-        isPeer: true,
-        provider: 'codex',
-      ),
+    const defs = [
+      (id: 'local:claude', label: 'Claude', provider: 'claude'),
+      (id: 'local:agy', label: 'Agy', provider: 'agy'),
+      (id: 'local:codex', label: 'Codex', provider: 'codex'),
     ];
     final buckets = <_CliModelBucket>[];
     for (final d in defs) {
       final matched = [
         for (final g in groups)
-          if (isPeerModel(g.id) == d.isPeer &&
-              _providerKeyOfModel(g.id) == d.provider)
-            g,
+          if (_providerKeyOfModel(g.id) == d.provider) g,
       ];
       if (matched.isNotEmpty) {
         buckets.add(
           _CliModelBucket(
             id: d.id,
             label: d.label,
-            isPeer: d.isPeer,
             provider: d.provider,
             groups: matched,
           ),
@@ -210,7 +186,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
   }
 
   /// Bộ chọn model 2 bậc:
-  /// - Bậc 1: chọn CLI (`Claude`, `Agy`, `Codex`, và bản máy phụ).
+  /// - Bậc 1: chọn CLI (`Claude`, `Agy`, `Codex`).
   /// - Bậc 2: chọn model thuộc CLI vừa chọn (kèm nút quay lại bậc 1).
   /// Chuyển nhóm giữ nguyên mức đang chọn nếu nhóm mới có, không thì dùng Medium.
   Widget _buildModelSelector(
@@ -220,7 +196,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     bool compactEffort = false,
   }) {
     final rawGroups = groupModels(
-      _getFilteredModelsForSession(),
+      widget.availableModels,
       widget.modelLabels,
       effortLevels: resolveEffortLevels(widget.effortLevels),
     );
@@ -241,9 +217,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
         ? 'local:agy@$accountSel'
         : () {
             final id = current?.id ?? widget.selectedModel;
-            final peer = isPeerModel(id);
-            final provider = _providerKeyOfModel(id);
-            return '${peer ? 'peer' : 'local'}:$provider';
+            return 'local:${_providerKeyOfModel(id)}';
           }();
     final currentCli = buckets.where((b) => b.id == currentCliId).firstOrNull;
     final effort =
@@ -268,9 +242,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
         style: textTheme.labelSmall?.copyWith(
           fontSize: isMobile ? 11 : null,
           fontWeight: isMobile ? FontWeight.w700 : FontWeight.w800,
-          color: isPeerModel(widget.selectedModel)
-              ? colorScheme.tertiary
-              : colorScheme.onSurface,
+          color: colorScheme.onSurface,
         ),
       ),
     );
@@ -323,9 +295,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
             Icon(
               Icons.memory_rounded,
               size: 13.5,
-              color: isPeerModel(widget.selectedModel)
-                  ? colorScheme.tertiary
-                  : colorScheme.primary,
+              color: colorScheme.primary,
             ),
             const SizedBox(width: 5),
           ],
@@ -417,24 +387,8 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     );
   }
 
-  /// Lọc model theo conversation: conversation trên máy chính giữ model cùng provider và cho
-  /// phép chọn thêm model máy phụ (`peer:`) để tiếp tục thực thi qua cầu nối; conversation
-  /// chạy trực tiếp trên máy phụ giữ model máy phụ cùng provider.
-  List<String> _getFilteredModelsForSession() {
-    final session = widget.session;
-    if (session == null || widget.isNewConversationMode) {
-      return widget.availableModels;
-    }
-    return modelsForConversation(
-      availableModels: widget.availableModels,
-      isNewConversation: false,
-      isPeerSession: widget.isPeerSession,
-      sessionSource: session.source,
-    );
-  }
-
   /// Tài khoản agy sandbox đang dùng cho thanh quota đầu chat (chỉ khi model là `agy:*` cục bộ).
-  /// `null` nghĩa là dùng quota theo provider thông thường (Main / Claude / Codex / máy phụ).
+  /// `null` nghĩa là dùng quota theo provider thông thường (Main / Claude / Codex).
   String? get _activeSandboxQuotaAccountId {
     final raw = (widget.agyAccountId ?? '').trim();
     if (raw.isEmpty || raw == 'main') return null;
@@ -442,7 +396,6 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
         widget.selectedModel.isNotEmpty && widget.selectedModel != 'default'
         ? widget.selectedModel
         : widget.quotaModel;
-    if (isPeerModel(model)) return null;
     if (!isAgyChatModel(model)) return null;
     return raw;
   }
@@ -547,7 +500,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
   }
 
   /// Provider của thanh quota, luôn lấy theo model đang chọn ở chatbox
-  /// (`peer:<provider>` nếu model thuộc máy bridge). Fallback về `quotaScope` nếu chưa chọn model.
+  /// Fallback về `quotaScope` nếu chưa chọn model.
   String get _quotaProvider {
     if (widget.selectedModel.isNotEmpty && widget.selectedModel != 'default') {
       return quotaScopeFromModel(widget.selectedModel);
@@ -570,9 +523,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     final groups = (report?.groups ?? const <ModelQuotaGroup>[])
         .where((g) => g.buckets.isNotEmpty)
         .toList();
-    final baseQuotaProvider = quotaProviderOf(provider);
-    if (baseQuotaProvider == kQuotaProviderClaude ||
-        baseQuotaProvider == kQuotaProviderCodex) {
+    if (provider == kQuotaProviderClaude || provider == kQuotaProviderCodex) {
       return (
         primaryGroup: groups.firstOrNull,
         fiveHourBucket: groups.firstOrNull?.fiveHourBucket,
@@ -728,9 +679,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
         conversationId != null &&
         fetch != null &&
         save != null &&
-        !widget.isPeerSession &&
-        !_isSyncLocked &&
-        (widget.blockedReason?.trim().isEmpty ?? true);
+        !_isSyncLocked;
     final hasPending =
         widget.pendingRetry != null &&
         widget.pendingRetry!.conversationId == conversationId;
@@ -1136,7 +1085,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     );
   }
 
-  /// Bảng chi tiết quota theo model đang chọn ở chatbox (máy chính hoặc máy bridge).
+  /// Bảng chi tiết quota theo model đang chọn ở chatbox.
   /// Provider chưa có dữ liệu vẫn hiện mục với lý do.
   void _showQuotaSheet(BuildContext context) {
     final sbId = _activeSandboxQuotaAccountId;
@@ -1164,7 +1113,6 @@ class _CliModelBucket {
   const _CliModelBucket({
     required this.id,
     required this.label,
-    required this.isPeer,
     required this.provider,
     required this.groups,
     this.accountId,
@@ -1172,20 +1120,18 @@ class _CliModelBucket {
 
   final String id;
   final String label;
-  final bool isPeer;
   final String provider;
   final List<ModelGroup> groups;
 
-  /// Tài khoản agy sandbox của nhóm này; null với tài khoản chính và máy phụ
+  /// Tài khoản agy sandbox của nhóm này; null với tài khoản chính
   final String? accountId;
 
   String get quotaScope {
     if (accountId != null) return '$provider@$accountId';
-    return isPeer ? '$kPeerQuotaScopePrefix$provider' : provider;
+    return provider;
   }
 
   IconData get icon {
-    if (isPeer) return Icons.lan_rounded;
     return switch (provider) {
       'claude' => Icons.terminal_rounded,
       'codex' => Icons.code_rounded,
@@ -1195,7 +1141,7 @@ class _CliModelBucket {
 }
 
 /// Nội dung popup chọn model 2 bậc bên trong `PopupMenuButton`:
-/// - Bậc 1: danh sách CLI (`Claude`, `Agy`, `Codex`, và bản máy phụ).
+/// - Bậc 1: danh sách CLI (`Claude`, `Agy`, `Codex`).
 /// - Bậc 2: danh sách model của CLI đã chọn (kèm nút quay lại bậc 1).
 class _TwoStepModelMenuEntry extends PopupMenuEntry<String> {
   const _TwoStepModelMenuEntry({
@@ -1234,7 +1180,7 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
   @override
   void initState() {
     super.initState();
-    // Chỉ có 1 CLI khả dụng (ví dụ conversation máy phụ): mở thẳng danh sách model
+    // Chỉ có 1 CLI khả dụng: mở thẳng danh sách model
     if (widget.buckets.length == 1) {
       _activeCliId = widget.buckets.first.id;
       return;
@@ -1242,18 +1188,13 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
     _reports.addAll(widget.quotaReports);
     if (widget.serverBaseUrl.isEmpty) return;
 
-    // Popup có route riêng. Chỉ tải một lần khi mở, không chờ máy phụ để hiện máy chính.
+    // Popup có route riêng. Chỉ tải một lần khi mở, không chờ từng provider.
     Future<QuotaSnapshot?>? local;
     for (final bucket in widget.buckets) {
       final scope = bucket.quotaScope;
       _reports.putIfAbsent(scope, () => QuotaReport.loading(scope));
       final Future<QuotaReport?> request;
-      if (bucket.isPeer) {
-        request = AppDependencies.bridge.fetchPeerQuota(
-          widget.serverBaseUrl,
-          provider: bucket.provider,
-        );
-      } else if (bucket.accountId != null) {
+      if (bucket.accountId != null) {
         final repo = widget.sandboxRepository;
         request = repo == null
             ? Future.value(null)
@@ -1363,7 +1304,7 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
     _CliModelBucket bucket,
   ) {
     final isCurrent = bucket.id == widget.currentCliId;
-    final accent = bucket.isPeer ? colorScheme.tertiary : colorScheme.primary;
+    final accent = colorScheme.primary;
     final report = _reports[bucket.quotaScope];
     final selected = isCurrent ? widget.selectedGroupId : null;
     final resolved = _CanvasExtModelBar._resolveQuota(
@@ -1550,7 +1491,7 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
     TextTheme textTheme,
     _CliModelBucket bucket,
   ) {
-    final accent = bucket.isPeer ? colorScheme.tertiary : colorScheme.primary;
+    final accent = colorScheme.primary;
     final canGoBack = widget.buckets.length > 1;
     final headerContent = Padding(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
@@ -1605,7 +1546,7 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
     ModelGroup group,
   ) {
     final isCurrent = group.id == widget.selectedGroupId;
-    final accent = bucket.isPeer ? colorScheme.tertiary : colorScheme.primary;
+    final accent = colorScheme.primary;
     return InkWell(
       key: Key('model-option-${group.id}'),
       onTap: () => Navigator.of(context).pop(group.id),
@@ -1616,9 +1557,7 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
             Icon(
               Icons.auto_awesome_rounded,
               size: 15,
-              color: bucket.isPeer
-                  ? colorScheme.tertiary
-                  : isCurrent
+              color: isCurrent
                   ? colorScheme.primary
                   : colorScheme.onSurfaceVariant,
             ),

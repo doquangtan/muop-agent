@@ -21,9 +21,6 @@ enum _ChatLockKind {
   /// Mất kết nối hoặc lỗi đồng bộ / tải chi tiết (tắt spinner, cho phép "Thử lại").
   syncError,
 
-  /// Máy phụ (bridge peer) mất kết nối.
-  peerBlocked,
-
   /// Kế hoạch PM của chuỗi conversation đang chạy.
   pmLocked,
 
@@ -187,16 +184,12 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
 
   bool get _isSyncLocked => _syncInteractionLock() != null;
 
-  /// Lý do khóa khung chat: đồng bộ/tải, peer mất kết nối, lịch gửi lại (retry) đang đếm ngược,
+  /// Lý do khóa khung chat: đồng bộ/tải, lịch gửi lại (retry) đang đếm ngược,
   /// hoặc conversation đang có tin hẹn giờ chờ gửi. Null nếu được nhắn bình thường.
   /// Hủy (hoặc gửi ngay, hoặc tin đã gửi) thì khung mở lại.
   _ChatLock? _composerLock() {
     final syncLock = _syncInteractionLock();
     if (syncLock != null) return syncLock;
-    final peer = widget.blockedReason?.trim();
-    if (peer != null && peer.isNotEmpty) {
-      return _ChatLock(kind: _ChatLockKind.peerBlocked, reason: peer);
-    }
     final sid = widget.session?.id;
     if (sid == null || sid.isEmpty) return null;
     final pmLock = _pmLockForSession(sid);
@@ -1374,20 +1367,10 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                 builder: (context, constraints) {
                   final compactControls =
                       isMobile || constraints.maxWidth < 540;
-                  // Khóa chỉ khi có lý do chặn thật (peer mất kết nối, đếm ngược, hẹn giờ).
+                  // Khóa chỉ khi có lý do chặn thật (đồng bộ, đếm ngược, hẹn giờ).
                   // Đang stream thì vẫn gõ và gửi được: gửi lúc này là gửi chèn vào lượt đang chạy.
                   final composerLocked = _composerBlockReason() != null;
-                  final continuingViaBridge =
-                      isPeerModel(widget.selectedModel) &&
-                      !widget.isPeerSession &&
-                      widget.session != null &&
-                      !widget.isNewConversationMode;
-                  final peerLabel = widget.peerHost.trim().isEmpty
-                      ? 'máy phụ'
-                      : widget.peerHost.trim();
-                  final hintText = continuingViaBridge
-                      ? 'Tiếp tục trên $peerLabel...'
-                      : isTurnRunning
+                  final hintText = isTurnRunning
                       ? (compactControls
                             ? 'Nhắn thêm khi đang chạy…'
                             : 'Nhắn thêm để chèn vào lượt đang chạy…')
@@ -1518,7 +1501,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                     controller: _promptController,
                     focusNode: _inputFocusNode,
                     // Đang chạy không bị khóa: ô nhập vẫn gõ được (gửi chèn).
-                    // Khi có bất kỳ lý do khóa nào (đồng bộ, tải, mất kết nối, đếm ngược, peer): khóa hẳn.
+                    // Khi có bất kỳ lý do khóa nào (đồng bộ, tải, mất kết nối, đếm ngược): khóa hẳn.
                     enabled: !composerLocked,
                     readOnly: composerLocked,
                     minLines: 1,
@@ -1594,9 +1577,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     required bool highContrast,
   }) {
     final isLoading = lock.kind == _ChatLockKind.syncLoading;
-    final isError =
-        lock.kind == _ChatLockKind.syncError ||
-        lock.kind == _ChatLockKind.peerBlocked;
+    final isError = lock.kind == _ChatLockKind.syncError;
     final isPmLocked = lock.kind == _ChatLockKind.pmLocked;
     final accent = isError
         ? colorScheme.error
@@ -1630,11 +1611,6 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
         lock.reason.toLowerCase().contains('mất kết nối')
             ? Icons.cloud_off_rounded
             : Icons.sync_problem_rounded,
-        size: 16,
-        color: accent,
-      ),
-      _ChatLockKind.peerBlocked => Icon(
-        Icons.cloud_off_rounded,
         size: 16,
         color: accent,
       ),

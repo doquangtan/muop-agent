@@ -75,13 +75,13 @@ fn active_plan(root: &str) -> Option<PmPlanDto> {
         .find(|plan| is_switchable_status(&plan.status))
 }
 
-/// Model hợp lệ: không rỗng, không phải model máy phụ, nằm trong danh sách model hiện có
+/// Model hợp lệ: không rỗng, nằm trong danh sách model hiện có
 fn validate_model(model: &str, available: &[String]) -> Result<String, Failure> {
     let model = model.trim();
     if model.is_empty() {
         return Err((400, "Thiếu model của điều phối viên mới.".to_string()));
     }
-    if model.starts_with("peer:") || !available.iter().any(|m| m == model) {
+    if !available.iter().any(|m| m == model) {
         return Err((
             400,
             format!("Model `{model}` không có trong danh sách model hiện có."),
@@ -619,7 +619,6 @@ where
             agent_name: String::new(),
             model: model.clone(),
             images: Vec::new(),
-            remote_project: None,
             client_message_id: Some(client_id),
             pm_mode: true,
             agy_account_id: None,
@@ -736,13 +735,13 @@ mod tests {
     }
 
     #[test]
-    fn model_validation_rejects_unknown_empty_and_peer() {
+    fn model_validation_rejects_unknown_and_empty() {
         let list = models();
         assert_eq!(
             validate_model(" agy:gemini-x ", &list).unwrap(),
             "agy:gemini-x"
         );
-        for bad in ["", "  ", "agy:khong-co", "peer:agy:gemini-x"] {
+        for bad in ["", "  ", "agy:khong-co"] {
             assert_eq!(validate_model(bad, &list).unwrap_err().0, 400, "{bad}");
         }
     }

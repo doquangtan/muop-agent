@@ -89,8 +89,6 @@ pub fn discover_projects(sessions: &[ConversationSession]) -> Vec<ProjectWorkspa
             let git_sync_status = check_git_sync_status(&agg.path);
             let (custom_agents, available_agents) =
                 scan_project_agents_and_skills(Path::new(&agg.path));
-            let is_mount = crate::fsmount::is_mount_path(&agg.path);
-            let mount_live = is_mount && crate::fsmount::is_alive(Path::new(&agg.path));
             let pinned = pinned_projects.contains(&name);
             ProjectWorkspace {
                 id: name.clone(),
@@ -102,8 +100,6 @@ pub fn discover_projects(sessions: &[ConversationSession]) -> Vec<ProjectWorkspa
                 git_sync_status,
                 custom_agents,
                 available_agents,
-                is_mount,
-                mount_live,
                 pinned,
                 total_input_tokens: agg.total_input_tokens,
                 total_output_tokens: agg.total_output_tokens,
@@ -222,8 +218,6 @@ pub fn create_new_project(
         git_sync_status: None,
         custom_agents,
         available_agents,
-        is_mount: false,
-        mount_live: false,
         pinned: false,
         total_input_tokens: 0,
         total_output_tokens: 0,
@@ -232,38 +226,8 @@ pub fn create_new_project(
 
 type AgentsScan = (Vec<CustomAgentSpec>, Vec<String>);
 
-/// Thời gian giữ kết quả quét `.agents` của thư mục mount (mỗi lượt quét là nhiều lệnh qua mạng)
-const MOUNT_AGENTS_TTL: std::time::Duration = std::time::Duration::from_secs(60);
-
-static MOUNT_AGENTS: std::sync::OnceLock<
-    std::sync::Mutex<HashMap<PathBuf, (std::time::Instant, AgentsScan)>>,
-> = std::sync::OnceLock::new();
-
 /// Quét toàn bộ agents, skills, rules từ thư mục `.agents/` của project (hoặc tệp `.agents`).
-/// Với thư mục mount của máy khác, kết quả được giữ `MOUNT_AGENTS_TTL` để không quét lại qua mạng.
 pub fn scan_project_agents_and_skills(project_path: &Path) -> AgentsScan {
-    if !crate::fsmount::is_mount_path(&project_path.to_string_lossy()) {
-        return scan_agents_uncached(project_path);
-    }
-    let cache = MOUNT_AGENTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    let hit = cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(project_path)
-        .filter(|(at, _)| at.elapsed() < MOUNT_AGENTS_TTL)
-        .map(|(_, scan)| scan.clone());
-    if let Some(scan) = hit {
-        return scan;
-    }
-    let fresh = scan_agents_uncached(project_path);
-    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
-        project_path.to_path_buf(),
-        (std::time::Instant::now(), fresh.clone()),
-    );
-    fresh
-}
-
-fn scan_agents_uncached(project_path: &Path) -> AgentsScan {
     let mut specs = Vec::new();
     let mut available_agents = vec!["Coordinator".to_string()];
 

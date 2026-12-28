@@ -110,7 +110,6 @@ mod tests {
             agent_name: String::new(),
             model: String::new(),
             images: Vec::new(),
-            remote_project: None,
             client_message_id: None,
             pm_mode: false,
             agy_account_id: None,

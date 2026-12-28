@@ -62,10 +62,11 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
   }
 
-  test('permissionProviderOf nhận biết Claude, agy; máy phụ không có chip', () {
+  test('permissionProviderOf nhận biết Claude, agy và Codex', () {
     expect(permissionProviderOf('claude-cli:claude-haiku-5-5-low'), 'claude');
     expect(permissionProviderOf('agy:gemini-4-argon-low'), 'agy');
-    expect(permissionProviderOf('peer:claude-cli:claude-haiku-5-5'), isNull);
+    expect(permissionProviderOf('codex:gpt-6.3-astra-high'), 'codex');
+    expect(permissionProviderOf('unknown:model'), isNull);
   });
 
   testWidgets('hiện "Hỏi" khi tắt toàn quyền', (tester) async {

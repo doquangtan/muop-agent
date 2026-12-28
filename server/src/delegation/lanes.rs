@@ -14,7 +14,6 @@ const DETAIL_MAX_STEPS: usize = 200;
 pub fn short_model_label(model: &str) -> String {
     let clean = model
         .trim()
-        .trim_start_matches("peer:")
         .trim_start_matches("claude-cli:")
         .trim_start_matches("agy:")
         .trim_start_matches("codex:");
@@ -38,7 +37,7 @@ pub fn extract_reasoning_effort(model: &str) -> String {
 }
 
 pub fn provider_of_model(model: &str, fallback: &str) -> String {
-    let trimmed = model.trim().trim_start_matches("peer:");
+    let trimmed = model.trim();
     if trimmed.starts_with("claude-cli:") || trimmed.starts_with("claude-") {
         return "claude-cli".to_string();
     }

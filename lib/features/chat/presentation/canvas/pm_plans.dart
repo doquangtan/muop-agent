@@ -109,7 +109,6 @@ extension _CanvasExtPmPlans on _ChatCanvasViewState {
                 repository: widget.pmPlansRepository,
                 connectEvents: widget.connectEvents,
                 onChanged: _refreshPmPlans,
-                isPeerSession: widget.isPeerSession,
                 currentModel: widget.selectedModel,
                 onCoordinatorSwitched: (model, _, _) {
                   widget.onSelectModel(model);

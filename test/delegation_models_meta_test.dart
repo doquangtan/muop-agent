@@ -8,7 +8,6 @@ void main() {
         'claude-cli:claude-haiku-5-5-high',
         'agy:gemini-helium-high',
         'codex:gpt-6.3-astra-high',
-        'peer:claude-cli:claude-opus-5-5-high',
         'unknown:model',
       ]);
       expect(models, [

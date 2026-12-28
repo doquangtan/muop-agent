@@ -182,10 +182,8 @@ void main() {
       expect(find.byKey(const Key('agy-account-picker')), findsNothing);
     });
 
-    testWidgets('ẩn với model codex: và peer:', (tester) async {
+    testWidgets('ẩn với model codex:', (tester) async {
       await _pump(tester, model: 'codex:gpt-5-high', newConversation: true);
-      expect(find.byKey(const Key('agy-account-picker')), findsNothing);
-      await _pump(tester, model: 'peer:agy:gemini', newConversation: true);
       expect(find.byKey(const Key('agy-account-picker')), findsNothing);
     });
   });
@@ -216,11 +214,7 @@ void main() {
     });
 
     test('model không phải agy thì không gửi dù có chọn', () {
-      for (final m in [
-        'claude-cli:claude-sonnet-5-5',
-        'codex:gpt-5',
-        'peer:agy:x',
-      ]) {
+      for (final m in ['claude-cli:claude-sonnet-5-5', 'codex:gpt-5']) {
         expect(build(m, 'sb-work').containsKey(kAgyAccountSendField), false);
       }
     });
