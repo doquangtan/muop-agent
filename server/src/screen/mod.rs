@@ -24,11 +24,13 @@ pub mod tiles;
 pub mod window;
 
 use crate::desktop::{ledger, policy, policy::PointerPolicy};
+use futures_util::StreamExt;
 use serde::Serialize;
 use socketioxide::SocketIo;
 use std::collections::HashSet;
+use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::process::Child;
@@ -41,6 +43,17 @@ const AUTOSTART_DELAY: Duration = Duration::from_secs(5);
 /// Số lần thử tự bật; lỗi do người dùng huỷ hộp thoại thì không thử lại
 const AUTOSTART_ATTEMPTS: u32 = 3;
 const AUTOSTART_RETRY_EVERY: Duration = Duration::from_secs(15);
+/// Chờ ngắn sau tín hiệu `PrepareForSleep(false)` để PipeWire/compositor ổn định và pipeline cũ kịp thoát
+const RESUME_SETTLE_DELAY: Duration = Duration::from_secs(2);
+/// Thời gian tối đa chờ portal trả lời khi khôi phục âm thầm bằng restore token.
+/// Quá ngưỡng này nghĩa là token không hợp lệ và portal đang mở hộp thoại hỏi người dùng → hủy ngay.
+const SILENT_RESTORE_TIMEOUT: Duration = Duration::from_secs(4);
+
+const LOGIN1_DEST: &str = "org.freedesktop.login1";
+const LOGIN1_PATH: &str = "/org/freedesktop/login1";
+const LOGIN1_MANAGER_IFACE: &str = "org.freedesktop.login1.Manager";
+
+pub const REAPPROVAL_REQUIRED_MSG: &str = "Cần duyệt lại chia sẻ màn hình trên máy chủ";
 
 /// Thông tin một màn hình có sẵn trong phiên stream
 #[derive(Debug, Clone, Default, Serialize)]
@@ -140,16 +153,161 @@ struct Running {
     generation: u64,
     child: Child,
     reader: JoinHandle<()>,
-    /// Phiên portal (Linux). macOS không dùng portal nên là `None`.
-    portal: Option<Arc<portal::PortalSession>>,
-    /// Bản giữ `OwnedFd` của PipeWire remote (Linux) để đổi giữa các màn hình mà không mở lại hộp thoại
-    portal_fd: Option<std::os::unix::io::OwnedFd>,
-    portal_streams: Vec<portal::PortalStreamInfo>,
-    cached_screens: Vec<Option<CachedScreenRgb>>,
+    monitor: Option<MonitorSession>,
     mac_screens: Vec<mac::MacScreenDevice>,
     active_screen: usize,
     /// Có giá trị khi đang quay riêng một cửa sổ
     window: Option<window::manager::WindowRun>,
+}
+
+/// Tài nguyên của phiên đã duyệt. Pipeline gst có thể dừng mà phiên này vẫn còn.
+struct MonitorSession<P = Arc<portal::PortalSession>> {
+    portal: P,
+    portal_fd: OwnedFd,
+    portal_streams: Vec<portal::PortalStreamInfo>,
+    cached_screens: Vec<Option<CachedScreenRgb>>,
+    input: Option<InputBackend>,
+    control_error: String,
+}
+
+impl<P> MonitorSession<P> {
+    /// Đổi giữa hai cửa sổ (kể cả khi đổi cỡ) phải giữ nguyên phiên đang cất.
+    fn park(current: &mut Option<Self>, parked: &mut Option<Self>) {
+        if let Some(monitor) = current.take() {
+            *parked = Some(monitor);
+        }
+    }
+}
+
+impl MonitorSession {
+    async fn release_input(&self) {
+        if self.input.is_some() {
+            let _ = self
+                .portal
+                .send_input(input::RemoteInputEvent::ReleaseAll)
+                .await;
+        }
+    }
+}
+
+const STREAM_OFF: &str = "Stream đang tắt, hãy bật stream trước khi chọn màn";
+const NEED_RESTART: &str = "Cần bật lại stream";
+
+/// Kết quả thử dựng lại luồng màn hình từ `parked_monitor` sau khi `select_window` thất bại.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::screen) enum WindowFailRecovery<R> {
+    /// Không có phiên màn hình đã cất để dựng lại
+    NoParkedSession,
+    /// Đã dựng lại được luồng màn hình từ phiên đã duyệt
+    Restored { index: usize, run: R },
+    /// Dựng lại thất bại nhưng phiên đã duyệt vẫn được giữ nguyên trong `parked_monitor`
+    RestoreFailedKeptParked(String),
+}
+
+/// Chọn chỉ số màn hình hợp lệ để dựng lại từ `parked_monitor` sau lỗi chọn cửa sổ:
+/// ưu tiên màn hình đang quay ngay trước đó, sau đó `preferred_screen`, cuối cùng là màn `0`.
+pub(in crate::screen) fn choose_restore_screen(
+    prev_screen: Option<usize>,
+    preferred_screen: usize,
+    stream_count: usize,
+) -> Option<usize> {
+    if stream_count == 0 {
+        return None;
+    }
+    if let Some(prev) = prev_screen.filter(|&i| i < stream_count) {
+        return Some(prev);
+    }
+    if preferred_screen < stream_count {
+        return Some(preferred_screen);
+    }
+    Some(0)
+}
+
+/// Quyết định thuần cho bước khôi phục stream sau khi máy dậy từ suspend/sleep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResumeDecision {
+    /// Người dùng không bật stream (`want_stream == false`), bỏ qua
+    SkipNotWanted,
+    /// Luồng đang chạy hoặc đang bật sẵn (idempotent)
+    AlreadyActive,
+    /// macOS: khởi chạy lại luồng ffmpeg
+    StartMac,
+    /// Linux: khôi phục âm thầm bằng restore token đã lưu (không mở hộp thoại)
+    RestorePortal { with_control: bool, token: String },
+    /// Token thiếu/sai hoặc đã từng bị từ chối — tuyệt đối không mở hộp thoại portal
+    NeedReapproval,
+}
+
+/// Kết quả khôi phục stream sau wake (dùng cho log và REST `POST /api/screen/resume`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeOutcome {
+    SkippedNotWanted,
+    AlreadyActive,
+    Resumed,
+    Failed(String),
+}
+
+/// Phân loại lỗi khi gọi portal ở chế độ khôi phục âm thầm (không hiện hộp thoại).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SilentPortalFailure {
+    /// Người dùng hoặc tác vụ khác đã chủ động dừng/khởi tạo mới: không ghi đè trạng thái
+    ExternalCancel,
+    /// Portal chờ duyệt (timeout) hoặc từ chối token: đặt lỗi cần duyệt lại, không lặp lại
+    NeedReapproval,
+}
+
+/// Tín hiệu `org.freedesktop.login1.Manager.PrepareForSleep(bool)`:
+/// `true` = chuẩn bị ngủ, `false` = vừa dậy sau suspend → kích hoạt khôi phục.
+pub(crate) fn should_trigger_resume_on_sleep_signal(going_to_sleep: bool) -> bool {
+    !going_to_sleep
+}
+
+/// Máy trạng thái thuần quyết định hành động khôi phục sau resume mà không chạm D-Bus hay đĩa.
+pub(crate) fn decide_resume(
+    want_stream: bool,
+    is_active: bool,
+    is_macos: bool,
+    reapproval_required: bool,
+    remote_token: Option<&str>,
+    screencast_token: Option<&str>,
+) -> ResumeDecision {
+    if !want_stream {
+        return ResumeDecision::SkipNotWanted;
+    }
+    if is_active {
+        return ResumeDecision::AlreadyActive;
+    }
+    if is_macos {
+        return ResumeDecision::StartMac;
+    }
+    if reapproval_required {
+        return ResumeDecision::NeedReapproval;
+    }
+    if let Some(tok) = remote_token.map(str::trim).filter(|t| !t.is_empty()) {
+        return ResumeDecision::RestorePortal {
+            with_control: true,
+            token: tok.to_string(),
+        };
+    }
+    if let Some(tok) = screencast_token.map(str::trim).filter(|t| !t.is_empty()) {
+        return ResumeDecision::RestorePortal {
+            with_control: false,
+            token: tok.to_string(),
+        };
+    }
+    ResumeDecision::NeedReapproval
+}
+
+/// Phân loại kết quả lỗi từ `portal::open_cancellable` trong chế độ khôi phục âm thầm.
+pub(crate) fn classify_silent_portal_error(
+    timed_out: bool,
+    cancelled_externally: bool,
+    _err: &str,
+) -> SilentPortalFailure {
+    if cancelled_externally && !timed_out {
+        return SilentPortalFailure::ExternalCancel;
+    }
+    SilentPortalFailure::NeedReapproval
 }
 
 pub struct ScreenManager {
@@ -159,11 +317,19 @@ pub struct ScreenManager {
     rt: Option<Handle>,
     status: Mutex<ScreenStatus>,
     running: AsyncMutex<Option<Running>>,
+    /// Chỉ thay đổi khi đang giữ khóa running, không giữ khóa này qua await.
+    parked_monitor: Mutex<Option<MonitorSession>>,
     input: RwLock<Option<InputBackend>>,
     controllers: Mutex<HashSet<String>>,
     preferred_screen: Mutex<usize>,
     /// macOS: các màn hình được cấp trong tray (chỉ số trong danh sách avfoundation). `None` = tất cả.
     mac_granted: Mutex<Option<Vec<usize>>>,
+    /// Cờ trong RAM (không lưu đĩa): người dùng đang bật stream, chỉ xóa khi chủ động `stop()`.
+    want_stream: AtomicBool,
+    /// Đã thất bại khôi phục âm thầm vì thiếu/sai token; chặn mở lại portal cho tới khi người dùng tự bật lại.
+    reapproval_required: AtomicBool,
+    /// Khóa tuần tự hóa thao tác khôi phục sau wake (idempotent giữa PrepareForSleep và REST).
+    resume_lock: AsyncMutex<()>,
     generation: AtomicU64,
     /// Bộ đếm hủy thao tác khởi tạo / hộp thoại portal đang chờ xác nhận (không bị khóa bởi `running`)
     start_gen: AtomicU64,
@@ -191,10 +357,14 @@ impl ScreenManager {
                 ..Default::default()
             }),
             running: AsyncMutex::new(None),
+            parked_monitor: Mutex::new(None),
             input: RwLock::new(None),
             controllers: Mutex::new(HashSet::new()),
             preferred_screen: Mutex::new(0),
             mac_granted: Mutex::new(None),
+            want_stream: AtomicBool::new(false),
+            reapproval_required: AtomicBool::new(false),
+            resume_lock: AsyncMutex::new(()),
             generation: AtomicU64::new(0),
             start_gen: AtomicU64::new(0),
             cancel_tx,
@@ -224,11 +394,12 @@ impl ScreenManager {
         self.tiles.clone()
     }
 
-    /// Gọi một lần khi server khởi động: dọn tiến trình quay màn hình còn sót (Linux)
-    /// hoặc yêu cầu quyền Ghi màn hình (macOS).
+    /// Gọi một lần khi server khởi động: dọn tiến trình quay màn hình còn sót, lắng nghe
+    /// `PrepareForSleep` (Linux) hoặc yêu cầu quyền Ghi màn hình (macOS).
     pub fn init(self: &Arc<Self>) {
         if crate::infra::platform::IS_LINUX {
             capture::kill_orphan_captures();
+            self.start_linux_sleep_watcher();
         }
         if crate::infra::platform::IS_MACOS {
             self.start_mac_permissions();
@@ -243,6 +414,33 @@ impl ScreenManager {
                     });
                 }
             }
+        }
+    }
+
+    /// Linux: chạy task nền lắng nghe `org.freedesktop.login1.Manager.PrepareForSleep` trên system D-Bus.
+    fn start_linux_sleep_watcher(self: &Arc<Self>) {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        if STARTED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let this = self.clone();
+        if let Some(rt) = self.rt.clone() {
+            rt.spawn(watch_linux_prepare_for_sleep(this));
+        } else if let Ok(rt) = Handle::try_current() {
+            rt.spawn(watch_linux_prepare_for_sleep(this));
+        } else {
+            tracing::warn!("📺 Không có runtime Tokio để lắng nghe PrepareForSleep");
+        }
+    }
+
+    pub fn want_stream(&self) -> bool {
+        self.want_stream.load(Ordering::SeqCst)
+    }
+
+    pub fn set_want_stream(&self, want: bool) {
+        self.want_stream.store(want, Ordering::SeqCst);
+        if want {
+            self.reapproval_required.store(false, Ordering::SeqCst);
         }
     }
 
@@ -345,6 +543,7 @@ impl ScreenManager {
     /// người dùng chọn màn hình, app Flutter không còn nút chọn lại.
     pub fn reselect_from_tray(self: &Arc<Self>) {
         tracing::info!("📺 Yêu cầu chọn lại màn hình từ tray");
+        self.set_want_stream(true);
         let this = self.clone();
         let Some(rt) = self.rt.clone() else {
             tracing::error!("Không có runtime Tokio để mở chọn màn hình");
@@ -374,8 +573,15 @@ impl ScreenManager {
     }
 
     fn update_status(&self, f: impl FnOnce(&mut ScreenStatus)) {
+        let mut became_streaming = false;
         if let Ok(mut s) = self.status.lock() {
+            let was_streaming = s.streaming;
             f(&mut s);
+            became_streaming = !was_streaming && s.streaming;
+        }
+        if became_streaming {
+            self.want_stream.store(true, Ordering::SeqCst);
+            self.reapproval_required.store(false, Ordering::SeqCst);
         }
         self.state_notify.notify_waiters();
         self.emit_status();
@@ -391,11 +597,12 @@ impl ScreenManager {
 
     /// Bật quay màn hình theo nền tảng: macOS dùng ffmpeg (`mac.rs`), Linux dùng portal RemoteDesktop + ScreenCast.
     pub async fn start(self: &Arc<Self>) {
+        self.set_want_stream(true);
         self.reset_source_to_monitor();
         if crate::infra::platform::IS_MACOS {
-            self.start_mac().await;
+            self.start_mac(None).await;
         } else {
-            self.start_portal(true).await;
+            self.start_portal(true, None).await;
         }
     }
 
@@ -411,6 +618,11 @@ impl ScreenManager {
 
     /// Yêu cầu bật quyền điều khiển từ xa (khi luồng đang chạy nhưng chưa có quyền, hoặc mở lại cài đặt macOS).
     pub async fn enable_control(self: &Arc<Self>) -> ScreenStatus {
+        self.enable_control_at(None).await
+    }
+
+    async fn enable_control_at(self: &Arc<Self>, index: Option<usize>) -> ScreenStatus {
+        self.set_want_stream(true);
         // Quay cửa sổ: quyền điều khiển đi cùng phiên quay, bật lại sẽ làm mất cửa sổ đang chọn
         if self.status().source == "window" {
             return self.status();
@@ -453,28 +665,32 @@ impl ScreenManager {
             }
         }
         if current.streaming {
-            self.stop().await;
+            self.stop_internal(false).await;
         }
         tracing::info!("📺 Bật quyền điều khiển màn hình qua portal");
-        self.start_portal(true).await;
+        self.start_portal(true, index).await;
         self.status()
     }
 
-    async fn start_initial(self: &Arc<Self>, with_control: bool) -> ScreenStatus {
+    async fn start_initial(
+        self: &Arc<Self>,
+        with_control: bool,
+        index: Option<usize>,
+    ) -> ScreenStatus {
         if crate::infra::platform::IS_MACOS {
             if !self.is_active() {
-                self.start_mac().await;
+                self.start_mac(index).await;
             }
             if with_control && !self.status().control_available {
-                return self.enable_control().await;
+                return self.enable_control_at(index).await;
             }
             return self.status();
         }
         if with_control {
-            return self.enable_control().await;
+            return self.enable_control_at(index).await;
         }
         if !self.is_active() {
-            self.start_portal(false).await;
+            self.start_portal(false, index).await;
         }
         self.status()
     }
@@ -491,174 +707,451 @@ impl ScreenManager {
         reselect: bool,
         screen_index: Option<usize>,
     ) -> ScreenStatus {
-        if let Some(idx) = screen_index {
-            if let Ok(mut pref) = self.preferred_screen.lock() {
-                *pref = idx;
-            }
-        }
+        self.set_want_stream(true);
         if reselect && !crate::infra::platform::IS_MACOS {
             tracing::info!("📺 Yêu cầu mở lại hộp thoại chọn màn hình (reselect=true, with_control={with_control})");
-            if self.is_active() {
-                self.stop().await;
+            if self.is_active() || self.has_parked_monitor() {
+                self.stop_internal(false).await;
             }
-            self.start_portal_with_restore(with_control, None).await;
+            self.start_portal_with_restore(with_control, None, screen_index)
+                .await;
             return self.status();
         }
         let current = self.status();
-        if current.source == "window" && screen_index.is_some() {
-            // Chọn lại một màn hình: rời chế độ cửa sổ
-            if let Some(idx) = screen_index {
-                return match self.select_screen(idx).await {
-                    Ok(st) => st,
-                    Err(e) => {
-                        self.update_status(|s| s.error = e.clone());
-                        self.status()
-                    }
-                };
+        let parked_info = if crate::infra::platform::IS_MACOS {
+            None
+        } else {
+            self.parked_monitor_info()
+        };
+        if let Some(index) = screen_index {
+            let from_window = current.source == "window";
+            let can_switch = if from_window {
+                crate::infra::platform::IS_MACOS || parked_info.is_some()
+            } else {
+                !with_control || current.control_available
+            };
+            let can_resume_parked = !current.streaming
+                && parked_info.is_some_and(|(_, has_control)| !with_control || has_control);
+            if (current.streaming && can_switch) || can_resume_parked {
+                return self
+                    .select_screen(index)
+                    .await
+                    .unwrap_or_else(|error| ScreenStatus {
+                        error,
+                        ..self.status()
+                    });
             }
-        }
-        if current.streaming && (!with_control || current.control_available) {
-            if let Some(idx) = screen_index {
-                if idx != current.active_screen && idx < current.screens.len() {
-                    if let Ok(updated) = self.select_screen(idx).await {
-                        return updated;
+            if from_window || parked_info.is_some() {
+                // Chỉ screen_start được mở phiên mới khi không có phiên màn hình để quay lại.
+                self.stop_internal(false).await;
+            }
+        } else if current.streaming && (!with_control || current.control_available) {
+            return current;
+        } else if !current.streaming {
+            if let Some((stream_count, has_control)) = parked_info {
+                if !with_control || has_control {
+                    if let Some(index) =
+                        choose_restore_screen(None, self.requested_screen(None), stream_count)
+                    {
+                        if let Ok(status) = self.select_screen(index).await {
+                            return status;
+                        }
                     }
+                } else {
+                    self.stop_internal(false).await;
                 }
             }
-            return current;
         }
-        self.start_initial(with_control).await
+        self.start_initial(with_control, screen_index).await
     }
 
-    /// Chuyển sang màn hình có chỉ số `index` (`0`-based). Nếu đang quay thì đổi luồng trực tiếp (trên Linux
-    /// dùng lại chính phiên portal đang mở nên không hỏi lại hộp thoại hệ thống).
-    pub async fn select_screen(self: &Arc<Self>, index: usize) -> Result<ScreenStatus, String> {
+    fn has_parked_monitor(&self) -> bool {
+        self.parked_monitor.lock().unwrap().is_some()
+    }
+
+    fn parked_monitor_info(&self) -> Option<(usize, bool)> {
+        let parked = self.parked_monitor.lock().unwrap();
+        parked
+            .as_ref()
+            .map(|m| (m.portal_streams.len(), m.input.is_some()))
+    }
+
+    fn requested_screen(&self, index: Option<usize>) -> usize {
+        index.unwrap_or_else(|| self.preferred_screen.lock().map(|g| *g).unwrap_or(0))
+    }
+
+    pub(in crate::screen) fn remember_screen(&self, index: usize) {
         if let Ok(mut pref) = self.preferred_screen.lock() {
             *pref = index;
         }
-        if self.status().source == "window" {
-            // Đang quay một cửa sổ: dừng rồi mở lại như lần đầu
-            self.stop().await;
-            self.reset_source_to_monitor();
-        }
-        if !self.is_active() {
-            let st = self.start_initial(true).await;
-            if !st.streaming {
-                return Err(if st.error.is_empty() {
-                    "Không bật được luồng màn hình".to_string()
-                } else {
-                    st.error
-                });
-            }
-            if !st.screens.is_empty() && index >= st.screens.len() {
-                return Err(format!(
-                    "Chỉ số màn hình {index} không hợp lệ (hiện có {} màn hình)",
-                    st.screens.len()
-                ));
-            }
-            return Ok(st);
-        }
+    }
 
-        let mut guard = self.running.lock().await;
-        let Some(ref mut r) = *guard else {
-            drop(guard);
-            return Err("Luồng màn hình chưa sẵn sàng".to_string());
-        };
-        if crate::infra::platform::IS_MACOS {
-            if index >= r.mac_screens.len() {
-                return Err(format!(
-                    "Chỉ số màn hình {index} không hợp lệ (hiện có {} màn hình)",
-                    r.mac_screens.len()
-                ));
-            }
-            let granted = self.mac_granted_snapshot();
-            if granted.as_ref().is_some_and(|g| !g.contains(&index)) {
-                return Err(format!(
-                    "Màn hình {index} chưa được cấp. Chọn màn hình quay trong menu bar (📺 Chọn màn hình quay)."
-                ));
-            }
-            if index == r.active_screen {
-                return Ok(self.status());
-            }
-            let new_gen = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
-            r.generation = new_gen;
-            let _ = r.child.start_kill();
-            let _ = r.child.wait().await;
-            r.reader.abort();
-            self.frames.clear();
-            self.tiles.clear();
-
-            let (mut child, stdout, frame_w, frame_h, chosen, screens) =
-                mac::start_screen(index, granted.as_deref()).await?;
-            let manager = self.clone();
-            let frames = self.frames.clone();
-            let tiles = self.tiles.clone();
-            let reader = tokio::spawn(async move {
-                capture::read_raw_frames(stdout, frame_w, frame_h, tiles, frames).await;
-                manager.capture_ended(new_gen).await;
-            });
-            if let Err(reason) = wait_first_frame(&mut child, &self.frames).await {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-                reader.abort();
-                self.frames.clear();
-                self.tiles.clear();
-                return Err(reason);
-            }
-            let target_display = screens.get(chosen).map(|s| s.display_id).unwrap_or(0);
-            if let Ok(g) = self.input.read() {
-                if let Some(InputBackend::Mac(ctrl)) = g.as_ref() {
-                    ctrl.set_display_id(target_display);
-                }
-            }
-            let screen_infos = mac_screen_infos(&screens, chosen, granted.as_deref());
-            r.child = child;
-            r.reader = reader;
-            r.mac_screens = screens;
-            r.active_screen = chosen;
-            drop(guard);
-            self.update_status(|s| {
-                s.width = frame_w;
-                s.height = frame_h;
-                s.active_screen = chosen;
-                s.screens = screen_infos;
-            });
-            return Ok(self.status());
-        }
-
-        if index >= r.portal_streams.len() {
+    /// Kiểm tra trước khi lấy phiên ra khỏi chỗ lưu để yêu cầu sai không làm mất phiên.
+    fn prepare_linux_switch<P>(
+        &self,
+        current: &mut Option<MonitorSession<P>>,
+        parked: &mut Option<MonitorSession<P>>,
+        active: Option<usize>,
+        index: usize,
+    ) -> Result<Option<OwnedFd>, String> {
+        let monitor = current.as_ref().or(parked.as_ref()).ok_or(NEED_RESTART)?;
+        if index >= monitor.portal_streams.len() {
             return Err(format!(
-                "Chỉ số màn hình {index} không hợp lệ (hiện có {} màn hình trong phiên portal; gọi screen_start với reselect=true để chọn thêm màn hình)",
-                r.portal_streams.len()
+                "Chỉ số màn hình {index} không hợp lệ (phiên đã duyệt có {} màn hình)",
+                monitor.portal_streams.len()
             ));
         }
-        if index == r.active_screen {
-            return Ok(self.status());
+        if active == Some(index) {
+            self.remember_screen(index);
+            return Ok(None);
         }
-        let target = r.portal_streams[index].clone();
-        let Some(ref fd_owner) = r.portal_fd else {
-            return Err("Phiên portal không còn PipeWire fd để đổi màn hình".to_string());
-        };
-        let cloned_fd = fd_owner
+        let fd = monitor
+            .portal_fd
             .try_clone()
             .map_err(|e| format!("Không nhân bản được PipeWire fd: {e}"))?;
+        if current.is_none() {
+            *current = parked.take();
+        }
+        self.remember_screen(index);
+        Ok(Some(fd))
+    }
 
-        // Lưu khung hiện tại của màn hình cũ trước khi xóa cache để lần sau quay lại hiển thị ngay
-        if let Some(snap) = self.tiles.snapshot_latest() {
-            if let Some(slot) = r.cached_screens.get_mut(r.active_screen) {
-                *slot = Some(snap);
+    /// Thử dựng lại phiên màn hình từ `parked_slot` sau khi chọn cửa sổ lỗi.
+    /// Nếu `launch` thất bại thì trả phiên đã duyệt về lại `parked_slot`, KHÔNG đóng portal.
+    pub(in crate::screen) async fn try_restore_parked_monitor<P, R, F, Fut>(
+        &self,
+        parked_slot: &Mutex<Option<MonitorSession<P>>>,
+        prev_screen: Option<usize>,
+        launch: F,
+    ) -> WindowFailRecovery<(MonitorSession<P>, R)>
+    where
+        F: FnOnce(MonitorSession<P>, usize, OwnedFd) -> Fut,
+        Fut: std::future::Future<
+            Output = Result<(MonitorSession<P>, R), (MonitorSession<P>, String)>,
+        >,
+    {
+        let prepared = {
+            let mut parked = parked_slot.lock().unwrap();
+            let stream_count = parked.as_ref().map(|m| m.portal_streams.len()).unwrap_or(0);
+            match choose_restore_screen(prev_screen, self.requested_screen(None), stream_count) {
+                None => Ok(None),
+                Some(index) => {
+                    let mut restored = None;
+                    match self.prepare_linux_switch(&mut restored, &mut parked, None, index) {
+                        Ok(Some(fd)) => Ok(restored.map(|m| (m, index, fd))),
+                        Ok(None) => Ok(None),
+                        Err(err) => Err(err),
+                    }
+                }
+            }
+        };
+        let (monitor, index, fd) = match prepared {
+            Ok(Some(v)) => v,
+            Ok(None) => return WindowFailRecovery::NoParkedSession,
+            Err(err) => return WindowFailRecovery::RestoreFailedKeptParked(err),
+        };
+        match launch(monitor, index, fd).await {
+            Ok((monitor, run)) => WindowFailRecovery::Restored {
+                index,
+                run: (monitor, run),
+            },
+            Err((monitor, err)) => {
+                let mut slot = Some(monitor);
+                let mut parked = parked_slot.lock().unwrap();
+                MonitorSession::park(&mut slot, &mut parked);
+                WindowFailRecovery::RestoreFailedKeptParked(err)
             }
         }
+    }
 
-        // Tăng generation trước khi tắt pipeline cũ để `capture_ended` và worker cũ không ghi đè TileHub mới
+    /// Linux: sau khi `select_window` thất bại, không đóng `parked_monitor`; thử dựng lại luồng màn
+    /// hình từ phiên đã duyệt. Trả `true` nếu dựng lại thành công (đã cập nhật `guard` và `status`).
+    pub(in crate::screen) async fn restore_parked_monitor_after_window_error(
+        self: &Arc<Self>,
+        guard: &mut Option<Running>,
+        prev_screen: Option<usize>,
+        window_error: &str,
+    ) -> bool {
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let err_for_status = window_error.to_string();
+        let outcome = self
+            .try_restore_parked_monitor(
+                &self.parked_monitor,
+                prev_screen,
+                |mut monitor, idx, fd| {
+                    let this = self.clone();
+                    let err = err_for_status.clone();
+                    async move {
+                        match this
+                            .launch_linux_monitor(&mut monitor, idx, fd, generation, Some(err))
+                            .await
+                        {
+                            Ok(run) => Ok((monitor, run)),
+                            Err(restore_err) => Err((monitor, restore_err)),
+                        }
+                    }
+                },
+            )
+            .await;
+        match outcome {
+            WindowFailRecovery::Restored {
+                index,
+                run: (monitor, (child, reader)),
+            } => {
+                *guard = Some(Running {
+                    generation,
+                    child,
+                    reader,
+                    monitor: Some(monitor),
+                    mac_screens: Vec::new(),
+                    active_screen: index,
+                    window: None,
+                });
+                tracing::info!(
+                    "📺 Chọn cửa sổ lỗi, đã tự dựng lại luồng màn hình #{index} từ phiên đã duyệt"
+                );
+                true
+            }
+            WindowFailRecovery::RestoreFailedKeptParked(restore_err) => {
+                tracing::warn!(
+                    "📺 Chọn cửa sổ lỗi và chưa dựng lại được luồng màn hình ({restore_err}); vẫn giữ phiên đã duyệt"
+                );
+                false
+            }
+            WindowFailRecovery::NoParkedSession => false,
+        }
+    }
+
+    /// Dựng lại luồng màn hình từ `parked_monitor` khi chưa có `Running` (ví dụ người dùng bấm
+    /// "Toàn màn hình" sau lần chọn cửa sổ lỗi mà tự khôi phục trước đó cũng thất bại).
+    async fn resume_parked_linux_screen(
+        self: &Arc<Self>,
+        guard: &mut Option<Running>,
+        index: usize,
+    ) -> Result<ScreenStatus, String> {
+        let mut restored_monitor = None;
+        let fd = {
+            let mut parked = self.parked_monitor.lock().unwrap();
+            if parked.is_none() {
+                return Err(STREAM_OFF.into());
+            }
+            match self.prepare_linux_switch(&mut restored_monitor, &mut parked, None, index)? {
+                Some(fd) => fd,
+                None => return Ok(self.status()),
+            }
+        };
+        let Some(mut monitor) = restored_monitor else {
+            return Err(STREAM_OFF.into());
+        };
+        self.clear_input();
+        self.frames.clear();
+        self.tiles.clear();
         let new_gen = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
-        r.generation = new_gen;
-        let _ = r.child.start_kill();
-        let _ = r.child.wait().await;
-        r.reader.abort();
+        match self
+            .launch_linux_monitor(&mut monitor, index, fd, new_gen, None)
+            .await
+        {
+            Ok((child, reader)) => {
+                *guard = Some(Running {
+                    generation: new_gen,
+                    child,
+                    reader,
+                    monitor: Some(monitor),
+                    mac_screens: Vec::new(),
+                    active_screen: index,
+                    window: None,
+                });
+                Ok(self.status())
+            }
+            Err(error) => {
+                monitor.portal.close().await;
+                self.update_status(|s| {
+                    s.streaming = false;
+                    s.starting = false;
+                    s.viewer_url.clear();
+                    s.control_available = false;
+                    s.control_error.clear();
+                    s.screens.clear();
+                    s.error = error.clone();
+                    s.source = "monitor".into();
+                    s.active_window = None;
+                });
+                Err(error)
+            }
+        }
+    }
+
+    /// REST, socket và MCP chỉ được đổi trong phiên đã duyệt, không tự bật stream.
+    pub async fn select_screen(self: &Arc<Self>, index: usize) -> Result<ScreenStatus, String> {
+        let has_parked = !crate::infra::platform::IS_MACOS && self.has_parked_monitor();
+        if !self.status().streaming && !has_parked {
+            return Err(STREAM_OFF.into());
+        }
+        let mut guard = self.running.lock().await;
+        if guard.is_none() {
+            if crate::infra::platform::IS_MACOS {
+                return Err(STREAM_OFF.into());
+            }
+            return self.resume_parked_linux_screen(&mut guard, index).await;
+        }
+        let r = guard.as_mut().ok_or(STREAM_OFF)?;
+        let from_window = r.window.is_some();
+        let mac = crate::infra::platform::IS_MACOS;
+        let granted = self.mac_granted_snapshot();
+        let fd = if mac {
+            if !mac::screen_access_granted() {
+                return Err(mac::PERMISSION_MSG.into());
+            }
+            if granted.as_ref().is_some_and(|g| !g.contains(&index)) {
+                return Err(format!(
+                    "Màn hình {index} chưa được cấp. Hãy chọn màn hình quay trên thanh menu của máy chủ."
+                ));
+            }
+            let total = if from_window {
+                let ffmpeg = crate::infra::tools::require("ffmpeg")?;
+                mac::list_screens(&ffmpeg).await?.len()
+            } else {
+                r.mac_screens.len()
+            };
+            if index >= total {
+                return Err(format!(
+                    "Chỉ số màn hình {index} không hợp lệ (hiện có {total} màn hình)"
+                ));
+            }
+            if !from_window && r.active_screen == index {
+                self.remember_screen(index);
+                return Ok(self.status());
+            }
+            None
+        } else {
+            let mut parked = self.parked_monitor.lock().unwrap();
+            let Some(fd) = self.prepare_linux_switch(
+                &mut r.monitor,
+                &mut parked,
+                (!from_window).then_some(r.active_screen),
+                index,
+            )?
+            else {
+                return Ok(self.status());
+            };
+            Some(fd)
+        };
+        self.clear_input();
+        if !from_window {
+            self.cache_monitor_frame(r);
+            if let Some(monitor) = &r.monitor {
+                monitor.release_input().await;
+            }
+        }
+        r.generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        stop_pipeline(r).await;
+        if let Some(window) = r.window.take() {
+            window.close().await;
+        }
         self.frames.clear();
         self.tiles.clear();
 
+        let result = match fd {
+            Some(fd) => self.switch_linux(r, index, fd).await,
+            None => self.switch_mac(r, index, granted.as_deref()).await,
+        };
+        if let Err(error) = result {
+            if let Some(monitor) = r.monitor.take() {
+                monitor.portal.close().await;
+            }
+            *guard = None;
+            self.update_status(|s| {
+                s.streaming = false;
+                s.viewer_url.clear();
+                s.control_available = false;
+                s.control_error.clear();
+                s.screens.clear();
+                s.error = error.clone();
+                s.source = "monitor".into();
+                s.active_window = None;
+            });
+            return Err(error);
+        }
+        Ok(self.status())
+    }
+
+    async fn switch_mac(
+        self: &Arc<Self>,
+        r: &mut Running,
+        index: usize,
+        granted: Option<&[usize]>,
+    ) -> Result<(), String> {
+        let new_gen = r.generation;
+        let (mut child, stdout, frame_w, frame_h, chosen, screens) =
+            mac::start_screen(index, granted).await?;
+        if chosen != index {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err("Màn hình đã chọn không còn trong danh sách được cấp".into());
+        }
+        let manager = self.clone();
+        let frames = self.frames.clone();
+        let tiles = self.tiles.clone();
+        let reader = tokio::spawn(async move {
+            capture::read_raw_frames(stdout, frame_w, frame_h, tiles, frames).await;
+            manager.capture_ended(new_gen).await;
+        });
+        if let Err(reason) = wait_first_frame(&mut child, &self.frames).await {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            reader.abort();
+            self.frames.clear();
+            self.tiles.clear();
+            return Err(reason);
+        }
+        let control = mac_input::accessibility_granted();
+        if control {
+            let ctrl = Arc::new(mac_input::MacInputController::new());
+            ctrl.set_display_id(screens[chosen].display_id);
+            self.set_input(Some(InputBackend::Mac(ctrl)));
+        }
+        self.remember_screen(chosen);
+        let screen_infos = mac_screen_infos(&screens, chosen, granted);
+        r.child = child;
+        r.reader = reader;
+        r.mac_screens = screens;
+        r.active_screen = chosen;
+        self.update_status(|s| {
+            s.source = "monitor".into();
+            s.active_window = None;
+            s.width = frame_w;
+            s.height = frame_h;
+            s.active_screen = chosen;
+            s.screens = screen_infos;
+            s.control_available = control;
+            s.control_error = if control {
+                String::new()
+            } else {
+                mac_input::ACCESSIBILITY_MSG.into()
+            };
+        });
+        Ok(())
+    }
+
+    fn cache_monitor_frame(&self, r: &mut Running) {
+        if let Some(monitor) = r.monitor.as_mut() {
+            if let Some(snap) = self.tiles.snapshot_latest() {
+                if let Some(slot) = monitor.cached_screens.get_mut(r.active_screen) {
+                    *slot = Some(snap);
+                }
+            }
+        }
+    }
+
+    async fn launch_linux_monitor(
+        self: &Arc<Self>,
+        monitor: &mut MonitorSession,
+        index: usize,
+        cloned_fd: OwnedFd,
+        generation: u64,
+        preserve_error: Option<String>,
+    ) -> Result<(Child, JoinHandle<()>), String> {
+        let target = &monitor.portal_streams[index];
         let (out_w, out_h) = match target.size {
             Some((w, h)) => capture::output_size(w, h),
             None => capture::output_size(0, 0),
@@ -673,7 +1166,7 @@ impl ScreenManager {
         let tiles = self.tiles.clone();
         let reader = tokio::spawn(async move {
             capture::read_raw_frames(stdout, out_w, out_h, tiles, frames).await;
-            manager.capture_ended(new_gen).await;
+            manager.capture_ended(generation).await;
         });
 
         // Đợi tối đa 350ms xem màn hình mới có gửi khung trực tiếp không; nếu màn hình đứng yên (0 FPS trên Wayland),
@@ -686,7 +1179,7 @@ impl ScreenManager {
             return Err("Pipeline quay màn hình mới dừng ngay sau khi chuyển".into());
         }
         if self.tiles.snapshot_latest().is_none() {
-            if let Some((cw, ch, rgb)) = r
+            if let Some((cw, ch, rgb)) = monitor
                 .cached_screens
                 .get(index)
                 .and_then(|c| c.as_ref())
@@ -707,26 +1200,54 @@ impl ScreenManager {
                 .await;
             }
         } else if let Some(snap) = self.tiles.snapshot_latest() {
-            if let Some(slot) = r.cached_screens.get_mut(index) {
+            if let Some(slot) = monitor.cached_screens.get_mut(index) {
                 *slot = Some(snap);
             }
         }
-        if let Some(ref portal) = r.portal {
-            portal.set_active_stream(target.node_id, target.size);
-        }
-        let screen_infos = portal_screen_infos(&r.portal_streams, index);
-        r.child = child;
-        r.reader = reader;
-        r.active_screen = index;
-        drop(guard);
+        monitor
+            .portal
+            .set_active_stream(target.node_id, target.size);
+        self.set_input(monitor.input.clone());
+        let screen_infos = portal_screen_infos(&monitor.portal_streams, index);
+        let url = viewer_url();
         self.update_status(|s| {
+            s.starting = false;
+            s.streaming = true;
+            s.source = "monitor".into();
+            s.active_window = None;
+            s.viewer_url = url.clone();
+            s.fps = capture::MAX_FPS;
+            s.control_available = monitor.input.is_some();
+            s.control_error = monitor.control_error.clone();
             s.width = out_w;
             s.height = out_h;
             s.active_screen = index;
             s.screens = screen_infos;
+            if let Some(err) = preserve_error {
+                s.error = err;
+            } else {
+                s.error.clear();
+            }
         });
         tracing::info!("📺 Đã chuyển sang màn hình #{index} ({out_w}x{out_h})");
-        Ok(self.status())
+        Ok((child, reader))
+    }
+
+    async fn switch_linux(
+        self: &Arc<Self>,
+        r: &mut Running,
+        index: usize,
+        cloned_fd: OwnedFd,
+    ) -> Result<(), String> {
+        let new_gen = r.generation;
+        let monitor = r.monitor.as_mut().ok_or(NEED_RESTART)?;
+        let (child, reader) = self
+            .launch_linux_monitor(monitor, index, cloned_fd, new_gen, None)
+            .await?;
+        r.child = child;
+        r.reader = reader;
+        r.active_screen = index;
+        Ok(())
     }
 
     /// Đảm bảo kênh điều khiển chuột/bàn phím trên máy hiện tại đã sẵn sàng (dùng cho MCP cục bộ,
@@ -990,10 +1511,108 @@ impl ScreenManager {
                 set.insert(socket_id.to_string());
             }
         }
-        match backend {
-            InputBackend::Linux(portal) => portal.send_input(event).await,
-            InputBackend::Mac(mac_ctrl) => mac_ctrl.send_input(event),
-            InputBackend::Window(session) => session.send_input(event).await,
+        dispatch_input(&backend, event).await
+    }
+
+    /// Đánh thức màn hình khi máy còn thức nhưng màn hình đang tắt (mức A).
+    /// - Linux: dịch chuyển chuột 1 px rồi trả lại qua kênh điều khiển hiện có (`screen/input.rs`).
+    /// - macOS: chạy `caffeinate -u -t 5` (dò đường dẫn bằng `infra::tools`).
+    pub async fn wake_display(&self) -> Result<(), String> {
+        if crate::infra::platform::IS_MACOS {
+            return wake_display_mac().await;
+        }
+        if crate::infra::platform::IS_LINUX {
+            let backend = self.input.read().ok().and_then(|g| g.clone());
+            let Some(backend) = backend else {
+                let st = self.status();
+                let msg = if !st.control_error.is_empty() {
+                    st.control_error
+                } else {
+                    "Chưa có kênh điều khiển chuột/bàn phím để đánh thức màn hình. Hãy bật stream kèm quyền điều khiển trước.".into()
+                };
+                return Err(msg);
+            };
+            let st = self.status();
+            let [nudge, back] = input::wake_display_nudge_events(st.width, st.height);
+            dispatch_input(&backend, nudge).await?;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            dispatch_input(&backend, back).await?;
+            return Ok(());
+        }
+        Err("Hệ điều hành này chưa hỗ trợ đánh thức màn hình".into())
+    }
+
+    /// Khôi phục luồng quay sau khi máy dậy từ suspend/sleep (idempotent).
+    /// Không làm gì khi `want_stream == false` hoặc luồng đang chạy.
+    /// Trên Linux chỉ dùng restore token đã lưu; nếu thiếu/sai token hoặc portal cần hỏi quyền thì hủy
+    /// và đặt `status.error = REAPPROVAL_REQUIRED_MSG`, không lặp vô hạn.
+    pub async fn resume_after_wake(self: &Arc<Self>) -> ResumeOutcome {
+        self.resume_with_tokens(load_remote_restore_token(), load_restore_token())
+            .await
+    }
+
+    async fn resume_with_tokens(
+        self: &Arc<Self>,
+        remote_tok: Option<String>,
+        sc_tok: Option<String>,
+    ) -> ResumeOutcome {
+        let _lock = self.resume_lock.lock().await;
+        let decision = decide_resume(
+            self.want_stream(),
+            self.is_active(),
+            crate::infra::platform::IS_MACOS,
+            self.reapproval_required.load(Ordering::SeqCst),
+            remote_tok.as_deref(),
+            sc_tok.as_deref(),
+        );
+        match decision {
+            ResumeDecision::SkipNotWanted => ResumeOutcome::SkippedNotWanted,
+            ResumeDecision::AlreadyActive => ResumeOutcome::AlreadyActive,
+            ResumeDecision::NeedReapproval => {
+                self.reapproval_required.store(true, Ordering::SeqCst);
+                self.update_status(|s| {
+                    s.starting = false;
+                    s.streaming = false;
+                    s.error = REAPPROVAL_REQUIRED_MSG.into();
+                });
+                ResumeOutcome::Failed(REAPPROVAL_REQUIRED_MSG.into())
+            }
+            ResumeDecision::StartMac => {
+                self.reset_source_to_monitor();
+                self.start_mac(None).await;
+                let st = self.status();
+                if st.streaming {
+                    ResumeOutcome::Resumed
+                } else {
+                    let err = if st.error.is_empty() {
+                        "Không khôi phục được luồng quay màn hình trên macOS".into()
+                    } else {
+                        st.error
+                    };
+                    ResumeOutcome::Failed(err)
+                }
+            }
+            ResumeDecision::RestorePortal {
+                with_control,
+                token,
+            } => {
+                self.reset_source_to_monitor();
+                self.start_portal_with_restore_opts(with_control, Some(token), None, true)
+                    .await;
+                let st = self.status();
+                if st.streaming {
+                    ResumeOutcome::Resumed
+                } else if !self.want_stream() {
+                    ResumeOutcome::SkippedNotWanted
+                } else {
+                    let err = if st.error.is_empty() {
+                        REAPPROVAL_REQUIRED_MSG.into()
+                    } else {
+                        st.error
+                    };
+                    ResumeOutcome::Failed(err)
+                }
+            }
         }
     }
 
@@ -1026,7 +1645,7 @@ impl ScreenManager {
     }
 
     /// macOS: ffmpeg chụp màn hình và gửi khung JPEG qua stdout; không cần portal.
-    async fn start_mac(self: &Arc<Self>) {
+    async fn start_mac(self: &Arc<Self>, index: Option<usize>) {
         let mut guard = self.running.lock().await;
         if guard.is_some() {
             return;
@@ -1037,7 +1656,7 @@ impl ScreenManager {
             s.control_available = false;
             s.control_error.clear();
         });
-        let preferred = self.preferred_screen.lock().map(|g| *g).unwrap_or(0);
+        let preferred = self.requested_screen(index);
         let granted = self.mac_granted_snapshot();
         let (mut child, stdout, frame_w, frame_h, chosen, mac_screens) =
             match mac::start_screen(preferred, granted.as_deref()).await {
@@ -1095,16 +1714,16 @@ impl ScreenManager {
             self.set_input(None);
         }
 
+        if index == Some(chosen) && granted.as_ref().is_none_or(|g| g.contains(&chosen)) {
+            self.remember_screen(chosen);
+        }
         let screen_infos = mac_screen_infos(&mac_screens, chosen, granted.as_deref());
         let url = viewer_url();
         *guard = Some(Running {
             generation,
             child,
             reader,
-            portal: None,
-            portal_fd: None,
-            portal_streams: Vec::new(),
-            cached_screens: Vec::new(),
+            monitor: None,
             mac_screens,
             active_screen: chosen,
             window: None,
@@ -1112,6 +1731,8 @@ impl ScreenManager {
         self.update_status(|s| {
             s.starting = false;
             s.streaming = true;
+            s.source = "monitor".into();
+            s.active_window = None;
             s.width = frame_w;
             s.height = frame_h;
             s.fps = capture::MAX_FPS;
@@ -1131,20 +1752,42 @@ impl ScreenManager {
     }
 
     /// Linux: mở phiên portal (`RemoteDesktop` + `ScreenCast` nếu `with_control`) và chạy GStreamer.
-    async fn start_portal(self: &Arc<Self>, with_control: bool) {
+    async fn start_portal(self: &Arc<Self>, with_control: bool, index: Option<usize>) {
         let restore = if with_control {
             load_remote_restore_token()
         } else {
             load_restore_token()
         };
-        self.start_portal_with_restore(with_control, restore).await;
+        self.start_portal_with_restore(with_control, restore, index)
+            .await;
     }
 
     async fn start_portal_with_restore(
         self: &Arc<Self>,
         with_control: bool,
         restore: Option<String>,
+        index: Option<usize>,
     ) {
+        self.start_portal_with_restore_opts(with_control, restore, index, false)
+            .await;
+    }
+
+    async fn start_portal_with_restore_opts(
+        self: &Arc<Self>,
+        with_control: bool,
+        restore: Option<String>,
+        index: Option<usize>,
+        silent: bool,
+    ) {
+        if silent && restore.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            self.reapproval_required.store(true, Ordering::SeqCst);
+            self.update_status(|s| {
+                s.starting = false;
+                s.streaming = false;
+                s.error = REAPPROVAL_REQUIRED_MSG.into();
+            });
+            return;
+        }
         if self.running.lock().await.is_some() {
             return;
         }
@@ -1158,27 +1801,80 @@ impl ScreenManager {
         });
 
         capture::kill_orphan_captures();
-        let opened =
-            match portal::open_cancellable(restore, with_control, Some(cancel_rx), my_gen).await {
-                Ok(o) => o,
-                Err(e) => {
-                    if *self.cancel_tx.borrow() == my_gen {
-                        tracing::warn!("Không mở được quay màn hình: {e}");
-                        self.update_status(|s| {
-                            s.starting = false;
-                            s.error = e;
-                        });
-                    } else {
-                        tracing::info!("📺 Đã hủy chờ xác nhận chia sẻ màn hình");
+        let (opened_res, timed_out) = if silent {
+            let (portal_cancel_tx, portal_cancel_rx) = watch::channel(my_gen);
+            let timed_out_flag = Arc::new(AtomicBool::new(false));
+            let timed_out_bg = timed_out_flag.clone();
+            let mut parent_rx = cancel_rx;
+            let bridge = tokio::spawn(async move {
+                tokio::select! {
+                    _ = async {
+                        while *parent_rx.borrow() == my_gen {
+                            if parent_rx.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    } => {
+                        let _ = portal_cancel_tx.send(my_gen.wrapping_add(1));
                     }
-                    return;
+                    _ = tokio::time::sleep(SILENT_RESTORE_TIMEOUT) => {
+                        timed_out_bg.store(true, Ordering::SeqCst);
+                        let _ = portal_cancel_tx.send(my_gen.wrapping_add(1));
+                    }
                 }
-            };
+            });
+            let res =
+                portal::open_cancellable(restore, with_control, Some(portal_cancel_rx), my_gen)
+                    .await;
+            bridge.abort();
+            (res, timed_out_flag.load(Ordering::SeqCst))
+        } else {
+            let res =
+                portal::open_cancellable(restore, with_control, Some(cancel_rx), my_gen).await;
+            (res, false)
+        };
+        let opened = match opened_res {
+            Ok(o) => o,
+            Err(e) => {
+                let cancelled_externally = *self.cancel_tx.borrow() != my_gen;
+                if silent {
+                    match classify_silent_portal_error(timed_out, cancelled_externally, &e) {
+                        SilentPortalFailure::ExternalCancel => {
+                            tracing::info!("📺 Đã hủy khôi phục chia sẻ màn hình");
+                        }
+                        SilentPortalFailure::NeedReapproval => {
+                            tracing::warn!(
+                                "📺 Khôi phục chia sẻ màn hình âm thầm thất bại (timeout={timed_out}): {e}"
+                            );
+                            self.reapproval_required.store(true, Ordering::SeqCst);
+                            self.update_status(|s| {
+                                s.starting = false;
+                                s.streaming = false;
+                                s.error = REAPPROVAL_REQUIRED_MSG.into();
+                            });
+                        }
+                    }
+                } else if !cancelled_externally {
+                    tracing::warn!("Không mở được quay màn hình: {e}");
+                    self.update_status(|s| {
+                        s.starting = false;
+                        s.error = e;
+                    });
+                } else {
+                    tracing::info!("📺 Đã hủy chờ xác nhận chia sẻ màn hình");
+                }
+                return;
+            }
+        };
         if *self.cancel_tx.borrow() != my_gen {
             opened.session.close().await;
             return;
         }
-        if let Some(tok) = opened.restore_token.as_deref() {
+        if let Some(tok) = opened
+            .restore_token
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+        {
             if opened.control_enabled {
                 save_remote_restore_token(tok);
             } else {
@@ -1187,10 +1883,7 @@ impl ScreenManager {
         }
 
         let chosen = self
-            .preferred_screen
-            .lock()
-            .map(|g| *g)
-            .unwrap_or(0)
+            .requested_screen(index)
             .min(opened.streams.len().saturating_sub(1));
         let target = &opened.streams[chosen];
         opened
@@ -1304,30 +1997,35 @@ impl ScreenManager {
 
         let control_ok = opened.control_enabled;
         let control_err = opened.control_error;
-        if control_ok {
-            self.set_input(Some(InputBackend::Linux(opened.session.clone())));
-        } else {
-            self.set_input(None);
-        }
+        let input = control_ok.then(|| InputBackend::Linux(opened.session.clone()));
+        self.set_input(input.clone());
 
+        if index == Some(chosen) {
+            self.remember_screen(chosen);
+        }
         let screen_infos = portal_screen_infos(&opened.streams, chosen);
         let url = viewer_url();
         *guard = Some(Running {
             generation,
             child,
             reader,
-            portal: Some(opened.session),
-            portal_fd: Some(opened.fd),
-            portal_streams: opened.streams,
-            cached_screens,
+            monitor: Some(MonitorSession {
+                portal: opened.session,
+                portal_fd: opened.fd,
+                portal_streams: opened.streams,
+                cached_screens,
+                input,
+                control_error: control_err.clone(),
+            }),
             mac_screens: Vec::new(),
             active_screen: chosen,
             window: None,
         });
-        drop(guard);
         self.update_status(|s| {
             s.starting = false;
             s.streaming = true;
+            s.source = "monitor".into();
+            s.active_window = None;
             s.width = out_w;
             s.height = out_h;
             s.viewer_url = url.clone();
@@ -1360,7 +2058,7 @@ impl ScreenManager {
             tracing::info!(
                 "📺 Tự bật quay màn hình (lần {attempt}/{AUTOSTART_ATTEMPTS}, điều khiển: {with_control})"
             );
-            self.start_portal(with_control).await;
+            self.start_portal(with_control, None).await;
             let status = self.status();
             if status.streaming || status.error.contains("Đã hủy") {
                 return;
@@ -1370,13 +2068,38 @@ impl ScreenManager {
         tracing::warn!("📺 Tự bật quay màn hình thất bại sau {AUTOSTART_ATTEMPTS} lần thử");
     }
 
-    /// Dừng pipeline và đóng phiên portal (cũng hủy ngay nếu đang chờ hộp thoại portal).
-    pub async fn stop(&self) {
-        self.bump_start_gen();
-        self.set_input(None);
+    fn clear_input(&self) {
+        let previous = self.input.write().ok().and_then(|mut g| g.take());
+        if let Some(InputBackend::Mac(ctrl)) = previous {
+            let _ = ctrl.send_input(input::RemoteInputEvent::ReleaseAll);
+        }
         if let Ok(mut set) = self.controllers.lock() {
             set.clear();
         }
+    }
+
+    /// Gọi khi giữ khóa running. Lấy phiên ra trước khi chờ D-Bus đóng.
+    async fn close_parked_monitor(&self) {
+        let parked = self.parked_monitor.lock().unwrap().take();
+        if let Some(monitor) = parked {
+            monitor.portal.close().await;
+        }
+    }
+
+    /// Dừng pipeline và đóng phiên portal (cũng hủy ngay nếu đang chờ hộp thoại portal).
+    /// Xóa `want_stream` vì người dùng chủ động tắt.
+    pub async fn stop(&self) {
+        self.stop_internal(true).await;
+    }
+
+    async fn stop_internal(&self, clear_want_stream: bool) {
+        if clear_want_stream {
+            self.want_stream.store(false, Ordering::SeqCst);
+            self.reapproval_required.store(false, Ordering::SeqCst);
+        }
+        self.bump_start_gen();
+        let mut guard = self.running.lock().await;
+        self.clear_input();
         self.update_status(|s| {
             s.streaming = false;
             s.starting = false;
@@ -1387,7 +2110,8 @@ impl ScreenManager {
             s.source = "monitor".into();
             s.active_window = None;
         });
-        let running = self.running.lock().await.take();
+        let running = guard.take();
+        self.close_parked_monitor().await;
         self.frames.clear();
         self.tiles.clear();
         if let Some(r) = running {
@@ -1403,27 +2127,23 @@ impl ScreenManager {
         if !matches {
             return;
         }
-        self.set_input(None);
-        if let Ok(mut set) = self.controllers.lock() {
-            set.clear();
-        }
+        self.clear_input();
+        self.close_parked_monitor().await;
         self.frames.clear();
         self.tiles.clear();
         if guard.as_ref().is_some_and(|r| r.window.is_some()) {
             // Quay cửa sổ: phân biệt đổi cỡ / cửa sổ đóng / lỗi
             if let Some(r) = guard.take() {
-                drop(guard);
                 self.window_capture_ended(r).await;
             }
             return;
         }
         if let Some(r) = guard.take() {
-            if let Some(portal) = r.portal {
-                portal.close().await;
+            if let Some(monitor) = r.monitor {
+                monitor.portal.close().await;
             }
             drop(r.child);
         }
-        drop(guard);
         self.update_status(|s| {
             s.streaming = false;
             s.viewer_url.clear();
@@ -1433,6 +2153,105 @@ impl ScreenManager {
             s.error = "Luồng quay màn hình đã dừng bất ngờ".into();
         });
     }
+}
+
+async fn dispatch_input(
+    backend: &InputBackend,
+    event: input::RemoteInputEvent,
+) -> Result<(), String> {
+    match backend {
+        InputBackend::Linux(portal) => portal.send_input(event).await,
+        InputBackend::Mac(mac_ctrl) => mac_ctrl.send_input(event),
+        InputBackend::Window(session) => session.send_input(event).await,
+    }
+}
+
+/// macOS: chạy `caffeinate -u -t 5` (dò đường dẫn bằng `infra::tools`, không hardcode).
+async fn wake_display_mac() -> Result<(), String> {
+    let bin = tokio::task::spawn_blocking(|| crate::infra::tools::require("caffeinate"))
+        .await
+        .map_err(|e| format!("Lỗi dò công cụ caffeinate: {e}"))??;
+    let mut child = tokio::process::Command::new(&bin)
+        .args(["-u", "-t", "5"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Không chạy được caffeinate: {e}"))?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    match child.try_wait() {
+        Ok(Some(status)) if !status.success() => {
+            Err(format!("caffeinate thoát với mã lỗi {status}"))
+        }
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => {
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+            Ok(())
+        }
+        Err(e) => Err(format!("Không kiểm tra được trạng thái caffeinate: {e}")),
+    }
+}
+
+/// Linux: lắng nghe `org.freedesktop.login1.Manager.PrepareForSleep` trên system bus bằng `zbus`.
+async fn watch_linux_prepare_for_sleep(manager: Arc<ScreenManager>) {
+    let conn = match zbus::Connection::system().await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("📺 Không kết nối được system D-Bus để theo dõi PrepareForSleep: {e}");
+            return;
+        }
+    };
+    let proxy = match zbus::proxy::Builder::<zbus::Proxy<'static>>::new(&conn)
+        .destination(LOGIN1_DEST)
+        .and_then(|b| b.path(LOGIN1_PATH))
+        .and_then(|b| b.interface(LOGIN1_MANAGER_IFACE))
+        .map(|b| b.cache_properties(zbus::proxy::CacheProperties::No))
+    {
+        Ok(builder) => match builder.build().await {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("📺 Không tạo được proxy login1.Manager: {e}");
+                return;
+            }
+        },
+        Err(e) => {
+            tracing::warn!("📺 Cấu hình proxy login1.Manager không hợp lệ: {e}");
+            return;
+        }
+    };
+    let mut signals = match proxy.receive_signal("PrepareForSleep").await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("📺 Không đăng ký được tín hiệu PrepareForSleep: {e}");
+            return;
+        }
+    };
+    tracing::info!("📺 Đang lắng nghe tín hiệu PrepareForSleep trên system D-Bus");
+    while let Some(msg) = signals.next().await {
+        match msg.body().deserialize::<bool>() {
+            Ok(going_to_sleep) => {
+                if !should_trigger_resume_on_sleep_signal(going_to_sleep) {
+                    tracing::info!("📺 Hệ thống chuẩn bị ngủ (PrepareForSleep=true)");
+                    continue;
+                }
+                tracing::info!(
+                    "📺 Hệ thống vừa dậy sau suspend (PrepareForSleep=false), kiểm tra khôi phục stream"
+                );
+                let mgr = manager.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(RESUME_SETTLE_DELAY).await;
+                    let outcome = mgr.resume_after_wake().await;
+                    tracing::info!("📺 Kết quả khôi phục stream sau suspend: {outcome:?}");
+                });
+            }
+            Err(e) => {
+                tracing::debug!("📺 Bỏ qua tín hiệu PrepareForSleep không đọc được: {e}");
+            }
+        }
+    }
+    tracing::warn!("📺 Luồng tín hiệu PrepareForSleep trên system D-Bus đã kết thúc");
 }
 
 fn portal_screen_infos(streams: &[portal::PortalStreamInfo], active: usize) -> Vec<ScreenInfo> {
@@ -1500,12 +2319,16 @@ async fn wait_first_frame(child: &mut Child, frames: &frames::FrameHub) -> Resul
     }
 }
 
-async fn end_running(mut r: Running) {
+async fn stop_pipeline(r: &mut Running) {
     let _ = r.child.start_kill();
     let _ = r.child.wait().await;
     r.reader.abort();
-    if let Some(portal) = r.portal {
-        portal.close().await;
+}
+
+async fn end_running(mut r: Running) {
+    stop_pipeline(&mut r).await;
+    if let Some(monitor) = r.monitor {
+        monitor.portal.close().await;
     }
     if let Some(window) = r.window.take() {
         window.close().await;
@@ -1622,6 +2445,81 @@ mod tests {
 
     use super::*;
     use socketioxide::SocketIo;
+
+    #[tokio::test]
+    async fn select_screen_when_off_never_starts_portal() {
+        let (_svc, io) = SocketIo::new_svc();
+        let manager = ScreenManager::new(io);
+        let before = *manager.cancel_tx.borrow();
+        manager.remember_screen(1);
+        assert_eq!(manager.select_screen(2).await.unwrap_err(), STREAM_OFF);
+        // Mở portal luôn tăng start_gen trước khi gọi D-Bus.
+        assert_eq!(manager.start_gen.load(Ordering::SeqCst), before);
+        assert_eq!(manager.requested_screen(None), 1);
+        assert!(!manager.is_active());
+    }
+
+    #[test]
+    fn invalid_index_preserves_preference_and_window_round_trip_reuses_portal_fd() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let (_svc, io) = SocketIo::new_svc();
+        let manager = ScreenManager::new(io);
+        let (remote, mut peer) = UnixStream::pair().unwrap();
+        let mut current = Some(MonitorSession {
+            portal: "phiên đã duyệt",
+            portal_fd: remote.into(),
+            portal_streams: vec![portal::PortalStreamInfo {
+                node_id: 42,
+                size: Some((1, 1)),
+                id: "A".into(),
+            }],
+            cached_screens: vec![Some((1, 1, Arc::new(vec![1, 2, 3])))],
+            input: None,
+            control_error: "Chỉ xem".into(),
+        });
+        let mut parked = None;
+        assert!(manager
+            .prepare_linux_switch(&mut current, &mut parked, Some(0), 1)
+            .is_err());
+        assert_eq!(manager.requested_screen(None), 0);
+
+        // Sang cửa sổ rồi chọn sai: phiên vẫn nằm nguyên ở chỗ lưu.
+        MonitorSession::park(&mut current, &mut parked);
+        MonitorSession::park(&mut current, &mut parked);
+        assert!(manager
+            .prepare_linux_switch(&mut current, &mut parked, None, 2)
+            .is_err());
+        assert_eq!(manager.requested_screen(None), 0);
+        assert!(current.is_none() && parked.is_some());
+
+        let fd = manager
+            .prepare_linux_switch(&mut current, &mut parked, None, 0)
+            .unwrap()
+            .unwrap();
+        assert!(parked.is_none());
+        let restored = current.unwrap();
+        assert_eq!(restored.portal, "phiên đã duyệt");
+        assert_eq!(restored.portal_streams[0].node_id, 42);
+        assert!(restored.cached_screens[0].is_some());
+        assert_eq!(restored.control_error, "Chỉ xem");
+        peer.write_all(b"A").unwrap();
+        let mut byte = [0];
+        UnixStream::from(fd).read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"A");
+    }
+
+    #[test]
+    fn window_without_parked_monitor_requires_explicit_start() {
+        let (_svc, io) = SocketIo::new_svc();
+        let manager = ScreenManager::new(io);
+        let err = manager
+            .prepare_linux_switch::<()>(&mut None, &mut None, None, 1)
+            .unwrap_err();
+        assert_eq!(err, NEED_RESTART);
+        assert_eq!(manager.requested_screen(None), 0);
+    }
 
     #[tokio::test]
     async fn pointer_decision_matrix() {
@@ -1758,5 +2656,357 @@ mod tests {
         assert_eq!(*rx.borrow(), gen1);
         let gen2 = manager.bump_start_gen();
         assert_eq!(*rx.borrow(), gen2);
+    }
+
+    #[test]
+    fn resume_state_machine_never_opens_portal_when_token_missing_or_invalidated() {
+        // Không bật stream -> luôn bỏ qua kể cả khi có token
+        assert_eq!(
+            decide_resume(false, false, false, false, Some("tok"), Some("sc")),
+            ResumeDecision::SkipNotWanted
+        );
+        // Đang chạy -> idempotent
+        assert_eq!(
+            decide_resume(true, true, false, false, Some("tok"), None),
+            ResumeDecision::AlreadyActive
+        );
+        // macOS không cần token portal Linux
+        assert_eq!(
+            decide_resume(true, false, true, false, None, None),
+            ResumeDecision::StartMac
+        );
+        // Linux: thiếu token hoặc token rỗng -> tuyệt đối không mở portal
+        assert_eq!(
+            decide_resume(true, false, false, false, None, None),
+            ResumeDecision::NeedReapproval
+        );
+        assert_eq!(
+            decide_resume(true, false, false, false, Some("   "), Some("")),
+            ResumeDecision::NeedReapproval
+        );
+        // Linux: đã từng bị từ chối / timeout (token sai) -> không mở lại portal, không lặp vô hạn
+        assert_eq!(
+            decide_resume(true, false, false, true, Some("bad-tok"), Some("sc-tok")),
+            ResumeDecision::NeedReapproval
+        );
+        // Linux: ưu tiên token RemoteDesktop, lùi về ScreenCast nếu chỉ có token ScreenCast
+        assert_eq!(
+            decide_resume(true, false, false, false, Some(" rd-tok "), Some("sc-tok")),
+            ResumeDecision::RestorePortal {
+                with_control: true,
+                token: "rd-tok".into(),
+            }
+        );
+        assert_eq!(
+            decide_resume(true, false, false, false, None, Some(" sc-tok ")),
+            ResumeDecision::RestorePortal {
+                with_control: false,
+                token: "sc-tok".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn sleep_signal_and_silent_portal_error_classification() {
+        assert!(!should_trigger_resume_on_sleep_signal(true));
+        assert!(should_trigger_resume_on_sleep_signal(false));
+
+        assert_eq!(
+            classify_silent_portal_error(true, false, "Đã hủy chia sẻ màn hình"),
+            SilentPortalFailure::NeedReapproval
+        );
+        assert_eq!(
+            classify_silent_portal_error(false, false, "Portal từ chối yêu cầu"),
+            SilentPortalFailure::NeedReapproval
+        );
+        assert_eq!(
+            classify_silent_portal_error(false, true, "Đã hủy chia sẻ màn hình"),
+            SilentPortalFailure::ExternalCancel
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_without_token_sets_reapproval_error_and_never_opens_portal() {
+        let (_svc, io) = SocketIo::new_svc();
+        let manager = ScreenManager::new(io);
+
+        // Chưa bật stream: resume là no-op, không động vào portal hay status.error
+        assert!(!manager.want_stream());
+        assert_eq!(
+            manager.resume_with_tokens(Some("tok".into()), None).await,
+            ResumeOutcome::SkippedNotWanted
+        );
+        assert_eq!(manager.start_gen.load(Ordering::SeqCst), 0);
+        assert!(manager.status().error.is_empty());
+
+        // Đặt want_stream = true nhưng thiếu token: không gọi portal, đặt đúng lỗi tiếng Việt
+        manager.set_want_stream(true);
+        let outcome = manager.resume_with_tokens(None, None).await;
+        if crate::infra::platform::IS_LINUX {
+            assert_eq!(
+                outcome,
+                ResumeOutcome::Failed(REAPPROVAL_REQUIRED_MSG.into())
+            );
+            assert_eq!(manager.start_gen.load(Ordering::SeqCst), 0);
+            assert_eq!(manager.status().error, REAPPROVAL_REQUIRED_MSG);
+            assert!(manager.reapproval_required.load(Ordering::SeqCst));
+
+            // Lần gọi lại kể cả khi có token cũ vẫn bị chặn (không lặp mở hộp thoại)
+            let again = manager
+                .resume_with_tokens(Some("stale-token".into()), None)
+                .await;
+            assert_eq!(again, ResumeOutcome::Failed(REAPPROVAL_REQUIRED_MSG.into()));
+            assert_eq!(manager.start_gen.load(Ordering::SeqCst), 0);
+        }
+
+        // Chủ động stop() xóa want_stream và xóa cờ reapproval_required
+        manager.stop().await;
+        assert!(!manager.want_stream());
+        assert!(!manager.reapproval_required.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn resume_when_already_streaming_is_idempotent() {
+        let (_svc, io) = SocketIo::new_svc();
+        let manager = ScreenManager::new(io);
+        manager.update_status(|s| s.streaming = true);
+        assert!(manager.want_stream());
+        let before = manager.start_gen.load(Ordering::SeqCst);
+        assert_eq!(
+            manager.resume_with_tokens(None, None).await,
+            ResumeOutcome::AlreadyActive
+        );
+        assert_eq!(manager.start_gen.load(Ordering::SeqCst), before);
+    }
+
+    #[tokio::test]
+    async fn wake_display_without_input_channel_returns_vietnamese_error_on_linux() {
+        if !crate::infra::platform::IS_LINUX {
+            return;
+        }
+        let (_svc, io) = SocketIo::new_svc();
+        let manager = ScreenManager::new(io);
+        let err = manager.wake_display().await.unwrap_err();
+        assert!(
+            err.contains("điều khiển") && err.contains("đánh thức màn hình"),
+            "Lỗi nhận được: {err}"
+        );
+    }
+
+    #[derive(Debug)]
+    struct FakePortal {
+        id: &'static str,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for FakePortal {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn make_fake_monitor(
+        id: &'static str,
+        stream_nodes: &[u32],
+    ) -> (
+        MonitorSession<FakePortal>,
+        std::os::unix::net::UnixStream,
+        Arc<AtomicBool>,
+    ) {
+        use std::os::unix::net::UnixStream;
+        let (remote, peer) = UnixStream::pair().unwrap();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let portal_streams = stream_nodes
+            .iter()
+            .enumerate()
+            .map(|(i, &node_id)| portal::PortalStreamInfo {
+                node_id,
+                size: Some((1920, 1080)),
+                id: format!("DP-{i}"),
+            })
+            .collect();
+        let session = MonitorSession {
+            portal: FakePortal {
+                id,
+                dropped: dropped.clone(),
+            },
+            portal_fd: remote.into(),
+            portal_streams,
+            cached_screens: vec![None; stream_nodes.len()],
+            input: None,
+            control_error: String::new(),
+        };
+        (session, peer, dropped)
+    }
+
+    #[test]
+    fn choose_restore_screen_prefers_previous_then_preferred_then_zero() {
+        assert_eq!(choose_restore_screen(Some(0), 0, 0), None);
+        assert_eq!(choose_restore_screen(Some(1), 0, 2), Some(1));
+        assert_eq!(choose_restore_screen(None, 1, 2), Some(1));
+        assert_eq!(choose_restore_screen(Some(4), 1, 2), Some(1));
+        assert_eq!(choose_restore_screen(Some(4), 9, 2), Some(0));
+        assert_eq!(choose_restore_screen(None, 9, 2), Some(0));
+    }
+
+    #[tokio::test]
+    async fn failed_window_select_restores_parked_monitor_without_reapproval() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let (_svc, io) = SocketIo::new_svc();
+        let manager = ScreenManager::new(io);
+        let (session, mut peer, dropped) = make_fake_monitor("approved-1", &[42, 99]);
+        let parked_slot = Mutex::new(Some(session));
+        let before_gen = manager.start_gen.load(Ordering::SeqCst);
+
+        // Mô phỏng chọn cửa sổ lỗi sau khi đã park màn #1: tự dựng lại đúng màn #1 từ phiên đã duyệt.
+        let outcome = manager
+            .try_restore_parked_monitor(&parked_slot, Some(1), |monitor, idx, fd| async move {
+                assert_eq!(idx, 1);
+                assert_eq!(monitor.portal.id, "approved-1");
+                assert_eq!(monitor.portal_streams[idx].node_id, 99);
+                Ok((monitor, fd))
+            })
+            .await;
+
+        let WindowFailRecovery::Restored {
+            index,
+            run: (restored_monitor, restored_fd),
+        } = outcome
+        else {
+            panic!("Kỳ vọng dựng lại được phiên màn hình từ parked_monitor");
+        };
+        assert_eq!(index, 1);
+        assert!(!dropped.load(Ordering::SeqCst));
+        assert_eq!(manager.start_gen.load(Ordering::SeqCst), before_gen);
+        assert!(parked_slot.lock().unwrap().is_none());
+
+        // PipeWire fd nhân bản vẫn sống
+        peer.write_all(b"R").unwrap();
+        let mut buf = [0u8; 1];
+        UnixStream::from(restored_fd).read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"R");
+
+        // Sau đó đổi sang màn #0 không phải duyệt lại portal
+        let mut current = Some(restored_monitor);
+        let mut parked = None;
+        let next_fd = manager
+            .prepare_linux_switch(&mut current, &mut parked, Some(1), 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(manager.start_gen.load(Ordering::SeqCst), before_gen);
+        assert!(!dropped.load(Ordering::SeqCst));
+        peer.write_all(b"S").unwrap();
+        UnixStream::from(next_fd).read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"S");
+    }
+
+    #[tokio::test]
+    async fn failed_window_select_and_failed_restore_keeps_parked_monitor_for_later_switch() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let (_svc, io) = SocketIo::new_svc();
+        let manager = ScreenManager::new(io);
+        let (session, mut peer, dropped) = make_fake_monitor("approved-2", &[10, 20]);
+        let parked_slot = Mutex::new(Some(session));
+        let before_gen = manager.start_gen.load(Ordering::SeqCst);
+
+        // Cả chọn cửa sổ và dựng lại màn hình đều lỗi: VẪN giữ nguyên parked_monitor (không đóng portal).
+        let outcome = manager
+            .try_restore_parked_monitor::<_, (), _, _>(
+                &parked_slot,
+                Some(1),
+                |monitor, idx, _fd| async move {
+                    assert_eq!(idx, 1);
+                    Err((monitor, "Pipeline tạm thời không dựng được".into()))
+                },
+            )
+            .await;
+
+        assert!(matches!(
+            outcome,
+            WindowFailRecovery::RestoreFailedKeptParked(ref msg)
+                if msg == "Pipeline tạm thời không dựng được"
+        ));
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "Không được đóng/huỷ phiên portal đã duyệt khi dựng lại thất bại"
+        );
+        assert!(
+            parked_slot.lock().unwrap().is_some(),
+            "Phiên đã duyệt phải vẫn nằm trong parked_monitor"
+        );
+        assert_eq!(manager.start_gen.load(Ordering::SeqCst), before_gen);
+
+        // Chọn sai chỉ số màn hình khi đang giữ parked cũng không làm mất phiên
+        let mut current = None;
+        {
+            let mut parked = parked_slot.lock().unwrap();
+            assert!(manager
+                .prepare_linux_switch(&mut current, &mut parked, None, 5)
+                .is_err());
+            assert!(parked.is_some());
+        }
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        // Sau đó người dùng bấm "Toàn màn hình" (chọn màn #0): dùng lại đúng phiên đã duyệt, không mở portal
+        let fd = {
+            let mut parked = parked_slot.lock().unwrap();
+            manager
+                .prepare_linux_switch(&mut current, &mut parked, None, 0)
+                .unwrap()
+                .unwrap()
+        };
+        assert!(parked_slot.lock().unwrap().is_none());
+        assert_eq!(current.as_ref().unwrap().portal.id, "approved-2");
+        assert!(!dropped.load(Ordering::SeqCst));
+        assert_eq!(manager.start_gen.load(Ordering::SeqCst), before_gen);
+        peer.write_all(b"K").unwrap();
+        let mut buf = [0u8; 1];
+        UnixStream::from(fd).read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"K");
+    }
+
+    #[tokio::test]
+    async fn failed_window_select_from_window_mode_uses_valid_preferred_screen() {
+        let (_svc, io) = SocketIo::new_svc();
+        let manager = ScreenManager::new(io);
+        manager.remember_screen(1);
+
+        let (session, _peer, dropped) = make_fake_monitor("approved-3", &[7, 8]);
+        let parked_slot = Mutex::new(Some(session));
+
+        // Đang ở cửa sổ A chuyển sang cửa sổ B lỗi -> prev_screen = None -> dùng preferred_screen (1)
+        let outcome = manager
+            .try_restore_parked_monitor(&parked_slot, None, |monitor, idx, _fd| async move {
+                Ok((monitor, idx))
+            })
+            .await;
+        match outcome {
+            WindowFailRecovery::Restored {
+                index,
+                run: (monitor, launched_idx),
+            } => {
+                assert_eq!(index, 1);
+                assert_eq!(launched_idx, 1);
+                assert_eq!(monitor.portal.id, "approved-3");
+                assert!(!dropped.load(Ordering::SeqCst));
+            }
+            WindowFailRecovery::NoParkedSession => panic!("Kỳ vọng dựng lại từ parked_monitor"),
+            WindowFailRecovery::RestoreFailedKeptParked(err) => {
+                panic!("Dựng lại thất bại bất ngờ: {err}")
+            }
+        }
+
+        // Không có parked_monitor -> NoParkedSession
+        let empty_slot: Mutex<Option<MonitorSession<FakePortal>>> = Mutex::new(None);
+        let empty = manager
+            .try_restore_parked_monitor(&empty_slot, Some(0), |monitor, _idx, _fd| async move {
+                Ok((monitor, ()))
+            })
+            .await;
+        assert!(matches!(empty, WindowFailRecovery::NoParkedSession));
     }
 }

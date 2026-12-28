@@ -28,11 +28,15 @@ const _enableControlTimeout = Duration(seconds: 185);
 /// Thời gian chờ xin cấp phép dùng chuột (đủ chờ hộp thoại Zenity 60 giây trên máy chủ)
 const _authorizePointerTimeout = Duration(seconds: 70);
 
+/// Thời gian chờ ack khi gửi lô phím bí mật qua socket `screen:secret-input`
+const _secretInputTimeout = Duration(seconds: 15);
+
 /// Nghỉ trước khi thử lại khi mất kết nối; tăng dần tới mức trần
 const _retryBase = Duration(milliseconds: 600);
 const _retryMax = Duration(seconds: 6);
 
-class ScreenRepositoryImpl implements ScreenRepository {
+class ScreenRepositoryImpl
+    implements ScreenRepository, ScreenSecretInputRepository {
   /// [baseUrlOf] mặc định là địa chỉ server đang kết nối; test truyền địa chỉ giả.
   /// [preferStream] ưu tiên luồng đẩy `/api/screen/stream` trên nền tảng native (`!kIsWeb`).
   ScreenRepositoryImpl(
@@ -135,6 +139,59 @@ class ScreenRepositoryImpl implements ScreenRepository {
   @override
   void sendInput(RemoteInputEvent event) {
     _gateway.emit('screen:input', event.toJson());
+  }
+
+  @override
+  Future<ScreenStatus> sendSecretInput(
+    List<Map<String, dynamic>> events, {
+    bool secret = true,
+  }) async {
+    final base = _baseUrlOf();
+    if (base.isEmpty) {
+      throw StateError('Chưa kết nối tới máy chủ.');
+    }
+    if (events.isEmpty) {
+      throw StateError('Chưa có sự kiện bàn phím để gửi.');
+    }
+    String? opError;
+    try {
+      final ack = await _gateway
+          .emitWithAck('screen:secret-input', <String, dynamic>{
+            'events': events,
+          })
+          .timeout(_secretInputTimeout);
+      if (ack is Map) {
+        final rawStatus = ack['status'];
+        if (rawStatus is Map) {
+          _emitStatus(
+            ScreenStatus.fromJson(Map<String, dynamic>.from(rawStatus)),
+          );
+        }
+        final ok = ack['ok'] == true;
+        if (!ok) {
+          final err = '${ack['error'] ?? ''}'.trim();
+          opError = err.isEmpty ? 'Không gửi được mã mở khóa.' : err;
+        }
+      } else {
+        opError = 'Phản hồi gửi mã mở khóa từ máy chủ không hợp lệ.';
+      }
+    } on TimeoutException {
+      opError = 'Hết thời gian chờ gửi mã mở khóa tới máy chủ.';
+    } catch (_) {
+      // Tuyệt đối không đưa nội dung ngoại lệ thô ra UI vì có thể liên quan payload nhạy cảm
+      opError = 'Không kết nối được tới máy chủ để gửi mã mở khóa.';
+    }
+    // Đối soát trạng thái thật từ máy chủ sau thao tác (quy tắc 00.4 & 00.5)
+    try {
+      final latest = await fetchStatus();
+      if (opError != null) {
+        throw StateError(opError);
+      }
+      return latest;
+    } catch (e) {
+      if (opError != null) throw StateError(opError);
+      rethrow;
+    }
   }
 
   @override
@@ -261,6 +318,7 @@ class ScreenRepositoryImpl implements ScreenRepository {
       throw StateError('Chưa kết nối tới máy chủ.');
     }
     String? opError;
+    var serverRejected = false;
     try {
       final reply = await httpRequest(
         'POST',
@@ -268,23 +326,30 @@ class ScreenRepositoryImpl implements ScreenRepository {
         json: {'index': index},
         timeout: const Duration(seconds: 15),
       );
+      Map<String, dynamic>? decoded;
+      if (reply.text.trim().isNotEmpty) {
+        try {
+          final raw = jsonDecode(reply.text);
+          if (raw is Map) {
+            decoded = Map<String, dynamic>.from(raw);
+          }
+        } catch (_) {}
+      }
+      if (decoded != null && decoded['status'] is Map) {
+        _emitStatus(
+          ScreenStatus.fromJson(Map<String, dynamic>.from(decoded['status'])),
+        );
+      }
       if (reply.status != 200) {
-        opError = 'Không đổi được màn hình (HTTP ${reply.status}).';
-      } else {
-        final decoded = jsonDecode(reply.text);
-        if (decoded is Map) {
-          if (decoded['status'] is Map) {
-            _emitStatus(
-              ScreenStatus.fromJson(
-                Map<String, dynamic>.from(decoded['status']),
-              ),
-            );
-          }
-          if (decoded['ok'] != true) {
-            final err = '${decoded['error'] ?? ''}'.trim();
-            opError = err.isEmpty ? 'Không đổi được màn hình.' : err;
-          }
-        }
+        final err = '${decoded?['error'] ?? ''}'.trim();
+        serverRejected = true;
+        opError = err.isNotEmpty
+            ? err
+            : 'Không đổi được màn hình (HTTP ${reply.status}).';
+      } else if (decoded != null && decoded['ok'] != true) {
+        final err = '${decoded['error'] ?? ''}'.trim();
+        serverRejected = true;
+        opError = err.isEmpty ? 'Không đổi được màn hình.' : err;
       }
     } on TimeoutException {
       opError = 'Hết thời gian chờ chuyển màn hình trên máy chủ.';
@@ -294,7 +359,11 @@ class ScreenRepositoryImpl implements ScreenRepository {
     // Đối soát trạng thái thật từ máy chủ (quy tắc 00.4)
     try {
       final latest = await fetchStatus();
-      if (opError != null && latest.activeScreen != index) {
+      final switched =
+          latest.streaming &&
+          !latest.isWindowSource &&
+          latest.activeScreen == index;
+      if (opError != null && (serverRejected || !switched)) {
         throw StateError(opError);
       }
       return latest;
@@ -373,56 +442,6 @@ class ScreenRepositoryImpl implements ScreenRepository {
       final latest = await fetchStatus();
       final switched = latest.isWindowSource && latest.activeWindow?.id == id;
       if (opError != null && !switched) throw StateError(opError);
-      return latest;
-    } catch (e) {
-      if (opError != null) throw StateError(opError);
-      rethrow;
-    }
-  }
-
-  @override
-  Future<ScreenStatus> reselectScreens() async {
-    final base = _baseUrlOf();
-    if (base.isEmpty) {
-      throw StateError('Chưa kết nối tới máy chủ.');
-    }
-    String? opError;
-    try {
-      final reply = await httpRequest(
-        'POST',
-        Uri.parse('${normalizeBaseUrl(base)}/api/screen/start'),
-        json: {'withControl': true, 'reselect': true},
-        timeout: _enableControlTimeout,
-      );
-      if (reply.status != 200) {
-        opError =
-            'Không mở lại được hộp thoại chọn màn hình (HTTP ${reply.status}).';
-      } else {
-        final decoded = jsonDecode(reply.text);
-        if (decoded is Map) {
-          if (decoded['status'] is Map) {
-            _emitStatus(
-              ScreenStatus.fromJson(
-                Map<String, dynamic>.from(decoded['status']),
-              ),
-            );
-          }
-          if (decoded['ok'] != true) {
-            final err = '${decoded['error'] ?? ''}'.trim();
-            opError = err.isEmpty ? 'Không chọn lại được màn hình.' : err;
-          }
-        }
-      }
-    } on TimeoutException {
-      opError = 'Hết thời gian chờ xác nhận chọn màn hình trên máy chủ.';
-    } catch (e) {
-      opError = '$e';
-    }
-    try {
-      final latest = await fetchStatus();
-      if (opError != null) {
-        throw StateError(opError);
-      }
       return latest;
     } catch (e) {
       if (opError != null) throw StateError(opError);

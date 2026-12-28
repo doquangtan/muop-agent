@@ -2,9 +2,11 @@
 
 use crate::chat::AppState;
 use crate::local_auth::verify::ProxyActorContext;
-use crate::screen::input::{canonical_ip, is_supported_key, normalize_key_name, RemoteInputEvent};
+use crate::screen::input::{
+    canonical_ip, is_supported_key, normalize_key_name, summarize_events_redacted, RemoteInputEvent,
+};
 use crate::screen::tiles::NextPackets;
-use crate::screen::{ScreenStatus, TimedInputEvent};
+use crate::screen::{ResumeOutcome, ScreenStatus, TimedInputEvent};
 use axum::{
     body::Body,
     extract::{ConnectInfo, Query, State},
@@ -381,6 +383,9 @@ pub enum CoordUnit {
     Pixel,
 }
 
+/// Giới hạn số sự kiện tối đa trong một lô phím bí mật (`screen:secret-input`).
+pub const MAX_SECRET_INPUT_EVENTS: usize = 256;
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreenInputItem {
@@ -390,7 +395,61 @@ pub struct ScreenInputItem {
     pub delay_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+/// Payload của sự kiện socket `screen:secret-input` (nhập PIN/mật khẩu từ xa qua Socket.IO).
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretInputRequest {
+    #[serde(default = "default_true")]
+    pub auto_enable_control: bool,
+    #[serde(default)]
+    pub events: Vec<ScreenInputItem>,
+}
+
+impl std::fmt::Debug for SecretInputRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretInputRequest")
+            .field("auto_enable_control", &self.auto_enable_control)
+            .field("event_count", &self.events.len())
+            .finish()
+    }
+}
+
+/// Giải mã payload `screen:secret-input` mà không bao giờ lộ giá trị thô (key/text) trong lỗi.
+pub fn parse_secret_input_request(data: serde_json::Value) -> Result<SecretInputRequest, String> {
+    serde_json::from_value::<SecretInputRequest>(data)
+        .map_err(|_| "Dữ liệu sự kiện phím không hợp lệ.".to_string())
+}
+
+/// Kiểm tra và chuẩn hoá lô sự kiện phím bí mật: chỉ cho phép `KeyDown`/`KeyUp`/`Text`,
+/// giới hạn tối đa [`MAX_SECRET_INPUT_EVENTS`] sự kiện, dùng lại [`resolve_input_events`].
+pub fn resolve_secret_input_events(
+    items: Vec<ScreenInputItem>,
+) -> Result<Vec<TimedInputEvent>, String> {
+    if items.is_empty() {
+        return Err("Danh sách sự kiện phím không được rỗng.".to_string());
+    }
+    if items.len() > MAX_SECRET_INPUT_EVENTS {
+        return Err(format!(
+            "Lô phím bí mật vượt quá giới hạn tối đa {MAX_SECRET_INPUT_EVENTS} sự kiện."
+        ));
+    }
+    for item in &items {
+        if item.event.is_pointer() {
+            return Err("Lô phím bí mật không chấp nhận sự kiện con trỏ.".to_string());
+        }
+        if !matches!(
+            item.event,
+            RemoteInputEvent::KeyDown { .. }
+                | RemoteInputEvent::KeyUp { .. }
+                | RemoteInputEvent::Text { .. }
+        ) {
+            return Err("Lô phím bí mật chỉ chấp nhận sự kiện bàn phím.".to_string());
+        }
+    }
+    resolve_input_events(items, CoordUnit::Normalized, 0, 0)
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreenInputBody {
     #[serde(default = "default_true")]
@@ -398,12 +457,28 @@ pub struct ScreenInputBody {
     /// Chỉ bấm qua trợ năng (AXPress) tại điểm click, không đưa con trỏ thật tới đó; lỗi nếu không bấm được.
     #[serde(default)]
     pub ax_only: bool,
+    /// Đánh dấu lô phím nhạy cảm (ví dụ mã PIN/mật khẩu): không ghi nội dung vào log/ledger/phản hồi.
+    #[serde(default)]
+    pub secret: bool,
     #[serde(default, deserialize_with = "deserialize_reason")]
     pub reason: String,
     #[serde(default)]
     pub unit: CoordUnit,
     #[serde(default)]
     pub events: Vec<ScreenInputItem>,
+}
+
+impl std::fmt::Debug for ScreenInputBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScreenInputBody")
+            .field("auto_enable_control", &self.auto_enable_control)
+            .field("ax_only", &self.ax_only)
+            .field("secret", &self.secret)
+            .field("reason", &if self.secret { "***" } else { &self.reason })
+            .field("unit", &self.unit)
+            .field("event_count", &self.events.len())
+            .finish()
+    }
 }
 
 fn deserialize_reason<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
@@ -460,14 +535,14 @@ pub fn resolve_input_events(
             RemoteInputEvent::KeyDown { key, text } => {
                 let norm = normalize_key_name(&key);
                 if !is_supported_key(&norm) && text.as_deref().unwrap_or("").is_empty() {
-                    return Err(format!("Phím không được hỗ trợ: {key}"));
+                    return Err("Phím không được hỗ trợ: ***".to_string());
                 }
                 RemoteInputEvent::KeyDown { key: norm, text }
             }
             RemoteInputEvent::KeyUp { key } => {
                 let norm = normalize_key_name(&key);
                 if !is_supported_key(&norm) {
-                    return Err(format!("Phím không được hỗ trợ: {key}"));
+                    return Err("Phím không được hỗ trợ: ***".to_string());
                 }
                 RemoteInputEvent::KeyUp { key: norm }
             }
@@ -540,6 +615,7 @@ pub async fn handle_screen_select(
 
 async fn select_window_response(st: &AppState, window_id: u64) -> Json<serde_json::Value> {
     tracing::info!("📺 Chọn quay riêng cửa sổ {window_id}");
+    st.screen.set_want_stream(true);
     match st.screen.select_window(window_id).await {
         Ok(status) => Json(json!({ "ok": true, "error": "", "status": status })),
         Err(error) => Json(json!({
@@ -587,6 +663,50 @@ pub async fn handle_screen_stop(State(st): State<AppState>) -> Json<serde_json::
     }))
 }
 
+/// POST /api/screen/resume: khôi phục luồng quay sau khi máy dậy từ sleep/suspend (idempotent).
+/// Chấp nhận gọi từ loopback (menu bar macOS) hoặc bất kỳ client nào.
+pub async fn handle_screen_resume(State(st): State<AppState>) -> Json<serde_json::Value> {
+    tracing::info!("📺 REST POST /api/screen/resume");
+    match st.screen.resume_after_wake().await {
+        ResumeOutcome::SkippedNotWanted | ResumeOutcome::AlreadyActive => Json(json!({
+            "ok": true,
+            "resumed": false,
+            "error": "",
+            "status": st.screen.status(),
+        })),
+        ResumeOutcome::Resumed => Json(json!({
+            "ok": true,
+            "resumed": true,
+            "error": "",
+            "status": st.screen.status(),
+        })),
+        ResumeOutcome::Failed(error) => Json(json!({
+            "ok": false,
+            "resumed": false,
+            "error": error,
+            "status": st.screen.status(),
+        })),
+    }
+}
+
+/// POST /api/screen/wake-display: đánh thức màn hình khi máy còn thức nhưng màn đã tắt (mức A).
+/// Linux dùng kênh điều khiển chuột hiện có (dịch 1 px rồi trả lại); macOS chạy `caffeinate -u -t 5`.
+pub async fn handle_screen_wake_display(State(st): State<AppState>) -> Json<serde_json::Value> {
+    tracing::info!("📺 REST POST /api/screen/wake-display");
+    match st.screen.wake_display().await {
+        Ok(()) => Json(json!({
+            "ok": true,
+            "error": "",
+            "status": st.screen.status(),
+        })),
+        Err(error) => Json(json!({
+            "ok": false,
+            "error": error,
+            "status": st.screen.status(),
+        })),
+    }
+}
+
 /// POST /api/screen/capture: chụp khung hình JPEG hiện tại (tự bật stream nếu `autoStart=true`)
 pub async fn handle_screen_capture(
     State(st): State<AppState>,
@@ -618,7 +738,7 @@ pub async fn handle_screen_capture(
 }
 
 /// POST /api/screen/input: điều khiển chuột & bàn phím trên chính máy hiện tại (chỉ chấp nhận từ loopback cho MCP,
-/// không bị chặn loopback như socket của app).
+/// không bị chặn loopback như socket của app; client từ xa dùng Socket.IO `screen:input` / `screen:secret-input`).
 pub async fn handle_screen_input(
     State(st): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -627,6 +747,7 @@ pub async fn handle_screen_input(
 ) -> Response {
     let pointer = body.has_pointer();
     let ax_only = body.ax_only;
+    let secret = body.secret;
     // Kết nối nội bộ của Reverse Tunnel cũng có địa chỉ loopback.
     if actor.is_some_and(|Extension(ctx)| ctx.via_proxy) || !canonical_ip(addr.ip()).is_loopback() {
         return (
@@ -634,7 +755,7 @@ pub async fn handle_screen_input(
             Json(json!({
                 "ok": false,
                 "pointer": pointer,
-                "error": "REST /api/screen/input chỉ cho phép gọi từ máy cục bộ (MCP)",
+                "error": "REST /api/screen/input chỉ cho phép gọi từ máy cục bộ (MCP); điều khiển từ xa dùng Socket.IO.",
             })),
         )
             .into_response();
@@ -647,9 +768,16 @@ pub async fn handle_screen_input(
         }))
         .into_response();
     }
+    let summary = {
+        let raw_events: Vec<RemoteInputEvent> =
+            body.events.iter().map(|i| i.event.clone()).collect();
+        summarize_events_redacted(&raw_events, secret)
+    };
+    tracing::debug!("📺 REST POST /api/screen/input ({summary})");
+    let ledger_reason = if secret { "" } else { body.reason.as_str() };
     if let Err(error) = st
         .screen
-        .authorize_mcp_input(pointer, &body.reason, body.events.len())
+        .authorize_mcp_input(pointer, ledger_reason, body.events.len())
         .await
     {
         return Json(json!({
@@ -745,6 +873,27 @@ pub async fn handle_server_restart(State(st): State<AppState>) -> Json<serde_jso
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn select_when_off_returns_error_and_current_status() {
+        let (_layer, io) = socketioxide::SocketIo::new_layer();
+        let state = AppState::new(io);
+        let before = json!(state.screen.status());
+        let Json(response) = handle_screen_select(
+            State(state),
+            Json(ScreenSelectBody {
+                index: Some(1),
+                window_id: None,
+            }),
+        )
+        .await;
+        assert_eq!(response["ok"], false);
+        assert_eq!(
+            response["error"],
+            "Stream đang tắt, hãy bật stream trước khi chọn màn"
+        );
+        assert_eq!(response["status"], before);
+    }
 
     #[tokio::test]
     async fn tunnel_viewer_cannot_authorize_pointer_or_use_mcp_loopback() {
@@ -864,12 +1013,214 @@ mod tests {
             },
             delay_ms: None,
         }];
-        assert!(resolve_input_events(bad_key, CoordUnit::Normalized, 1920, 1080).is_err());
+        let err = resolve_input_events(bad_key, CoordUnit::Normalized, 1920, 1080).unwrap_err();
+        assert!(
+            !err.contains("InvalidKeyXYZ"),
+            "lỗi không được lộ key: {err}"
+        );
+        assert!(err.contains("***"), "{err}");
+
+        let bad_up = vec![ScreenInputItem {
+            event: RemoteInputEvent::KeyUp {
+                key: "SecretPin999".into(),
+            },
+            delay_ms: None,
+        }];
+        let err_up = resolve_input_events(bad_up, CoordUnit::Normalized, 1920, 1080).unwrap_err();
+        assert!(
+            !err_up.contains("SecretPin999"),
+            "lỗi không được lộ key: {err_up}"
+        );
+        assert!(err_up.contains("***"), "{err_up}");
 
         let px = vec![ScreenInputItem {
             event: RemoteInputEvent::Move { x: 100.0, y: 100.0 },
             delay_ms: None,
         }];
         assert!(resolve_input_events(px, CoordUnit::Pixel, 0, 0).is_err());
+    }
+
+    #[test]
+    fn screen_input_body_secret_defaults_false_and_redacts_debug() {
+        let normal: ScreenInputBody = serde_json::from_value(json!({
+            "reason": "Nhập thử",
+            "events": [
+                {"type": "key_down", "key": "Digit1", "text": "123456"}
+            ]
+        }))
+        .unwrap();
+        assert!(!normal.secret);
+        let normal_dbg = format!("{normal:?}");
+        assert!(!normal_dbg.contains("123456"), "{normal_dbg}");
+        assert!(!normal_dbg.contains("Digit1"), "{normal_dbg}");
+
+        let secret: ScreenInputBody = serde_json::from_value(json!({
+            "secret": true,
+            "reason": "PIN 998877",
+            "events": [
+                {"type": "text", "text": "998877"}
+            ]
+        }))
+        .unwrap();
+        assert!(secret.secret);
+        let secret_dbg = format!("{secret:?}");
+        assert!(!secret_dbg.contains("998877"), "{secret_dbg}");
+        assert!(secret_dbg.contains("secret: true"), "{secret_dbg}");
+        assert!(secret_dbg.contains("***"), "{secret_dbg}");
+    }
+
+    #[test]
+    fn secret_input_rejects_pointer_release_all_empty_and_oversized_batches() {
+        // Rỗng -> từ chối
+        let empty_err = resolve_secret_input_events(vec![]).unwrap_err();
+        assert!(empty_err.contains("rỗng"), "{empty_err}");
+
+        // Lô quá dài (> MAX_SECRET_INPUT_EVENTS) -> từ chối
+        let too_many: Vec<ScreenInputItem> = (0..=MAX_SECRET_INPUT_EVENTS)
+            .map(|_| ScreenInputItem {
+                event: RemoteInputEvent::Text { text: "9".into() },
+                delay_ms: None,
+            })
+            .collect();
+        let over_err = resolve_secret_input_events(too_many).unwrap_err();
+        assert!(over_err.contains("256"), "{over_err}");
+        assert!(!over_err.contains("9"), "không lộ nội dung: {over_err}");
+
+        // Đúng giới hạn MAX_SECRET_INPUT_EVENTS -> chấp nhận
+        let at_limit: Vec<ScreenInputItem> = (0..MAX_SECRET_INPUT_EVENTS)
+            .map(|_| ScreenInputItem {
+                event: RemoteInputEvent::Text { text: "1".into() },
+                delay_ms: Some(15),
+            })
+            .collect();
+        let resolved_limit = resolve_secret_input_events(at_limit).unwrap();
+        assert_eq!(resolved_limit.len(), MAX_SECRET_INPUT_EVENTS);
+        assert_eq!(resolved_limit[0].delay_ms, 15);
+
+        // Có bất kỳ sự kiện con trỏ nào -> từ chối cả lô
+        for pointer_json in [
+            json!({"type": "move", "x": 0.5, "y": 0.5}),
+            json!({"type": "mouse_down", "button": "left"}),
+            json!({"type": "mouse_up", "button": "right"}),
+            json!({"type": "scroll", "dy": 2.0}),
+        ] {
+            let items: Vec<ScreenInputItem> = serde_json::from_value(json!([
+                {"type": "text", "text": "482910"},
+                pointer_json,
+                {"type": "key_down", "key": "Enter"}
+            ]))
+            .unwrap();
+            let err = resolve_secret_input_events(items).unwrap_err();
+            assert!(err.contains("con trỏ"), "{err}");
+            assert!(!err.contains("482910"), "lỗi lộ PIN: {err}");
+        }
+
+        // ReleaseAll cũng không nằm trong tập sự kiện bàn phím cho phép
+        let rel_items: Vec<ScreenInputItem> = serde_json::from_value(json!([
+            {"type": "text", "text": "777888"},
+            {"type": "release_all"}
+        ]))
+        .unwrap();
+        let rel_err = resolve_secret_input_events(rel_items).unwrap_err();
+        assert!(rel_err.contains("bàn phím"), "{rel_err}");
+        assert!(!rel_err.contains("777888"), "lỗi lộ PIN: {rel_err}");
+    }
+
+    #[test]
+    fn secret_input_normalizes_keyboard_events_and_never_leaks_key_or_text() {
+        let req = parse_secret_input_request(json!({
+            "events": [
+                {"type": "key_down", "key": "esc"},
+                {"type": "key_up", "key": "esc", "delayMs": 300},
+                {"type": "text", "text": "1"},
+                {"type": "key_down", "key": "enter"},
+                {"type": "key_up", "key": "enter"}
+            ]
+        }))
+        .unwrap();
+        assert!(req.auto_enable_control);
+        let dbg = format!("{req:?}");
+        assert!(!dbg.contains("esc"), "{dbg}");
+        assert!(!dbg.contains("enter"), "{dbg}");
+        assert!(dbg.contains("event_count: 5"), "{dbg}");
+
+        let resolved = resolve_secret_input_events(req.events).unwrap();
+        assert_eq!(resolved.len(), 5);
+        assert_eq!(
+            resolved[0].event,
+            RemoteInputEvent::KeyDown {
+                key: "Escape".into(),
+                text: None
+            }
+        );
+        assert_eq!(resolved[1].delay_ms, 300);
+        assert_eq!(
+            resolved[2].event,
+            RemoteInputEvent::Text { text: "1".into() }
+        );
+        assert_eq!(
+            resolved[3].event,
+            RemoteInputEvent::KeyDown {
+                key: "Enter".into(),
+                text: None
+            }
+        );
+
+        // Phím không hỗ trợ không được lộ tên phím trong lỗi
+        let bad_key = parse_secret_input_request(json!({
+            "events": [{"type": "key_down", "key": "TopSecretPinKey999"}]
+        }))
+        .unwrap();
+        let err = resolve_secret_input_events(bad_key.events).unwrap_err();
+        assert!(
+            !err.contains("TopSecretPinKey999"),
+            "lỗi không được lộ key: {err}"
+        );
+        assert!(err.contains("***"), "{err}");
+
+        // Payload hỏng không được lộ text/key trong lỗi giải mã
+        let malformed_err = parse_secret_input_request(json!({
+            "events": [{"type": "unknown_PinSecret123", "text": "PinSecret456"}]
+        }))
+        .unwrap_err();
+        assert!(!malformed_err.contains("PinSecret123"), "{malformed_err}");
+        assert!(!malformed_err.contains("PinSecret456"), "{malformed_err}");
+    }
+
+    #[tokio::test]
+    async fn screen_resume_and_wake_display_routes_respond_with_camel_case_json() {
+        use axum::body::to_bytes;
+        use axum::http::Request;
+        use tower::Service;
+
+        let (_layer, io) = socketioxide::SocketIo::new_layer();
+        let mut app = crate::api::router().with_state::<()>(AppState::new(io));
+
+        // Stream đang tắt -> /api/screen/resume idempotent (ok: true, resumed: false)
+        let req = Request::post("/api/screen/resume")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.call(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 16 * 1024).await.unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["ok"], true);
+        assert_eq!(val["resumed"], false);
+        assert_eq!(val["error"], "");
+        assert!(val.get("status").is_some());
+
+        // Linux chưa có kênh điều khiển -> /api/screen/wake-display trả lỗi tiếng Việt rõ
+        if crate::infra::platform::IS_LINUX {
+            let req = Request::post("/api/screen/wake-display")
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.call(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = to_bytes(resp.into_body(), 16 * 1024).await.unwrap();
+            let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(val["ok"], false);
+            let err = val["error"].as_str().unwrap_or("");
+            assert!(err.contains("điều khiển"), "Lỗi nhận được: {err}");
+        }
     }
 }

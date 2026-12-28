@@ -44,6 +44,90 @@ fn socket_is_read_only(s: &SocketRef) -> bool {
         .is_some_and(|ctx| ctx.role == "viewer")
 }
 
+/// Kiểm tra quyền gửi phím bí mật qua socket `screen:secret-input`:
+/// từ chối vai trò viewer và từ chối kết nối từ chính máy cục bộ.
+fn check_secret_input_access(read_only: bool, is_remote_client: bool) -> Result<(), &'static str> {
+    if read_only {
+        return Err("Vai trò viewer không được phép điều khiển máy.");
+    }
+    if !is_remote_client {
+        return Err("Chỉ hỗ trợ điều khiển từ xa khi kết nối từ thiết bị khác.");
+    }
+    Ok(())
+}
+
+/// Đăng ký sự kiện `screen:secret-input` (có ack): gửi lô phím nhạy cảm (PIN/mật khẩu) từ thiết bị khác.
+/// Chỉ chấp nhận sự kiện bàn phím, không ghi nội dung phím vào log/ledger/lỗi.
+fn register_screen_secret_input(socket: &SocketRef, state: &AppState, is_remote_client: bool) {
+    let secret_state = state.clone();
+    socket.on(
+        "screen:secret-input",
+        move |s: SocketRef, Data::<Value>(data), ack: AckSender| {
+            let st = secret_state.clone();
+            let read_only = socket_is_read_only(&s);
+            async move {
+                if let Err(error) = check_secret_input_access(read_only, is_remote_client) {
+                    let _ = ack.send(&json!({
+                        "ok": false,
+                        "error": error,
+                        "status": st.screen.status(),
+                    }));
+                    return;
+                }
+                let req = match crate::api::screen::parse_secret_input_request(data) {
+                    Ok(req) => req,
+                    Err(error) => {
+                        let _ = ack.send(&json!({
+                            "ok": false,
+                            "error": error,
+                            "status": st.screen.status(),
+                        }));
+                        return;
+                    }
+                };
+                let events = match crate::api::screen::resolve_secret_input_events(req.events) {
+                    Ok(ev) => ev,
+                    Err(error) => {
+                        let _ = ack.send(&json!({
+                            "ok": false,
+                            "error": error,
+                            "status": st.screen.status(),
+                        }));
+                        return;
+                    }
+                };
+                let summary = {
+                    let raw_events: Vec<crate::screen::input::RemoteInputEvent> =
+                        events.iter().map(|i| i.event.clone()).collect();
+                    crate::screen::input::summarize_events_redacted(&raw_events, true)
+                };
+                tracing::debug!("📺 Socket screen:secret-input ({summary})");
+                let sid = s.id.to_string();
+                match st
+                    .screen
+                    .execute_input_batch(&sid, req.auto_enable_control, events, false)
+                    .await
+                {
+                    Ok(status) => {
+                        let _ = ack.send(&json!({
+                            "ok": true,
+                            "error": "",
+                            "status": status,
+                        }));
+                    }
+                    Err(error) => {
+                        let _ = ack.send(&json!({
+                            "ok": false,
+                            "error": error,
+                            "status": st.screen.status(),
+                        }));
+                    }
+                }
+            }
+        },
+    );
+}
+
 /// Đối số của các event `request-*` theo phiên hội thoại
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -499,6 +583,9 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
                 }
             },
         );
+
+        // Gửi lô phím bí mật (PIN/mật khẩu) có ack từ thiết bị khác; chỉ cho bàn phím, không log nội dung
+        register_screen_secret_input(&socket, &connect_state, is_remote_client);
 
         // Yêu cầu bật quyền điều khiển từ xa trên máy chủ (mở lại portal RemoteDesktop hoặc cài đặt macOS)
         let screen_ctrl_state = connect_state.clone();
@@ -1122,5 +1209,141 @@ mod tests {
         ));
         assert!(should_emit_blocked(&second, now));
         assert!(should_emit_blocked(&first, now + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn secret_input_access_blocks_viewer_and_local_client() {
+        let viewer_err = check_secret_input_access(true, true).unwrap_err();
+        assert!(viewer_err.contains("viewer"), "{viewer_err}");
+        let local_err = check_secret_input_access(false, false).unwrap_err();
+        assert!(local_err.contains("thiết bị khác"), "{local_err}");
+        assert!(check_secret_input_access(false, true).is_ok());
+    }
+
+    async fn emit_ack(client: &mut Client, event_name: &str, payload: Value) -> Value {
+        let body = json!([event_name, payload]);
+        client
+            .send(Message::Text(format!("421{body}").into()))
+            .await
+            .unwrap();
+        loop {
+            let raw = packet(client).await;
+            if let Some(response) = raw.strip_prefix("431") {
+                return serde_json::from_str::<Value>(response).unwrap()[0].take();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn screen_secret_input_socket_ack_validates_access_and_payload() {
+        use axum::middleware::Next;
+
+        async fn run_case(is_remote: bool, role: Option<&'static str>, payload: Value) -> Value {
+            let (layer, io) = SocketIo::new_layer();
+            let state = AppState::new(io.clone());
+            let st = state.clone();
+            io.ns("/", move |socket: SocketRef| {
+                register_screen_secret_input(&socket, &st, is_remote);
+            });
+            let router = axum::Router::new()
+                .layer(layer)
+                .layer(axum::middleware::from_fn(
+                    move |mut req: axum::http::Request<axum::body::Body>, next: Next| async move {
+                        if let Some(r) = role {
+                            req.extensions_mut().insert(
+                                crate::local_auth::verify::ProxyActorContext {
+                                    role: r.into(),
+                                    via_proxy: is_remote,
+                                    device_id: "test-device".into(),
+                                },
+                            );
+                        }
+                        next.run(req).await
+                    },
+                ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, router).await.unwrap();
+            });
+            let mut client = connect(addr).await;
+            let resp = emit_ack(&mut client, "screen:secret-input", payload).await;
+            server.abort();
+            resp
+        }
+
+        // 1. Viewer bị từ chối với {ok: false, error, status}
+        let viewer = run_case(
+            true,
+            Some("viewer"),
+            json!({"events": [{"type": "text", "text": "135790"}]}),
+        )
+        .await;
+        assert_eq!(viewer["ok"], false);
+        assert!(viewer["error"].as_str().unwrap().contains("viewer"));
+        assert!(!viewer.to_string().contains("135790"));
+        assert!(viewer.get("status").is_some());
+
+        // 2. Client cục bộ bị từ chối
+        let local = run_case(
+            false,
+            None,
+            json!({"events": [{"type": "text", "text": "246810"}]}),
+        )
+        .await;
+        assert_eq!(local["ok"], false);
+        assert!(local["error"].as_str().unwrap().contains("thiết bị khác"));
+        assert!(!local.to_string().contains("246810"));
+        assert!(local.get("status").is_some());
+
+        // 3. Lô có sự kiện con trỏ bị từ chối cả lô, không lộ PIN
+        let pointer = run_case(
+            true,
+            Some("owner"),
+            json!({
+                "events": [
+                    {"type": "text", "text": "889900"},
+                    {"type": "move", "x": 0.5, "y": 0.5}
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(pointer["ok"], false);
+        assert!(pointer["error"].as_str().unwrap().contains("con trỏ"));
+        assert!(!pointer.to_string().contains("889900"));
+        assert!(pointer.get("status").is_some());
+
+        // 4. Lô có phím không hỗ trợ không lộ tên phím
+        let bad_key = run_case(
+            true,
+            Some("owner"),
+            json!({
+                "events": [{"type": "key_down", "key": "SecretUnlockKey777"}]
+            }),
+        )
+        .await;
+        assert_eq!(bad_key["ok"], false);
+        assert!(bad_key["error"].as_str().unwrap().contains("***"));
+        assert!(!bad_key.to_string().contains("SecretUnlockKey777"));
+        assert!(bad_key.get("status").is_some());
+
+        // 5. Khi autoEnableControl=false và chưa có kênh điều khiển -> trả lỗi tiếng Việt rõ từ send_input
+        let no_ctrl = run_case(
+            true,
+            Some("owner"),
+            json!({
+                "autoEnableControl": false,
+                "events": [
+                    {"type": "key_down", "key": "Escape"},
+                    {"type": "key_up", "key": "Escape", "delayMs": 10},
+                    {"type": "text", "text": "554433"}
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(no_ctrl["ok"], false);
+        assert!(no_ctrl["error"].as_str().unwrap().contains("chưa sẵn sàng"));
+        assert!(!no_ctrl.to_string().contains("554433"));
+        assert!(no_ctrl.get("status").is_some());
     }
 }

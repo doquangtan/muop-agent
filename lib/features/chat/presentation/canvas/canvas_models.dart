@@ -112,18 +112,6 @@ enum _ChatBlockKind {
   loadMoreBanner,
 }
 
-class _ParsedResponseSegment {
-  const _ParsedResponseSegment({
-    required this.isCode,
-    required this.language,
-    required this.text,
-  });
-
-  final bool isCode;
-  final String language;
-  final String text;
-}
-
 /// Đại diện cho 1 phần tử phẳng (flat item) được render trực tiếp bởi ListView.builder
 /// giúp danh sách cuộn mượt 60/120fps mà không phải dựng các Widget cây khổng lồ.
 class _ChatFlatBlock {

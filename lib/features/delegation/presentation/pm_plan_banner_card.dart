@@ -7,6 +7,7 @@ import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/liquid_glass.dart';
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
+import 'package:muop_agent/features/chat/domain/chat_entities.dart';
 import 'package:muop_agent/features/delegation/data/delegation_repository.dart';
 import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
 import 'package:muop_agent/features/delegation/presentation/coordinator_switch_sheet.dart';
@@ -32,6 +33,7 @@ class PmPlanBannerCard extends StatefulWidget {
     this.connectEvents,
     this.onChanged,
     this.currentModel = '',
+    this.initialCoordinatorStream,
     this.onCoordinatorSwitched,
   });
 
@@ -52,6 +54,9 @@ class PmPlanBannerCard extends StatefulWidget {
 
   /// Model điều phối hiện tại của conversation (hiển thị và chọn sẵn trong bảng đổi điều phối).
   final String currentModel;
+
+  /// Trạng thái stream hiện tại của điều phối viên (nếu đang chạy lúc mở sơ đồ).
+  final ChatTurnStreamState? initialCoordinatorStream;
 
   /// Gọi sau khi máy chủ xác nhận đổi điều phối viên và đã đối soát `GET plan` + `pm-mode`.
   final CoordinatorSwitchedCallback? onCoordinatorSwitched;
@@ -316,6 +321,7 @@ class _PmPlanBannerCardState extends State<PmPlanBannerCard> {
           eventStream: widget.eventStream,
           connectEvents: widget.connectEvents,
           currentModel: widget.currentModel,
+          initialCoordinatorStream: widget.initialCoordinatorStream,
           onCoordinatorSwitched: widget.onCoordinatorSwitched,
         ),
       ),

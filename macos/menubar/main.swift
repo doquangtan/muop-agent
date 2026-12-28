@@ -131,6 +131,25 @@ final class TrayController: NSObject, NSMenuDelegate {
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             self?.tick()
         }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(systemDidWake(_:)),
+            name: NSWorkspace.didWakeNotification,
+            object: nil
+        )
+    }
+
+    deinit {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+    }
+
+    /// Khi macOS vừa dậy từ sleep: gọi máy chủ khôi phục luồng quay nếu trước đó đang bật (idempotent).
+    @objc private func systemDidWake(_ notification: Notification) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            self?.fetch("/api/screen/resume", method: "POST", timeout: 15) { [weak self] _ in
+                DispatchQueue.main.async { self?.refresh() }
+            }
+        }
     }
 
     /// Mỗi 2 giây: máy chủ đã thoát (helper mồ côi, hoặc không trả lời liên tiếp) thì helper cũng thoát
@@ -291,11 +310,17 @@ final class TrayController: NSObject, NSMenuDelegate {
     }
 
     /// GET/POST tới máy chủ; trả về JSON (nil nếu không trả lời)
-    private func fetch(_ path: String, method: String, body: [String: Any]? = nil, _ done: @escaping ([String: Any]?) -> Void) {
+    private func fetch(
+        _ path: String,
+        method: String,
+        body: [String: Any]? = nil,
+        timeout: TimeInterval = 3,
+        _ done: @escaping ([String: Any]?) -> Void
+    ) {
         guard let url = URL(string: baseURL + path) else { done(nil); return }
         var request = URLRequest(url: url)
         request.httpMethod = method
-        request.timeoutInterval = 3
+        request.timeoutInterval = timeout
         if let body = body {
             request.httpBody = try? JSONSerialization.data(withJSONObject: body)
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")

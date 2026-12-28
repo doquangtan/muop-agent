@@ -593,19 +593,102 @@ pub struct ServerDirListResponse {
     pub error: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerFileReadResponse {
     pub ok: bool,
     pub path: String,
     pub name: String,
     pub size: u64,
+    #[serde(default)]
+    pub mtime_ms: i64,
+    #[serde(default)]
+    pub truncated: bool,
     pub is_binary: bool,
     #[serde(default)]
     pub is_image: bool,
     pub content: String,
     pub git_diff: String,
     pub error: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerFileWriteRequest {
+    pub path: String,
+    pub content: String,
+    pub expected_mtime_ms: Option<i64>,
+    #[serde(default)]
+    pub create: bool,
+    #[serde(default)]
+    pub create_only: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerFileCreateRequest {
+    pub path: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerFileRenameRequest {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerFileDeleteRequest {
+    pub path: String,
+    #[serde(default)]
+    pub permanent: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerFileOperationStatus {
+    pub ok: bool,
+    pub error: String,
+    pub error_code: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerFileWriteResponse {
+    #[serde(flatten)]
+    pub status: ServerFileOperationStatus,
+    pub path: String,
+    pub size: u64,
+    pub mtime_ms: i64,
+    pub conflict: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerFileCreateResponse {
+    #[serde(flatten)]
+    pub status: ServerFileOperationStatus,
+    pub path: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerFileRenameResponse {
+    #[serde(flatten)]
+    pub status: ServerFileOperationStatus,
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerFileDeleteResponse {
+    #[serde(flatten)]
+    pub status: ServerFileOperationStatus,
+    pub path: String,
+    pub trashed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

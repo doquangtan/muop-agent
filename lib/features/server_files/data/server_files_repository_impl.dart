@@ -12,13 +12,34 @@ import 'package:muop_agent/features/sftp/data/local_sftp.dart';
 import 'package:muop_agent/features/sftp/data/sftp_transfers.dart';
 import 'package:muop_agent/features/sftp/domain/sftp_entities.dart';
 
+/// Hàm gửi HTTP có thể tiêm khi kiểm thử đơn vị (mặc định gọi [httpRequest]).
+typedef ServerFilesHttpRequest = Future<HttpReply> Function(
+  String method,
+  Uri uri, {
+  Object? json,
+  Duration timeout,
+});
+
 /// Duyệt và tải file của máy server qua API SFTP chung ("Máy này"): không còn endpoint file riêng.
 /// Đọc nội dung, diff git và phân trang dòng vẫn đi qua `/api/files/*` vì cần git (SFTP không có).
 class ServerFilesRepositoryImpl implements ServerFilesRepository {
-  ServerFilesRepositoryImpl(this._local, this._transfers);
+  ServerFilesRepositoryImpl(
+    this._local,
+    this._transfers, {
+    ServerFilesHttpRequest? request,
+  }) : _request = request ?? _defaultRequest;
 
   final LocalSftp _local;
   final SftpTransfers _transfers;
+  final ServerFilesHttpRequest _request;
+
+  static Future<HttpReply> _defaultRequest(
+    String method,
+    Uri uri, {
+    Object? json,
+    Duration timeout = const Duration(seconds: 15),
+  }) =>
+      httpRequest(method, uri, json: json, timeout: timeout);
 
   /// Duyệt thư mục trên "Máy này" (`/api/sftp/list` với phiên của máy này)
   @override
@@ -77,7 +98,7 @@ class ServerFilesRepositoryImpl implements ServerFilesRepository {
       final uri = Uri.parse('$baseUrl/api/files/read').replace(
         queryParameters: {'path': path},
       );
-      final reply = await httpRequest('GET', uri, timeout: const Duration(seconds: 8));
+      final reply = await _request('GET', uri, timeout: const Duration(seconds: 8));
       final map = jsonDecode(reply.text) as Map<String, dynamic>;
       return ServerFileReadResponse.fromJson(map);
     } catch (e) {
@@ -92,6 +113,151 @@ class ServerFilesRepositoryImpl implements ServerFilesRepository {
         error: '$e',
       );
     }
+  }
+
+  Future<ServerFileOpResult> _postFileOp({
+    required String address,
+    required String endpoint,
+    required Map<String, dynamic> body,
+    required String fallbackPath,
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
+    final baseUrl = normalizeBaseUrl(address);
+    try {
+      final uri = Uri.parse('$baseUrl$endpoint');
+      final reply = await _request(
+        'POST',
+        uri,
+        json: body,
+        timeout: timeout,
+      );
+      if (reply.text.trim().isEmpty) {
+        return ServerFileOpResult.networkError(
+          path: fallbackPath,
+          error:
+              'Không kết nối được máy chủ: phản hồi rỗng (HTTP ${reply.status})',
+        );
+      }
+      final decoded = jsonDecode(reply.text);
+      if (decoded is! Map) {
+        return ServerFileOpResult.networkError(
+          path: fallbackPath,
+          error: 'Không kết nối được máy chủ: dữ liệu phản hồi không hợp lệ',
+        );
+      }
+      final parsed =
+          ServerFileOpResult.fromJson(Map<String, dynamic>.from(decoded));
+      final resolvedPath = parsed.path.isNotEmpty ? parsed.path : fallbackPath;
+      if (reply.status >= 400 && !parsed.ok && parsed.error.isEmpty) {
+        return ServerFileOpResult(
+          ok: false,
+          path: resolvedPath,
+          error: 'Không kết nối được máy chủ (HTTP ${reply.status})',
+          errorCode: parsed.errorCode.isNotEmpty ? parsed.errorCode : 'network',
+          conflict: parsed.conflict,
+          trashed: parsed.trashed,
+          size: parsed.size,
+          mtimeMs: parsed.mtimeMs,
+        );
+      }
+      if (resolvedPath != parsed.path) {
+        return ServerFileOpResult(
+          ok: parsed.ok,
+          path: resolvedPath,
+          error: parsed.error,
+          errorCode: parsed.errorCode,
+          conflict: parsed.conflict,
+          trashed: parsed.trashed,
+          size: parsed.size,
+          mtimeMs: parsed.mtimeMs,
+        );
+      }
+      return parsed;
+    } catch (e) {
+      return ServerFileOpResult.networkError(
+        path: fallbackPath,
+        error: 'Không kết nối được máy chủ: $e',
+      );
+    }
+  }
+
+  /// Ghi nội dung tệp trên máy chủ (`POST /api/files/write`)
+  @override
+  Future<ServerFileOpResult> writeServerFile({
+    required String address,
+    required String path,
+    required String content,
+    int? expectedMtimeMs,
+    bool create = false,
+    bool createOnly = false,
+  }) {
+    final body = <String, dynamic>{
+      'path': path,
+      'content': content,
+      'create': create,
+      if (createOnly) 'createOnly': true,
+      'expectedMtimeMs': ?expectedMtimeMs,
+    };
+    return _postFileOp(
+      address: address,
+      endpoint: '/api/files/write',
+      body: body,
+      fallbackPath: path,
+    );
+  }
+
+  /// Tạo tệp hoặc thư mục mới trên máy chủ (`POST /api/files/create`)
+  @override
+  Future<ServerFileOpResult> createServerPath({
+    required String address,
+    required String path,
+    required bool isDirectory,
+  }) {
+    return _postFileOp(
+      address: address,
+      endpoint: '/api/files/create',
+      body: {
+        'path': path,
+        'kind': isDirectory ? 'dir' : 'file',
+      },
+      fallbackPath: path,
+    );
+  }
+
+  /// Đổi tên hoặc di chuyển tệp/thư mục trên máy chủ (`POST /api/files/rename`)
+  @override
+  Future<ServerFileOpResult> renameServerPath({
+    required String address,
+    required String from,
+    required String to,
+  }) {
+    return _postFileOp(
+      address: address,
+      endpoint: '/api/files/rename',
+      body: {
+        'from': from,
+        'to': to,
+      },
+      fallbackPath: to,
+    );
+  }
+
+  /// Xóa tệp hoặc thư mục trên máy chủ (`POST /api/files/delete`)
+  @override
+  Future<ServerFileOpResult> deleteServerPath({
+    required String address,
+    required String path,
+    bool permanent = false,
+  }) {
+    return _postFileOp(
+      address: address,
+      endpoint: '/api/files/delete',
+      body: {
+        'path': path,
+        'permanent': permanent,
+      },
+      fallbackPath: path,
+    );
   }
 
   /// Đọc một đoạn dòng của tệp văn bản (`/api/files/lines`); không nạp cả tệp

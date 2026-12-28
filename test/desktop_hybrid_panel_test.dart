@@ -419,9 +419,6 @@ class _FakeScreenRepo implements ScreenRepository {
   Future<ScreenStatus> selectWindow(int id) async => _current;
 
   @override
-  Future<ScreenStatus> reselectScreens() async => _current;
-
-  @override
   Future<ScreenStatus> stopScreen() async => _current;
 
   @override

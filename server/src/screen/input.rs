@@ -5,6 +5,7 @@
 //! `ControlLeft`, ...) và chuỗi UTF-8 cho bàn phím mềm / bộ gõ tiếng Việt.
 
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -15,7 +16,7 @@ pub enum MouseButton {
     Middle,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RemoteInputEvent {
     /// Di chuyển con trỏ tới vị trí chuẩn hoá `(x, y)` trong `[0.0, 1.0]`
@@ -55,6 +56,64 @@ pub enum RemoteInputEvent {
     Text { text: String },
     /// Nhả toàn bộ phím và nút chuột đang giữ (khi tắt điều khiển hoặc client ngắt kết nối)
     ReleaseAll,
+}
+
+impl fmt::Debug for RemoteInputEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Move { x, y } => f.debug_struct("Move").field("x", x).field("y", y).finish(),
+            Self::MouseDown { button, x, y } => f
+                .debug_struct("MouseDown")
+                .field("button", button)
+                .field("x", x)
+                .field("y", y)
+                .finish(),
+            Self::MouseUp { button, x, y } => f
+                .debug_struct("MouseUp")
+                .field("button", button)
+                .field("x", x)
+                .field("y", y)
+                .finish(),
+            Self::Scroll { dx, dy } => f
+                .debug_struct("Scroll")
+                .field("dx", dx)
+                .field("dy", dy)
+                .finish(),
+            Self::KeyDown { text, .. } => f
+                .debug_struct("KeyDown")
+                .field("key", &"***")
+                .field("text", &text.as_ref().map(|_| "***"))
+                .finish(),
+            Self::KeyUp { .. } => f.debug_struct("KeyUp").field("key", &"***").finish(),
+            Self::Text { .. } => f.debug_struct("Text").field("text", &"***").finish(),
+            Self::ReleaseAll => f.write_str("ReleaseAll"),
+        }
+    }
+}
+
+/// Mô tả một sự kiện input đã che nội dung phím/văn bản để ghi log an toàn.
+pub fn redact_event_label(event: &RemoteInputEvent) -> &'static str {
+    match event {
+        RemoteInputEvent::Move { .. } => "move",
+        RemoteInputEvent::MouseDown { .. } => "mouse_down",
+        RemoteInputEvent::MouseUp { .. } => "mouse_up",
+        RemoteInputEvent::Scroll { .. } => "scroll",
+        RemoteInputEvent::KeyDown { text: Some(_), .. } => "key_down(key=***,text=***)",
+        RemoteInputEvent::KeyDown { text: None, .. } => "key_down(key=***)",
+        RemoteInputEvent::KeyUp { .. } => "key_up(key=***)",
+        RemoteInputEvent::Text { .. } => "text(***)",
+        RemoteInputEvent::ReleaseAll => "release_all",
+    }
+}
+
+/// Tóm tắt một lô sự kiện input chỉ gồm số lượng và loại (đã che nội dung phím/văn bản bằng `***`).
+/// Khi `secret = true`, chỉ ghi số sự kiện và dấu `secret=true ***`.
+pub fn summarize_events_redacted(events: &[RemoteInputEvent], secret: bool) -> String {
+    if secret {
+        return format!("count={} secret=true ***", events.len());
+    }
+    let kinds: Vec<&'static str> = events.iter().map(redact_event_label).collect();
+    format!("count={} events=[{}]", events.len(), kinds.join(", "))
 }
 
 /// Rút gọn IPv4-mapped IPv6 (`::ffff:192.168.1.5`) về IPv4 thuần để so sánh đúng với `detect_lan_ips()`.
@@ -483,6 +542,25 @@ pub fn scroll_steps(delta: f64) -> i32 {
     }
 }
 
+/// Tạo cặp sự kiện dịch chuyển chuột 1 pixel rồi trả lại vị trí ban đầu để báo hoạt động người dùng
+/// (đánh thức màn hình tắt khi máy vẫn thức). Dùng toạ độ chuẩn hoá `[0.0, 1.0]` theo chiều rộng khung.
+pub fn wake_display_nudge_events(width: u32, _height: u32) -> [RemoteInputEvent; 2] {
+    let w = if width > 0 { width } else { 1920 } as f64;
+    let step = (1.0 / w).min(0.5);
+    let base_x = 0.5;
+    let base_y = 0.5;
+    [
+        RemoteInputEvent::Move {
+            x: (base_x + step).clamp(0.0, 1.0),
+            y: base_y,
+        },
+        RemoteInputEvent::Move {
+            x: base_x,
+            y: base_y,
+        },
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,5 +698,71 @@ mod tests {
         assert!(is_supported_key(&normalize_key_name("ctrl")));
         assert!(is_supported_key(&normalize_key_name("v")));
         assert!(!is_supported_key("NotAKey"));
+    }
+
+    #[test]
+    fn wake_display_nudge_moves_one_pixel_and_returns() {
+        let [away, back] = wake_display_nudge_events(1920, 1080);
+        match (away, back) {
+            (RemoteInputEvent::Move { x: x1, y: y1 }, RemoteInputEvent::Move { x: x2, y: y2 }) => {
+                assert!((x1 - x2 - (1.0 / 1920.0)).abs() < 1e-12);
+                assert!((y1 - y2).abs() < 1e-12);
+                assert!((0.0..=1.0).contains(&x1));
+                assert!((0.0..=1.0).contains(&x2));
+            }
+            other => panic!("Kỳ vọng 2 sự kiện Move, nhận: {other:?}"),
+        }
+
+        // Khi chưa biết kích thước (0×0), lùi về chiều rộng mặc định 1920
+        let [away_zero, back_zero] = wake_display_nudge_events(0, 0);
+        assert_eq!(
+            [away_zero, back_zero],
+            wake_display_nudge_events(1920, 1080)
+        );
+    }
+
+    #[test]
+    fn redacts_sensitive_key_and_text_in_debug_and_summary() {
+        let events = vec![
+            RemoteInputEvent::Move { x: 0.2, y: 0.3 },
+            RemoteInputEvent::KeyDown {
+                key: "Digit4".into(),
+                text: Some("4242".into()),
+            },
+            RemoteInputEvent::KeyUp {
+                key: "Digit4".into(),
+            },
+            RemoteInputEvent::Text {
+                text: "987654".into(),
+            },
+            RemoteInputEvent::ReleaseAll,
+        ];
+
+        for ev in &events {
+            let dbg = format!("{ev:?}");
+            assert!(!dbg.contains("Digit4"), "debug lộ key: {dbg}");
+            assert!(!dbg.contains("4242"), "debug lộ KeyDown text: {dbg}");
+            assert!(!dbg.contains("987654"), "debug lộ Text: {dbg}");
+        }
+        assert!(format!("{:?}", events[1]).contains("***"));
+        assert!(format!("{:?}", events[2]).contains("***"));
+        assert!(format!("{:?}", events[3]).contains("***"));
+
+        let normal = summarize_events_redacted(&events, false);
+        assert!(normal.contains("count=5"), "{normal}");
+        assert!(normal.contains("move"), "{normal}");
+        assert!(normal.contains("key_down(key=***,text=***)"), "{normal}");
+        assert!(normal.contains("key_up(key=***)"), "{normal}");
+        assert!(normal.contains("text(***)"), "{normal}");
+        assert!(!normal.contains("Digit4"), "{normal}");
+        assert!(!normal.contains("4242"), "{normal}");
+        assert!(!normal.contains("987654"), "{normal}");
+
+        let secret = summarize_events_redacted(&events, true);
+        assert_eq!(secret, "count=5 secret=true ***");
+        assert!(!secret.contains("Digit4"), "{secret}");
+        assert!(!secret.contains("4242"), "{secret}");
+        assert!(!secret.contains("987654"), "{secret}");
+        assert!(!secret.contains("key_down"), "{secret}");
     }
 }

@@ -42,9 +42,6 @@ abstract class ScreenRepository {
   /// Chuyển sang quay riêng cửa sổ [id] và đối soát trạng thái thật từ máy chủ
   Future<ScreenStatus> selectWindow(int id);
 
-  /// Mở lại hộp thoại chọn nguồn màn hình (Linux) để chọn lại / thêm nhiều màn hình
-  Future<ScreenStatus> reselectScreens();
-
   /// Dừng quay màn hình hoặc hủy hộp thoại chờ xác nhận đang mở trên máy chủ
   Future<ScreenStatus> stopScreen();
 
@@ -60,4 +57,31 @@ abstract class ScreenRepository {
 
   /// Địa chỉ trang xem cho app: giữ cổng server báo, nhưng lấy host từ địa chỉ server đang kết nối.
   String viewerUrl(String serverViewerUrl);
+}
+
+/// Giao diện bổ sung cho gửi lô sự kiện đầu vào nhạy cảm qua socket `screen:secret-input` (có ack).
+/// Tách riêng để không phá vỡ các fake chỉ `implements ScreenRepository`.
+abstract interface class ScreenSecretInputRepository
+    implements ScreenRepository {
+  /// Gửi tuần tự lô sự kiện bàn phím qua socket `screen:secret-input` (có ack)
+  /// rồi đối soát lại trạng thái thật từ máy chủ (`GET /api/screen/status`).
+  /// Tham số [secret] được giữ lại để tương thích ngược với caller hiện có và không gửi qua REST nữa.
+  Future<ScreenStatus> sendSecretInput(
+    List<Map<String, dynamic>> events, {
+    bool secret = true,
+  });
+}
+
+/// Tiện ích gọi `sendSecretInput` qua giao diện [ScreenRepository] hiện có.
+extension ScreenRepositorySecretInputExtension on ScreenRepository {
+  /// Gửi lô sự kiện bàn phím nhạy cảm qua socket `screen:secret-input` (có ack).
+  Future<ScreenStatus> sendSecretInput(
+    List<Map<String, dynamic>> events, {
+    bool secret = true,
+  }) {
+    if (this case final ScreenSecretInputRepository target) {
+      return target.sendSecretInput(events, secret: secret);
+    }
+    throw StateError('Máy chủ hiện tại không hỗ trợ gửi mã mở khóa.');
+  }
 }

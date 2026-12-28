@@ -111,6 +111,8 @@ class ServerFileReadResponse {
     required this.content,
     required this.gitDiff,
     this.error = '',
+    this.mtimeMs = 0,
+    this.truncated = false,
   });
 
   final bool ok;
@@ -122,6 +124,8 @@ class ServerFileReadResponse {
   final String content;
   final String gitDiff;
   final String error;
+  final int mtimeMs;
+  final bool truncated;
 
   bool get isMarkdown {
     final lower = (name.isNotEmpty ? name : path).toLowerCase();
@@ -155,6 +159,68 @@ class ServerFileReadResponse {
       content: '${json['content'] ?? ''}',
       gitDiff: '${json['gitDiff'] ?? ''}',
       error: '${json['error'] ?? ''}',
+      mtimeMs: (json['mtimeMs'] as num?)?.toInt() ?? 0,
+      truncated: json['truncated'] == true,
+    );
+  }
+}
+
+/// Kết quả dùng chung cho các thao tác ghi/tạo/đổi tên/xóa tệp trên máy chủ
+/// (`/api/files/write`, `/api/files/create`, `/api/files/rename`, `/api/files/delete`).
+class ServerFileOpResult {
+  const ServerFileOpResult({
+    required this.ok,
+    this.path = '',
+    this.error = '',
+    this.errorCode = '',
+    this.conflict = false,
+    this.trashed = false,
+    this.size = 0,
+    this.mtimeMs = 0,
+  });
+
+  final bool ok;
+  final String path;
+  final String error;
+  final String errorCode;
+  final bool conflict;
+  final bool trashed;
+  final int size;
+  final int mtimeMs;
+
+  static int _asInt(Object? value) {
+    if (value is num) return value.toInt();
+    if (value is String) return int.tryParse(value) ?? 0;
+    return 0;
+  }
+
+  factory ServerFileOpResult.fromJson(Map<String, dynamic> json) {
+    final rawPath = json['path'] ?? json['to'];
+    final rawError = json['error'];
+    final rawErrorCode = json['errorCode'];
+    return ServerFileOpResult(
+      ok: json['ok'] == true,
+      path: rawPath is String ? rawPath : '',
+      error: rawError is String ? rawError : (rawError == null ? '' : '$rawError'),
+      errorCode: rawErrorCode is String
+          ? rawErrorCode
+          : (rawErrorCode == null ? '' : '$rawErrorCode'),
+      conflict: json['conflict'] == true,
+      trashed: json['trashed'] == true,
+      size: _asInt(json['size']),
+      mtimeMs: _asInt(json['mtimeMs']),
+    );
+  }
+
+  factory ServerFileOpResult.networkError({
+    String path = '',
+    String error = 'Không kết nối được máy chủ',
+  }) {
+    return ServerFileOpResult(
+      ok: false,
+      path: path,
+      error: error,
+      errorCode: 'network',
     );
   }
 }

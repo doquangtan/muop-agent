@@ -682,7 +682,11 @@ Phản hồi `ServerDirListResponse`: `{ "ok", "currentPath", "parentPath", "ent
 
 ### `GET /api/files/read?path=<file>`
 
-Phản hồi `ServerFileReadResponse`: `{ "ok", "path", "name", "size", "isBinary", "isImage", "content", "gitDiff", "error" }`.
+Tham số `path` là đường dẫn tuyệt đối của tệp trên server. Phản hồi `ServerFileReadResponse` gồm `ok`, `path`, `name`, `size`, `mtimeMs`, `truncated`, `isBinary`, `isImage`, `content`, `gitDiff`, `error`.
+
+- `size` là kích thước đầy đủ tính theo byte. `mtimeMs` là thời điểm sửa cuối theo mili giây Unix và có giá trị `0` khi thiếu metadata. Dùng giá trị này làm `expectedMtimeMs` khi lưu có kiểm tra phiên bản.
+- `truncated` là `true` khi dữ liệu đọc vượt giới hạn 5 MB (5 × 1024 × 1024 byte). Với tệp văn bản, `content` chỉ chứa phần xem trước trong giới hạn đó, được giải mã UTF-8 và thay byte lỗi bằng ký tự thay thế. Tệp nhị phân có `content` rỗng.
+- `path` thiếu hoặc không hợp lệ trả HTTP 400. Tệp không tồn tại thường trả HTTP 404. Nếu còn diff xóa tệp so với `HEAD`, server trả HTTP 200 với `ok: true` và `gitDiff`. Lỗi đọc trả HTTP 500. `mtimeMs` và `truncated` mặc định là `0` và `false` khi phản hồi chỉ có diff hoặc báo lỗi.
 
 ### `GET /api/files/lines?path=<file>&offset=<dòng>&limit=<số dòng>`
 
@@ -711,6 +715,39 @@ Phản hồi `ServerFileReadResponse`: `{ "ok", "path", "name", "size", "isBinar
 > Giữ cho client cũ và ảnh xem trước (URL trực tiếp). App tải file bằng `/api/sftp/download/prepare` + `GET /api/sftp/download/{id}` (mục 20) để có tiến trình.
 
 Tải file với `Content-Type` theo đuôi, `Content-Length` và `Cache-Control: no-cache`. Thiếu `path` trả 400; file không tồn tại trả 404 kèm JSON lỗi.
+
+### Thao tác ghi tệp và thư mục
+
+Bốn endpoint POST dưới đây nhận JSON (`Content-Type: application/json`). `path`, `from` và `to` phải là đường dẫn tuyệt đối, không chứa ký tự NUL. Server chuẩn hóa các thành phần `.` và `..` trước khi thao tác. Các thao tác từ API được xử lý tuần tự trên luồng blocking.
+
+Phản hồi nghiệp vụ dùng HTTP 200 với ba trường chung `ok` (boolean), `error` (thông báo) và `errorCode` (mã lỗi). Khi thành công, `error` và `errorCode` là chuỗi rỗng. Các trường đường dẫn trong phản hồi lặp lại giá trị gửi lên. Với `create`, `rename` và `delete`, yêu cầu JSON sai cấu trúc hoặc sai kiểu dữ liệu bị bộ trích xuất JSON của Axum từ chối theo mã HTTP tương ứng.
+
+#### `POST /api/files/write`
+
+- Gửi `path` và `content` (chuỗi UTF-8 đầy đủ). `expectedMtimeMs` là số nguyên tùy chọn. `create` là boolean, mặc định `false`. Với `create: true`, server cho phép tạo mới nếu tệp chưa tồn tại và thư mục cha đã có. Nếu tệp đã tồn tại, quy tắc ghi đè và đối chiếu mtime vẫn áp dụng. Nếu `create: false` và tệp không tồn tại, server trả `not_found`. Đích đang tồn tại phải là tệp thường.
+- Nội dung tối đa 5 MB (5 × 1024 × 1024 byte UTF-8). Body JSON có giới hạn riêng bằng sáu lần giới hạn nội dung cộng 64 KiB để chừa chỗ cho escape. Vượt một trong hai giới hạn trả `too_large`. JSON không hợp lệ trả `invalid_request`.
+- Khi có `expectedMtimeMs`, server so sánh với mtime hiện tại trước khi ghi và đối chiếu lại sau khi đồng bộ tệp tạm, ngay trước lúc thay thế đích. Với đích chưa tồn tại và `create: true`, mtime dùng để so là `0`. Lệch mtime trả `ok: false`, `errorCode: "conflict"`, `conflict: true` và `mtimeMs` hiện tại. Bỏ `expectedMtimeMs` hoặc gửi `null` sẽ bỏ qua kiểm tra mtime. Server ghi vào tệp tạm cùng thư mục rồi đổi tên để thay thế nguyên tử, đồng thời giữ mode quyền của tệp cũ khi ghi đè.
+- `createOnly` là boolean, mặc định `false`. Khi `true`, server chỉ ghi nếu đích chưa có mục nào: bỏ qua `create` và `expectedMtimeMs`, không so mtime và không ghi đè. Đích đã tồn tại dưới bất kỳ dạng nào (tệp thường, thư mục, hoặc symlink kể cả symlink treo) thì trả `ok: false`, `errorCode: "exists"`, `conflict: false`, `size: 0`, `mtimeMs: 0`, và đích giữ nguyên. Dùng để khôi phục tệp đã bị xóa mà không ghi đè tệp mới đã xuất hiện cùng đường dẫn.
+- Cơ chế (`server/src/files/ops.rs`, hàm `write_file`): nội dung được ghi vào tệp tạm cùng thư mục như mọi lần ghi, rồi đưa vào đích bằng phép đổi tên không ghi đè của hệ điều hành: `renameat2` với `RENAME_NOREPLACE` trên Linux, `renamex_np` với `RENAME_EXCL` trên macOS. Kiểm tra tồn tại trước đó chỉ để trả lỗi sớm; phép đổi tên không ghi đè mới là chốt chặn, nên tệp xuất hiện giữa hai bước vẫn không bị ghi đè và trả `exists`. Tệp tạm được dọn khi lỗi. Nếu hệ thống tệp không hỗ trợ cờ này, server trả `io_error` và không rơi về ghi đè. Thư mục cha thiếu trả `not_found`, như với `create`.
+- **Giới hạn bảo đảm của kiểm tra mtime** (áp dụng khi có `expectedMtimeMs`, không áp dụng cho `createOnly`). Đây là nỗ lực phát hiện xung đột tốt nhất có thể, không phải khóa tuyệt đối với tiến trình ngoài (trình soạn thảo khác, `agy`, Claude, script). Mutex của API chỉ tuần tự hóa các lệnh ghi trong tiến trình muop-agent. Server so mtime hai lần: lần đầu trước khi ghi (theo mili giây), lần hai ngay trước khi đổi tên (theo nano giây, so với lần stat đầu). Khoảng giữa lần stat cuối và `rename(2)` không được bảo vệ, vì phép thay thế đích không có điều kiện, nên thay đổi ghi vào đúng khoảng đó có thể bị ghi đè mà không báo. Độ phân giải mtime của hệ thống tệp cũng có thể quá thô để thấy hai lần sửa cách nhau rất ngắn với cùng kích thước. Server không hoán đổi rồi hoàn tác để kiểm tra kỹ hơn, vì bản lỗi sẽ lộ ra và hoàn tác có thể ghi đè một lượt sửa khác.
+- Phản hồi thêm `path`, `size` (byte đã ghi), `mtimeMs` mới và `conflict: false` khi thành công. Khi lỗi, `size` là `0`. Ngoài lỗi `conflict`, `mtimeMs` là `0` và `conflict` là `false`.
+
+#### `POST /api/files/create`
+
+Gửi `path` và `kind` (`"file"` tạo tệp rỗng, `"dir"` tạo thư mục). Server tạo các thư mục cha còn thiếu. Đích đã tồn tại trả `exists`. Giá trị `kind` khác hai giá trị trên trả `invalid_kind`. Phản hồi thêm `path`.
+
+#### `POST /api/files/rename`
+
+Gửi `from` và `to`. Áp dụng cho cả tệp và thư mục, tạo thư mục cha của đích nếu thiếu. Nguồn không tồn tại trả `not_found`. Đích đã tồn tại trả `exists` và được giữ nguyên. Phản hồi thêm `from` và `to`.
+
+#### `POST /api/files/delete`
+
+Gửi `path` và `permanent` (boolean, mặc định `false`). Phản hồi thêm `path` và `trashed`, chỉ `true` khi đã chuyển vào thùng rác.
+
+- Mặc định chuyển vào thùng rác của người chạy server. Linux dùng `$XDG_DATA_HOME/Trash` nếu `XDG_DATA_HOME` là đường dẫn tuyệt đối, nếu không dùng `~/.local/share/Trash`, kèm hồ sơ `.trashinfo`. macOS dùng `~/.Trash`. Nếu không chuyển được, server trả `trash_unavailable` và giữ mục tại chỗ. Chuyển sang xóa vĩnh viễn cần một yêu cầu riêng với `permanent: true`.
+- `permanent: true` xóa tệp hoặc xóa đệ quy thư mục. Với symlink ở đích, thao tác xóa symlink. Mã `protected` áp dụng cho `/`, đường dẫn ngay dưới `/` hoặc thư mục home của người chạy server. Với thư mục, server còn kiểm tra các vị trí này trên đường dẫn đã giải symlink.
+
+Các mã lỗi khác gồm `invalid_path` (đường dẫn hoặc loại đích không hợp lệ), `not_found` (nguồn hoặc thành phần đường dẫn không tồn tại), `exists` (đích đã tồn tại), `permission_denied` (thiếu quyền) và `io_error` (lỗi I/O khác).
 
 ---
 
@@ -1085,6 +1122,21 @@ Cửa sổ đóng: luồng dừng, `streaming: false`, `error: "Cửa sổ đã 
 
 - **Linux (GNOME Shell)**: tiện ích `muop-windows@muop.vn` (`packaging/gnome-extension/`, cài bằng `make install-gnome-extension` hoặc gói deb; Wayland cần đăng nhập lại để nạp) xuất D-Bus `vn.muop.WindowBridge` (`ListWindows`, `Activate`, `ActivateIfNeeded`, tín hiệu `WindowClosed`, `WindowResized`, thuộc tính `Version` = 2). Khung hình từ `org.gnome.Mutter.ScreenCast.RecordWindow` (PipeWire), cắt đúng khung cửa sổ (bỏ bóng đổ); chuột và phím qua phiên `org.gnome.Mutter.RemoteDesktop` liên kết, không có hộp thoại portal. Không có RemoteDesktop thì chỉ xem.
 - **macOS**: gói cài đặt phải chứa helper Swift `muop-agent-capture` (`macos/capture/main.swift`, ScreenCaptureKit, macOS 12.3+) trong bundle `vn.muop.agent-server`, dùng chung quyền Ghi màn hình. Có thể chọn cửa sổ khi chưa bắt đầu chia sẻ màn hình. Giao thức helper và mã thoát: xem đầu `server/src/screen/window/mac.rs`.
+
+#### Đánh thức và khôi phục luồng (mục 8.35)
+
+| Route | Mô tả |
+| :--- | :--- |
+| `POST /api/screen/resume` | Khôi phục luồng quay sau khi máy dậy từ sleep/suspend. Idempotent, không cần body. Phản hồi `{ok, resumed, error, status}`: `resumed: true` khi vừa khôi phục; `ok: true, resumed: false` khi không muốn stream hoặc luồng đang chạy; `ok: false` kèm `error` khi thất bại. Khi thiếu hoặc sai restore token, `error` là `Cần duyệt lại chia sẻ màn hình trên máy chủ`, server không mở hộp thoại portal. Linux: server tự gọi khi nhận `PrepareForSleep(false)`. macOS: menu bar gọi khi `didWake`. |
+| `POST /api/screen/wake-display` | Đánh thức màn hình khi máy còn thức nhưng màn đã tắt. Linux: dịch chuột 1 px rồi trả lại qua kênh điều khiển; chưa có kênh thì trả `ok: false` với lỗi tiếng Việt (cần bật stream kèm quyền điều khiển). macOS: `caffeinate -u -t 5`. Phản hồi `{ok, error, status}`. Không mở khóa màn hình. |
+
+#### Đánh thức máy từ xa (Wake-on-LAN, mục 8.35)
+
+**`GET /api/wake/info`**: liệt kê card mạng thật của máy chủ. Phản hồi `{ok, platform, hostname, nics[{name, mac, ip, broadcast, wolHint}], error}`; `error` chỉ có khi lỗi, khi đó HTTP `500` và `ok: false`. `wolHint` là `enabled` | `disabled` | `unknown`. Các giao diện ảo (`lo`, `docker*`, `veth*`, `br-*`, `virbr*`, `wt*`) và NIC không có IPv4 bị loại. Linux đọc `/sys/class/net/<nic>/device/power/wakeup`; macOS đọc dòng `womp` của `pmset -g`.
+
+**`POST /api/wake`**: gửi magic packet 102 byte (UDP broadcast). Body `{"mac": "<mac>", "broadcast"?: "<ip>", "port"?: <số>}`. Không có `broadcast` thì gửi tới `255.255.255.255` và broadcast của từng subnet LAN; không có `port` thì gửi tới cổng `9` và `7`. Phản hồi `{ok, sent[{target, port}], error}`. HTTP `400` khi JSON sai hoặc MAC không hợp lệ (`error` tiếng Việt, ví dụ `Địa chỉ MAC không hợp lệ`); HTTP `500` khi lỗi gửi UDP. Broadcast chỉ tới máy cùng subnet L2 và chỉ đánh thức máy đã bật WoL (xem ràng buộc trong mục 8.35).
+
+Ai gọi: app Flutter gửi qua một máy muop-agent khác đang kết nối cùng LAN, hoặc gửi UDP trực tiếp trên app native. Web không có máy trung gian thì không gọi được.
 
 ---
 
@@ -1506,8 +1558,9 @@ Chính sách chuột gồm 2 mức (`allow` mặc định | `deny`, không mở 
 #### `POST /api/screen/input` (loopback-only cho MCP)
 
 - **Phân quyền:** chỉ chấp nhận từ loopback cục bộ; nếu peer không phải loopback hoặc đi qua Reverse Tunnel Proxy (`ProxyActorContext.via_proxy == true`), trả HTTP `403` `{"ok": false, "pointer": <bool>, "error": "REST /api/screen/input chỉ cho phép gọi từ máy cục bộ (MCP)"}`.
-- **Body:** `{ "autoEnableControl"?: true, "reason"?: "<string>", "unit"?: "normalized" | "pixel", "events": [...] }`.
+- **Body:** `{ "autoEnableControl"?: true, "reason"?: "<string>", "unit"?: "normalized" | "pixel", "secret"?: false, "events": [...] }`.
   - `reason` (tùy chọn): lý do không dùng được `desk_*`; REST trim và cắt tối đa `200` ký tự Unicode (MCP cắt `500` ký tự trước khi gửi).
+  - `secret` (tùy chọn, mặc định `false`): đánh dấu lô phím nhạy cảm (mã PIN, mật khẩu mở khóa màn hình). Khi `true`, log debug chỉ ghi `count=N secret=true ***`, `reason` không vào ledger, và `Debug` của body che nội dung. Dùng khi MCP cục bộ gõ chuỗi nhạy cảm. Route này chỉ nhận từ loopback (xem trên). App Flutter gửi mã PIN mở khóa bằng sự kiện socket `screen:secret-input` (mục 8.35): payload `{events:[{...sự kiện bàn phím, delayMs?}]}`, ack `{ok, error, status}`; chỉ nhận `KeyDown`/`KeyUp`/`Text` (từ chối sự kiện con trỏ, lô rỗng hoặc quá 256 sự kiện), từ chối vai trò viewer và client cục bộ, không ghi nội dung phím vào log.
 - **Trường `pointer` trong mọi phản hồi (kể cả lỗi):**
   - `true` nếu `events` chứa ít nhất một sự kiện con trỏ (`move`, `mouse_down`, `mouse_up`, `scroll`).
   - `false` nếu chỉ có bàn phím hoặc nhả phím (`key_down`, `key_up`, `text`, `release_all`) — bỏ qua chính sách chuột và không ghi sổ.

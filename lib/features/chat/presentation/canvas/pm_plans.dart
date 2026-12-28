@@ -110,6 +110,7 @@ extension _CanvasExtPmPlans on _ChatCanvasViewState {
                 connectEvents: widget.connectEvents,
                 onChanged: _refreshPmPlans,
                 currentModel: widget.selectedModel,
+                initialCoordinatorStream: widget.activeStream,
                 onCoordinatorSwitched: (model, _, _) {
                   widget.onSelectModel(model);
                   _refreshPmPlans();
@@ -154,6 +155,8 @@ extension _CanvasExtPmPlans on _ChatCanvasViewState {
           builder: (_) => PmPlanMapScreen(
             serverAddress: widget.serverBaseUrl,
             initialPlan: plan,
+            currentModel: widget.selectedModel,
+            initialCoordinatorStream: widget.activeStream,
           ),
         ),
       ),

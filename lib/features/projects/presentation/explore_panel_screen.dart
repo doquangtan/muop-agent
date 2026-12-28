@@ -3,10 +3,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/state/server_address_provider.dart';
-import 'package:muop_agent/core/widgets/desktop_panel.dart';
+import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/glass_scaffold.dart';
+import 'package:muop_agent/features/explore/presentation/explore_workbench.dart';
+import 'package:muop_agent/features/explore/presentation/state/explore_workbench_state.dart';
 import 'package:muop_agent/features/projects/presentation/project_tree_explorer.dart';
-import 'package:muop_agent/features/server_files/presentation/server_file_browser_sheet.dart';
 
 /// Mục tiêu project hiện tại của Explore (cập nhật theo conversation / project đang mở).
 class ExploreTarget {
@@ -59,7 +60,7 @@ class ExplorePanelScreen extends ConsumerWidget {
     String serverAddress,
     ExploreTarget target,
   ) {
-    final colorScheme = Theme.of(context).colorScheme;
+    final colorScheme = context.scheme;
     final textTheme = Theme.of(context).textTheme;
     final title = target.projectName.trim().isNotEmpty
         ? 'Explore · ${target.projectName.trim()}'
@@ -67,6 +68,7 @@ class ExplorePanelScreen extends ConsumerWidget {
 
     return GlassScreenScaffold(
       title: title,
+      bodyBackgroundColor: colorScheme.surface,
       body: target.projectRoot.trim().isEmpty
           ? Center(
               child: Padding(
@@ -91,20 +93,18 @@ class ExplorePanelScreen extends ConsumerWidget {
                 ),
               ),
             )
-          : ProjectTreeExplorer(
-              key: ValueKey('$serverAddress-${target.projectRoot}'),
-              serverAddress: serverAddress,
-              rootPath: target.projectRoot,
-              selectedFilePath: null,
-              fileStatuses: target.fileStatuses,
-              onOpenFile: (path) => openPanelPage(
-                context,
-                _ExploreFileScreen(
+          : ExploreWorkbench(
+              key: ValueKey(
+                ExploreWorkbenchKey(
                   serverAddress: serverAddress,
-                  filePath: path,
-                  onDownloadFile: onDownloadFile,
+                  projectRoot: target.projectRoot,
                 ),
               ),
+              serverAddress: serverAddress,
+              projectRoot: target.projectRoot,
+              projectName: target.projectName,
+              fileStatuses: target.fileStatuses,
+              onDownloadFile: onDownloadFile,
             ),
     );
   }
@@ -127,34 +127,6 @@ class ExplorePanelScreen extends ConsumerWidget {
         projectRoot: projectRoot,
         projectName: projectName,
         fileStatuses: fileStatuses,
-      ),
-    );
-  }
-}
-
-class _ExploreFileScreen extends StatelessWidget {
-  const _ExploreFileScreen({
-    required this.serverAddress,
-    required this.filePath,
-    required this.onDownloadFile,
-  });
-
-  final String serverAddress;
-  final String filePath;
-  final ValueChanged<String> onDownloadFile;
-
-  @override
-  Widget build(BuildContext context) {
-    final fileName =
-        filePath.split('/').where((s) => s.isNotEmpty).lastOrNull ?? filePath;
-    return GlassScreenScaffold(
-      title: fileName,
-      body: FileDiffAndContentPane(
-        key: ValueKey(filePath),
-        serverAddress: serverAddress,
-        filePath: filePath,
-        onDownloadFile: onDownloadFile,
-        onClose: () => closePanelPage(context),
       ),
     );
   }

@@ -14,6 +14,8 @@ import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/features/connection/domain/connection_entities.dart';
 import 'package:muop_agent/features/connection/domain/connection_repository.dart';
 import 'package:muop_agent/features/connection/domain/lan_scan.dart';
+import 'package:muop_agent/features/connection/domain/saved_servers.dart';
+import 'package:muop_agent/features/connection/presentation/wake_server_button.dart';
 import 'package:muop_agent/features/proxy_auth/data/proxy_auth_api.dart';
 import 'package:muop_agent/features/proxy_auth/presentation/proxy_google_login_dialog.dart';
 import 'package:muop_agent/features/setup/presentation/setup_flow.dart';
@@ -55,7 +57,7 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
   int scanDone = 0;
   int scanTotal = 0;
   List<LanServer> lanServers = const [];
-  List<String> saved = [];
+  List<SavedServer> saved = [];
 
   /// Tên máy (hostname) của từng địa chỉ đã lưu, hiện ngay dưới IP
   Map<String, String> serverNames = {};
@@ -80,6 +82,9 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
     _serverUpdating = _updateRepo.statusFor(cur)?.isUpdating == true;
     _liveSub = _connectionRepo.socketConnectionStream.listen((connected) {
       if (mounted) setState(() => _socketLive = connected);
+      if (connected && mounted) {
+        unawaited(_syncWakeInfo(ref.read(serverAddressProvider)));
+      }
     });
     _updateSub = _updateRepo.statusStream.listen((status) {
       if (mounted) setState(() => _serverUpdating = status.isUpdating);
@@ -89,6 +94,9 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
       if (mounted) unawaited(_loadProxySessions());
     });
     _loadSaved();
+    if (_socketLive) {
+      unawaited(_syncWakeInfo(cur));
+    }
     unawaited(_loadProxySessions());
   }
 
@@ -152,9 +160,11 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
     });
   }
 
-  /// Các server đã kết nối trước đây (mới nhất đứng đầu) kèm tên máy đã nhớ
+  /// Các server đã kết nối trước đây (mới nhất đứng đầu) kèm tên máy và thông tin WoL
   Future<void> _loadSaved() async {
-    final list = List<String>.of(await _connectionRepo.loadSavedServers());
+    final list = List<SavedServer>.of(
+      await _connectionRepo.loadSavedServerEntries(),
+    );
     final names = await _connectionRepo.loadServerNames();
     if (mounted) {
       setState(() {
@@ -164,11 +174,40 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
     }
     // Máy đã lưu từ trước khi có tên: hỏi hostname một lần rồi ghi lại (bỏ qua Proxy URL vì lấy tên từ Proxy nodes)
     await Future.wait([
-      for (final addr in list)
-        if (!names.containsKey(addr) &&
-            _activeProxySessionForAddress(addr) == null)
-          _rememberName(addr),
+      for (final entry in list)
+        if (!names.containsKey(entry.address) &&
+            _activeProxySessionForAddress(entry.address) == null)
+          _rememberName(entry.address),
     ]);
+  }
+
+  /// Hỏi `GET /api/wake/info` của máy chủ đang kết nối và cập nhật MAC/broadcast/wolHint đã lưu.
+  Future<void> _syncWakeInfo(String addr) async {
+    final clean = addr.trim();
+    if (clean.isEmpty) return;
+    final updated = await _connectionRepo.syncServerWakeInfo(clean);
+    if (updated == null || !mounted) return;
+    final refreshed = List<SavedServer>.of(
+      await _connectionRepo.loadSavedServerEntries(),
+    );
+    if (mounted) {
+      setState(() => saved = refreshed);
+    }
+  }
+
+  /// Sau khi đã gửi magic packet, đảm bảo socket nối tới máy đích để bắt sự kiện reconnect.
+  void _prepareReconnectForWake(
+    String targetAddr,
+    String currentServerAddress,
+  ) {
+    final clean = _cleanAddress(targetAddr);
+    if (clean == currentServerAddress) {
+      _connectionRepo.connectSocket(clean);
+      return;
+    }
+    unawaited(_connectionRepo.saveServerAddress(clean));
+    ref.read(serverAddressProvider.notifier).change(clean);
+    _connectionRepo.connectSocket(clean, forceNew: true);
   }
 
   String _cleanAddress(String addr) =>
@@ -221,6 +260,7 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
     if (ping.isOnline) {
       // Đánh dấu trước khi đổi để dashboard dựng lại không mở splash lần thứ hai
       ref.read(setupCheckedAddressProvider.notifier).mark(clean);
+      unawaited(_syncWakeInfo(clean));
     }
     final sameAddress = ref.read(serverAddressProvider) == clean;
     ref.read(serverAddressProvider.notifier).change(clean);
@@ -345,6 +385,9 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
         res.hostname,
       );
     }
+    if (res.isOnline) {
+      unawaited(_syncWakeInfo(_cleanAddress(ipController.text)));
+    }
     if (!mounted) return;
     setState(() {
       isPinging = false;
@@ -416,8 +459,8 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
     }
 
     // Các mục trong `saved`: bỏ qua URL proxy đã được đại diện bởi danh sách tài khoản Google ở trên
-    final visibleSaved = saved.where((addr) {
-      final uri = Uri.tryParse(normalizeBaseUrl(addr));
+    final visibleSaved = saved.where((entry) {
+      final uri = Uri.tryParse(normalizeBaseUrl(entry.address));
       if (uri != null && originsCoveredByProxy.contains(originKeyOf(uri))) {
         return false;
       }
@@ -527,8 +570,8 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
                 for (final sess in emptyProxyAccounts)
                   _buildProxyAccountFallbackRow(context, sess, serverAddress),
                 // Máy chủ LAN / đã lưu trước đây
-                for (final addr in visibleSaved)
-                  _buildSavedServerRow(context, addr, serverAddress),
+                for (final entry in visibleSaved)
+                  _buildSavedServerRow(context, entry, serverAddress),
                 const Divider(height: 20),
               ] else
                 const SizedBox(height: 14),
@@ -808,56 +851,83 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
 
   Widget _buildSavedServerRow(
     BuildContext context,
-    String addr,
+    SavedServer entry,
     String currentServerAddress,
   ) {
+    final addr = entry.address;
     final colorScheme = Theme.of(context).colorScheme;
     final proxySess = _activeProxySessionForAddress(addr);
     final isGoogle = proxySess != null;
     final titleText = isGoogle ? proxySess.email : addr;
-    return ListTile(
-      dense: true,
-      contentPadding: const EdgeInsets.symmetric(horizontal: 4),
-      leading: Icon(
-        addr == currentServerAddress
-            ? Icons.check_circle_rounded
-            : isGoogle
-            ? Icons.cloud_done_outlined
-            : Icons.dns_outlined,
-        size: 20,
-        color: addr == currentServerAddress
-            ? context.status.success
-            : colorScheme.onSurfaceVariant,
-      ),
-      title: Text(
-        titleText,
-        style: TextStyle(
-          fontFamily: isGoogle ? null : 'monospace',
-          fontSize: 13,
-          fontWeight: FontWeight.w700,
+    final isCurrent = addr == currentServerAddress;
+    final isConnected = isCurrent && _socketLive;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        ListTile(
+          dense: true,
+          contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+          leading: Icon(
+            isCurrent
+                ? Icons.check_circle_rounded
+                : isGoogle
+                ? Icons.cloud_done_outlined
+                : Icons.dns_outlined,
+            size: 20,
+            color: isCurrent
+                ? context.status.success
+                : colorScheme.onSurfaceVariant,
+          ),
+          title: Text(
+            titleText,
+            style: TextStyle(
+              fontFamily: isGoogle ? null : 'monospace',
+              fontSize: 13,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          subtitle: _savedSubtitle(addr, currentServerAddress),
+          onTap: () => unawaited(_connect(addr)),
+          trailing: IconButton(
+            tooltip: 'Xóa khỏi danh sách',
+            icon: Icon(
+              Icons.delete_outline_rounded,
+              size: 18,
+              color: colorScheme.error,
+            ),
+            onPressed: () async {
+              await _connectionRepo.removeSavedServer(addr);
+              if (isGoogle) {
+                await _logoutOneGoogleAccount(proxySess);
+              }
+              if (mounted) {
+                setState(() {
+                  saved.removeWhere((s) => s.address == addr);
+                });
+              }
+            },
+          ),
         ),
-      ),
-      subtitle: _savedSubtitle(addr, currentServerAddress),
-      onTap: () => unawaited(_connect(addr)),
-      trailing: IconButton(
-        tooltip: 'Xóa khỏi danh sách',
-        icon: Icon(
-          Icons.delete_outline_rounded,
-          size: 18,
-          color: colorScheme.error,
-        ),
-        onPressed: () async {
-          await _connectionRepo.removeSavedServer(addr);
-          if (isGoogle) {
-            await _logoutOneGoogleAccount(proxySess);
-          }
-          if (mounted) {
-            setState(() {
-              saved.remove(addr);
-            });
-          }
-        },
-      ),
+        if (!isGoogle)
+          Padding(
+            padding: const EdgeInsets.only(left: 40, right: 8),
+            child: WakeServerButton(
+              server: entry,
+              isConnected: isConnected,
+              socketConnectionStream: _connectionRepo.socketConnectionStream,
+              onSendWake: () => _connectionRepo.wakeServer(
+                entry,
+                currentConnectedAddress: _socketLive
+                    ? currentServerAddress
+                    : null,
+              ),
+              onWaitForReconnect: () =>
+                  _prepareReconnectForWake(addr, currentServerAddress),
+              onWokeUp: () => unawaited(_syncWakeInfo(addr)),
+            ),
+          ),
+      ],
     );
   }
 }

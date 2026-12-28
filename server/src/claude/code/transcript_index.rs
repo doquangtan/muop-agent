@@ -84,7 +84,8 @@ pub(super) fn session_id_of(path: &Path) -> Option<String> {
 /// v9: duyệt kế hoạch (`ExitPlanMode`) dựng thành bước người dùng `approved`.
 /// v10: bản tóm tắt nén ngữ cảnh (`isCompactSummary`) thành bước SYSTEM_MESSAGE, không còn là USER_INPUT.
 /// v12: /compact thủ công là một cặp lệnh và phản hồi, kể cả trong lịch sử cũ.
-pub(super) const INDEX_VERSION: u32 = 12;
+/// v13: dòng `[Request interrupted by user…]` thành bước SYSTEM_MESSAGE trong lượt AI, không còn là USER_INPUT.
+pub(super) const INDEX_VERSION: u32 = 13;
 
 /// Khóa fingerprint lưu trong metadata. Có phiên bản nên đổi `INDEX_VERSION` làm mọi chỉ mục cũ bị dựng lại.
 pub(super) fn fp_key(fp: (u64, u64)) -> String {
@@ -342,6 +343,38 @@ fn is_compact_summary(v: &Value) -> bool {
         .unwrap_or(false)
 }
 
+/// Dòng `user` Claude CLI tự ghi khi lượt bị ngắt (`[Request interrupted by user]`, hoặc `... for tool use]` khi từ
+/// chối một tool như hủy kế hoạch). Không phải tin của người dùng: trả nhãn tiếng Việt để hiện như một hành động
+/// của model. Văn bản khác thì `None`.
+fn interrupt_marker_label(text: &str) -> Option<&'static str> {
+    let t = text.trim();
+    if !t.starts_with("[Request interrupted by user") || !t.ends_with(']') {
+        return None;
+    }
+    Some(if t.contains("for tool use") {
+        "Yêu cầu bị ngắt: người dùng đã từ chối hoặc hủy thao tác đang chờ."
+    } else {
+        "Yêu cầu bị ngắt bởi người dùng."
+    })
+}
+
+/// Bước SYSTEM_MESSAGE báo lượt bị ngắt. Nằm trong lượt AI đang chạy (danh sách hành động), không mở lượt mới.
+fn build_interrupt_step(idx: usize, ts_str: String, label: &str) -> AgentStep {
+    make_step(
+        idx,
+        "SYSTEM_MESSAGE",
+        "system",
+        "system",
+        ts_str,
+        label.to_string(),
+        String::new(),
+        Vec::new(),
+        0,
+        0,
+        0,
+    )
+}
+
 /// Bước SYSTEM_MESSAGE báo đã nén ngữ cảnh. Nằm trong lượt AI đang chạy (danh sách hành động),
 /// không mở lượt mới. Không đưa cả bản tóm tắt vào bước để danh sách hành động khỏi quá dài.
 fn build_compact_step(idx: usize, ts_str: String) -> AgentStep {
@@ -384,6 +417,9 @@ fn build_user_step(v: &Value, idx: usize, ts_str: String, session_id: &str) -> O
     }
     let msg = v.get("message")?;
     let mut text = crate::chat::attachments::strip_handoff_context(&user_text(msg));
+    if let Some(label) = interrupt_marker_label(&text) {
+        return Some(build_interrupt_step(idx, ts_str, label));
+    }
     if let Some(prompt) = compact_prompt(&text) {
         text = prompt;
     } else if text
@@ -799,6 +835,24 @@ fn advance(
                 let text = user_text(msg);
                 // Thông báo hoàn tất của subagent nền, không phải tin nhắn của người dùng
                 if text.starts_with("<task-notification>") {
+                    continue;
+                }
+                // CLI tự ghi khi lượt bị ngắt: hành động của model, không mở lượt người dùng. Lượt coi như đã dừng.
+                if let Some(label) = interrupt_marker_label(&text) {
+                    state.last_record = Some(LastRecord::Assistant {
+                        stop_reason: "end_turn".to_string(),
+                    });
+                    let idx = state.steps_count;
+                    let step = build_interrupt_step(idx, ts_str, label);
+                    push_step(
+                        state,
+                        rows,
+                        &step,
+                        line_offset,
+                        n,
+                        (0, 0, 0),
+                        repo.as_deref(),
+                    );
                     continue;
                 }
                 if !text.starts_with("<local-command") {
@@ -1429,6 +1483,63 @@ mod ask_answer_tests {
         assert_eq!(step.step_type, "SYSTEM_MESSAGE");
         assert!(step.content.starts_with("Đã nén ngữ cảnh"));
         assert!(!step.content.contains("Summary"));
+    }
+
+    #[test]
+    fn interrupt_marker_becomes_system_step_not_user_input() {
+        for (text, needle) in [
+            (
+                "[Request interrupted by user for tool use]",
+                "từ chối hoặc hủy",
+            ),
+            ("[Request interrupted by user]", "bị ngắt bởi người dùng"),
+        ] {
+            let v = json!({
+                "type": "user",
+                "timestamp": "2026-12-29T00:55:15Z",
+                "message": {"role": "user", "content": [{"type": "text", "text": text}]}
+            });
+            let step = build_user_step(&v, 7, String::new(), "sid").unwrap();
+            assert_eq!(step.step_type, "SYSTEM_MESSAGE");
+            assert!(step.content.contains(needle), "{}", step.content);
+        }
+        // Tin người dùng thật nhắc tới cụm này vẫn là USER_INPUT
+        let v = json!({"type": "user", "message": {"role": "user", "content": "Sao lại có [Request interrupted by user] ở đây?"}});
+        assert_eq!(
+            build_user_step(&v, 1, String::new(), "sid")
+                .unwrap()
+                .step_type,
+            "USER_INPUT"
+        );
+    }
+
+    #[test]
+    fn interrupt_marker_stays_in_ai_turn_when_indexed() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("{}.jsonl", uuid::Uuid::new_v4()));
+        let mut file = fs::File::create(&path).unwrap();
+        let mut state = ClaudeState::default();
+        let mut rows = Vec::new();
+        for line in [
+            json!({"type":"user","timestamp":"2026-12-29T00:54:00Z","message":{"role":"user","content":"Lập kế hoạch"}}),
+            json!({"type":"assistant","timestamp":"2026-12-29T00:54:10Z","message":{"id":"m1","role":"assistant","model":"claude-sonnet-5-5","stop_reason":"tool_use","content":[{"type":"text","text":"Đây là kế hoạch"}],"usage":{"input_tokens":1,"output_tokens":1}}}),
+            json!({"type":"user","timestamp":"2026-12-29T00:55:15Z","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}}),
+        ] {
+            writeln!(file, "{line}").unwrap();
+            advance(&mut state, &path, "sid", &mut rows).unwrap();
+            state = serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+        }
+        let steps = read_steps(&path, "sid", &rows);
+        let (session, _) = build_session(&path, &state, steps, false);
+        fs::remove_file(path).unwrap();
+        let users = session
+            .steps
+            .iter()
+            .filter(|s| s.step_type == "USER_INPUT")
+            .count();
+        assert_eq!(users, 1, "chỉ tin thật của người dùng là USER_INPUT");
+        assert_eq!(session.steps.last().unwrap().step_type, "SYSTEM_MESSAGE");
+        assert_eq!(session.status, "completed");
     }
 
     #[test]

@@ -235,8 +235,10 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     ColorScheme colorScheme,
     TextTheme textTheme,
     bool isMobile, {
+    bool narrow = false,
     bool compactEffort = false,
   }) {
+    final compact = isMobile || narrow;
     final rawGroups = groupModels(
       widget.availableModels,
       widget.modelLabels,
@@ -283,8 +285,8 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: textTheme.labelSmall?.copyWith(
-          fontSize: isMobile ? 11 : null,
-          fontWeight: isMobile ? FontWeight.w700 : FontWeight.w800,
+          fontSize: compact ? 11 : null,
+          fontWeight: compact ? FontWeight.w700 : FontWeight.w800,
           color: colorScheme.onSurface,
         ),
       ),
@@ -335,12 +337,12 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          // Mobile: bỏ icon để cụm model nhỏ gọn, nhường chỗ cho quota
-          if (!isMobile) ...[
+          // Mobile hoặc khung chat hẹp: bỏ icon để cụm model nhỏ gọn, nhường chỗ cho quota
+          if (!compact) ...[
             Icon(Icons.memory_rounded, size: 13.5, color: colorScheme.primary),
             const SizedBox(width: 5),
           ],
-          if (isMobile) Flexible(child: name) else name,
+          if (compact) Flexible(child: name) else name,
           Icon(
             Icons.arrow_drop_down_rounded,
             size: 15,
@@ -355,9 +357,9 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (isMobile) Flexible(child: modelPicker) else modelPicker,
+          if (compact) Flexible(child: modelPicker) else modelPicker,
           if (current != null && current.hasEffortChoices) ...[
-            const SizedBox(width: 4),
+            SizedBox(width: compact ? 2 : 4),
             PopupMenuButton<String>(
               key: const Key('model-effort-selector-button'),
               enabled: !locked,
@@ -387,8 +389,8 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
               ],
               child: Container(
                 padding: EdgeInsets.symmetric(
-                  horizontal: isMobile ? 5 : 7,
-                  vertical: isMobile ? 1 : 2,
+                  horizontal: compact ? 5 : 7,
+                  vertical: compact ? 1 : 2,
                 ),
                 decoration: BoxDecoration(
                   color: colorScheme.primary.withAlpha(24),
@@ -408,7 +410,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
                               effort ?? kDefaultModelEffort,
                             ),
                             style: textTheme.labelSmall?.copyWith(
-                              fontSize: isMobile ? 10.5 : null,
+                              fontSize: compact ? 10.5 : null,
                               fontWeight: FontWeight.w800,
                               color: colorScheme.primary,
                             ),
@@ -888,7 +890,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     final weeklyBucket = primaryGroup?.weeklyBucket;
     final fiveHourBucket = resolved.fiveHourBucket;
 
-    Widget quota({bool showReset = true}) => InkWell(
+    Widget quota({bool showReset = true, bool narrow = false}) => InkWell(
       borderRadius: BorderRadius.circular(10),
       onTap: () => _showQuotaSheet(context),
       child: primaryGroup == null
@@ -947,6 +949,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
               fiveHourBucket: fiveHourBucket,
               isMobile: isMobile,
               showReset: showReset,
+              narrow: narrow,
             ),
     );
 
@@ -955,6 +958,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
         final scaledWidth =
             constraints.maxWidth /
             (MediaQuery.textScalerOf(context).scale(10) / 10);
+        final isNarrow = scaledWidth < 380;
         if (isMobile && scaledWidth >= 265) {
           final contextChip = _buildContextChip(
             colorScheme,
@@ -986,20 +990,27 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
         final compactBar = isMobile || constraints.maxWidth < 540;
         if (compactBar) {
           // Màn hẹp / khung chat chia đôi: Wrap tự xuống dòng gọn, không bị tràn mép phải.
+          final tight = isMobile || isNarrow;
           return Padding(
             padding: EdgeInsets.symmetric(
-              horizontal: isMobile ? 2 : 4,
-              vertical: isMobile ? 1 : 2,
+              horizontal: tight ? 2 : 4,
+              vertical: tight ? 1 : 2,
             ),
             child: Wrap(
               crossAxisAlignment: WrapCrossAlignment.center,
-              spacing: isMobile ? 4 : 6,
-              runSpacing: isMobile ? 2 : 4,
+              spacing: tight ? 4 : 6,
+              runSpacing: tight ? 2 : 4,
               children: [
-                _buildModelSelector(colorScheme, textTheme, isMobile),
+                _buildModelSelector(
+                  colorScheme,
+                  textTheme,
+                  isMobile,
+                  narrow: isNarrow,
+                  compactEffort: isNarrow && scaledWidth < 220,
+                ),
                 _buildContextChip(colorScheme, textTheme, compact: true),
                 _buildRetryConfigButton(context),
-                quota(showReset: !isMobile),
+                quota(showReset: !isMobile && !isNarrow, narrow: isNarrow),
               ],
             ),
           );
@@ -1030,6 +1041,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     required ModelQuotaBucket? fiveHourBucket,
     required bool isMobile,
     required bool showReset,
+    bool narrow = false,
   }) {
     Widget badge(String label, ModelQuotaBucket? bucket) {
       final pct = bucket?.remainingPercent;
@@ -1130,6 +1142,17 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
           ),
         );
       }
+      final labelText = Text(
+        '$label ${pct == null ? '—' : '${pct.round()}%'}${reset != null ? ' ($reset)' : ''}',
+        maxLines: narrow ? 1 : null,
+        overflow: narrow ? TextOverflow.ellipsis : null,
+        style: textTheme.labelSmall?.copyWith(
+          fontFamily: 'monospace',
+          fontSize: 10.5,
+          fontWeight: FontWeight.w700,
+          color: color,
+        ),
+      );
       return Tooltip(
         message: tooltip,
         child: Row(
@@ -1137,45 +1160,46 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
           children: [
             dot,
             const SizedBox(width: 4),
-            Text(
-              '$label ${pct == null ? '—' : '${pct.round()}%'}${reset != null ? ' ($reset)' : ''}',
-              style: textTheme.labelSmall?.copyWith(
-                fontFamily: 'monospace',
-                fontSize: 10.5,
-                fontWeight: FontWeight.w700,
-                color: color,
-              ),
-            ),
+            if (narrow) Flexible(child: labelText) else labelText,
           ],
         ),
       );
     }
 
+    final Widget strip = narrow && !isMobile
+        ? Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            runSpacing: 2,
+            children: [badge('Tuần', weeklyBucket), badge('5h', fiveHourBucket)],
+          )
+        : Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              badge('Tuần', weeklyBucket),
+              if (isMobile)
+                const SizedBox(width: 5)
+              else
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 5),
+                  child: Text(
+                    '•',
+                    style: TextStyle(
+                      fontSize: 10,
+                      color: colorScheme.onSurfaceVariant.withAlpha(140),
+                    ),
+                  ),
+                ),
+              badge('5h', fiveHourBucket),
+            ],
+          );
+
     return Padding(
       padding: EdgeInsets.symmetric(
-        horizontal: isMobile ? 0 : 4,
-        vertical: isMobile ? 1 : 2,
+        horizontal: isMobile || narrow ? 0 : 4,
+        vertical: isMobile || narrow ? 1 : 2,
       ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          badge('Tuần', weeklyBucket),
-          if (isMobile)
-            const SizedBox(width: 5)
-          else
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 5),
-              child: Text(
-                '•',
-                style: TextStyle(
-                  fontSize: 10,
-                  color: colorScheme.onSurfaceVariant.withAlpha(140),
-                ),
-              ),
-            ),
-          badge('5h', fiveHourBucket),
-        ],
-      ),
+      child: strip,
     );
   }
 

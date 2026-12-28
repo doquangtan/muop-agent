@@ -90,6 +90,7 @@ class _FakeRepo extends DelegationRepository {
   PmPlan plan;
   Completer<void>? rejectGate;
   int rejectCalls = 0;
+  int cancelCalls = 0;
   int fetchPlanCalls = 0;
 
   @override
@@ -118,6 +119,19 @@ class _FakeRepo extends DelegationRepository {
     String reason = '',
   }) async {
     rejectCalls++;
+    final g = rejectGate;
+    if (g != null) await g.future;
+    plan = _plan('cancelled', tasks: plan.tasks);
+    return (plan: plan, error: null);
+  }
+
+  @override
+  Future<({PmPlan? plan, String? error})> cancelPlan(
+    String address, {
+    required String planId,
+    String reason = '',
+  }) async {
+    cancelCalls++;
     final g = rejectGate;
     if (g != null) await g.future;
     plan = _plan('cancelled', tasks: plan.tasks);
@@ -416,7 +430,7 @@ void main() {
 
         gate.complete();
         await tester.pumpAndSettle();
-        expect(repo.rejectCalls, 1);
+        expect(repo.cancelCalls, 1);
         expect(
           repo.fetchPlanCalls,
           greaterThan(callsBefore),

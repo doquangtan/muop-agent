@@ -20,6 +20,7 @@ import 'package:muop_agent/features/screen/domain/screen_repository.dart';
 import 'package:muop_agent/features/screen/presentation/desktop_hybrid_panel.dart';
 import 'package:muop_agent/features/screen/presentation/remote_control_surface.dart';
 import 'package:muop_agent/features/screen/presentation/remote_keyboard_bar.dart';
+import 'package:muop_agent/features/screen/presentation/screen_unlock_sheet.dart';
 import 'package:muop_agent/features/screen/presentation/screen_window_picker_sheet.dart';
 import 'package:muop_agent/features/screen/presentation/tile_canvas_controller.dart';
 import 'package:muop_agent/features/settings/presentation/settings_screen.dart';
@@ -119,7 +120,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
   /// Bật/tắt ngăn điều khiển Hybrid không chiếm chuột (`desk_*` AT-SPI)
   bool _hybridMode = false;
 
-  /// Trạng thái đang chuyển màn hình / mở lại hộp thoại chọn màn hình / hủy chờ
+  /// Trạng thái đang chuyển màn hình / cửa sổ / hủy chờ
   bool _switchingScreen = false;
   bool _stoppingScreen = false;
   int _screenOpEpoch = 0;
@@ -393,15 +394,19 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
         return;
       }
       setState(() {
+        _status = targetRepo.current;
         _switchingScreen = false;
         _switchingScreenLabel = '';
         _screenSelectError = '$e'.replaceFirst('Bad state: ', '');
       });
+      _syncPlayback();
     }
   }
 
   Future<void> _selectScreen(int index) {
-    if (index == _status.activeScreen) return Future.value();
+    if (!_status.isWindowSource && index == _status.activeScreen) {
+      return Future.value();
+    }
     final seqBeforeSwitch = _lastTileSeq;
     return _runScreenOp(
       busyLabel: 'Đang chuyển sang màn hình #${index + 1}…',
@@ -443,18 +448,27 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
   }
 
   /// Rời chế độ cửa sổ, quay lại toàn màn hình
-  Future<void> _backToMonitor() => _runScreenOp(
-    busyLabel: 'Đang quay lại toàn màn hình…',
-    action: (repo) async {
-      final latest = await repo.selectScreen(0);
-      if (mounted && _activeRepo == repo) {
-        _canvasController.clear();
-        _frameAspectRatio = latest.aspectRatio;
-      }
-      _lastActiveScreen = latest.activeScreen;
-      return latest;
-    },
-  );
+  Future<void> _backToMonitor() {
+    final screens = _status.screens;
+    final targetIndex = screens.isEmpty
+        ? 0
+        : (screens.any((s) => s.index == _status.activeScreen)
+              ? _status.activeScreen
+              : screens.first.index);
+    final seqBeforeSwitch = _lastTileSeq;
+    return _runScreenOp(
+      busyLabel: 'Đang quay lại toàn màn hình…',
+      action: (repo) async {
+        final latest = await repo.selectScreen(targetIndex);
+        if (mounted && _activeRepo == repo && _lastTileSeq == seqBeforeSwitch) {
+          _canvasController.clear();
+          _frameAspectRatio = latest.aspectRatio;
+        }
+        _lastActiveScreen = latest.activeScreen;
+        return latest;
+      },
+    );
+  }
 
   /// Hủy ngay cả khi hộp thoại xác nhận trước đó vẫn đang chờ
   Future<void> _stopScreen() async {
@@ -491,6 +505,20 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
   void _sendInput(RemoteInputEvent event) {
     if (!_controlActive) return;
     _activeRepo.sendInput(event);
+  }
+
+  Future<void> _openUnlockSheet() async {
+    final repo = _activeRepo;
+    await showScreenUnlockSheet(
+      context,
+      repository: repo,
+      serverAddress: widget.serverAddress,
+      onStatusUpdated: (latest) {
+        if (!mounted || _activeRepo != repo) return;
+        setState(() => _status = latest);
+        _syncPlayback();
+      },
+    );
   }
 
   /// Nhận khung khi server đang quay; dừng khi server tắt
@@ -677,10 +705,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
             ),
           if (_screenSelectError.isNotEmpty) ...[
             const SizedBox(height: 8),
-            Text(
-              _screenSelectError,
-              style: textTheme.bodySmall?.copyWith(color: colorScheme.error),
-            ),
+            _buildScreenSelectErrorCard(colorScheme, textTheme),
           ],
         ],
       ),
@@ -704,6 +729,52 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
     return 'Màn hình: ${_status.width}×${_status.height}';
   }
 
+  /// Thẻ báo lỗi chọn màn hình / cửa sổ (chữ tiếng Việt từ máy chủ, có nút đóng)
+  Widget _buildScreenSelectErrorCard(
+    ColorScheme colorScheme,
+    TextTheme textTheme,
+  ) {
+    return Container(
+      key: const Key('screen-select-error'),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: colorScheme.errorContainer.withAlpha(85),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: colorScheme.error.withAlpha(140)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Icon(
+            Icons.error_outline_rounded,
+            size: 16,
+            color: colorScheme.error,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              _screenSelectError,
+              style: textTheme.bodySmall?.copyWith(color: colorScheme.error),
+            ),
+          ),
+          IconButton(
+            key: const Key('screen-select-error-dismiss'),
+            tooltip: 'Đóng thông báo lỗi',
+            visualDensity: VisualDensity.compact,
+            constraints: const BoxConstraints.tightFor(width: 28, height: 28),
+            padding: EdgeInsets.zero,
+            onPressed: () => setState(() => _screenSelectError = ''),
+            icon: Icon(
+              Icons.close_rounded,
+              size: 15,
+              color: colorScheme.error,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   /// Nút biểu tượng gọn trên banner: chỉ icon, chữ nằm ở tooltip. `active` tô nền để biết đang bật.
   Widget _bannerIcon({
     required Key key,
@@ -715,7 +786,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
     Color? activeBackground,
     Color? activeForeground,
   }) {
-    final scheme = Theme.of(context).colorScheme;
+    final scheme = context.scheme;
     return IconButton(
       key: key,
       tooltip: tooltip,
@@ -862,7 +933,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
                         labelPadding: const EdgeInsets.symmetric(horizontal: 2),
                         selected: s.index == _status.activeScreen,
                         label: Text('${s.index + 1}'),
-                        onSelected: _switchingScreen
+                        onSelected: (_switchingScreen || _stoppingScreen)
                             ? null
                             : (_) => _selectScreen(s.index),
                       ),
@@ -887,7 +958,9 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
                       key: const Key('screen-window-back'),
                       tooltip: 'Quay lại toàn màn hình',
                       icon: Icons.monitor_rounded,
-                      onPressed: _switchingScreen ? null : _backToMonitor,
+                      onPressed: (_switchingScreen || _stoppingScreen)
+                          ? null
+                          : _backToMonitor,
                     ),
                   if (control.isNotEmpty) _bannerDivider(colorScheme),
                   ...control,
@@ -988,10 +1061,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
       children.add(
         Padding(
           padding: const EdgeInsets.only(top: 8),
-          child: Text(
-            _screenSelectError,
-            style: textTheme.bodySmall?.copyWith(color: colorScheme.error),
-          ),
+          child: _buildScreenSelectErrorCard(colorScheme, textTheme),
         ),
       );
     }
@@ -1124,6 +1194,21 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
                   ? Duration.zero
                   : const Duration(milliseconds: 180),
               curve: Curves.easeOutCubic,
+              child: _screenSelectError.isNotEmpty
+                  ? Padding(
+                      padding: const EdgeInsets.fromLTRB(8, 4, 8, 4),
+                      child: _buildScreenSelectErrorCard(
+                        colorScheme,
+                        textTheme,
+                      ),
+                    )
+                  : const SizedBox.shrink(),
+            ),
+            AnimatedSize(
+              duration: reduceMotion
+                  ? Duration.zero
+                  : const Duration(milliseconds: 180),
+              curve: Curves.easeOutCubic,
               child: _pointerDeniedError.isNotEmpty
                   ? Padding(
                       padding: const EdgeInsets.fromLTRB(8, 4, 8, 4),
@@ -1142,6 +1227,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
                       child: RemoteKeyboardBar(
                         compact: true,
                         onInput: _sendInput,
+                        onOpenUnlock: _openUnlockSheet,
                         onClose: () => setState(() => _showKeyboardBar = false),
                       ),
                     )
@@ -1616,7 +1702,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
 
   @override
   Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
+    final colorScheme = context.scheme;
     final textTheme = Theme.of(context).textTheme;
     final url = _activeRepo.viewerUrl(_status.viewerUrl);
 
@@ -1690,6 +1776,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
                     padding: const EdgeInsets.only(top: 8),
                     child: RemoteKeyboardBar(
                       onInput: _sendInput,
+                      onOpenUnlock: _openUnlockSheet,
                       onClose: () => setState(() => _showKeyboardBar = false),
                     ),
                   )
@@ -1707,10 +1794,12 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
     IconData icon,
     String message,
   ) {
+    final showsWindowEnded =
+        !_live && !_status.starting && _status.isWindowSource;
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
       children: [
-        if (!_live && !_status.starting && _status.isWindowSource) ...[
+        if (showsWindowEnded) ...[
           _buildWindowEnded(colorScheme, textTheme),
           const SizedBox(height: 12),
         ],
@@ -1760,13 +1849,9 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
             ),
           ),
         ],
-        if (!_live && _screenSelectError.isNotEmpty) ...[
+        if (!_live && !showsWindowEnded && _screenSelectError.isNotEmpty) ...[
           const SizedBox(height: 10),
-          Text(
-            _screenSelectError,
-            textAlign: TextAlign.center,
-            style: textTheme.bodySmall?.copyWith(color: colorScheme.error),
-          ),
+          _buildScreenSelectErrorCard(colorScheme, textTheme),
         ],
       ],
     );

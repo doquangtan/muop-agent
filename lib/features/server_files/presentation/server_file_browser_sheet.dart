@@ -9,11 +9,9 @@ import 'package:muop_agent/core/widgets/token_pair_chips.dart';
 
 import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
-import 'package:muop_agent/core/theme/chat_theme_painter.dart';
 import 'package:muop_agent/core/widgets/authenticated_network_image.dart';
 import 'package:muop_agent/core/widgets/complete_markdown_doc_view.dart';
 import 'package:muop_agent/core/widgets/desktop_panel.dart';
-import 'package:muop_agent/core/widgets/glass_scaffold.dart';
 import 'package:muop_agent/features/lsp/domain/lsp_entities.dart';
 import 'package:muop_agent/features/lsp/presentation/lsp_settings_screen.dart';
 import 'package:muop_agent/features/projects/domain/project_entities.dart';
@@ -226,11 +224,12 @@ class ServerFileBrowserSheet extends ConsumerWidget {
     VoidCallback? onGitCommitted,
     ServerFilesRepository? repository,
   }) {
+    final surface = Theme.of(context).colorScheme.surface;
     return showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
-      backgroundColor: Colors.transparent,
+      backgroundColor: surface,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
@@ -238,7 +237,8 @@ class ServerFileBrowserSheet extends ConsumerWidget {
         heightFactor: 0.90,
         child: ClipRRect(
           borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
-          child: ChatWallpaperSurface(
+          child: ColoredBox(
+            color: Theme.of(ctx).colorScheme.surface,
             child: ServerFileBrowserSheet(
               initialPath: initialPath,
               projects: projects,
@@ -265,11 +265,12 @@ class ServerFileBrowserSheet extends ConsumerWidget {
     GroupedFileChange? groupedChange,
     required ValueChanged<String> onDownloadFile,
   }) {
+    final surface = Theme.of(context).colorScheme.surface;
     return showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
-      backgroundColor: Colors.transparent,
+      backgroundColor: surface,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
@@ -277,7 +278,8 @@ class ServerFileBrowserSheet extends ConsumerWidget {
         heightFactor: 0.88,
         child: ClipRRect(
           borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
-          child: ChatWallpaperSurface(
+          child: ColoredBox(
+            color: Theme.of(ctx).colorScheme.surface,
             child: Consumer(
               builder: (_, ref, _) {
                 final serverAddress = ref.watch(serverAddressProvider);
@@ -571,18 +573,29 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
     final int changesBadgeCount =
         hasGitRepo ? _gitStatus!.changes.length : groupedFiles.length;
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        // 1. Header SFTP & Chuyển Tab (tách pill nổi đồng bộ thanh header khung chat)
+    final headerBoxDecoration = BoxDecoration(
+      color: colorScheme.surfaceContainerLow,
+      borderRadius: BorderRadius.circular(14),
+      border: Border.all(
+        color: colorScheme.outlineVariant.withValues(alpha: 0.85),
+        width: 0.85,
+      ),
+    );
+
+    return ColoredBox(
+      color: colorScheme.surface,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+        // 1. Header SFTP & Chuyển Tab (nền đặc, không trong suốt)
         Padding(
           padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
           child: Row(
             children: [
               if (!isMobile)
                 Expanded(
-                child: GlassHeaderSurface(
-                  borderRadius: 22,
+                child: Container(
+                  decoration: headerBoxDecoration,
                   padding: const EdgeInsets.symmetric(horizontal: 10),
                   child: SizedBox(
                     width: double.infinity,
@@ -634,8 +647,8 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
               if (!isMobile) const SizedBox(width: 8),
               Flexible(
                 fit: isMobile ? FlexFit.tight : FlexFit.loose,
-                child: GlassHeaderSurface(
-                borderRadius: 21,
+                child: Container(
+                decoration: headerBoxDecoration,
                 padding: const EdgeInsets.symmetric(horizontal: 6),
                 child: SizedBox(
                   height: 42,
@@ -693,8 +706,8 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
               ),
               ),
               const SizedBox(width: 8),
-              GlassHeaderSurface(
-                borderRadius: 21,
+              Container(
+                decoration: headerBoxDecoration,
                 child: SizedBox(
                   width: 42,
                   height: 42,
@@ -830,7 +843,8 @@ class _ServerFileBrowserSheetState extends State<ServerFileBrowserSheetView> {
                   isMobile,
                 ),
         ),
-      ],
+        ],
+      ),
     );
   }
 
@@ -3149,10 +3163,13 @@ class _FileDiffAndContentPaneState extends State<FileDiffAndContentPane> {
             : agentDiff)
         : gitDiff;
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        // Header
+    return ColoredBox(
+      key: const Key('file-viewer-surface'),
+      color: colorScheme.surface,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // Header
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 12, 10, 8),
           child: Row(
@@ -3288,8 +3305,9 @@ class _FileDiffAndContentPaneState extends State<FileDiffAndContentPane> {
                       colorScheme,
                       textTheme,
                     ),
-        ),
-      ],
+          ),
+        ],
+      ),
     );
   }
 

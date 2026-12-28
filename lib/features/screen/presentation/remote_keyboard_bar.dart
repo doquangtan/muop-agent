@@ -9,11 +9,13 @@ class RemoteKeyboardBar extends StatefulWidget {
     super.key,
     required this.onInput,
     this.onClose,
+    this.onOpenUnlock,
     this.compact = false,
   });
 
   final void Function(RemoteInputEvent event) onInput;
   final VoidCallback? onClose;
+  final VoidCallback? onOpenUnlock;
   final bool compact;
 
   @override
@@ -163,6 +165,14 @@ class _RemoteKeyboardBarState extends State<RemoteKeyboardBar> {
                 onPressed: () => _tapKey('Enter'),
                 icon: const Icon(Icons.keyboard_return_rounded, size: 18),
               ),
+              if (widget.onOpenUnlock != null)
+                IconButton(
+                  key: const Key('remote-unlock-btn'),
+                  tooltip: 'Nhập mã mở khóa',
+                  visualDensity: VisualDensity.compact,
+                  onPressed: widget.onOpenUnlock,
+                  icon: const Icon(Icons.lock_outline_rounded, size: 18),
+                ),
               if (widget.onClose != null)
                 IconButton(
                   tooltip: 'Ẩn bàn phím',

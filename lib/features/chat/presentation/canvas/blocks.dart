@@ -312,182 +312,6 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
     }
   }
 
-  Widget _buildGranularResponseSegmentWidget(
-    BuildContext context,
-    _ParsedResponseSegment block, {
-    required int turnIndex,
-    required bool isExpanded,
-    required ColorScheme colorScheme,
-    required TextTheme textTheme,
-    required bool isMobile,
-  }) {
-    if (block.isCode) {
-      final langFirst = block.language
-          .trim()
-          .split(RegExp(r'\s+'))
-          .first
-          .toUpperCase();
-      if (langFirst == 'MERMAID') {
-        return MermaidBlockCard(code: block.text, isMobile: isMobile);
-      }
-      return Container(
-        margin: const EdgeInsets.symmetric(vertical: 6),
-        decoration: BoxDecoration(
-          color: context.scheme.surfaceContainerLowest,
-          borderRadius: BorderRadius.circular(9),
-          border: Border.all(color: context.scheme.outlineVariant, width: 0.8),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
-              decoration: BoxDecoration(
-                color: context.scheme.surfaceContainerLow,
-                borderRadius: const BorderRadius.vertical(
-                  top: Radius.circular(8.2),
-                ),
-                border: Border(
-                  bottom: BorderSide(
-                    color: context.scheme.outlineVariant,
-                    width: 0.8,
-                  ),
-                ),
-              ),
-              child: Row(
-                children: [
-                  Icon(
-                    Icons.terminal_rounded,
-                    size: 13,
-                    color: colorScheme.primary,
-                  ),
-                  const SizedBox(width: 6),
-                  Text(
-                    block.language.isEmpty ? 'bash' : block.language,
-                    style: TextStyle(
-                      fontFamily: 'monospace',
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w700,
-                      color: colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                  const Spacer(),
-                  if (isRunnableShellBlock(block.language, block.text)) ...[
-                    Opacity(
-                      opacity: _isSyncLocked ? 0.45 : 1.0,
-                      child: InkWell(
-                        borderRadius: BorderRadius.circular(4),
-                        onTap: _isSyncLocked
-                            ? null
-                            : () => showRunCommandDialog(
-                                context,
-                                serverAddress: widget.serverBaseUrl,
-                                command: block.text,
-                                workingDirectory: _resolveRunWorkingDirectory(),
-                              ),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 6,
-                            vertical: 2,
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                Icons.play_arrow_rounded,
-                                size: 14,
-                                color: colorScheme.primary,
-                              ),
-                              const SizedBox(width: 3),
-                              Text(
-                                'Run',
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  color: colorScheme.primary,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 4),
-                  ],
-                  InkWell(
-                    borderRadius: BorderRadius.circular(4),
-                    onTap: () {
-                      Clipboard.setData(ClipboardData(text: block.text));
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
-                          content: Text('Đã sao chép đoạn mã'),
-                          duration: Duration(seconds: 1),
-                        ),
-                      );
-                    },
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 2,
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.copy_rounded,
-                            size: 12.5,
-                            color: colorScheme.onSurfaceVariant,
-                          ),
-                          const SizedBox(width: 4),
-                          Text(
-                            'Copy',
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: colorScheme.onSurfaceVariant,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.all(12),
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Text(
-                  block.text,
-                  style: TextStyle(
-                    fontFamily: 'monospace',
-                    fontSize: 12.5,
-                    height: 1.5,
-                    color: context.scheme.onSurface,
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
-      );
-    }
-
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 2.5),
-      child: _AntigravityMarkdownSegment(
-        text: block.text,
-        isExpanded: isExpanded,
-        onExpand: !isExpanded
-            ? () => _applyState(() => _expandedResponseTurns.add(turnIndex))
-            : null,
-        onLinkTap: (url, label) => _handleLinkTap(url, label),
-        isMobile: isMobile,
-      ),
-    );
-  }
-
   /// Khi lượt PM đang chạy live, trộn các bước văn bản (`PLANNER_RESPONSE`) và dòng sự kiện
   /// `PM_EVENT` theo đúng thứ tự xuất hiện ngay trong phần live text (trên banner kế hoạch).
   /// Khi live text kết thúc (`liveStream == null`), hàm này không được gọi nên các dòng sự kiện ẩn đi.
@@ -794,23 +618,27 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
     required bool isExpanded,
     required bool isMobile,
   }) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final textTheme = Theme.of(context).textTheme;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        for (final seg in _parseResponseIntoGranularSegments(text))
-          _buildGranularResponseSegmentWidget(
-            context,
-            seg,
-            turnIndex: turnIndex,
-            isExpanded: isExpanded,
-            colorScheme: colorScheme,
-            textTheme: textTheme,
-            isMobile: isMobile,
-          ),
-      ],
+    final chatTheme = context.chatTheme;
+    final content = AppMarkdownView(
+      data: text,
+      isMobile: isMobile,
+      fitContent: true,
+      textColor: chatTheme.aiBubbleText,
+      onLinkTap: (url, label) => _handleLinkTap(url, label),
+      canRunCode: isRunnableShellBlock,
+      isRunLocked: _isSyncLocked,
+      onRunCode: (command) => showRunCommandDialog(
+        context,
+        serverAddress: widget.serverBaseUrl,
+        command: command,
+        workingDirectory: _resolveRunWorkingDirectory(),
+      ),
+    );
+    if (isExpanded) return content;
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onTap: () => _applyState(() => _expandedResponseTurns.add(turnIndex)),
+      child: content,
     );
   }
 

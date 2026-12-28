@@ -32,6 +32,7 @@ pub mod telegram;
 pub mod trash;
 pub mod update;
 pub mod verify_job;
+pub mod wake;
 pub mod zalobot;
 
 use crate::chat::AppState;
@@ -95,6 +96,11 @@ pub fn router() -> Router<AppState> {
         .route("/api/screen/start", post(screen::handle_screen_start))
         .route("/api/screen/select", post(screen::handle_screen_select))
         .route("/api/screen/stop", post(screen::handle_screen_stop))
+        .route("/api/screen/resume", post(screen::handle_screen_resume))
+        .route(
+            "/api/screen/wake-display",
+            post(screen::handle_screen_wake_display),
+        )
         .route("/api/screen/toggle", post(screen::handle_screen_toggle))
         .route(
             "/api/screen/displays",
@@ -111,6 +117,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/screen/tiles", get(screen::handle_screen_tiles))
         .route("/api/server/shutdown", post(screen::handle_server_shutdown))
         .route("/api/server/restart", post(screen::handle_server_restart))
+        .route("/api/wake/info", get(wake::handle_wake_info))
+        .route("/api/wake", post(wake::handle_wake_send))
         .route("/api/update/status", get(update::handle_update_status))
         .route("/api/update/check", post(update::handle_update_check))
         .route("/api/update/download", post(update::handle_update_download))
@@ -589,6 +597,15 @@ pub fn router() -> Router<AppState> {
         .route("/api/plan/action", post(plans::handle_plan_action))
         .route("/api/files/list", get(files::handle_files_list))
         .route("/api/files/read", get(files::handle_file_read))
+        .route(
+            "/api/files/write",
+            post(files::handle_file_write).layer(axum::extract::DefaultBodyLimit::max(
+                crate::files::ops::MAX_WRITE_BODY_BYTES,
+            )),
+        )
+        .route("/api/files/create", post(files::handle_file_create))
+        .route("/api/files/rename", post(files::handle_file_rename))
+        .route("/api/files/delete", post(files::handle_file_delete))
         .route("/api/files/download", get(files::handle_file_download))
         .route(
             "/api/files/lines",

@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/core/state/setup_check_provider.dart';
+import 'package:muop_agent/core/state/split_layout_provider.dart';
 import 'package:muop_agent/core/state/split_tools_provider.dart';
 import 'package:muop_agent/core/storage/local_config_store.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
@@ -40,33 +41,36 @@ void main() {
   });
 
   group('SplitToolsConfig & SplitToolsNotifier', () {
-    test('mặc định bật chia đôi cả 5 công cụ và lưu bền vững qua LocalConfigStore', () async {
-      final container = ProviderContainer();
-      addTearDown(container.dispose);
+    test(
+      'mặc định bật chia đôi cả 5 công cụ và lưu bền vững qua LocalConfigStore',
+      () async {
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
 
-      expect(container.read(splitToolsProvider), SplitToolsConfig.defaults);
-      expect(container.read(splitToolsProvider).enabledCount, 5);
-      for (final kind in SplitToolKind.values) {
-        expect(container.read(splitToolsProvider).isEnabled(kind), isTrue);
-      }
+        expect(container.read(splitToolsProvider), SplitToolsConfig.defaults);
+        expect(container.read(splitToolsProvider).enabledCount, 5);
+        for (final kind in SplitToolKind.values) {
+          expect(container.read(splitToolsProvider).isEnabled(kind), isTrue);
+        }
 
-      final notifier = container.read(splitToolsProvider.notifier);
-      notifier.setToolEnabled(SplitToolKind.docker, false);
-      notifier.toggleTool(SplitToolKind.screen);
+        final notifier = container.read(splitToolsProvider.notifier);
+        notifier.setToolEnabled(SplitToolKind.docker, false);
+        notifier.toggleTool(SplitToolKind.screen);
 
-      final updated = container.read(splitToolsProvider);
-      expect(updated.ssh, isTrue);
-      expect(updated.docker, isFalse);
-      expect(updated.processes, isTrue);
-      expect(updated.screen, isFalse);
-      expect(updated.explore, isTrue);
-      expect(updated.enabledCount, 3);
+        final updated = container.read(splitToolsProvider);
+        expect(updated.ssh, isTrue);
+        expect(updated.docker, isFalse);
+        expect(updated.processes, isTrue);
+        expect(updated.screen, isFalse);
+        expect(updated.explore, isTrue);
+        expect(updated.enabledCount, 3);
 
-      await Future<void>.delayed(const Duration(milliseconds: 80));
+        await Future<void>.delayed(const Duration(milliseconds: 80));
 
-      final reloaded = await SplitToolsNotifier.loadSavedConfig();
-      expect(reloaded, updated);
-    });
+        final reloaded = await SplitToolsNotifier.loadSavedConfig();
+        expect(reloaded, updated);
+      },
+    );
 
     test('fromJson mặc định true cho khóa bị thiếu', () {
       final cfg = SplitToolsConfig.fromJson({'ssh': false});
@@ -79,66 +83,67 @@ void main() {
   });
 
   group('GlassScreenScaffold split checkbox', () {
-    testWidgets('hiện checkbox Chia đôi trên desktop khi PanelScope hỗ trợ và ẩn khi null', (
-      tester,
-    ) async {
-      tester.view.physicalSize = const Size(1280, 800);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.reset);
+    testWidgets(
+      'hiện checkbox Chia đôi trên desktop khi PanelScope hỗ trợ và ẩn khi null',
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 800);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
 
-      bool split = true;
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: buildAppTheme(
-            seedColor: const Color(0xFF4C8DFF),
-            brightness: Brightness.dark,
-          ),
-          home: StatefulBuilder(
-            builder: (context, setState) => PanelScope(
-              open: (_) async {},
-              close: () {},
-              splitEnabled: split,
-              onSplitChanged: (v) => setState(() => split = v),
-              child: const GlassScreenScaffold(
-                title: 'Máy SSH',
-                body: Center(child: Text('Nội dung')),
+        bool split = true;
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildAppTheme(
+              seedColor: const Color(0xFF4C8DFF),
+              brightness: Brightness.dark,
+            ),
+            home: StatefulBuilder(
+              builder: (context, setState) => PanelScope(
+                open: (_) async {},
+                close: () {},
+                splitEnabled: split,
+                onSplitChanged: (v) => setState(() => split = v),
+                child: const GlassScreenScaffold(
+                  title: 'Máy SSH',
+                  body: Center(child: Text('Nội dung')),
+                ),
               ),
             ),
           ),
-        ),
-      );
-      await tester.pump();
+        );
+        await tester.pump();
 
-      final checkboxFinder = find.byKey(const Key('panel-split-checkbox'));
-      expect(checkboxFinder, findsOneWidget);
-      expect(find.text('Chia đôi'), findsOneWidget);
-      expect(tester.widget<Checkbox>(checkboxFinder).value, isTrue);
+        final checkboxFinder = find.byKey(const Key('panel-split-checkbox'));
+        expect(checkboxFinder, findsOneWidget);
+        expect(find.text('Chia đôi'), findsOneWidget);
+        expect(tester.widget<Checkbox>(checkboxFinder).value, isTrue);
 
-      await tester.tap(checkboxFinder);
-      await tester.pump();
-      expect(split, isFalse);
-      expect(tester.widget<Checkbox>(checkboxFinder).value, isFalse);
+        await tester.tap(checkboxFinder);
+        await tester.pump();
+        expect(split, isFalse);
+        expect(tester.widget<Checkbox>(checkboxFinder).value, isFalse);
 
-      // Khi splitEnabled == null (ví dụ màn Cài đặt) thì không hiện checkbox
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: buildAppTheme(
-            seedColor: const Color(0xFF4C8DFF),
-            brightness: Brightness.dark,
-          ),
-          home: PanelScope(
-            open: (_) async {},
-            close: () {},
-            child: const GlassScreenScaffold(
-              title: 'Cài đặt',
-              body: SizedBox.shrink(),
+        // Khi splitEnabled == null (ví dụ màn Cài đặt) thì không hiện checkbox
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildAppTheme(
+              seedColor: const Color(0xFF4C8DFF),
+              brightness: Brightness.dark,
+            ),
+            home: PanelScope(
+              open: (_) async {},
+              close: () {},
+              child: const GlassScreenScaffold(
+                title: 'Cài đặt',
+                body: SizedBox.shrink(),
+              ),
             ),
           ),
-        ),
-      );
-      await tester.pump();
-      expect(find.byKey(const Key('panel-split-checkbox')), findsNothing);
-    });
+        );
+        await tester.pump();
+        expect(find.byKey(const Key('panel-split-checkbox')), findsNothing);
+      },
+    );
 
     testWidgets('không tràn layout khi panel hẹp (< 440px)', (tester) async {
       tester.view.physicalSize = const Size(1280, 800);
@@ -194,7 +199,9 @@ void main() {
         final container = ProviderContainer();
         addTearDown(container.dispose);
         addTearDown(AppDependencies.socket.disconnect);
-        container.read(setupCheckedAddressProvider.notifier).mark('127.0.0.1:1');
+        container
+            .read(setupCheckedAddressProvider.notifier)
+            .mark('127.0.0.1:1');
 
         await tester.pumpWidget(
           UncontrolledProviderScope(
@@ -217,7 +224,10 @@ void main() {
         await tester.pump();
 
         // Không còn tự hiện explorer nổi khi chọn/xem conversation, và không còn nút explorer trên appbar
-        expect(find.byKey(const Key('desktop-floating-explorer')), findsNothing);
+        expect(
+          find.byKey(const Key('desktop-floating-explorer')),
+          findsNothing,
+        );
         expect(find.byTooltip('Ẩn/Hiện explorer thư mục'), findsNothing);
 
         // Mở danh sách checkbox tuỳ biến trong sidebar
@@ -247,12 +257,41 @@ void main() {
           final splitView = tester.widget<ResizableSplitView>(
             find.byType(ResizableSplitView),
           );
-          expect(splitView.showLeft, isTrue, reason: '${kind.label} phải chia đôi');
+          expect(
+            splitView.showLeft,
+            isTrue,
+            reason: '${kind.label} phải chia đôi',
+          );
+          expect(splitView.key, ValueKey('split-${kind.id}'));
+          final expectedFraction = SplitLayoutConfig.defaultFractionForKind(
+            kind,
+          );
+          expect(
+            splitView.initialLeftFraction,
+            closeTo(expectedFraction, 0.001),
+          );
+          expect(
+            splitView.defaultLeftFraction,
+            closeTo(expectedFraction, 0.001),
+          );
+          if (kind == SplitToolKind.explore) {
+            expect(splitView.minLeftWidth, 480);
+            expect(splitView.minRightWidth, 300);
+          } else {
+            expect(splitView.minLeftWidth, 300);
+            expect(splitView.minRightWidth, 360);
+          }
           expect(find.byType(screenType), findsOneWidget);
           expect(find.byKey(const Key('panel-split-checkbox')), findsOneWidget);
           // Chỉ dùng 1 AppBar chung ở trên khi chia đôi, không có AppBar thứ hai bên trong panel
-          expect(find.byKey(const Key('shared-split-tool-header')), findsOneWidget);
-          expect(find.byKey(const Key('glass-header-title-pill')), findsNothing);
+          expect(
+            find.byKey(const Key('shared-split-tool-header')),
+            findsOneWidget,
+          );
+          expect(
+            find.byKey(const Key('glass-header-title-pill')),
+            findsNothing,
+          );
         }
 
         // Khi đang chia đôi, bấm New Conversation (hoặc chọn conversation) không tắt chia đôi
@@ -260,7 +299,9 @@ void main() {
         await tester.pump();
         expect(find.byType(ExplorePanelScreen), findsOneWidget);
         expect(
-          tester.widget<ResizableSplitView>(find.byType(ResizableSplitView)).showLeft,
+          tester
+              .widget<ResizableSplitView>(find.byType(ResizableSplitView))
+              .showLeft,
           isTrue,
         );
 
@@ -272,10 +313,15 @@ void main() {
         expect(find.byType(ResizableSplitView), findsNothing);
         expect(find.byType(ExplorePanelScreen), findsOneWidget);
         expect(find.byKey(const Key('shared-split-tool-header')), findsNothing);
-        expect(find.byKey(const Key('glass-header-title-pill')), findsOneWidget);
+        expect(
+          find.byKey(const Key('glass-header-title-pill')),
+          findsOneWidget,
+        );
         expect(
           tester
-              .widget<Checkbox>(find.byKey(const Key('split-tool-checkbox-explore')))
+              .widget<Checkbox>(
+                find.byKey(const Key('split-tool-checkbox-explore')),
+              )
               .value,
           isFalse,
         );
@@ -287,11 +333,16 @@ void main() {
 
         expect(container.read(splitToolsProvider).explore, isTrue);
         expect(
-          tester.widget<ResizableSplitView>(find.byType(ResizableSplitView)).showLeft,
+          tester
+              .widget<ResizableSplitView>(find.byType(ResizableSplitView))
+              .showLeft,
           isTrue,
         );
         expect(find.byType(ExplorePanelScreen), findsOneWidget);
-        expect(find.byKey(const Key('shared-split-tool-header')), findsOneWidget);
+        expect(
+          find.byKey(const Key('shared-split-tool-header')),
+          findsOneWidget,
+        );
         expect(find.byKey(const Key('glass-header-title-pill')), findsNothing);
         expect(tester.takeException(), isNull);
 
@@ -327,7 +378,9 @@ void main() {
                   projects: const <ProjectWorkspace>[],
                   selectedProject: null,
                   availableAgents: const ['Coordinator'],
-                  availableModels: const ['claude-cli:claude-sonnet-5-5-medium'],
+                  availableModels: const [
+                    'claude-cli:claude-sonnet-5-5-medium',
+                  ],
                   quotaScope: 'claude',
                   quotaReports: const <String, QuotaReport>{},
                   selectedAgent: 'Coordinator',

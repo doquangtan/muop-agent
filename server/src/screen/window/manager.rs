@@ -3,7 +3,7 @@
 use super::{crop_for, linux, mac, pipeline_args, ActiveWindow, WindowError, WindowInfo};
 use crate::screen::{
     capture, end_running, mac as screen_mac, mac_input, viewer_url, wait_first_frame, InputBackend,
-    Running, ScreenManager, ScreenStatus,
+    MonitorSession, Running, ScreenManager, ScreenStatus,
 };
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -50,20 +50,44 @@ impl ScreenManager {
         super::list_windows().await
     }
 
-    /// Chuyển sang quay riêng cửa sổ `id`: dừng nguồn đang chạy rồi mở nguồn cửa sổ.
+    /// Chỉ thay pipeline. Phiên portal đã duyệt vẫn sống qua các lần đổi/đổi cỡ cửa sổ.
     pub async fn select_window(self: &Arc<Self>, id: u64) -> Result<ScreenStatus, String> {
-        if self.is_active() {
-            self.stop().await;
-        }
+        let mut guard = self.running.lock().await;
+        self.bump_start_gen();
+        self.clear_input();
+        let prev_screen = if let Some(mut r) = guard.take() {
+            let prev = r.monitor.as_ref().map(|_| r.active_screen);
+            if let Some(screen_idx) = prev {
+                self.remember_screen(screen_idx);
+            }
+            self.cache_monitor_frame(&mut r);
+            if let Some(monitor) = &r.monitor {
+                monitor.release_input().await;
+            }
+            {
+                let mut parked = self.parked_monitor.lock().unwrap();
+                MonitorSession::park(&mut r.monitor, &mut parked);
+            }
+            end_running(r).await;
+            prev
+        } else {
+            None
+        };
+        self.frames.clear();
+        self.tiles.clear();
         self.update_status(|s| {
             s.starting = true;
+            s.streaming = false;
+            s.viewer_url.clear();
+            s.control_available = false;
+            s.screens.clear();
             s.error.clear();
             s.control_error.clear();
         });
         let result = if crate::infra::platform::IS_MACOS {
-            self.start_window_mac(id).await
+            self.start_window_mac(id, &mut guard).await
         } else if crate::infra::platform::IS_LINUX {
-            self.start_window_linux(id).await
+            self.start_window_linux(id, &mut guard).await
         } else {
             Err("Hệ điều hành này chưa hỗ trợ quay riêng một cửa sổ".to_string())
         };
@@ -71,23 +95,35 @@ impl ScreenManager {
             Ok(()) => Ok(self.status()),
             Err(e) => {
                 tracing::warn!("📺 Không quay được cửa sổ {id}: {e}");
-                self.update_status(|s| {
-                    s.starting = false;
-                    s.streaming = false;
-                    s.error = e.clone();
-                    s.source = "monitor".into();
-                    s.active_window = None;
-                });
+                let restored = if crate::infra::platform::IS_LINUX {
+                    self.restore_parked_monitor_after_window_error(&mut guard, prev_screen, &e)
+                        .await
+                } else {
+                    false
+                };
+                if !restored {
+                    self.update_status(|s| {
+                        s.starting = false;
+                        s.streaming = false;
+                        s.viewer_url.clear();
+                        s.control_available = false;
+                        s.control_error.clear();
+                        s.screens.clear();
+                        s.error = e.clone();
+                        s.source = "monitor".into();
+                        s.active_window = None;
+                    });
+                }
                 Err(e)
             }
         }
     }
 
-    async fn start_window_linux(self: &Arc<Self>, id: u64) -> Result<(), String> {
-        let mut guard = self.running.lock().await;
-        if guard.is_some() {
-            return Err("Luồng màn hình đang chạy, hãy thử lại".into());
-        }
+    async fn start_window_linux(
+        self: &Arc<Self>,
+        id: u64,
+        guard: &mut Option<Running>,
+    ) -> Result<(), String> {
         let windows = linux::list().await.map_err(|e| e.message)?;
         let win = windows
             .into_iter()
@@ -150,10 +186,7 @@ impl ScreenManager {
             generation,
             child,
             reader,
-            portal: None,
-            portal_fd: None,
-            portal_streams: Vec::new(),
-            cached_screens: Vec::new(),
+            monitor: None,
             mac_screens: Vec::new(),
             active_screen: 0,
             window: Some(WindowRun {
@@ -162,7 +195,6 @@ impl ScreenManager {
                 watcher,
             }),
         });
-        drop(guard);
         let url = viewer_url();
         self.update_status(|s| {
             s.starting = false;
@@ -190,11 +222,11 @@ impl ScreenManager {
         Ok(())
     }
 
-    async fn start_window_mac(self: &Arc<Self>, id: u64) -> Result<(), String> {
-        let mut guard = self.running.lock().await;
-        if guard.is_some() {
-            return Err("Luồng màn hình đang chạy, hãy thử lại".into());
-        }
+    async fn start_window_mac(
+        self: &Arc<Self>,
+        id: u64,
+        guard: &mut Option<Running>,
+    ) -> Result<(), String> {
         if !screen_mac::screen_access_granted() {
             screen_mac::request_screen_access();
             screen_mac::open_screen_recording_settings();
@@ -252,10 +284,7 @@ impl ScreenManager {
             generation,
             child,
             reader,
-            portal: None,
-            portal_fd: None,
-            portal_streams: Vec::new(),
-            cached_screens: Vec::new(),
+            monitor: None,
             mac_screens: Vec::new(),
             active_screen: 0,
             window: Some(WindowRun {
@@ -264,7 +293,6 @@ impl ScreenManager {
                 watcher: None,
             }),
         });
-        drop(guard);
         let url = viewer_url();
         self.update_status(|s| {
             s.starting = false;
@@ -355,11 +383,8 @@ impl ScreenManager {
             return;
         }
         let r = guard.take();
-        drop(guard);
-        self.set_input(None);
-        if let Ok(mut set) = self.controllers.lock() {
-            set.clear();
-        }
+        self.clear_input();
+        self.close_parked_monitor().await;
         self.frames.clear();
         self.tiles.clear();
         self.update_status(|s| {
@@ -397,10 +422,6 @@ impl ScreenManager {
         } else {
             mac::EndReason::Other
         };
-        self.set_input(None);
-        if let Ok(mut set) = self.controllers.lock() {
-            set.clear();
-        }
         match reason {
             mac::EndReason::Resized => {
                 // Giữ trạng thái "đang chuyển"; dựng lại bằng task riêng

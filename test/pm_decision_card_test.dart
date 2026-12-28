@@ -76,6 +76,7 @@ class _Repo extends DelegationRepository {
   PmPlan plan;
   Completer<void>? rejectGate;
   int rejectCalls = 0;
+  int cancelCalls = 0;
 
   @override
   Future<PmPlan?> fetchLatestPlan(
@@ -100,6 +101,19 @@ class _Repo extends DelegationRepository {
     String reason = '',
   }) async {
     rejectCalls++;
+    final g = rejectGate;
+    if (g != null) await g.future;
+    plan = _plan(plan.tasks, status: 'cancelled');
+    return (plan: plan, error: null);
+  }
+
+  @override
+  Future<({PmPlan? plan, String? error})> cancelPlan(
+    String address, {
+    required String planId,
+    String reason = '',
+  }) async {
+    cancelCalls++;
     final g = rejectGate;
     if (g != null) await g.future;
     plan = _plan(plan.tasks, status: 'cancelled');
@@ -390,12 +404,12 @@ void main() {
           expect(find.text('Đang hủy kế hoạch…'), findsWidgets);
           expect(_onPressed(tester), isNull);
           expect(_card, findsOneWidget);
-          expect(h.repo.rejectCalls, 1);
+          expect(h.repo.cancelCalls, 1);
           expect(_cardHeight(tester), lessThanOrEqualTo(56));
 
           h.repo.rejectGate!.complete();
           await tester.pumpAndSettle();
-          expect(h.repo.rejectCalls, 1);
+          expect(h.repo.cancelCalls, 1);
           expect(_card, findsNothing);
           expect(tester.takeException(), isNull);
         },

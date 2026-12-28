@@ -28,6 +28,13 @@ pub(crate) const PLAN_STAY_MESSAGE: &str = "User chose to stay in plan mode and 
 /// Lý do gửi cho Claude khi người dùng hủy kế hoạch
 pub(crate) const PLAN_CANCEL_MESSAGE: &str = "User cancelled this plan. Do not make any changes.";
 
+/// Lý do gửi cho Claude khi người dùng nhắn tin mới thay vì trả lời kế hoạch
+pub(crate) const PLAN_REPLACED_MESSAGE: &str =
+    "User sent a new message instead of answering this plan. Do not proceed with the plan.";
+
+/// Thời gian tối đa chờ lượt bị ngắt (do hủy kế hoạch) kết thúc trước khi gửi tin mới
+const PLAN_CANCEL_WAIT: Duration = Duration::from_secs(8);
+
 /// Quyết định của người dùng cho một kế hoạch đang chờ duyệt (`ExitPlanMode`)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PlanAnswer {
@@ -267,6 +274,14 @@ pub(crate) fn deny_line(request_id: &str, message: &str) -> String {
     response_line(
         request_id,
         json!({ "behavior": "deny", "message": message }),
+    )
+}
+
+/// Như [`deny_line`] nhưng kèm `interrupt: true`: CLI ngắt hẳn lượt đang chờ thay vì để model nói tiếp sau khi bị từ chối
+pub(crate) fn deny_interrupt_line(request_id: &str, message: &str) -> String {
+    response_line(
+        request_id,
+        json!({ "behavior": "deny", "message": message, "interrupt": true }),
     )
 }
 
@@ -522,6 +537,46 @@ pub(crate) async fn answer_plan(
         super::claude_session::interrupt(cid);
     }
     Ok(())
+}
+
+/// Người dùng nhắn tin mới trong khi kế hoạch (`ExitPlanMode`) đang chờ duyệt: hủy kế hoạch để CLI hết bị chặn
+/// ở `can_use_tool` và nhận được tin mới. Từ chối kèm `interrupt` (CLI ghi `[Request interrupted by user for tool
+/// use]` vào transcript rồi kết thúc lượt), mở lại lượt để theo dõi `result` của lượt bị ngắt, và chờ lượt đó xong
+/// ([`PLAN_CANCEL_WAIT`]) để tin mới bắt đầu thành một lượt riêng. Hết hạn chờ thì tin mới vẫn được xếp hàng vào
+/// tiến trình (không dừng gì cả).
+///
+/// `true` khi đã hủy một kế hoạch đang chờ. `false` khi không có kế hoạch chờ, hoặc không ghi được vào tiến trình
+/// (thẻ duyệt được trả lại stream, người gọi tiếp tục như cũ).
+pub(crate) async fn cancel_plan_for_new_message(state: &AppState, cid: &str) -> bool {
+    let (stdin, pending) = {
+        let Ok(mut map) = state.claude_channels.lock() else {
+            return false;
+        };
+        let Some(channel) = map.get_mut(cid) else {
+            return false;
+        };
+        match channel.permission.take() {
+            Some(p) if p.tool_name == PLAN_TOOL => (channel.stdin.clone(), p),
+            Some(other) => {
+                channel.permission = Some(other);
+                return false;
+            }
+            None => return false,
+        }
+    };
+    let line = deny_interrupt_line(&pending.request_id, PLAN_REPLACED_MESSAGE);
+    if let Err(e) = write_line(&stdin, &line).await {
+        eprintln!("[CLAUDE_CHANNEL] conv='{cid}' không hủy được kế hoạch đang chờ: {e}");
+        restore_pending_permission(state, cid, pending);
+        return false;
+    }
+    set_stream_permission(state, cid, None);
+    eprintln!(
+        "[CLAUDE_CHANNEL] conv='{cid}' tin mới đến khi kế hoạch đang chờ: hủy kế hoạch rồi gửi tin"
+    );
+    super::claude_session::reopen_after_plan(cid);
+    super::claude_session::wait_idle(cid, PLAN_CANCEL_WAIT).await;
+    true
 }
 
 /// Đóng stdin của tiến trình để CLI thấy EOF và tự thoát khi hết việc.
@@ -1064,6 +1119,52 @@ mod tests {
         assert_eq!(v["response"]["request_id"], "plan-cancel");
         assert_eq!(v["response"]["response"]["behavior"], "deny");
         assert_eq!(v["response"]["response"]["message"], PLAN_CANCEL_MESSAGE);
+    }
+
+    #[tokio::test]
+    async fn new_message_cancels_pending_plan_with_interrupt() {
+        let cid = "cid-plan-new-msg";
+        let (state, child, stdin) = plan_channel(cid, "plan-new").await;
+        assert!(cancel_plan_for_new_message(&state, cid).await);
+        // Thẻ duyệt biến mất khỏi stream và kênh không còn yêu cầu chờ
+        assert!(!has_permission_pending(&state, cid));
+        let on_stream = state
+            .active_streams
+            .lock()
+            .unwrap()
+            .get(cid)
+            .and_then(|s| s.permission_request.clone());
+        assert!(on_stream.is_none());
+        let v = read_written(&state, cid, child, stdin).await;
+        assert_eq!(v["response"]["request_id"], "plan-new");
+        assert_eq!(v["response"]["response"]["behavior"], "deny");
+        assert_eq!(v["response"]["response"]["interrupt"], true);
+        assert_eq!(v["response"]["response"]["message"], PLAN_REPLACED_MESSAGE);
+    }
+
+    #[tokio::test]
+    async fn new_message_leaves_non_plan_permission_alone() {
+        let cid = "cid-plan-new-bash";
+        let (state, child, stdin) = plan_channel(cid, "plan-x").await;
+        assert!(set_permission_pending(
+            &state,
+            cid,
+            "bash-9",
+            "Bash",
+            &json!({})
+        ));
+        assert!(!cancel_plan_for_new_message(&state, cid).await);
+        assert!(has_permission_pending(&state, cid));
+        answer_permission(&state, cid, "bash-9", true, "")
+            .await
+            .expect("quyền thường vẫn trả lời được");
+        let _ = read_written(&state, cid, child, stdin).await;
+    }
+
+    #[tokio::test]
+    async fn new_message_without_pending_plan_is_noop() {
+        let state = test_state("cid-none", false);
+        assert!(!cancel_plan_for_new_message(&state, "cid-none").await);
     }
 
     #[tokio::test]

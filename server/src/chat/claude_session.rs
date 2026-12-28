@@ -1247,6 +1247,14 @@ pub(crate) fn interrupt(cid: &str) -> bool {
     interrupted
 }
 
+/// Chờ tiến trình của cuộc hội thoại hết lượt đang giữ, tối đa `max`. Chỉ chờ, không dừng gì khi hết hạn.
+pub(crate) async fn wait_idle(cid: &str, max: Duration) {
+    let deadline = Instant::now() + max;
+    while session_busy(cid) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Yêu cầu `can_use_tool` cho tool `ExitPlanMode` (trình kế hoạch để người dùng duyệt)
 fn is_plan_request(map: &Value) -> bool {
     map.pointer("/request/subtype").and_then(Value::as_str) == Some("can_use_tool")

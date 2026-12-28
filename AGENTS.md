@@ -369,6 +369,9 @@ lsof -i :8787
 | 8.26 | Quay riêng cửa sổ app (GNOME extension, macOS helper), bố cục màn Màn hình | đụng quay cửa sổ, màn Màn hình | `docs/handoff/8.26-quay-rieng-mot-cua-so.md` |
 | 8.27 | macOS: click qua AXPress, `desk_launch/open`, `axOnly`, đăng ký MCP theo nền tảng | đụng điều khiển chuột/phím macOS | `docs/handoff/8.27-mac-click-ax-launch-open.md` |
 | 8.30 | OTA: manifest ký Ed25519, tải, `apply.sh`, rollback, phát hành | đụng cập nhật OTA, publish-web | `docs/handoff/8.30-cap-nhat-ota.md` |
+| 8.33 | Explore workbench, API tệp và chia đôi với chat | đụng Explore, soạn/tạo/xóa file, tỉ lệ chat khi mở Explore | `docs/handoff/8.33-explore-workbench.md` |
+| 8.34 | Văn phòng 2.5D của sơ đồ PM: cấp bậc theo công việc, hoạt cảnh nhận việc/giao việc/QC | đụng chế độ Văn phòng của PmPlanMapScreen | docs/handoff/8.34-van-phong-so-do-pm.md |
+| 8.35 | Đánh thức máy từ xa: WoL, khôi phục stream sau resume, nhập PIN | đụng wake, resume, màn khóa | docs/handoff/8.35-danh-thuc-may-tu-xa.md |
 
 **Khác**
 

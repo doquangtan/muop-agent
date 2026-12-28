@@ -8,11 +8,14 @@ import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/glass_scaffold.dart';
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
+import 'package:muop_agent/features/chat/domain/chat_entities.dart';
 import 'package:muop_agent/features/delegation/data/delegation_repository.dart';
 import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
 import 'package:muop_agent/features/delegation/presentation/coordinator_switch_sheet.dart';
 import 'package:muop_agent/features/delegation/presentation/pm_event_log_sheet.dart';
 import 'package:muop_agent/features/delegation/presentation/pm_plan_layout.dart';
+import 'package:muop_agent/features/office_map/domain/office_scene.dart';
+import 'package:muop_agent/features/office_map/presentation/office_map_view.dart';
 import 'package:muop_agent/features/subagents/data/subagent_repository.dart';
 import 'package:muop_agent/features/subagents/domain/subagent_detail_models.dart';
 import 'package:muop_agent/features/subagents/domain/subagent_model_parser.dart';
@@ -28,6 +31,8 @@ class PmPlanMapScreen extends StatefulWidget {
     this.repository = const DelegationRepository(),
     this.planStream,
     this.childStream,
+    this.chatStream,
+    this.initialCoordinatorStream,
     this.eventStream,
     this.connectEvents,
     this.currentModel = '',
@@ -41,6 +46,12 @@ class PmPlanMapScreen extends StatefulWidget {
 
   /// Sự kiện `delegation:stream` (tiến trình live của lượt con); mặc định là socket
   final Stream<dynamic>? childStream;
+
+  /// Sự kiện `conversation:stream` (tiến trình live của điều phối viên); mặc định là socket
+  final Stream<dynamic>? chatStream;
+
+  /// Trạng thái stream hiện tại của điều phối viên (nếu lượt đang chạy lúc mở màn).
+  final ChatTurnStreamState? initialCoordinatorStream;
 
   /// Sự kiện `pm:event` (vòng lặp sự kiện PM); mặc định là socket
   final Stream<dynamic>? eventStream;
@@ -61,11 +72,26 @@ class PmPlanMapScreen extends StatefulWidget {
 const double _pmMinScale = 0.05;
 const double _pmMaxScale = 2.0;
 
+enum _PmMapView {
+  graph('Đồ thị', Icons.hub_outlined),
+  office('Văn phòng', Icons.apartment_outlined);
+
+  const _PmMapView(this.label, this.icon);
+
+  final String label;
+  final IconData icon;
+}
+
+const _mapViewToggleKey = Key('pm-plan-map-view-toggle');
+
 class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
   late PmPlan _plan = widget.initialPlan;
   late String _currentModel = widget.currentModel;
   List<String> _availableModels = const [];
   List<PmEvent> _events = const [];
+  _PmMapView _mapView = _PmMapView.graph;
+  int _activeRefreshes = 0;
+  String? _refreshError;
   bool _busy = false;
   bool _autoApproveNext = false;
   String _busyLabel = '';
@@ -78,14 +104,20 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
   bool _userInteracted = false;
   StreamSubscription<dynamic>? _planSub;
   StreamSubscription<dynamic>? _childSub;
+  StreamSubscription<dynamic>? _chatSub;
   StreamSubscription<PmEvent>? _eventSub;
   StreamSubscription<void>? _reconnectSub;
 
   /// Tiến trình live của các task đang chạy (taskId → đuôi văn bản). Tách khỏi `setState` để sự kiện
-  /// stream chỉ dựng lại sheet đang mở, không dựng lại cả sơ đồ.
+  /// stream chỉ dựng lại cảnh Văn phòng khi đang mở, không dựng lại Đồ thị.
   final ValueNotifier<Map<String, PmChildStream>> _live = ValueNotifier(
     const {},
   );
+
+  /// Tiến trình live của điều phối viên (`conversation:stream`) để trưởng phòng
+  /// làm việc trên máy tính và hiện hành động trên đầu trong cảnh Văn phòng.
+  late final ValueNotifier<ChatTurnStreamState?> _coordinatorLive =
+      ValueNotifier(_initialCoordinatorIfRunning());
 
   String get _parentConversationId => _plan.parentConversationId.isNotEmpty
       ? _plan.parentConversationId
@@ -97,9 +129,31 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
     _autoApproveNext = widget.initialPlan.autoApproved;
     _subscribe();
     _subscribeChild();
+    _subscribeCoordinator();
     _subscribeEvents();
     unawaited(_refresh());
     unawaited(_loadModels());
+  }
+
+  ChatTurnStreamState? _initialCoordinatorIfRunning() {
+    final initial = widget.initialCoordinatorStream;
+    if (initial == null ||
+        !initial.isRunning ||
+        initial.activeStepType == 'interrupted') {
+      return null;
+    }
+    return _matchesCoordinatorConversation(initial.conversationId)
+        ? initial
+        : null;
+  }
+
+  bool _matchesCoordinatorConversation(String cid) {
+    final trimmed = cid.trim();
+    if (trimmed.isEmpty) return true;
+    final root = _plan.rootConversationId.trim();
+    final parent = _plan.parentConversationId.trim();
+    if (root.isEmpty && parent.isEmpty) return true;
+    return trimmed == root || trimmed == parent;
   }
 
   @override
@@ -161,6 +215,40 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
     });
   }
 
+  void _subscribeCoordinator() {
+    final source =
+        widget.chatStream ?? AppDependencies.socket.on('conversation:stream');
+    _chatSub = source.listen((data) {
+      if (!mounted) return;
+      if (data is ChatTurnStreamState) {
+        if (!_matchesCoordinatorConversation(data.conversationId)) return;
+        _coordinatorLive.value =
+            data.isRunning && data.activeStepType != 'interrupted'
+            ? data
+            : null;
+        return;
+      }
+      final map = _asSocketMap(data);
+      if (map == null) return;
+      final rootId = '${map['rootId'] ?? ''}'.trim();
+      final inner = map['stream'];
+      if (map.containsKey('stream') && inner == null) {
+        if (!_matchesCoordinatorConversation(rootId)) return;
+        _coordinatorLive.value = null;
+        return;
+      }
+      final parsed = inner is Map
+          ? ChatTurnStreamState.fromJson(Map<String, dynamic>.from(inner))
+          : ChatTurnStreamState.fromJson(map);
+      final matchId = rootId.isNotEmpty ? rootId : parsed.conversationId;
+      if (!_matchesCoordinatorConversation(matchId)) return;
+      _coordinatorLive.value =
+          parsed.isRunning && parsed.activeStepType != 'interrupted'
+          ? parsed
+          : null;
+    });
+  }
+
   void _subscribeEvents() {
     _eventSub = widget.repository
         .watchPmEvents(
@@ -183,6 +271,10 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
   }
 
   Future<void> _refresh() async {
+    setState(() {
+      _activeRefreshes++;
+      _refreshError = null;
+    });
     final fresh = await widget.repository.fetchLatestPlan(
       widget.serverAddress,
       planId: _plan.planId,
@@ -195,14 +287,22 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
       widget.serverAddress,
       parentConversationId: _parentConversationId,
     );
-    if (!mounted || !eventsRes.ok) return;
+    if (!mounted) return;
     setState(() {
-      _events = mergePmEvents(
-        _events,
-        eventsRes.events.where(
-          (e) => e.planId.isEmpty || e.planId == _plan.planId,
-        ),
-      );
+      _activeRefreshes--;
+      _refreshError = fresh == null
+          ? 'Không tải được kế hoạch PM.'
+          : eventsRes.ok
+          ? null
+          : eventsRes.error ?? 'Không tải được nhật ký sự kiện PM.';
+      if (eventsRes.ok) {
+        _events = mergePmEvents(
+          _events,
+          eventsRes.events.where(
+            (e) => e.planId.isEmpty || e.planId == _plan.planId,
+          ),
+        );
+      }
     });
   }
 
@@ -322,9 +422,11 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
   void dispose() {
     _planSub?.cancel();
     _childSub?.cancel();
+    _chatSub?.cancel();
     _eventSub?.cancel();
     _reconnectSub?.cancel();
     _live.dispose();
+    _coordinatorLive.dispose();
     _hovered.dispose();
     _viewCtrl.dispose();
     super.dispose();
@@ -530,16 +632,57 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final scheme = context.scheme;
-    final textTheme = Theme.of(context).textTheme;
-    final reduceMotion = reduceMotionOf(context);
-    final animDuration = reduceMotion
-        ? Duration.zero
-        : const Duration(milliseconds: 220);
-    final decision = _activeDecision();
+  void _showMapView(_PmMapView view) {
+    if (view == _mapView) return;
+    setState(() => _mapView = view);
+  }
 
+  void _openOfficeTask(String taskId) {
+    for (final task in _plan.tasks) {
+      if (task.id == taskId) {
+        _openTaskDetail(task);
+        return;
+      }
+    }
+  }
+
+  Widget _buildMapView(BuildContext context, Duration duration) {
+    final child = switch (_mapView) {
+      _PmMapView.graph => _buildGraph(context),
+      _PmMapView.office => AnimatedBuilder(
+        key: const ValueKey(_PmMapView.office),
+        animation: Listenable.merge([_live, _coordinatorLive]),
+        builder: (context, _) => OfficeMapView(
+          scene: deriveOfficeScene(
+            _plan,
+            _events,
+            live: _live.value,
+            coordinatorStream: _coordinatorLive.value,
+            coordinatorLocked: _plan.isChatLocking,
+            coordinatorModel: _currentModel,
+          ),
+          planStatusLabel: _plan.statusLabel,
+          loading: _activeRefreshes > 0,
+          error: _error.isNotEmpty ? _error : _refreshError,
+          onTaskTap: _openOfficeTask,
+          onShowGraph: () => _showMapView(_PmMapView.graph),
+          onShowEvents: _openEventLog,
+        ),
+      ),
+    };
+    if (duration == Duration.zero) return child;
+
+    return AnimatedSwitcher(
+      duration: duration,
+      // Chỉ cảnh đang chọn nhận thao tác bấm và kéo.
+      layoutBuilder: (currentChild, _) =>
+          currentChild ?? const SizedBox.shrink(),
+      child: child,
+    );
+  }
+
+  Widget _buildGraph(BuildContext context) {
+    final scheme = context.scheme;
     final layout = PmPlanLayout(_plan, _events);
     final verifyColor = switch (_plan.status) {
       'completed' => context.status.success,
@@ -563,8 +706,132 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
       _ => 'Chờ các task',
     };
 
+    return LayoutBuilder(
+      key: const ValueKey(_PmMapView.graph),
+      builder: (context, constraints) {
+        _viewportSize = constraints.biggest;
+        final content = layout.size;
+        final contentChanged = content != _contentSize;
+        _contentSize = content;
+        if (_fitPending || (contentChanged && !_userInteracted)) {
+          _fitPending = false;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _fitToViewport();
+          });
+        }
+        return InteractiveViewer(
+          key: const Key('pm-plan-map-viewer'),
+          transformationController: _viewCtrl,
+          onInteractionStart: (_) => _userInteracted = true,
+          constrained: false,
+          boundaryMargin: const EdgeInsets.all(double.infinity),
+          minScale: _pmMinScale,
+          maxScale: _pmMaxScale,
+          child: SizedBox(
+            width: layout.size.width,
+            height: layout.size.height,
+            child: Stack(
+              children: [
+                Positioned.fill(
+                  child: RepaintBoundary(
+                    child: ValueListenableBuilder(
+                      valueListenable: _hovered,
+                      builder: (context, target, _) => CustomPaint(
+                        painter: PmPlanEdgePainter(
+                          edges: layout.edges,
+                          color: scheme.onSurfaceVariant,
+                          replacementColor: scheme.tertiary,
+                          background: scheme.surface,
+                          highlight: scheme.primary,
+                          highlighted: target == null
+                              ? const {}
+                              : layout.pathTo(target.taskId, goal: target.goal),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                // Root node: Mục tiêu chính
+                _mapCard(
+                  goal: true,
+                  rect: layout.goal,
+                  child: _StaticMapCard(
+                    badge: 'MỤC TIÊU CHÍNH',
+                    badgeColor: scheme.primary,
+                    title: _plan.goal,
+                    subtitle:
+                        '${_plan.tasks.length} task · ${layout.waveCount} wave',
+                    icon: Icons.flag_rounded,
+                    statusLabel: _plan.statusLabel,
+                  ),
+                ),
+                // Task nodes theo wave
+                for (final task in _plan.tasks)
+                  _mapCard(
+                    taskId: task.id,
+                    rect: layout.nodes[task.id]!,
+                    child: _TaskNodeCard(
+                      task: task,
+                      planStatus: _plan.status,
+                      onTap: () => _openTaskDetail(task),
+                    ),
+                  ),
+                // Verify node cuối
+                _mapCard(
+                  rect: layout.verify,
+                  child: _StaticMapCard(
+                    badge: 'KIỂM CHỨNG PM',
+                    badgeColor: verifyColor,
+                    title: _plan.verificationSteps.isEmpty
+                        ? 'Review diff & kiểm tra kết quả'
+                        : _plan.verificationSteps.first,
+                    subtitle: _plan.verificationSteps.length > 1
+                        ? '+${_plan.verificationSteps.length - 1} bước kiểm chứng khác'
+                        : 'Tự động gọi lại PM khi xong',
+                    icon: Icons.verified_rounded,
+                    statusLabel: verifyStatusLabel,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = context.scheme;
+    final textTheme = Theme.of(context).textTheme;
+    final reduceMotion = reduceMotionOf(context);
+    final availableHeight =
+        MediaQuery.sizeOf(context).height -
+        MediaQuery.viewInsetsOf(context).bottom;
+    final compactToggle = availableHeight < 600;
+    final animDuration = reduceMotion
+        ? Duration.zero
+        : const Duration(milliseconds: 220);
+    final decision = _activeDecision();
+
     return GlassScreenScaffold(
       titleSpacing: 0,
+      bottom: compactToggle
+          ? null
+          : PreferredSize(
+              preferredSize: const Size.fromHeight(40),
+              child: SegmentedButton<_PmMapView>(
+                key: _mapViewToggleKey,
+                showSelectedIcon: false,
+                segments: [
+                  for (final view in _PmMapView.values)
+                    ButtonSegment(value: view, label: Text(view.label)),
+                ],
+                selected: {_mapView},
+                onSelectionChanged: (selection) =>
+                    _showMapView(selection.single),
+              ),
+            ),
       titleWidget: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
@@ -584,6 +851,28 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
         ],
       ),
       actions: [
+        if (compactToggle)
+          PopupMenuButton<_PmMapView>(
+            key: _mapViewToggleKey,
+            tooltip: 'Chế độ xem · ${_mapView.label}',
+            popUpAnimationStyle: reduceMotion
+                ? AnimationStyle.noAnimation
+                : null,
+            onSelected: _showMapView,
+            itemBuilder: (_) => [
+              for (final view in _PmMapView.values)
+                CheckedPopupMenuItem(
+                  value: view,
+                  checked: _mapView == view,
+                  child: Text(view.label),
+                ),
+            ],
+            child: SizedBox(
+              width: 36,
+              height: 42,
+              child: Icon(_mapView.icon, size: 20),
+            ),
+          ),
         if (_plan.isActive)
           IconButton(
             key: const Key('pm-plan-map-switch-coordinator'),
@@ -602,12 +891,13 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
           onPressed: _refresh,
           icon: const Icon(Icons.refresh_rounded, size: 20),
         ),
-        IconButton(
-          key: const Key('pm-plan-map-fit'),
-          tooltip: 'Vừa màn hình',
-          onPressed: _fitToViewport,
-          icon: const Icon(Icons.fit_screen_rounded, size: 20),
-        ),
+        if (_mapView == _PmMapView.graph)
+          IconButton(
+            key: const Key('pm-plan-map-fit'),
+            tooltip: 'Vừa màn hình',
+            onPressed: _fitToViewport,
+            icon: const Icon(Icons.fit_screen_rounded, size: 20),
+          ),
       ],
       body: Column(
         children: [
@@ -659,102 +949,7 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
                       ),
               ),
             ),
-          Expanded(
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                _viewportSize = constraints.biggest;
-                final content = layout.size;
-                final contentChanged = content != _contentSize;
-                _contentSize = content;
-                if (_fitPending || (contentChanged && !_userInteracted)) {
-                  _fitPending = false;
-                  WidgetsBinding.instance.addPostFrameCallback((_) {
-                    if (mounted) _fitToViewport();
-                  });
-                }
-                return InteractiveViewer(
-                  key: const Key('pm-plan-map-viewer'),
-                  transformationController: _viewCtrl,
-                  onInteractionStart: (_) => _userInteracted = true,
-                  constrained: false,
-                  boundaryMargin: const EdgeInsets.all(double.infinity),
-                  minScale: _pmMinScale,
-                  maxScale: _pmMaxScale,
-                  child: SizedBox(
-                    width: layout.size.width,
-                    height: layout.size.height,
-                    child: Stack(
-                      children: [
-                        Positioned.fill(
-                          child: RepaintBoundary(
-                            child: ValueListenableBuilder(
-                              valueListenable: _hovered,
-                              builder: (context, target, _) => CustomPaint(
-                                painter: PmPlanEdgePainter(
-                                  edges: layout.edges,
-                                  color: scheme.onSurfaceVariant,
-                                  replacementColor: scheme.tertiary,
-                                  background: scheme.surface,
-                                  highlight: scheme.primary,
-                                  highlighted: target == null
-                                      ? const {}
-                                      : layout.pathTo(
-                                          target.taskId,
-                                          goal: target.goal,
-                                        ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                        // Root node: Mục tiêu chính
-                        _mapCard(
-                          goal: true,
-                          rect: layout.goal,
-                          child: _StaticMapCard(
-                            badge: 'MỤC TIÊU CHÍNH',
-                            badgeColor: scheme.primary,
-                            title: _plan.goal,
-                            subtitle:
-                                '${_plan.tasks.length} task · ${layout.waveCount} wave',
-                            icon: Icons.flag_rounded,
-                            statusLabel: _plan.statusLabel,
-                          ),
-                        ),
-                        // Task nodes theo wave
-                        for (final task in _plan.tasks)
-                          _mapCard(
-                            taskId: task.id,
-                            rect: layout.nodes[task.id]!,
-                            child: _TaskNodeCard(
-                              task: task,
-                              planStatus: _plan.status,
-                              onTap: () => _openTaskDetail(task),
-                            ),
-                          ),
-                        // Verify node cuối
-                        _mapCard(
-                          rect: layout.verify,
-                          child: _StaticMapCard(
-                            badge: 'KIỂM CHỨNG PM',
-                            badgeColor: verifyColor,
-                            title: _plan.verificationSteps.isEmpty
-                                ? 'Review diff & kiểm tra kết quả'
-                                : _plan.verificationSteps.first,
-                            subtitle: _plan.verificationSteps.length > 1
-                                ? '+${_plan.verificationSteps.length - 1} bước kiểm chứng khác'
-                                : 'Tự động gọi lại PM khi xong',
-                            icon: Icons.verified_rounded,
-                            statusLabel: verifyStatusLabel,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                );
-              },
-            ),
-          ),
+          Expanded(child: _buildMapView(context, animDuration)),
           // Thanh hành động phía dưới (chỉ khi chờ duyệt hoặc đang bận)
           if (_plan.isPendingApproval || _busy)
             Container(

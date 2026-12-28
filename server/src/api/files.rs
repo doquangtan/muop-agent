@@ -1,7 +1,8 @@
+use crate::files::ops::{self, FileOpError};
 use crate::models::*;
 use axum::{
     body::Body,
-    extract::Query,
+    extract::{rejection::JsonRejection, Query},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -9,11 +10,131 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde_json::json;
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::SystemTime;
+
+const MAX_PREVIEW_BYTES: usize = 5 * 1024 * 1024;
+
+async fn run_file_operation<T: Send + 'static>(
+    operation: impl FnOnce() -> Result<T, FileOpError> + Send + 'static,
+) -> Result<T, FileOpError> {
+    // Giữ kiểm tra mtime và cập nhật đường dẫn trong cùng một lượt thao tác API.
+    static FILE_OPERATIONS: Mutex<()> = Mutex::new(());
+    tokio::task::spawn_blocking(move || {
+        let _guard = FILE_OPERATIONS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        operation()
+    })
+    .await
+    .map_err(|_| FileOpError::new("io_error", "Không thể hoàn tất thao tác tệp"))?
+}
+
+pub async fn handle_file_write(
+    request: Result<Json<ServerFileWriteRequest>, JsonRejection>,
+) -> Json<ServerFileWriteResponse> {
+    let Json(request) = match request {
+        Ok(request) => request,
+        Err(error) if error.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return Json(file_write_response(
+                String::new(),
+                0,
+                Err(FileOpError::new(
+                    "too_large",
+                    "Yêu cầu ghi vượt quá giới hạn dung lượng",
+                )),
+            ));
+        }
+        Err(_) => {
+            return Json(file_write_response(
+                String::new(),
+                0,
+                Err(FileOpError::new(
+                    "invalid_request",
+                    "Yêu cầu JSON ghi tệp không hợp lệ",
+                )),
+            ));
+        }
+    };
+    let path = request.path.clone();
+    let size = request.content.len() as u64;
+    let result = run_file_operation(move || {
+        ops::write_file(
+            &request.path,
+            &request.content,
+            request.expected_mtime_ms,
+            request.create,
+            request.create_only,
+        )
+    })
+    .await;
+    Json(file_write_response(path, size, result))
+}
+
+fn file_write_response(
+    path: String,
+    size: u64,
+    result: Result<i64, FileOpError>,
+) -> ServerFileWriteResponse {
+    match result {
+        Ok(mtime_ms) => ServerFileWriteResponse {
+            status: Ok(()).into(),
+            path,
+            size,
+            mtime_ms,
+            conflict: false,
+        },
+        Err(error) => ServerFileWriteResponse {
+            size: 0,
+            mtime_ms: error.mtime_ms,
+            conflict: error.code == "conflict",
+            status: Err(error).into(),
+            path,
+        },
+    }
+}
+
+pub async fn handle_file_create(
+    Json(request): Json<ServerFileCreateRequest>,
+) -> Json<ServerFileCreateResponse> {
+    let path = request.path.clone();
+    let result = run_file_operation(move || ops::create_path(&request.path, &request.kind)).await;
+    Json(ServerFileCreateResponse {
+        status: result.into(),
+        path,
+    })
+}
+
+pub async fn handle_file_rename(
+    Json(request): Json<ServerFileRenameRequest>,
+) -> Json<ServerFileRenameResponse> {
+    let from = request.from.clone();
+    let to = request.to.clone();
+    let result = run_file_operation(move || ops::rename_path(&request.from, &request.to)).await;
+    Json(ServerFileRenameResponse {
+        status: result.into(),
+        from,
+        to,
+    })
+}
+
+pub async fn handle_file_delete(
+    Json(request): Json<ServerFileDeleteRequest>,
+) -> Json<ServerFileDeleteResponse> {
+    let path = request.path.clone();
+    let result =
+        run_file_operation(move || ops::delete_path(&request.path, request.permanent)).await;
+    Json(ServerFileDeleteResponse {
+        path,
+        trashed: result.as_ref().is_ok_and(|&trashed| trashed),
+        status: result.map(|_| ()).into(),
+    })
+}
 
 pub async fn handle_files_list(Query(params): Query<HashMap<String, String>>) -> impl IntoResponse {
     // Mặc định mở ở thư mục home của người chạy server (không phải thư mục project)
@@ -115,32 +236,51 @@ pub fn format_unix_mode(mode: u32, is_dir: bool) -> String {
     s
 }
 
-pub async fn handle_file_read(Query(params): Query<HashMap<String, String>>) -> impl IntoResponse {
-    let raw_path = match params
-        .get("path")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
-        Some(p) => p,
-        None => {
-            return (
+pub async fn handle_file_read(
+    Query(mut params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let path = match params.remove("path") {
+        Some(raw) if !raw.is_empty() => match ops::normalize_path(&raw) {
+            Ok(path) => path,
+            Err(error) => return file_read_error(StatusCode::BAD_REQUEST, raw, error.message),
+        },
+        _ => {
+            return file_read_error(
                 StatusCode::BAD_REQUEST,
-                Json(ServerFileReadResponse {
-                    ok: false,
-                    path: String::new(),
-                    name: String::new(),
-                    size: 0,
-                    is_binary: false,
-                    is_image: false,
-                    content: String::new(),
-                    git_diff: String::new(),
-                    error: "Thiếu đường dẫn tệp (path)".to_string(),
-                }),
-            );
+                String::new(),
+                "Thiếu đường dẫn tệp (path)".to_string(),
+            )
         }
     };
+    tokio::task::spawn_blocking(move || read_file(&path))
+        .await
+        .unwrap_or_else(|_| {
+            file_read_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                String::new(),
+                "Không thể hoàn tất thao tác đọc tệp".to_string(),
+            )
+        })
+}
 
-    let file_path = Path::new(raw_path);
+fn file_read_error(
+    status: StatusCode,
+    path: String,
+    error: String,
+) -> (StatusCode, Json<ServerFileReadResponse>) {
+    (
+        status,
+        Json(ServerFileReadResponse {
+            path,
+            error,
+            ..Default::default()
+        }),
+    )
+}
+
+fn read_file(file_path: &Path) -> (StatusCode, Json<ServerFileReadResponse>) {
+    let path_text = file_path.to_string_lossy();
+    let raw_path = path_text.as_ref();
     let name = file_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -173,32 +313,17 @@ pub async fn handle_file_read(Query(params): Query<HashMap<String, String>>) -> 
                     ok: true,
                     path: raw_path.to_string(),
                     name,
-                    size: 0,
-                    is_binary: false,
-                    is_image: false,
-                    content: String::new(),
                     git_diff: deleted_diff,
-                    error: String::new(),
+                    ..Default::default()
                 }),
             );
         }
-        return (
+        return file_read_error(
             StatusCode::NOT_FOUND,
-            Json(ServerFileReadResponse {
-                ok: false,
-                path: raw_path.to_string(),
-                name: String::new(),
-                size: 0,
-                is_binary: false,
-                is_image: false,
-                content: String::new(),
-                git_diff: String::new(),
-                error: "Tệp không tồn tại trên server".to_string(),
-            }),
+            raw_path.to_string(),
+            "Tệp không tồn tại trên server".to_string(),
         );
     }
-
-    let size = fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
 
     let ext = file_path
         .extension()
@@ -224,23 +349,27 @@ pub async fn handle_file_read(Query(params): Query<HashMap<String, String>>) -> 
         }
     }
 
-    match fs::read(file_path) {
-        Ok(bytes) => {
-            let max_preview = 5 * 1024 * 1024; // Hỗ trợ xem các file lớn đến 5MB
-            let slice = if bytes.len() > max_preview {
-                &bytes[..max_preview]
-            } else {
-                &bytes[..]
-            };
+    let preview = (|| -> std::io::Result<_> {
+        let file = File::open(file_path)?;
+        let metadata = file.metadata()?;
+        let mut bytes = Vec::new();
+        file.take((MAX_PREVIEW_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        Ok((metadata, bytes))
+    })();
+    match preview {
+        Ok((metadata, mut bytes)) => {
+            let truncated = bytes.len() > MAX_PREVIEW_BYTES;
+            bytes.truncate(MAX_PREVIEW_BYTES);
             let is_binary = if is_image && ext != "svg" {
                 true
             } else {
-                slice.iter().take(512).any(|&b| b == 0)
+                bytes.iter().take(512).any(|&b| b == 0)
             };
             let content = if is_binary {
                 String::new()
             } else {
-                String::from_utf8_lossy(slice).to_string()
+                String::from_utf8_lossy(&bytes).to_string()
             };
             // Nếu file mới chưa được git theo dõi (untracked), tạo diff mới để tab Diff hiển thị đầy đủ
             if git_diff.trim().is_empty() && !is_binary && !content.is_empty() {
@@ -277,7 +406,9 @@ pub async fn handle_file_read(Query(params): Query<HashMap<String, String>>) -> 
                     ok: true,
                     path: raw_path.to_string(),
                     name,
-                    size,
+                    size: metadata.len(),
+                    mtime_ms: ops::mtime_ms(&metadata),
+                    truncated,
                     is_binary,
                     is_image,
                     content,
@@ -292,12 +423,10 @@ pub async fn handle_file_read(Query(params): Query<HashMap<String, String>>) -> 
                 ok: false,
                 path: raw_path.to_string(),
                 name,
-                size,
-                is_binary: false,
                 is_image,
-                content: String::new(),
                 git_diff,
                 error: format!("Không thể đọc tệp: {}", e),
+                ..Default::default()
             }),
         ),
     }
@@ -387,5 +516,101 @@ pub async fn handle_file_download(Query(params): Query<HashMap<String, String>>)
             Json(json!({ "ok": false, "error": format!("Không thể mở tệp: {}", e) })),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::to_bytes, extract::DefaultBodyLimit, http::Request, routing::post, Router};
+    use tower::Service;
+
+    #[tokio::test]
+    async fn write_create_only_returns_exists_without_overwriting() {
+        let mut app: Router = Router::new().route("/api/files/write", post(handle_file_write));
+        let path = std::env::temp_dir().join(format!("muop-write-{}.txt", uuid::Uuid::new_v4()));
+        let mut responses = Vec::new();
+        for content in ["giữ nguyên", "ghi đè"] {
+            let body = json!({
+                "path": path,
+                "content": content,
+                "createOnly": true,
+                "expectedMtimeMs": -1
+            });
+            let request = Request::post("/api/files/write")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = app.call(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+            responses.push(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap());
+        }
+        let contents = fs::read_to_string(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(responses[0]["ok"], true);
+        assert_eq!(responses[1]["ok"], false);
+        assert_eq!(responses[1]["errorCode"], "exists");
+        assert_eq!(responses[1]["conflict"], false);
+        assert_eq!(responses[1]["error"], "Đường dẫn đích đã tồn tại");
+        assert_eq!(contents, "giữ nguyên");
+    }
+
+    #[tokio::test]
+    async fn write_accepts_large_json_and_reports_business_errors() {
+        let mut app: Router = Router::new().route(
+            "/api/files/write",
+            post(handle_file_write).layer(DefaultBodyLimit::max(ops::MAX_WRITE_BODY_BYTES)),
+        );
+        let path = std::env::temp_dir().join(format!("muop-write-{}.txt", uuid::Uuid::new_v4()));
+        let mut responses = Vec::new();
+        for size in [2 * 1024 * 1024 + 1, ops::MAX_WRITE_BYTES + 1] {
+            let request = Request::post("/api/files/write")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"path": path, "content": "x".repeat(size), "create": true}).to_string(),
+                ))
+                .unwrap();
+            let response = app.call(request).await.unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 1024).await.unwrap();
+            responses.push((
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            ));
+        }
+        let metadata = fs::metadata(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+
+        let [(written_status, written), (rejected_status, rejected)] = responses.as_slice() else {
+            panic!("Thiếu kết quả thao tác ghi");
+        };
+        assert_eq!(*written_status, StatusCode::OK);
+        assert_eq!(written["ok"], true);
+        assert_eq!(written["size"], 2 * 1024 * 1024 + 1);
+        assert_eq!(written["mtimeMs"], ops::mtime_ms(&metadata));
+        assert_eq!(metadata.len(), 2 * 1024 * 1024 + 1);
+        assert_eq!(*rejected_status, StatusCode::OK);
+        assert_eq!(rejected["ok"], false);
+        assert_eq!(rejected["errorCode"], "too_large");
+    }
+
+    #[test]
+    fn read_returns_complete_two_mib_and_flags_bounded_preview() {
+        let path = std::env::temp_dir().join(format!("muop-read-{}.txt", uuid::Uuid::new_v4()));
+        let results = [2 * 1024 * 1024, MAX_PREVIEW_BYTES + 1].map(|size| {
+            fs::write(&path, vec![b'x'; size]).unwrap();
+            let modified = ops::mtime_ms(&fs::metadata(&path).unwrap());
+            (size, modified, read_file(&path))
+        });
+        fs::remove_file(&path).unwrap();
+
+        for (size, modified, (status, Json(response))) in results {
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(response.size, size as u64);
+            assert_eq!(response.mtime_ms, modified);
+            assert_eq!(response.content.len(), size.min(MAX_PREVIEW_BYTES));
+            assert_eq!(response.truncated, size > MAX_PREVIEW_BYTES);
+        }
     }
 }

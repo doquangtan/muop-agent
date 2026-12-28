@@ -65,6 +65,7 @@ import 'package:muop_agent/features/ssh/presentation/ssh_hosts_screen.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:muop_agent/core/state/server_address_provider.dart';
 import 'package:muop_agent/core/state/setup_check_provider.dart';
+import 'package:muop_agent/core/state/split_layout_provider.dart';
 import 'package:muop_agent/core/state/split_tools_provider.dart';
 
 /// Màn gắn với server đang kết nối: đổi địa chỉ (provider toàn cục) thì dựng lại và tải lại dữ liệu
@@ -3780,10 +3781,29 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
                 )
               : null);
 
+    final activeTool = panelSplit && top != null ? _activePanelTool : null;
+    final splitLayout = ref.watch(splitLayoutProvider);
+    final isExplore = activeTool == SplitToolKind.explore;
+    final splitKeyId = activeTool != null
+        ? 'split-${activeTool.id}'
+        : (viewerOpen ? 'split-viewer' : 'split-chat');
+
     return ResizableSplitView(
+      key: ValueKey(splitKeyId),
       showLeft: leftPane != null,
-      minLeftWidth: panelSplit ? 300 : 280,
-      minRightWidth: panelSplit ? 360 : 420,
+      initialLeftFraction: activeTool != null
+          ? splitLayout.fractionForKind(activeTool)
+          : 0.5,
+      defaultLeftFraction: activeTool != null
+          ? SplitLayoutConfig.defaultFractionForKind(activeTool)
+          : 0.5,
+      minLeftWidth: activeTool != null ? (isExplore ? 480 : 300) : 280,
+      minRightWidth: activeTool != null ? (isExplore ? 300 : 360) : 420,
+      onFractionChanged: activeTool == null
+          ? null
+          : (fraction) => ref
+                .read(splitLayoutProvider.notifier)
+                .setToolFraction(activeTool, fraction),
       left: leftPane ?? const SizedBox.shrink(),
       right: chat,
     );

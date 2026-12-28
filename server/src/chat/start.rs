@@ -636,6 +636,9 @@ async fn launch_turn(
     // đáp án (AskUserQuestion) thì ghi đáp án vào luồng đó; nếu luồng đã dừng thì rơi xuống gửi như
     // một lượt user send chat mới (--resume).
     if provider == Provider::ClaudeCli && !clean_conv_id.is_empty() {
+        // Đang chờ duyệt kế hoạch mà người dùng nhắn tin mới: hủy kế hoạch trước (stream đã `done` nên
+        // `try_answer` bên dưới sẽ xóa kênh và tin mới bị ghi vào CLI đang chặn ở `can_use_tool`)
+        cancel_plan_for_new_message(&state, &clean_conv_id).await;
         if try_answer(&state, &clean_conv_id, &user_text).await {
             return ChatSendResponse {
                 ok: true,

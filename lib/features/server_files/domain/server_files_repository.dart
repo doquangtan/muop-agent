@@ -13,6 +13,34 @@ abstract class ServerFilesRepository {
     required String path,
   });
 
+  /// Khi [createOnly] bật, đích đã tồn tại sẽ trả mã lỗi `exists`.
+  Future<ServerFileOpResult> writeServerFile({
+    required String address,
+    required String path,
+    required String content,
+    int? expectedMtimeMs,
+    bool create = false,
+    bool createOnly = false,
+  });
+
+  Future<ServerFileOpResult> createServerPath({
+    required String address,
+    required String path,
+    required bool isDirectory,
+  });
+
+  Future<ServerFileOpResult> renameServerPath({
+    required String address,
+    required String from,
+    required String to,
+  });
+
+  Future<ServerFileOpResult> deleteServerPath({
+    required String address,
+    required String path,
+    bool permanent = false,
+  });
+
   Future<ServerFileLinesResponse> fetchServerFileLines({
     required String address,
     required String path,

@@ -120,6 +120,37 @@ class _FakeServerFilesRepo implements ServerFilesRepository {
     gitDiff: '',
     error: 'stub',
   );
+
+  @override
+  Future<ServerFileOpResult> writeServerFile({
+    required String address,
+    required String path,
+    required String content,
+    int? expectedMtimeMs,
+    bool create = false,
+    bool createOnly = false,
+  }) async => ServerFileOpResult(ok: true, path: path);
+
+  @override
+  Future<ServerFileOpResult> createServerPath({
+    required String address,
+    required String path,
+    required bool isDirectory,
+  }) async => ServerFileOpResult(ok: true, path: path);
+
+  @override
+  Future<ServerFileOpResult> renameServerPath({
+    required String address,
+    required String from,
+    required String to,
+  }) async => ServerFileOpResult(ok: true, path: to);
+
+  @override
+  Future<ServerFileOpResult> deleteServerPath({
+    required String address,
+    required String path,
+    bool permanent = false,
+  }) async => ServerFileOpResult(ok: true, path: path);
 }
 
 ChatCanvasView _buildCanvas({

@@ -1,8 +1,9 @@
+import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
+import 'package:muop_agent/core/widgets/app_markdown_view.dart';
 import 'package:muop_agent/core/widgets/complete_markdown_doc_view.dart';
-import 'package:muop_agent/core/widgets/markdown_table_view.dart';
 import 'package:muop_agent/features/chat/presentation/chat_canvas_view.dart';
 import 'package:muop_agent/features/projects/domain/project_entities.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
@@ -68,6 +69,7 @@ Future<void> _pumpChat(
   required String answer,
   required Brightness brightness,
   Size size = const Size(390, 844),
+  void Function(String path, dynamic change)? onInspectFileChange,
 }) async {
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1.0;
@@ -103,7 +105,8 @@ Future<void> _pumpChat(
           onStopTurn: () {},
           onOpenFileBrowser: () {},
           onOpenChangesTab: () {},
-          onInspectFileChange: (_, _) {},
+          onInspectFileChange: (path, change) =>
+              onInspectFileChange?.call(path, change),
           onDownloadFile: (_) {},
           onOpenDownloadedFile: (_) {},
         ),
@@ -114,122 +117,130 @@ Future<void> _pumpChat(
 }
 
 void main() {
-  group('parseMarkdownTableAt', () {
-    test('phân tích bảng GFM chuẩn kèm căn lề cột', () {
-      final lines = _sampleResponseWithTable.trim().split('\n');
-      final table = parseMarkdownTableAt(lines, 2);
+  group('AppMarkdownView (flutter_markdown_plus)', () {
+    testWidgets(
+      'render GFM: heading, alert, checkbox, code block và link callback',
+      (tester) async {
+        String? tappedUrl;
+        String? tappedLabel;
+        const md = '''
+# Tổng quan
 
-      expect(table, isNotNull);
-      expect(table!.headers, [
-        'Giới hạn',
-        'Cấu hình hiện tại',
-        'Token bucket tương đương',
-        'Tải thực tế cho 100 user',
-        'Kết luận',
-      ]);
-      expect(table.alignments, [
-        TextAlign.left,
-        TextAlign.center,
-        TextAlign.right,
-        TextAlign.left,
-        TextAlign.left,
-      ]);
-      expect(table.rows.length, 4);
-      expect(table.rows[0][0], 'API / thiết bị');
-      expect(table.rows[0][4], '**Dư ~8x**, đủ');
-      expect(lines[table.nextIndex], '');
-    });
+> [!WARNING]
+> Nhớ kiểm tra lại **token** trước khi phát hành.
 
-    test('từ chối các dòng có dấu | khi dòng 2 không phải separator', () {
-      const lines = [
-        '| Không phải bảng | Cột B |',
-        '| Dữ liệu thường | Không có dấu gạch |',
-      ];
-      expect(parseMarkdownTableAt(lines, 0), isNull);
-    });
+- [x] Hoàn tất API
+- [ ] Cập nhật tài liệu
 
-    test('hỗ trợ bảng không có pipe ngoài, escape \\| và inline code chứa |', () {
-      const lines = [
-        'Tên | Biểu thức | Ghi chú',
-        '--- | :---: | ---:',
-        r'Pipe escape | a \| b | `x | y`',
-        'Thiếu cột | 42',
-        'Thừa cột | 1 | 2 | dư',
-      ];
-      final table = parseMarkdownTableAt(lines, 0);
+Xem [main.dart](file:///tmp/main.dart) và chạy:
 
-      expect(table, isNotNull);
-      expect(table!.headers, ['Tên', 'Biểu thức', 'Ghi chú']);
-      expect(table.alignments, [
-        TextAlign.left,
-        TextAlign.center,
-        TextAlign.right,
-      ]);
-      expect(table.rows, [
-        ['Pipe escape', 'a | b', '`x | y`'],
-        ['Thiếu cột', '42', ''],
-        ['Thừa cột', '1', '2'],
-      ]);
-      expect(table.nextIndex, lines.length);
-    });
+```bash
+flutter test
+```
+''';
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildAppTheme(
+              seedColor: kDefaultThemeSeed,
+              brightness: Brightness.dark,
+            ),
+            home: Scaffold(
+              body: SingleChildScrollView(
+                child: AppMarkdownView(
+                  data: md,
+                  canRunCode: (lang, _) => lang == 'bash',
+                  onRunCode: (_) {},
+                  onLinkTap: (url, label) {
+                    tappedUrl = url;
+                    tappedLabel = label;
+                  },
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(MarkdownBody), findsOneWidget);
+        expect(find.text('Tổng quan'), findsOneWidget);
+        expect(find.text('Warning'), findsOneWidget);
+        expect(find.byIcon(Icons.check_box_rounded), findsOneWidget);
+        expect(
+          find.byIcon(Icons.check_box_outline_blank_rounded),
+          findsOneWidget,
+        );
+        expect(find.text('bash'), findsOneWidget);
+        expect(find.text('Run'), findsOneWidget);
+        expect(find.text('Copy'), findsOneWidget);
+        expect(find.text('flutter test'), findsOneWidget);
+        expect(tappedUrl, isNull);
+        expect(tappedLabel, isNull);
+        expect(tester.takeException(), isNull);
+      },
+    );
   });
 
   group('ChatCanvasView markdown table rendering', () {
-    testWidgets('bong bóng AI vẽ bảng Table thay vì chuỗi |---|---| trên mobile tối', (
-      tester,
-    ) async {
-      await _pumpChat(
-        tester,
-        answer: _sampleResponseWithTable,
-        brightness: Brightness.dark,
-        size: const Size(390, 844),
-      );
+    testWidgets(
+      'bong bóng AI vẽ bảng Table bằng flutter_markdown_plus trên mobile tối',
+      (tester) async {
+        await _pumpChat(
+          tester,
+          answer: _sampleResponseWithTable,
+          brightness: Brightness.dark,
+          size: const Size(390, 844),
+        );
 
-      // Mặc định thẻ AI thu gọn 5 dòng cuối; bấm mở rộng để xem toàn bộ bảng.
-      final expandButton = find.textContaining('Xem toàn bộ');
-      if (expandButton.evaluate().isNotEmpty) {
-        await tester.tap(expandButton);
-        await tester.pump(const Duration(milliseconds: 300));
-      }
+        final expandButton = find.textContaining('Xem toàn bộ');
+        if (expandButton.evaluate().isNotEmpty) {
+          await tester.tap(expandButton);
+          await tester.pump(const Duration(milliseconds: 300));
+        }
 
-      expect(find.byKey(const Key('markdown-table-view')), findsOneWidget);
-      expect(find.byType(Table), findsOneWidget);
-      expect(find.textContaining('|:---|:---:|'), findsNothing);
-      expect(find.text('Giới hạn'), findsOneWidget);
-      expect(find.text('API / thiết bị'), findsOneWidget);
-      expect(find.text('Đề xuất bucket cho API: giữ rate 4 token/s.'), findsOneWidget);
-      expect(tester.takeException(), isNull);
-    });
+        expect(find.byType(MarkdownBody), findsWidgets);
+        expect(find.byKey(const Key('markdown-table-view')), findsOneWidget);
+        expect(find.byType(Table), findsOneWidget);
+        expect(find.textContaining('|:---|:---:|'), findsNothing);
+        expect(find.text('Giới hạn'), findsOneWidget);
+        expect(find.text('API / thiết bị'), findsOneWidget);
+        expect(
+          find.text('Đề xuất bucket cho API: giữ rate 4 token/s.'),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
 
-    testWidgets('ô bảng có inline code dài, link file, in đậm và in nghiêng không lỗi intrinsic', (
-      tester,
-    ) async {
-      const richTable = '''
+    testWidgets(
+      'ô bảng có inline code dài, link file, in đậm và in nghiêng không lỗi intrinsic',
+      (tester) async {
+        const richTable = '''
 | Mục | Chi tiết |
 |---|---|
 | Code dài | `this_is_a_very_long_inline_code_identifier_that_exceeds_forty_eight_chars()` |
-| Tài liệu | [markdown_table_view.dart](file:///tmp/markdown_table_view.dart) và **quan trọng** *ghi chú* |
+| Tài liệu | [app_markdown_view.dart](file:///tmp/app_markdown_view.dart) và **quan trọng** *ghi chú* |
 ''';
-      await _pumpChat(
-        tester,
-        answer: richTable,
-        brightness: Brightness.light,
-        size: const Size(800, 700),
-      );
+        await _pumpChat(
+          tester,
+          answer: richTable,
+          brightness: Brightness.light,
+          size: const Size(800, 700),
+        );
 
-      expect(find.byKey(const Key('markdown-table-view')), findsOneWidget);
-      expect(find.byType(Table), findsOneWidget);
-      expect(find.text('markdown_table_view.dart'), findsOneWidget);
-      expect(
-        find.textContaining('this_is_a_very_long_inline_code_identifier'),
-        findsOneWidget,
-      );
-      expect(tester.takeException(), isNull);
-    });
+        expect(find.byKey(const Key('markdown-table-view')), findsOneWidget);
+        expect(find.byType(Table), findsOneWidget);
+        expect(find.textContaining('app_markdown_view.dart'), findsOneWidget);
+        expect(
+          find.textContaining('this_is_a_very_long_inline_code_identifier'),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
   });
 
   group('CompleteMarkdownDocView table reuse', () {
-    testWidgets('vẽ header có định dạng inline và badge HTTP method', (tester) async {
+    testWidgets('vẽ bảng GFM bằng flutter_markdown_plus', (tester) async {
       const doc = '''
 | **Method** | `Endpoint` |
 |---|---|
@@ -251,6 +262,7 @@ void main() {
       );
       await tester.pump();
 
+      expect(find.byType(MarkdownBody), findsOneWidget);
       expect(find.byKey(const Key('markdown-table-view')), findsOneWidget);
       expect(find.byType(Table), findsOneWidget);
       expect(find.text('Method'), findsOneWidget);

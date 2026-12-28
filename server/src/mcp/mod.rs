@@ -370,8 +370,20 @@ impl ToolBackend for RestBackend {
             name if desktop::is_desktop_tool(name) => return self.call_desktop(name, args),
             other => return Err(format!("Không có tool {other}")),
         }
-        .map_err(|e| format!("Không gọi được muop-agent trên máy này: {e}"))?;
-        Self::read_json(resp)
+        .map_err(|e| {
+            let msg = format!("Không gọi được muop-agent trên máy này: {e}");
+            if is_screen_input_tool(tool) {
+                redact_input_error(tool, args, msg)
+            } else {
+                msg
+            }
+        })?;
+        let val = Self::read_json(resp)?;
+        if is_screen_input_tool(tool) {
+            Ok(redact_input_response(tool, args, val))
+        } else {
+            Ok(val)
+        }
     }
 }
 
@@ -551,6 +563,7 @@ pub fn build_type_payload(args: &Value) -> Result<Value, String> {
         .and_then(Value::as_str)
         .ok_or_else(|| "Thiếu tham số 'text'".to_string())?;
     let submit = args.get("submit").and_then(Value::as_bool).unwrap_or(false);
+    let secret = args.get("secret").and_then(Value::as_bool).unwrap_or(false);
     let mut events = Vec::new();
     if !text.is_empty() {
         events
@@ -566,6 +579,7 @@ pub fn build_type_payload(args: &Value) -> Result<Value, String> {
     Ok(json!({
         "autoEnableControl": arg_auto_control(args),
         "unit": "normalized",
+        "secret": secret,
         "events": events,
     }))
 }
@@ -617,14 +631,141 @@ pub fn build_raw_input_payload(args: &Value) -> Result<Value, String> {
         .and_then(Value::as_array)
         .filter(|a| !a.is_empty())
         .ok_or_else(|| "Thiếu hoặc rỗng mảng 'events'".to_string())?;
-    Ok(with_reason(
-        json!({
-            "autoEnableControl": arg_auto_control(args),
-            "unit": arg_unit(args)?,
-            "events": events,
-        }),
-        args,
-    ))
+    let secret = args.get("secret").and_then(Value::as_bool).unwrap_or(false);
+    let mut payload = json!({
+        "autoEnableControl": arg_auto_control(args),
+        "unit": arg_unit(args)?,
+        "events": events,
+    });
+    if secret {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("secret".to_string(), json!(true));
+        }
+        Ok(payload)
+    } else {
+        Ok(with_reason(payload, args))
+    }
+}
+
+fn is_screen_input_tool(name: &str) -> bool {
+    matches!(name, "screen_type" | "screen_key" | "screen_input")
+}
+
+fn collect_sensitive_values(args: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(text) = args.get("text").and_then(Value::as_str) {
+        if !text.is_empty() {
+            out.push(text.to_string());
+        }
+    }
+    if let Some(events) = args.get("events").and_then(Value::as_array) {
+        for ev in events {
+            let kind = ev.get("type").and_then(Value::as_str).unwrap_or("");
+            if matches!(kind, "text" | "key_down") {
+                if let Some(text) = ev.get("text").and_then(Value::as_str) {
+                    if !text.is_empty() {
+                        out.push(text.to_string());
+                    }
+                }
+            }
+            if matches!(kind, "key_down" | "key_up") {
+                if let Some(key) = ev.get("key").and_then(Value::as_str) {
+                    if !key.is_empty() {
+                        out.push(key.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn redact_input_error(tool: &str, args: &Value, mut msg: String) -> String {
+    if !is_screen_input_tool(tool) {
+        return msg;
+    }
+    for val in collect_sensitive_values(args) {
+        if val.len() >= 3 {
+            msg = msg.replace(&val, "***");
+        }
+    }
+    msg
+}
+
+fn redact_input_value(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            let kind = map
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if matches!(kind.as_str(), "text" | "key_down") {
+                if let Some(text) = map.get_mut("text") {
+                    if !text.is_null() {
+                        *text = json!("***");
+                    }
+                }
+            }
+            if matches!(kind.as_str(), "key_down" | "key_up") {
+                if let Some(key) = map.get_mut("key") {
+                    if !key.is_null() {
+                        *key = json!("***");
+                    }
+                }
+            }
+            for (k, v) in map.iter_mut() {
+                if k == "text" && v.is_string() {
+                    *v = json!("***");
+                } else {
+                    redact_input_value(v);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_input_value(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Che nội dung `text`/`key` trong phản hồi MCP của `screen_type`/`screen_key`/`screen_input`.
+/// Khi `secret=true`, chỉ giữ lại trường trạng thái an toàn (bỏ `body`/`events`/`reason`/`text`/`key`).
+pub fn redact_input_response(tool: &str, args: &Value, mut resp: Value) -> Value {
+    if !is_screen_input_tool(tool) {
+        return resp;
+    }
+    let secret = args.get("secret").and_then(Value::as_bool).unwrap_or(false);
+    if secret {
+        let mut safe = serde_json::Map::new();
+        if let Some(obj) = resp.as_object() {
+            for field in ["ok", "pointer", "applied", "status"] {
+                if let Some(v) = obj.get(field) {
+                    safe.insert(field.to_string(), v.clone());
+                }
+            }
+            if let Some(err) = obj.get("error").and_then(Value::as_str) {
+                safe.insert(
+                    "error".to_string(),
+                    json!(redact_input_error(tool, args, err.to_string())),
+                );
+            }
+        }
+        safe.insert("secret".to_string(), json!(true));
+        return Value::Object(safe);
+    }
+    redact_input_value(&mut resp);
+    if let Some(obj) = resp.as_object_mut() {
+        if let Some(err) = obj.get("error").and_then(Value::as_str).map(str::to_string) {
+            obj.insert(
+                "error".to_string(),
+                json!(redact_input_error(tool, args, err)),
+            );
+        }
+    }
+    resp
 }
 
 /// Hướng dẫn gửi cho model khi khởi tạo MCP: ưu tiên thao tác KHÔNG chiếm chuột của người dùng.
@@ -905,6 +1046,7 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "text": { "type": "string", "description": "Nội dung cần gõ." },
                     "submit": { "type": "boolean", "description": "Nếu true, bấm Enter sau khi gõ xong (mặc định false)." },
+                    "secret": { "type": "boolean", "description": "Nếu true, đánh dấu nội dung nhạy cảm (mã PIN/mật khẩu): không ghi nội dung vào log/ledger/phản hồi (mặc định false)." },
                     "autoEnableControl": { "type": "boolean" }
                 },
                 "required": ["text"]
@@ -1305,8 +1447,22 @@ pub fn handle_message(msg: &Value, backend: &dyn ToolBackend) -> Option<Value> {
                 rpc_result(&id, tool_result(format!("Không có tool {name}"), true))
             } else {
                 match backend.call(name, &args) {
-                    Ok(v) => rpc_result(&id, format_tool_response(v)),
-                    Err(e) => rpc_result(&id, tool_result(e, true)),
+                    Ok(v) => {
+                        let v = if is_screen_input_tool(name) {
+                            redact_input_response(name, &args, v)
+                        } else {
+                            v
+                        };
+                        rpc_result(&id, format_tool_response(v))
+                    }
+                    Err(e) => {
+                        let e = if is_screen_input_tool(name) {
+                            redact_input_error(name, &args, e)
+                        } else {
+                            e
+                        };
+                        rpc_result(&id, tool_result(e, true))
+                    }
                 }
             }
         }
@@ -3059,5 +3215,69 @@ mod tests {
         assert_eq!(cevs[2]["type"], "key_up");
         assert_eq!(cevs[2]["key"], "KeyC");
         assert_eq!(cevs[3]["key"], "ctrl");
+    }
+
+    #[test]
+    fn screen_type_schema_and_payload_include_secret_flag() {
+        let schema = tool_by_name("screen_type");
+        assert_eq!(
+            schema["inputSchema"]["properties"]["secret"]["type"],
+            "boolean"
+        );
+        let normal = build_type_payload(&json!({ "text": "hello" })).unwrap();
+        assert_eq!(normal["secret"], false);
+        let secret = build_type_payload(&json!({ "text": "424242", "secret": true })).unwrap();
+        assert_eq!(secret["secret"], true);
+    }
+
+    #[test]
+    fn redacts_secret_and_text_in_mcp_input_responses_and_errors() {
+        let args = json!({ "text": "pin-778899", "secret": true });
+        let echoed = json!({
+            "ok": false,
+            "applied": 0,
+            "body": { "events": [{ "type": "text", "text": "pin-778899" }], "reason": "PIN" },
+            "error": "Không gửi được pin-778899"
+        });
+        let redacted = redact_input_response("screen_type", &args, echoed);
+        let serialized = redacted.to_string();
+        assert!(!serialized.contains("pin-778899"), "{serialized}");
+        assert!(redacted.get("body").is_none(), "{serialized}");
+        assert_eq!(redacted["secret"], true);
+        assert_eq!(redacted["error"], "Không gửi được ***");
+
+        // Ngay cả khi secret=false vẫn che text/key của sự kiện phản hồi lại
+        let raw_args = json!({
+            "events": [
+                { "type": "key_down", "key": "Digit9", "text": "987654" },
+                { "type": "key_up", "key": "Digit9" }
+            ]
+        });
+        let raw_echo = json!({
+            "ok": true,
+            "body": {
+                "events": [
+                    { "type": "key_down", "key": "Digit9", "text": "987654" },
+                    { "type": "key_up", "key": "Digit9" }
+                ]
+            }
+        });
+        let raw_redacted = redact_input_response("screen_input", &raw_args, raw_echo);
+        let raw_str = raw_redacted.to_string();
+        assert!(!raw_str.contains("987654"), "{raw_str}");
+        assert!(!raw_str.contains("Digit9"), "{raw_str}");
+        assert_eq!(raw_redacted["body"]["events"][0]["text"], "***");
+        assert_eq!(raw_redacted["body"]["events"][0]["key"], "***");
+        assert_eq!(raw_redacted["body"]["events"][1]["key"], "***");
+
+        // screen_input với secret=true không chuyển reason xuống REST
+        let secret_raw = build_raw_input_payload(&json!({
+            "secret": true,
+            "reason": "Gõ PIN 1234",
+            "events": [{ "type": "text", "text": "1234" }]
+        }))
+        .unwrap();
+        assert_eq!(secret_raw["secret"], true);
+        assert!(secret_raw.get("reason").is_none(), "{secret_raw}");
     }
 }

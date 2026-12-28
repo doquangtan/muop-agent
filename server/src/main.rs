@@ -38,6 +38,7 @@ mod tool_brief;
 mod trash;
 mod update;
 mod verify_job;
+mod wake;
 mod web;
 mod zalobot;
 

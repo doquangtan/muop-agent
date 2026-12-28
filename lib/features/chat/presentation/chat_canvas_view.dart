@@ -28,8 +28,7 @@ import 'package:muop_agent/features/chat/presentation/agy_account_picker.dart';
 import 'package:muop_agent/features/chat/presentation/chat_image_thumbs.dart';
 import 'package:muop_agent/core/widgets/chat_chip.dart';
 import 'package:muop_agent/core/widgets/liquid_glass.dart';
-import 'package:muop_agent/core/widgets/markdown_table_view.dart';
-import 'package:muop_agent/core/widgets/mermaid/mermaid_diagram_view.dart';
+import 'package:muop_agent/core/widgets/app_markdown_view.dart';
 import 'package:muop_agent/core/widgets/spinning_icon.dart';
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
@@ -84,7 +83,6 @@ part 'canvas/composer.dart';
 part 'canvas/dialogs.dart';
 part 'canvas/dock.dart';
 part 'canvas/files_changed_card.dart';
-part 'canvas/markdown_segment.dart';
 part 'canvas/model_bar.dart';
 part 'canvas/pm_plans.dart';
 part 'canvas/running_modals.dart';
@@ -501,9 +499,6 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
 
   /// Lưu trạng thái mở rộng (show full) của prompt người dùng theo turnIndex
   final Set<int> _expandedPromptTurns = {};
-
-  /// Cache danh sách các đoạn văn/code đã tách để không phải regex lại khi cuộn
-  final Map<String, List<_ParsedResponseSegment>> _segmentCache = {};
 
   /// Cache đo layout thu gọn 5 dòng của prompt người dùng để không phải chạy TextPainter lại khi cuộn
   final Map<int, _CollapsedPromptLayout> _promptLayoutCache = {};

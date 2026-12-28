@@ -1245,11 +1245,136 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
         op(
             "Files & FS Ops",
             "filesRead",
-            "Đọc toàn bộ tệp văn bản kèm gitDiff",
-            "Phù hợp tệp nhỏ và Markdown.",
+            "Đọc tệp văn bản kèm gitDiff",
+            "Trả nội dung đầy đủ đến 5 MiB. truncated báo nội dung xem trước đã bị cắt. mtimeMs là thời điểm sửa tính theo mili giây Unix, bằng 0 nếu không đọc được.",
             vec![q_param("path", "string", true, "Đường dẫn tệp")],
             None,
-            json_ok_schema(json!({ "type": "object" })),
+            json_ok_schema(json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "path": { "type": "string" },
+                    "name": { "type": "string" },
+                    "size": { "type": "integer", "format": "int64" },
+                    "mtimeMs": { "type": "integer", "format": "int64" },
+                    "truncated": { "type": "boolean" },
+                    "isBinary": { "type": "boolean" },
+                    "isImage": { "type": "boolean" },
+                    "content": { "type": "string" },
+                    "gitDiff": { "type": "string" },
+                    "error": { "type": "string" }
+                }
+            })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/files/write",
+        "post",
+        op(
+            "Files & FS Ops",
+            "filesWrite",
+            "Ghi nội dung UTF-8 vào tệp",
+            "Ghi nguyên tử và giữ quyền của tệp cũ. Đường dẫn tuyệt đối. Nội dung trên 5 MiB trả too_large. Với createOnly=true, bỏ qua create và expectedMtimeMs, chỉ tạo mới. Nếu đích đã tồn tại hoặc xuất hiện trong lúc ghi, trả ok=false và errorCode=exists, giữ nguyên đích. Khi createOnly=false, tệp chưa tồn tại và create=false trả not_found, expectedMtimeMs khác mtime trên đĩa trả conflict và mtimeMs hiện tại.",
+            vec![],
+            Some(json_body(
+                json!({
+                    "type": "object",
+                    "required": ["path", "content"],
+                    "properties": {
+                        "path": { "type": "string" },
+                        "content": { "type": "string" },
+                        "expectedMtimeMs": { "type": "integer", "format": "int64" },
+                        "create": { "type": "boolean", "default": false },
+                        "createOnly": { "type": "boolean", "default": false }
+                    }
+                }),
+                json!({ "path": "/tmp/work/note.txt", "content": "Ghi chú\n", "create": true }),
+            )),
+            file_operation_response(json!({
+                "path": { "type": "string" },
+                "size": { "type": "integer", "format": "int64" },
+                "mtimeMs": { "type": "integer", "format": "int64" },
+                "conflict": { "type": "boolean" }
+            })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/files/create",
+        "post",
+        op(
+            "Files & FS Ops",
+            "filesCreate",
+            "Tạo tệp rỗng hoặc thư mục",
+            "Nhận đường dẫn tuyệt đối và tạo các thư mục cha còn thiếu. Trả exists nếu đích đã tồn tại.",
+            vec![],
+            Some(json_body(
+                json!({
+                    "type": "object",
+                    "required": ["path", "kind"],
+                    "properties": {
+                        "path": { "type": "string" },
+                        "kind": { "type": "string", "enum": ["file", "dir"] }
+                    }
+                }),
+                json!({ "path": "/tmp/work/src", "kind": "dir" }),
+            )),
+            file_operation_response(json!({ "path": { "type": "string" } })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/files/rename",
+        "post",
+        op(
+            "Files & FS Ops",
+            "filesRename",
+            "Đổi tên tệp hoặc thư mục",
+            "Nhận hai đường dẫn tuyệt đối và tạo các thư mục cha còn thiếu của đích. Trả exists nếu đích đã tồn tại hoặc not_found nếu thiếu nguồn.",
+            vec![],
+            Some(json_body(
+                json!({
+                    "type": "object",
+                    "required": ["from", "to"],
+                    "properties": {
+                        "from": { "type": "string" },
+                        "to": { "type": "string" }
+                    }
+                }),
+                json!({ "from": "/tmp/work/note.txt", "to": "/tmp/work/notes/today.txt" }),
+            )),
+            file_operation_response(json!({
+                "from": { "type": "string" },
+                "to": { "type": "string" }
+            })),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/files/delete",
+        "post",
+        op(
+            "Files & FS Ops",
+            "filesDelete",
+            "Chuyển tệp hoặc thư mục vào thùng rác",
+            "Nhận đường dẫn tuyệt đối. permanent=true xóa vĩnh viễn. Khi thùng rác không dùng được, trả trash_unavailable. Đường dẫn được bảo vệ trả protected.",
+            vec![],
+            Some(json_body(
+                json!({
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": {
+                        "path": { "type": "string" },
+                        "permanent": { "type": "boolean", "default": false }
+                    }
+                }),
+                json!({ "path": "/tmp/work/note.txt" }),
+            )),
+            file_operation_response(json!({
+                "path": { "type": "string" },
+                "trashed": { "type": "boolean" }
+            })),
         ),
     );
     add_path(
@@ -2502,6 +2627,43 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
         ),
     );
 
+    // --- 14. Wake-on-LAN ---
+    add_path(
+        &mut paths,
+        "/api/wake/info",
+        "get",
+        op(
+            "Wake-on-LAN",
+            "getWakeInfo",
+            "Thông tin card mạng (NIC) để đánh thức từ xa",
+            "Trả danh sách NIC thật có IPv4 (loại lo, docker*, veth*, br-*, virbr*, wt*) kèm MAC, IP, địa chỉ broadcast và gợi ý trạng thái WoL (enabled/disabled/unknown).",
+            vec![],
+            None,
+            json_ok_schema(schema_ref("WakeInfoResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
+        "/api/wake",
+        "post",
+        op(
+            "Wake-on-LAN",
+            "sendWakePacket",
+            "Gửi gói đánh thức Wake-on-LAN (magic packet)",
+            "Kiểm tra định dạng MAC (6 byte hex ngăn cách bởi ':' hoặc '-'), dựng magic packet 102 byte (6×0xFF + 16×MAC) và gửi UDP broadcast tới 255.255.255.255 cùng broadcast của từng subnet LAN trên cổng 9 và 7 (hoặc broadcast/port chỉ định).",
+            vec![],
+            Some(json_body(
+                schema_ref("WakeSendRequest"),
+                json!({
+                    "mac": "70:85:c2:3c:f5:1d",
+                    "broadcast": "192.168.31.255",
+                    "port": 9
+                }),
+            )),
+            json_ok_schema(schema_ref("WakeSendResponse")),
+        ),
+    );
+
     json!({
         "openapi": "3.0.3",
         "info": {
@@ -2525,7 +2687,8 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
             { "name": "SSH, SFTP & Processes", "description": "Quản lý máy SSH, SFTP và tiến trình CPU/RAM" },
             { "name": "Docker & Screen", "description": "Quản lý container Docker qua SSH và luồng chia sẻ màn hình" },
             { "name": "Auth & Setup", "description": "Đăng nhập agy/Claude, wizard khởi tạo và job verify" },
-            { "name": "Update", "description": "Cập nhật OTA cho máy chủ và giao diện (Linux, macOS)" }
+            { "name": "Update", "description": "Cập nhật OTA cho máy chủ và giao diện (Linux, macOS)" },
+            { "name": "Wake-on-LAN", "description": "Thông tin card mạng (NIC) và gửi gói đánh thức Wake-on-LAN" }
         ],
         "paths": Value::Object(paths),
         "components": {
@@ -2895,6 +3058,15 @@ fn json_ok_schema(schema: Value) -> Value {
             }
         }
     })
+}
+
+fn file_operation_response(mut properties: Value) -> Value {
+    properties["ok"] = json!({ "type": "boolean" });
+    properties["error"] = json!({ "type": "string" });
+    properties["errorCode"] = json!({ "type": "string" });
+    let mut response = json_ok_schema(json!({ "type": "object", "properties": properties }));
+    response["description"] = json!("Kết quả thao tác, ok=false nếu có lỗi nghiệp vụ");
+    response
 }
 
 fn binary_ok(mime: &str) -> Value {
@@ -3715,6 +3887,69 @@ fn build_schemas() -> Value {
                 "blockedReason": { "type": "string" },
                 "error": { "type": "string" },
                 "status": schema_ref("UpdateStatus")
+            }
+        }),
+    );
+    put(
+        "WakeNicInfo",
+        json!({
+            "type": "object",
+            "required": ["name", "mac", "ip", "broadcast", "wolHint"],
+            "properties": {
+                "name": { "type": "string" },
+                "mac": { "type": "string" },
+                "ip": { "type": "string" },
+                "broadcast": { "type": "string" },
+                "wolHint": { "type": "string", "enum": ["enabled", "disabled", "unknown"] }
+            }
+        }),
+    );
+    put(
+        "WakeInfoResponse",
+        json!({
+            "type": "object",
+            "required": ["ok", "platform", "hostname", "nics"],
+            "properties": {
+                "ok": { "type": "boolean" },
+                "platform": { "type": "string", "enum": ["linux", "macos", "other"] },
+                "hostname": { "type": "string" },
+                "nics": { "type": "array", "items": schema_ref("WakeNicInfo") },
+                "error": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "WakeSendRequest",
+        json!({
+            "type": "object",
+            "required": ["mac"],
+            "properties": {
+                "mac": { "type": "string", "description": "Địa chỉ MAC 6 byte hex, dùng ':' hoặc '-'" },
+                "broadcast": { "type": "string", "description": "Địa chỉ IPv4 broadcast đích (tùy chọn; bỏ trống sẽ gửi tới 255.255.255.255 và broadcast mọi subnet LAN)" },
+                "port": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "Cổng UDP đích (tùy chọn; mặc định gửi cả cổng 9 và 7)" }
+            }
+        }),
+    );
+    put(
+        "WakeSentTarget",
+        json!({
+            "type": "object",
+            "required": ["target", "port"],
+            "properties": {
+                "target": { "type": "string" },
+                "port": { "type": "integer" }
+            }
+        }),
+    );
+    put(
+        "WakeSendResponse",
+        json!({
+            "type": "object",
+            "required": ["ok", "sent", "error"],
+            "properties": {
+                "ok": { "type": "boolean" },
+                "sent": { "type": "array", "items": schema_ref("WakeSentTarget") },
+                "error": { "type": "string" }
             }
         }),
     );

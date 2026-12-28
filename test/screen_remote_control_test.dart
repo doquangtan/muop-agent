@@ -96,7 +96,6 @@ class _FakeScreenRepository implements ScreenRepository {
     bool? initialRemote,
     this.onEnableControl,
     this.onSelectScreen,
-    this.onReselectScreens,
     this.onStopScreen,
     this.onFetchWindows,
     this.onSelectWindow,
@@ -108,7 +107,6 @@ class _FakeScreenRepository implements ScreenRepository {
   final List<String> localIps;
   final Future<ScreenStatus> Function()? onEnableControl;
   final Future<ScreenStatus> Function(int index)? onSelectScreen;
-  final Future<ScreenStatus> Function()? onReselectScreens;
   final Future<ScreenStatus> Function()? onStopScreen;
   final Future<ScreenWindowList> Function()? onFetchWindows;
   final Future<ScreenStatus> Function(int id)? onSelectWindow;
@@ -241,17 +239,6 @@ class _FakeScreenRepository implements ScreenRepository {
     final handler = onSelectWindow;
     if (handler != null) {
       final next = await handler(id);
-      pushStatus(next);
-      return next;
-    }
-    return _current;
-  }
-
-  @override
-  Future<ScreenStatus> reselectScreens() async {
-    final handler = onReselectScreens;
-    if (handler != null) {
-      final next = await handler();
       pushStatus(next);
       return next;
     }
@@ -1561,7 +1548,6 @@ void main() {
         addTearDown(container.dispose);
         container.read(serverAddressProvider.notifier).change('localhost:8787');
 
-        var reselectCalled = 0;
         final repo = _FakeScreenRepository(
           initialStatus: const ScreenStatus(
             streaming: true,
@@ -1576,10 +1562,6 @@ void main() {
               ),
             ],
           ),
-          onReselectScreens: () {
-            reselectCalled++;
-            return Future.value(const ScreenStatus(streaming: true));
-          },
         );
         addTearDown(repo.dispose);
 
@@ -1593,7 +1575,6 @@ void main() {
         expect(find.byKey(const Key('screen-reselect-btn')), findsNothing);
         expect(find.byTooltip('Chọn nhiều màn hình'), findsNothing);
         expect(find.byTooltip('Chọn lại màn hình'), findsNothing);
-        expect(reselectCalled, 0);
       },
     );
 
@@ -1741,5 +1722,236 @@ void main() {
         expect(painterBefore.controller.hasImage, isTrue);
       },
     );
+
+    testWidgets(
+      'server trả lỗi chọn màn: thẻ lỗi hiện chữ tiếng Việt và các nút mở khóa lại',
+      (tester) async {
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        container.read(serverAddressProvider.notifier).change('localhost:8787');
+
+        const screens = [
+          ScreenDisplayInfo(
+            index: 0,
+            name: 'Màn hình #1',
+            width: 2560,
+            height: 1440,
+            active: true,
+          ),
+          ScreenDisplayInfo(
+            index: 2,
+            name: 'Màn hình #3',
+            width: 1920,
+            height: 1080,
+            active: false,
+          ),
+        ];
+        final pending = Completer<ScreenStatus>();
+        final repo = _FakeScreenRepository(
+          initialStatus: const ScreenStatus(
+            streaming: true,
+            activeScreen: 0,
+            screens: screens,
+          ),
+          onSelectScreen: (_) => pending.future,
+        );
+        addTearDown(repo.dispose);
+
+        await tester.pumpWidget(_wrapApp(container, repo));
+        await tester.pumpAndSettle();
+
+        // Chip chỉ hiện cho các màn có trong status.screens (0 và 2, không có 1)
+        expect(find.byKey(const Key('screen-select-0')), findsOneWidget);
+        expect(find.byKey(const Key('screen-select-1')), findsNothing);
+        expect(find.byKey(const Key('screen-select-2')), findsOneWidget);
+
+        await tester.tap(find.byKey(const Key('screen-select-2')));
+        await tester.pump();
+
+        expect(find.text('Đang chuyển sang màn hình #3…'), findsOneWidget);
+        expect(
+          tester
+              .widget<ChoiceChip>(find.byKey(const Key('screen-select-0')))
+              .onSelected,
+          isNull,
+        );
+        expect(
+          tester
+              .widget<ChoiceChip>(find.byKey(const Key('screen-select-2')))
+              .onSelected,
+          isNull,
+        );
+
+        pending.completeError(
+          StateError(
+            'Màn hình #3 không còn trong phiên chia sẻ hiện tại. Hãy chọn lại ở menu máy chủ.',
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Đang chuyển sang màn hình #3…'), findsNothing);
+        final errorCard = find.byKey(const Key('screen-select-error'));
+        expect(errorCard, findsOneWidget);
+        expect(
+          find.descendant(
+            of: errorCard,
+            matching: find.text(
+              'Màn hình #3 không còn trong phiên chia sẻ hiện tại. Hãy chọn lại ở menu máy chủ.',
+            ),
+          ),
+          findsOneWidget,
+        );
+        final chip0 = tester.widget<ChoiceChip>(
+          find.byKey(const Key('screen-select-0')),
+        );
+        final chip2 = tester.widget<ChoiceChip>(
+          find.byKey(const Key('screen-select-2')),
+        );
+        expect(chip0.selected, isTrue);
+        expect(chip0.onSelected, isNotNull);
+        expect(chip2.selected, isFalse);
+        expect(chip2.onSelected, isNotNull);
+      },
+    );
+
+    testWidgets(
+      'nút screen-window-back hiện Đang quay lại toàn màn hình ngay khi bấm và chỉ đổi khi server xác nhận',
+      (tester) async {
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        container.read(serverAddressProvider.notifier).change('localhost:8787');
+
+        const calc = ScreenWindowInfo(
+          id: 77,
+          title: 'Calculator',
+          app: 'org.gnome.Calculator',
+          width: 360,
+          height: 616,
+        );
+        const screens = [
+          ScreenDisplayInfo(
+            index: 0,
+            name: 'Màn hình #1',
+            width: 1920,
+            height: 1080,
+            active: true,
+          ),
+          ScreenDisplayInfo(
+            index: 1,
+            name: 'Màn hình #2',
+            width: 2560,
+            height: 1440,
+            active: false,
+          ),
+        ];
+        final backCompleter = Completer<ScreenStatus>();
+        int? selectedIndex;
+        final repo = _FakeScreenRepository(
+          initialStatus: const ScreenStatus(
+            streaming: true,
+            source: 'window',
+            activeWindow: calc,
+            activeScreen: 0,
+            screens: screens,
+            width: 360,
+            height: 616,
+          ),
+          onSelectScreen: (index) {
+            selectedIndex = index;
+            return backCompleter.future;
+          },
+        );
+        addTearDown(repo.dispose);
+
+        await tester.pumpWidget(_wrapApp(container, repo));
+        await tester.pumpAndSettle();
+
+        final backBtn = find.byKey(const Key('screen-window-back'));
+        expect(backBtn, findsOneWidget);
+        expect(find.text('Cửa sổ: Calculator'), findsOneWidget);
+
+        // Quy tắc 00.1 & 00.2: phản hồi bận ngay, khóa nút, chưa đổi nguồn trước khi server xác nhận
+        await tester.tap(backBtn);
+        await tester.pump();
+
+        expect(selectedIndex, 0);
+        expect(find.text('Đang quay lại toàn màn hình…'), findsOneWidget);
+        expect(tester.widget<IconButton>(backBtn).onPressed, isNull);
+        expect(find.text('Cửa sổ: Calculator'), findsOneWidget);
+        expect(find.byKey(const Key('screen-select-0')), findsNothing);
+
+        // Server xác nhận quay lại toàn màn hình -> đổi trạng thái tại chỗ
+        backCompleter.complete(
+          const ScreenStatus(
+            streaming: true,
+            source: 'monitor',
+            activeScreen: 0,
+            screens: screens,
+            width: 1920,
+            height: 1080,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Đang quay lại toàn màn hình…'), findsNothing);
+        expect(find.byKey(const Key('screen-window-back')), findsNothing);
+        expect(find.text('Màn hình (2)'), findsOneWidget);
+        expect(find.byKey(const Key('screen-select-0')), findsOneWidget);
+        expect(find.byKey(const Key('screen-select-1')), findsOneWidget);
+      },
+    );
+
+    testWidgets('bấm chip màn đang chọn không gọi repo', (tester) async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      container.read(serverAddressProvider.notifier).change('localhost:8787');
+
+      var selectCalls = 0;
+      const screens = [
+        ScreenDisplayInfo(
+          index: 0,
+          name: 'Màn hình #1',
+          width: 2560,
+          height: 1440,
+          active: true,
+        ),
+        ScreenDisplayInfo(
+          index: 1,
+          name: 'Màn hình #2',
+          width: 1920,
+          height: 1080,
+          active: false,
+        ),
+      ];
+      final repo = _FakeScreenRepository(
+        initialStatus: const ScreenStatus(
+          streaming: true,
+          activeScreen: 0,
+          screens: screens,
+        ),
+        onSelectScreen: (index) async {
+          selectCalls++;
+          return ScreenStatus(
+            streaming: true,
+            activeScreen: index,
+            screens: screens,
+          );
+        },
+      );
+      addTearDown(repo.dispose);
+
+      await tester.pumpWidget(_wrapApp(container, repo));
+      await tester.pumpAndSettle();
+
+      final chip0 = find.byKey(const Key('screen-select-0'));
+      expect(tester.widget<ChoiceChip>(chip0).selected, isTrue);
+
+      await tester.tap(chip0);
+      await tester.pumpAndSettle();
+
+      expect(selectCalls, 0);
+      expect(find.text('Đang chuyển sang màn hình #1…'), findsNothing);
+      expect(find.byKey(const Key('screen-select-error')), findsNothing);
+    });
   });
 }
