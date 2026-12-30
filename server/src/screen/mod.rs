@@ -292,6 +292,160 @@ pub(crate) fn should_trigger_resume_on_sleep_signal(going_to_sleep: bool) -> boo
     !going_to_sleep
 }
 
+/// Khóa trong bảng `app_settings` (SQLite) lưu cấu hình bật/tắt quay màn hình sau lần cấp quyền đầu tiên.
+/// - Chưa có khóa (`None`): chưa từng cấp quyền (hoặc bản cũ trước khi có khóa)
+/// - `"1"`: người dùng đã duyệt và đang muốn bật stream (tự bật lại sau restart / mở khóa / resume)
+/// - `"0"`: người dùng đã chủ động tắt stream (luôn giữ tắt sau restart / mở khóa / resume)
+const SCREEN_STREAM_ENABLED_KEY: &str = "screen_stream_enabled";
+
+/// Thời gian chờ ngắn sau khi mở khóa màn hình để compositor/Portal ổn định trước khi khôi phục stream âm thầm
+const UNLOCK_RESUME_DELAY: Duration = Duration::from_secs(1);
+
+pub(crate) fn parse_stream_enabled_pref(raw: Option<&str>) -> Option<bool> {
+    match raw.map(str::trim) {
+        Some("1" | "true") => Some(true),
+        Some("0" | "false") => Some(false),
+        _ => None,
+    }
+}
+
+/// Quyết định có tự bật stream theo cấu hình DB hay không:
+/// - Đã có cấu hình rõ ràng trong DB (`Some(v)`): luôn tuân theo `v` (bật hoặc tắt).
+/// - Chưa có trong DB (`None`): chỉ tự bật trên máy Linux đã cấp quyền trước đợt nâng cấp (`has_token`),
+///   máy mới chưa cấp quyền lần đầu sẽ không tự bật.
+pub(crate) fn decide_autostart_enabled(saved_pref: Option<bool>, has_token: bool) -> bool {
+    match saved_pref {
+        Some(enabled) => enabled,
+        None => has_token,
+    }
+}
+
+fn load_stream_enabled_pref() -> Option<bool> {
+    if cfg!(test) {
+        return None;
+    }
+    parse_stream_enabled_pref(
+        crate::infra::store::get_app_setting(SCREEN_STREAM_ENABLED_KEY).as_deref(),
+    )
+}
+
+fn save_stream_enabled_pref(enabled: bool) {
+    if cfg!(test) {
+        return;
+    }
+    let val = if enabled { "1" } else { "0" };
+    if !crate::infra::store::set_app_setting(SCREEN_STREAM_ENABLED_KEY, val) {
+        tracing::warn!("📺 Không lưu được cấu hình {SCREEN_STREAM_ENABLED_KEY}={val} vào SQLite");
+    }
+}
+
+fn has_any_restore_token() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    load_remote_restore_token().is_some() || load_restore_token().is_some()
+}
+
+/// Khoảng chờ giữa các lần tự tắt-bật lại stream khi luồng đang chạy bị ngắt bất ngờ.
+const RECONNECT_BACKOFFS: [Duration; 3] = [
+    Duration::from_millis(500),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+];
+
+/// Chu kỳ kiểm tra sức khỏe định kỳ của luồng quay đang chạy (PipeWire nodes / tiến trình / display).
+const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Thời gian chờ ổn định sau tín hiệu `MonitorsChanged` / `PowerSaveMode -> 0` trước khi kiểm tra PipeWire node.
+#[cfg(target_os = "linux")]
+const DISPLAY_CHANGE_SETTLE_DELAY: Duration = Duration::from_millis(1500);
+
+/// Đọc tập `id` các node PipeWire còn sống (không ở trạng thái `"error"`) từ đầu ra JSON của `pw-dump Node`.
+pub(crate) fn parse_live_pipewire_node_ids(raw: &str) -> Option<HashSet<u32>> {
+    #[derive(serde::Deserialize)]
+    struct PwInfo {
+        #[serde(default)]
+        state: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct PwObject {
+        id: u32,
+        #[serde(rename = "type", default)]
+        kind: String,
+        #[serde(default)]
+        info: Option<PwInfo>,
+    }
+    let items: Vec<PwObject> = serde_json::from_str(raw).ok()?;
+    let mut live = HashSet::new();
+    for item in items {
+        if item.kind != "PipeWire:Interface:Node" {
+            continue;
+        }
+        let is_error = item
+            .info
+            .as_ref()
+            .is_some_and(|i| i.state.eq_ignore_ascii_case("error"));
+        if !is_error {
+            live.insert(item.id);
+        }
+    }
+    Some(live)
+}
+
+/// Trả danh sách `node_id` trong phiên Portal đã biến mất hoặc rơi vào trạng thái lỗi trên PipeWire.
+pub(crate) fn missing_pipewire_nodes(expected: &[u32], live: &HashSet<u32>) -> Vec<u32> {
+    expected
+        .iter()
+        .copied()
+        .filter(|id| !live.contains(id))
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+async fn query_live_pipewire_nodes() -> Option<HashSet<u32>> {
+    let bin = tokio::task::spawn_blocking(|| crate::infra::tools::locate_uncached("pw-dump"))
+        .await
+        .ok()??;
+    let output = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::process::Command::new(&bin)
+            .arg("Node")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    parse_live_pipewire_node_ids(&text)
+}
+
+/// Quyết định có được tự tắt rồi bật lại stream khi luồng bị ngắt/lỗi chuyển màn hay không:
+/// chỉ tự nối lại khi máy đã được approve (có restore token trên Linux hoặc quyền Ghi màn hình
+/// trên macOS), cấu hình DB đang bật (`want_stream`), màn hình không bị khóa và không bị chặn duyệt lại.
+pub(crate) fn decide_auto_reconnect(
+    want_stream: bool,
+    screen_locked: bool,
+    reapproval_required: bool,
+    is_macos: bool,
+    has_remote_token: bool,
+    has_screencast_token: bool,
+    mac_granted: bool,
+) -> bool {
+    if !want_stream || screen_locked || reapproval_required {
+        return false;
+    }
+    if is_macos {
+        mac_granted
+    } else {
+        has_remote_token || has_screencast_token
+    }
+}
+
 /// Máy trạng thái thuần quyết định hành động khôi phục sau resume mà không chạm D-Bus hay đĩa.
 pub(crate) fn decide_resume(
     want_stream: bool,
@@ -360,6 +514,8 @@ pub struct ScreenManager {
     reapproval_required: AtomicBool,
     /// Trạng thái màn hình khóa hiện tại (cập nhật realtime qua D-Bus trên Linux / CGSession trên macOS).
     screen_locked: AtomicBool,
+    /// Chống chạy chồng nhiều vòng tự tắt-bật lại stream khi pipeline bị ngắt liên tiếp.
+    reconnecting: AtomicBool,
     /// Khóa tuần tự hóa thao tác khôi phục sau wake (idempotent giữa PrepareForSleep và REST).
     resume_lock: AsyncMutex<()>,
     generation: AtomicU64,
@@ -378,6 +534,8 @@ pub struct ScreenManager {
 impl ScreenManager {
     pub fn new(io: SocketIo) -> Arc<Self> {
         let (cancel_tx, _cancel_rx) = watch::channel(0u64);
+        let initial_want =
+            decide_autostart_enabled(load_stream_enabled_pref(), has_any_restore_token());
         Arc::new(Self {
             io,
             rt: Handle::try_current().ok(),
@@ -394,9 +552,10 @@ impl ScreenManager {
             controllers: Mutex::new(HashSet::new()),
             preferred_screen: Mutex::new(0),
             mac_granted: Mutex::new(None),
-            want_stream: AtomicBool::new(false),
+            want_stream: AtomicBool::new(initial_want),
             reapproval_required: AtomicBool::new(false),
             screen_locked: AtomicBool::new(false),
+            reconnecting: AtomicBool::new(false),
             resume_lock: AsyncMutex::new(()),
             generation: AtomicU64::new(0),
             start_gen: AtomicU64::new(0),
@@ -436,19 +595,50 @@ impl ScreenManager {
         }
         if crate::infra::platform::IS_MACOS {
             self.start_mac_permissions();
-            // Máy chủ vừa được khởi động lại do luồng quay lỗi (xem `start_mac`): bật lại quay
-            if mac::take_resume_request() {
+            // Tự bật lại quay màn hình trên macOS nếu vừa restart do lỗi luồng HOẶC cấu hình DB đang bật
+            let resume_crash = mac::take_resume_request();
+            if resume_crash || self.want_stream() {
                 if let Some(rt) = self.rt.clone() {
                     let this = self.clone();
                     rt.spawn(async move {
                         tokio::time::sleep(Duration::from_secs(3)).await;
-                        tracing::info!("📺 Tự bật lại quay màn hình sau khi máy chủ khởi động lại");
-                        this.start().await;
+                        if this.is_active() || (!resume_crash && !this.want_stream()) {
+                            return;
+                        }
+                        tracing::info!(
+                            "📺 Tự bật quay màn hình macOS theo cấu hình đã lưu (resume_crash={resume_crash})"
+                        );
+                        this.start_mac(None).await;
                     });
                 }
             }
         }
         self.start_lock_watcher();
+        self.start_health_watchers();
+    }
+
+    /// Khởi động các bộ giám sát sức khỏe luồng quay nền (chỉ chạy một lần):
+    /// - Linux: lắng nghe `Mutter.DisplayConfig` (`MonitorsChanged` / `PowerSaveMode -> 0`) + kiểm tra PipeWire node định kỳ.
+    /// - macOS: kiểm tra định kỳ tiến trình `ffmpeg` và danh sách màn hình `CGGetActiveDisplayList`.
+    fn start_health_watchers(self: &Arc<Self>) {
+        if cfg!(test) {
+            return;
+        }
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        if STARTED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let this = self.clone();
+        let spawn = |rt: &Handle| {
+            #[cfg(target_os = "linux")]
+            rt.spawn(watch_linux_display_changes(this.clone()));
+            rt.spawn(watch_stream_health(this));
+        };
+        if let Some(rt) = self.rt.clone() {
+            spawn(&rt);
+        } else if let Ok(rt) = Handle::try_current() {
+            spawn(&rt);
+        }
     }
 
     /// Theo dõi trạng thái khóa/mở khóa màn hình theo thời gian thực để phát `screen:status`
@@ -508,21 +698,55 @@ impl ScreenManager {
     }
 
     /// Cập nhật cờ `screen_locked`; chỉ phát `screen:status` khi trạng thái thật sự đổi.
-    pub(super) fn set_screen_locked(&self, locked: bool) {
+    /// Khi chuyển từ khóa sang mở khóa và cấu hình DB đang bật stream, tự khôi phục luồng âm thầm.
+    pub(super) fn set_screen_locked(self: &Arc<Self>, locked: bool) {
         let prev = self.screen_locked.swap(locked, Ordering::SeqCst);
         if prev != locked {
             tracing::info!("🔒 Trạng thái khóa màn hình máy chủ đổi: {prev} -> {locked}");
             self.emit_status();
+            if prev && !locked {
+                self.schedule_resume_after_unlock();
+            }
         }
     }
 
     /// Đọc lại trạng thái khóa từ hệ điều hành (bỏ qua trong unit test để không phụ thuộc desktop thật).
-    pub async fn refresh_lock_state(&self) {
+    pub async fn refresh_lock_state(self: &Arc<Self>) {
         if cfg!(test) {
             return;
         }
         if let Some(locked) = unlock::is_screen_locked().await {
             self.set_screen_locked(locked);
+        }
+    }
+
+    /// Sau khi màn hình mở khóa: nếu cấu hình DB đang muốn bật stream (`want_stream == true`)
+    /// và luồng chưa chạy thì thử khôi phục âm thầm sau một nhịp ngắn để compositor ổn định.
+    fn schedule_resume_after_unlock(self: &Arc<Self>) {
+        if cfg!(test) || !self.want_stream() || self.is_active() {
+            return;
+        }
+        // Xóa cờ từng từ chối token lúc màn hình khóa để thử khôi phục lại một lần sau khi mở khóa.
+        self.reapproval_required.store(false, Ordering::SeqCst);
+        let this = self.clone();
+        let spawn = |rt: &Handle| {
+            rt.spawn(async move {
+                tokio::time::sleep(UNLOCK_RESUME_DELAY).await;
+                if !this.want_stream()
+                    || this.is_active()
+                    || this.screen_locked.load(Ordering::SeqCst)
+                {
+                    return;
+                }
+                tracing::info!("📺 Màn hình vừa mở khóa, tự khôi phục luồng quay theo cấu hình DB");
+                let outcome = this.resume_after_wake().await;
+                tracing::info!("📺 Kết quả khôi phục luồng quay sau mở khóa: {outcome:?}");
+            });
+        };
+        if let Some(rt) = self.rt.clone() {
+            spawn(&rt);
+        } else if let Ok(rt) = Handle::try_current() {
+            spawn(&rt);
         }
     }
 
@@ -660,6 +884,7 @@ impl ScreenManager {
         if became_streaming {
             self.want_stream.store(true, Ordering::SeqCst);
             self.reapproval_required.store(false, Ordering::SeqCst);
+            save_stream_enabled_pref(true);
         }
         self.state_notify.notify_waiters();
         self.emit_status();
@@ -1074,7 +1299,22 @@ impl ScreenManager {
             if crate::infra::platform::IS_MACOS {
                 return Err(STREAM_OFF.into());
             }
-            return self.resume_parked_linux_screen(&mut guard, index).await;
+            let res = self.resume_parked_linux_screen(&mut guard, index).await;
+            return match res {
+                Ok(status) => Ok(status),
+                Err(error) => {
+                    drop(guard);
+                    if !cfg!(test) && error != STREAM_OFF && self.can_auto_reconnect() {
+                        tracing::warn!(
+                            "📺 Khôi phục màn hình #{index} từ phiên treo gặp lỗi ({error}); tự tắt bật lại luồng để kết nối lại"
+                        );
+                        if self.reconnect_approved_stream(Some(index)).await {
+                            return Ok(self.status());
+                        }
+                    }
+                    Err(error)
+                }
+            };
         }
         let r = guard.as_mut().ok_or(STREAM_OFF)?;
         let from_window = r.window.is_some();
@@ -1152,6 +1392,15 @@ impl ScreenManager {
                 s.source = "monitor".into();
                 s.active_window = None;
             });
+            drop(guard);
+            if !cfg!(test) && self.can_auto_reconnect() {
+                tracing::warn!(
+                    "📺 Chuyển sang màn hình #{index} gặp lỗi ({error}); máy đã được cấp quyền nên tự tắt bật lại luồng để kết nối lại"
+                );
+                if self.reconnect_approved_stream(Some(index)).await {
+                    return Ok(self.status());
+                }
+            }
             return Err(error);
         }
         Ok(self.status())
@@ -1687,6 +1936,228 @@ impl ScreenManager {
         self.dispatch_input(&backend, back).await
     }
 
+    fn can_auto_reconnect(&self) -> bool {
+        let mac_granted = if crate::infra::platform::IS_MACOS {
+            mac::screen_access_granted()
+        } else {
+            false
+        };
+        decide_auto_reconnect(
+            self.want_stream(),
+            self.screen_locked.load(Ordering::SeqCst),
+            self.reapproval_required.load(Ordering::SeqCst),
+            crate::infra::platform::IS_MACOS,
+            load_remote_restore_token().is_some(),
+            load_restore_token().is_some(),
+            mac_granted,
+        )
+    }
+
+    /// Tự tắt sạch phiên cũ (giữ nguyên cấu hình DB `want_stream`) rồi bật lại âm thầm bằng
+    /// quyền/restore token đã được cấp trước đó. Trả `true` khi luồng quay đã lên lại.
+    async fn reconnect_approved_stream(self: &Arc<Self>, preferred_index: Option<usize>) -> bool {
+        let _lock = self.resume_lock.lock().await;
+        if !self.can_auto_reconnect() {
+            return false;
+        }
+        if let Some(idx) = preferred_index {
+            self.remember_screen(idx);
+        }
+        // Bước 1: tắt sạch nội bộ (không xóa want_stream / không ghi "0" vào DB)
+        self.stop_internal(false).await;
+        if !self.can_auto_reconnect() {
+            return false;
+        }
+        // Bước 2: bật lại âm thầm theo nền tảng
+        self.reset_source_to_monitor();
+        if crate::infra::platform::IS_MACOS {
+            self.start_mac(preferred_index).await;
+        } else {
+            let (with_control, token) = if let Some(tok) = load_remote_restore_token() {
+                (true, tok)
+            } else if let Some(tok) = load_restore_token() {
+                (false, tok)
+            } else {
+                return false;
+            };
+            self.start_portal_with_restore_opts(
+                with_control,
+                Some(token),
+                preferred_index,
+                true,
+                false,
+            )
+            .await;
+        }
+        let ok = self.status().streaming;
+        if ok {
+            tracing::info!("📺 Đã tự tắt bật lại và kết nối lại luồng quay màn hình thành công");
+        }
+        ok
+    }
+
+    /// Khi luồng quay đang chạy bị ngắt bất ngờ trên máy đã được cấp quyền: tự thử tắt-bật lại
+    /// tối đa 3 lần với khoảng nghỉ tăng dần, dừng ngay nếu người dùng tắt hoặc màn hình khóa.
+    fn schedule_reconnect_on_drop(self: &Arc<Self>) {
+        if cfg!(test) || !self.can_auto_reconnect() {
+            return;
+        }
+        if self.reconnecting.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let this = self.clone();
+        let spawn = |rt: &Handle| {
+            rt.spawn(async move {
+                struct ResetFlag(Arc<ScreenManager>);
+                impl Drop for ResetFlag {
+                    fn drop(&mut self) {
+                        self.0.reconnecting.store(false, Ordering::SeqCst);
+                    }
+                }
+                let _reset = ResetFlag(this.clone());
+                for (idx, delay) in RECONNECT_BACKOFFS.iter().enumerate() {
+                    tokio::time::sleep(*delay).await;
+                    if this.is_active() || !this.can_auto_reconnect() {
+                        return;
+                    }
+                    let attempt = idx + 1;
+                    let total = RECONNECT_BACKOFFS.len();
+                    tracing::info!(
+                        "📺 Luồng quay màn hình bị ngắt bất ngờ, tự tắt bật lại để kết nối lại (lần {attempt}/{total})"
+                    );
+                    if this.reconnect_approved_stream(None).await {
+                        return;
+                    }
+                }
+                tracing::warn!(
+                    "📺 Tự kết nối lại luồng quay màn hình không thành công sau {} lần thử",
+                    RECONNECT_BACKOFFS.len()
+                );
+            });
+        };
+        if let Some(rt) = self.rt.clone() {
+            spawn(&rt);
+        } else if let Ok(rt) = Handle::try_current() {
+            spawn(&rt);
+        } else {
+            self.reconnecting.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Xử lý tín hiệu `org.freedesktop.portal.Session.Closed` từ xdg-desktop-portal:
+    /// chỉ tự reconnect nếu phiên vừa bị đóng vẫn là phiên đang chạy (hoặc đang treo) của server.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    async fn on_portal_session_closed(
+        self: &Arc<Self>,
+        closed_portal: &Arc<portal::PortalSession>,
+    ) {
+        let still_current = {
+            let guard = self.running.lock().await;
+            let in_running = guard
+                .as_ref()
+                .and_then(|r| r.monitor.as_ref())
+                .is_some_and(|m| Arc::ptr_eq(&m.portal, closed_portal));
+            let in_parked = self
+                .parked_monitor
+                .lock()
+                .ok()
+                .and_then(|p| p.as_ref().map(|m| Arc::ptr_eq(&m.portal, closed_portal)))
+                .unwrap_or(false);
+            in_running || in_parked
+        };
+        if !still_current {
+            return;
+        }
+        tracing::warn!(
+            "📺 Phiên Portal bị hệ thống đóng (Session.Closed), kiểm tra tự tắt bật lại luồng"
+        );
+        self.schedule_reconnect_on_drop();
+    }
+
+    /// Kiểm tra chủ động sức khỏe luồng quay toàn màn hình đang chạy (không chờ đổi màn hình):
+    /// - Phát hiện tiến trình `gst-launch`/`ffmpeg` đã thoát
+    /// - Linux: phát hiện `node_id` PipeWire của bất kỳ màn hình nào (kể cả màn phụ) bị mất/lỗi
+    ///   hoặc phiên điều khiển đã hết hạn (`INPUT_SESSION_EXPIRED`)
+    /// - macOS: phát hiện màn hình đang quay không còn trong `CGGetActiveDisplayList`
+    async fn verify_monitor_health(self: &Arc<Self>, reason: &str) {
+        if cfg!(test) || !self.can_auto_reconnect() || self.reconnecting.load(Ordering::SeqCst) {
+            return;
+        }
+        let status = self.status();
+        if !status.streaming || status.source != "monitor" {
+            return;
+        }
+
+        let (child_dead, expected_nodes, mac_display_id) = {
+            let mut guard = self.running.lock().await;
+            let Some(r) = guard.as_mut() else {
+                return;
+            };
+            if r.window.is_some() {
+                return;
+            }
+            let dead = !matches!(r.child.try_wait(), Ok(None));
+            let nodes: Vec<u32> = r
+                .monitor
+                .as_ref()
+                .map(|m| m.portal_streams.iter().map(|s| s.node_id).collect())
+                .unwrap_or_default();
+            let mac_id = r.mac_screens.get(r.active_screen).map(|s| s.display_id);
+            (dead, nodes, mac_id)
+        };
+
+        if child_dead {
+            tracing::warn!(
+                "📺 Phát hiện tiến trình quay màn hình đã dừng khi {reason}, tự tắt bật lại luồng"
+            );
+            let _ = self.reconnect_approved_stream(None).await;
+            return;
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let _ = mac_display_id;
+            if !status.control_available && status.control_error == INPUT_SESSION_EXPIRED {
+                tracing::warn!(
+                    "📺 Phiên điều khiển Portal đã hết hạn khi {reason}, tự tắt bật lại luồng để khôi phục"
+                );
+                let _ = self.reconnect_approved_stream(None).await;
+                return;
+            }
+            if !expected_nodes.is_empty() {
+                if let Some(live) = query_live_pipewire_nodes().await {
+                    let missing = missing_pipewire_nodes(&expected_nodes, &live);
+                    if !missing.is_empty() {
+                        tracing::warn!(
+                            "📺 Phát hiện PipeWire node màn hình bị mất ({missing:?}) khi {reason}, tự tắt bật lại luồng để kết nối lại"
+                        );
+                        let _ = self.reconnect_approved_stream(None).await;
+                    }
+                }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let _ = expected_nodes;
+            if let Some(did) = mac_display_id {
+                if let Ok(displays) = tokio::task::spawn_blocking(mac::active_display_infos).await {
+                    if !displays.is_empty() && !displays.iter().any(|(id, _, _)| *id == did) {
+                        tracing::warn!(
+                            "📺 Màn hình macOS #{did} không còn hoạt động khi {reason}, tự tắt bật lại luồng"
+                        );
+                        let _ = self.reconnect_approved_stream(None).await;
+                    }
+                }
+            }
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (expected_nodes, mac_display_id);
+        }
+    }
+
     /// Khôi phục luồng quay sau khi máy dậy từ suspend/sleep (idempotent).
     /// Không làm gì khi `want_stream == false` hoặc luồng đang chạy.
     /// Trên Linux chỉ dùng restore token đã lưu; nếu thiếu/sai token hoặc portal cần hỏi quyền thì hủy
@@ -2169,6 +2640,7 @@ impl ScreenManager {
         }
         let screen_infos = portal_screen_infos(&opened.streams, chosen);
         let url = viewer_url();
+        let watched_portal = opened.session.clone();
         *guard = Some(Running {
             generation,
             child,
@@ -2184,6 +2656,13 @@ impl ScreenManager {
             mac_screens: Vec::new(),
             active_screen: chosen,
             window: None,
+        });
+        drop(guard);
+        let closed_mgr = self.clone();
+        tokio::spawn(async move {
+            if watched_portal.wait_closed().await {
+                closed_mgr.on_portal_session_closed(&watched_portal).await;
+            }
         });
         self.update_status(|s| {
             s.starting = false;
@@ -2203,24 +2682,35 @@ impl ScreenManager {
         );
     }
 
-    /// Luôn tự bật stream sau khi tray đăng ký nếu đã có restore token (không hiện hộp thoại lúc khởi động).
-    /// Ưu tiên token có quyền RemoteDesktop; nếu chỉ có token ScreenCast cũ thì dùng token cũ để không bật hộp thoại bất ngờ.
+    /// Tự bật stream sau khi tray đăng ký dựa theo cấu hình lưu trong SQLite DB
+    /// (chỉ bật khi đã được cấp quyền lần đầu và cấu hình đang bật; luôn tắt nếu người dùng đã tắt).
     pub async fn autostart(self: &Arc<Self>) {
-        let with_control = if load_remote_restore_token().is_some() {
+        let has_remote = load_remote_restore_token().is_some();
+        let has_sc = load_restore_token().is_some();
+        let has_token = has_remote || has_sc;
+        let saved_pref = load_stream_enabled_pref();
+        if !decide_autostart_enabled(saved_pref, has_token) {
+            tracing::info!(
+                "📺 Không tự bật quay màn hình (db={saved_pref:?}, has_token={has_token})"
+            );
+            return;
+        }
+        let with_control = if has_remote {
             true
-        } else if load_restore_token().is_some() {
+        } else if has_sc {
             false
         } else {
             tracing::info!("📺 Không tự bật quay màn hình: chưa được cấp quyền chia sẻ màn hình");
             return;
         };
+        self.want_stream.store(true, Ordering::SeqCst);
         tokio::time::sleep(AUTOSTART_DELAY).await;
         for attempt in 1..=AUTOSTART_ATTEMPTS {
-            if self.is_active() {
+            if self.is_active() || !self.want_stream() {
                 return;
             }
             tracing::info!(
-                "📺 Tự bật quay màn hình (lần {attempt}/{AUTOSTART_ATTEMPTS}, điều khiển: {with_control})"
+                "📺 Tự bật quay màn hình theo cấu hình DB (lần {attempt}/{AUTOSTART_ATTEMPTS}, điều khiển: {with_control})"
             );
             let mut cancelled = self.cancel_tx.subscribe();
             let expected = (*cancelled.borrow()).wrapping_add(1);
@@ -2230,13 +2720,13 @@ impl ScreenManager {
                 // Không thử lại định kỳ khi khóa. Dừng hoặc đổi nguồn hủy luôn
                 // lần khôi phục sau mở khóa, kể cả khi tín hiệu tới muộn.
                 cancelled.borrow_and_update();
-                if *cancelled.borrow() != expected {
+                if *cancelled.borrow() != expected || !self.want_stream() {
                     return;
                 }
                 tokio::select! {
                     _ = cancelled.changed() => return,
                     result = portal::wait_for_unlock() => {
-                        if result.is_err() || *cancelled.borrow() != expected || self.is_active() {
+                        if result.is_err() || *cancelled.borrow() != expected || self.is_active() || !self.want_stream() {
                             return;
                         }
                     }
@@ -2280,6 +2770,7 @@ impl ScreenManager {
         if clear_want_stream {
             self.want_stream.store(false, Ordering::SeqCst);
             self.reapproval_required.store(false, Ordering::SeqCst);
+            save_stream_enabled_pref(false);
         }
         self.bump_start_gen();
         let mut guard = self.running.lock().await;
@@ -2328,6 +2819,7 @@ impl ScreenManager {
             }
             drop(r.child);
         }
+        drop(guard);
         self.update_status(|s| {
             s.streaming = false;
             s.viewer_url.clear();
@@ -2336,6 +2828,7 @@ impl ScreenManager {
             s.screens.clear();
             s.error = "Luồng quay màn hình đã dừng bất ngờ".into();
         });
+        self.schedule_reconnect_on_drop();
     }
 }
 
@@ -2463,7 +2956,9 @@ async fn watch_linux_lock_state(manager: Arc<ScreenManager>) {
                 continue;
             }
         };
-        tracing::info!("🔒 Đang lắng nghe trạng thái khóa màn hình GNOME (ScreenSaver.ActiveChanged)");
+        tracing::info!(
+            "🔒 Đang lắng nghe trạng thái khóa màn hình GNOME (ScreenSaver.ActiveChanged)"
+        );
         while let Some(msg) = signals.next().await {
             if let Ok(active) = msg.body().deserialize::<bool>() {
                 manager.set_screen_locked(active);
@@ -2488,6 +2983,80 @@ async fn watch_mac_lock_state(manager: Arc<ScreenManager>) {
     loop {
         ticker.tick().await;
         manager.refresh_lock_state().await;
+    }
+}
+
+/// Linux: lắng nghe `org.gnome.Mutter.DisplayConfig` (`MonitorsChanged` và `PowerSaveMode -> 0`)
+/// để chủ động kiểm tra các PipeWire node sau khi màn hình tắt/bật lại hoặc đổi bố cục hiển thị.
+#[cfg(target_os = "linux")]
+async fn watch_linux_display_changes(manager: Arc<ScreenManager>) {
+    let debounce_seq = Arc::new(AtomicU64::new(0));
+    loop {
+        let proxy = match portal::display_config().await {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::debug!("📺 Chưa kết nối được Mutter.DisplayConfig: {e}");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+        };
+        let mut monitors_changed = match proxy.receive_signal("MonitorsChanged").await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::debug!("📺 Không đăng ký được MonitorsChanged: {e}");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+        };
+        let mut props_changed = match proxy.receive_property_changed::<i32>("PowerSaveMode").await {
+            s => s,
+        };
+        tracing::info!("📺 Đang lắng nghe Mutter.DisplayConfig (MonitorsChanged / PowerSaveMode)");
+        let trigger_check = |reason: &'static str| {
+            let seq = debounce_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let seq_ref = debounce_seq.clone();
+            let mgr = manager.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(DISPLAY_CHANGE_SETTLE_DELAY).await;
+                if seq_ref.load(Ordering::SeqCst) != seq {
+                    return;
+                }
+                mgr.verify_monitor_health(reason).await;
+            });
+        };
+        loop {
+            tokio::select! {
+                ev = monitors_changed.next() => {
+                    if ev.is_none() {
+                        break;
+                    }
+                    tracing::debug!("📺 Nhận tín hiệu Mutter MonitorsChanged, lên lịch kiểm tra luồng");
+                    trigger_check("Mutter MonitorsChanged");
+                }
+                prop = props_changed.next() => {
+                    let Some(change) = prop else {
+                        break;
+                    };
+                    if let Ok(0) = change.get().await {
+                        tracing::debug!("📺 Mutter PowerSaveMode về 0, lên lịch kiểm tra luồng");
+                        trigger_check("Mutter PowerSaveMode=0");
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+/// Kiểm tra định kỳ (30 giây) sức khỏe luồng quay đang chạy trên Linux (PipeWire nodes) và macOS (CGDisplay).
+async fn watch_stream_health(manager: Arc<ScreenManager>) {
+    let mut ticker = tokio::time::interval(HEALTH_CHECK_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Bỏ qua tick đầu tiên ngay lúc khởi động
+    ticker.tick().await;
+    loop {
+        ticker.tick().await;
+        manager.verify_monitor_health("kiểm tra định kỳ").await;
     }
 }
 
@@ -3096,6 +3665,94 @@ mod tests {
         );
         let err = decide_wake_display_outcome(power_err, input_err).unwrap_err();
         assert!(err.contains("Không có Mutter") && err.contains(INPUT_SESSION_EXPIRED));
+    }
+
+    #[test]
+    fn stream_enabled_pref_parsing_and_autostart_decision_follow_db_config() {
+        assert_eq!(parse_stream_enabled_pref(None), None);
+        assert_eq!(parse_stream_enabled_pref(Some("")), None);
+        assert_eq!(parse_stream_enabled_pref(Some("1")), Some(true));
+        assert_eq!(parse_stream_enabled_pref(Some("true")), Some(true));
+        assert_eq!(parse_stream_enabled_pref(Some("0")), Some(false));
+        assert_eq!(parse_stream_enabled_pref(Some("false")), Some(false));
+
+        // Chưa từng cấp quyền lần đầu: không tự bật
+        assert!(!decide_autostart_enabled(None, false));
+        // Máy Linux bản cũ đã có restore token nhưng chưa có khóa DB: tự bật để tương thích ngược
+        assert!(decide_autostart_enabled(None, true));
+        // Đã lưu bật trong DB: luôn bật
+        assert!(decide_autostart_enabled(Some(true), true));
+        assert!(decide_autostart_enabled(Some(true), false));
+        // Đã lưu tắt trong DB: luôn tắt kể cả khi vẫn còn restore token
+        assert!(!decide_autostart_enabled(Some(false), true));
+        assert!(!decide_autostart_enabled(Some(false), false));
+    }
+
+    #[test]
+    fn parse_live_pipewire_nodes_ignores_non_nodes_and_error_state() {
+        let sample = r#"[
+            {"id": 10, "type": "PipeWire:Interface:Core", "info": {}},
+            {"id": 74, "type": "PipeWire:Interface:Node", "info": {"state": "running"}},
+            {"id": 86, "type": "PipeWire:Interface:Node", "info": {"state": "idle"}},
+            {"id": 91, "type": "PipeWire:Interface:Node", "info": {"state": "error"}}
+        ]"#;
+        let live = parse_live_pipewire_node_ids(sample).expect("parse JSON pw-dump");
+        assert!(live.contains(&74));
+        assert!(live.contains(&86));
+        assert!(!live.contains(&10));
+        assert!(!live.contains(&91));
+
+        assert_eq!(missing_pipewire_nodes(&[74, 86], &live), Vec::<u32>::new());
+        assert_eq!(
+            missing_pipewire_nodes(&[74, 86, 91, 99], &live),
+            vec![91, 99]
+        );
+        assert!(parse_live_pipewire_node_ids("{bad-json").is_none());
+    }
+
+    #[test]
+    fn auto_reconnect_decision_requires_approval_enabled_unlocked_and_no_reapproval_block() {
+        // Linux: đủ điều kiện (đã bật + có token + không khóa + không chặn duyệt lại)
+        assert!(decide_auto_reconnect(
+            true, false, false, false, true, false, false
+        ));
+        assert!(decide_auto_reconnect(
+            true, false, false, false, false, true, false
+        ));
+        // Linux: thiếu token (chưa approve) -> không tự bật lại
+        assert!(!decide_auto_reconnect(
+            true, false, false, false, false, false, false
+        ));
+        // Người dùng đã tắt -> không tự bật lại
+        assert!(!decide_auto_reconnect(
+            false, false, false, false, true, true, true
+        ));
+        // Màn hình đang khóa -> không tự bật lại (đợi mở khóa)
+        assert!(!decide_auto_reconnect(
+            true, true, false, false, true, false, true
+        ));
+        // Đang cần duyệt lại -> không lặp vô hạn
+        assert!(!decide_auto_reconnect(
+            true, false, true, false, true, false, true
+        ));
+        // macOS: chỉ tự bật lại khi đã có quyền Ghi màn hình
+        assert!(decide_auto_reconnect(
+            true, false, false, true, false, false, true
+        ));
+        assert!(!decide_auto_reconnect(
+            true, false, false, true, false, false, false
+        ));
+    }
+
+    #[tokio::test]
+    async fn set_screen_locked_updates_status_flag_accurately() {
+        let (_svc, io) = SocketIo::new_svc();
+        let manager = ScreenManager::new(io);
+        assert!(!manager.status().screen_locked);
+        manager.set_screen_locked(true);
+        assert!(manager.status().screen_locked);
+        manager.set_screen_locked(false);
+        assert!(!manager.status().screen_locked);
     }
 
     #[tokio::test]

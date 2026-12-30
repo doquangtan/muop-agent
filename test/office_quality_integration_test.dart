@@ -562,7 +562,11 @@ void main() {
         final highBake = painterHigh.bake!;
         expect(highBake.maxLevel, OfficeBakeLevel.high);
         expect(painterHigh.bakeLevel!.value, OfficeBakeLevel.high);
-        expect(highBake.isReady(OfficeBakeLevel.mid), isTrue);
+        // Mức 2.0x (≈57 MB) chỉ vừa ngân sách khi giải phóng mức 1.0x; nướng
+        // xong sau vài chục khung và trong lúc chờ painter vẽ vector (vẫn nét).
+        await _pumpUntilBake(tester, ready: OfficeBakeLevel.high);
+        expect(highBake.isReady(OfficeBakeLevel.high), isTrue);
+        expect(highBake.isReady(OfficeBakeLevel.mid), isFalse);
         final bytesWithMid = highBake.bakedBytes;
         expect(bytesWithMid, greaterThan(0));
 

@@ -15,11 +15,10 @@ import 'package:muop_agent/features/connection/domain/connection_entities.dart';
 import 'package:muop_agent/features/connection/domain/connection_repository.dart';
 import 'package:muop_agent/features/connection/domain/lan_scan.dart';
 import 'package:muop_agent/features/connection/domain/saved_servers.dart';
-import 'package:muop_agent/features/connection/presentation/linux_uinput_install_card.dart';
-import 'package:muop_agent/features/connection/presentation/wake_server_button.dart';
 import 'package:muop_agent/features/proxy_auth/data/proxy_auth_api.dart';
 import 'package:muop_agent/features/proxy_auth/presentation/proxy_google_login_dialog.dart';
 import 'package:muop_agent/features/settings/presentation/server_restart_button.dart';
+import 'package:muop_agent/features/settings/presentation/server_system_toggles_section.dart';
 import 'package:muop_agent/features/setup/presentation/setup_flow.dart';
 import 'package:muop_agent/features/permissions/presentation/mac_permissions_section.dart';
 import 'package:muop_agent/features/update/domain/update_entities.dart';
@@ -472,6 +471,14 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
                   color: colorScheme.onSurfaceVariant,
                 ),
               ),
+              const SizedBox(height: 10),
+              ServerSystemTogglesSection(
+                serverAddress: serverAddress,
+                isConnected: _socketLive,
+                onWakeInfoChanged: () =>
+                    unawaited(_syncWakeInfo(serverAddress)),
+              ),
+              const SizedBox(height: 10),
               MacPermissionsSection(serverAddress: serverAddress),
               const SizedBox(height: 12),
               Container(
@@ -787,22 +794,7 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
         ],
       ),
     );
-    if (!isCurrent || !_socketLive) return tile;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        tile,
-        Padding(
-          padding: const EdgeInsets.only(left: 40, right: 8, top: 6),
-          child: LinuxUinputInstallCard(
-            serverAddress: currentServerAddress,
-            isConnected: true,
-            hideWhenUnsupported: true,
-          ),
-        ),
-      ],
-    );
+    return tile;
   }
 
   Widget _buildProxyAccountFallbackRow(
@@ -866,84 +858,49 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
     final isGoogle = proxySess != null;
     final titleText = isGoogle ? proxySess.email : addr;
     final isCurrent = addr == currentServerAddress;
-    final isConnected = isCurrent && _socketLive;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        ListTile(
-          dense: true,
-          contentPadding: const EdgeInsets.symmetric(horizontal: 4),
-          leading: Icon(
-            isCurrent
-                ? Icons.check_circle_rounded
-                : isGoogle
-                ? Icons.cloud_done_outlined
-                : Icons.dns_outlined,
-            size: 20,
-            color: isCurrent
-                ? context.status.success
-                : colorScheme.onSurfaceVariant,
-          ),
-          title: Text(
-            titleText,
-            style: TextStyle(
-              fontFamily: isGoogle ? null : 'monospace',
-              fontSize: 13,
-              fontWeight: FontWeight.w700,
-            ),
-          ),
-          subtitle: _savedSubtitle(addr, currentServerAddress),
-          onTap: () => unawaited(_connect(addr)),
-          trailing: IconButton(
-            tooltip: 'Xóa khỏi danh sách',
-            icon: Icon(
-              Icons.delete_outline_rounded,
-              size: 18,
-              color: colorScheme.error,
-            ),
-            onPressed: () async {
-              await _connectionRepo.removeSavedServer(addr);
-              if (isGoogle) {
-                await _logoutOneGoogleAccount(proxySess);
-              }
-              if (mounted) {
-                setState(() {
-                  saved.removeWhere((s) => s.address == addr);
-                });
-              }
-            },
-          ),
+    return ListTile(
+      dense: true,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+      leading: Icon(
+        isCurrent
+            ? Icons.check_circle_rounded
+            : isGoogle
+            ? Icons.cloud_done_outlined
+            : Icons.dns_outlined,
+        size: 20,
+        color: isCurrent
+            ? context.status.success
+            : colorScheme.onSurfaceVariant,
+      ),
+      title: Text(
+        titleText,
+        style: TextStyle(
+          fontFamily: isGoogle ? null : 'monospace',
+          fontSize: 13,
+          fontWeight: FontWeight.w700,
         ),
-        if (!isGoogle &&
-            isConnected &&
-            (entry.needsWolChecklist || entry.platform == 'linux'))
-          Padding(
-            padding: const EdgeInsets.only(left: 40, right: 8, top: 6),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (entry.needsWolChecklist)
-                  WolChecklistCard(
-                    wolHint: entry.wolHint ?? 'unknown',
-                    platform: entry.platform,
-                    nicName: entry.nicName,
-                    serverAddress: addr,
-                    isConnected: isConnected,
-                    onRefreshStatus: () => _syncWakeInfo(addr),
-                  ),
-                if (entry.needsWolChecklist && entry.platform == 'linux')
-                  const SizedBox(height: 6),
-                if (entry.platform == 'linux')
-                  LinuxUinputInstallCard(
-                    serverAddress: addr,
-                    isConnected: isConnected,
-                  ),
-              ],
-            ),
-          ),
-      ],
+      ),
+      subtitle: _savedSubtitle(addr, currentServerAddress),
+      onTap: () => unawaited(_connect(addr)),
+      trailing: IconButton(
+        tooltip: 'Xóa khỏi danh sách',
+        icon: Icon(
+          Icons.delete_outline_rounded,
+          size: 18,
+          color: colorScheme.error,
+        ),
+        onPressed: () async {
+          await _connectionRepo.removeSavedServer(addr);
+          if (isGoogle) {
+            await _logoutOneGoogleAccount(proxySess);
+          }
+          if (mounted) {
+            setState(() {
+              saved.removeWhere((s) => s.address == addr);
+            });
+          }
+        },
+      ),
     );
   }
 }

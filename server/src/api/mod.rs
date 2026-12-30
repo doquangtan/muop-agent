@@ -28,6 +28,7 @@ pub mod sessions;
 pub mod setup;
 pub mod sftp;
 pub mod ssh;
+pub mod system_toggles;
 pub mod telegram;
 pub mod trash;
 pub mod update;
@@ -121,6 +122,11 @@ pub fn router() -> Router<AppState> {
         .route("/api/screen/tiles", get(screen::handle_screen_tiles))
         .route("/api/server/shutdown", post(screen::handle_server_shutdown))
         .route("/api/server/restart", post(screen::handle_server_restart))
+        .route(
+            "/api/server/system-toggles",
+            get(system_toggles::handle_get_system_toggles)
+                .post(system_toggles::handle_set_system_toggle),
+        )
         .route("/api/wake/info", get(wake::handle_wake_info))
         .route("/api/wake", post(wake::handle_wake_send))
         .route("/api/update/status", get(update::handle_update_status))

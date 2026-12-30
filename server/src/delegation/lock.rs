@@ -1,13 +1,12 @@
-//! Khóa tin nhắn người dùng khi kế hoạch PM của chuỗi conversation đang chạy.
+//! Trạng thái "kế hoạch PM của chuỗi conversation đang chạy" (`PmLock`).
 //!
-//! PM Mode chạy theo vòng lặp sự kiện (mục 8.22): tin người dùng chen vào conversation điều phối giữa
-//! chừng làm rối vòng lặp. Khi kế hoạch của root đang `approved`/`executing`/`verifying`/`needs_fix`,
-//! `chat::handoff::send_routed_attempt` từ chối tin người dùng với lỗi tiếng Việt (`pmLocked: true`).
-//! Không khóa: duyệt/từ chối/hủy kế hoạch, dừng lượt, trả lời câu hỏi đang chờ (endpoint riêng hoặc
-//! tin `Trả lời câu hỏi:` khi có câu hỏi chờ), lượt đánh thức PM, lượt tự gửi lại.
+//! Từ 2026-12-31 khung chat KHÔNG còn bị khóa: tin người dùng vẫn gửi được khi kế hoạch
+//! `approved`/`executing`/`verifying`/`needs_fix` (server không từ chối nữa). `PmLock` chỉ còn để client
+//! khóa đúng hai điều khiển: nút bật/tắt PM Mode và chọn model/mức suy nghĩ ở khung chat, cùng thanh
+//! trạng thái kế hoạch (nút Đổi điều phối viên / Hủy kế hoạch). Mã lỗi `pmLocked` chỉ còn để nhận biết
+//! bản ghi cũ.
 //!
-//! Worker con của kế hoạch (conversation con trong `delegated_tasks`) không thuộc chuỗi của root và
-//! không gửi qua `send_routed`, nên không bị khóa.
+//! Worker con của kế hoạch (conversation con trong `delegated_tasks`) không thuộc chuỗi của root.
 
 use crate::chat::thread;
 use crate::infra::store;
@@ -18,11 +17,6 @@ use serde::{Deserialize, Serialize};
 pub const LOCK_ERROR_PREFIX: &str = "Kế hoạch PM đang chạy";
 /// Mã lỗi ổn định cho client (`errorCode`)
 pub const LOCK_ERROR_CODE: &str = "pmLocked";
-
-/// Tiền tố mã tin nhắn của lượt hệ thống PM (không phải người dùng)
-const EXEMPT_PREFIXES: [&str; 2] = ["pm-event:", "pm-coordinator:"];
-/// Tiền tố mã tin của lượt bàn giao (`chat::handoff::CLIENT_PREFIX`)
-const HANDOFF_PREFIX: &str = "handoff:";
 
 /// Trạng thái khóa của một conversation (theo kế hoạch đang chạy của root chuỗi)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,17 +35,6 @@ pub struct PmLock {
 /// Trạng thái kế hoạch làm khung chat bị khóa
 pub fn is_locking_status(status: &str) -> bool {
     matches!(status, "approved" | "executing" | "verifying" | "needs_fix")
-}
-
-/// Tin không bị khóa: lượt tự gửi lại (`attempt > 0`) và lượt hệ thống PM (mã `pm-event:` hoặc
-/// `pm-coordinator:`, kể cả khi có tiền tố `handoff:`)
-pub fn is_exempt(client_message_id: Option<&str>, attempt: u32) -> bool {
-    if attempt > 0 {
-        return true;
-    }
-    let id = client_message_id.map(str::trim).unwrap_or("");
-    let id = id.strip_prefix(HANDOFF_PREFIX).unwrap_or(id);
-    EXEMPT_PREFIXES.iter().any(|p| id.starts_with(p))
 }
 
 fn counts(tasks: &[PmPlanTaskDto]) -> (usize, usize, usize) {
@@ -86,14 +69,6 @@ pub fn pm_lock_for(conversation_id: &str) -> Option<PmLock> {
     }
     let root = thread::root_of(cid);
     lock_from_plans(&store::list_pm_plans_for_root(&root))
-}
-
-/// Thông báo lỗi tiếng Việt khi gửi tin bị khóa
-pub fn lock_error(lock: &PmLock) -> String {
-    format!(
-        "{LOCK_ERROR_PREFIX} (Hoàn thành {}/{}). Khung chat bị khóa; dùng Đổi điều phối viên hoặc Hủy kế hoạch.",
-        lock.completed, lock.total
-    )
 }
 
 /// `true` nếu `error` là lỗi do khóa PM
@@ -166,19 +141,6 @@ mod tests {
     }
 
     #[test]
-    fn exempt_by_client_id_and_attempt() {
-        assert!(is_exempt(Some("pm-event:cha:6"), 0));
-        assert!(is_exempt(Some("pm-coordinator:cha:1"), 0));
-        assert!(is_exempt(Some("handoff:pm-event:cha:6"), 0));
-        assert!(is_exempt(Some("  pm-event:x "), 0));
-        assert!(is_exempt(Some("web-1"), 1));
-        assert!(is_exempt(None, 2));
-        assert!(!is_exempt(Some("web-1"), 0));
-        assert!(!is_exempt(Some("handoff:web-1"), 0));
-        assert!(!is_exempt(None, 0));
-    }
-
-    #[test]
     fn counts_ignore_superseded_and_include_skipped() {
         let tasks = vec![
             task("a", "completed"),
@@ -205,9 +167,9 @@ mod tests {
         assert_eq!((lock.total, lock.completed, lock.running), (2, 1, 1));
         assert!(lock_from_plans(&plans[..1]).is_none());
         assert!(lock_from_plans(&[]).is_none());
-        let msg = lock_error(&lock);
-        assert!(msg.contains("Hoàn thành 1/2"));
-        assert!(is_lock_error(&msg));
+        assert!(is_lock_error(
+            "Kế hoạch PM đang chạy (Hoàn thành 1/2). Khung chat bị khóa."
+        ));
         assert!(!is_lock_error("Nội dung tin nhắn trống"));
     }
 

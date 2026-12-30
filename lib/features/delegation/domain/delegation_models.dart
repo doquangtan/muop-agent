@@ -6,19 +6,22 @@ import 'dart:convert';
 import 'package:muop_agent/features/chat/domain/model_groups.dart';
 import 'package:muop_agent/features/delegation/domain/account_model.dart';
 
-/// Rút gọn id model có tiền tố provider (`claude-cli:`, `codex:`, `agy:`).
-String shortPmModelName(String model) {
+/// Tên model dễ đọc kèm mức suy luận, ví dụ `claude-cli:claude-haiku-5-5-high` → `Claude Haiku 5.5 (High)`,
+/// `agy:gemini-4-neon-high` → `Gemini 4 Neon (High)`. Bỏ tiền tố provider và hậu tố tài khoản sandbox.
+/// [labels] (nhãn do máy chủ công bố theo id) được ưu tiên khi có.
+String shortPmModelName(
+  String model, {
+  Map<String, String> labels = const {},
+  List<String> effortLevels = kFallbackEffortLevels,
+}) {
   final trimmed = splitSandboxModel(model).base;
-  if (isCodexModelId(trimmed)) {
-    return formatModelDisplay(trimmed);
-  }
-  if (trimmed.startsWith('claude-cli:')) {
-    return trimmed.substring('claude-cli:'.length);
-  }
-  if (trimmed.startsWith('agy:')) {
-    return trimmed.substring('agy:'.length);
-  }
-  return trimmed;
+  if (trimmed.isEmpty) return '';
+  final display = formatModelDisplay(
+    trimmed,
+    labels: labels,
+    effortLevels: effortLevels,
+  );
+  return display.isEmpty ? trimmed : display;
 }
 
 /// Nhãn provider hiển thị theo tiền tố model.
@@ -334,10 +337,10 @@ const String kPmLockErrorPrefix = 'Kế hoạch PM đang chạy';
 bool isPmLockError(String error) =>
     error.trimLeft().startsWith(kPmLockErrorPrefix);
 
-/// Lý do khóa khung chat chuẩn tiếng Việt khi kế hoạch PM đang chạy.
+/// Thông báo trạng thái khi kế hoạch PM đang chạy: vẫn nhắn được, chỉ khóa nút PM, model và mức suy nghĩ.
 String pmLockReason(int completed, int total) =>
     '$kPmLockErrorPrefix (Hoàn thành $completed/$total). '
-    'Khung chat tạm khóa: dùng Đổi điều phối viên hoặc Hủy kế hoạch.';
+    'Đang khóa nút PM, model và mức suy nghĩ; dùng Đổi điều phối viên hoặc Hủy kế hoạch.';
 
 /// Trạng thái khóa khung chat khi kế hoạch PM của chuỗi conversation đang chạy.
 class PmModeLock {

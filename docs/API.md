@@ -27,6 +27,7 @@ Tài liệu này mô tả toàn bộ REST API và sự kiện Socket.IO do Rust 
     - [Đăng nhập Codex](#12b-đăng-nhập-codex)
     - [Tài khoản sandbox Claude và Codex](#12c-tài-khoản-sandbox-claude-và-codex)
 13. [Khởi tạo server (setup)](#13-khởi-tạo-server-setup)
+    - [Cài đặt hệ thống máy chủ (system-toggles)](#13b-cài-đặt-hệ-thống-máy-chủ-system-toggles)
 14. [Máy SSH](#14-máy-ssh)
 15. [Language server và mã nguồn](#15-language-server-và-mã-nguồn)
 16. [Docker qua SSH](#16-docker-qua-ssh)
@@ -250,7 +251,7 @@ Phản hồi (dùng chung cho `POST /api/chat/send`, ack của socket `chat:send
 - `rootId`: conversation gốc dùng để vào room (mục 17.5); khác `conversationId` khi tin thuộc chuỗi bàn giao hoặc conversation con.
 - `retryable`: `true` khi `failed` và gửi lại cùng mã là hợp lệ; `false` với `clientMessageConflict` (phải dùng mã mới). `errorCode` hiện có `clientMessageConflict` và `pmLocked`, còn lại rỗng.
 - HTTP 200 khi `ok`, 400 khi `failed` (kể cả xung đột mã). Trạng thái `pending`/`unknown` không bị chuyển thành `failed`.
-- **Khóa khi kế hoạch PM đang chạy**: nếu kế hoạch của root chuỗi ở trạng thái `approved`, `executing`, `verifying` hoặc `needs_fix` thì tin người dùng (cả vào thành viên của chuỗi bàn giao) bị từ chối ngay, trước khi đăng ký mã và trước khi chạy provider: HTTP 400, `ok: false`, `status: "failed"`, `errorCode: "pmLocked"`, `pmLocked: true`, `retryable: false`, `error` = `Kế hoạch PM đang chạy (Hoàn thành M/N). Khung chat bị khóa; dùng Đổi điều phối viên hoặc Hủy kế hoạch.` (`M` = task đã `completed`/`skipped`, `N` = số task không tính `superseded`). Trường `pmLocked` chỉ có khi bị khóa. Không bị khóa: kế hoạch `pending_approval`, `completed`, `cancelled`, `rejected`, `unresolved`; mã tin bắt đầu bằng `pm-event:` hoặc `pm-coordinator:` (kể cả khi có tiền tố `handoff:`); lượt tự gửi lại khi bị giới hạn tốc độ (`attempt > 0`); tin `Trả lời câu hỏi:` khi chuỗi đang có câu hỏi chờ đáp án; chat mới chưa có `conversationId`. Duyệt/từ chối/hủy kế hoạch, dừng lượt và trả lời quyền dùng tool/kế hoạch đi qua endpoint riêng nên không bị khóa. Worker con của kế hoạch không thuộc chuỗi của root nên không bị khóa. Trạng thái khóa đối soát bằng `lock` của `GET /api/delegation/pm-mode`.
+- **Không còn khóa tin nhắn khi kế hoạch PM đang chạy (đổi 2026-12-31)**: tin người dùng gửi bình thường ở mọi trạng thái kế hoạch, kể cả `approved`/`executing`/`verifying`/`needs_fix`; server không còn trả `pmLocked` (client cũ vẫn xử lý được mã này). `lock` của `GET /api/delegation/pm-mode` còn nguyên và chỉ để client khóa đúng ba điều khiển ở khung chat: nút bật/tắt PM Mode, chọn model, chọn mức suy nghĩ (server KHÔNG kiểm tra việc đổi model/PM giữa chừng, đây là khóa ở giao diện). Đổi điều phối viên và hủy kế hoạch vẫn đi qua endpoint riêng.
 - `delivery`: `steer`, `followUp` hoặc rỗng (mục 8.16 của AGENTS.md). Với `steer` không có bước người dùng riêng được đảm bảo.
 
 Lượt chat chạy bất đồng bộ. Tiến độ (`conversation:stream`) và bước thật (`conversation:update`) chỉ phát vào room `conversation:<rootId>` của socket đã `conversation:watch` (mục 17.5); `chat:stream`, `session:update`, `streams:update` và `fileschange` không còn phát chung. Phản hồi gửi KHÔNG tự tạo bong bóng lịch sử: bước người dùng thật đến qua `conversation:update` và mang `clientMessageId` (server gắn theo sổ gửi, khớp nội dung và thời điểm; không gắn khi không chắc chắn).
@@ -455,7 +456,7 @@ Khối `<muop-pm-context>` (`PM_PROTOCOL` 9 (thêm `pm_edit_task`; 8: bắt bu�
 
 Trả `{ ok, status }` (`PUT` cùng route nhận `{ conversationId, enabled }` và trả cùng dạng). `status` gồm `conversationId`, `rootConversationId`, `enabled`, `featureEnabled`, `depth`, `maxDepth`, `usedSubagents`, `maxSubagents`, `remainingSubagents`, `runningSubagents`, `maxConcurrentTotal` và `lock`.
 
-`lock` là `null` khi khung chat không bị khóa, hoặc `{ "planId", "status", "total", "completed", "running" }` khi kế hoạch của root chuỗi đang `approved`/`executing`/`verifying`/`needs_fix` (xem khóa tin nhắn ở `POST /api/chat/send`, mục 3). `total` không tính task `superseded`; `completed` gồm task `completed` và `skipped`; `running` là task đang chạy. Client đối soát trạng thái khóa bằng trường này sau khi mở conversation, kết nối lại hoặc nhận lỗi `pmLocked`.
+`lock` là `null` khi không có kế hoạch đang chạy, hoặc `{ "planId", "status", "total", "completed", "running" }` khi kế hoạch của root chuỗi đang `approved`/`executing`/`verifying`/`needs_fix` (client dùng để khóa nút PM, model và mức suy nghĩ; tin nhắn không bị khóa). `total` không tính task `superseded`; `completed` gồm task `completed` và `skipped`; `running` là task đang chạy. Client đối soát trạng thái khóa bằng trường này sau khi mở conversation, kết nối lại hoặc nhận lỗi `pmLocked`.
 
 ### `GET /api/delegation/events?parentId=<id>&afterSeq=0&timeoutSecs=0`
 
@@ -915,6 +916,100 @@ Dùng các route `/api/<cli>/auth/*` với `accountId` để đăng nhập. Liê
 | POST | `/api/setup/ssh/verify` | `{ "publicKey" }` | Kiểm tra khóa đã dán có trong `authorized_keys` và đăng nhập được. |
 
 Tiến trình đẩy qua socket `setup:update`. Các endpoint `ssh/*` vẫn còn nhưng wizard không dùng bước SSH nữa.
+
+---
+
+## 13b. Cài đặt hệ thống máy chủ (system-toggles)
+
+Ba công tắc trên **Cài đặt → Máy chủ**, đặt ngay phía trên mục Quyền (`ServerSystemTogglesSection`, `lib/features/settings/presentation/server_system_toggles_section.dart`; repository `lib/features/settings/data/system_toggles_repository.dart`). Mã nguồn server: `server/src/api/system_toggles.rs`, route đăng ký trong `server/src/api/mod.rs`.
+
+| Method | Path | Body | Ghi chú |
+| :--- | :--- | :--- | :--- |
+| GET | `/api/server/system-toggles` | | Trạng thái các mục và cờ mật khẩu sudo. HTTP `200` khi `ok: true`. HTTP `500` khi không đọc được trạng thái (`items` rỗng). |
+| POST | `/api/server/system-toggles` | `{"id", "enabled", "password"?, "savePassword"?}` | Bật/tắt một mục. Xem phản hồi và mã HTTP bên dưới. |
+
+**Body POST**
+
+- `id` (bắt buộc): `screen_stream` | `uinput` | `wol`. Id khác trả HTTP `400`, `error` `Mục cài đặt không hợp lệ.`
+- `enabled` (bắt buộc, bool): `true` để bật, `false` để tắt.
+- `password` (tùy chọn): mật khẩu sudo. Chuỗi rỗng coi như không có. Server không ghi log mật khẩu; `Debug` của request che thành `[REDACTED]`.
+- `savePassword` (tùy chọn, mặc định `false`): `true` thì khi thao tác thành công, mật khẩu được lưu vào dòng **"Máy này"** trong bảng `ssh_hosts`.
+
+**Các mục hỗ trợ** (`items[].id`)
+
+| id | Nền tảng | `requiresSudo` | `state` có thể gặp | Bật (`enabled: true`) / Tắt (`false`) |
+| :--- | :--- | :--- | :--- | :--- |
+| `screen_stream` | mọi nền tảng | `false` | `enabled`, `disabled` | Bật: khởi động chia sẻ màn hình. Tắt: dừng chia sẻ. Không cần sudo. |
+| `uinput` | Linux | `true` | `ready`, `outdated`, `not_installed`, `unsupported` | Bật: cài dịch vụ `muop-wake` (mở khóa màn hình, cùng logic với `GET /api/screen/uinput-status`). Tắt: gỡ dịch vụ. |
+| `wol` | Linux (cần cổng Ethernet NetworkManager đang hoạt động), macOS | `true` | `enabled`, `disabled`, `unsupported` | Linux: `nmcli con modify … 802-3-ethernet.wake-on-lan magic` (hoặc `ignore`) rồi `nmcli con up`. macOS: `pmset -a womp 1` (hoặc `0`). |
+
+Mục `uinput` chỉ có trên Linux. Mục `wol` có trên Linux và macOS. Các nền tảng khác chỉ có `screen_stream`.
+
+**Mật khẩu sudo dùng chung**
+
+- Thứ tự chọn mật khẩu: `password` trong body → mật khẩu đã lưu của "Máy này" → không cần mật khẩu nếu server chạy bằng root hoặc `sudo -n true` thành công. Nếu cần mà không có mật khẩu, server không thực thi và trả `needsPassword: true`.
+- Dùng chung kho mật khẩu với cập nhật OTA (`crate::update::apply`: `resolve_password_plan`, `load_local_sudo_password`, `save_local_sudo_password`). Lưu một lần, OTA và công tắc đều dùng. Flutter mở hộp thoại `showSshPasswordDialog(kind: 'sudo')` khi nhận `needsPassword`.
+- Khi sudo báo sai mật khẩu và mật khẩu sai là mật khẩu đã lưu, server xóa mật khẩu đã lưu (`clear_local_sudo_password`) và trả `needsPassword: true`.
+- Các thao tác sudo được xếp tuần tự bằng một khóa chung, nên GET không đọc bản mật khẩu cũ trong lúc POST đang lưu hoặc xóa.
+
+**Phản hồi POST**
+
+```json
+{
+  "ok": false,
+  "needsPassword": true,
+  "passwordKind": "sudo",
+  "error": "Cần mật khẩu sudo để thay đổi cài đặt này.",
+  "status": { "ok": true, "platform": "linux", "hasSavedSudoPassword": false, "needsSudoPassword": true, "items": [] }
+}
+```
+
+| Trường | Khi nào có | Ghi chú |
+| :--- | :--- | :--- |
+| `ok` | luôn | `true` khi không có `error`. |
+| `needsPassword` | chỉ khi cần mật khẩu | Luôn `true` khi có. HTTP vẫn `200`. |
+| `passwordKind` | chỉ khi `needsPassword` | Luôn `"sudo"`. |
+| `error` | khi thất bại | Tiếng Việt. Khi cần mật khẩu, nội dung là yêu cầu nhập mật khẩu sudo, hoặc thông báo sai mật khẩu (chứa `Mật khẩu không đúng`). |
+| `status` | luôn | Snapshot đầy đủ như GET, đọc lại sau thao tác. |
+
+Mã HTTP của POST:
+
+- `200`: thành công, cần mật khẩu, hoặc lỗi thực thi của mục (ví dụ `Không bật được chia sẻ màn hình.`, hoặc lỗi `nmcli`/`pmset`/cài uinput). Khi lỗi, `ok: false`.
+- `400`: JSON không hợp lệ (`Dữ liệu JSON không hợp lệ.`) hoặc `id` không hợp lệ.
+- `403`: vai trò `viewer` (`Vai trò viewer không được phép thay đổi cài đặt hệ thống.`).
+- `500`: không chạy được tác vụ nền, hoặc không đọc được `status` sau thao tác.
+
+Flutter đối soát bằng GET sau mọi POST, kể cả khi lỗi, và không dựa vào event Socket.IO.
+
+**Object `status`** (GET và trường `status` của POST)
+
+```json
+{
+  "ok": true,
+  "platform": "linux",
+  "hasSavedSudoPassword": false,
+  "needsSudoPassword": true,
+  "items": [
+    {
+      "id": "uinput",
+      "label": "Mở khóa màn hình từ xa (uinput)",
+      "description": "…",
+      "enabled": false,
+      "supported": true,
+      "requiresSudo": true,
+      "state": "not_installed",
+      "detail": "…"
+    }
+  ]
+}
+```
+
+- `platform`: `linux` | `macos` | tên khác.
+- `hasSavedSudoPassword`: đã lưu mật khẩu sudo trong "Máy này" (Flutter hiện nhãn `Đã lưu mật khẩu sudo`).
+- `needsSudoPassword`: `true` khi không phải root và `sudo -n true` thất bại.
+- `items[].enabled`: `screen_stream` là đang chia sẻ; `uinput` là `state == "ready"`; `wol` là cổng Ethernet có `magic` (Linux) hoặc `pmset womp 1` (macOS).
+- `items[].supported = false`: Flutter khóa công tắc và hiện nhãn `Không hỗ trợ`.
+- `items[].state`, `items[].detail`: trạng thái và mô tả ngắn bằng tiếng Việt. Khi `wol` không có cổng Ethernet đang hoạt động, `detail` ghi `Không tìm thấy kết nối mạng dây (Ethernet) đang hoạt động qua NetworkManager.`
 
 ---
 

@@ -210,6 +210,95 @@ void main() {
     });
   });
 
+  group('OfficeWorldBake — nhường chỗ và chọn bản đủ nét', () {
+    const worldSize = Size(1944, 912);
+
+    (ui.Picture, ui.Picture) pictures() {
+      final floor = _solidRectPicture(
+        const Rect.fromLTWH(0, 0, 1944, 912),
+        const Color(0xFF445566),
+      );
+      final scene = _solidRectPicture(
+        const Rect.fromLTWH(100, 100, 300, 200),
+        const Color(0xFF889900),
+      );
+      return (floor, scene);
+    }
+
+    testWidgets(
+      'mức 2.0x vừa ngân sách mặc định nhờ giải phóng mức thấp, không bị bỏ qua',
+      (tester) async {
+        final (floor, scene) = pictures();
+        addTearDown(() {
+          floor.dispose();
+          scene.dispose();
+        });
+        final bake = OfficeWorldBake(
+          floor: floor,
+          scene: scene,
+          worldSize: worldSize,
+        );
+        addTearDown(bake.dispose);
+
+        bake.request(OfficeBakeLevel.low);
+        bake.request(OfficeBakeLevel.mid);
+        for (var i = 0; i < 30 && !bake.isReady(OfficeBakeLevel.mid); i++) {
+          await tester.pump();
+        }
+        expect(bake.isReady(OfficeBakeLevel.mid), isTrue);
+
+        // low + mid + high vượt 64 MiB nên cần nhường chỗ cho high.
+        bake.request(OfficeBakeLevel.high);
+        for (var i = 0; i < 60 && !bake.isReady(OfficeBakeLevel.high); i++) {
+          await tester.pump();
+        }
+        expect(bake.isReady(OfficeBakeLevel.high), isTrue);
+        expect(bake.bakedBytes, lessThanOrEqualTo(bake.maxTotalBytes));
+        expect(bake.isReady(OfficeBakeLevel.mid), isFalse);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets('sharpestReadyFor chỉ trả bản không bị phóng to', (
+      tester,
+    ) async {
+      final (floor, scene) = pictures();
+      addTearDown(() {
+        floor.dispose();
+        scene.dispose();
+      });
+      final bake = OfficeWorldBake(
+        floor: floor,
+        scene: scene,
+        worldSize: worldSize,
+        maxLevel: OfficeBakeLevel.mid,
+      );
+      addTearDown(bake.dispose);
+
+      // Chưa có gì: vẽ vector.
+      expect(bake.sharpestReadyFor(OfficeBakeLevel.low), isNull);
+
+      bake.request(OfficeBakeLevel.low);
+      for (var i = 0; i < 20 && !bake.isReady(OfficeBakeLevel.low); i++) {
+        await tester.pump();
+      }
+      expect(bake.sharpestReadyFor(OfficeBakeLevel.low), OfficeBakeLevel.low);
+      // Cần mid mà chỉ có low (và mid vẫn nướng được): vector, không phóng low.
+      expect(bake.sharpestReadyFor(OfficeBakeLevel.mid), isNull);
+
+      bake.request(OfficeBakeLevel.mid);
+      for (var i = 0; i < 20 && !bake.isReady(OfficeBakeLevel.mid); i++) {
+        await tester.pump();
+      }
+      // Cần low mà đã có mid: dùng mid (thu nhỏ vẫn nét).
+      expect(bake.sharpestReadyFor(OfficeBakeLevel.low), OfficeBakeLevel.low);
+      expect(bake.sharpestReadyFor(OfficeBakeLevel.mid), OfficeBakeLevel.mid);
+      // Cần high nhưng maxLevel = mid (Chế độ nhẹ): chấp nhận mid bị phóng.
+      expect(bake.sharpestReadyFor(OfficeBakeLevel.high), OfficeBakeLevel.mid);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
   group('OfficeWorldBake — lưới tile cho 1944x912', () {
     const worldSize = Size(1944, 912);
 

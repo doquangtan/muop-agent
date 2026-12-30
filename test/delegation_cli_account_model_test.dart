@@ -149,12 +149,12 @@ void main() {
 
   test('shortPmModelName bỏ hậu tố tài khoản của Claude và Codex', () {
     expect(shortPmModelName(_claudeSb), shortPmModelName(_claudeMain));
-    expect(shortPmModelName(_claudeSb), 'claude-sonnet-5-5-high');
+    expect(shortPmModelName(_claudeSb), 'Claude Sonnet 5.5 (High)');
     expect(shortPmModelName(_codexSb), shortPmModelName(_codexMain));
     expect(shortPmModelName(_codexSb), isNot(contains('@')));
     expect(
       shortPmModelName('agy:gemini-4-neon-high@sb-dev'),
-      'gemini-4-neon-high',
+      'Gemini 4 Neon (High)',
     );
   });
 

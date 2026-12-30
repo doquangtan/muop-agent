@@ -611,7 +611,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(
-      find.text('Đổi điều phối viên: claude-sonnet-5-5-high → GPT 5.4 (Medium)'),
+      find.text('Đổi điều phối viên: Claude Sonnet 5.5 (High) → GPT 5.4 (Medium)'),
       findsOneWidget,
     );
 

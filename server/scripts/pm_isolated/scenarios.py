@@ -1113,7 +1113,7 @@ def fake_turns(srv, sid=None):
 
 
 def s_aa(ctx):
-    """Khóa chat: pending_approval không khóa; executing/verifying khóa (pmLocked); lượt pm-event vẫn giao; xong thì gửi được."""
+    """Chat không còn bị khóa khi plan chạy: `lock` chỉ còn là trạng thái cho client (khóa nút PM/model); tin người dùng vẫn gửi được ở mọi trạng thái; lượt pm-event vẫn giao."""
     srv = ctx.server(pm_env={"MUOP_PM_WAKE_DEBOUNCE_MS": "200"})
     pm = srv.pm_conversation
     pid = new_plan(srv, [T(srv, "T1", fk("sleep=8", "ok"))], approve=False)
@@ -1130,19 +1130,11 @@ def s_aa(ctx):
     ctx.check("lock mô tả plan đang chạy",
               lock.get("planId") == pid and lock.get("status") == "executing" and lock.get("total") == 1
               and lock.get("completed") == 0, lock)
-    before = len(fake_turns(srv, pm))
-    st, res = user_send(srv, "TIN-BI-KHOA [[FAKE ok]]", mid="aa-locked")
-    ctx.check("executing: HTTP 400, ok=false, pmLocked=true, errorCode=pmLocked",
-              st == 400 and res.get("ok") is False and res.get("pmLocked") is True and res.get("errorCode") == "pmLocked", (st, res))
-    ctx.check("lỗi tiếng Việt, status=failed, retryable=false",
-              str(res.get("error", "")).startswith("Kế hoạch PM đang chạy") and res.get("status") == "failed"
-              and res.get("retryable") is False, res)
-    ms = srv.get("/api/chat/message-status?clientMessageId=aa-locked")
-    ctx.info("message-status của tin bị khóa", ms)
-    time.sleep(1)
-    ctx.check("tin bị khóa không tạo lượt provider nào",
-              not any("TIN-BI-KHOA" in (r.get("prompt") or "") for r in srv.fake_log_records())
-              and not [r for r in fake_turns(srv, pm)[before:] if "TIN-BI-KHOA" in (r.get("prompt") or "")])
+    st, res = user_send(srv, "TIN-KHI-PM-CHAY [[FAKE ok]]", mid="aa-running")
+    ctx.check("executing: tin người dùng KHÔNG bị từ chối (ok, không pmLocked, status không failed)",
+              st == 200 and res.get("ok") is True and not res.get("pmLocked") and res.get("status") != "failed", (st, res))
+    ms = srv.get("/api/chat/message-status?clientMessageId=aa-running")
+    ctx.info("message-status của tin gửi khi plan chạy", ms)
 
     # lượt pm-event (đánh thức) không bị khóa: phong bì plan_approved phải đến khi plan còn executing
     inbox = ctx.until(lambda: wake_envelopes(srv), 20, "phong bì đánh thức được giao khi chat đang bị khóa")
@@ -1151,9 +1143,9 @@ def s_aa(ctx):
 
     run_to_verify(srv, ctx, pid, timeout=60)
     lock = lock_of(srv)
-    ctx.check("verifying vẫn khóa", bool(lock) and lock.get("status") == "verifying" and lock.get("completed") == 1, lock)
+    ctx.check("verifying: lock vẫn báo cho client", bool(lock) and lock.get("status") == "verifying" and lock.get("completed") == 1, lock)
     st, res = user_send(srv, "TIN-VERIFYING [[FAKE ok]]", mid="aa-verifying")
-    ctx.check("verifying: bị từ chối pmLocked", st == 400 and res.get("pmLocked") is True, (st, res))
+    ctx.check("verifying: tin người dùng không bị từ chối pmLocked", st == 200 and not res.get("pmLocked"), (st, res))
 
     ctx.check("PM pass -> plan đóng", pm_report(srv, pid, "pass")[0] == 200)
     ctx.until(lambda: plan_of(srv, pid).get("status") == "completed", 20, "plan completed")
@@ -1183,10 +1175,6 @@ def s_ab(ctx):
     ctx.need("điều kiện: PM cũ đã ack phong bì đầu nhưng chưa nhận task_completed", 0 < acked < completed_seq, (acked, completed_seq))
     ctx.need("điều kiện: PM cũ vẫn đang chạy", bool(srv.streams().get(pm, {}).get("isRunning")))
     starts_before = len([r for r in srv.fake_log_records() if r.get("event") == "start" and r.get("sid") == pm])
-
-    # PM cũ bận mà tin người dùng bị khóa, còn đổi điều phối viên thì không (lượt hệ thống miễn khóa)
-    st, res = user_send(srv, "người dùng chen vào [[FAKE ok]]", mid="ab-user")
-    ctx.check("trước khi đổi: tin người dùng bị khóa", st == 400 and res.get("pmLocked") is True, (st, res))
 
     body = {"conversationId": pm, "model": PM2, "reason": "PM cũ hết quota", "clientMessageId": "ab-sw-1"}
     st, res = srv.post("/api/delegation/coordinator/switch", body, timeout=60)

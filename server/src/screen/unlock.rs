@@ -713,7 +713,10 @@ impl ScreenManager {
         }
     }
 
-    pub async fn unlock(&self, events: Vec<TimedInputEvent>) -> Result<ScreenStatus, String> {
+    pub async fn unlock(
+        self: &std::sync::Arc<Self>,
+        events: Vec<TimedInputEvent>,
+    ) -> Result<ScreenStatus, String> {
         let _guard = UNLOCK
             .try_lock()
             .map_err(|_| "Đang xử lý yêu cầu mở khóa khác.")?;

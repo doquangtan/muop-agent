@@ -17,21 +17,21 @@ OfficeActor _actor({String model = '', String title = 'Việc A'}) => OfficeActo
 
 void main() {
   group('officeActorTag — thẻ tên nhân vật là tên model', () {
-    test('bỏ tiền tố provider và mức suy luận ở cuối', () {
+    test('dạng Tên Model (Mức), bỏ tiền tố provider', () {
       expect(
         officeActorTag(_actor(model: 'claude-cli:claude-sonnet-5-5-high')),
-        'claude-sonnet-5-5',
+        'Claude Sonnet 5.5 (High)',
       );
       expect(
         officeActorTag(_actor(model: 'agy:gemini-4-neon-high')),
-        'gemini-4-neon',
+        'Gemini 4 Neon (High)',
       );
     });
 
     test('bỏ hậu tố sandbox của tài khoản agy phụ', () {
       expect(
         officeActorTag(_actor(model: 'agy:gemini-helium-high@sb-736e274708b3')),
-        'gemini-helium',
+        'Gemini Helium (High)',
       );
     });
 

@@ -282,6 +282,23 @@ class OfficeWorldBake extends ChangeNotifier {
     return null;
   }
 
+  /// Mức bản nướng dùng để vẽ khi cần độ phân giải [desired]: mức đã sẵn sàng
+  /// nhỏ nhất có `pixelScale >= desired` (luôn nét). Trả `null` khi chưa có
+  /// bản đủ nét mà mức [desired] vẫn nướng được: caller nên vẽ vector (nét) thay
+  /// vì phóng to bản thấp hơn. Chỉ khi [desired] vượt [maxLevel] (Chế độ nhẹ)
+  /// mới chấp nhận bản cao nhất hiện có dù bị phóng.
+  OfficeBakeLevel? sharpestReadyFor(OfficeBakeLevel desired) {
+    if (_failed || _disposed) return null;
+    for (var i = desired.index; i < OfficeBakeLevel.values.length; i++) {
+      final candidate = OfficeBakeLevel.values[i];
+      if (_readyLevels.containsKey(candidate)) return candidate;
+    }
+    if (desired.index > maxLevel.index) {
+      return bestReadyAtOrBelow(maxLevel);
+    }
+    return null;
+  }
+
   /// Đưa [level] vào hàng đợi nướng dần từng ô nếu chưa có, không vượt
   /// [maxLevel] và còn nằm trong ngân sách [maxTotalBytes].
   void request(OfficeBakeLevel level) {
@@ -293,9 +310,10 @@ class OfficeWorldBake extends ChangeNotifier {
 
     final spec = gridSpecFor(level);
     if (spec.tiles.isEmpty) return;
-    if (_committedBytes() + spec.totalBytes > maxTotalBytes) {
-      return;
-    }
+    if (spec.totalBytes > maxTotalBytes) return;
+    // Vượt ngân sách: nhường chỗ bằng cách giải phóng các mức đã nướng xa mức
+    // đang cần nhất (mức đang cần chưa xong thì vẽ vector nên vẫn nét).
+    if (!_makeRoomFor(spec.totalBytes, level)) return;
 
     _pendingLevels.addLast(level);
     _scheduleNextTile();
@@ -330,6 +348,30 @@ class OfficeWorldBake extends ChangeNotifier {
         tile.spec.dstRect,
         paint,
       );
+    }
+    return true;
+  }
+
+  /// Giải phóng các mức đã nướng xong (xa [keep] nhất trước) cho tới khi còn đủ
+  /// chỗ cho [needBytes]. Trả `false` nếu có giải phóng hết cũng không đủ.
+  bool _makeRoomFor(int needBytes, OfficeBakeLevel keep) {
+    while (_committedBytes() + needBytes > maxTotalBytes) {
+      OfficeBakeLevel? victim;
+      var farthest = -1;
+      for (final level in _readyLevels.keys) {
+        if (level == keep) continue;
+        final distance = (level.index - keep.index).abs();
+        if (distance > farthest) {
+          farthest = distance;
+          victim = level;
+        }
+      }
+      if (victim == null) return false;
+      final evicted = _readyLevels.remove(victim)!;
+      _bakedBytes -= evicted.spec.totalBytes;
+      if (_bakedBytes < 0) _bakedBytes = 0;
+      evicted.dispose();
+      notifyListeners();
     }
     return true;
   }

@@ -277,7 +277,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     final groupLabel =
         current?.label ?? _formatModelLabel(widget.selectedModel);
 
-    final locked = _isComposerLocked;
+    final locked = _isComposerLocked || _isPmControlsLocked;
     final name = ConstrainedBox(
       constraints: BoxConstraints(maxWidth: isMobile ? 112 : 200),
       child: Text(
@@ -307,7 +307,9 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
         }
       },
       onSelected: (groupId) {
-        if (_isComposerLocked || _openedMenuToken != _conversationActionToken) {
+        if (_isComposerLocked ||
+            _isPmControlsLocked ||
+            _openedMenuToken != _conversationActionToken) {
           return;
         }
         final picked = _pickMenuGroup(buckets, groupId);
@@ -368,6 +370,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
               onOpened: () => _openedMenuToken = _conversationActionToken,
               onSelected: (modelId) {
                 if (_isComposerLocked ||
+                    _isPmControlsLocked ||
                     _openedMenuToken != _conversationActionToken) {
                   return;
                 }

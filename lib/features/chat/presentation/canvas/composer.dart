@@ -21,7 +21,7 @@ enum _ChatLockKind {
   /// Mất kết nối hoặc lỗi đồng bộ / tải chi tiết (tắt spinner, cho phép "Thử lại").
   syncError,
 
-  /// Kế hoạch PM của chuỗi conversation đang chạy.
+  /// Kế hoạch PM của chuỗi conversation đang chạy (chỉ là banner trạng thái, không khóa khung chat).
   pmLocked,
 
   /// Lịch tự gửi lại (retry) hoặc tin hẹn giờ đang đếm ngược.
@@ -192,14 +192,6 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     if (syncLock != null) return syncLock;
     final sid = widget.session?.id;
     if (sid == null || sid.isEmpty) return null;
-    final pmLock = _pmLockForSession(sid);
-    if (pmLock != null) {
-      return _ChatLock(
-        kind: _ChatLockKind.pmLocked,
-        reason: pmLockReason(pmLock.completed, pmLock.total),
-        pmPlanId: pmLock.planId,
-      );
-    }
     final retry = widget.pendingRetry;
     if (retry != null && retry.conversationId == sid) {
       final reason = retry.sending
@@ -221,16 +213,27 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     );
   }
 
+  /// Banner trạng thái kế hoạch PM đang chạy (kèm nút Hủy kế hoạch). KHÔNG khóa khung chat: chỉ hiển thị
+  /// và khóa nút bật/tắt PM cùng chọn model/mức suy nghĩ ([_isPmControlsLocked]).
+  _ChatLock? _pmPlanBanner() {
+    final sid = widget.session?.id;
+    if (sid == null || sid.isEmpty) return null;
+    final pmLock = _pmLockForSession(sid);
+    if (pmLock == null) return null;
+    return _ChatLock(
+      kind: _ChatLockKind.pmLocked,
+      reason: pmLockReason(pmLock.completed, pmLock.total),
+      pmPlanId: pmLock.planId,
+    );
+  }
+
+  /// Kế hoạch PM của conversation đang chạy: khóa nút bật/tắt PM Mode, chọn model và mức suy nghĩ
+  /// (đổi các thứ này giữa chừng làm hỏng vòng lặp điều phối). Gửi tin vẫn bình thường.
+  bool get _isPmControlsLocked => _pmPlanBanner() != null;
+
   String? _composerBlockReason() => _composerLock()?.reason;
 
   bool get _isComposerLocked => _composerLock() != null;
-
-  /// Khóa áp cho thẻ câu hỏi của AI: như [_isComposerLocked] nhưng KHÔNG tính khóa của kế hoạch PM
-  /// (`pmLocked`), vì máy chủ miễn tin `Trả lời câu hỏi:` khi có câu hỏi chờ.
-  bool get _isAnswerLocked {
-    final lock = _composerLock();
-    return lock != null && lock.kind != _ChatLockKind.pmLocked;
-  }
 
   /// Chỉ ép hiện lại chat box đang ẩn theo cuộn với các khóa cần người dùng nhìn/xử lý
   /// (mất kết nối, lỗi đồng bộ, đếm ngược retry/hẹn giờ, hoặc tải trang đầu).
@@ -1228,7 +1231,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
         ),
       if (widget.session != null && widget.session!.id.isNotEmpty)
         _lockInteractiveArea(
-          locked: composerLocked || isTurnRunning,
+          locked: composerLocked || isTurnRunning || _isPmControlsLocked,
           child: PmModeChip(
             serverAddress: widget.serverBaseUrl,
             conversationId: widget.session!.id,
@@ -1255,7 +1258,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     final reduceMotion = reduceMotionOf(context);
     final highContrast = MediaQuery.highContrastOf(context);
     _scheduleCheckPmLockSendError();
-    final lock = _composerLock();
+    final lock = _composerLock() ?? _pmPlanBanner();
     final animDuration = reduceMotion
         ? Duration.zero
         : const Duration(milliseconds: 220);

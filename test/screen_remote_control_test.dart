@@ -904,6 +904,7 @@ void main() {
         initialStatus: const ScreenStatus(
           streaming: true,
           controlAvailable: true,
+          screenLocked: true,
           width: 1280,
           height: 720,
         ),

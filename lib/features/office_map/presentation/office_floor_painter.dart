@@ -208,7 +208,8 @@ class OfficeFloorPainter extends CustomPainter {
 
     final key = _cacheKey();
     final desiredLevel = bakeLevel?.value ?? OfficeBakeLevel.mid;
-    final activeBakeLevel = bake?.bestReadyAtOrBelow(desiredLevel);
+    // Chỉ dùng bản nướng đủ nét; chưa có thì vẽ vector thay vì phóng bản thấp.
+    final activeBakeLevel = bake?.sharpestReadyFor(desiredLevel);
 
     // Chế độ đồng bộ phục vụ kiểm thử đối chiếu pixel với cách dựng cũ.
     if (syncBuildForTest) {

@@ -48,7 +48,7 @@ void main() {
         'planTaskId': 'T1',
         'model': 'claude-cli:claude-haiku-5-5-low',
       }),
-      label: 'T1 bắt đầu · claude-haiku-5-5-low',
+      label: 'T1 bắt đầu · Claude Haiku 5.5 (Low)',
     ),
     (
       event: _ev(4, 'task_completed', {
@@ -56,7 +56,7 @@ void main() {
         'model': 'agy:gemini-x',
         'filesModified': ['a.py', 'b.py'],
       }),
-      label: 'T1 xong · gemini-x · 2 file',
+      label: 'T1 xong · Gemini X · 2 file',
     ),
     (
       event: _ev(5, 'task_failed', {
@@ -78,7 +78,7 @@ void main() {
         'fromModel': 'agy:a',
         'toModel': 'claude-cli:b',
       }),
-      label: 'T2 chuyển model: a → b',
+      label: 'T2 chuyển model: A → B',
     ),
     (event: _ev(8, 'task_cancelled', {'planTaskId': 'T2'}), label: 'T2 đã hủy'),
     (
@@ -289,7 +289,7 @@ void main() {
         _desktop,
       );
       // Hiện tại chỉ hiện "dt-123 chuyển model" vì Dart đọc fromModel/toModel.
-      expect(find.textContaining('gemini-a → claude-haiku-5-5-low'),
+      expect(find.textContaining('Gemini A → Claude Haiku 5.5 (Low)'),
           findsOneWidget);
     },
     // Lỗi T5: delegation_models.dart `displayLabel` (case task_fallback) đọc

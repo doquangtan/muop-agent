@@ -8,6 +8,7 @@ import 'package:muop_agent/features/chat/domain/outgoing_message.dart';
 import 'package:muop_agent/features/chat/presentation/chat_canvas_view.dart';
 import 'package:muop_agent/features/delegation/data/delegation_repository.dart';
 import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
+import 'package:muop_agent/features/delegation/presentation/pm_mode_chip.dart';
 import 'package:muop_agent/features/projects/domain/project_entities.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 import 'package:muop_agent/features/settings/domain/permission_mode_repository.dart';
@@ -330,7 +331,7 @@ void main() {
     );
 
     testWidgets(
-      'composer khóa với banner giải thích khi plan đang chạy và tự mở khi plan kết thúc ($tag)',
+      'plan đang chạy: vẫn nhắn được, banner trạng thái, chỉ khóa nút PM + model + mức suy nghĩ, tự mở khi plan kết thúc ($tag)',
       (tester) async {
         _setSize(tester, size);
         final repo = _FakePmRepo(
@@ -392,20 +393,40 @@ void main() {
         expect(
           find.text(
             'Kế hoạch PM đang chạy (Hoàn thành 1/4). '
-            'Khung chat tạm khóa: dùng Đổi điều phối viên hoặc Hủy kế hoạch.',
+            'Đang khóa nút PM, model và mức suy nghĩ; dùng Đổi điều phối viên hoặc Hủy kế hoạch.',
           ),
           findsOneWidget,
         );
-        final fieldLocked = tester.widget<TextField>(
+        // Khung chat KHÔNG khóa: vẫn gõ và gửi được.
+        final fieldOpen = tester.widget<TextField>(
           find.byKey(const Key('composer-text-field')),
         );
-        expect(fieldLocked.enabled, isFalse);
-        expect(fieldLocked.readOnly, isTrue);
-        final sendLocked = tester.widget<IconButton>(
-          find.byKey(const Key('composer-send-button')),
+        expect(fieldOpen.enabled, isTrue);
+        expect(fieldOpen.readOnly, isFalse);
+        await tester.enterText(
+          find.byKey(const Key('composer-text-field')),
+          'nhắn khi PM đang chạy',
         );
-        expect(sendLocked.onPressed, isNull);
-        expect(sentCount, 0);
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('composer-send-button')));
+        await tester.pump();
+        expect(sentCount, 1);
+        // Chỉ khóa: nút bật/tắt PM và chọn model.
+        final pmChipLock = tester.widget<IgnorePointer>(
+          find
+              .ancestor(
+                of: find.byType(PmModeChip),
+                matching: find.byType(IgnorePointer),
+              )
+              .first,
+        );
+        expect(pmChipLock.ignoring, isTrue);
+        final modelButton = find.byKey(const Key('model-selector-button'));
+        expect(modelButton, findsOneWidget);
+        expect(
+          tester.widget<PopupMenuButton<String>>(modelButton).enabled,
+          isFalse,
+        );
         // Nút duyệt/hủy/xem sơ đồ trong banner kế hoạch KHÔNG bị khóa bởi PM lock.
         expect(find.byKey(const Key('pm-plan-open-map')), findsOneWidget);
         expect(tester.takeException(), isNull);
@@ -539,11 +560,11 @@ void main() {
           find.byKey(const Key('composer-text-field')),
         );
         expect(field.controller?.text, draft);
-        // Báo lỗi tiếng Việt & đối soát lại pm-mode -> khóa composer.
+        // Báo lỗi tiếng Việt & đối soát lại pm-mode -> hiện banner trạng thái, khung chat vẫn mở.
         expect(find.byType(SnackBar), findsOneWidget);
         expect(repo.fetchPmModeCalls, greaterThan(callsBefore));
         expect(find.byKey(const Key('composer-blocked')), findsOneWidget);
-        expect(field.enabled, isFalse);
+        expect(field.enabled, isTrue);
         expect(tester.takeException(), isNull);
       },
     );

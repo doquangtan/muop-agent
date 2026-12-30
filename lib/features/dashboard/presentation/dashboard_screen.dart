@@ -8,7 +8,6 @@ import 'package:muop_agent/core/network/socket_gateway.dart';
 import 'package:muop_agent/core/storage/local_config_store.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/theme/chat_theme_painter.dart';
-import 'package:muop_agent/features/dashboard/presentation/widgets/chat_theme_picker_sheet.dart';
 import 'package:muop_agent/features/api_docs/presentation/api_docs_screen.dart';
 import 'package:muop_agent/features/trash/presentation/trash_screen.dart';
 import 'package:muop_agent/core/widgets/desktop_panel.dart';
@@ -4118,9 +4117,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
           case 'theme':
             widget.onToggleTheme();
             break;
-          case 'palette':
-            _showThemeColorPicker(context);
-            break;
           case 'settings':
             _openSettings();
             break;
@@ -4196,26 +4192,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
             title: Text(widget.isDarkMode ? 'Chế độ Sáng' : 'Chế độ Tối'),
           ),
         ),
-        PopupMenuItem(
-          value: 'palette',
-          child: ListTile(
-            dense: true,
-            contentPadding: EdgeInsets.zero,
-            leading: Icon(
-              Icons.palette_outlined,
-              size: 19,
-              color: colorScheme.primary,
-            ),
-            title: const Text('Giao diện & Hình nền'),
-          ),
-        ),
         const PopupMenuItem(
           value: 'settings',
           child: ListTile(
             dense: true,
             contentPadding: EdgeInsets.zero,
             leading: Icon(Icons.settings_outlined, size: 19),
-            title: Text('Cài đặt Server'),
+            title: Text('Cài đặt'),
           ),
         ),
       ],
@@ -4264,16 +4247,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
             visualDensity: VisualDensity.compact,
             onPressed: _openActiveGitHistory,
             icon: const Icon(Icons.account_tree_outlined, size: 18),
-          ),
-          IconButton(
-            tooltip: 'Giao diện & Hình nền',
-            visualDensity: VisualDensity.compact,
-            onPressed: () => _showThemeColorPicker(context),
-            icon: Icon(
-              Icons.palette_outlined,
-              size: 18,
-              color: context.scheme.primary,
-            ),
           ),
           IconButton(
             tooltip: 'Đổi giao diện Sáng/Tối',
@@ -4929,9 +4902,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
   }
 
   /// Bottom sheet đổi theme widget User, widget AI phản hồi và 6 kiểu hình nền
-  void _showThemeColorPicker(BuildContext context) {
-    showChatThemePickerSheet(context);
-  }
 
   /// Sidebar trái chuẩn Antigravity: phân nhóm theo Project Workspace
   Widget _buildAntigravitySidebar(

@@ -9,7 +9,8 @@ import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/glass_scaffold.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
-import 'package:muop_agent/features/chat/domain/model_groups.dart';
+import 'package:muop_agent/features/delegation/domain/delegation_models.dart'
+    show shortPmModelName;
 import 'package:muop_agent/features/subagents/domain/subagent_detail_models.dart';
 import 'package:muop_agent/features/subagents/domain/subagent_model_parser.dart';
 import 'package:muop_agent/features/subagents/presentation/subagent_detail_sheet.dart';
@@ -1053,33 +1054,5 @@ String _formatTokens(int tokens) {
   return '${(tokens / 1000).toStringAsFixed(1)}k';
 }
 
-/// Tên model dễ đọc, vd. `claude-cli:claude-opus-5-5` → `Opus 5.5`
-String _modelLabel(String id) {
-  if (isCodexModelId(id)) return formatModelDisplay(id);
-  var name = id;
-  if (name.startsWith('claude-cli:')) {
-    name = name.substring('claude-cli:'.length);
-  }
-  if (name.startsWith('agy:')) return name.substring('agy:'.length);
-  if (name.startsWith('claude-')) {
-    name = name.substring('claude-'.length);
-  }
-  final parts = name.split('-').where((p) => p.isNotEmpty).toList();
-  if (parts.isEmpty) return id;
-  final words = <String>[];
-  for (final p in parts) {
-    if (int.tryParse(p) != null && words.isNotEmpty) {
-      words.add(p);
-    } else {
-      words.add(p[0].toUpperCase() + p.substring(1));
-    }
-  }
-  // Số phiên bản ghép bằng dấu chấm: Opus 5 5 → Opus 5.5
-  final numericStart = words.indexWhere((w) => int.tryParse(w) != null);
-  if (numericStart > 0) {
-    final head = words.sublist(0, numericStart).join(' ');
-    final version = words.sublist(numericStart).join('.');
-    return '$head $version';
-  }
-  return words.join(' ');
-}
+/// Tên model dễ đọc kèm mức suy luận, vd. `claude-cli:claude-opus-5-5-high` → `Claude Opus 5.5 (High)`.
+String _modelLabel(String id) => shortPmModelName(id);

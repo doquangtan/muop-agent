@@ -248,6 +248,19 @@ pub(super) async fn wake_mutter_display() -> Result<(), String> {
     Ok(())
 }
 
+/// Tạo proxy tới `org.gnome.Mutter.DisplayConfig` trên session bus để lắng nghe `MonitorsChanged` / `PowerSaveMode`.
+/// Bật cache property để `receive_property_changed` nhận được tín hiệu `PropertiesChanged` mà không đóng stream ngay.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) async fn display_config() -> zbus::Result<Proxy<'static>> {
+    let conn = Connection::session().await?;
+    zbus::proxy::Builder::<Proxy<'static>>::new(&conn)
+        .destination(DISPLAY_CONFIG)?
+        .path(DISPLAY_CONFIG_PATH)?
+        .interface(DISPLAY_CONFIG)?
+        .build()
+        .await
+}
+
 /// Proxy của request portal, tạo trước khi gọi để không bỏ lỡ `Response`
 async fn request_proxy(
     conn: &Connection,
@@ -1006,6 +1019,20 @@ impl PortalSession {
             }
         }
         Ok(())
+    }
+
+    /// Đợi tín hiệu `org.freedesktop.portal.Session.Closed` do hệ thống/compositor đóng phiên.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub async fn wait_closed(&self) -> bool {
+        let Ok(proxy) =
+            uncached_proxy(&self.conn, self.session.as_str().to_string(), SESSION_IFACE).await
+        else {
+            return false;
+        };
+        let Ok(mut signals) = proxy.receive_signal("Closed").await else {
+            return false;
+        };
+        signals.next().await.is_some()
     }
 
     /// Đóng phiên portal để dừng chia sẻ và ẩn chỉ báo

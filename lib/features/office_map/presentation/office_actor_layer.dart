@@ -115,15 +115,10 @@ bool _spotFacesLeft(OfficeLayout layout, OfficeLoungeSpot spot) =>
 const double _actionBubbleWidth = 150;
 const double _actionBubbleHeight = 16;
 
-/// Tên hiển thị trên thẻ tên nhân vật: tên model (bỏ tiền tố provider và mức
-/// suy luận ở cuối như `-high`); chưa biết model thì dùng tên việc.
+/// Tên hiển thị trên thẻ tên nhân vật: tên model dạng `Claude Sonnet 5.5 (High)` (bỏ tiền tố provider
+/// và hậu tố tài khoản); chưa biết model thì dùng tên việc.
 String officeActorTag(OfficeActor actor) {
-  final model = shortPmModelName(actor.model.trim())
-      .replaceFirst(
-        RegExp(r'[-\s](low|medium|high|xhigh|max)$', caseSensitive: false),
-        '',
-      )
-      .trim();
+  final model = shortPmModelName(actor.model.trim()).trim();
   return model.isNotEmpty ? model : actor.title.trim();
 }
 

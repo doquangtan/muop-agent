@@ -407,9 +407,12 @@ class _OfficeMapViewState extends State<OfficeMapView> {
     final next = desired.index > maxLevel.index ? maxLevel : desired;
     if (next != _bakeLevel.value) {
       _bakeLevel.value = next;
-      _worldBake?.request(next);
-    } else if (!(_worldBake?.isReady(next) ?? true)) {
-      _worldBake?.request(next);
+    }
+    // Đã có bản đủ nét (kể cả mức cao hơn, thu nhỏ vẫn nét) thì không nướng thêm,
+    // tránh giải phóng một mức đang dùng chỉ để nướng mức thấp hơn.
+    final bake = _worldBake;
+    if (bake != null && bake.sharpestReadyFor(next) == null) {
+      bake.request(next);
     }
   }
 

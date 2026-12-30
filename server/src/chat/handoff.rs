@@ -201,64 +201,6 @@ pub async fn send_routed(state: AppState, req: ChatSendRequest) -> ChatSendRespo
     send_routed_attempt(state, req, 0).await
 }
 
-/// Tiền tố tin trả lời câu hỏi của AI (`AskUserQuestion`, `ask_question`)
-const ANSWER_PREFIX: &str = "Trả lời câu hỏi:";
-
-/// Từ chối tin người dùng khi kế hoạch PM của chuỗi đang chạy (xem `delegation::lock`). `None` nghĩa là
-/// được gửi. Miễn: lượt đánh thức PM, lượt tự gửi lại, và tin trả lời câu hỏi đang chờ của chính chuỗi.
-async fn pm_lock_rejection(
-    state: &AppState,
-    req: &ChatSendRequest,
-    attempt: u32,
-) -> Option<ChatSendResponse> {
-    let cid = req.conversation_id.trim().to_string();
-    if cid.is_empty()
-        || crate::delegation::lock::is_exempt(req.client_message_id.as_deref(), attempt)
-    {
-        return None;
-    }
-    let lookup = cid.clone();
-    let (lock, chain) = tokio::task::spawn_blocking(move || {
-        let lock = crate::delegation::lock::pm_lock_for(&lookup)?;
-        let root = thread::root_of(&lookup);
-        let mut chain: Vec<String> = store::thread_members(&root)
-            .into_iter()
-            .map(|m| m.conversation_id)
-            .collect();
-        chain.push(root);
-        chain.push(lookup);
-        Some((lock, chain))
-    })
-    .await
-    .ok()
-    .flatten()?;
-    if req.prompt.trim_start().starts_with(ANSWER_PREFIX) && has_pending_question(state, &chain) {
-        return None;
-    }
-    Some(error(
-        &cid,
-        req.project_path.trim(),
-        crate::delegation::lock::lock_error(&lock),
-    ))
-}
-
-/// Có conversation nào của chuỗi đang chờ đáp án câu hỏi của AI (Claude: cờ trên stream; agy: sổ câu hỏi)
-fn has_pending_question(state: &AppState, chain: &[String]) -> bool {
-    let awaiting = state
-        .active_streams
-        .lock()
-        .map(|streams| {
-            chain
-                .iter()
-                .any(|id| streams.get(id).is_some_and(|s| s.awaiting_answer))
-        })
-        .unwrap_or(false);
-    awaiting
-        || chain
-            .iter()
-            .any(|id| chat::agy_cascade::pending_question_specs(id).is_some())
-}
-
 /// `send_routed` cho lần thử lại (`attempt` > 0 khi bị giới hạn tốc độ)
 pub async fn send_routed_attempt(
     state: AppState,
@@ -267,9 +209,6 @@ pub async fn send_routed_attempt(
 ) -> ChatSendResponse {
     // Model của điều phối có dạng `<provider>:<model>@<tài khoản>`: tách tài khoản trước khi quyết định bàn giao
     chat::provider::normalize_account_model(&mut req);
-    if let Some(res) = pm_lock_rejection(&state, &req, attempt).await {
-        return res;
-    }
     let cid = req.conversation_id.trim().to_string();
     let model = req.model.trim().to_string();
     // Tài khoản mà người dùng chọn cho lượt này (`main` = tài khoản chính); rỗng là không chỉ định
@@ -863,104 +802,6 @@ mod tests {
             assert!(!needs_handoff_decision(false, prov, "sb-1", prov, None));
             assert!(!needs_handoff_decision(false, prov, "", prov, Some("")));
         }
-    }
-
-    fn lock_plan(root: &str, status: &str) -> crate::models::PmPlanDto {
-        let now = Utc::now().to_rfc3339();
-        serde_json::from_value(serde_json::json!({
-            "planId": format!("hl-plan-{root}"), "rootConversationId": root,
-            "parentConversationId": root, "projectPath": "", "goal": "g", "status": status,
-            "tasks": [
-                {"id": "a", "title": "a", "role": "backend", "prompt": "p", "status": "completed"},
-                {"id": "b", "title": "b", "role": "backend", "prompt": "p", "status": "running"}
-            ],
-            "createdAt": now, "updatedAt": now
-        }))
-        .unwrap()
-    }
-
-    fn lock_req(cid: &str, prompt: &str, client_id: Option<&str>) -> ChatSendRequest {
-        ChatSendRequest {
-            prompt: prompt.to_string(),
-            conversation_id: cid.to_string(),
-            project_path: String::new(),
-            agent_name: String::new(),
-            model: String::new(),
-            images: Vec::new(),
-            client_message_id: client_id.map(str::to_string),
-            pm_mode: false,
-            agy_account_id: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn pm_lock_rejects_user_messages_but_not_pm_events() {
-        let root = format!("hl-root-{}", uuid::Uuid::new_v4());
-        let (_, io) = socketioxide::SocketIo::new_layer();
-        let state = AppState::new(io);
-        let plan = lock_plan(&root, "executing");
-        assert!(store::upsert_pm_plan(&plan, None, &[]));
-
-        let res = pm_lock_rejection(&state, &lock_req(&root, "xin chào", Some("web-1")), 0)
-            .await
-            .expect("tin người dùng phải bị khóa");
-        assert!(!res.ok);
-        assert_eq!(res.conversation_id, root);
-        assert!(res.error.contains("Hoàn thành 1/2"), "{}", res.error);
-        assert!(crate::delegation::lock::is_lock_error(&res.error));
-
-        // Không có mã tin nhắn cũng bị khóa; lượt hệ thống PM và lượt gửi lại thì không
-        assert!(pm_lock_rejection(&state, &lock_req(&root, "x", None), 0)
-            .await
-            .is_some());
-        let event = lock_req(&root, "<muop-pm-event/>", Some("pm-event:cha:3"));
-        assert!(pm_lock_rejection(&state, &event, 0).await.is_none());
-        let event = lock_req(&root, "x", Some("handoff:pm-coordinator:cha:1"));
-        assert!(pm_lock_rejection(&state, &event, 0).await.is_none());
-        assert!(
-            pm_lock_rejection(&state, &lock_req(&root, "x", Some("web-1")), 1)
-                .await
-                .is_none()
-        );
-        // Trả lời câu hỏi khi không có câu hỏi chờ vẫn bị khóa
-        let answer = lock_req(&root, "Trả lời câu hỏi:\n- Màu?: Đỏ", Some("web-2"));
-        assert!(pm_lock_rejection(&state, &answer, 0).await.is_some());
-        // Chat mới (chưa có id) không bị khóa
-        assert!(
-            pm_lock_rejection(&state, &lock_req("", "x", Some("web-3")), 0)
-                .await
-                .is_none()
-        );
-
-        // Có câu hỏi đang chờ của chính conversation thì tin trả lời được qua
-        state.active_streams.lock().unwrap().insert(
-            root.clone(),
-            crate::models::ChatTurnStreamState {
-                conversation_id: root.clone(),
-                awaiting_answer: true,
-                ..Default::default()
-            },
-        );
-        assert!(pm_lock_rejection(&state, &answer, 0).await.is_none());
-        assert!(
-            pm_lock_rejection(&state, &lock_req(&root, "chen ngang", Some("web-4")), 0)
-                .await
-                .is_some()
-        );
-
-        // Kế hoạch chờ duyệt hoặc đã xong thì không khóa
-        for status in ["pending_approval", "completed", "cancelled"] {
-            let mut p = plan.clone();
-            p.status = status.to_string();
-            assert!(store::upsert_pm_plan(&p, None, &[]));
-            assert!(
-                pm_lock_rejection(&state, &lock_req(&root, "x", Some("web-5")), 0)
-                    .await
-                    .is_none(),
-                "{status} không được khóa"
-            );
-        }
-        store::delete_pm_data_for_root(&root, &[]);
     }
 
     #[test]

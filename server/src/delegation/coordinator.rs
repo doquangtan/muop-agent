@@ -1002,10 +1002,6 @@ mod tests {
         assert_eq!(sent.model, "agy:gemini-x");
         let id = sent.client_message_id.as_deref().unwrap();
         assert!(id.starts_with(&format!("pm-coordinator:{root}:")), "{id}");
-        assert!(
-            lock::is_exempt(Some(id), 0),
-            "lượt chuyển giao phải miễn khóa chat"
-        );
         assert!(sent.prompt.contains(&p.plan_id));
         assert!(sent
             .prompt

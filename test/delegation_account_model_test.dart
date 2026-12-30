@@ -44,7 +44,7 @@ void main() {
   test('shortPmModelName bỏ hậu tố tài khoản', () {
     expect(
       shortPmModelName('agy:gemini-4-neon-high@sb-dev'),
-      'gemini-4-neon-high',
+      'Gemini 4 Neon (High)',
     );
   });
 

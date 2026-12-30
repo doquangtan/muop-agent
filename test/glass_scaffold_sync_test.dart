@@ -27,7 +27,7 @@ void main() {
 
       expect(find.byType(ChatWallpaperSurface), findsOneWidget);
       expect(find.byType(LiquidGlassPill), findsWidgets);
-      expect(find.byType(TabBar), findsOneWidget);
+      expect(find.byKey(const Key('settings-sidebar')), findsOneWidget);
       final titlePillWidth = tester
           .getSize(find.byKey(const Key('glass-header-title-pill')))
           .width;
