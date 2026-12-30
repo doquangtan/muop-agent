@@ -163,7 +163,7 @@ class _Office {
   }
 
   Future<void> openGraph() async {
-    await tester.tap(segment('Đồ thị'));
+    await tester.tap(find.byKey(const ValueKey('office-hud-graph-button')));
     await tester.pumpAndSettle();
     expect(find.byType(OfficeMapView), findsNothing);
     expect(find.byKey(_graph), findsOneWidget);
@@ -833,7 +833,7 @@ void main() {
         expect(tester.getTopLeft(office.actorWidget('T1')), immediate);
 
         // Đổi sang Đồ thị rồi về Văn phòng cũng tức thời, không fade.
-        await tester.tap(office.segment('Đồ thị'));
+        await tester.tap(find.byKey(const ValueKey('office-hud-graph-button')));
         await tester.pump();
         expect(find.byKey(_graph), findsOneWidget);
         expect(find.byType(OfficeMapView), findsNothing);

@@ -6,18 +6,45 @@ import 'package:material_ui/material_ui.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
+import 'package:muop_agent/features/chat/presentation/run_command_dialog.dart';
 import 'package:muop_agent/features/connection/domain/connection_repository.dart';
 import 'package:muop_agent/features/connection/domain/saved_servers.dart';
 
 /// Thời gian chờ máy thức dậy qua sự kiện socket reconnect trước khi báo lỗi.
 const Duration kWakeWaitTimeout = Duration(seconds: 90);
 
-/// Lệnh bật Wake-on-LAN gợi ý cho Linux (không tự thực thi).
+/// Lệnh bash bật Wake-on-LAN trên Linux (tự tìm kết nối Ethernet đang hoạt động và áp dụng bằng sudo).
 const String kLinuxWolCommand =
-    'nmcli connection modify <kết nối> 802-3-ethernet.wake-on-lan magic';
+    'c=\$(nmcli -t -f NAME,TYPE con show --active | awk -F: \'\$2=="802-3-ethernet"{print \$1; exit}\') && sudo nmcli con modify "\$c" 802-3-ethernet.wake-on-lan magic && sudo nmcli con up "\$c"';
 
-/// Lệnh bật Wake-on-LAN gợi ý cho macOS (không tự thực thi).
+/// Dựng lệnh bash bật Wake-on-LAN trên Linux theo tên card mạng nếu đã biết (ví dụ `enp5s0`).
+String buildLinuxWolCommand({String? nicName}) {
+  final nic = (nicName ?? '').trim();
+  if (nic.isNotEmpty && RegExp(r'^[a-zA-Z0-9._-]+$').hasMatch(nic)) {
+    return 'c=\$(nmcli -t -f NAME,DEVICE con show --active | awk -F: \'\$2=="$nic"{print \$1; exit}\') && sudo nmcli con modify "\$c" 802-3-ethernet.wake-on-lan magic && sudo nmcli con up "\$c"';
+  }
+  return kLinuxWolCommand;
+}
+
+/// Lệnh bash bật Wake-on-LAN trên macOS (người dùng tự nhập mật khẩu sudo).
 const String kMacOsWolCommand = 'sudo pmset -a womp 1';
+
+typedef WolCommandRunner =
+    Future<void> Function(
+      BuildContext context,
+      String serverAddress,
+      String command,
+    );
+
+Future<void> _defaultRunWolCommand(
+  BuildContext context,
+  String serverAddress,
+  String command,
+) => showRunCommandDialog(
+  context,
+  serverAddress: serverAddress,
+  command: command,
+);
 
 /// Trạng thái tại chỗ của thao tác đánh thức máy.
 enum WakeButtonPhase {
@@ -208,6 +235,9 @@ class _WakeServerButtonState extends State<WakeServerButton> {
         child: WolChecklistCard(
           wolHint: widget.server.wolHint ?? 'unknown',
           platform: widget.server.platform,
+          nicName: widget.server.nicName,
+          serverAddress: widget.server.address,
+          isConnected: widget.isConnected,
         ),
       );
     }
@@ -265,6 +295,9 @@ class _WakeServerButtonState extends State<WakeServerButton> {
           WolChecklistCard(
             wolHint: widget.server.wolHint ?? 'unknown',
             platform: widget.server.platform,
+            nicName: widget.server.nicName,
+            serverAddress: widget.server.address,
+            isConnected: widget.isConnected,
           ),
         ],
       ],
@@ -342,19 +375,30 @@ class _WakeServerButtonState extends State<WakeServerButton> {
   }
 }
 
-/// Danh sách kiểm bật Wake-on-LAN trên máy đích khi `wolHint` là `disabled` hoặc `unknown`.
-/// Chỉ hiển thị hướng dẫn và nút sao chép lệnh; tuyệt đối không tự chạy `sudo`.
+/// Thẻ kiểm tra và bật Wake-on-LAN trên máy đích (tương tự thẻ cài đặt uinput Linux):
+/// hiển thị trạng thái, lệnh bash chạy trực tiếp, nút "Sao chép" và nút "Chạy"
+/// (mở terminal của máy chủ để người dùng tự nhập mật khẩu sudo), sau đó đối soát lại trạng thái.
 class WolChecklistCard extends StatefulWidget {
   const WolChecklistCard({
     super.key,
     required this.wolHint,
     this.platform,
+    this.nicName,
+    this.serverAddress,
+    this.isConnected = false,
+    this.onRefreshStatus,
+    this.onRunCommand = _defaultRunWolCommand,
   });
 
   final String wolHint;
 
   /// `'linux'` | `'macos'` | null (hiện cả hai nếu chưa rõ hệ điều hành)
   final String? platform;
+  final String? nicName;
+  final String? serverAddress;
+  final bool isConnected;
+  final Future<void> Function()? onRefreshStatus;
+  final WolCommandRunner onRunCommand;
 
   @override
   State<WolChecklistCard> createState() => _WolChecklistCardState();
@@ -363,6 +407,11 @@ class WolChecklistCard extends StatefulWidget {
 class _WolChecklistCardState extends State<WolChecklistCard> {
   String? _copiedCommand;
   Timer? _copiedResetTimer;
+  String? _runningCommand;
+  bool _refreshing = false;
+  String? _actionError;
+
+  bool get _busy => _runningCommand != null || _refreshing;
 
   @override
   void dispose() {
@@ -380,11 +429,67 @@ class _WolChecklistCardState extends State<WolChecklistCard> {
     });
   }
 
+  Future<void> _refresh() async {
+    final refresh = widget.onRefreshStatus;
+    if (refresh == null || _busy || !widget.isConnected) return;
+    setState(() {
+      _refreshing = true;
+      _actionError = null;
+    });
+    try {
+      await refresh();
+    } catch (e) {
+      if (mounted) {
+        final msg = e is StateError ? e.message.trim() : '$e';
+        setState(() {
+          _actionError = msg.isNotEmpty
+              ? msg
+              : 'Không kiểm tra lại được trạng thái Wake-on-LAN.';
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _refreshing = false);
+    }
+  }
+
+  Future<void> _runCommand(String command) async {
+    final addr = (widget.serverAddress ?? '').trim();
+    if (_busy || !widget.isConnected || addr.isEmpty) return;
+    // Quy tắc 00.1 & 00.6: phản hồi ngay trong 1 khung hình và khóa nút chống bấm đúp
+    setState(() {
+      _runningCommand = command;
+      _actionError = null;
+    });
+    try {
+      await widget.onRunCommand(context, addr, command);
+    } catch (e) {
+      if (mounted) {
+        final msg = e is StateError ? e.message.trim() : '$e';
+        setState(() {
+          _actionError = msg.isNotEmpty
+              ? msg
+              : 'Không mở được terminal để chạy lệnh Wake-on-LAN.';
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _runningCommand = null);
+        // Quy tắc 00.4: đối soát trạng thái thật từ máy chủ sau khi terminal đóng
+        await _refresh();
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = context.scheme;
-    final warning = context.status.warning;
+    final statusColors = context.status;
     final textTheme = Theme.of(context).textTheme;
+    final reduceMotion = reduceMotionOf(context);
+    final animDuration = reduceMotion
+        ? Duration.zero
+        : const Duration(milliseconds: 180);
+
     final normalizedPlatform = (widget.platform ?? '').trim().toLowerCase();
     final showLinux =
         normalizedPlatform.isEmpty ||
@@ -395,17 +500,46 @@ class _WolChecklistCardState extends State<WolChecklistCard> {
         normalizedPlatform == 'macos' ||
         normalizedPlatform == 'other';
 
-    final title = widget.wolHint == 'disabled'
-        ? 'Wake-on-LAN đang tắt trên máy đích'
-        : 'Kiểm tra bật Wake-on-LAN trên máy đích';
+    final isEnabled = widget.wolHint == 'enabled';
+    final hasAddress = (widget.serverAddress ?? '').trim().isNotEmpty;
+    final Color accent;
+    final String pillLabel;
+    if (isEnabled) {
+      accent = statusColors.success;
+      pillLabel = 'Đã bật';
+    } else if (hasAddress && !widget.isConnected) {
+      accent = scheme.onSurfaceVariant;
+      pillLabel = widget.wolHint == 'disabled' ? 'Đang tắt' : 'Chưa kết nối';
+    } else if (widget.wolHint == 'disabled') {
+      accent = statusColors.warning;
+      pillLabel = 'Đang tắt';
+    } else {
+      accent = statusColors.warning;
+      pillLabel = 'Chưa rõ';
+    }
 
-    return Container(
+    final title = isEnabled
+        ? 'Wake-on-LAN trên máy đích'
+        : (widget.wolHint == 'disabled'
+              ? 'Wake-on-LAN đang tắt trên máy đích'
+              : 'Kiểm tra bật Wake-on-LAN trên máy đích');
+    final linuxCmd = buildLinuxWolCommand(nicName: widget.nicName);
+
+    final card = Container(
+      key: const Key('wol-checklist-card'),
       width: double.infinity,
-      padding: const EdgeInsets.all(10),
+      padding: EdgeInsets.symmetric(
+        horizontal: 10,
+        vertical: isEnabled ? 8 : 10,
+      ),
       decoration: BoxDecoration(
         color: scheme.surfaceContainerHigh,
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: warning.withValues(alpha: 0.45)),
+        border: Border.all(
+          color: (hasAddress && !widget.isConnected && !isEnabled)
+              ? scheme.outlineVariant
+              : accent.withValues(alpha: 0.45),
+        ),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -413,51 +547,129 @@ class _WolChecklistCardState extends State<WolChecklistCard> {
         children: [
           Row(
             children: [
-              Icon(Icons.checklist_rounded, size: 15, color: warning),
+              Icon(
+                isEnabled
+                    ? Icons.check_circle_outline_rounded
+                    : Icons.checklist_rounded,
+                size: 15,
+                color: accent,
+              ),
               const SizedBox(width: 6),
               Expanded(
                 child: Text(
                   title,
                   style: textTheme.labelMedium?.copyWith(
-                    color: warning,
+                    color: accent,
                     fontWeight: FontWeight.w700,
                   ),
                 ),
               ),
+              AnimatedSwitcher(
+                duration: animDuration,
+                child: Container(
+                  key: ValueKey('wol-pill-$pillLabel'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: accent.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: accent.withValues(alpha: 0.45)),
+                  ),
+                  child: Text(
+                    pillLabel,
+                    style: textTheme.labelSmall?.copyWith(
+                      color: accent,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ),
+              if (widget.isConnected && widget.onRefreshStatus != null)
+                IconButton(
+                  key: const Key('wol-refresh-btn'),
+                  tooltip: 'Kiểm tra lại trạng thái Wake-on-LAN',
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.all(4),
+                  constraints: const BoxConstraints(
+                    minWidth: 28,
+                    minHeight: 28,
+                  ),
+                  onPressed: _busy ? null : () => unawaited(_refresh()),
+                  icon: _refreshing
+                      ? const ThrottledSpinner(size: 13, strokeWidth: 1.8)
+                      : Icon(
+                          Icons.refresh_rounded,
+                          size: 16,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                ),
             ],
           ),
-          if (showLinux) ...[
-            const SizedBox(height: 8),
-            Text(
-              'Linux: bật magic packet trên card mạng và kiểm tra BIOS/UEFI (Wake-on-LAN / PME):',
-              style: textTheme.bodySmall?.copyWith(
-                color: scheme.onSurfaceVariant,
+          AnimatedSwitcher(
+            duration: animDuration,
+            child: _actionError == null
+                ? const SizedBox.shrink(key: ValueKey('wol-err-empty'))
+                : Padding(
+                    key: ValueKey('wol-err-$_actionError'),
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Text(
+                      _actionError!,
+                      key: const Key('wol-error'),
+                      style: textTheme.bodySmall?.copyWith(color: scheme.error),
+                    ),
+                  ),
+          ),
+          if (!isEnabled) ...[
+            if (showLinux) ...[
+              const SizedBox(height: 8),
+              Text(
+                widget.isConnected
+                    ? 'Linux: bật magic packet trên card mạng và kiểm tra BIOS/UEFI (Wake-on-LAN / PME). Bấm Chạy để mở terminal và tự nhập mật khẩu sudo:'
+                    : 'Linux: bật magic packet trên card mạng và kiểm tra BIOS/UEFI (Wake-on-LAN / PME). Kết nối tới máy chủ này để bấm Chạy trực tiếp:',
+                style: textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
               ),
-            ),
-            const SizedBox(height: 4),
-            _buildCommandBox(
-              context,
-              command: kLinuxWolCommand,
-              copyButtonKey: const Key('wol-copy-linux-cmd'),
-            ),
-          ],
-          if (showMac) ...[
-            const SizedBox(height: 8),
-            Text(
-              'macOS: chạy lệnh sau trong Terminal trên máy Mac để bật đánh thức qua mạng:',
-              style: textTheme.bodySmall?.copyWith(
-                color: scheme.onSurfaceVariant,
+              const SizedBox(height: 6),
+              _buildCommandBox(
+                context,
+                command: linuxCmd,
+                copyButtonKey: const Key('wol-copy-linux-cmd'),
+                runButtonKey: const Key('wol-run-linux-cmd'),
               ),
-            ),
-            const SizedBox(height: 4),
-            _buildCommandBox(
-              context,
-              command: kMacOsWolCommand,
-              copyButtonKey: const Key('wol-copy-macos-cmd'),
-            ),
+            ],
+            if (showMac) ...[
+              const SizedBox(height: 8),
+              Text(
+                widget.isConnected
+                    ? 'macOS: chạy lệnh sau trên máy Mac để bật đánh thức qua mạng. Bấm Chạy để mở terminal và tự nhập mật khẩu sudo:'
+                    : 'macOS: chạy lệnh sau trên máy Mac để bật đánh thức qua mạng. Kết nối tới máy chủ này để bấm Chạy trực tiếp:',
+                style: textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 6),
+              _buildCommandBox(
+                context,
+                command: kMacOsWolCommand,
+                copyButtonKey: const Key('wol-copy-macos-cmd'),
+                runButtonKey: const Key('wol-run-macos-cmd'),
+              ),
+            ],
           ],
         ],
       ),
+    );
+
+    if (reduceMotion) return card;
+
+    return AnimatedSize(
+      duration: animDuration,
+      curve: Curves.easeOutCubic,
+      alignment: Alignment.topLeft,
+      child: card,
     );
   }
 
@@ -465,9 +677,15 @@ class _WolChecklistCardState extends State<WolChecklistCard> {
     BuildContext context, {
     required String command,
     required Key copyButtonKey,
+    required Key runButtonKey,
   }) {
     final scheme = context.scheme;
+    final textTheme = Theme.of(context).textTheme;
     final copied = _copiedCommand == command;
+    final isRunningThis = _runningCommand == command;
+    final hasAddress = (widget.serverAddress ?? '').trim().isNotEmpty;
+    final canRun = widget.isConnected && hasAddress && !_busy;
+
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
       decoration: BoxDecoration(
@@ -475,30 +693,63 @@ class _WolChecklistCardState extends State<WolChecklistCard> {
         borderRadius: BorderRadius.circular(8),
         border: Border.all(color: scheme.outlineVariant),
       ),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Expanded(
-            child: SelectableText(
-              command,
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                fontFamily: 'monospace',
-                color: scheme.onSurface,
-              ),
+          SelectableText(
+            command,
+            style: textTheme.bodySmall?.copyWith(
+              fontFamily: 'monospace',
+              fontSize: 11.5,
+              color: scheme.onSurface,
             ),
           ),
-          const SizedBox(width: 6),
-          TextButton.icon(
-            key: copyButtonKey,
-            onPressed: () => unawaited(_copyCommand(command)),
-            icon: Icon(
-              copied ? Icons.check_rounded : Icons.copy_rounded,
-              size: 14,
-            ),
-            label: Text(copied ? 'Đã sao chép' : 'Sao chép'),
-            style: TextButton.styleFrom(
-              visualDensity: VisualDensity.compact,
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-            ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.end,
+            children: [
+              TextButton.icon(
+                key: copyButtonKey,
+                onPressed: () => unawaited(_copyCommand(command)),
+                icon: Icon(
+                  copied ? Icons.check_rounded : Icons.copy_rounded,
+                  size: 14,
+                ),
+                label: Text(
+                  copied ? 'Đã sao chép' : 'Sao chép',
+                  style: textTheme.labelSmall,
+                ),
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                ),
+              ),
+              FilledButton.tonalIcon(
+                key: runButtonKey,
+                style: FilledButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 4,
+                  ),
+                ),
+                onPressed: canRun ? () => unawaited(_runCommand(command)) : null,
+                icon: isRunningThis
+                    ? const ThrottledSpinner(size: 13, strokeWidth: 1.8)
+                    : const Icon(Icons.play_arrow_rounded, size: 16),
+                label: Text(
+                  isRunningThis ? 'Đang mở terminal…' : 'Chạy',
+                  style: textTheme.labelSmall?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
           ),
         ],
       ),

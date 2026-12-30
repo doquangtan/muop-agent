@@ -805,6 +805,8 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
     color: colorScheme.outlineVariant,
   );
 
+  bool get _canShowUnlock => _isRemoteTarget && _status.screenLocked;
+
   bool get _unlockButtonDisabled =>
       _switchingScreen || _stoppingScreen || _status.starting;
 
@@ -967,19 +969,19 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
                           ? null
                           : _backToMonitor,
                     ),
-                  if (_isRemoteTarget || control.isNotEmpty)
+                  if (_canShowUnlock || control.isNotEmpty)
                     _bannerDivider(colorScheme),
-                  if (_isRemoteTarget)
-                    _bannerIcon(
-                      key: const Key('screen-unlock-btn'),
-                      tooltip: _unlockTooltip(),
-                      icon: Icons.lock_open_rounded,
-                      onPressed: _unlockButtonDisabled
-                          ? null
-                          : () => unawaited(_openUnlockSheet()),
-                    ),
-                  ...control,
                 ],
+                if (_canShowUnlock)
+                  _bannerIcon(
+                    key: const Key('screen-unlock-btn'),
+                    tooltip: _unlockTooltip(),
+                    icon: Icons.lock_open_rounded,
+                    onPressed: _unlockButtonDisabled
+                        ? null
+                        : () => unawaited(_openUnlockSheet()),
+                  ),
+                if (_live) ...control,
                 ...[
                   if (_live) _bannerDivider(colorScheme),
                   _bannerIcon(
@@ -1242,7 +1244,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
                       child: RemoteKeyboardBar(
                         compact: true,
                         onInput: _sendInput,
-                        onOpenUnlock: _openUnlockSheet,
+                        onOpenUnlock: _canShowUnlock ? _openUnlockSheet : null,
                         onClose: () => setState(() => _showKeyboardBar = false),
                       ),
                     )
@@ -1352,7 +1354,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
                   ? const ThrottledSpinner(size: 18, strokeWidth: 2)
                   : const Icon(Icons.monitor_rounded, size: 20),
             ),
-          if (_live && _isRemoteTarget)
+          if (_live && _canShowUnlock)
             IconButton(
               key: const Key('fullscreen-unlock'),
               tooltip: _unlockTooltip(),
@@ -1800,7 +1802,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
                     padding: const EdgeInsets.only(top: 8),
                     child: RemoteKeyboardBar(
                       onInput: _sendInput,
-                      onOpenUnlock: _openUnlockSheet,
+                      onOpenUnlock: _canShowUnlock ? _openUnlockSheet : null,
                       onClose: () => setState(() => _showKeyboardBar = false),
                     ),
                   )

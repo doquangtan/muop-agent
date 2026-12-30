@@ -32,22 +32,14 @@ bool shouldWarnUnencryptedPinTransport(String serverAddress) {
   return true;
 }
 
-/// Dựng chuỗi sự kiện gửi tới `POST /api/screen/input` cho mở khóa màn hình:
-/// 1) Nhấn-nhả phím đánh thức màn khóa (`Escape` hoặc `Space`) rồi chờ [wakeDelayMs] (300 ms).
-/// 2) Gõ từng ký tự của mã PIN/mật khẩu (mỗi ký tự một sự kiện `text`).
-/// 3) Nhấn-nhả phím `Enter`.
-List<Map<String, dynamic>> buildUnlockPinEvents(
-  String pin, {
-  String wakeKey = 'Escape',
-  int wakeDelayMs = kUnlockWakeDelayMs,
-}) {
+/// Dựng chuỗi sự kiện gửi tới `screen:secret-input` cho mở khóa màn hình:
+/// Đánh thức bằng Space rồi xóa khoảng trắng trước khi nhập mã và nhấn Enter.
+List<Map<String, dynamic>> buildUnlockPinEvents(String pin) {
   final events = <Map<String, dynamic>>[
-    <String, dynamic>{'type': 'key_down', 'key': wakeKey},
-    <String, dynamic>{
-      'type': 'key_up',
-      'key': wakeKey,
-      'delayMs': wakeDelayMs,
-    },
+    const {'type': 'key_down', 'key': 'Space'},
+    const {'type': 'key_up', 'key': 'Space', 'delayMs': kUnlockWakeDelayMs},
+    const {'type': 'key_down', 'key': 'Backspace'},
+    const {'type': 'key_up', 'key': 'Backspace'},
   ];
   for (final rune in pin.runes) {
     events.add(<String, dynamic>{
@@ -79,7 +71,7 @@ Future<void> showScreenUnlockSheet(
   );
 }
 
-/// Bảng nhập mã PIN/mật khẩu gửi tới màn hình khóa của máy chủ qua `POST /api/screen/input` (`secret: true`).
+/// Bảng nhập mã PIN/mật khẩu gửi tới màn hình khóa của máy chủ qua `screen:secret-input` (`secret: true`).
 /// Không lưu mã PIN ở bất kỳ bộ nhớ bền vững hay state sống lâu nào và xóa ô nhập ngay sau khi gửi hoặc lỗi.
 class ScreenUnlockSheet extends StatefulWidget {
   const ScreenUnlockSheet({
@@ -102,7 +94,6 @@ class _ScreenUnlockSheetState extends State<ScreenUnlockSheet> {
   final FocusNode _pinFocus = FocusNode();
 
   bool _numericKeyboard = true;
-  String _wakeKey = 'Escape';
   bool _sending = false;
   bool _sentSuccess = false;
   String _error = '';
@@ -137,7 +128,7 @@ class _ScreenUnlockSheetState extends State<ScreenUnlockSheet> {
       return;
     }
 
-    final events = buildUnlockPinEvents(pin, wakeKey: _wakeKey);
+    final events = buildUnlockPinEvents(pin);
     // Quy tắc 00.1 & 00.6: phản hồi bận ngay trong một khung hình và khóa nút chống bấm đúp
     setState(() {
       _sending = true;
@@ -151,6 +142,7 @@ class _ScreenUnlockSheetState extends State<ScreenUnlockSheet> {
         secret: true,
       );
       // Xóa ô nhập NGAY sau khi gửi xong
+      if (!mounted) return;
       _pinController.clear();
       widget.onStatusUpdated?.call(latest);
       if (!mounted) return;
@@ -161,6 +153,7 @@ class _ScreenUnlockSheetState extends State<ScreenUnlockSheet> {
       });
     } catch (e) {
       // Xóa ô nhập NGAY khi xảy ra lỗi/timeout
+      if (!mounted) return;
       _pinController.clear();
       final message = _formatError(e);
       // Đối soát trạng thái thật từ máy chủ sau lỗi/timeout (quy tắc 00.4 & 00.5)
@@ -229,7 +222,7 @@ class _ScreenUnlockSheetState extends State<ScreenUnlockSheet> {
               ),
               const SizedBox(height: 6),
               Text(
-                'Hệ thống sẽ gửi phím đánh thức màn khóa, từng ký tự mã rồi phím Enter. Mã không được lưu trên thiết bị.',
+                'App sẽ đánh thức màn hình bằng Space, xóa khoảng trắng, nhập mã rồi nhấn Enter. Mã không được lưu trên thiết bị.',
                 style: textTheme.bodySmall?.copyWith(
                   color: scheme.onSurfaceVariant,
                 ),
@@ -302,33 +295,6 @@ class _ScreenUnlockSheetState extends State<ScreenUnlockSheet> {
                     onSelected: _sending
                         ? null
                         : (_) => setState(() => _numericKeyboard = false),
-                  ),
-                  const SizedBox(width: 4),
-                  Text(
-                    'Đánh thức:',
-                    style: textTheme.labelMedium?.copyWith(
-                      color: scheme.onSurfaceVariant,
-                    ),
-                  ),
-                  ChoiceChip(
-                    key: const Key('screen-unlock-wake-escape'),
-                    label: const Text('Escape'),
-                    selected: _wakeKey == 'Escape',
-                    showCheckmark: false,
-                    visualDensity: VisualDensity.compact,
-                    onSelected: _sending
-                        ? null
-                        : (_) => setState(() => _wakeKey = 'Escape'),
-                  ),
-                  ChoiceChip(
-                    key: const Key('screen-unlock-wake-space'),
-                    label: const Text('Space'),
-                    selected: _wakeKey == 'Space',
-                    showCheckmark: false,
-                    visualDensity: VisualDensity.compact,
-                    onSelected: _sending
-                        ? null
-                        : (_) => setState(() => _wakeKey = 'Space'),
                   ),
                 ],
               ),
@@ -431,7 +397,7 @@ class _ScreenUnlockSheetState extends State<ScreenUnlockSheet> {
                               const SizedBox(width: 8),
                               Expanded(
                                 child: Text(
-                                  'Đã gửi mã mở khóa. Nếu màn hình vẫn khóa, hãy kiểm tra lại mã hoặc thử phím đánh thức Space.',
+                                  'Máy chủ đã xác nhận mở khóa.',
                                   style: textTheme.bodySmall?.copyWith(
                                     color: statusColors.success,
                                   ),
@@ -455,7 +421,7 @@ class _ScreenUnlockSheetState extends State<ScreenUnlockSheet> {
                 label: AnimatedSwitcher(
                   duration: animDuration,
                   child: Text(
-                    _sending ? 'Đang gửi mã…' : 'Mở khóa',
+                    _sending ? 'Đang mở khóa…' : 'Mở khóa',
                     key: ValueKey(_sending ? 'busy' : 'idle'),
                   ),
                 ),

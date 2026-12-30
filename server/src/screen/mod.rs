@@ -21,6 +21,8 @@ pub mod mac_input;
 pub mod mac_permissions;
 pub mod portal;
 pub mod tiles;
+pub mod uinput_install;
+mod unlock;
 pub mod window;
 
 use crate::desktop::{ledger, policy, policy::PointerPolicy};
@@ -33,6 +35,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::process::Child;
 use tokio::runtime::Handle;
 use tokio::sync::{watch, Mutex as AsyncMutex, Notify};
@@ -98,6 +101,8 @@ pub struct ScreenStatus {
     pub source: String,
     /// Cửa sổ đang quay khi `source == "window"`
     pub active_window: Option<window::ActiveWindow>,
+    /// Máy chủ đang ở màn hình khóa (Linux: GNOME ScreenSaver/logind, macOS: CGSession)
+    pub screen_locked: bool,
 }
 
 /// Một khung JPEG đầy đủ lấy từ `TileHub` cho REST / MCP
@@ -353,6 +358,8 @@ pub struct ScreenManager {
     want_stream: AtomicBool,
     /// Đã thất bại khôi phục âm thầm vì thiếu/sai token; chặn mở lại portal cho tới khi người dùng tự bật lại.
     reapproval_required: AtomicBool,
+    /// Trạng thái màn hình khóa hiện tại (cập nhật realtime qua D-Bus trên Linux / CGSession trên macOS).
+    screen_locked: AtomicBool,
     /// Khóa tuần tự hóa thao tác khôi phục sau wake (idempotent giữa PrepareForSleep và REST).
     resume_lock: AsyncMutex<()>,
     generation: AtomicU64,
@@ -389,6 +396,7 @@ impl ScreenManager {
             mac_granted: Mutex::new(None),
             want_stream: AtomicBool::new(false),
             reapproval_required: AtomicBool::new(false),
+            screen_locked: AtomicBool::new(false),
             resume_lock: AsyncMutex::new(()),
             generation: AtomicU64::new(0),
             start_gen: AtomicU64::new(0),
@@ -440,6 +448,30 @@ impl ScreenManager {
                 }
             }
         }
+        self.start_lock_watcher();
+    }
+
+    /// Theo dõi trạng thái khóa/mở khóa màn hình theo thời gian thực để phát `screen:status`
+    /// khi thay đổi (Linux: tín hiệu D-Bus `ScreenSaver.ActiveChanged`; macOS: `CGSession`).
+    fn start_lock_watcher(self: &Arc<Self>) {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        if STARTED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let this = self.clone();
+        let spawn = |rt: &Handle| {
+            #[cfg(target_os = "linux")]
+            rt.spawn(watch_linux_lock_state(this));
+            #[cfg(target_os = "macos")]
+            rt.spawn(watch_mac_lock_state(this));
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let _ = this;
+        };
+        if let Some(rt) = self.rt.clone() {
+            spawn(&rt);
+        } else if let Ok(rt) = Handle::try_current() {
+            spawn(&rt);
+        }
     }
 
     /// Linux: chạy task nền lắng nghe `org.freedesktop.login1.Manager.PrepareForSleep` trên system D-Bus.
@@ -470,7 +502,28 @@ impl ScreenManager {
     }
 
     pub fn status(&self) -> ScreenStatus {
-        self.status.lock().map(|s| s.clone()).unwrap_or_default()
+        let mut s = self.status.lock().map(|s| s.clone()).unwrap_or_default();
+        s.screen_locked = self.screen_locked.load(Ordering::SeqCst);
+        s
+    }
+
+    /// Cập nhật cờ `screen_locked`; chỉ phát `screen:status` khi trạng thái thật sự đổi.
+    pub(super) fn set_screen_locked(&self, locked: bool) {
+        let prev = self.screen_locked.swap(locked, Ordering::SeqCst);
+        if prev != locked {
+            tracing::info!("🔒 Trạng thái khóa màn hình máy chủ đổi: {prev} -> {locked}");
+            self.emit_status();
+        }
+    }
+
+    /// Đọc lại trạng thái khóa từ hệ điều hành (bỏ qua trong unit test để không phụ thuộc desktop thật).
+    pub async fn refresh_lock_state(&self) {
+        if cfg!(test) {
+            return;
+        }
+        if let Some(locked) = unlock::is_screen_locked().await {
+            self.set_screen_locked(locked);
+        }
     }
 
     /// Checkbox của tray: đang bật (kể cả lúc chờ xác nhận)
@@ -689,11 +742,15 @@ impl ScreenManager {
                 return after;
             }
         }
-        if current.streaming {
-            self.stop_internal(false).await;
-        }
         tracing::info!("📺 Bật quyền điều khiển màn hình qua portal");
-        self.start_portal(true, index).await;
+        self.start_portal_with_restore_opts(
+            true,
+            load_remote_restore_token(),
+            index,
+            false,
+            current.streaming,
+        )
+        .await;
         self.status()
     }
 
@@ -1685,7 +1742,7 @@ impl ScreenManager {
                 token,
             } => {
                 self.reset_source_to_monitor();
-                self.start_portal_with_restore_opts(with_control, Some(token), None, true)
+                self.start_portal_with_restore_opts(with_control, Some(token), None, true, false)
                     .await;
                 let st = self.status();
                 if st.streaming {
@@ -1846,8 +1903,22 @@ impl ScreenManager {
         restore: Option<String>,
         index: Option<usize>,
     ) {
-        self.start_portal_with_restore_opts(with_control, restore, index, false)
+        self.start_portal_with_restore_opts(with_control, restore, index, false, false)
             .await;
+    }
+
+    fn portal_failed(&self, generation: u64, error: String) {
+        self.update_status(|s| {
+            if *self.cancel_tx.borrow() != generation {
+                return;
+            }
+            s.starting = false;
+            if s.streaming {
+                s.control_error = error;
+            } else {
+                s.error = error;
+            }
+        });
     }
 
     async fn start_portal_with_restore_opts(
@@ -1856,6 +1927,7 @@ impl ScreenManager {
         restore: Option<String>,
         index: Option<usize>,
         silent: bool,
+        upgrade: bool,
     ) {
         if silent && restore.as_deref().map(str::trim).unwrap_or("").is_empty() {
             self.reapproval_required.store(true, Ordering::SeqCst);
@@ -1866,7 +1938,10 @@ impl ScreenManager {
             });
             return;
         }
-        if self.running.lock().await.is_some() {
+        // Giữ phiên chỉ xem cho đến khi phiên mới có quyền và xuất được hình.
+        let running = self.running.lock().await;
+        let previous = running.as_ref().map(|r| r.generation);
+        if previous.is_some() != upgrade || self.status().starting {
             return;
         }
         let my_gen = self.bump_start_gen();
@@ -1878,7 +1953,7 @@ impl ScreenManager {
             s.control_error.clear();
         });
 
-        capture::kill_orphan_captures();
+        drop(running);
         let (opened_res, timed_out) = if silent {
             let (portal_cancel_tx, portal_cancel_rx) = watch::channel(my_gen);
             let timed_out_flag = Arc::new(AtomicBool::new(false));
@@ -1901,21 +1976,29 @@ impl ScreenManager {
                     }
                 }
             });
-            let res =
-                portal::open_cancellable(restore, with_control, Some(portal_cancel_rx), my_gen)
-                    .await;
+            let res = portal::open_cancellable(
+                restore,
+                with_control,
+                false,
+                Some(portal_cancel_rx),
+                my_gen,
+            )
+            .await;
             bridge.abort();
             (res, timed_out_flag.load(Ordering::SeqCst))
         } else {
             let res =
-                portal::open_cancellable(restore, with_control, Some(cancel_rx), my_gen).await;
+                portal::open_cancellable(restore, with_control, !upgrade, Some(cancel_rx), my_gen)
+                    .await;
             (res, false)
         };
         let opened = match opened_res {
             Ok(o) => o,
             Err(e) => {
                 let cancelled_externally = *self.cancel_tx.borrow() != my_gen;
-                if silent {
+                if e == portal::LOCKED {
+                    self.portal_failed(my_gen, e);
+                } else if silent {
                     match classify_silent_portal_error(timed_out, cancelled_externally, &e) {
                         SilentPortalFailure::ExternalCancel => {
                             tracing::info!("📺 Đã hủy khôi phục chia sẻ màn hình");
@@ -1934,10 +2017,7 @@ impl ScreenManager {
                     }
                 } else if !cancelled_externally {
                     tracing::warn!("Không mở được quay màn hình: {e}");
-                    self.update_status(|s| {
-                        s.starting = false;
-                        s.error = e;
-                    });
+                    self.portal_failed(my_gen, e);
                 } else {
                     tracing::info!("📺 Đã hủy chờ xác nhận chia sẻ màn hình");
                 }
@@ -1947,6 +2027,9 @@ impl ScreenManager {
         if *self.cancel_tx.borrow() != my_gen {
             opened.session.close().await;
             return;
+        }
+        if !upgrade && !crate::infra::isolation::is_isolated() {
+            capture::kill_orphan_captures();
         }
         if let Some(tok) = opened
             .restore_token
@@ -1960,6 +2043,11 @@ impl ScreenManager {
             }
         }
 
+        if upgrade && !opened.control_enabled {
+            opened.session.close().await;
+            self.portal_failed(my_gen, "Phiên mới chưa được cấp quyền điều khiển.".into());
+            return;
+        }
         let chosen = self
             .requested_screen(index)
             .min(opened.streams.len().saturating_sub(1));
@@ -2009,10 +2097,7 @@ impl ScreenManager {
             Err(e) => {
                 opened.session.close().await;
                 if *self.cancel_tx.borrow() == my_gen {
-                    self.update_status(|s| {
-                        s.starting = false;
-                        s.error = format!("Không nhân bản được PipeWire fd: {e}");
-                    });
+                    self.portal_failed(my_gen, format!("Không nhân bản được PipeWire fd: {e}"));
                 }
                 return;
             }
@@ -2020,21 +2105,51 @@ impl ScreenManager {
         let source =
             capture::pipewire_source(std::os::fd::AsRawFd::as_raw_fd(&spawn_fd), target.node_id);
         let args = capture::pipeline_args(&source, out_w, out_h);
-        let (mut child, stdout) = match capture::spawn(args, Some(spawn_fd)) {
+        let (mut child, mut stdout) = match capture::spawn(args, Some(spawn_fd)) {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!("Không chạy được pipeline quay màn hình: {e}");
                 opened.session.close().await;
                 if *self.cancel_tx.borrow() == my_gen {
-                    self.update_status(|s| {
-                        s.starting = false;
-                        s.error = e;
-                    });
+                    self.portal_failed(my_gen, e);
                 }
                 return;
             }
         };
 
+        // Không ghi vào FrameHub chung trước khi biết có thể thay phiên cũ.
+        let mut first = Vec::new();
+        let ready = if upgrade {
+            first.resize(out_w as usize * out_h as usize * 3, 0);
+            matches!(
+                tokio::time::timeout(Duration::from_secs(5), stdout.read_exact(&mut first)).await,
+                Ok(Ok(_))
+            )
+        } else {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            true
+        };
+        let mut guard = self.running.lock().await;
+        if !ready
+            || !matches!(child.try_wait(), Ok(None))
+            || *self.cancel_tx.borrow() != my_gen
+            || guard.as_ref().map(|r| r.generation) != previous
+        {
+            drop(guard);
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            opened.session.close().await;
+            self.portal_failed(my_gen, "Không nhận được hình từ phiên chia sẻ mới.".into());
+            return;
+        }
+        if let Some(old) = guard.take() {
+            self.clear_input();
+            end_running(old).await;
+            self.close_parked_monitor().await;
+            self.frames.clear();
+            self.tiles.clear();
+        }
+        let stdout = std::io::Cursor::new(first).chain(stdout);
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         let manager = self.clone();
         let frames = self.frames.clone();
@@ -2043,35 +2158,6 @@ impl ScreenManager {
             capture::read_raw_frames(stdout, out_w, out_h, tiles, frames).await;
             manager.capture_ended(generation).await;
         });
-
-        // Kiểm tra nhanh: GStreamer chết ngay sau khi chạy (portal từ chối, node sai...)
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        if let Ok(Some(_)) = child.try_wait() {
-            reader.abort();
-            self.frames.clear();
-            self.tiles.clear();
-            opened.session.close().await;
-            if *self.cancel_tx.borrow() == my_gen {
-                self.update_status(|s| {
-                    s.starting = false;
-                    s.error =
-                        "Pipeline quay màn hình dừng ngay sau khi bật (xem log server)".into();
-                });
-            }
-            return;
-        }
-
-        let mut guard = self.running.lock().await;
-        if *self.cancel_tx.borrow() != my_gen || guard.is_some() {
-            drop(guard);
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            reader.abort();
-            self.frames.clear();
-            self.tiles.clear();
-            opened.session.close().await;
-            return;
-        }
 
         let control_ok = opened.control_enabled;
         let control_err = opened.control_error;
@@ -2136,8 +2222,28 @@ impl ScreenManager {
             tracing::info!(
                 "📺 Tự bật quay màn hình (lần {attempt}/{AUTOSTART_ATTEMPTS}, điều khiển: {with_control})"
             );
+            let mut cancelled = self.cancel_tx.subscribe();
+            let expected = (*cancelled.borrow()).wrapping_add(1);
             self.start_portal(with_control, None).await;
             let status = self.status();
+            if status.error == portal::LOCKED {
+                // Không thử lại định kỳ khi khóa. Dừng hoặc đổi nguồn hủy luôn
+                // lần khôi phục sau mở khóa, kể cả khi tín hiệu tới muộn.
+                cancelled.borrow_and_update();
+                if *cancelled.borrow() != expected {
+                    return;
+                }
+                tokio::select! {
+                    _ = cancelled.changed() => return,
+                    result = portal::wait_for_unlock() => {
+                        if result.is_err() || *cancelled.borrow() != expected || self.is_active() {
+                            return;
+                        }
+                    }
+                }
+                self.start_portal(with_control, None).await;
+                return;
+            }
             if status.streaming || status.error.contains("Đã hủy") {
                 return;
             }
@@ -2321,6 +2427,7 @@ async fn watch_linux_prepare_for_sleep(manager: Arc<ScreenManager>) {
                 let mgr = manager.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(RESUME_SETTLE_DELAY).await;
+                    mgr.refresh_lock_state().await;
                     let outcome = mgr.resume_after_wake().await;
                     tracing::info!("📺 Kết quả khôi phục stream sau suspend: {outcome:?}");
                 });
@@ -2331,6 +2438,57 @@ async fn watch_linux_prepare_for_sleep(manager: Arc<ScreenManager>) {
         }
     }
     tracing::warn!("📺 Luồng tín hiệu PrepareForSleep trên system D-Bus đã kết thúc");
+}
+
+/// Linux: lắng nghe sự kiện `org.gnome.ScreenSaver.ActiveChanged(bool)` trên session D-Bus
+/// để phát `screen:status` ngay khi màn hình khóa hoặc mở khóa (không polling từ client).
+#[cfg(target_os = "linux")]
+async fn watch_linux_lock_state(manager: Arc<ScreenManager>) {
+    manager.refresh_lock_state().await;
+    loop {
+        let proxy = match portal::screensaver().await {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::debug!("🔒 Chưa kết nối được org.gnome.ScreenSaver: {e}");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+        };
+        manager.refresh_lock_state().await;
+        let mut signals = match proxy.receive_signal("ActiveChanged").await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::debug!("🔒 Không đăng ký được ActiveChanged: {e}");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+        };
+        tracing::info!("🔒 Đang lắng nghe trạng thái khóa màn hình GNOME (ScreenSaver.ActiveChanged)");
+        while let Some(msg) = signals.next().await {
+            if let Ok(active) = msg.body().deserialize::<bool>() {
+                manager.set_screen_locked(active);
+                let mgr = manager.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    mgr.refresh_lock_state().await;
+                });
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+/// macOS: theo dõi `CGSSessionScreenIsLocked` trong tiến trình (không spawn subprocess)
+/// và chỉ phát `screen:status` khi trạng thái khóa thay đổi.
+#[cfg(target_os = "macos")]
+async fn watch_mac_lock_state(manager: Arc<ScreenManager>) {
+    manager.refresh_lock_state().await;
+    let mut ticker = tokio::time::interval(Duration::from_secs(2));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticker.tick().await;
+        manager.refresh_lock_state().await;
+    }
 }
 
 fn portal_screen_infos(streams: &[portal::PortalStreamInfo], active: usize) -> Vec<ScreenInfo> {
@@ -2672,6 +2830,71 @@ mod tests {
                 before + if allowed { 2 } else { 0 }
             );
         }
+    }
+
+    #[tokio::test]
+    async fn portal_failure_preserves_view_and_ignores_late_errors_after_stop() {
+        let (_svc, io) = SocketIo::new_svc();
+        let manager = ScreenManager::new(io);
+        manager.update_status(|s| {
+            s.streaming = true;
+            s.starting = true;
+            s.active_screen = 1;
+            s.viewer_url = "viewer".into();
+        });
+        manager.frames.publish(vec![1, 2, 3]);
+        let generation = manager.bump_start_gen();
+        manager.portal_failed(generation, portal::LOCKED.into());
+        let status = manager.status();
+        assert!(status.streaming && !status.starting && !status.control_available);
+        assert!(status.error.is_empty());
+        assert_eq!(status.control_error, portal::LOCKED);
+        assert_eq!(status.active_screen, 1);
+        assert_eq!(status.viewer_url, "viewer");
+        assert_eq!(manager.frames.latest().unwrap().jpeg, [1, 2, 3]);
+        manager.stop().await;
+        manager.portal_failed(generation, "lỗi cũ".into());
+        assert!(manager.status().error.is_empty());
+        assert!(!manager.status().streaming);
+        manager.portal_failed(manager.bump_start_gen(), portal::LOCKED.into());
+        assert_eq!(manager.status().error, portal::LOCKED);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "Chạy riêng với MUOP_ISOLATED=1 và D-Bus thử nghiệm không có portal"]
+    async fn rejected_control_upgrade_keeps_running_capture() {
+        crate::infra::isolation::validate().unwrap();
+        assert!(crate::infra::isolation::is_isolated());
+        let (_svc, io) = SocketIo::new_svc();
+        let manager = ScreenManager::new(io);
+        let child = tokio::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        *manager.running.lock().await = Some(Running {
+            generation: 7,
+            child,
+            reader: tokio::spawn(std::future::pending()),
+            monitor: None,
+            mac_screens: vec![],
+            active_screen: 0,
+            window: None,
+        });
+        manager.update_status(|s| s.streaming = true);
+        manager.frames.publish(vec![42]);
+        let status = manager.enable_control().await;
+        assert!(status.streaming && !status.starting && !status.control_available);
+        assert!(!status.control_error.is_empty());
+        assert_eq!(manager.frames.latest().unwrap().jpeg, [42]);
+        let mut running = manager.running.lock().await;
+        let capture = running.as_mut().unwrap();
+        assert_eq!(capture.child.id(), pid);
+        assert!(capture.child.try_wait().unwrap().is_none());
+        drop(running);
+        manager.stop().await;
     }
 
     #[tokio::test]

@@ -279,4 +279,96 @@ void main() {
       await tester.pump(const Duration(seconds: 2));
     },
   );
+
+  testWidgets(
+    'WolChecklistCard có nút Chạy giống thẻ Linux uinput: bận ngay, gọi terminal và đối soát sau khi đóng',
+    (tester) async {
+      final runCompleter = Completer<void>();
+      var refreshCalls = 0;
+      String? ranAddr;
+      String? ranCmd;
+
+      await tester.pumpWidget(
+        _wrapTestApp(
+          WolChecklistCard(
+            wolHint: 'disabled',
+            platform: 'linux',
+            nicName: 'enp5s0',
+            serverAddress: 'localhost',
+            isConnected: true,
+            onRefreshStatus: () async {
+              refreshCalls++;
+            },
+            onRunCommand: (context, address, command) {
+              ranAddr = address;
+              ranCmd = command;
+              return runCompleter.future;
+            },
+          ),
+        ),
+      );
+
+      final expectedCmd = buildLinuxWolCommand(nicName: 'enp5s0');
+      expect(find.text(expectedCmd), findsOneWidget);
+      expect(expectedCmd, contains('enp5s0'));
+
+      final runBtn = find.byKey(const Key('wol-run-linux-cmd'));
+      expect(tester.widget<ButtonStyleButton>(runBtn).onPressed, isNotNull);
+
+      await tester.tap(runBtn);
+      await tester.pump();
+      expect(find.text('Đang mở terminal…'), findsOneWidget);
+      expect(tester.widget<ButtonStyleButton>(runBtn).onPressed, isNull);
+      expect(ranAddr, 'localhost');
+      expect(ranCmd, expectedCmd);
+
+      runCompleter.complete();
+      await tester.pumpAndSettle();
+      expect(refreshCalls, 1);
+      expect(tester.widget<ButtonStyleButton>(runBtn).onPressed, isNotNull);
+    },
+  );
+
+  testWidgets(
+    'WolChecklistCard khóa nút Chạy khi chưa kết nối và ẩn hộp lệnh khi đã bật',
+    (tester) async {
+      await tester.pumpWidget(
+        _wrapTestApp(
+          const WolChecklistCard(
+            wolHint: 'unknown',
+            platform: 'macos',
+            serverAddress: '192.168.31.149',
+            isConnected: false,
+          ),
+          disableAnimations: true,
+        ),
+      );
+
+      expect(find.text(kMacOsWolCommand), findsOneWidget);
+      expect(
+        tester
+            .widget<ButtonStyleButton>(
+              find.byKey(const Key('wol-run-macos-cmd')),
+            )
+            .onPressed,
+        isNull,
+      );
+
+      await tester.pumpWidget(
+        _wrapTestApp(
+          const WolChecklistCard(
+            wolHint: 'enabled',
+            platform: 'macos',
+            serverAddress: '192.168.31.149',
+            isConnected: true,
+          ),
+          disableAnimations: true,
+        ),
+      );
+
+      expect(find.text('Đã bật'), findsOneWidget);
+      expect(find.text(kMacOsWolCommand), findsNothing);
+      expect(find.byKey(const Key('wol-run-macos-cmd')), findsNothing);
+    },
+  );
 }

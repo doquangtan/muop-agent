@@ -71,6 +71,13 @@ fn main() {
         mcp::run_stdio();
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("install-uinput") {
+        if let Err(error) = screen::uinput_install::run_cli_install() {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if matches!(
         std::env::args().nth(1).as_deref(),
         Some("release-keygen" | "release-sign" | "release-verify")

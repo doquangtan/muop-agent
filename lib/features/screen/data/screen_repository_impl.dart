@@ -29,7 +29,7 @@ const _enableControlTimeout = Duration(seconds: 185);
 const _authorizePointerTimeout = Duration(seconds: 70);
 
 /// Thời gian chờ ack khi gửi lô phím bí mật qua socket `screen:secret-input`
-const _secretInputTimeout = Duration(seconds: 15);
+const _secretInputTimeout = Duration(seconds: 18);
 
 /// Nghỉ trước khi thử lại khi mất kết nối; tăng dần tới mức trần
 const _retryBase = Duration(milliseconds: 600);
@@ -155,25 +155,29 @@ class ScreenRepositoryImpl
     }
     String? opError;
     try {
-      final ack = await _gateway
-          .emitWithAck('screen:secret-input', <String, dynamic>{
-            'events': events,
-          })
-          .timeout(_secretInputTimeout);
-      if (ack is Map) {
-        final rawStatus = ack['status'];
-        if (rawStatus is Map) {
-          _emitStatus(
-            ScreenStatus.fromJson(Map<String, dynamic>.from(rawStatus)),
-          );
-        }
-        final ok = ack['ok'] == true;
-        if (!ok) {
-          final err = '${ack['error'] ?? ''}'.trim();
-          opError = err.isEmpty ? 'Không gửi được mã mở khóa.' : err;
-        }
-      } else {
+      // Chỉ gửi mã khi máy đang khóa và có kênh nhập đã cấp quyền.
+      final check = await _gateway
+          .emitWithAck('screen:unlock-check', const <String, dynamic>{})
+          .timeout(const Duration(seconds: 5));
+      if (check is! Map) {
         opError = 'Phản hồi gửi mã mở khóa từ máy chủ không hợp lệ.';
+      } else if (check['ok'] != true) {
+        final reason = '${check['error'] ?? ''}'.trim();
+        opError = reason.isEmpty ? 'Máy chủ chưa sẵn sàng để mở khóa.' : reason;
+      } else if (base != _baseUrlOf()) {
+        opError = 'Máy chủ đã thay đổi. Không gửi mã.';
+      } else {
+        final ack = await _gateway
+            .emitWithAck('screen:secret-input', <String, dynamic>{
+              'events': events,
+            })
+            .timeout(_secretInputTimeout);
+        if (ack is! Map || ack['ok'] != true || ack['unlocked'] != true) {
+          final reason = ack is Map ? '${ack['error'] ?? ''}'.trim() : '';
+          opError = reason.isEmpty
+              ? 'Chưa xác nhận được máy chủ đã mở khóa.'
+              : reason;
+        }
       }
     } on TimeoutException {
       opError = 'Máy chủ không phản hồi. Có thể máy chủ đang chạy bản cũ chưa hỗ trợ nhập mã mở khóa, hãy cập nhật máy chủ.';

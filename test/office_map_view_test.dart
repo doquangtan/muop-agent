@@ -1241,6 +1241,11 @@ void main() {
           );
           expect(sprite.loungeAction, plan0[id]!.action);
         }
+        // Nền được nướng chia nhỏ mỗi khung một tile: chờ nướng xong rồi mới
+        // kiểm không còn khung nào được lịch.
+        for (var i = 0; i < 12 && tester.binding.hasScheduledFrame; i++) {
+          await tester.pump();
+        }
         expect(tester.hasRunningAnimations, isFalse);
         expect(tester.binding.hasScheduledFrame, isFalse);
         expect(tester.takeException(), isNull);

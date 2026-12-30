@@ -3,7 +3,9 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show mapEquals;
+import 'package:flutter/foundation.dart'
+    show ValueListenable, mapEquals, visibleForTesting;
+import 'package:flutter/scheduler.dart' show SchedulerBinding;
 import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/theme/app_theme.dart';
@@ -14,6 +16,7 @@ import 'package:muop_agent/features/office_map/presentation/furniture/office_iso
 import 'package:muop_agent/features/office_map/presentation/furniture/office_palette.dart';
 import 'package:muop_agent/features/office_map/presentation/office_floor_plan.dart';
 import 'package:muop_agent/features/office_map/presentation/office_layout.dart';
+import 'package:muop_agent/features/office_map/presentation/office_world_bake.dart';
 
 /// Vẽ nền văn phòng 2.5D chi tiết cắt lớp isometric theo [OfficeLayout].
 ///
@@ -24,7 +27,7 @@ import 'package:muop_agent/features/office_map/presentation/office_layout.dart';
 /// tường kính phản chiếu, cửa sổ ngoài và toàn bộ nội thất vẽ bằng
 /// [OfficeFurniturePainterKit] sắp xếp độ sâu chính xác cùng tường.
 class OfficeFloorPainter extends CustomPainter {
-  const OfficeFloorPainter({
+  OfficeFloorPainter({
     required this.layout,
     required this.origin,
     required this.scheme,
@@ -35,7 +38,10 @@ class OfficeFloorPainter extends CustomPainter {
     this.highlightedRoomId,
     this.zoneLabels = const {},
     this.labelFontFamily,
-  });
+    this.bake,
+    this.bakeLevel,
+    @visibleForTesting this.syncBuildForTest = false,
+  }) : super(repaint: _mergeRepaint(bake, bakeLevel, _coldBuildProgress));
 
   final OfficeLayout layout;
   final Offset origin;
@@ -54,6 +60,25 @@ class OfficeFloorPainter extends CustomPainter {
   /// Họ phông chữ thừa kế từ theme cho nhãn phòng vẽ trên sàn.
   final String? labelFontFamily;
 
+  /// Bộ ảnh bitmap nền tĩnh đã nướng theo mức phóng (tùy chọn).
+  final OfficeWorldBake? bake;
+
+  /// Mức phóng mong muốn khi vẽ từ [bake] (tùy chọn).
+  final ValueListenable<OfficeBakeLevel>? bakeLevel;
+
+  /// Cờ chỉ dùng cho kiểm thử để so sánh pixel với cách dựng đồng bộ cũ.
+  @visibleForTesting
+  final bool syncBuildForTest;
+
+  static Listenable _mergeRepaint(
+    OfficeWorldBake? bake,
+    ValueListenable<OfficeBakeLevel>? bakeLevel,
+    Listenable coldBuildProgress,
+  ) {
+    if (bake == null && bakeLevel == null) return coldBuildProgress;
+    return Listenable.merge(<Listenable>[?bake, ?bakeLevel, coldBuildProgress]);
+  }
+
   // Hằng số hình học kiến trúc theo đơn vị ô lưới.
   static const double _outerWallThick = 0.17;
   static const double _outerGlassThick = 0.11;
@@ -70,6 +95,39 @@ class OfficeFloorPainter extends CustomPainter {
   static final LinkedHashMap<_PictureCacheKey, _CachedPictures> _pictureCache =
       LinkedHashMap<_PictureCacheKey, _CachedPictures>();
   static const int _maxCachedPictures = 4;
+
+  // Trạng thái dựng cache nền lần đầu theo từng bước nhỏ mỗi khung hình.
+  static const int _sceneBatchCount = 5;
+  static final ValueNotifier<int> _coldBuildProgress = ValueNotifier<int>(0);
+  static _ColdBuildState? _activeBuild;
+  static int _activeGeneration = 0;
+  static int? _scheduledCallbackId;
+
+  /// Tín hiệu tăng mỗi khi một bước dựng cache nền hoàn tất để painter vẽ nâng dần.
+  static ValueListenable<int> get coldBuildProgress => _coldBuildProgress;
+
+  /// Cache đầy đủ cho khóa hiện tại đã sẵn sàng để vẽ ngay hay chưa.
+  bool get isCacheReady => _pictureCache.containsKey(_cacheKey());
+
+  /// Đang có một tiến trình dựng cache nền từng bước chạy hay không.
+  @visibleForTesting
+  static bool get isColdBuildInProgress => _activeBuild != null;
+
+  /// Số bước đã hoàn thành của tiến trình dựng cache hiện tại.
+  @visibleForTesting
+  static int get activeBuildCompletedStepsForTest =>
+      _activeBuild?.completedSteps ?? 0;
+
+  /// Xóa toàn bộ cache hình học/Picture và hủy tiến trình dựng dở (dùng cho test).
+  @visibleForTesting
+  static void clearCacheForTest() {
+    _cancelActiveBuild();
+    for (final entry in _pictureCache.values) {
+      entry.dispose();
+    }
+    _pictureCache.clear();
+    _geometryCache = null;
+  }
 
   /// Trả về nhãn hiển thị trên sàn cho một phòng bất kỳ (phòng có zone logic
   /// ưu tiên dùng [zoneLabels], phòng trang trí dùng [OfficeRoomDef.label]).
@@ -94,22 +152,179 @@ class OfficeFloorPainter extends CustomPainter {
   Offset _project(double gx, double gy, [double gz = 0]) =>
       origin + layout.projection.toScreen(gx, gy, gz);
 
+  _PictureCacheKey _cacheKey() => _PictureCacheKey(
+    tileWidth: layout.projection.tileWidth,
+    origin: origin,
+    scheme: scheme,
+    status: status,
+    isDark: isDark,
+    highContrast: highContrast,
+  );
+
+  /// Trả về hai lớp [ui.Picture] đã sẵn sàng trong bộ nhớ đệm để nướng bitmap,
+  /// hoặc `null` nếu quá trình dựng cache nền chưa hoàn tất (không chặn UI).
+  ({ui.Picture floor, ui.Picture scene, Size worldSize})? bakeSourcesIfReady(
+    Size size,
+  ) {
+    final existing = _getCachedPictures(_cacheKey());
+    if (existing == null) return null;
+    return (
+      floor: existing.floorBase,
+      scene: existing.scene3d,
+      worldSize: size,
+    );
+  }
+
+  /// Xuất nguồn [ui.Picture] của hai lớp tĩnh (`floor`, `scene`) từ bộ nhớ đệm
+  /// hiện có cùng kích thước thế giới [size] để [OfficeWorldBake] nướng bitmap.
+  ///
+  /// Giữ tương thích với các caller hiện hữu (nếu cache chưa sẵn sẽ hoàn tất
+  /// đồng bộ); caller muốn không chặn UI nên dùng [bakeSourcesIfReady] kết hợp
+  /// lắng nghe [coldBuildProgress].
+  ({ui.Picture floor, ui.Picture scene, Size worldSize}) bakeSources(
+    Size size,
+  ) {
+    final key = _cacheKey();
+    final existing = _getCachedPictures(key);
+    if (existing != null) {
+      return (
+        floor: existing.floorBase,
+        scene: existing.scene3d,
+        worldSize: size,
+      );
+    }
+    final geometry = _resolveGeometry(layout);
+    final pictures = _resolvePictures(geometry, key: key);
+    return (
+      floor: pictures.floorBase,
+      scene: pictures.scene3d,
+      worldSize: size,
+    );
+  }
+
   @override
   void paint(Canvas canvas, Size size) {
     if (size.isEmpty) return;
 
-    final geometry = _resolveGeometry(layout);
-    final pictures = _resolvePictures(geometry);
+    final key = _cacheKey();
+    final desiredLevel = bakeLevel?.value ?? OfficeBakeLevel.mid;
+    final activeBakeLevel = bake?.bestReadyAtOrBelow(desiredLevel);
 
-    // 1. Nền bệ chữ L, sàn từng phòng theo chất liệu, bậc cửa và decal sàn.
-    canvas.drawPicture(pictures.floorBase);
+    // Chế độ đồng bộ phục vụ kiểm thử đối chiếu pixel với cách dựng cũ.
+    if (syncBuildForTest) {
+      final geometry = _resolveGeometry(layout);
+      _CachedPictures? pictures;
+      _CachedPictures resolveSync() =>
+          pictures ??= _resolvePictures(geometry, key: key);
 
-    // 2. Viền sáng phòng đang chọn & nhãn chìm trên sàn (nằm dưới tường và đồ).
+      final paintedFloor =
+          activeBakeLevel != null && bake!.paintFloor(canvas, activeBakeLevel);
+      if (!paintedFloor) {
+        canvas.drawPicture(resolveSync().floorBase);
+      }
+      _paintRoomHighlights(canvas);
+      _paintRoomLabels(canvas, geometry);
+      final paintedScene =
+          activeBakeLevel != null && bake!.paintScene(canvas, activeBakeLevel);
+      if (!paintedScene) {
+        canvas.drawPicture(resolveSync().scene3d);
+      }
+      return;
+    }
+
+    // Cache đã sẵn sàng đúng khóa: vẽ ngay như cũ, không trễ khung.
+    final cached = _getCachedPictures(key);
+    if (cached != null) {
+      final geometry = _resolveGeometry(layout);
+      final paintedFloor =
+          activeBakeLevel != null && bake!.paintFloor(canvas, activeBakeLevel);
+      if (!paintedFloor) {
+        canvas.drawPicture(cached.floorBase);
+      }
+      _paintRoomHighlights(canvas);
+      _paintRoomLabels(canvas, geometry);
+      final paintedScene =
+          activeBakeLevel != null && bake!.paintScene(canvas, activeBakeLevel);
+      if (!paintedScene) {
+        canvas.drawPicture(cached.scene3d);
+      }
+      return;
+    }
+
+    // Cache chưa xong: ưu tiên bitmap bake nếu có; thiếu lớp nào mới dựng từng bước.
+    final paintedFloor =
+        activeBakeLevel != null && bake!.paintFloor(canvas, activeBakeLevel);
+    _ColdBuildState? build;
+    if (!paintedFloor) {
+      build = _ensureActiveBuild(key);
+    }
+    final geometry =
+        (activeBakeLevel != null ? _resolveGeometry(layout) : null) ??
+        build?.geometry ??
+        _cachedGeometryIfMatches(layout);
+
+    // 1. Nền sàn: bitmap đã nướng -> floorBase đã ghi xong -> nền tạm phẳng rẻ.
+    if (!paintedFloor) {
+      final readyFloor = build?.floorBase;
+      if (readyFloor != null) {
+        canvas.drawPicture(readyFloor);
+      } else {
+        _paintPlaceholderFloor(canvas);
+      }
+    }
+
+    // 2. Viền sáng phòng đang chọn & nhãn chìm trên sàn (chờ hình học để không nhảy chỗ).
     _paintRoomHighlights(canvas);
-    _paintRoomLabels(canvas, geometry);
+    if (geometry != null) {
+      _paintRoomLabels(canvas, geometry);
+    }
 
-    // 3. Bóng chân tường, tường 3D (đặc/kính/cửa sổ/khung cửa) xen kẽ nội thất.
-    canvas.drawPicture(pictures.scene3d);
+    // 3. Cảnh 3D: bitmap đã nướng -> bóng + các lô đã xong đúng thứ tự độ sâu.
+    final paintedScene =
+        activeBakeLevel != null && bake!.paintScene(canvas, activeBakeLevel);
+    if (!paintedScene) {
+      build ??= _ensureActiveBuild(key);
+      final shadows = build.shadows;
+      if (shadows != null) {
+        canvas.drawPicture(shadows);
+      }
+      for (final batch in build.completedBatches) {
+        canvas.drawPicture(batch);
+      }
+    }
+  }
+
+  /// Vẽ nền tạm rẻ khi cache chưa dựng xong: mỗi phòng/hành lang là một ô sàn
+  /// phẳng đúng màu gốc và đúng vị trí, không họa tiết, không bóng, không nội thất.
+  void _paintPlaceholderFloor(Canvas canvas) {
+    final palette = OfficePalette(
+      scheme: scheme,
+      status: status,
+      isDark: isDark,
+      highContrast: highContrast,
+    );
+    final theme = _ArchitecturalColors(
+      scheme: scheme,
+      status: status,
+      palette: palette,
+      isDark: isDark,
+      highContrast: highContrast,
+    );
+    final iso = OfficeIsoPrimitives(project: _project);
+    final fillPaint = Paint()..style = PaintingStyle.fill;
+    final borderPaint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = highContrast ? 1.35 : 0.85
+      ..color = highContrast
+          ? palette.outline
+          : scheme.outlineVariant.withValues(alpha: isDark ? 0.50 : 0.65);
+
+    for (final area in [...layout.halls, ...layout.rooms]) {
+      final path = iso.floorRectPath(area.rect);
+      fillPaint.color = theme.floorBaseFor(area);
+      canvas.drawPath(path, fillPaint);
+      canvas.drawPath(path, borderPaint);
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -190,7 +405,10 @@ class OfficeFloorPainter extends CustomPainter {
 
       final anchor =
           geometry.roomLabelAnchors[room.id] ??
-          Offset(rect.center.dx, rect.bottom - math.min(0.62, rect.height * 0.14));
+          Offset(
+            rect.center.dx,
+            rect.bottom - math.min(0.62, rect.height * 0.14),
+          );
       final at = _project(anchor.dx, anchor.dy);
       canvas.save();
       canvas.translate(at.dx, at.dy);
@@ -205,19 +423,249 @@ class OfficeFloorPainter extends CustomPainter {
   // Cache Picture tĩnh theo (tileWidth, origin, scheme, status, isDark, highContrast)
   // ---------------------------------------------------------------------------
 
-  _CachedPictures _resolvePictures(_FloorGeometryCache geometry) {
-    final key = _PictureCacheKey(
-      tileWidth: layout.projection.tileWidth,
+  static _CachedPictures? _getCachedPictures(_PictureCacheKey key) {
+    final existing = _pictureCache.remove(key);
+    if (existing != null) {
+      _pictureCache[key] = existing;
+    }
+    return existing;
+  }
+
+  static void _storeCachedPictures(
+    _PictureCacheKey key,
+    _CachedPictures created,
+  ) {
+    final replaced = _pictureCache.remove(key);
+    replaced?.dispose();
+    _pictureCache[key] = created;
+    while (_pictureCache.length > _maxCachedPictures) {
+      final oldestKey = _pictureCache.keys.first;
+      final evicted = _pictureCache.remove(oldestKey);
+      evicted?.dispose();
+    }
+  }
+
+  static int _coldBuildViewCount = 0;
+
+  /// View Văn phòng gọi khi hiện ra: tiếp tục lượt dựng cache đang tạm dừng.
+  static void attachColdBuildView() {
+    _coldBuildViewCount++;
+    _scheduleNextStep();
+  }
+
+  /// View Văn phòng gọi khi bị huỷ: không còn ai vẽ thì tạm dừng lượt dựng
+  /// (huỷ callback khung đang chờ, giữ nguyên tiến độ để lần mở sau chạy tiếp).
+  static void detachColdBuildView() {
+    if (_coldBuildViewCount > 0) _coldBuildViewCount--;
+    if (_coldBuildViewCount > 0) return;
+    final callbackId = _scheduledCallbackId;
+    if (callbackId != null) {
+      _scheduledCallbackId = null;
+      SchedulerBinding.instance.cancelFrameCallbackWithId(callbackId);
+    }
+  }
+
+  static void _cancelActiveBuild() {
+    _activeGeneration++;
+    final callbackId = _scheduledCallbackId;
+    if (callbackId != null) {
+      _scheduledCallbackId = null;
+      SchedulerBinding.instance.cancelFrameCallbackWithId(callbackId);
+    }
+    final active = _activeBuild;
+    _activeBuild = null;
+    active?.dispose();
+  }
+
+  _ColdBuildState _ensureActiveBuild(_PictureCacheKey key) {
+    final current = _activeBuild;
+    if (current != null && current.key == key) {
+      _scheduleNextStep();
+      return current;
+    }
+    if (current != null) {
+      _cancelActiveBuild();
+    }
+    final created = _ColdBuildState(
+      key: key,
+      generation: _activeGeneration,
+      layout: layout,
       origin: origin,
       scheme: scheme,
       status: status,
       isDark: isDark,
       highContrast: highContrast,
+      initialGeometry: _cachedGeometryIfMatches(layout),
     );
-    final existing = _pictureCache.remove(key);
+    _activeBuild = created;
+    _scheduleNextStep();
+    return created;
+  }
+
+  static void _scheduleNextStep() {
+    if (_scheduledCallbackId != null || _activeBuild == null) return;
+    _scheduledCallbackId = SchedulerBinding.instance.scheduleFrameCallback(
+      _runColdBuildStep,
+    );
+  }
+
+  static void _runColdBuildStep(Duration _) {
+    _scheduledCallbackId = null;
+    final build = _activeBuild;
+    if (build == null || build.generation != _activeGeneration) return;
+
+    final painter = OfficeFloorPainter(
+      layout: build.layout,
+      origin: build.origin,
+      scheme: build.scheme,
+      status: build.status,
+      isDark: build.isDark,
+      highContrast: build.highContrast,
+    );
+
+    switch (build.stage) {
+      case _ColdBuildStage.geometry:
+        build.geometry = _resolveGeometry(build.layout);
+        build.completedSteps++;
+        build.stage = _ColdBuildStage.floorBase;
+
+      case _ColdBuildStage.floorBase:
+        final geometry = build.geometry ??= _resolveGeometry(build.layout);
+        final floorRecorder = ui.PictureRecorder();
+        final floorCanvas = Canvas(floorRecorder);
+        painter._recordFloorBase(
+          floorCanvas,
+          geometry,
+          build.iso,
+          build.kit,
+          build.palette,
+          build.theme,
+        );
+        build.floorBase = floorRecorder.endRecording();
+        build.completedSteps++;
+
+        final nodeCount = geometry.sortedScene3d.length;
+        build.totalBatches = nodeCount == 0
+            ? 0
+            : math.min(_sceneBatchCount, nodeCount);
+        build.nextBatchIndex = 0;
+        if (!build.highContrast) {
+          build.stage = _ColdBuildStage.shadows;
+        } else if (build.totalBatches > 0) {
+          build.stage = _ColdBuildStage.sceneBatch;
+        } else {
+          _finalizeColdBuild(build);
+          return;
+        }
+
+      case _ColdBuildStage.shadows:
+        final geometry = build.geometry ??= _resolveGeometry(build.layout);
+        final shadowRecorder = ui.PictureRecorder();
+        final shadowCanvas = Canvas(shadowRecorder);
+        painter._paintWallGroundShadows(
+          shadowCanvas,
+          geometry,
+          build.iso,
+          build.palette,
+        );
+        build.shadows = shadowRecorder.endRecording();
+        build.completedSteps++;
+        if (build.totalBatches > 0) {
+          build.stage = _ColdBuildStage.sceneBatch;
+        } else {
+          _finalizeColdBuild(build);
+          return;
+        }
+
+      case _ColdBuildStage.sceneBatch:
+        final geometry = build.geometry ??= _resolveGeometry(build.layout);
+        final nodes = geometry.sortedScene3d;
+        final batchCount = build.totalBatches;
+        final batchIndex = build.nextBatchIndex;
+        final start = (nodes.length * batchIndex) ~/ batchCount;
+        final end = (nodes.length * (batchIndex + 1)) ~/ batchCount;
+
+        final batchRecorder = ui.PictureRecorder();
+        final batchCanvas = Canvas(batchRecorder);
+        for (var i = start; i < end; i++) {
+          painter._paintSceneNode(
+            batchCanvas,
+            nodes[i],
+            build.iso,
+            build.kit,
+            build.palette,
+            build.theme,
+          );
+        }
+        build.completedBatches.add(batchRecorder.endRecording());
+        build.nextBatchIndex++;
+        build.completedSteps++;
+
+        if (build.nextBatchIndex >= batchCount) {
+          _finalizeColdBuild(build);
+          return;
+        }
+
+      case _ColdBuildStage.done:
+        _finalizeColdBuild(build);
+        return;
+    }
+
+    _coldBuildProgress.value++;
+    _scheduleNextStep();
+  }
+
+  static void _finalizeColdBuild(_ColdBuildState build) {
+    if (build.generation != _activeGeneration ||
+        !identical(_activeBuild, build)) {
+      return;
+    }
+    final floorPicture = build.floorBase;
+    if (floorPicture == null) {
+      _cancelActiveBuild();
+      return;
+    }
+    build.floorBase = null;
+
+    final sceneRecorder = ui.PictureRecorder();
+    final sceneCanvas = Canvas(sceneRecorder);
+    final shadows = build.shadows;
+    if (shadows != null) {
+      sceneCanvas.drawPicture(shadows);
+    }
+    for (final batch in build.completedBatches) {
+      sceneCanvas.drawPicture(batch);
+    }
+    final scenePicture = sceneRecorder.endRecording();
+
+    shadows?.dispose();
+    build.shadows = null;
+    for (final batch in build.completedBatches) {
+      batch.dispose();
+    }
+    build.completedBatches.clear();
+
+    build.stage = _ColdBuildStage.done;
+    _activeBuild = null;
+
+    _storeCachedPictures(
+      build.key,
+      _CachedPictures(floorBase: floorPicture, scene3d: scenePicture),
+    );
+    _coldBuildProgress.value++;
+  }
+
+  _CachedPictures _resolvePictures(
+    _FloorGeometryCache geometry, {
+    _PictureCacheKey? key,
+  }) {
+    final resolvedKey = key ?? _cacheKey();
+    final existing = _getCachedPictures(resolvedKey);
     if (existing != null) {
-      _pictureCache[key] = existing;
       return existing;
+    }
+    if (_activeBuild?.key == resolvedKey) {
+      _cancelActiveBuild();
     }
 
     final palette = OfficePalette(
@@ -252,12 +700,7 @@ class OfficeFloorPainter extends CustomPainter {
       floorBase: floorPicture,
       scene3d: scenePicture,
     );
-    _pictureCache[key] = created;
-    while (_pictureCache.length > _maxCachedPictures) {
-      final oldestKey = _pictureCache.keys.first;
-      final evicted = _pictureCache.remove(oldestKey);
-      evicted?.dispose();
-    }
+    _storeCachedPictures(resolvedKey, created);
     return created;
   }
 
@@ -319,11 +762,9 @@ class OfficeFloorPainter extends CustomPainter {
     }
 
     // Mặt trên bệ nền (phủ kín viền dưới chân tường ngoài).
-    iso.drawPolygon3D(
-      canvas,
-      [for (final v in outerPoly) (x: v.dx, y: v.dy, z: 0.0)],
-      fill: theme.plinthTop,
-    );
+    iso.drawPolygon3D(canvas, [
+      for (final v in outerPoly) (x: v.dx, y: v.dy, z: 0.0),
+    ], fill: theme.plinthTop);
 
     // Độ dày bệ chân đế chữ L ở các cạnh hướng về người xem.
     final trimTop = -_slabDepth + 0.11;
@@ -528,7 +969,11 @@ class OfficeFloorPainter extends CustomPainter {
         colIndex++;
       }
       if (ny < rect.bottom - _eps) {
-        canvas.drawLine(_project(rect.left, ny), _project(rect.right, ny), seam);
+        canvas.drawLine(
+          _project(rect.left, ny),
+          _project(rect.right, ny),
+          seam,
+        );
       }
       rowIndex++;
     }
@@ -568,7 +1013,11 @@ class OfficeFloorPainter extends CustomPainter {
         iy++;
       }
       if (nx < rect.right - _eps) {
-        canvas.drawLine(_project(nx, rect.top), _project(nx, rect.bottom), grout);
+        canvas.drawLine(
+          _project(nx, rect.top),
+          _project(nx, rect.bottom),
+          grout,
+        );
       }
       ix++;
     }
@@ -584,7 +1033,9 @@ class OfficeFloorPainter extends CustomPainter {
     Color baseFill,
     Color seamColor,
   ) {
-    final inset = rect.deflate(math.min(0.35, math.min(rect.width, rect.height) * 0.15));
+    final inset = rect.deflate(
+      math.min(0.35, math.min(rect.width, rect.height) * 0.15),
+    );
     iso.drawFloorRect(
       canvas,
       inset,
@@ -632,7 +1083,11 @@ class OfficeFloorPainter extends CustomPainter {
         iy++;
       }
       if (nx < rect.right - _eps) {
-        canvas.drawLine(_project(nx, rect.top), _project(nx, rect.bottom), joint);
+        canvas.drawLine(
+          _project(nx, rect.top),
+          _project(nx, rect.bottom),
+          joint,
+        );
       }
       ix++;
     }
@@ -693,14 +1148,25 @@ class OfficeFloorPainter extends CustomPainter {
 
     // Vẽ từng phần tử 3D theo thứ tự độ sâu tô-pô đã tính sẵn một lần.
     for (final node in geometry.sortedScene3d) {
-      switch (node) {
-        case _WallChunkNode(:final chunk):
-          _paintWallChunk(canvas, chunk, iso, palette, theme);
-        case _DoorJambNode(:final jamb):
-          _paintDoorJamb(canvas, jamb, iso, palette, theme);
-        case _FurnitureNode(:final item):
-          kit.paint(canvas, item);
-      }
+      _paintSceneNode(canvas, node, iso, kit, palette, theme);
+    }
+  }
+
+  void _paintSceneNode(
+    Canvas canvas,
+    _Scene3DNode node,
+    OfficeIsoPrimitives iso,
+    OfficeFurniturePainterKit kit,
+    OfficePalette palette,
+    _ArchitecturalColors theme,
+  ) {
+    switch (node) {
+      case _WallChunkNode(:final chunk):
+        _paintWallChunk(canvas, chunk, iso, palette, theme);
+      case _DoorJambNode(:final jamb):
+        _paintDoorJamb(canvas, jamb, iso, palette, theme);
+      case _FurnitureNode(:final item):
+        kit.paint(canvas, item);
     }
   }
 
@@ -733,13 +1199,33 @@ class OfficeFloorPainter extends CustomPainter {
       final innerReach = shadowReach * 0.45;
       final r = chunk.boxRect;
       if (chunk.isHorizontal) {
-        final outer = Rect.fromLTRB(r.left, r.bottom, r.right, r.bottom + shadowReach);
-        final inner = Rect.fromLTRB(r.left, r.bottom, r.right, r.bottom + innerReach);
+        final outer = Rect.fromLTRB(
+          r.left,
+          r.bottom,
+          r.right,
+          r.bottom + shadowReach,
+        );
+        final inner = Rect.fromLTRB(
+          r.left,
+          r.bottom,
+          r.right,
+          r.bottom + innerReach,
+        );
         canvas.drawPath(iso.floorRectPath(outer), outerPaint);
         canvas.drawPath(iso.floorRectPath(inner), innerPaint);
       } else {
-        final outer = Rect.fromLTRB(r.right, r.top, r.right + shadowReach, r.bottom);
-        final inner = Rect.fromLTRB(r.right, r.top, r.right + innerReach, r.bottom);
+        final outer = Rect.fromLTRB(
+          r.right,
+          r.top,
+          r.right + shadowReach,
+          r.bottom,
+        );
+        final inner = Rect.fromLTRB(
+          r.right,
+          r.top,
+          r.right + innerReach,
+          r.bottom,
+        );
         canvas.drawPath(iso.floorRectPath(outer), outerPaint);
         canvas.drawPath(iso.floorRectPath(inner), innerPaint);
       }
@@ -830,34 +1316,214 @@ class OfficeFloorPainter extends CustomPainter {
     final topCapOutline = theme.wallTopEdge;
     if (chunk.isHorizontal) {
       // Cạnh trên dài trước & sau.
-      iso.drawLine3D(canvas, r.left, r.top, h, r.right, r.top, h, color: topCapOutline, strokeWidth: sw);
-      iso.drawLine3D(canvas, r.left, r.bottom, h, r.right, r.bottom, h, color: outline, strokeWidth: sw);
+      iso.drawLine3D(
+        canvas,
+        r.left,
+        r.top,
+        h,
+        r.right,
+        r.top,
+        h,
+        color: topCapOutline,
+        strokeWidth: sw,
+      );
+      iso.drawLine3D(
+        canvas,
+        r.left,
+        r.bottom,
+        h,
+        r.right,
+        r.bottom,
+        h,
+        color: outline,
+        strokeWidth: sw,
+      );
       // Chân tường trước.
-      iso.drawLine3D(canvas, r.left, r.bottom, 0, r.right, r.bottom, 0, color: outline, strokeWidth: sw * 0.85);
+      iso.drawLine3D(
+        canvas,
+        r.left,
+        r.bottom,
+        0,
+        r.right,
+        r.bottom,
+        0,
+        color: outline,
+        strokeWidth: sw * 0.85,
+      );
       // Cạnh đứng ở hai đầu không nối tiếp.
       if (!chunk.joinStart) {
-        iso.drawLine3D(canvas, r.left, r.top, h, r.left, r.bottom, h, color: outline, strokeWidth: sw);
-        iso.drawLine3D(canvas, r.left, r.bottom, 0, r.left, r.bottom, h, color: outline, strokeWidth: sw);
+        iso.drawLine3D(
+          canvas,
+          r.left,
+          r.top,
+          h,
+          r.left,
+          r.bottom,
+          h,
+          color: outline,
+          strokeWidth: sw,
+        );
+        iso.drawLine3D(
+          canvas,
+          r.left,
+          r.bottom,
+          0,
+          r.left,
+          r.bottom,
+          h,
+          color: outline,
+          strokeWidth: sw,
+        );
       }
       if (!chunk.joinEnd) {
-        iso.drawLine3D(canvas, r.right, r.top, h, r.right, r.bottom, h, color: outline, strokeWidth: sw);
-        iso.drawLine3D(canvas, r.right, r.bottom, 0, r.right, r.bottom, h, color: outline, strokeWidth: sw);
-        iso.drawLine3D(canvas, r.right, r.top, 0, r.right, r.top, h, color: outline, strokeWidth: sw * 0.85);
-        iso.drawLine3D(canvas, r.right, r.top, 0, r.right, r.bottom, 0, color: outline, strokeWidth: sw * 0.85);
+        iso.drawLine3D(
+          canvas,
+          r.right,
+          r.top,
+          h,
+          r.right,
+          r.bottom,
+          h,
+          color: outline,
+          strokeWidth: sw,
+        );
+        iso.drawLine3D(
+          canvas,
+          r.right,
+          r.bottom,
+          0,
+          r.right,
+          r.bottom,
+          h,
+          color: outline,
+          strokeWidth: sw,
+        );
+        iso.drawLine3D(
+          canvas,
+          r.right,
+          r.top,
+          0,
+          r.right,
+          r.top,
+          h,
+          color: outline,
+          strokeWidth: sw * 0.85,
+        );
+        iso.drawLine3D(
+          canvas,
+          r.right,
+          r.top,
+          0,
+          r.right,
+          r.bottom,
+          0,
+          color: outline,
+          strokeWidth: sw * 0.85,
+        );
       }
     } else {
-      iso.drawLine3D(canvas, r.left, r.top, h, r.left, r.bottom, h, color: topCapOutline, strokeWidth: sw);
-      iso.drawLine3D(canvas, r.right, r.top, h, r.right, r.bottom, h, color: outline, strokeWidth: sw);
-      iso.drawLine3D(canvas, r.right, r.top, 0, r.right, r.bottom, 0, color: outline, strokeWidth: sw * 0.85);
+      iso.drawLine3D(
+        canvas,
+        r.left,
+        r.top,
+        h,
+        r.left,
+        r.bottom,
+        h,
+        color: topCapOutline,
+        strokeWidth: sw,
+      );
+      iso.drawLine3D(
+        canvas,
+        r.right,
+        r.top,
+        h,
+        r.right,
+        r.bottom,
+        h,
+        color: outline,
+        strokeWidth: sw,
+      );
+      iso.drawLine3D(
+        canvas,
+        r.right,
+        r.top,
+        0,
+        r.right,
+        r.bottom,
+        0,
+        color: outline,
+        strokeWidth: sw * 0.85,
+      );
       if (!chunk.joinStart) {
-        iso.drawLine3D(canvas, r.left, r.top, h, r.right, r.top, h, color: outline, strokeWidth: sw);
-        iso.drawLine3D(canvas, r.right, r.top, 0, r.right, r.top, h, color: outline, strokeWidth: sw);
+        iso.drawLine3D(
+          canvas,
+          r.left,
+          r.top,
+          h,
+          r.right,
+          r.top,
+          h,
+          color: outline,
+          strokeWidth: sw,
+        );
+        iso.drawLine3D(
+          canvas,
+          r.right,
+          r.top,
+          0,
+          r.right,
+          r.top,
+          h,
+          color: outline,
+          strokeWidth: sw,
+        );
       }
       if (!chunk.joinEnd) {
-        iso.drawLine3D(canvas, r.left, r.bottom, h, r.right, r.bottom, h, color: outline, strokeWidth: sw);
-        iso.drawLine3D(canvas, r.right, r.bottom, 0, r.right, r.bottom, h, color: outline, strokeWidth: sw);
-        iso.drawLine3D(canvas, r.left, r.bottom, 0, r.left, r.bottom, h, color: outline, strokeWidth: sw * 0.85);
-        iso.drawLine3D(canvas, r.left, r.bottom, 0, r.right, r.bottom, 0, color: outline, strokeWidth: sw * 0.85);
+        iso.drawLine3D(
+          canvas,
+          r.left,
+          r.bottom,
+          h,
+          r.right,
+          r.bottom,
+          h,
+          color: outline,
+          strokeWidth: sw,
+        );
+        iso.drawLine3D(
+          canvas,
+          r.right,
+          r.bottom,
+          0,
+          r.right,
+          r.bottom,
+          h,
+          color: outline,
+          strokeWidth: sw,
+        );
+        iso.drawLine3D(
+          canvas,
+          r.left,
+          r.bottom,
+          0,
+          r.left,
+          r.bottom,
+          h,
+          color: outline,
+          strokeWidth: sw * 0.85,
+        );
+        iso.drawLine3D(
+          canvas,
+          r.left,
+          r.bottom,
+          0,
+          r.right,
+          r.bottom,
+          0,
+          color: outline,
+          strokeWidth: sw * 0.85,
+        );
       }
     }
   }
@@ -915,7 +1581,12 @@ class OfficeFloorPainter extends CustomPainter {
         color: sheen,
       );
       // Khung đố đứng mỗi 2 ô lưới + hai đầu đoạn kính.
-      for (final x in _mullionPositions(chunk.rawStart, chunk.rawEnd, chunk.joinStart, chunk.joinEnd)) {
+      for (final x in _mullionPositions(
+        chunk.rawStart,
+        chunk.rawEnd,
+        chunk.joinStart,
+        chunk.joinEnd,
+      )) {
         iso.drawLine3D(
           canvas,
           x,
@@ -962,7 +1633,12 @@ class OfficeFloorPainter extends CustomPainter {
         z1: topRailBottom,
         color: sheen,
       );
-      for (final y in _mullionPositions(chunk.rawStart, chunk.rawEnd, chunk.joinStart, chunk.joinEnd)) {
+      for (final y in _mullionPositions(
+        chunk.rawStart,
+        chunk.rawEnd,
+        chunk.joinStart,
+        chunk.joinEnd,
+      )) {
         iso.drawLine3D(
           canvas,
           paneCenterX,
@@ -1086,8 +1762,28 @@ class OfficeFloorPainter extends CustomPainter {
         );
       }
       // Hai trụ đứng khung cửa sổ ở hai mép.
-      iso.drawLine3D(canvas, r.left, midY, glassBottom, r.left, midY, glassTop, color: palette.metalDark.top, strokeWidth: highContrast ? 2.0 : 1.4);
-      iso.drawLine3D(canvas, r.right, midY, glassBottom, r.right, midY, glassTop, color: palette.metalDark.top, strokeWidth: highContrast ? 2.0 : 1.4);
+      iso.drawLine3D(
+        canvas,
+        r.left,
+        midY,
+        glassBottom,
+        r.left,
+        midY,
+        glassTop,
+        color: palette.metalDark.top,
+        strokeWidth: highContrast ? 2.0 : 1.4,
+      );
+      iso.drawLine3D(
+        canvas,
+        r.right,
+        midY,
+        glassBottom,
+        r.right,
+        midY,
+        glassTop,
+        color: palette.metalDark.top,
+        strokeWidth: highContrast ? 2.0 : 1.4,
+      );
     } else {
       iso.drawVerticalQuad(
         canvas,
@@ -1125,8 +1821,28 @@ class OfficeFloorPainter extends CustomPainter {
           strokeWidth: highContrast ? 1.8 : 1.25,
         );
       }
-      iso.drawLine3D(canvas, midX, r.top, glassBottom, midX, r.top, glassTop, color: palette.metalDark.right, strokeWidth: highContrast ? 2.0 : 1.4);
-      iso.drawLine3D(canvas, midX, r.bottom, glassBottom, midX, r.bottom, glassTop, color: palette.metalDark.right, strokeWidth: highContrast ? 2.0 : 1.4);
+      iso.drawLine3D(
+        canvas,
+        midX,
+        r.top,
+        glassBottom,
+        midX,
+        r.top,
+        glassTop,
+        color: palette.metalDark.right,
+        strokeWidth: highContrast ? 2.0 : 1.4,
+      );
+      iso.drawLine3D(
+        canvas,
+        midX,
+        r.bottom,
+        glassBottom,
+        midX,
+        r.bottom,
+        glassTop,
+        color: palette.metalDark.right,
+        strokeWidth: highContrast ? 2.0 : 1.4,
+      );
     }
 
     // 4. Lanh-tô tường / thanh trên đỉnh cửa sổ.
@@ -1228,7 +1944,7 @@ class OfficeFloorPainter extends CustomPainter {
   // Tính hình học tĩnh & sắp xếp độ sâu tô-pô MỘT LẦN cho mỗi mặt bằng
   // ---------------------------------------------------------------------------
 
-  static _FloorGeometryCache _resolveGeometry(OfficeLayout layout) {
+  static _FloorGeometryCache? _cachedGeometryIfMatches(OfficeLayout layout) {
     final cached = _geometryCache;
     if (cached != null &&
         cached.wallCount == layout.walls.length &&
@@ -1236,6 +1952,12 @@ class OfficeFloorPainter extends CustomPainter {
         cached.roomCount == layout.rooms.length) {
       return cached;
     }
+    return null;
+  }
+
+  static _FloorGeometryCache _resolveGeometry(OfficeLayout layout) {
+    final cached = _cachedGeometryIfMatches(layout);
+    if (cached != null) return cached;
     final built = _FloorGeometryCache.build(layout);
     _geometryCache = built;
     return built;
@@ -1264,7 +1986,10 @@ class OfficeFloorPainter extends CustomPainter {
       oldDelegate.highlightedZone != highlightedZone ||
       oldDelegate.highlightedRoomId != highlightedRoomId ||
       oldDelegate.labelFontFamily != labelFontFamily ||
-      !mapEquals(oldDelegate.zoneLabels, zoneLabels);
+      !mapEquals(oldDelegate.zoneLabels, zoneLabels) ||
+      oldDelegate.bake != bake ||
+      oldDelegate.bakeLevel != bakeLevel ||
+      oldDelegate.syncBuildForTest != syncBuildForTest;
 }
 
 // =============================================================================
@@ -1281,8 +2006,16 @@ class _ArchitecturalColors {
   }) {
     // Tường đặc: mặt trên sáng nhất (cắt lớp kiến trúc), mặt trong sáng hơn mặt bên.
     final wallBase = isDark
-        ? Color.lerp(scheme.surfaceContainerHighest, palette.plasticLight.top, 0.40)!
-        : Color.lerp(scheme.surfaceContainerLowest, palette.plasticLight.top, 0.62)!;
+        ? Color.lerp(
+            scheme.surfaceContainerHighest,
+            palette.plasticLight.top,
+            0.40,
+          )!
+        : Color.lerp(
+            scheme.surfaceContainerLowest,
+            palette.plasticLight.top,
+            0.62,
+          )!;
     wallMat = IsoMaterial(
       top: _adjustLightness(wallBase, isDark ? 0.17 : 0.05),
       left: _adjustLightness(wallBase, isDark ? 0.04 : -0.04),
@@ -1323,7 +2056,11 @@ class _ArchitecturalColors {
     )!;
     plinthTrimLeft = Color.lerp(plinthLeft, palette.metalDark.right, 0.55)!;
     plinthTrimRight = Color.lerp(plinthRight, palette.metalDark.right, 0.68)!;
-    plinthHighlight = Color.lerp(plinthLeft, scheme.onSurface, isDark ? 0.22 : 0.15)!;
+    plinthHighlight = Color.lerp(
+      plinthLeft,
+      scheme.onSurface,
+      isDark ? 0.22 : 0.15,
+    )!;
   }
 
   final ColorScheme scheme;
@@ -1436,18 +2173,22 @@ class _ArchitecturalColors {
 
   Color floorSeamFor(OfficeFloorMaterial material) {
     final alpha = switch (material) {
-      OfficeFloorMaterial.carpet => highContrast ? 0.60 : (isDark ? 0.24 : 0.30),
+      OfficeFloorMaterial.carpet =>
+        highContrast ? 0.60 : (isDark ? 0.24 : 0.30),
       OfficeFloorMaterial.wood => highContrast ? 0.65 : (isDark ? 0.30 : 0.34),
       OfficeFloorMaterial.tile => highContrast ? 0.72 : (isDark ? 0.34 : 0.42),
       OfficeFloorMaterial.rug => highContrast ? 0.68 : (isDark ? 0.32 : 0.38),
-      OfficeFloorMaterial.concrete => highContrast ? 0.62 : (isDark ? 0.26 : 0.34),
+      OfficeFloorMaterial.concrete =>
+        highContrast ? 0.62 : (isDark ? 0.26 : 0.34),
     };
     return scheme.outlineVariant.withValues(alpha: alpha);
   }
 
   static Color _adjustLightness(Color base, double delta) {
     final hsl = HSLColor.fromColor(base);
-    return hsl.withLightness((hsl.lightness + delta).clamp(0.06, 0.96)).toColor();
+    return hsl
+        .withLightness((hsl.lightness + delta).clamp(0.06, 0.96))
+        .toColor();
   }
 }
 
@@ -1732,7 +2473,10 @@ class _FloorGeometryCache {
 
       Offset best = Offset(
         r.center.dx.clamp(minVisibleX, math.max(minVisibleX, maxVisibleX)),
-        (r.bottom - 0.68).clamp(minVisibleY, math.max(minVisibleY, maxVisibleY)),
+        (r.bottom - 0.68).clamp(
+          minVisibleY,
+          math.max(minVisibleY, maxVisibleY),
+        ),
       );
       var bestPenalty = double.infinity;
       for (final (pt, bias) in candidates) {
@@ -1812,10 +2556,20 @@ class _FloorGeometryCache {
     }
 
     // Gom các tọa độ cắt của tường vuông góc để tách tại ngã ba và khép góc đẹp.
-    final horizontalWalls = [for (final w in walls) if (w.isHorizontal) w];
-    final verticalWalls = [for (final w in walls) if (!w.isHorizontal) w];
+    final horizontalWalls = [
+      for (final w in walls)
+        if (w.isHorizontal) w,
+    ];
+    final verticalWalls = [
+      for (final w in walls)
+        if (!w.isHorizontal) w,
+    ];
 
-    (double, double)? perpSpanAt(bool forHorizontal, double along, double line) {
+    (double, double)? perpSpanAt(
+      bool forHorizontal,
+      double along,
+      double line,
+    ) {
       final others = forHorizontal ? verticalWalls : horizontalWalls;
       double? lo;
       double? hi;
@@ -1902,9 +2656,7 @@ class _FloorGeometryCache {
         final visStart = isFirst && startCap != null
             ? math.min(c0, startCap.$1)
             : c0;
-        final visEnd = isLast && endCap != null
-            ? math.max(c1, endCap.$2)
-            : c1;
+        final visEnd = isLast && endCap != null ? math.max(c1, endCap.$2) : c1;
 
         final boxRect = horizontal
             ? Rect.fromLTRB(visStart, crossMin, visEnd, crossMax)
@@ -2164,5 +2916,102 @@ class _CachedPictures {
   void dispose() {
     floorBase.dispose();
     scene3d.dispose();
+  }
+}
+
+enum _ColdBuildStage { geometry, floorBase, shadows, sceneBatch, done }
+
+class _ColdBuildState {
+  _ColdBuildState({
+    required this.key,
+    required this.generation,
+    required this.layout,
+    required this.origin,
+    required this.scheme,
+    required this.status,
+    required this.isDark,
+    required this.highContrast,
+    _FloorGeometryCache? initialGeometry,
+  }) : geometry = initialGeometry,
+       stage = initialGeometry == null
+           ? _ColdBuildStage.geometry
+           : _ColdBuildStage.floorBase;
+
+  final _PictureCacheKey key;
+  final int generation;
+  final OfficeLayout layout;
+  final Offset origin;
+  final ColorScheme scheme;
+  final AppStatusColors status;
+  final bool isDark;
+  final bool highContrast;
+
+  _FloorGeometryCache? geometry;
+  _ColdBuildStage stage;
+  int nextBatchIndex = 0;
+  int totalBatches = 0;
+  int completedSteps = 0;
+
+  ui.Picture? floorBase;
+  ui.Picture? shadows;
+  final List<ui.Picture> completedBatches = <ui.Picture>[];
+
+  OfficePalette? _palette;
+  _ArchitecturalColors? _theme;
+  OfficeIsoPrimitives? _iso;
+  OfficeFurniturePainterKit? _kit;
+
+  void _ensureKit() {
+    if (_kit != null) return;
+    Offset project(double gx, double gy, [double gz = 0]) =>
+        origin + layout.projection.toScreen(gx, gy, gz);
+    final palette = OfficePalette(
+      scheme: scheme,
+      status: status,
+      isDark: isDark,
+      highContrast: highContrast,
+    );
+    final theme = _ArchitecturalColors(
+      scheme: scheme,
+      status: status,
+      palette: palette,
+      isDark: isDark,
+      highContrast: highContrast,
+    );
+    _palette = palette;
+    _theme = theme;
+    _iso = OfficeIsoPrimitives(project: project);
+    _kit = OfficeFurniturePainterKit(project: project, palette: palette);
+  }
+
+  OfficePalette get palette {
+    _ensureKit();
+    return _palette!;
+  }
+
+  _ArchitecturalColors get theme {
+    _ensureKit();
+    return _theme!;
+  }
+
+  OfficeIsoPrimitives get iso {
+    _ensureKit();
+    return _iso!;
+  }
+
+  OfficeFurniturePainterKit get kit {
+    _ensureKit();
+    return _kit!;
+  }
+
+  void dispose() {
+    floorBase?.dispose();
+    floorBase = null;
+    shadows?.dispose();
+    shadows = null;
+    for (final batch in completedBatches) {
+      batch.dispose();
+    }
+    completedBatches.clear();
   }
 }

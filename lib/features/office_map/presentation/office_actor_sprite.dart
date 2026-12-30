@@ -58,11 +58,60 @@ bool _activityHasLoopAnimation(OfficeActivity activity) => switch (activity) {
   _ => false,
 };
 
+/// Trả về `true` nếu nhân vật cần animation lặp theo chu kỳ.
+///
+/// Khi [decorativeAnimations] là `false`, các hoạt ảnh trang trí lúc nghỉ
+/// (phòng giải trí và hoạt động nghỉ NPC của trưởng phòng) không chạy lặp;
+/// các hoạt động làm việc và di chuyển vẫn giữ nguyên.
+bool officeSpriteNeedsLoopAnimation({
+  required OfficeActor actor,
+  OfficeLoungeAction? loungeAction,
+  OfficeManagerIdleAction? managerIdleAction,
+  bool decorativeAnimations = true,
+}) {
+  if (_activityHasLoopAnimation(actor.activity)) {
+    return true;
+  }
+  if (!decorativeAnimations) {
+    return false;
+  }
+  final activeLounge = actor.activity == OfficeActivity.done
+      ? loungeAction
+      : null;
+  final activeManagerIdle =
+      actor.rank == OfficeRank.manager && actor.activity == OfficeActivity.idle
+      ? managerIdleAction
+      : null;
+  return activeLounge != null || activeManagerIdle != null;
+}
+
+Duration _spritePeriodFor({
+  required OfficeActivity activity,
+  OfficeLoungeAction? activeLounge,
+  OfficeManagerIdleAction? activeManagerIdle,
+}) => switch (activeLounge) {
+  OfficeLoungeAction.coffee => const Duration(milliseconds: 1600),
+  OfficeLoungeAction.movie => const Duration(milliseconds: 1800),
+  OfficeLoungeAction.chat => const Duration(milliseconds: 1200),
+  null => switch (activeManagerIdle) {
+    OfficeManagerIdleAction.coffee => const Duration(milliseconds: 1600),
+    OfficeManagerIdleAction.window => const Duration(milliseconds: 2400),
+    OfficeManagerIdleAction.board => const Duration(milliseconds: 1800),
+    OfficeManagerIdleAction.sofa => const Duration(milliseconds: 2200),
+    null => switch (activity) {
+      OfficeActivity.working => const Duration(milliseconds: 600),
+      OfficeActivity.inspecting => const Duration(milliseconds: 1200),
+      _ => const Duration(milliseconds: 800),
+    },
+  },
+};
+
 /// Nhân vật hoạt hình đơn giản vẽ bằng [CustomPainter] (đầu, thân, bóng đổ elip,
 /// phụ kiện theo [OfficeRank] và tư thế theo [OfficeActivity]).
 ///
-/// Animation lặp chỉ dùng [ThrottledTicker] và dừng hoàn toàn khi bật
-/// giảm chuyển động ([reduceMotionOf]) hoặc khi [TickerMode] tắt.
+/// Animation lặp chỉ dùng [ThrottledTicker] (hoặc đồng hồ chung [sharedClockMs]
+/// do lớp nhân vật cung cấp) và dừng hoàn toàn khi bật giảm chuyển động
+/// ([reduceMotionOf]) hoặc khi [TickerMode] tắt.
 class OfficeActorSprite extends StatefulWidget {
   const OfficeActorSprite({
     super.key,
@@ -74,6 +123,9 @@ class OfficeActorSprite extends StatefulWidget {
     this.loungeAction,
     this.managerIdleAction,
     this.faceLeft = false,
+    this.ownRepaintBoundary = true,
+    this.sharedClockMs,
+    this.decorativeAnimations = true,
   });
 
   final OfficeActor actor;
@@ -85,14 +137,41 @@ class OfficeActorSprite extends StatefulWidget {
   final OfficeManagerIdleAction? managerIdleAction;
   final bool faceLeft;
 
+  /// Có tự bọc trong [RepaintBoundary] riêng hay không. Khi nằm trong
+  /// `OfficeActorLayer`, lớp cha đã có một ranh giới vẽ chung nên truyền `false`.
+  final bool ownRepaintBoundary;
+
+  /// Đồng hồ mili-giây cộng dồn dùng chung từ lớp nhân vật. Khi khác `null`,
+  /// sprite không tạo [ThrottledTicker] riêng mà quy đổi trực tiếp sang pha.
+  final ValueListenable<int>? sharedClockMs;
+
+  /// Cho phép hoạt ảnh trang trí (hơi nước cà phê, dấu chấm bong bóng chat,
+  /// cử động nghỉ giải trí/NPC). Khi `false`, các tư thế nghỉ giữ trạng thái
+  /// tĩnh như khi bật giảm chuyển động, còn đi bộ và làm việc vẫn chạy bình thường.
+  final bool decorativeAnimations;
+
+  /// Hook kiểm thử: trả về `true` nếu [state] đang sở hữu [ThrottledTicker] riêng.
+  @visibleForTesting
+  static bool debugHasOwnTicker(State<OfficeActorSprite> state) =>
+      (state as _OfficeActorSpriteState)._ticker != null;
+
+  /// Hook kiểm thử: trả về `true` nếu [ThrottledTicker] riêng của [state] đang chạy.
+  @visibleForTesting
+  static bool debugIsOwnTickerRunning(State<OfficeActorSprite> state) =>
+      (state as _OfficeActorSpriteState)._ticker?.isRunning ?? false;
+
   @override
   State<OfficeActorSprite> createState() => _OfficeActorSpriteState();
 }
 
 class _OfficeActorSpriteState extends State<OfficeActorSprite> {
-  final ThrottledTicker _ticker = ThrottledTicker();
+  ThrottledTicker? _ticker;
+  _PhaseAdapter? _phaseAdapter;
   bool _reduceMotion = false;
   bool _tickerOn = true;
+
+  ValueListenable<double> get _phaseListenable =>
+      _phaseAdapter ?? _ticker!.phase;
 
   OfficeLoungeAction? get _activeLoungeAction =>
       widget.actor.activity == OfficeActivity.done ? widget.loungeAction : null;
@@ -118,7 +197,9 @@ class _OfficeActorSpriteState extends State<OfficeActorSprite> {
         oldWidget.actor.rank != widget.actor.rank ||
         oldWidget.loungeAction != widget.loungeAction ||
         oldWidget.managerIdleAction != widget.managerIdleAction ||
-        oldWidget.fps != widget.fps) {
+        oldWidget.fps != widget.fps ||
+        oldWidget.sharedClockMs != widget.sharedClockMs ||
+        oldWidget.decorativeAnimations != widget.decorativeAnimations) {
       _syncTicker();
     }
   }
@@ -127,43 +208,70 @@ class _OfficeActorSpriteState extends State<OfficeActorSprite> {
     final activity = widget.actor.activity;
     final activeLounge = _activeLoungeAction;
     final activeManagerIdle = _activeManagerIdleAction;
-    final hasLoop =
-        _activityHasLoopAnimation(activity) ||
-        activeLounge != null ||
-        activeManagerIdle != null;
-    _ticker.period = switch (activeLounge) {
-      OfficeLoungeAction.coffee => const Duration(milliseconds: 1600),
-      OfficeLoungeAction.movie => const Duration(milliseconds: 1800),
-      OfficeLoungeAction.chat => const Duration(milliseconds: 1200),
-      null => switch (activeManagerIdle) {
-        OfficeManagerIdleAction.coffee => const Duration(milliseconds: 1600),
-        OfficeManagerIdleAction.window => const Duration(milliseconds: 2400),
-        OfficeManagerIdleAction.board => const Duration(milliseconds: 1800),
-        OfficeManagerIdleAction.sofa => const Duration(milliseconds: 2200),
-        null => switch (activity) {
-          OfficeActivity.working => const Duration(milliseconds: 600),
-          OfficeActivity.inspecting => const Duration(milliseconds: 1200),
-          _ => const Duration(milliseconds: 800),
-        },
-      },
-    };
+    final hasLoop = officeSpriteNeedsLoopAnimation(
+      actor: widget.actor,
+      loungeAction: activeLounge,
+      managerIdleAction: activeManagerIdle,
+      decorativeAnimations: widget.decorativeAnimations,
+    );
+    final period = _spritePeriodFor(
+      activity: activity,
+      activeLounge: activeLounge,
+      activeManagerIdle: activeManagerIdle,
+    );
+
+    final sharedClock = widget.sharedClockMs;
+    if (sharedClock != null) {
+      if (_ticker != null) {
+        _ticker!.dispose();
+        _ticker = null;
+      }
+      final resetToZero = _reduceMotion || !hasLoop;
+      final adapter = _phaseAdapter;
+      if (adapter == null) {
+        _phaseAdapter = _PhaseAdapter(
+          clockMs: sharedClock,
+          periodMs: period.inMilliseconds,
+          resetToZero: resetToZero,
+          listening: _tickerOn,
+        );
+      } else {
+        adapter.sync(
+          clockMs: sharedClock,
+          periodMs: period.inMilliseconds,
+          resetToZero: resetToZero,
+          listening: _tickerOn,
+        );
+      }
+      return;
+    }
+
+    if (_phaseAdapter != null) {
+      _phaseAdapter!.dispose();
+      _phaseAdapter = null;
+    }
+    final ticker = _ticker ??= ThrottledTicker();
+    ticker.period = period;
     if (_reduceMotion || !hasLoop) {
-      _ticker.reset();
+      ticker.reset();
       return;
     }
     if (_tickerOn) {
       final interval = Duration(
         microseconds: (1000000 / math.max(1, widget.fps)).round(),
       );
-      _ticker.start(interval: interval);
+      ticker.start(interval: interval);
     } else {
-      _ticker.stop();
+      ticker.stop();
     }
   }
 
   @override
   void dispose() {
-    _ticker.dispose();
+    _phaseAdapter?.dispose();
+    _phaseAdapter = null;
+    _ticker?.dispose();
+    _ticker = null;
     super.dispose();
   }
 
@@ -192,25 +300,27 @@ class _OfficeActorSpriteState extends State<OfficeActorSprite> {
             officeActivityLabel(actor.activity),
         ].join(', ');
 
-    final sprite = RepaintBoundary(
-      child: SizedBox(
-        width: widget.size,
-        height: widget.size,
-        child: CustomPaint(
-          key: ValueKey('office-actor-paint-${actor.id}'),
-          painter: OfficeActorSpritePainter(
-            actor: actor,
-            phase: _ticker.phase,
-            scheme: scheme,
-            status: status,
-            isDark: isDark,
-            loungeAction: activeLounge,
-            managerIdleAction: activeManagerIdle,
-            faceLeft: widget.faceLeft,
-          ),
+    final paintBox = SizedBox(
+      width: widget.size,
+      height: widget.size,
+      child: CustomPaint(
+        key: ValueKey('office-actor-paint-${actor.id}'),
+        painter: OfficeActorSpritePainter(
+          actor: actor,
+          phase: _phaseListenable,
+          scheme: scheme,
+          status: status,
+          isDark: isDark,
+          loungeAction: activeLounge,
+          managerIdleAction: activeManagerIdle,
+          faceLeft: widget.faceLeft,
+          decorativeAnimations: widget.decorativeAnimations,
         ),
       ),
     );
+    final sprite = widget.ownRepaintBoundary
+        ? RepaintBoundary(child: paintBox)
+        : paintBox;
 
     final interactive = widget.onTap == null
         ? sprite
@@ -229,6 +339,76 @@ class _OfficeActorSpriteState extends State<OfficeActorSprite> {
   }
 }
 
+/// Bộ chuyển đổi nhẹ nghe đồng hồ mili-giây chung từ lớp nhân vật và quy đổi
+/// thành pha [0, 1) theo chu kỳ hoạt động của từng sprite.
+class _PhaseAdapter extends ValueNotifier<double> {
+  _PhaseAdapter({
+    required ValueListenable<int> clockMs,
+    required int periodMs,
+    required bool resetToZero,
+    required bool listening,
+  }) : _clockMs = clockMs,
+       _periodMs = math.max(1, periodMs),
+       _listening = listening && !resetToZero,
+       super(
+         resetToZero ? 0.0 : _phaseFor(clockMs.value, math.max(1, periodMs)),
+       ) {
+    if (_listening) {
+      _clockMs.addListener(_onClockTick);
+    }
+  }
+
+  ValueListenable<int> _clockMs;
+  int _periodMs;
+  bool _listening;
+
+  static double _phaseFor(int ms, int periodMs) {
+    final safePeriod = math.max(1, periodMs);
+    return (ms % safePeriod) / safePeriod;
+  }
+
+  void sync({
+    required ValueListenable<int> clockMs,
+    required int periodMs,
+    required bool resetToZero,
+    required bool listening,
+  }) {
+    final safePeriod = math.max(1, periodMs);
+    final nextListening = listening && !resetToZero;
+    final clockChanged = !identical(_clockMs, clockMs);
+
+    if (_listening && (clockChanged || !nextListening)) {
+      _clockMs.removeListener(_onClockTick);
+    }
+    final wasListening = _listening;
+    _clockMs = clockMs;
+    _periodMs = safePeriod;
+    _listening = nextListening;
+    if (_listening && (!wasListening || clockChanged)) {
+      _clockMs.addListener(_onClockTick);
+    }
+
+    if (resetToZero) {
+      value = 0.0;
+    } else if (_listening) {
+      value = _phaseFor(_clockMs.value, _periodMs);
+    }
+  }
+
+  void _onClockTick() {
+    value = _phaseFor(_clockMs.value, _periodMs);
+  }
+
+  @override
+  void dispose() {
+    if (_listening) {
+      _clockMs.removeListener(_onClockTick);
+      _listening = false;
+    }
+    super.dispose();
+  }
+}
+
 /// Painter vẽ [OfficeActorSprite] dựa trên [phase] từ [ThrottledTicker].
 class OfficeActorSpritePainter extends CustomPainter {
   OfficeActorSpritePainter({
@@ -240,6 +420,7 @@ class OfficeActorSpritePainter extends CustomPainter {
     this.loungeAction,
     this.managerIdleAction,
     this.faceLeft = false,
+    this.decorativeAnimations = true,
   }) : super(repaint: phase);
 
   final OfficeActor actor;
@@ -250,6 +431,7 @@ class OfficeActorSpritePainter extends CustomPainter {
   final OfficeLoungeAction? loungeAction;
   final OfficeManagerIdleAction? managerIdleAction;
   final bool faceLeft;
+  final bool decorativeAnimations;
 
   Color _bodyColor() {
     final raw = switch (actor.provider.trim().toLowerCase()) {
@@ -278,7 +460,9 @@ class OfficeActorSpritePainter extends CustomPainter {
     };
 
     final t = phase.value;
+    final decoT = decorativeAnimations ? t : 0.0;
     final angle = t * math.pi * 2;
+    final decoAngle = decoT * math.pi * 2;
     final activity = actor.activity;
     final activeLounge = activity == OfficeActivity.done ? loungeAction : null;
     final activeManagerIdle =
@@ -304,8 +488,8 @@ class OfficeActorSpritePainter extends CustomPainter {
     final relaxBreathe =
         (activeManagerIdle == OfficeManagerIdleAction.sofa ||
                 activeManagerIdle == OfficeManagerIdleAction.window) &&
-            t != 0.0
-        ? math.sin(angle) * s * 0.012
+            decoT != 0.0
+        ? math.sin(decoAngle) * s * 0.012
         : 0.0;
 
     final bodyColor = _bodyColor();
@@ -422,8 +606,8 @@ class OfficeActorSpritePainter extends CustomPainter {
         bodyColor: bodyColor,
         outlineColor: outlineColor,
         action: activeLounge,
-        t: t,
-        angle: angle,
+        t: decoT,
+        angle: decoAngle,
       );
     } else if (activeManagerIdle != null) {
       _drawManagerIdleArmsAndProps(
@@ -433,8 +617,8 @@ class OfficeActorSpritePainter extends CustomPainter {
         bodyColor: bodyColor,
         outlineColor: outlineColor,
         action: activeManagerIdle,
-        t: t,
-        angle: angle,
+        t: decoT,
+        angle: decoAngle,
       );
     } else {
       _drawArmsAndProps(
@@ -511,8 +695,8 @@ class OfficeActorSpritePainter extends CustomPainter {
       ..color = eyeColor.withValues(alpha: 0.85);
     final mouthY = headCenter.dy + headRadius * 0.36;
     if (activeLounge == OfficeLoungeAction.chat &&
-        t != 0.0 &&
-        math.sin(angle * 2) > 0.25) {
+        decoT != 0.0 &&
+        math.sin(decoAngle * 2) > 0.25) {
       canvas.drawOval(
         Rect.fromCenter(
           center: Offset(eyeShiftX * 0.6, mouthY - headRadius * 0.04),
@@ -559,13 +743,23 @@ class OfficeActorSpritePainter extends CustomPainter {
 
     // Bong bóng lời nói phía trên đầu khi trò chuyện trong phòng giải trí.
     if (activeLounge == OfficeLoungeAction.chat) {
-      _drawChatBubble(canvas: canvas, s: s, outlineColor: outlineColor, t: t);
+      _drawChatBubble(
+        canvas: canvas,
+        s: s,
+        outlineColor: outlineColor,
+        t: decoT,
+      );
     } else if (activeManagerIdle == OfficeManagerIdleAction.board) {
-      _drawChartBubble(canvas: canvas, s: s, outlineColor: outlineColor, t: t);
+      _drawChartBubble(
+        canvas: canvas,
+        s: s,
+        outlineColor: outlineColor,
+        t: decoT,
+      );
     } else if (activeManagerIdle == OfficeManagerIdleAction.window) {
-      _drawWindowGlints(canvas: canvas, s: s, t: t, angle: angle);
+      _drawWindowGlints(canvas: canvas, s: s, t: decoT, angle: decoAngle);
     } else if (activeManagerIdle == OfficeManagerIdleAction.sofa) {
-      _drawSofaRestCue(canvas: canvas, s: s, t: t, angle: angle);
+      _drawSofaRestCue(canvas: canvas, s: s, t: decoT, angle: decoAngle);
     }
 
     canvas.restore();
@@ -1101,33 +1295,37 @@ class OfficeActorSpritePainter extends CustomPainter {
     );
     canvas.drawRRect(cupRRect, cupStroke);
 
-    // Hai làn hơi nước bốc nhẹ phía trên cốc.
-    for (var i = 0; i < 2; i++) {
-      final baseX = cupCenter.dx + (i == 0 ? -s * 0.028 : s * 0.028);
-      final progress = t == 0.0 ? (i == 0 ? 0.35 : 0.70) : (t + i * 0.5) % 1.0;
-      final lift = t == 0.0 ? 0.0 : progress * s * 0.095;
-      final sway = t == 0.0 ? 0.0 : math.sin(angle + i * math.pi) * s * 0.018;
-      final alpha = t == 0.0
-          ? (i == 0 ? 0.44 : 0.30)
-          : math.sin(progress * math.pi).clamp(0.0, 1.0) * 0.55;
-      final steamBottom = cupRect.top - s * 0.02 - lift;
-      final steamTop = steamBottom - s * 0.085;
-      final steamPath = Path()
-        ..moveTo(baseX, steamBottom)
-        ..quadraticBezierTo(
-          baseX - s * 0.024 + sway,
-          (steamBottom + steamTop) / 2,
-          baseX + s * 0.018 + sway,
-          steamTop,
+    // Hai làn hơi nước bốc nhẹ phía trên cốc (tắt khi giảm hoạt ảnh trang trí).
+    if (decorativeAnimations) {
+      for (var i = 0; i < 2; i++) {
+        final baseX = cupCenter.dx + (i == 0 ? -s * 0.028 : s * 0.028);
+        final progress = t == 0.0
+            ? (i == 0 ? 0.35 : 0.70)
+            : (t + i * 0.5) % 1.0;
+        final lift = t == 0.0 ? 0.0 : progress * s * 0.095;
+        final sway = t == 0.0 ? 0.0 : math.sin(angle + i * math.pi) * s * 0.018;
+        final alpha = t == 0.0
+            ? (i == 0 ? 0.44 : 0.30)
+            : math.sin(progress * math.pi).clamp(0.0, 1.0) * 0.55;
+        final steamBottom = cupRect.top - s * 0.02 - lift;
+        final steamTop = steamBottom - s * 0.085;
+        final steamPath = Path()
+          ..moveTo(baseX, steamBottom)
+          ..quadraticBezierTo(
+            baseX - s * 0.024 + sway,
+            (steamBottom + steamTop) / 2,
+            baseX + s * 0.018 + sway,
+            steamTop,
+          );
+        canvas.drawPath(
+          steamPath,
+          Paint()
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = math.max(0.9, s * 0.018)
+            ..strokeCap = StrokeCap.round
+            ..color = scheme.onSurface.withValues(alpha: alpha),
         );
-      canvas.drawPath(
-        steamPath,
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = math.max(0.9, s * 0.018)
-          ..strokeCap = StrokeCap.round
-          ..color = scheme.onSurface.withValues(alpha: alpha),
-      );
+      }
     }
   }
 
@@ -1488,5 +1686,6 @@ class OfficeActorSpritePainter extends CustomPainter {
       old.isDark != isDark ||
       old.loungeAction != loungeAction ||
       old.managerIdleAction != managerIdleAction ||
-      old.faceLeft != faceLeft;
+      old.faceLeft != faceLeft ||
+      old.decorativeAnimations != decorativeAnimations;
 }

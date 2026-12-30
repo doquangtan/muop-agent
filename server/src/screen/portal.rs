@@ -311,6 +311,48 @@ async fn close_raw_session(conn: &Connection, session: &OwnedObjectPath) {
     }
 }
 
+pub(super) const LOCKED: &str =
+    "Máy chủ đang khóa. Hãy mở khóa trên máy chủ để GNOME cho phép tạo phiên chia sẻ mới.";
+
+// GNOME chặn CreateSession khi khóa, kể cả khi restore token hợp lệ.
+// Desktop khác không có dịch vụ này vẫn dùng quyết định của portal.
+pub(super) async fn screensaver() -> zbus::Result<Proxy<'static>> {
+    let conn = Connection::session().await?;
+    uncached_service_proxy(
+        &conn,
+        "org.gnome.ScreenSaver",
+        "/org/gnome/ScreenSaver".into(),
+        "org.gnome.ScreenSaver",
+    )
+    .await
+}
+
+async fn locked() -> bool {
+    let query = async {
+        screensaver()
+            .await?
+            .call::<_, _, bool>("GetActive", &())
+            .await
+    };
+    matches!(
+        tokio::time::timeout(Duration::from_secs(2), query).await,
+        Ok(Ok(true))
+    )
+}
+
+/// Chỉ dùng khi tự bật bằng quyền đã lưu. Đăng ký trước khi đọc trạng thái để
+/// không bỏ lỡ tín hiệu nếu người dùng vừa mở khóa.
+pub(super) async fn wait_for_unlock() -> zbus::Result<()> {
+    let proxy = screensaver().await?;
+    let mut changes = proxy.receive_signal("ActiveChanged").await?;
+    while proxy.call::<_, _, bool>("GetActive", &()).await? {
+        if changes.next().await.is_none() {
+            return Err(zbus::Error::Failure("Mất kết nối GNOME ScreenSaver".into()));
+        }
+    }
+    Ok(())
+}
+
 /// Phiên bản có hỗ trợ hủy tức thì qua `cancel_rx` (gọi `Session.Close` để đóng hộp thoại hệ thống).
 /// Nếu `with_control` thì thử kết hợp `RemoteDesktop` + `ScreenCast`; chỉ lùi về `ScreenCast` thuần
 /// khi desktop không hỗ trợ `RemoteDesktop` (không mở hộp thoại thứ 2 khi người dùng hủy, từ chối,
@@ -318,11 +360,15 @@ async fn close_raw_session(conn: &Connection, session: &OwnedObjectPath) {
 pub async fn open_cancellable(
     restore_token: Option<String>,
     with_control: bool,
+    allow_view_fallback: bool,
     cancel_rx: Option<tokio::sync::watch::Receiver<u64>>,
     cancel_gen: u64,
 ) -> Result<OpenedStream, String> {
     if !crate::infra::platform::IS_LINUX {
         return Err("Quay màn hình chỉ hỗ trợ Linux (xdg-desktop-portal và PipeWire)".into());
+    }
+    if locked().await {
+        return Err(LOCKED.into());
     }
     if with_control {
         match open_remote_desktop(restore_token, cancel_rx.clone(), cancel_gen).await {
@@ -330,6 +376,12 @@ pub async fn open_cancellable(
             Err(PortalError::Cancelled) => return Err("Đã hủy chia sẻ màn hình".into()),
             Err(PortalError::Rejected(reason)) => return Err(reason),
             Err(PortalError::Unsupported(reason)) => {
+                if locked().await {
+                    return Err(LOCKED.into());
+                }
+                if !allow_view_fallback {
+                    return Err(reason);
+                }
                 tracing::warn!(
                     "RemoteDesktop portal không khả dụng ({reason}), lùi về ScreenCast chỉ xem"
                 );

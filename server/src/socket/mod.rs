@@ -59,6 +59,23 @@ fn check_secret_input_access(read_only: bool, is_remote_client: bool) -> Result<
 /// Đăng ký sự kiện `screen:secret-input` (có ack): gửi lô phím nhạy cảm (PIN/mật khẩu) từ thiết bị khác.
 /// Chỉ chấp nhận sự kiện bàn phím, không ghi nội dung phím vào log/ledger/lỗi.
 fn register_screen_secret_input(socket: &SocketRef, state: &AppState, is_remote_client: bool) {
+    let check_state = state.clone();
+    socket.on(
+        "screen:unlock-check",
+        move |socket: SocketRef, ack: AckSender| {
+            let st = check_state.clone();
+            let access = check_secret_input_access(socket_is_read_only(&socket), is_remote_client);
+            async move {
+                let result = match access {
+                    Ok(()) => st.screen.check_unlock().await,
+                    Err(error) => Err(error.to_string()),
+                };
+                let _ = ack.send(
+                    &json!({"ok": result.is_ok(), "error": result.err().unwrap_or_default()}),
+                );
+            }
+        },
+    );
     let secret_state = state.clone();
     socket.on(
         "screen:secret-input",
@@ -102,15 +119,11 @@ fn register_screen_secret_input(socket: &SocketRef, state: &AppState, is_remote_
                     crate::screen::input::summarize_events_redacted(&raw_events, true)
                 };
                 tracing::debug!("📺 Socket screen:secret-input ({summary})");
-                let sid = s.id.to_string();
-                match st
-                    .screen
-                    .execute_input_batch(&sid, req.auto_enable_control, events, false)
-                    .await
-                {
+                match st.screen.unlock(events).await {
                     Ok(status) => {
                         let _ = ack.send(&json!({
                             "ok": true,
+                            "unlocked": true,
                             "error": "",
                             "status": status,
                         }));
@@ -1238,7 +1251,12 @@ mod tests {
     async fn screen_secret_input_socket_ack_validates_access_and_payload() {
         use axum::middleware::Next;
 
-        async fn run_case(is_remote: bool, role: Option<&'static str>, payload: Value) -> Value {
+        async fn run_case(
+            event: &'static str,
+            is_remote: bool,
+            role: Option<&'static str>,
+            payload: Value,
+        ) -> Value {
             let (layer, io) = SocketIo::new_layer();
             let state = AppState::new(io.clone());
             let st = state.clone();
@@ -1267,13 +1285,20 @@ mod tests {
                 axum::serve(listener, router).await.unwrap();
             });
             let mut client = connect(addr).await;
-            let resp = emit_ack(&mut client, "screen:secret-input", payload).await;
+            let resp = emit_ack(&mut client, event, payload).await;
             server.abort();
             resp
         }
 
+        for (remote, role) in [(false, None), (true, Some("viewer"))] {
+            let probe = run_case("screen:unlock-check", remote, role, json!({})).await;
+            assert_eq!(probe["ok"], false);
+            assert!(!probe["error"].as_str().unwrap().is_empty());
+        }
+
         // 1. Viewer bị từ chối với {ok: false, error, status}
         let viewer = run_case(
+            "screen:secret-input",
             true,
             Some("viewer"),
             json!({"events": [{"type": "text", "text": "135790"}]}),
@@ -1286,6 +1311,7 @@ mod tests {
 
         // 2. Client cục bộ bị từ chối
         let local = run_case(
+            "screen:secret-input",
             false,
             None,
             json!({"events": [{"type": "text", "text": "246810"}]}),
@@ -1298,6 +1324,7 @@ mod tests {
 
         // 3. Lô có sự kiện con trỏ bị từ chối cả lô, không lộ PIN
         let pointer = run_case(
+            "screen:secret-input",
             true,
             Some("owner"),
             json!({
@@ -1315,6 +1342,7 @@ mod tests {
 
         // 4. Lô có phím không hỗ trợ không lộ tên phím
         let bad_key = run_case(
+            "screen:secret-input",
             true,
             Some("owner"),
             json!({
@@ -1329,6 +1357,7 @@ mod tests {
 
         // 5. Khi autoEnableControl=false và chưa có kênh điều khiển -> trả lỗi tiếng Việt rõ từ send_input
         let no_ctrl = run_case(
+            "screen:secret-input",
             true,
             Some("owner"),
             json!({

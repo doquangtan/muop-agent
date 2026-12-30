@@ -15,6 +15,7 @@ import 'package:muop_agent/features/connection/domain/connection_entities.dart';
 import 'package:muop_agent/features/connection/domain/connection_repository.dart';
 import 'package:muop_agent/features/connection/domain/lan_scan.dart';
 import 'package:muop_agent/features/connection/domain/saved_servers.dart';
+import 'package:muop_agent/features/connection/presentation/linux_uinput_install_card.dart';
 import 'package:muop_agent/features/connection/presentation/wake_server_button.dart';
 import 'package:muop_agent/features/proxy_auth/data/proxy_auth_api.dart';
 import 'package:muop_agent/features/proxy_auth/presentation/proxy_google_login_dialog.dart';
@@ -194,21 +195,6 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
     if (mounted) {
       setState(() => saved = refreshed);
     }
-  }
-
-  /// Sau khi đã gửi magic packet, đảm bảo socket nối tới máy đích để bắt sự kiện reconnect.
-  void _prepareReconnectForWake(
-    String targetAddr,
-    String currentServerAddress,
-  ) {
-    final clean = _cleanAddress(targetAddr);
-    if (clean == currentServerAddress) {
-      _connectionRepo.connectSocket(clean);
-      return;
-    }
-    unawaited(_connectionRepo.saveServerAddress(clean));
-    ref.read(serverAddressProvider.notifier).change(clean);
-    _connectionRepo.connectSocket(clean, forceNew: true);
   }
 
   String _cleanAddress(String addr) =>
@@ -509,54 +495,49 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
                             .withAlpha(120),
                   ),
                 ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Icon(
+                child: ServerRestartButton(
+                  key: ValueKey(serverAddress),
+                  address: serverAddress,
+                  displayName: _activeServerDisplay(serverAddress),
+                  connection: _connectionRepo,
+                  enabled: _socketLive && !_serverUpdating,
+                  header: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        _socketLive
+                            ? Icons.sensors_rounded
+                            : _serverUpdating
+                            ? Icons.system_update_alt_rounded
+                            : Icons.sync_problem_rounded,
+                        size: 16,
+                        color: _socketLive
+                            ? context.status.success
+                            : _serverUpdating
+                            ? colorScheme.primary
+                            : context.status.warning,
+                      ),
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(
                           _socketLive
-                              ? Icons.sensors_rounded
+                              ? 'Socket.IO Realtime đang kết nối!'
                               : _serverUpdating
-                              ? Icons.system_update_alt_rounded
-                              : Icons.sync_problem_rounded,
-                          size: 16,
-                          color: _socketLive
-                              ? context.status.success
-                              : _serverUpdating
-                              ? colorScheme.primary
-                              : context.status.warning,
-                        ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Text(
-                            _socketLive
-                                ? 'Socket.IO Realtime đang kết nối!'
+                              ? 'Đang khởi động lại để cập nhật, tự kết nối lại…'
+                              : 'Đang chờ kết nối Socket.IO...',
+                          style: textTheme.labelMedium?.copyWith(
+                            fontWeight: FontWeight.w800,
+                            color: _socketLive
+                                ? context.status.success
                                 : _serverUpdating
-                                ? 'Đang khởi động lại để cập nhật, tự kết nối lại…'
-                                : 'Đang chờ kết nối Socket.IO...',
-                            style: textTheme.labelMedium?.copyWith(
-                              fontWeight: FontWeight.w800,
-                              color: _socketLive
-                                  ? context.status.success
-                                  : _serverUpdating
-                                  ? colorScheme.primary
-                                  : context.status.warning,
-                            ),
+                                ? colorScheme.primary
+                                : context.status.warning,
                           ),
                         ),
-                      ],
-                    ),
-                  ],
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-              const SizedBox(height: 8),
-              ServerRestartButton(
-                key: ValueKey(serverAddress),
-                address: serverAddress,
-                displayName: _activeServerDisplay(serverAddress),
-                connection: _connectionRepo,
-                enabled: _socketLive && !_serverUpdating,
               ),
               if (hasServerList) ...[
                 const SizedBox(height: 14),
@@ -756,7 +737,7 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
       if (isCurrent) 'Đang dùng',
       if (!node.online) 'Ngoại tuyến' else if (!paired) 'Nhập OTP local',
     ];
-    return ListTile(
+    final tile = ListTile(
       dense: true,
       contentPadding: const EdgeInsets.symmetric(horizontal: 4),
       leading: Icon(
@@ -805,6 +786,22 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
           ),
         ],
       ),
+    );
+    if (!isCurrent || !_socketLive) return tile;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        tile,
+        Padding(
+          padding: const EdgeInsets.only(left: 40, right: 8, top: 6),
+          child: LinuxUinputInstallCard(
+            serverAddress: currentServerAddress,
+            isConnected: true,
+            hideWhenUnsupported: true,
+          ),
+        ),
+      ],
     );
   }
 
@@ -918,22 +915,32 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
             },
           ),
         ),
-        if (!isGoogle)
+        if (!isGoogle &&
+            isConnected &&
+            (entry.needsWolChecklist || entry.platform == 'linux'))
           Padding(
-            padding: const EdgeInsets.only(left: 40, right: 8),
-            child: WakeServerButton(
-              server: entry,
-              isConnected: isConnected,
-              socketConnectionStream: _connectionRepo.socketConnectionStream,
-              onSendWake: () => _connectionRepo.wakeServer(
-                entry,
-                currentConnectedAddress: _socketLive
-                    ? currentServerAddress
-                    : null,
-              ),
-              onWaitForReconnect: () =>
-                  _prepareReconnectForWake(addr, currentServerAddress),
-              onWokeUp: () => unawaited(_syncWakeInfo(addr)),
+            padding: const EdgeInsets.only(left: 40, right: 8, top: 6),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (entry.needsWolChecklist)
+                  WolChecklistCard(
+                    wolHint: entry.wolHint ?? 'unknown',
+                    platform: entry.platform,
+                    nicName: entry.nicName,
+                    serverAddress: addr,
+                    isConnected: isConnected,
+                    onRefreshStatus: () => _syncWakeInfo(addr),
+                  ),
+                if (entry.needsWolChecklist && entry.platform == 'linux')
+                  const SizedBox(height: 6),
+                if (entry.platform == 'linux')
+                  LinuxUinputInstallCard(
+                    serverAddress: addr,
+                    isConnected: isConnected,
+                  ),
+              ],
             ),
           ),
       ],

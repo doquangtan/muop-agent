@@ -129,7 +129,10 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(_graph), findsOneWidget);
       expect(find.byType(OfficeMapView), findsNothing);
-      expect(_segment('Đồ thị'), findsOneWidget);
+      // Header không còn công tắc phân đoạn; chỉ có nút 'Văn phòng' ở góc trái dưới.
+      expect(find.byType(SegmentedButton<Object?>), findsNothing);
+      expect(_segment('Văn phòng'), findsOneWidget);
+      expect(_segment('Đồ thị'), findsNothing);
       final graphCamera = tester
           .widget<InteractiveViewer>(find.byKey(_graph))
           .transformationController!;
@@ -219,30 +222,44 @@ void main() {
     });
   }
 
-  testWidgets('màn hình thấp dùng menu chuyển chế độ trên thanh đầu', (
-    tester,
-  ) async {
-    _setViewport(tester, const Size(360, 568));
-    await tester.pumpWidget(
-      _screen(repository: _FakeRepository(), reduceMotion: true),
-    );
-    await tester.pumpAndSettle();
-    expect(find.byKey(_graph), findsOneWidget);
+  testWidgets(
+    'nút Văn phòng nằm góc trái dưới của đồ thị, header không có công tắc',
+    (tester) async {
+      for (final size in const [Size(360, 568), Size(1280, 800)]) {
+        _setViewport(tester, size);
+        // Gỡ cây cũ để mỗi kích thước bắt đầu lại từ chế độ Đồ thị.
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpWidget(
+          _screen(repository: _FakeRepository(), reduceMotion: true),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(_graph), findsOneWidget);
+        expect(find.byType(PopupMenuButton<Object?>), findsNothing);
 
-    await tester.tap(find.byKey(_toggle));
-    await tester.pumpAndSettle();
-    await tester.tap(
-      find.ancestor(
-        of: find.text('Văn phòng'),
-        matching: find.byWidgetPredicate(
-          (widget) => widget is CheckedPopupMenuItem,
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    expect(find.byType(OfficeMapView), findsOneWidget);
-    expect(tester.takeException(), isNull);
-  });
+        final button = tester.getRect(find.byKey(_toggle));
+        final screen = tester.getRect(find.byType(Scaffold).first);
+        expect(
+          button.left,
+          lessThan(screen.left + 48),
+          reason: '$size: sát trái',
+        );
+        expect(
+          button.bottom,
+          greaterThan(screen.bottom - 48),
+          reason: '$size: sát đáy',
+        );
+
+        await tester.tap(find.byKey(_toggle));
+        await tester.pumpAndSettle();
+        expect(find.byType(OfficeMapView), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('office-hud-graph-button')),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+      }
+    },
+  );
 
   testWidgets('Văn phòng hiển thị trạng thái đối soát từ màn PM', (
     tester,

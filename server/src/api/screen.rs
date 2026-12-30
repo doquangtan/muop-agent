@@ -35,6 +35,26 @@ pub struct FrameQuery {
     pub wait: Option<u64>,
 }
 
+/// `GET /api/screen/uinput-status`: kiểm tra trạng thái cài đặt dịch vụ uinput mở khóa màn hình
+/// (chỉ đọc tệp/socket, không phát phím) và trả về lệnh bash cài đặt để người dùng sao chép hoặc chạy.
+pub async fn handle_screen_uinput_status() -> Response {
+    match tokio::task::spawn_blocking(crate::screen::uinput_install::inspect_uinput_status).await {
+        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "ok": false,
+                "supported": cfg!(target_os = "linux"),
+                "state": "unknown",
+                "socketPath": "",
+                "installCommand": "",
+                "detail": format!("Không kiểm tra được trạng thái uinput: {e}"),
+            })),
+        )
+            .into_response(),
+    }
+}
+
 /// Khung JPEG mới nhất có `seq > after` (dùng cho client Web hoặc tương thích ngược).
 /// Đọc từ `TileHub` và nén JPEG toàn khung theo yêu cầu (có cache theo `seq`).
 pub async fn handle_screen_frame(
@@ -225,6 +245,7 @@ pub async fn handle_screen_stream(State(st): State<AppState>) -> Response {
 
 /// Trạng thái quay màn hình hiện tại
 pub async fn handle_screen_status(State(st): State<AppState>) -> Json<ScreenStatus> {
+    st.screen.refresh_lock_state().await;
     Json(st.screen.status())
 }
 
@@ -1221,6 +1242,33 @@ mod tests {
             assert_eq!(val["ok"], false);
             let err = val["error"].as_str().unwrap_or("");
             assert!(err.contains("điều khiển"), "Lỗi nhận được: {err}");
+        }
+
+        // GET /api/screen/status trả screenLocked camelCase
+        let req = Request::get("/api/screen/status")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.call(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 16 * 1024).await.unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["screenLocked"], false);
+
+        // GET /api/screen/uinput-status trả về camelCase hợp lệ, không phát phím
+        let req = Request::get("/api/screen/uinput-status")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.call(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 16 * 1024).await.unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["ok"], true);
+        assert_eq!(val["supported"], cfg!(target_os = "linux"));
+        assert!(val.get("installCommand").is_some());
+        assert!(val.get("socketPath").is_some());
+        if cfg!(target_os = "linux") {
+            let cmd = val["installCommand"].as_str().unwrap_or("");
+            assert!(!cmd.is_empty(), "installCommand không được rỗng trên Linux");
         }
     }
 }

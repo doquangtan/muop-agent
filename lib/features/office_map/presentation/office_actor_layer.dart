@@ -550,6 +550,10 @@ class OfficeActorLayer extends StatefulWidget {
     this.actorSize = 52.0,
     this.walkSpeedGridPerSecond = 4.6,
     this.fps = 24,
+    this.walkFps,
+    this.spriteFps = 12,
+    this.decorativeAnimations = true,
+    this.showActorTags = true,
   });
 
   final OfficeLayout layout;
@@ -562,6 +566,41 @@ class OfficeActorLayer extends StatefulWidget {
   final double walkSpeedGridPerSecond;
   final int fps;
 
+  /// Tần số khung hình cho hoạt cảnh di chuyển. Nếu bỏ trống sẽ giữ giá trị [fps].
+  final int? walkFps;
+
+  /// Tần số khung hình cho đồng hồ hoạt ảnh lặp chung của mọi sprite trong lớp.
+  final int spriteFps;
+
+  /// Cho phép hoạt ảnh trang trí của sprite (hơi nước cà phê, dấu chấm chat...).
+  /// Khi `false`, nhân vật vẫn đi bộ và làm việc bình thường.
+  final bool decorativeAnimations;
+
+  /// Hiển thị thẻ tên dưới chân nhân vật (vẫn giữ bong bóng hành động và nhãn trợ năng).
+  final bool showActorTags;
+
+  /// Tần số khung hình di chuyển thực tế (tối thiểu 1).
+  int get effectiveWalkFps => math.max(1, walkFps ?? fps);
+
+  /// Hook kiểm thử: đồng hồ mili-giây chung phát tới mọi [OfficeActorSprite] con.
+  @visibleForTesting
+  static ValueListenable<int> debugSharedClockMs(
+    State<OfficeActorLayer> state,
+  ) => (state as _OfficeActorLayerState)._sharedClockMs;
+
+  /// Hook kiểm thử: trạng thái chạy của 3 [ThrottledTicker] trong lớp nhân vật.
+  @visibleForTesting
+  static ({bool walk, bool epoch, bool sprite}) debugTickerStates(
+    State<OfficeActorLayer> state,
+  ) {
+    final s = state as _OfficeActorLayerState;
+    return (
+      walk: s._ticker.isRunning,
+      epoch: s._epochTicker.isRunning,
+      sprite: s._spriteTicker.isRunning,
+    );
+  }
+
   @override
   State<OfficeActorLayer> createState() => _OfficeActorLayerState();
 }
@@ -569,16 +608,22 @@ class OfficeActorLayer extends StatefulWidget {
 class _OfficeActorLayerState extends State<OfficeActorLayer> {
   final ThrottledTicker _ticker = ThrottledTicker();
   final ThrottledTicker _epochTicker = ThrottledTicker();
+  final ThrottledTicker _spriteTicker = ThrottledTicker();
   final ValueNotifier<int> _frameNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<int> _sharedClockMs = ValueNotifier<int>(0);
   final Map<String, _ActorMotionState> _motions = <String, _ActorMotionState>{};
 
   int _loungeEpoch = 0;
+  int _sharedClockUs = 0;
   bool _initialized = false;
   bool _reduceMotion = false;
   bool _tickerOn = true;
 
   Duration get _tickInterval =>
-      Duration(microseconds: (1000000 / math.max(1, widget.fps)).round());
+      Duration(microseconds: (1000000 / widget.effectiveWalkFps).round());
+
+  Duration get _spriteTickInterval =>
+      Duration(microseconds: (1000000 / math.max(1, widget.spriteFps)).round());
 
   bool get _hasLoungeResidents => widget.scene.actors.any(_isLoungeResident);
 
@@ -591,6 +636,26 @@ class _OfficeActorLayerState extends State<OfficeActorLayer> {
 
   bool get _hasNpcWanderers => _hasLoungeResidents || _hasIdleManager;
 
+  bool get _hasLoopingSprite {
+    for (final motion in _motions.values) {
+      final isMoving = motion.isMoving;
+      final visualActor = _visualActorFor(motion.actor, isMoving: isMoving);
+      final activeLounge = !isMoving ? motion.activeLoungeAssignment : null;
+      final activeManagerIdle = !isMoving
+          ? motion.activeManagerIdleAssignment
+          : null;
+      if (officeSpriteNeedsLoopAnimation(
+        actor: visualActor,
+        loungeAction: activeLounge?.action,
+        managerIdleAction: activeManagerIdle?.action,
+        decorativeAnimations: widget.decorativeAnimations,
+      )) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   int _currentEpoch() {
     if (_reduceMotion) return 0;
     final now = (widget.clock ?? DateTime.now)();
@@ -600,10 +665,12 @@ class _OfficeActorLayerState extends State<OfficeActorLayer> {
   @override
   void initState() {
     super.initState();
-    _ticker.period = const Duration(seconds: 1);
+    _ticker.period = const Duration(seconds: 60);
     _ticker.phase.addListener(_onTick);
     _epochTicker.period = const Duration(seconds: kLoungeEpochSeconds);
     _epochTicker.phase.addListener(_onEpochTick);
+    _spriteTicker.period = const Duration(seconds: 60);
+    _spriteTicker.phase.addListener(_onSpriteTick);
   }
 
   @override
@@ -651,16 +718,26 @@ class _OfficeActorLayerState extends State<OfficeActorLayer> {
     );
     final layoutChanged = oldWidget.layout != widget.layout;
     final clockChanged = oldWidget.clock != widget.clock;
+    final fpsChanged =
+        oldWidget.fps != widget.fps ||
+        oldWidget.walkFps != widget.walkFps ||
+        oldWidget.spriteFps != widget.spriteFps ||
+        oldWidget.decorativeAnimations != widget.decorativeAnimations;
     if (actorsChanged || layoutChanged) {
       _applyScene(
         nextScene: widget.scene,
         previousScene: widget.previousScene ?? oldWidget.scene,
         initialMount: false,
       );
-    } else if (clockChanged && !_reduceMotion && _hasNpcWanderers) {
-      final nextEpoch = _currentEpoch();
-      if (nextEpoch != _loungeEpoch) {
-        _applyLoungeEpochChange(nextEpoch);
+    } else {
+      if (clockChanged && !_reduceMotion && _hasNpcWanderers) {
+        final nextEpoch = _currentEpoch();
+        if (nextEpoch != _loungeEpoch) {
+          _applyLoungeEpochChange(nextEpoch);
+        }
+      }
+      if (fpsChanged) {
+        _syncTickerState();
       }
     }
   }
@@ -867,7 +944,10 @@ class _OfficeActorLayerState extends State<OfficeActorLayer> {
   }
 
   void _onEpochTick() {
-    if (_reduceMotion || !_hasNpcWanderers) {
+    if (_reduceMotion ||
+        !_tickerOn ||
+        !_hasNpcWanderers ||
+        !_epochTicker.isRunning) {
       _epochTicker.stop();
       return;
     }
@@ -890,6 +970,30 @@ class _OfficeActorLayerState extends State<OfficeActorLayer> {
     } else {
       _epochTicker.start(interval: const Duration(seconds: 1));
     }
+
+    _syncSpriteTickerState();
+  }
+
+  void _syncSpriteTickerState() {
+    if (_reduceMotion) {
+      _spriteTicker.reset();
+      _sharedClockUs = 0;
+      _sharedClockMs.value = 0;
+      return;
+    }
+    if (!_tickerOn || !_hasLoopingSprite) {
+      _spriteTicker.stop();
+      return;
+    }
+    _spriteTicker.start(interval: _spriteTickInterval);
+  }
+
+  void _onSpriteTick() {
+    if (_reduceMotion || !_tickerOn || !_spriteTicker.isRunning) {
+      return;
+    }
+    _sharedClockUs += _spriteTickInterval.inMicroseconds;
+    _sharedClockMs.value = _sharedClockUs ~/ 1000;
   }
 
   void _onTick() {
@@ -901,13 +1005,21 @@ class _OfficeActorLayerState extends State<OfficeActorLayer> {
       );
       return;
     }
+    if (!_tickerOn || !_ticker.isRunning) {
+      _ticker.stop();
+      return;
+    }
     final stepUs = _tickInterval.inMicroseconds;
     var anyRemaining = false;
     var needsRepaint = false;
+    var motionStateChanged = false;
     for (final motion in _motions.values) {
       if (!motion.isDone) {
         final wasMoving = motion.isMoving;
         motion.elapsedUs = math.min(motion.totalUs, motion.elapsedUs + stepUs);
+        if (wasMoving != motion.isMoving || motion.isDone) {
+          motionStateChanged = true;
+        }
         if (wasMoving || motion.isMoving || motion.isDone) {
           needsRepaint = true;
         }
@@ -918,6 +1030,9 @@ class _OfficeActorLayerState extends State<OfficeActorLayer> {
     }
     if (!anyRemaining) {
       _ticker.stop();
+    }
+    if (motionStateChanged || !anyRemaining) {
+      _syncSpriteTickerState();
     }
     if (needsRepaint) {
       _frameNotifier.value++;
@@ -930,7 +1045,10 @@ class _OfficeActorLayerState extends State<OfficeActorLayer> {
     _ticker.dispose();
     _epochTicker.phase.removeListener(_onEpochTick);
     _epochTicker.dispose();
+    _spriteTicker.phase.removeListener(_onSpriteTick);
+    _spriteTicker.dispose();
     _frameNotifier.dispose();
+    _sharedClockMs.dispose();
     super.dispose();
   }
 
@@ -940,34 +1058,36 @@ class _OfficeActorLayerState extends State<OfficeActorLayer> {
     final highContrast = MediaQuery.highContrastOf(context);
     final size = widget.actorSize;
 
-    return ValueListenableBuilder<int>(
-      valueListenable: _frameNotifier,
-      builder: (context, _, _) {
-        final positioned =
-            _motions.values.map((motion) {
-              final grid = motion.currentGrid;
-              return (motion: motion, grid: grid, depth: grid.dx + grid.dy);
-            }).toList()..sort((a, b) {
-              final cmp = a.depth.compareTo(b.depth);
-              if (cmp != 0) return cmp;
-              return a.motion.actor.id.compareTo(b.motion.actor.id);
-            });
+    return RepaintBoundary(
+      child: ValueListenableBuilder<int>(
+        valueListenable: _frameNotifier,
+        builder: (context, _, _) {
+          final positioned =
+              _motions.values.map((motion) {
+                final grid = motion.currentGrid;
+                return (motion: motion, grid: grid, depth: grid.dx + grid.dy);
+              }).toList()..sort((a, b) {
+                final cmp = a.depth.compareTo(b.depth);
+                if (cmp != 0) return cmp;
+                return a.motion.actor.id.compareTo(b.motion.actor.id);
+              });
 
-        return Stack(
-          clipBehavior: Clip.none,
-          children: [
-            for (final entry in positioned)
-              _buildPositionedActor(
-                context: context,
-                motion: entry.motion,
-                grid: entry.grid,
-                size: size,
-                scheme: scheme,
-                highContrast: highContrast,
-              ),
-          ],
-        );
-      },
+          return Stack(
+            clipBehavior: Clip.none,
+            children: [
+              for (final entry in positioned)
+                _buildPositionedActor(
+                  context: context,
+                  motion: entry.motion,
+                  grid: entry.grid,
+                  size: size,
+                  scheme: scheme,
+                  highContrast: highContrast,
+                ),
+            ],
+          );
+        },
+      ),
     );
   }
 
@@ -1023,7 +1143,10 @@ class _OfficeActorLayerState extends State<OfficeActorLayer> {
     ].join(', ');
 
     final tagText = officeActorTag(actor);
-    final showTag = actor.rank != OfficeRank.assistant && tagText.isNotEmpty;
+    final showTag =
+        widget.showActorTags &&
+        actor.rank != OfficeRank.assistant &&
+        tagText.isNotEmpty;
     const tagWidth = 112.0;
     final totalWidth = math.max(size, showTag ? tagWidth : size);
     final footY = size * 0.87;
@@ -1046,10 +1169,14 @@ class _OfficeActorLayerState extends State<OfficeActorLayer> {
                 loungeAction: loungeAction,
                 managerIdleAction: managerIdleAction,
                 faceLeft: faceLeft,
+                ownRepaintBoundary: false,
+                sharedClockMs: _sharedClockMs,
+                decorativeAnimations: widget.decorativeAnimations,
                 onTap: canTap ? () => widget.onTaskTap!(actor.taskId) : null,
               ),
               if (showTag)
                 IgnorePointer(
+                  key: ValueKey('office-actor-tag-${actor.id}'),
                   child: Container(
                     margin: const EdgeInsets.only(top: 1),
                     padding: const EdgeInsets.symmetric(

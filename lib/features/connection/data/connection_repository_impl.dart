@@ -214,7 +214,7 @@ class ConnectionRepositoryImpl
     final info = await fetchWakeInfo(clean);
     if (info == null) return null;
     final nic = pickBestWakeNic(info, clean);
-    if (nic == null) return null;
+    if (nic == null && info.platform.isEmpty) return null;
 
     final config = await _readConfig();
     final entries = _savedEntries(config);
@@ -239,11 +239,11 @@ class ConnectionRepositoryImpl
     final updatedList = updateSavedServerWakeInfo(
       entries,
       targetAddress,
-      mac: nic.mac,
-      broadcast: nic.broadcast,
-      wolHint: nic.wolHint,
+      mac: nic?.mac,
+      broadcast: nic?.broadcast,
+      wolHint: nic?.wolHint,
       platform: info.platform,
-      nicName: nic.name,
+      nicName: nic?.name,
       insertIfMissing: true,
     );
     await _writeConfig(

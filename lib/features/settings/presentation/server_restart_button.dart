@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:muop_agent/core/network/server_action.dart';
+import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/connection/data/server_restart.dart';
 import 'package:muop_agent/features/connection/domain/connection_repository.dart';
@@ -14,6 +15,7 @@ class ServerRestartButton extends StatefulWidget {
     required this.connection,
     required this.enabled,
     this.restart = restartServer,
+    this.header,
   });
 
   final String address;
@@ -21,6 +23,9 @@ class ServerRestartButton extends StatefulWidget {
   final ConnectionRepository connection;
   final bool enabled;
   final Future<ServerActionResult> Function(String) restart;
+
+  /// Nội dung tiêu đề hiển thị cùng hàng với nút (ví dụ trạng thái Socket.IO trong banner).
+  final Widget? header;
 
   @override
   State<ServerRestartButton> createState() => _ServerRestartButtonState();
@@ -111,18 +116,57 @@ class _ServerRestartButtonState extends State<ServerRestartButton>
     final duration = reduceMotionOf(context)
         ? Duration.zero
         : const Duration(milliseconds: 180);
+    final header = widget.header;
+    final button = OutlinedButton.icon(
+      style: header == null
+          ? null
+          : OutlinedButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            ),
+      onPressed: widget.enabled && !_busy
+          ? () => setState(() {
+              _confirming = true;
+              _message = null;
+            })
+          : null,
+      icon: _busy
+          ? const ThrottledSpinner(size: 14, strokeWidth: 2)
+          : const Icon(Icons.restart_alt_rounded, size: 17),
+      label: AnimatedSwitcher(
+        duration: duration,
+        child: Text(
+          _busy ? 'Đang khởi động lại…' : 'Khởi động lại máy chủ',
+          key: ValueKey(_busy),
+        ),
+      ),
+    );
     return AnimatedSize(
       duration: duration,
       alignment: Alignment.topLeft,
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
         children: [
+          if (header != null)
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                header,
+                if (!_confirming) button,
+              ],
+            ),
           if (_confirming) ...[
+            if (header != null) const SizedBox(height: 8),
             Text('Khởi động lại dịch vụ Mướp trên ${widget.displayName}?'),
             const SizedBox(height: 4),
             const Text(
               'Các lượt AI đang chạy có thể bị ngắt. Nếu chạy máy chủ thủ công, bạn cần bật lại bằng tay.',
             ),
+            const SizedBox(height: 6),
             Wrap(
               spacing: 8,
               children: [
@@ -137,29 +181,20 @@ class _ServerRestartButtonState extends State<ServerRestartButton>
               ],
             ),
           ] else ...[
-            OutlinedButton.icon(
-              onPressed: widget.enabled && !_busy
-                  ? () => setState(() {
-                      _confirming = true;
-                      _message = null;
-                    })
-                  : null,
-              icon: const Icon(Icons.restart_alt_rounded, size: 18),
-              label: AnimatedSwitcher(
-                duration: duration,
-                child: Text(
-                  _busy ? 'Đang khởi động lại…' : 'Khởi động lại máy chủ',
-                  key: ValueKey(_busy),
-                ),
-              ),
-            ),
+            if (header == null)
+              Align(alignment: Alignment.centerLeft, child: button),
             if (_message != null)
-              Semantics(
-                liveRegion: true,
-                child: Text(
-                  _message!,
-                  style: TextStyle(
-                    color: _error ? Theme.of(context).colorScheme.error : null,
+              Padding(
+                padding: EdgeInsets.only(top: header == null ? 4 : 6),
+                child: Semantics(
+                  liveRegion: true,
+                  child: Text(
+                    _message!,
+                    style: TextStyle(
+                      color: _error
+                          ? Theme.of(context).colorScheme.error
+                          : null,
+                    ),
                   ),
                 ),
               ),

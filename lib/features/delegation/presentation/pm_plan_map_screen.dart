@@ -15,6 +15,7 @@ import 'package:muop_agent/features/delegation/presentation/coordinator_switch_s
 import 'package:muop_agent/features/delegation/presentation/pm_event_log_sheet.dart';
 import 'package:muop_agent/features/delegation/presentation/pm_plan_layout.dart';
 import 'package:muop_agent/features/office_map/domain/office_scene.dart';
+import 'package:muop_agent/features/office_map/presentation/office_hud.dart';
 import 'package:muop_agent/features/office_map/presentation/office_map_view.dart';
 import 'package:muop_agent/features/subagents/data/subagent_repository.dart';
 import 'package:muop_agent/features/subagents/domain/subagent_detail_models.dart';
@@ -648,7 +649,30 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
 
   Widget _buildMapView(BuildContext context, Duration duration) {
     final child = switch (_mapView) {
-      _PmMapView.graph => _buildGraph(context),
+      _PmMapView.graph => Stack(
+        key: const ValueKey(_PmMapView.graph),
+        children: [
+          Positioned.fill(child: _buildGraph(context)),
+          // Nút chuyển sang Văn phòng ở góc trái dưới, đối xứng với nút
+          // "Đồ thị" của chế độ Văn phòng.
+          Positioned.fill(
+            child: SafeArea(
+              minimum: const EdgeInsets.all(12),
+              child: Align(
+                alignment: Alignment.bottomLeft,
+                child: OfficeActionPill(
+                  buttonKey: _mapViewToggleKey,
+                  icon: _PmMapView.office.icon,
+                  label: _PmMapView.office.label,
+                  semanticsLabel: 'Chuyển sang chế độ xem Văn phòng',
+                  onTap: () => _showMapView(_PmMapView.office),
+                  compact: MediaQuery.sizeOf(context).width < 480,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
       _PmMapView.office => AnimatedBuilder(
         key: const ValueKey(_PmMapView.office),
         animation: Listenable.merge([_live, _coordinatorLive]),
@@ -707,7 +731,6 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
     };
 
     return LayoutBuilder(
-      key: const ValueKey(_PmMapView.graph),
       builder: (context, constraints) {
         _viewportSize = constraints.biggest;
         final content = layout.size;
@@ -805,10 +828,6 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
     final scheme = context.scheme;
     final textTheme = Theme.of(context).textTheme;
     final reduceMotion = reduceMotionOf(context);
-    final availableHeight =
-        MediaQuery.sizeOf(context).height -
-        MediaQuery.viewInsetsOf(context).bottom;
-    final compactToggle = availableHeight < 600;
     final animDuration = reduceMotion
         ? Duration.zero
         : const Duration(milliseconds: 220);
@@ -816,22 +835,6 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
 
     return GlassScreenScaffold(
       titleSpacing: 0,
-      bottom: compactToggle
-          ? null
-          : PreferredSize(
-              preferredSize: const Size.fromHeight(40),
-              child: SegmentedButton<_PmMapView>(
-                key: _mapViewToggleKey,
-                showSelectedIcon: false,
-                segments: [
-                  for (final view in _PmMapView.values)
-                    ButtonSegment(value: view, label: Text(view.label)),
-                ],
-                selected: {_mapView},
-                onSelectionChanged: (selection) =>
-                    _showMapView(selection.single),
-              ),
-            ),
       titleWidget: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
@@ -851,28 +854,6 @@ class _PmPlanMapScreenState extends State<PmPlanMapScreen> {
         ],
       ),
       actions: [
-        if (compactToggle)
-          PopupMenuButton<_PmMapView>(
-            key: _mapViewToggleKey,
-            tooltip: 'Chế độ xem · ${_mapView.label}',
-            popUpAnimationStyle: reduceMotion
-                ? AnimationStyle.noAnimation
-                : null,
-            onSelected: _showMapView,
-            itemBuilder: (_) => [
-              for (final view in _PmMapView.values)
-                CheckedPopupMenuItem(
-                  value: view,
-                  checked: _mapView == view,
-                  child: Text(view.label),
-                ),
-            ],
-            child: SizedBox(
-              width: 36,
-              height: 42,
-              child: Icon(_mapView.icon, size: 20),
-            ),
-          ),
         if (_plan.isActive)
           IconButton(
             key: const Key('pm-plan-map-switch-coordinator'),

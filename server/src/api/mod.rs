@@ -91,6 +91,10 @@ pub fn router() -> Router<AppState> {
             post(screen::handle_screen_authorize_pointer),
         )
         .route("/api/screen/status", get(screen::handle_screen_status))
+        .route(
+            "/api/screen/uinput-status",
+            get(screen::handle_screen_uinput_status),
+        )
         .route("/api/screen/screens", get(screen::handle_screen_list))
         .route("/api/screen/windows", get(screen::handle_screen_windows))
         .route("/api/screen/start", post(screen::handle_screen_start))

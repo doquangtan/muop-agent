@@ -1,5 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:muop_agent/core/perf/frame_governor.dart';
+import 'package:muop_agent/core/perf/perf_runtime.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/features/office_map/domain/office_models.dart';
@@ -490,5 +492,158 @@ void main() {
       expect(find.text('Chưa rõ trạng thái'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets(
+      'chip Chế độ nhẹ đổi Tự động / Nhẹ tại chỗ, có Semantics tiếng Việt và tôn trọng reduceMotion',
+      (tester) async {
+        final handle = tester.ensureSemantics();
+        final changes = <PerfPreference>[];
+        var current = PerfPreference.auto;
+
+        Widget buildHud({
+          required bool disableAnimations,
+          PerfTier tier = PerfTier.high,
+        }) {
+          return _wrap(
+            disableAnimations: disableAnimations,
+            child: StatefulBuilder(
+              builder: (context, setState) => OfficeHud(
+                done: 2,
+                total: 5,
+                running: 1,
+                planStatusLabel: 'Đang thực thi',
+                locked: false,
+                preferenceOverride: current,
+                tierOverride: tier,
+                onPreferenceChanged: (next) {
+                  changes.add(next);
+                  setState(() => current = next);
+                },
+              ),
+            ),
+          );
+        }
+
+        // Bật animation: AnimatedSwitcher có duration > 0 và giữ đúng chip tại chỗ.
+        await tester.pumpWidget(buildHud(disableAnimations: false));
+        expect(find.text('Tự động'), findsOneWidget);
+        expect(
+          find.bySemanticsLabel('Chế độ nhẹ: Tự động, chạm để bật Chế độ nhẹ'),
+          findsOneWidget,
+        );
+        final chipElementBefore = tester.element(
+          find.byKey(const ValueKey('office-hud-light-mode')),
+        );
+        final switcherAnim = tester.widget<AnimatedSwitcher>(
+          find.descendant(
+            of: find.byKey(const ValueKey('office-hud-light-mode')),
+            matching: find.byType(AnimatedSwitcher),
+          ),
+        );
+        expect(switcherAnim.duration, greaterThan(Duration.zero));
+
+        await tester.tap(find.byKey(const ValueKey('office-hud-light-mode')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+
+        expect(changes, <PerfPreference>[PerfPreference.light]);
+        expect(find.text('Nhẹ'), findsOneWidget);
+        expect(
+          find.bySemanticsLabel('Chế độ nhẹ: Nhẹ, chạm để chuyển sang Tự động'),
+          findsOneWidget,
+        );
+        final chipElementAfter = tester.element(
+          find.byKey(const ValueKey('office-hud-light-mode')),
+        );
+        expect(identical(chipElementBefore, chipElementAfter), isTrue);
+
+        // Khi bật reduceMotion: đổi ngay với duration == Duration.zero.
+        await tester.pumpWidget(buildHud(disableAnimations: true));
+        final switcherReduced = tester.widget<AnimatedSwitcher>(
+          find.descendant(
+            of: find.byKey(const ValueKey('office-hud-light-mode')),
+            matching: find.byType(AnimatedSwitcher),
+          ),
+        );
+        expect(switcherReduced.duration, Duration.zero);
+
+        await tester.tap(find.byKey(const ValueKey('office-hud-light-mode')));
+        await tester.pump();
+        // Chờ hiệu ứng gợn của InkWell kết thúc (không phải hoạt cảnh của chip).
+        await tester.pumpAndSettle();
+        expect(changes, <PerfPreference>[
+          PerfPreference.light,
+          PerfPreference.auto,
+        ]);
+        expect(find.text('Tự động'), findsOneWidget);
+        expect(tester.hasRunningAnimations, isFalse);
+
+        // Khi tự động bị hạ sang medium/low: hiện dấu chỉ 'Tự động · nhẹ'.
+        for (final downgraded in const [PerfTier.medium, PerfTier.low]) {
+          await tester.pumpWidget(
+            buildHud(disableAnimations: true, tier: downgraded),
+          );
+          await tester.pump();
+          expect(find.text('Tự động · nhẹ'), findsOneWidget);
+          expect(
+            find.byKey(const ValueKey('office-hud-light-mode-auto-dot')),
+            findsOneWidget,
+          );
+          expect(
+            find.bySemanticsLabel(
+              'Chế độ nhẹ: Tự động, đang hạ nhẹ, chạm để bật Chế độ nhẹ',
+            ),
+            findsOneWidget,
+          );
+        }
+
+        expect(tester.takeException(), isNull);
+        handle.dispose();
+      },
+    );
+
+    for (final viewport in const [Size(1280, 800), Size(360, 640)]) {
+      final label = '${viewport.width.toInt()}x${viewport.height.toInt()}';
+      testWidgets(
+        'chip Chế độ nhẹ không tràn ngang và bị khoá khi busy ở $label',
+        (tester) async {
+          tester.view.physicalSize = viewport;
+          tester.view.devicePixelRatio = 1.0;
+          addTearDown(tester.view.resetPhysicalSize);
+          addTearDown(tester.view.resetDevicePixelRatio);
+
+          var prefCalls = 0;
+          await tester.pumpWidget(
+            _wrap(
+              size: viewport,
+              disableAnimations: true,
+              child: OfficeHud(
+                done: 3,
+                total: 8,
+                running: 2,
+                planStatusLabel: 'Đang thực thi kế hoạch',
+                locked: true,
+                busy: true,
+                preferenceOverride: PerfPreference.auto,
+                tierOverride: PerfTier.medium,
+                onPreferenceChanged: (_) => prefCalls++,
+              ),
+            ),
+          );
+          await tester.pump();
+
+          expect(find.text('Tự động · nhẹ'), findsOneWidget);
+          final chipRect = tester.getRect(
+            find.byKey(const ValueKey('office-hud-light-mode')),
+          );
+          expect(chipRect.right, lessThanOrEqualTo(viewport.width));
+
+          await tester.tap(find.byKey(const ValueKey('office-hud-light-mode')));
+          await tester.pump();
+          expect(prefCalls, 0);
+          expect(tester.takeException(), isNull);
+        },
+      );
+    }
   });
 }

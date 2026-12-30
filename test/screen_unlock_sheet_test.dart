@@ -32,6 +32,7 @@ class _FakeUnlockScreenRepository
       width: 1280,
       height: 720,
       controlAvailable: true,
+      screenLocked: true,
     ),
     bool? initialRemote = true,
     this.onSendSecretInput,
@@ -261,7 +262,7 @@ void main() {
         await tester.tap(submitFinder);
         await tester.pump();
 
-        expect(find.text('Đang gửi mã…'), findsOneWidget);
+        expect(find.text('Đang mở khóa…'), findsOneWidget);
         expect(find.byType(ThrottledSpinner), findsOneWidget);
         expect(
           tester.widget<ButtonStyleButton>(submitFinder).onPressed,
@@ -278,8 +279,10 @@ void main() {
         final call = repo.secretCalls.single;
         expect(call.secret, isTrue);
         expect(call.events, [
-          {'type': 'key_down', 'key': 'Escape'},
-          {'type': 'key_up', 'key': 'Escape', 'delayMs': 300},
+          {'type': 'key_down', 'key': 'Space'},
+          {'type': 'key_up', 'key': 'Space', 'delayMs': 300},
+          {'type': 'key_down', 'key': 'Backspace'},
+          {'type': 'key_up', 'key': 'Backspace'},
           {'type': 'text', 'text': '2'},
           {'type': 'text', 'text': '5'},
           {'type': 'text', 'text': '8'},
@@ -304,7 +307,7 @@ void main() {
       },
     );
 
-    testWidgets('chọn phím đánh thức Space gửi Space + 300ms trước ký tự PIN', (
+    testWidgets('Space chờ 300 ms rồi xóa một khoảng trắng trước khi nhập mã', (
       tester,
     ) async {
       final repo = _FakeUnlockScreenRepository();
@@ -316,7 +319,9 @@ void main() {
         ),
       );
 
-      await tester.tap(find.byKey(const Key('screen-unlock-wake-space')));
+      expect(find.text('Escape'), findsNothing);
+      expect(find.text('Đánh thức:'), findsNothing);
+      await tester.tap(find.byKey(const Key('screen-unlock-mode-text')));
       await tester.pump();
 
       await tester.enterText(
@@ -331,6 +336,8 @@ void main() {
       expect(repo.secretCalls.single.events, [
         {'type': 'key_down', 'key': 'Space'},
         {'type': 'key_up', 'key': 'Space', 'delayMs': 300},
+        {'type': 'key_down', 'key': 'Backspace'},
+        {'type': 'key_up', 'key': 'Backspace'},
         {'type': 'text', 'text': 'a'},
         {'type': 'text', 'text': 'b'},
         {'type': 'key_down', 'key': 'Enter'},
@@ -521,7 +528,7 @@ void main() {
         expect(repo.secretCalls.single.secret, isTrue);
         expect(repo.secretCalls.single.events.first, {
           'type': 'key_down',
-          'key': 'Escape',
+          'key': 'Space',
         });
         expect(repo.secretCalls.single.events.last, {
           'type': 'key_up',
@@ -545,6 +552,7 @@ void main() {
             width: 1280,
             height: 720,
             controlAvailable: true,
+            screenLocked: true,
           ),
           initialRemote: true,
         );
@@ -596,6 +604,7 @@ void main() {
             height: 720,
             controlAvailable: false,
             controlError: 'Phiên điều khiển chưa bật',
+            screenLocked: true,
           ),
           initialRemote: true,
         );
@@ -644,6 +653,7 @@ void main() {
           width: 1280,
           height: 720,
           controlAvailable: true,
+          screenLocked: true,
         ),
         initialRemote: true,
       );
@@ -669,7 +679,7 @@ void main() {
     });
 
     testWidgets(
-      'nút screen-unlock-btn không hiện khi stream chưa live hoặc kết nối máy cục bộ',
+      'nút mở khóa hiện khi stream tắt, vẫn ẩn khi kết nối máy cục bộ',
       (tester) async {
         final container = ProviderContainer();
         addTearDown(container.dispose);
@@ -678,7 +688,10 @@ void main() {
             .change('192.168.1.99:8787');
 
         final offlineRepo = _FakeUnlockScreenRepository(
-          initialStatus: const ScreenStatus(streaming: false),
+          initialStatus: const ScreenStatus(
+            streaming: false,
+            screenLocked: true,
+          ),
           initialRemote: true,
         );
         addTearDown(offlineRepo.dispose);
@@ -696,14 +709,20 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        expect(find.byKey(const Key('screen-unlock-btn')), findsNothing);
-
+        final unlock = find.byKey(const Key('screen-unlock-btn'));
+        expect(unlock, findsOneWidget);
+        await tester.tap(unlock);
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('screen-unlock-sheet')), findsOneWidget);
+        await tester.tap(find.byKey(const Key('screen-unlock-close-btn')));
+        await tester.pumpAndSettle();
         // Máy cục bộ (localhost) kể cả khi live -> ẩn nút mở khóa
         container.read(serverAddressProvider.notifier).change('localhost:8787');
         final localRepo = _FakeUnlockScreenRepository(
           initialStatus: const ScreenStatus(
             streaming: true,
             controlAvailable: true,
+            screenLocked: true,
           ),
           initialRemote: false,
         );
@@ -742,6 +761,7 @@ void main() {
             height: 720,
             controlAvailable: false,
             controlError: 'Chưa bật quyền điều khiển',
+            screenLocked: true,
           ),
           initialRemote: true,
         );
@@ -774,6 +794,79 @@ void main() {
         await tester.tap(fsUnlockBtn);
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('screen-unlock-sheet')), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'ẩn toàn bộ nút mở khóa khi máy chưa khóa (screenLocked=false) và tự hiện/ẩn theo sự kiện screen:status',
+      (tester) async {
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        container
+            .read(serverAddressProvider.notifier)
+            .change('192.168.1.99:8787');
+
+        final repo = _FakeUnlockScreenRepository(
+          initialStatus: const ScreenStatus(
+            streaming: true,
+            width: 1280,
+            height: 720,
+            controlAvailable: true,
+            screenLocked: false,
+          ),
+          initialRemote: true,
+        );
+        addTearDown(repo.dispose);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: buildAppTheme(
+                brightness: Brightness.dark,
+                seedColor: const Color(0xFF4C8DFF),
+              ),
+              home: ScreenStreamScreen(repository: repo),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Chưa khóa -> ẩn nút mở khóa trên banner và thanh bàn phím
+        expect(find.byKey(const Key('screen-unlock-btn')), findsNothing);
+        await tester.tap(find.byKey(const Key('remote-control-toggle-btn')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('remote-keyboard-toggle-btn')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('remote-unlock-btn')), findsNothing);
+
+        // Server phát screenLocked=true -> tự hiện nút mở khóa
+        repo._statusCtrl.add(
+          const ScreenStatus(
+            streaming: true,
+            width: 1280,
+            height: 720,
+            controlAvailable: true,
+            screenLocked: true,
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('screen-unlock-btn')), findsOneWidget);
+        expect(find.byKey(const Key('remote-unlock-btn')), findsOneWidget);
+
+        // Server phát screenLocked=false -> tự ẩn lại
+        repo._statusCtrl.add(
+          const ScreenStatus(
+            streaming: true,
+            width: 1280,
+            height: 720,
+            controlAvailable: true,
+            screenLocked: false,
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('screen-unlock-btn')), findsNothing);
+        expect(find.byKey(const Key('remote-unlock-btn')), findsNothing);
       },
     );
   });
@@ -831,11 +924,37 @@ void main() {
         );
       }
 
+      test('máy đã mở khóa hoặc thiếu kênh thì không truyền mã', () async {
+        final ctx = await setupRepo();
+        ctx.gateway.onEmitWithAck = (event, data) async => {
+          'ok': false,
+          'error': 'Chưa có kênh điều khiển',
+        };
+        await expectLater(
+          ctx.repo.sendSecretInput(buildUnlockPinEvents('2580')),
+          throwsStateError,
+        );
+        expect(ctx.gateway.ackCalls.single.event, 'screen:unlock-check');
+        expect(ctx.gateway.ackCalls.single.data, isEmpty);
+        expect(ctx.paths, ['GET /api/screen/status']);
+      });
+
+      test('không báo mở khóa khi chỉ có xác nhận nhận phím', () async {
+        final ctx = await setupRepo();
+        ctx.gateway.onEmitWithAck = (event, data) async => {'ok': true};
+        await expectLater(
+          ctx.repo.sendSecretInput(buildUnlockPinEvents('2580')),
+          throwsStateError,
+        );
+        expect(ctx.gateway.ackCalls, hasLength(2));
+      });
+
       test('ack thành công: gửi đúng payload events và đối soát GET /api/screen/status', () async {
         final ctx = await setupRepo();
         ctx.gateway.onEmitWithAck = (event, data) async {
           return {
             'ok': true,
+            'unlocked': true,
             'error': '',
             'status': {
               'streaming': true,
@@ -855,11 +974,13 @@ void main() {
         final events = buildUnlockPinEvents('2580');
         final result = await ctx.repo.sendSecretInput(events);
 
-        expect(ctx.gateway.ackCalls, hasLength(1));
-        expect(ctx.gateway.ackCalls.single.event, 'screen:secret-input');
-        expect(ctx.gateway.ackCalls.single.data, {'events': events});
+        expect(ctx.gateway.ackCalls, hasLength(2));
+        expect(ctx.gateway.ackCalls.first.event, 'screen:unlock-check');
+        expect(ctx.gateway.ackCalls.first.data, isEmpty);
+        expect(ctx.gateway.ackCalls.last.event, 'screen:secret-input');
+        expect(ctx.gateway.ackCalls.last.data, {'events': events});
         expect(
-          (ctx.gateway.ackCalls.single.data as Map).containsKey('secret'),
+          (ctx.gateway.ackCalls.last.data as Map).containsKey('secret'),
           isFalse,
         );
         expect(ctx.paths, ['GET /api/screen/status']);

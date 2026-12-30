@@ -1,0 +1,19 @@
+[Unit]
+Description=Muop GNOME unlock uinput helper
+
+[Service]
+ExecStart=/usr/local/libexec/muop-wake
+OpenFile=/dev/uinput
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+DynamicUser=yes
+User=muop-wake
+NoNewPrivileges=yes
+PrivateDevices=yes
+DeviceAllow=/dev/uinput rw
+ProtectSystem=strict
+ProtectHome=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+RuntimeMaxSec=15

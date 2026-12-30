@@ -1144,6 +1144,17 @@ Ai gọi: app Flutter gửi qua một máy muop-agent khác đang kết nối c�
 
 ---
 
+#### Mở khóa màn hình từ máy khác
+
+Chỉ dùng cho thiết bị từ xa được phép điều khiển. Không gửi mật khẩu vào log. Dùng kết nối mã hóa vì Socket.IO qua HTTP không bảo mật nội dung.
+
+1. Trạng thái khóa màn hình được server theo dõi theo thời gian thực và phát trong `ScreenStatus.screenLocked` (sự kiện `screen:status` và `GET /api/screen/status`; Linux nghe tín hiệu D-Bus `org.gnome.ScreenSaver.ActiveChanged` + đồng bộ `LockedHint`, macOS đọc `CGSSessionScreenIsLocked`). App chỉ hiển thị nút mở khóa khi đang kết nối từ thiết bị khác và `screenLocked == true`.
+2. Gọi `screen:unlock-check` với `{}`, chờ ack `{ok, error}`. Trên GNOME Linux, sau khi xác nhận phiên bị khóa, bước này kiểm tra và đánh thức màn hình bằng Shift qua dịch vụ uinput cô lập (`muop-wake`, socket `/run/muop-wake-<uid>.sock`), kiểm tra hoặc bật màn hình qua Mutter, rồi xác nhận lại trạng thái khóa (không phụ thuộc phiên RemoteDesktop Portal). Khi thiếu dịch vụ uinput, helper bản cũ, hết giờ hoặc máy chủ đã mở khóa, trả `ok: false` và không gửi mã.
+3. Khi được phép, gửi một lần `screen:secret-input` với `{events}` gồm phím đánh thức, ký tự và Enter. Trên Linux, server chuyển đổi và xác thực toàn bộ lô phím trước (chỉ chấp nhận ký tự ASCII in được và phím điều khiển cơ bản, không cho phép `Ctrl`/`Alt`/`Meta`/`F*`), mở một phiên bàn phím ảo uinput qua `muop-wake`, kiểm tra lại trạng thái khóa sau phím đánh thức và trước `Enter`, rồi đóng thiết bị và chờ tối đa 4 giây cho hệ điều hành xác nhận mở khóa. Trên macOS giữ nguyên kênh trợ năng tạm. Chỉ coi là thành công khi ack có cả `ok: true` và `unlocked: true`. Khi lỗi, ack có `ok: false` và `error`. Trường `status` mô tả luồng quay.
+4. Đối soát `GET /api/screen/status` sau thao tác. Không suy ra đã mở khóa dựa trên trạng thái stream. Không tự gửi lại mã khi mất ack.
+
+**`GET /api/screen/uinput-status`**: kiểm tra trạng thái cài đặt dịch vụ uinput mở khóa màn hình trên máy chủ Linux (chỉ đọc tệp/socket, không phát phím giả) và trả về lệnh bash cài đặt. Phản hồi `{ok, supported, state, socketPath, installCommand, detail}`, với `state` ∈ `"ready" | "outdated" | "not_installed" | "unsupported"`. Trên máy chạy từ kho mã nguồn, `installCommand` trỏ tới `bash <đường dẫn>/packaging/gnome-wake/install.sh`; trên máy cài qua `.deb`/OTA không có kho nguồn, trả `muop-agent-server install-uinput` (lệnh CLI tự chứa mã nguồn nhúng sẵn, yêu cầu người dùng tự nhập mật khẩu `sudo`).
+
 ### 17.5. Giao thức room hội thoại (`conversation:*`, protocol 2)
 
 Mỗi ChatView một socket đăng ký một room `conversation:<rootId>`. Dữ liệu chi tiết (bước, stream, lịch, retry, quyết định, sự kiện PM) CHỈ đến socket đã vào đúng room; `session:summary` / `sessions:list` (sidebar) vẫn phát chung và không mang bước. Chat trắng (chưa có ID) không vào room nào và nhận 0 sự kiện chi tiết. Mã nguồn: `server/src/socket/mod.rs` (`register_conversation`), `server/src/conversation_sync.rs`. Kiểm chứng: `python3 -I server/scripts/test_conversation_sync.py` (server cô lập), `test/conversation_protocol_test.dart` (payload chụp từ server thật).

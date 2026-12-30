@@ -113,6 +113,7 @@ class ScreenStatus {
     this.screens = const [],
     this.source = 'monitor',
     this.activeWindow,
+    this.screenLocked = false,
   });
 
   /// Luồng đang chạy
@@ -151,6 +152,9 @@ class ScreenStatus {
   /// Cửa sổ đang quay (hoặc vừa quay xong) khi `source == 'window'`
   final ScreenWindowInfo? activeWindow;
 
+  /// Máy chủ đang ở màn hình khóa (server phát realtime qua `screen:status`)
+  final bool screenLocked;
+
   bool get isWindowSource => source == 'window';
 
   double get aspectRatio {
@@ -188,6 +192,7 @@ class ScreenStatus {
               Map<String, dynamic>.from(json['activeWindow'] as Map),
             )
           : null,
+      screenLocked: json['screenLocked'] == true,
     );
   }
 }

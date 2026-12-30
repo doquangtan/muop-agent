@@ -765,6 +765,7 @@ void main() {
           },
         });
         await tester.pump();
+        await tester.pump();
 
         expect(currentManager().activity, OfficeActivity.working);
         expect(currentManager().action, 'Đang gọi công cụ…');
@@ -776,6 +777,7 @@ void main() {
 
         // Kết thúc lượt (stream: null) -> quay lại nghỉ ngơi idle.
         chatCtrl.add({'rootId': 'root-1', 'stream': null});
+        await tester.pump();
         await tester.pump();
 
         expect(currentManager().activity, OfficeActivity.idle);

@@ -1,7 +1,11 @@
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:material_ui/material_ui.dart';
 
+import 'package:muop_agent/core/perf/frame_governor.dart';
+import 'package:muop_agent/core/perf/perf_runtime.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/liquid_glass.dart';
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
@@ -11,6 +15,7 @@ import 'package:muop_agent/features/office_map/presentation/office_actor_layer.d
 import 'package:muop_agent/features/office_map/presentation/office_floor_painter.dart';
 import 'package:muop_agent/features/office_map/presentation/office_hud.dart';
 import 'package:muop_agent/features/office_map/presentation/office_layout.dart';
+import 'package:muop_agent/features/office_map/presentation/office_world_bake.dart';
 
 /// Màn hình chế độ xem "Văn phòng" 2.5D isometric cho sơ đồ PM.
 ///
@@ -27,6 +32,7 @@ class OfficeMapView extends StatefulWidget {
     this.loading = false,
     this.error,
     this.clock,
+    this.qualityOverride,
   });
 
   final OfficeScene scene;
@@ -37,6 +43,10 @@ class OfficeMapView extends StatefulWidget {
   final bool loading;
   final String? error;
   final DateTime Function()? clock;
+
+  /// Nguồn chất lượng kết xuất tuỳ chọn cho kiểm thử để tiêm trực tiếp mà
+  /// không chạm singleton [PerfRuntime]. Bỏ trống sẽ dùng [PerfRuntime.instance].
+  final ValueListenable<PerfQuality>? qualityOverride;
 
   @override
   State<OfficeMapView> createState() => _OfficeMapViewState();
@@ -51,6 +61,22 @@ class _OfficeMapViewState extends State<OfficeMapView> {
   final TransformationController _transformController =
       TransformationController();
   final ThrottledTicker _cameraTicker = ThrottledTicker();
+  final ValueNotifier<OfficeBakeLevel> _bakeLevel =
+      ValueNotifier<OfficeBakeLevel>(OfficeBakeLevel.mid);
+
+  OfficeWorldBake? _worldBake;
+  _WorldBakeCacheKey? _worldBakeKey;
+  _WorldBakeCacheKey? _pendingBakeKey;
+  OfficeFloorPainter? _pendingBakeSource;
+  bool _listeningColdBuild = false;
+  _BakeThemeSnapshot? _bakeTheme;
+  final List<OfficeWorldBake> _retiredBakes = <OfficeWorldBake>[];
+  double _devicePixelRatio = 1.0;
+  bool _isInteracting = false;
+
+  late ValueListenable<PerfQuality> _qualitySource;
+  late PerfQuality _quality;
+  bool _retainedPerfRuntime = false;
 
   OfficeScene? _previousScene;
   OfficeZone? _focusedZone;
@@ -76,9 +102,19 @@ class _OfficeMapViewState extends State<OfficeMapView> {
   Duration get _cameraTickInterval =>
       const Duration(microseconds: 1000000 ~/ _cameraAnimFps);
 
+  OfficeBakeLevel get _maxBakeLevel {
+    final index = _quality.maxBakeLevel.clamp(
+      0,
+      OfficeBakeLevel.values.length - 1,
+    );
+    return OfficeBakeLevel.values[index];
+  }
+
   @override
   void initState() {
     super.initState();
+    OfficeFloorPainter.attachColdBuildView();
+    _attachQualitySource(initial: true);
     _cameraTicker.period = const Duration(milliseconds: _cameraAnimDurationMs);
     _cameraTicker.phase.addListener(_onCameraTick);
   }
@@ -88,8 +124,29 @@ class _OfficeMapViewState extends State<OfficeMapView> {
     super.didChangeDependencies();
     _reduceMotion = reduceMotionOf(context);
     _tickerOn = tickerEnabledOf(context);
+    _devicePixelRatio = MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0;
     if (_reduceMotion && _cameraTransition != null) {
       _finishCameraTransitionImmediately();
+    }
+    final scheme = context.scheme;
+    final status = context.status;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final highContrast = MediaQuery.highContrastOf(context);
+    _bakeTheme = _BakeThemeSnapshot(
+      scheme: scheme,
+      status: status,
+      isDark: isDark,
+      highContrast: highContrast,
+    );
+    _clampBakeLevelToMax();
+    _ensureWorldBake(
+      scheme: scheme,
+      status: status,
+      isDark: isDark,
+      highContrast: highContrast,
+    );
+    if (_lastViewport != null && !_isInteracting && _cameraTransition == null) {
+      _updateBakeLevelFromTransform();
     }
   }
 
@@ -99,14 +156,280 @@ class _OfficeMapViewState extends State<OfficeMapView> {
     if (oldWidget.scene != widget.scene) {
       _previousScene = oldWidget.scene;
     }
+    if (oldWidget.qualityOverride != widget.qualityOverride) {
+      _detachQualitySource();
+      _attachQualitySource(initial: false);
+      _syncBakeForQuality();
+    }
   }
 
   @override
   void dispose() {
+    OfficeFloorPainter.detachColdBuildView();
+    _cancelPendingBake();
+    _detachQualitySource();
     _cameraTicker.phase.removeListener(_onCameraTick);
     _cameraTicker.dispose();
+    _disposeRetiredBakes();
+    _worldBake?.dispose();
+    _worldBake = null;
+    _bakeLevel.dispose();
     _transformController.dispose();
     super.dispose();
+  }
+
+  void _attachQualitySource({required bool initial}) {
+    final override = widget.qualityOverride;
+    if (override != null) {
+      _qualitySource = override;
+    } else {
+      PerfRuntime.instance.retain();
+      _retainedPerfRuntime = true;
+      _qualitySource = PerfRuntime.instance.qualityListenable;
+    }
+    _quality = _qualitySource.value;
+    _qualitySource.addListener(_onQualityChanged);
+    if (initial) {
+      _clampBakeLevelToMax();
+    }
+  }
+
+  void _detachQualitySource() {
+    _qualitySource.removeListener(_onQualityChanged);
+    if (_retainedPerfRuntime) {
+      _retainedPerfRuntime = false;
+      PerfRuntime.instance.release();
+    }
+  }
+
+  void _onQualityChanged() {
+    if (!mounted) return;
+    final next = _qualitySource.value;
+    if (next == _quality) return;
+    _quality = next;
+    _syncBakeForQuality();
+    setState(() {});
+  }
+
+  void _clampBakeLevelToMax() {
+    final maxLevel = _maxBakeLevel;
+    if (_bakeLevel.value.index > maxLevel.index) {
+      _bakeLevel.value = maxLevel;
+    }
+  }
+
+  void _syncBakeForQuality() {
+    _clampBakeLevelToMax();
+    final theme = _bakeTheme;
+    if (theme != null) {
+      _ensureWorldBake(
+        scheme: theme.scheme,
+        status: theme.status,
+        isDark: theme.isDark,
+        highContrast: theme.highContrast,
+      );
+    }
+    if (_lastViewport != null && !_isInteracting && _cameraTransition == null) {
+      _updateBakeLevelFromTransform();
+    }
+  }
+
+  double _effectiveScaleForMatrix(Matrix4 matrix) {
+    final viewScale = matrix.getMaxScaleOnAxis();
+    final dpr = _devicePixelRatio > 0 ? _devicePixelRatio : 1.0;
+    return viewScale * dpr;
+  }
+
+  _WorldBakeCacheKey _buildBakeKey({
+    required ColorScheme scheme,
+    required AppStatusColors status,
+    required bool isDark,
+    required bool highContrast,
+    required OfficeBakeLevel maxLevel,
+  }) {
+    return _WorldBakeCacheKey(
+      layout: _layout,
+      tileWidth: _layout.projection.tileWidth,
+      origin: _origin,
+      worldSize: _worldSize,
+      scheme: scheme,
+      statusSuccess: status.success,
+      statusWarning: status.warning,
+      isDark: isDark,
+      highContrast: highContrast,
+      maxLevel: maxLevel,
+    );
+  }
+
+  _WorldBakeCacheKey? _currentBakeKey() {
+    final theme = _bakeTheme;
+    if (theme == null) return null;
+    return _buildBakeKey(
+      scheme: theme.scheme,
+      status: theme.status,
+      isDark: theme.isDark,
+      highContrast: theme.highContrast,
+      maxLevel: _maxBakeLevel,
+    );
+  }
+
+  void _cancelPendingBake() {
+    if (_listeningColdBuild) {
+      OfficeFloorPainter.coldBuildProgress.removeListener(_onColdBuildProgress);
+      _listeningColdBuild = false;
+    }
+    _pendingBakeKey = null;
+    _pendingBakeSource = null;
+  }
+
+  void _onColdBuildProgress() {
+    if (!mounted) {
+      _cancelPendingBake();
+      return;
+    }
+    final pendingKey = _pendingBakeKey;
+    final pendingSource = _pendingBakeSource;
+    if (pendingKey == null || pendingSource == null) {
+      _cancelPendingBake();
+      return;
+    }
+    final sources = pendingSource.bakeSourcesIfReady(pendingKey.worldSize);
+    if (sources == null) return;
+
+    _cancelPendingBake();
+    if (!mounted || pendingKey != _currentBakeKey()) {
+      return;
+    }
+    _createWorldBake(key: pendingKey, sources: sources);
+    setState(() {});
+  }
+
+  void _createWorldBake({
+    required _WorldBakeCacheKey key,
+    required ({ui.Picture floor, ui.Picture scene, Size worldSize}) sources,
+  }) {
+    final oldBake = _worldBake;
+    if (oldBake != null) {
+      _retireBake(oldBake);
+    }
+    final created = OfficeWorldBake(
+      floor: sources.floor,
+      scene: sources.scene,
+      worldSize: sources.worldSize,
+      maxLevel: key.maxLevel,
+    );
+    _worldBake = created;
+    _worldBakeKey = key;
+
+    // Mặc định yêu cầu trước low và mid (nếu nằm trong maxLevel); high chỉ nướng khi cần.
+    created.request(OfficeBakeLevel.low);
+    if (key.maxLevel.index >= OfficeBakeLevel.mid.index) {
+      created.request(OfficeBakeLevel.mid);
+    }
+    if (_bakeLevel.value == OfficeBakeLevel.high &&
+        key.maxLevel.index >= OfficeBakeLevel.high.index) {
+      created.request(OfficeBakeLevel.high);
+    }
+  }
+
+  void _ensureWorldBake({
+    required ColorScheme scheme,
+    required AppStatusColors status,
+    required bool isDark,
+    required bool highContrast,
+  }) {
+    final nextKey = _buildBakeKey(
+      scheme: scheme,
+      status: status,
+      isDark: isDark,
+      highContrast: highContrast,
+      maxLevel: _maxBakeLevel,
+    );
+    if (_worldBake != null && _worldBakeKey == nextKey) {
+      _cancelPendingBake();
+      return;
+    }
+    if (_worldBake == null && _pendingBakeKey == nextKey) {
+      return;
+    }
+
+    _cancelPendingBake();
+    final oldBake = _worldBake;
+    if (oldBake != null) {
+      _retireBake(oldBake);
+      _worldBake = null;
+      _worldBakeKey = null;
+    }
+
+    final sourcePainter = OfficeFloorPainter(
+      layout: _layout,
+      origin: _origin,
+      scheme: scheme,
+      status: status,
+      isDark: isDark,
+      highContrast: highContrast,
+    );
+    final sources = sourcePainter.bakeSourcesIfReady(_worldSize);
+    if (sources != null) {
+      _createWorldBake(key: nextKey, sources: sources);
+      return;
+    }
+
+    _pendingBakeKey = nextKey;
+    _pendingBakeSource = sourcePainter;
+    if (!_listeningColdBuild) {
+      OfficeFloorPainter.coldBuildProgress.addListener(_onColdBuildProgress);
+      _listeningColdBuild = true;
+    }
+  }
+
+  void _retireBake(OfficeWorldBake bake) {
+    _retiredBakes.add(bake);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _disposeRetiredBakes();
+    });
+  }
+
+  void _disposeRetiredBakes() {
+    if (_retiredBakes.isEmpty) return;
+    for (final bake in _retiredBakes) {
+      bake.dispose();
+    }
+    _retiredBakes.clear();
+  }
+
+  void _updateBakeLevelFromTransform({bool useHysteresis = true}) {
+    final maxLevel = _maxBakeLevel;
+    final desired = bakeLevelForScale(
+      _effectiveScaleForMatrix(_transformController.value),
+      current: useHysteresis ? _bakeLevel.value : null,
+    );
+    final next = desired.index > maxLevel.index ? maxLevel : desired;
+    if (next != _bakeLevel.value) {
+      _bakeLevel.value = next;
+      _worldBake?.request(next);
+    } else if (!(_worldBake?.isReady(next) ?? true)) {
+      _worldBake?.request(next);
+    }
+  }
+
+  void _handleInteractionStart(ScaleStartDetails details) {
+    _isInteracting = true;
+    _cancelCameraTransition();
+  }
+
+  void _handleInteractionUpdate(ScaleUpdateDetails details) {
+    // Không đổi mức trong lúc đang kéo/phóng trừ khi mức hiện tại chưa sẵn sàng.
+    final bake = _worldBake;
+    if (bake != null && bake.isReady(_bakeLevel.value)) {
+      return;
+    }
+    _updateBakeLevelFromTransform();
+  }
+
+  void _handleInteractionEnd(ScaleEndDetails details) {
+    _isInteracting = false;
+    _updateBakeLevelFromTransform();
   }
 
   Matrix4 _matrixFor(double scale, double tx, double ty) {
@@ -165,10 +488,12 @@ class _OfficeMapViewState extends State<OfficeMapView> {
         : _fitMatrix(viewport);
     if (previous == null) {
       _transformController.value = target;
+      _updateBakeLevelFromTransform(useHysteresis: false);
     } else {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         _transformController.value = target;
+        _updateBakeLevelFromTransform();
       });
     }
   }
@@ -191,6 +516,7 @@ class _OfficeMapViewState extends State<OfficeMapView> {
     if (_reduceMotion || !_tickerOn) {
       _cancelCameraTransition();
       _transformController.value = target;
+      _updateBakeLevelFromTransform();
       return;
     }
     final current = _transformController.value;
@@ -225,6 +551,7 @@ class _OfficeMapViewState extends State<OfficeMapView> {
     _transformController.value = _matrixFor(scale, tx, ty);
     if (transition.elapsedUs >= transition.durationUs) {
       _cancelCameraTransition();
+      _updateBakeLevelFromTransform();
     }
   }
 
@@ -237,6 +564,7 @@ class _OfficeMapViewState extends State<OfficeMapView> {
         transition.toTx,
         transition.toTy,
       );
+      _updateBakeLevelFromTransform();
     }
   }
 
@@ -370,7 +698,9 @@ class _OfficeMapViewState extends State<OfficeMapView> {
                   boundaryMargin: const EdgeInsets.all(240),
                   minScale: 0.08,
                   maxScale: 2.8,
-                  onInteractionStart: (_) => _cancelCameraTransition(),
+                  onInteractionStart: _handleInteractionStart,
+                  onInteractionUpdate: _handleInteractionUpdate,
+                  onInteractionEnd: _handleInteractionEnd,
                   child: SizedBox(
                     width: _worldSize.width,
                     height: _worldSize.height,
@@ -404,6 +734,8 @@ class _OfficeMapViewState extends State<OfficeMapView> {
                                           .textTheme
                                           .bodyMedium
                                           ?.fontFamily,
+                                  bake: _worldBake,
+                                  bakeLevel: _bakeLevel,
                                 ),
                               ),
                             ),
@@ -421,6 +753,10 @@ class _OfficeMapViewState extends State<OfficeMapView> {
                             previousScene: displayPrev,
                             onTaskTap: widget.onTaskTap,
                             clock: widget.clock,
+                            walkFps: _quality.walkFps,
+                            spriteFps: _quality.spriteFps,
+                            decorativeAnimations: _quality.decorativeAnimations,
+                            showActorTags: _quality.showActorTags,
                           ),
                         ),
                       ],
@@ -851,6 +1187,75 @@ class _OfficeMapViewState extends State<OfficeMapView> {
       child: child,
     );
   }
+}
+
+class _BakeThemeSnapshot {
+  const _BakeThemeSnapshot({
+    required this.scheme,
+    required this.status,
+    required this.isDark,
+    required this.highContrast,
+  });
+
+  final ColorScheme scheme;
+  final AppStatusColors status;
+  final bool isDark;
+  final bool highContrast;
+}
+
+class _WorldBakeCacheKey {
+  const _WorldBakeCacheKey({
+    required this.layout,
+    required this.tileWidth,
+    required this.origin,
+    required this.worldSize,
+    required this.scheme,
+    required this.statusSuccess,
+    required this.statusWarning,
+    required this.isDark,
+    required this.highContrast,
+    required this.maxLevel,
+  });
+
+  final OfficeLayout layout;
+  final double tileWidth;
+  final Offset origin;
+  final Size worldSize;
+  final ColorScheme scheme;
+  final Color statusSuccess;
+  final Color statusWarning;
+  final bool isDark;
+  final bool highContrast;
+  final OfficeBakeLevel maxLevel;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is _WorldBakeCacheKey &&
+          identical(other.layout, layout) &&
+          other.tileWidth == tileWidth &&
+          other.origin == origin &&
+          other.worldSize == worldSize &&
+          other.scheme == scheme &&
+          other.statusSuccess == statusSuccess &&
+          other.statusWarning == statusWarning &&
+          other.isDark == isDark &&
+          other.highContrast == highContrast &&
+          other.maxLevel == maxLevel;
+
+  @override
+  int get hashCode => Object.hash(
+    identityHashCode(layout),
+    tileWidth,
+    origin,
+    worldSize,
+    scheme,
+    statusSuccess,
+    statusWarning,
+    isDark,
+    highContrast,
+    maxLevel,
+  );
 }
 
 class _CameraTransition {

@@ -323,7 +323,7 @@ pub async fn grab_single_frame(
 /// Đọc liên tục các khung RGB24 kích thước cố định `width * height * 3` từ stdout của GStreamer/ffmpeg,
 /// đưa sang luồng blocking để so sánh ô 128×128 và đăng vào `TileHub` + `FrameHub`.
 pub async fn read_raw_frames(
-    mut stdout: ChildStdout,
+    mut stdout: impl tokio::io::AsyncRead + Unpin,
     width: u32,
     height: u32,
     tiles: Arc<TileHub>,
