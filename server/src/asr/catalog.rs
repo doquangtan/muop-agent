@@ -92,6 +92,14 @@ pub fn find_pack(code: &str) -> Option<&'static ModelPackSpec> {
         .find(|p| p.code.eq_ignore_ascii_case(trimmed))
 }
 
+/// Chỉ cho phép tải đúng tệp VAD hoặc tệp `.tzf` có trong danh mục (chặn path traversal).
+pub fn is_allowed_model_file(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return false;
+    }
+    name == VAD_FILE_NAME || MODEL_PACKS.iter().any(|p| p.file_name == name)
+}
+
 pub fn model_download_url(archive_name: &str) -> String {
     format!("{HF_MODELS_BASE_URL}/{archive_name}")
 }
@@ -104,4 +112,31 @@ pub struct AsrModelInfo {
     pub file_name: String,
     pub size_mb: f32,
     pub installed: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allows_catalog_files() {
+        assert!(is_allowed_model_file("vi.tzf"));
+        assert!(is_allowed_model_file("silero_vad.onnx"));
+        assert!(is_allowed_model_file("en-es-it-pt.tzf"));
+    }
+
+    #[test]
+    fn rejects_invalid_names() {
+        for name in [
+            "",
+            "../muop-agent.db",
+            "vi.tzf.gz",
+            "a/vi.tzf",
+            "..\\vi.tzf",
+            "/etc/passwd",
+            "unknown.bin",
+        ] {
+            assert!(!is_allowed_model_file(name), "phải từ chối: {name}");
+        }
+    }
 }

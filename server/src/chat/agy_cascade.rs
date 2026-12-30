@@ -408,6 +408,42 @@ const BG_WAIT_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
 /// [`TURN_LIMIT`]
 const NEVER_STARTED_LIMIT: Duration = Duration::from_secs(60);
 
+/// Chỉ trừ thời gian chạy thực vào TURN_LIMIT. Khi agent tiếp tục sau
+/// một lệnh nền dài, phần thời gian còn lại của lượt phải được giữ nguyên.
+struct TurnClock {
+    deadline: Instant,
+    background_since: Option<Instant>,
+}
+
+impl TurnClock {
+    fn new(now: Instant) -> Self {
+        Self {
+            deadline: now + TURN_LIMIT,
+            background_since: None,
+        }
+    }
+
+    fn wait_for_background(&mut self, now: Instant) {
+        self.background_since.get_or_insert(now);
+    }
+
+    fn resume(&mut self, now: Instant) {
+        if let Some(since) = self.background_since.take() {
+            self.deadline += now.duration_since(since);
+        }
+    }
+
+    fn timeout_error(&self, now: Instant) -> Option<&'static str> {
+        match self.background_since {
+            Some(since) if now.duration_since(since) > BG_WAIT_LIMIT => {
+                Some("Tác vụ nền của lượt agy chạy quá 2 giờ, đã dừng theo dõi")
+            }
+            None if now > self.deadline => Some("Lượt agy quá thời gian"),
+            _ => None,
+        }
+    }
+}
+
 /// Mã subagent trong một bước: bước tạo subagent (`Created the following subagent: {conversationId: ...}`)
 /// hoặc danh sách subagent đang hoạt động (`You have N active subagent(s): [...]`).
 fn subagent_ids(step: &Value) -> Vec<String> {
@@ -640,30 +676,28 @@ pub(crate) fn background_tasks_in(steps: &[Value]) -> Vec<BackgroundTask> {
         .collect()
 }
 
-/// Tác vụ nền đang chạy của agent chính (lỗi khi hỏi thì coi như không có, không treo lượt)
-fn main_background_tasks(client: &HubClient, cid: &str) -> Vec<BackgroundTask> {
-    let Ok(root) = client.call(
-        "GetCascadeTrajectory",
-        &json!({ "cascadeId": cid }),
-        RPC_TIMEOUT,
-    ) else {
-        return Vec::new();
-    };
-    let total = root
-        .get("numTotalSteps")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let Ok(tail) = client.call(
+/// Lỗi đọc hub không xác nhận tác vụ nền đã kết thúc. Đọc lại các bước
+/// cuối theo cursor đã có, kể cả khi không có bước mới.
+fn main_background_tasks(
+    client: &HubClient,
+    cid: &str,
+    cursor: u64,
+) -> Result<Vec<BackgroundTask>, String> {
+    let tail = client.call(
         "GetCascadeTrajectorySteps",
-        &json!({ "cascadeId": cid, "stepOffset": total.saturating_sub(MAIN_TAIL) }),
+        &json!({ "cascadeId": cid, "stepOffset": cursor.saturating_sub(MAIN_TAIL) }),
         RPC_TIMEOUT,
-    ) else {
-        return Vec::new();
-    };
-    tail.get("steps")
+    )?;
+    background_tasks_from_tail(&tail)
+}
+
+fn background_tasks_from_tail(tail: &Value) -> Result<Vec<BackgroundTask>, String> {
+    let steps = tail
+        .get("steps")
         .and_then(Value::as_array)
-        .map(|steps| background_tasks_in(steps))
-        .unwrap_or_default()
+        .filter(|steps| !steps.is_empty())
+        .ok_or("Hub agy không trả về các bước để kiểm tra tác vụ nền")?;
+    Ok(background_tasks_in(steps))
 }
 
 /// Báo stream đang `background_wait` kèm danh sách tác vụ (chỉ phát lại khi danh sách đổi)
@@ -944,7 +978,7 @@ fn run(ctx: TurnCtx, mut st: TurnState, client: HubClient, cid: String, mut curs
         r.turns.insert(cid.clone(), Arc::clone(&live));
     }
     st.tracked_id = cid.clone();
-    let started = Instant::now();
+    let mut clock = TurnClock::new(Instant::now());
     // Preset agy đọc một lần khi bắt đầu lượt. Toàn quyền thì quyền đang chờ được tự duyệt (xem command_permission_answer)
     let full_access = agy_full_access(&client);
     let mut seen_running = false;
@@ -955,9 +989,7 @@ fn run(ctx: TurnCtx, mut st: TurnState, client: HubClient, cid: String, mut curs
     let mut subagents: Vec<String> = recent_subagent_ids(&client, &cid, cursor);
     let mut waiting = false;
     let mut idle_since: Option<Instant> = None;
-    // Đang chờ tác vụ nền (lệnh shell agy chuyển nền): không tính vào TURN_LIMIT, vì lệnh build có thể rất lâu
-    let mut bg_waiting = false;
-    let mut bg_since: Option<Instant> = None;
+    let mut bg_errors = 0u32;
     let mut bg_published: Vec<BackgroundTask> = Vec::new();
     // Thời điểm bắt đầu chuỗi IDLE mà cascade chưa từng chạy (không có bước, chưa có văn bản)
     let mut never_started_since: Option<Instant> = None;
@@ -983,20 +1015,9 @@ fn run(ctx: TurnCtx, mut st: TurnState, client: HubClient, cid: String, mut curs
             stopped = true;
             break;
         }
-        if !bg_waiting && started.elapsed() > TURN_LIMIT {
-            st.result_error = Some("Lượt agy quá thời gian".to_string());
+        if let Some(reason) = clock.timeout_error(Instant::now()) {
+            st.result_error = Some(reason.to_string());
             break;
-        }
-        // Đang chờ tác vụ nền thì không tính TURN_LIMIT, nhưng vẫn có trần riêng để không treo mãi
-        if bg_waiting {
-            let since = *bg_since.get_or_insert_with(Instant::now);
-            if since.elapsed() > BG_WAIT_LIMIT {
-                st.result_error =
-                    Some("Tác vụ nền của lượt agy chạy quá 2 giờ, đã dừng theo dõi".to_string());
-                break;
-            }
-        } else {
-            bg_since = None;
         }
         // Chờ đến lần poll kế tiếp nhưng phát văn bản stream ngay khi có (token theo token)
         let pause = if waiting { SUBAGENT_POLL } else { POLL_EVERY };
@@ -1123,7 +1144,8 @@ fn run(ctx: TurnCtx, mut st: TurnState, client: HubClient, cid: String, mut curs
             never_started_since = None;
             idle_since = None;
             // Agent chạy lại (tác vụ nền xong, hoặc đang làm việc): không còn ở trạng thái chờ tác vụ nền
-            bg_waiting = false;
+            clock.resume(Instant::now());
+            bg_errors = 0;
             bg_published.clear();
         }
         waiting = false;
@@ -1132,21 +1154,37 @@ fn run(ctx: TurnCtx, mut st: TurnState, client: HubClient, cid: String, mut curs
             Some(RUN_IDLE) if new_steps == 0 && (seen_running || planner_seen) => {
                 // Agent đã kết thúc lượt nhưng lệnh shell nền còn chạy: giữ lượt, agy sẽ tự đánh thức agent khi lệnh
                 // xong (SYSTEM_MESSAGE rồi câu trả lời). Hết tác vụ mà agent không tiếp tục thì kết thúc như thường.
-                let bg = main_background_tasks(&client, &cid);
+                let bg = match main_background_tasks(&client, &cid, cursor) {
+                    Ok(tasks) => {
+                        bg_errors = 0;
+                        tasks
+                    }
+                    Err(error) => {
+                        bg_errors += 1;
+                        if bg_errors >= MAX_POLL_ERRORS {
+                            st.result_error =
+                                Some(format!("Không kiểm tra được tác vụ nền agy: {error}"));
+                            break;
+                        }
+                        idle_since = None;
+                        waiting = true;
+                        continue;
+                    }
+                };
                 if !bg.is_empty() {
-                    bg_waiting = true;
+                    clock.wait_for_background(Instant::now());
                     publish_background_wait(&ctx, &st, &cid, &bg, &mut bg_published);
                     idle_since = None;
                     waiting = true;
                     continue;
                 }
-                if bg_waiting {
+                if clock.background_since.is_some() {
                     // Tác vụ nền vừa xong: chờ ngắn để hub kịp chuyển sang RUNNING cho lượt tự sinh
                     let since = *idle_since.get_or_insert_with(Instant::now);
                     if since.elapsed() < BG_WAKE_GRACE {
                         continue;
                     }
-                    bg_waiting = false;
+                    clock.resume(Instant::now());
                 }
                 bg_published.clear();
                 if subagents.is_empty() {
@@ -1187,7 +1225,12 @@ fn run(ctx: TurnCtx, mut st: TurnState, client: HubClient, cid: String, mut curs
             }
             // Cascade báo IDLE mà chưa từng chạy và chưa có bước nào: tin nhắn không được xử lý. Chờ một khoảng
             // rồi báo lỗi, không để lượt treo đến TURN_LIMIT.
-            Some(RUN_IDLE) if new_steps == 0 && !seen_running && !planner_seen && !bg_waiting => {
+            Some(RUN_IDLE)
+                if new_steps == 0
+                    && !seen_running
+                    && !planner_seen
+                    && clock.background_since.is_none() =>
+            {
                 let since = *never_started_since.get_or_insert_with(Instant::now);
                 if since.elapsed() > NEVER_STARTED_LIMIT {
                     st.result_error = Some("agy không bắt đầu xử lý tin nhắn".to_string());
@@ -1569,6 +1612,50 @@ mod tests {
             });
         }
         step
+    }
+
+    #[test]
+    fn missing_background_snapshot_is_not_a_finished_command() {
+        for incomplete in [json!({}), json!({"steps":[]}), json!({"steps":null})] {
+            assert!(background_tasks_from_tail(&incomplete).is_err());
+        }
+        let running = run_command_step("CORTEX_STEP_STATUS_RUNNING", true);
+        let done = run_command_step("CORTEX_STEP_STATUS_DONE", true);
+        assert_eq!(
+            background_tasks_from_tail(&json!({"steps":[running]}))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(background_tasks_from_tail(&json!({"steps":[done]}))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn long_background_commands_do_not_consume_active_turn_budget() {
+        let start = Instant::now();
+        let mut clock = TurnClock::new(start);
+        let bg = start + Duration::from_secs(120);
+        clock.wait_for_background(bg);
+        let resumed = bg + Duration::from_secs(75 * 60);
+        clock.wait_for_background(resumed);
+        assert_eq!(clock.timeout_error(resumed), None);
+        assert!(clock
+            .timeout_error(bg + BG_WAIT_LIMIT + POLL_EVERY)
+            .is_some());
+        clock.resume(resumed);
+        assert_eq!(clock.timeout_error(resumed + POLL_EVERY), None);
+        clock.wait_for_background(resumed + Duration::from_secs(30));
+        let again = resumed + Duration::from_secs(90);
+        clock.resume(again);
+        assert_eq!(
+            clock.timeout_error(again + TURN_LIMIT - Duration::from_secs(150)),
+            None
+        );
+        assert!(clock
+            .timeout_error(again + TURN_LIMIT - Duration::from_secs(149))
+            .is_some());
     }
 
     #[test]

@@ -44,9 +44,6 @@ const INTERRUPT_WAIT: Duration = Duration::from_secs(10);
 /// Sau khi tác vụ nền hết mà không có lượt tự sinh nào bắt đầu trong khoảng này (ví dụ tác vụ bị dừng, CLI không
 /// đánh thức model) thì thoát trạng thái `background_wait`.
 const WAIT_EXIT_GRACE: Duration = Duration::from_secs(4);
-/// Trần sau `result` khi còn tác vụ nền (cùng trần 10 phút của extension Claude Code). Hết trần thì stream chốt
-/// `done`; tiến trình và tác vụ vẫn chạy, lượt tự sinh sau đó vẫn được theo dõi như lượt thường.
-const BG_RUN_END_CEILING: Duration = Duration::from_secs(10 * 60);
 /// Tác vụ nền cũ hơn mức này không còn giữ tiến trình sống (tác vụ đã mồ côi, không có thông báo kết thúc).
 const BG_TASK_MAX_AGE_SECS: i64 = 2 * 60 * 60;
 /// Giới hạn số giây của một lần `ScheduleWakeup` (cùng giới hạn của công cụ)
@@ -116,21 +113,6 @@ fn wakeup_task(w: &PendingWakeup) -> BackgroundTask {
         id: format!("{WAKEUP_ID_PREFIX}{}", w.due.to_rfc3339()),
         description,
         started_at: w.set_at.to_rfc3339(),
-    }
-}
-
-/// Trần chờ sau `result`. Có lần đánh thức thì chờ tới giờ đó cộng [`WAKEUP_GRACE`] (không cắt lúc còn chờ),
-/// không thì [`BG_RUN_END_CEILING`]. Không bao giờ ngắn hơn trần của tác vụ nền.
-pub(crate) fn wait_ceiling(
-    wakeup_due: Option<chrono::DateTime<chrono::Utc>>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Duration {
-    match wakeup_due {
-        Some(due) => {
-            let until = Duration::from_millis((due - now).num_milliseconds().max(0) as u64);
-            (until + WAKEUP_GRACE).max(BG_RUN_END_CEILING)
-        }
-        None => BG_RUN_END_CEILING,
     }
 }
 
@@ -696,9 +678,6 @@ impl ClaudeSession {
                 self.stderr_text(),
                 Provider::ClaudeCli,
             );
-            if self.has_background_tasks() {
-                self.schedule_bg_ceiling();
-            }
         }
     }
 
@@ -720,29 +699,6 @@ impl ClaudeSession {
         if !cid.is_empty() {
             claude_channel::restore_plan_card(&self.state, &cid);
         }
-    }
-
-    /// Trần sau `result` khi còn tác vụ nền: nếu sau [`BG_RUN_END_CEILING`] vẫn chưa có gì thay đổi thì chốt stream.
-    /// Danh sách tác vụ vẫn được giữ, nên tiến trình không bị đóng và lượt tự sinh vẫn được theo dõi.
-    fn schedule_bg_ceiling(self: &Arc<Self>) {
-        let epoch = self.wait_epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        let me = Arc::clone(self);
-        let ceiling = wait_ceiling(self.wakeup_due(), chrono::Utc::now());
-        tokio::spawn(async move {
-            tokio::time::sleep(ceiling).await;
-            if me.wait_epoch.load(Ordering::SeqCst) != epoch || me.is_busy() {
-                return;
-            }
-            if !me.has_background_tasks() {
-                return;
-            }
-            eprintln!(
-                "[CLAUDE_SESSION] conv='{}' quá {}s sau result vẫn còn tác vụ nền hoặc lượt hẹn, chốt stream",
-                me.cid(),
-                ceiling.as_secs()
-            );
-            me.finish_wait();
-        });
     }
 
     /// Dựng lượt tự sinh từ ngữ cảnh của lượt gần nhất (không có ngữ cảnh thì bỏ qua sự kiện)
@@ -776,32 +732,26 @@ impl ClaudeSession {
         has_tasks || self.wakeup.lock().map(|w| w.is_some()).unwrap_or(false)
     }
 
-    /// Có tác vụ nền còn sống (không quá cũ) hoặc lần đánh thức chưa quá giờ + [`WAKEUP_GRACE`]:
-    /// dùng để quyết định có giữ tiến trình khi rảnh không
-    fn has_live_background_tasks(&self) -> bool {
-        let now = chrono::Utc::now();
-        let tasks_live = self
-            .bg_tasks
-            .lock()
-            .map(|t| t.iter().any(|task| task_is_live(&task.started_at, now)))
-            .unwrap_or(false);
-        let wakeup_live = self
-            .wakeup
-            .lock()
-            .map(|w| {
-                w.as_ref().is_some_and(|p| {
-                    now < p.due + chrono::Duration::seconds(WAKEUP_GRACE.as_secs() as i64)
-                })
-            })
-            .unwrap_or(false);
-        tasks_live || wakeup_live
-    }
-
-    fn wakeup_due(&self) -> Option<chrono::DateTime<chrono::Utc>> {
-        self.wakeup
-            .lock()
-            .ok()
-            .and_then(|w| w.as_ref().map(|p| p.due))
+    /// Chỉ loại tác vụ mồ côi và lịch đã quá hạn. Dùng chung vòng dọn phiên,
+    /// không đặt hẹn giờ chốt stream theo thời điểm model trả `result`.
+    fn expire_background(self: &Arc<Self>, now: chrono::DateTime<chrono::Utc>) {
+        let mut changed = false;
+        if let Ok(mut tasks) = self.bg_tasks.lock() {
+            let before = tasks.len();
+            tasks.retain(|task| task_is_live(&task.started_at, now));
+            changed = before != tasks.len();
+        }
+        if let Ok(mut wakeup) = self.wakeup.lock() {
+            if wakeup.as_ref().is_some_and(|w| {
+                now >= w.due + chrono::Duration::seconds(WAKEUP_GRACE.as_secs() as i64)
+            }) {
+                *wakeup = None;
+                changed = true;
+            }
+        }
+        if changed {
+            self.on_background_changed();
+        }
     }
 
     /// Hẹn đánh thức từ tin `assistant`: `ScheduleWakeup` thay lần hẹn đang chờ, `stop: true` hủy
@@ -1361,17 +1311,24 @@ async fn reap_loop() {
             })
             .unwrap_or_default();
         for (cid, session) in candidates {
+            if session.is_busy() {
+                continue;
+            }
+            if session.has_background_tasks() {
+                // Tác vụ nền có thể chạy lâu hơn IDLE_TIMEOUT. Hết tác vụ thì
+                // on_background_changed chờ CLI mở lượt tiếp theo trước khi chốt.
+                session.expire_background(chrono::Utc::now());
+                continue;
+            }
             let idle = session
                 .last_used
                 .lock()
                 .map(|t| t.elapsed() > IDLE_TIMEOUT)
                 .unwrap_or(false);
-            // Còn tác vụ nền còn sống thì giữ tiến trình: đóng sẽ mất lượt tự sinh khi tác vụ xong.
-            // Tác vụ quá cũ (mồ côi) không còn giữ tiến trình.
             // Đang chờ người dùng duyệt kế hoạch/quyền thì giữ tiến trình: đóng sẽ mất yêu cầu đang chờ
             if idle
                 && !session.is_busy()
-                && !session.has_live_background_tasks()
+                && !session.has_background_tasks()
                 && !claude_channel::has_permission_pending(&session.state, &cid)
             {
                 forget(&cid, &session);
@@ -1588,19 +1545,68 @@ mod tests {
         assert!(wakeup_calls_in(&other).is_empty());
     }
 
-    #[test]
-    fn wait_ceiling_follows_the_wakeup_due_time() {
-        let now = chrono::DateTime::parse_from_rfc3339("2026-12-22T06:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
-        // Không có lần hẹn: trần cũ 10 phút
-        assert_eq!(wait_ceiling(None, now), BG_RUN_END_CEILING);
-        // Hẹn 30 phút nữa: chờ tới giờ đó cộng 5 phút, không bị cắt ở 10 phút
+    #[tokio::test]
+    async fn background_wait_survives_deploy_and_expires_only_stale_entries() {
+        let (_, io) = socketioxide::SocketIo::new_layer();
+        let state = AppState::new(io);
+        let cid = "claude-bg-deploy";
+        let session = dummy_session(&state, cid, vec![], "/p", None, false, 0);
+        let now = chrono::Utc::now();
+        state.active_streams.lock().unwrap().insert(
+            cid.into(),
+            crate::models::ChatTurnStreamState {
+                conversation_id: cid.into(),
+                active_step_type: "background_wait".into(),
+                is_running: true,
+                ..Default::default()
+            },
+        );
+        *session.wakeup.lock().unwrap() = Some(PendingWakeup {
+            due: now + chrono::Duration::minutes(1),
+            reason: String::new(),
+            set_at: now,
+        });
+        session.track_background("background_tasks_changed", &json!({"tasks": [
+            {"task_id": "deploy", "start_time": now.timestamp_millis()},
+            {"task_id": "old", "start_time": (now - chrono::Duration::hours(2)).timestamp_millis()}
+        ]}));
+        session.expire_background(now + chrono::Duration::minutes(12));
+        let snapshot = || state.active_streams.lock().unwrap()[cid].clone();
+        let stream = snapshot();
+        assert!(stream.is_running);
+        assert_eq!(stream.active_step_type, "background_wait");
+        assert_eq!(stream.background_tasks.len(), 1);
+        assert_eq!(stream.background_tasks[0].id, "deploy");
+        assert_eq!(session.wait_epoch.load(Ordering::SeqCst), 0);
+
+        session.track_background(
+            "task_notification",
+            &json!({"task_id":"deploy","status":"completed"}),
+        );
+        assert!(snapshot().is_running, "chờ CLI tự sinh lượt");
+        tokio::time::sleep(WAIT_EXIT_GRACE + Duration::from_millis(100)).await;
+        assert!(!snapshot().is_running);
+        assert_eq!(snapshot().active_step_type, "done");
+    }
+
+    #[tokio::test]
+    async fn wakeup_keeps_wait_alive_until_due_plus_grace() {
+        let (_, io) = socketioxide::SocketIo::new_layer();
+        let state = AppState::new(io);
+        let session = dummy_session(&state, "claude-bg-wakeup", vec![], "/p", None, false, 0);
+        let now = chrono::Utc::now();
         let due = now + chrono::Duration::minutes(30);
-        assert_eq!(wait_ceiling(Some(due), now), Duration::from_secs(35 * 60));
-        // Giờ đã qua: vẫn giữ tối thiểu trần 10 phút
-        let past = now - chrono::Duration::minutes(3);
-        assert_eq!(wait_ceiling(Some(past), now), BG_RUN_END_CEILING);
+        *session.wakeup.lock().unwrap() = Some(PendingWakeup {
+            due,
+            reason: String::new(),
+            set_at: now,
+        });
+        session.expire_background(now + chrono::Duration::minutes(11));
+        assert!(session.has_background_tasks());
+        session.expire_background(due + chrono::Duration::minutes(4));
+        assert!(session.has_background_tasks());
+        session.expire_background(due + chrono::Duration::minutes(5));
+        assert!(!session.has_background_tasks());
     }
 
     #[test]

@@ -534,6 +534,29 @@ void main() {
     },
   );
 
+  testWidgets(
+    'lượt lập kế hoạch chưa tải vẫn có một nút hủy ở thẻ PM trong lượt AI mới nhất',
+    (tester) async {
+      await pumpCanvas(
+        tester,
+        _PlanRepo(
+          plans: [
+            _plan(
+              status: 'executing',
+              id: 'plan-old',
+              createdAt: '2026-12-22T08:00:00.000Z',
+            ),
+          ],
+        ),
+      );
+      final cancel = find.byKey(const Key('pm-plan-cancel-btn'));
+      expect(cancel, findsOneWidget);
+      expect(tester.getTopLeft(cancel).dy, greaterThan(userTops(tester).last));
+      expect(find.byKey(const Key('composer-blocked-banner')), findsNothing);
+      expect(find.byKey(const Key('chat-turn-pm-plan-plan-old')), findsNothing);
+    },
+  );
+
   testWidgets('tool PM chỉ đọc không làm hiện chip Sơ đồ phân rã', (
     tester,
   ) async {

@@ -32,6 +32,8 @@ class PmPlanBannerCard extends StatefulWidget {
     this.eventStream,
     this.connectEvents,
     this.onChanged,
+    this.onCancelPlan,
+    this.cancelling = false,
     this.currentModel = '',
     this.initialCoordinatorStream,
     this.onCoordinatorSwitched,
@@ -51,6 +53,10 @@ class PmPlanBannerCard extends StatefulWidget {
 
   /// Gọi khi có sự kiện kế hoạch của conversation này (để canvas tải lại chip Sơ đồ phân rã)
   final VoidCallback? onChanged;
+
+  /// Canvas xác nhận hủy và đối soát lại cả kế hoạch lẫn trạng thái PM.
+  final Future<void> Function(String planId)? onCancelPlan;
+  final bool cancelling;
 
   /// Model điều phối hiện tại của conversation (hiển thị và chọn sẵn trong bảng đổi điều phối).
   final String currentModel;
@@ -424,15 +430,17 @@ class _PmPlanBannerCardState extends State<PmPlanBannerCard> {
                       children: [...previousChildren, ?currentChild],
                     ),
                     child: Text(
-                      'Kế hoạch PM · ${plan.tasks.length} việc con (${plan.statusLabel})',
+                      plan.status == 'executing'
+                          ? 'Kế hoạch PM đang chạy'
+                          : 'Kế hoạch PM · ${plan.tasks.length} việc con (${plan.statusLabel})',
                       key: ValueKey(
-                        'pm-plan-status-${plan.status}-${plan.verifyRound}-${plan.completedCount}-${plan.runningCount}',
+                        'pm-plan-status-${plan.status}-${plan.verifyRound}',
                       ),
                       style: textTheme.labelLarge?.copyWith(
                         fontWeight: FontWeight.w700,
                         color: scheme.onSurface,
                       ),
-                      maxLines: 1,
+                      maxLines: plan.isChatLocking ? 3 : 1,
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),
@@ -447,15 +455,26 @@ class _PmPlanBannerCardState extends State<PmPlanBannerCard> {
                       minHeight: 32,
                     ),
                     padding: const EdgeInsets.all(4),
-                    onPressed: _busy ? null : _openSwitchCoordinator,
+                    onPressed: _busy || widget.cancelling
+                        ? null
+                        : _openSwitchCoordinator,
                     icon: const Icon(Icons.switch_account_rounded, size: 17),
                   ),
-                TextButton.icon(
-                  key: const Key('pm-plan-open-map'),
-                  onPressed: _openMap,
-                  icon: const Icon(Icons.hub_outlined, size: 16),
-                  label: const Text('Xem sơ đồ'),
-                ),
+                if (MediaQuery.sizeOf(context).width < 480)
+                  IconButton(
+                    key: const Key('pm-plan-open-map'),
+                    tooltip: 'Xem sơ đồ',
+                    onPressed: _openMap,
+                    icon: const Icon(Icons.hub_outlined, size: 17),
+                    visualDensity: VisualDensity.compact,
+                  )
+                else
+                  TextButton.icon(
+                    key: const Key('pm-plan-open-map'),
+                    onPressed: _openMap,
+                    icon: const Icon(Icons.hub_outlined, size: 16),
+                    label: const Text('Xem sơ đồ'),
+                  ),
               ],
             ),
             Text(
@@ -542,7 +561,7 @@ class _PmPlanBannerCardState extends State<PmPlanBannerCard> {
               serverAddress: widget.serverAddress,
               plan: plan,
               repository: widget.repository,
-              enabled: !_busy,
+              enabled: !_busy && !widget.cancelling,
               onPlan: _onNotePlan,
             ),
             if (_error.isNotEmpty) ...[
@@ -621,12 +640,85 @@ class _PmPlanBannerCardState extends State<PmPlanBannerCard> {
                               ],
                             ),
                     )
-                  : const SizedBox.shrink(
-                      key: ValueKey('pm-plan-actions-none'),
-                    ),
+                  : _runningFooter(context, plan),
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _runningFooter(BuildContext context, PmPlan plan) {
+    final theme = Theme.of(context).textTheme;
+    final cancel = widget.onCancelPlan;
+    final progress =
+        'Hoàn thành ${plan.lockCompletedCount}/${plan.lockTotalCount}';
+    final running = plan.runningCount;
+    return Padding(
+      key: const Key('pm-plan-running'),
+      padding: const EdgeInsets.only(top: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.lock_outline_rounded,
+                size: 15,
+                color: context.status.warning,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  'Đang khóa nút PM, model và mức suy nghĩ.',
+                  style: theme.bodySmall?.copyWith(
+                    color: context.scheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          SizedBox(
+            width: double.infinity,
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 8,
+              children: [
+                pmAnimatedSwap(
+                  context,
+                  Text(
+                    running > 0
+                        ? '$progress · Đang thực thi $running'
+                        : progress,
+                    key: ValueKey('$progress-$running'),
+                    style: theme.labelMedium?.copyWith(
+                      color: context.scheme.onSurface,
+                    ),
+                  ),
+                ),
+                if (cancel != null)
+                  TextButton.icon(
+                    key: const Key('pm-plan-cancel-btn'),
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      foregroundColor: context.scheme.error,
+                    ),
+                    onPressed: widget.cancelling
+                        ? null
+                        : () => cancel(plan.planId),
+                    icon: widget.cancelling
+                        ? const ThrottledSpinner(size: 14, strokeWidth: 2)
+                        : const Icon(Icons.stop_circle_outlined, size: 16),
+                    label: Text(
+                      widget.cancelling ? 'Đang hủy…' : 'Hủy kế hoạch',
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }

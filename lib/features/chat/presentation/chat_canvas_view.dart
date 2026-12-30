@@ -459,6 +459,7 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
   /// Kế hoạch PM của conversation đang mở (chip Sơ đồ phân rã nằm ở lượt đã lập kế hoạch)
   List<PmPlan> _pmPlans = const <PmPlan>[];
   int _pmPlansRequest = 0;
+  String? _cancellingPmPlanId;
 
   /// Quota riêng của tài khoản agy sandbox đang chọn ở thanh quota đầu chat (tải 1 lần, không polling)
   AgySandboxRepository? _defaultSandboxRepo;
@@ -621,6 +622,7 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
         oldWidget.draftId != widget.draftId ||
         oldWidget.serverBaseUrl != widget.serverBaseUrl) {
       _conversationActionToken++;
+      _cancellingPmPlanId = null;
       _stopRequested = false;
       unawaited(_voiceController.cancelRecording(restoreText: false));
       if (oldWidget.serverBaseUrl != widget.serverBaseUrl) {

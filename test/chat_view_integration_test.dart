@@ -1281,9 +1281,15 @@ void main() {
     },
   );
 
+  final echoCases = ValueVariant({
+    for (final handoff in [false, true])
+      for (final beforeAck in [false, true])
+        (handoff: handoff, beforeAck: beforeAck),
+  });
   testWidgets(
-    'bước USER_INPUT thiếu mã tin đến trước HTTP accepted không tạo bong bóng trùng sau ACK',
+    'USER_INPUT thiếu mã tin chỉ thay thế một bong bóng tạm, kể cả bàn giao PM và echo trước ACK',
     (tester) async {
+      final (:handoff, :beforeAck) = echoCases.currentValue!;
       final env = await pumpDashboard(tester);
 
       env.transport.onAck = (event, data) async {
@@ -1349,23 +1355,39 @@ void main() {
       expect(find.byType(OutgoingMessageBubble), findsOneWidget);
       final clientId = env.chatRepo.sendCalls.single.clientMessageId;
 
-      // Bước USER_INPUT thật đến qua socket nhưng không có clientMessageId trước khi HTTP trả ACK.
-      env.transport.dispatch('conversation:update', {
+      void echo() => env.transport.dispatch('conversation:update', {
         'rootId': 'conv-A',
         'fromCursor': '1',
         'toCursor': '2',
         'upserts': [
-          _step(
-            2,
-            stepId: 's2',
-            type: 'USER_INPUT',
-            content: 'Tin mới thiếu mã',
-          ).toJson(),
+          {
+            ..._step(
+              2,
+              stepId: 's2',
+              type: 'USER_INPUT',
+              content: 'Tin mới thiếu mã',
+            ).toJson(),
+            if (handoff) ...{
+              'pmMode': true,
+              'hiddenPmContext': '<muop-pm-context>PM active</muop-pm-context>',
+              'content':
+                  '[Ngữ cảnh tiếp tục từ máy khác]\n'
+                  'Các lượt trao đổi mới vừa diễn ra ở conversation gốc sau lần bạn xử lý gần nhất:\n'
+                  'Tin cũ\n[/Ngữ cảnh tiếp tục từ máy khác]\n\nTin mới thiếu mã',
+            },
+          },
+          if (handoff)
+            _step(
+              3,
+              stepId: 's3',
+              type: 'PLANNER_RESPONSE',
+              content: 'Trả lời mới',
+            ).toJson(),
         ],
       });
+      if (beforeAck) echo();
       await tester.pump();
 
-      // Khi HTTP trả accepted, đối soát ngay với bước đã có để không còn bong bóng tạm trùng.
       sendCompleter.complete(
         ChatSendResult(
           ok: true,
@@ -1380,6 +1402,16 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 200));
 
+      if (!beforeAck) {
+        expect(find.byType(OutgoingMessageBubble), findsOneWidget);
+        echo();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+      }
+      if (handoff) {
+        expect(find.text('Trả lời mới'), findsOneWidget);
+        expect(find.textContaining('Ngữ cảnh tiếp tục'), findsNothing);
+      }
       expect(find.byType(OutgoingMessageBubble), findsNothing);
       expect(
         find.descendant(
@@ -1389,6 +1421,7 @@ void main() {
         findsOneWidget,
       );
     },
+    variant: echoCases,
   );
 
   testWidgets(

@@ -216,7 +216,18 @@ pub(crate) fn strip_pm_context_in_steps(steps: &mut Vec<AgentStep>) {
             if let Some(ctx) = hidden_context {
                 step.hidden_pm_context = ctx;
             }
-            step.content = clean;
+            // Khi PM đứng trước khối bàn giao, parser của provider chưa thấy
+            // khối này ở đầu tin. Gỡ nó trước khi sync ghép mã tin theo nội dung.
+            if had_context
+                && clean
+                    .trim_start()
+                    .starts_with(crate::chat::attachments::HANDOFF_CONTEXT_START)
+            {
+                step.content = crate::chat::attachments::strip_handoff_context(&clean);
+                step.vietnamese_detail = extract_user_request(&step.content);
+            } else {
+                step.content = clean;
+            }
             // (tiêu đề, nội dung JSON) của mỗi phong bì PM tách được từ bước này
             let mut envelopes: Vec<(&str, String)> = Vec::new();
             if let Some(content) = events {

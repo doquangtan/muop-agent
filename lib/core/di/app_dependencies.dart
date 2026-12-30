@@ -7,7 +7,8 @@ import 'package:muop_agent/features/accounts_common/domain/cli_sandbox_entities.
 import 'package:muop_agent/features/agy_auth/data/agy_auth_repository_impl.dart';
 import 'package:muop_agent/features/agy_auth/domain/agy_auth_repository.dart';
 import 'package:muop_agent/features/asr/data/asr_repository_impl.dart';
-import 'package:muop_agent/features/asr/domain/asr_repository.dart';
+import 'package:muop_agent/features/asr/data/hybrid_asr_repository.dart';
+import 'package:muop_agent/features/asr/data/local_asr_repository.dart';
 import 'package:muop_agent/features/claude_auth/data/claude_auth_repository_impl.dart';
 import 'package:muop_agent/features/claude_auth/domain/claude_auth_repository.dart';
 import 'package:muop_agent/features/codex_auth/data/codex_auth_repository_impl.dart';
@@ -69,7 +70,10 @@ class AppDependencies {
   );
   static final SessionRepository sessions = SessionRepositoryImpl(socket);
   static final ChatRepository chat = ChatRepositoryImpl(socket);
-  static final AsrRepository asr = AsrRepositoryImpl(socket);
+  static final HybridAsrRepository asr = HybridAsrRepository(
+    local: LocalAsrRepository(),
+    remote: AsrRepositoryImpl(socket),
+  );
   static const PermissionModeRepository permissionMode =
       PermissionModeRepositoryImpl();
   static final InteractionsRepository interactions = InteractionsRepositoryImpl(

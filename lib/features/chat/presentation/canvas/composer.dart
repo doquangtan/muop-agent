@@ -21,9 +21,6 @@ enum _ChatLockKind {
   /// Mất kết nối hoặc lỗi đồng bộ / tải chi tiết (tắt spinner, cho phép "Thử lại").
   syncError,
 
-  /// Kế hoạch PM của chuỗi conversation đang chạy (chỉ là banner trạng thái, không khóa khung chat).
-  pmLocked,
-
   /// Lịch tự gửi lại (retry) hoặc tin hẹn giờ đang đếm ngược.
   countdown,
 }
@@ -51,94 +48,11 @@ class _ChatLock {
     required this.kind,
     required this.reason,
     this.canRetry = false,
-    this.pmPlanId,
   });
 
   final _ChatLockKind kind;
   final String reason;
   final bool canRetry;
-
-  /// Kế hoạch PM đang khóa chat (chỉ có khi [kind] là `pmLocked`): để hiện nút Hủy kế hoạch.
-  final String? pmPlanId;
-}
-
-/// Nút Hủy kế hoạch trên banner khóa PM. Giữ trạng thái bận riêng: bấm là hiện "Đang hủy…"
-/// và khóa nút ngay, dữ liệu chỉ đổi khi máy chủ xác nhận (mục 00 AGENTS.md).
-class _PmCancelPlanButton extends StatefulWidget {
-  const _PmCancelPlanButton({required this.color, required this.onCancel});
-
-  final Color color;
-  final Future<void> Function() onCancel;
-
-  @override
-  State<_PmCancelPlanButton> createState() => _PmCancelPlanButtonState();
-}
-
-class _PmCancelPlanButtonState extends State<_PmCancelPlanButton> {
-  bool _busy = false;
-
-  Future<void> _press() async {
-    if (_busy) return;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        key: const Key('pm-cancel-plan-confirm'),
-        title: const Text('Hủy kế hoạch PM?'),
-        content: const Text(
-          'Mọi tiến trình con đang chạy sẽ bị ngắt ngay và kế hoạch được đóng. '
-          'Việc đã làm xong vẫn được giữ lại.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('Giữ lại'),
-          ),
-          FilledButton(
-            key: const Key('pm-cancel-plan-confirm-button'),
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('Hủy kế hoạch'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted) return;
-    setState(() => _busy = true);
-    try {
-      await widget.onCancel();
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return TextButton.icon(
-      key: const Key('composer-pm-cancel-plan-button'),
-      style: TextButton.styleFrom(
-        visualDensity: VisualDensity.compact,
-        foregroundColor: widget.color,
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-        minimumSize: const Size(0, 28),
-        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-      ),
-      onPressed: _busy ? null : _press,
-      icon: _busy
-          ? SizedBox(
-              width: 14,
-              height: 14,
-              child: ThrottledSpinner(
-                size: 13,
-                strokeWidth: 2,
-                color: widget.color,
-              ),
-            )
-          : const Icon(Icons.stop_circle_outlined, size: 15),
-      label: Text(
-        _busy ? 'Đang hủy…' : 'Hủy kế hoạch',
-        style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
-      ),
-    );
-  }
 }
 
 extension _CanvasExtComposer on _ChatCanvasViewState {
@@ -213,23 +127,12 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     );
   }
 
-  /// Banner trạng thái kế hoạch PM đang chạy (kèm nút Hủy kế hoạch). KHÔNG khóa khung chat: chỉ hiển thị
-  /// và khóa nút bật/tắt PM cùng chọn model/mức suy nghĩ ([_isPmControlsLocked]).
-  _ChatLock? _pmPlanBanner() {
-    final sid = widget.session?.id;
-    if (sid == null || sid.isEmpty) return null;
-    final pmLock = _pmLockForSession(sid);
-    if (pmLock == null) return null;
-    return _ChatLock(
-      kind: _ChatLockKind.pmLocked,
-      reason: pmLockReason(pmLock.completed, pmLock.total),
-      pmPlanId: pmLock.planId,
-    );
-  }
-
   /// Kế hoạch PM của conversation đang chạy: khóa nút bật/tắt PM Mode, chọn model và mức suy nghĩ
   /// (đổi các thứ này giữa chừng làm hỏng vòng lặp điều phối). Gửi tin vẫn bình thường.
-  bool get _isPmControlsLocked => _pmPlanBanner() != null;
+  bool get _isPmControlsLocked {
+    final sid = widget.session?.id;
+    return sid != null && sid.isNotEmpty && _pmLockForSession(sid) != null;
+  }
 
   String? _composerBlockReason() => _composerLock()?.reason;
 
@@ -370,45 +273,10 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     ScaffoldMessenger.maybeOf(context)?.showSnackBar(
       SnackBar(content: Text(message), backgroundColor: context.scheme.error),
     );
-    unawaited(_reconcilePmLockAfterSendError(sid, actionToken));
+    unawaited(_reconcilePmLock(sid, actionToken));
   }
 
-  Future<void> _reconcilePmLockAfterSendError(
-    String sid,
-    int actionToken,
-  ) async {
-    final status = await widget.pmPlansRepository.fetchPmMode(
-      widget.serverBaseUrl,
-      sid,
-    );
-    if (!mounted ||
-        actionToken != _conversationActionToken ||
-        widget.session?.id != sid) {
-      return;
-    }
-    if (status != null) {
-      _handlePmModeStatusChanged(sid, status);
-    }
-    await _refreshPmPlans();
-  }
-
-  /// Hủy kế hoạch PM đang khóa chat: máy chủ ngắt mọi worker con rồi đóng kế hoạch.
-  /// Sau đó đối soát `GET` (pm-mode + danh sách kế hoạch) để khóa mở đúng theo trạng thái thật.
-  Future<void> _cancelPmPlan(String planId) async {
-    final sid = widget.session?.id;
-    final actionToken = _conversationActionToken;
-    final res = await widget.pmPlansRepository.cancelPlan(
-      widget.serverBaseUrl,
-      planId: planId,
-    );
-    if (!mounted) return;
-    final error = res.error;
-    if (error != null && error.isNotEmpty) {
-      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-        SnackBar(content: Text(error), backgroundColor: context.scheme.error),
-      );
-    }
-    if (sid == null || actionToken != _conversationActionToken) return;
+  Future<void> _reconcilePmLock(String sid, int actionToken) async {
     final status = await widget.pmPlansRepository.fetchPmMode(
       widget.serverBaseUrl,
       sid,
@@ -1282,7 +1150,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     final reduceMotion = reduceMotionOf(context);
     final highContrast = MediaQuery.highContrastOf(context);
     _scheduleCheckPmLockSendError();
-    final activeLock = _composerLock() ?? _pmPlanBanner();
+    final activeLock = _composerLock();
     final lock = activeLock?.kind == _ChatLockKind.syncLoading
         ? null
         : activeLock;
@@ -1351,10 +1219,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
             alignment: Alignment.topCenter,
             child: lockBannerSwitcher,
           ),
-        VoiceComposerBanner(
-          controller: _voiceController,
-          isMobile: isMobile,
-        ),
+        VoiceComposerBanner(controller: _voiceController, isMobile: isMobile),
         if (reduceMotion)
           AnimatedSwitcher(
             duration: Duration.zero,
@@ -1706,15 +1571,10 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
   }) {
     final isLoading = lock.kind == _ChatLockKind.syncLoading;
     final isError = lock.kind == _ChatLockKind.syncError;
-    final isPmLocked = lock.kind == _ChatLockKind.pmLocked;
-    final accent = isError
-        ? colorScheme.error
-        : isPmLocked
-        ? context.status.warning
-        : colorScheme.primary;
+    final accent = isError ? colorScheme.error : colorScheme.primary;
     final textColor = isError
         ? colorScheme.error
-        : isLoading || isPmLocked
+        : isLoading
         ? colorScheme.onSurface
         : colorScheme.onSurfaceVariant;
     final bgColor = highContrast
@@ -1739,11 +1599,6 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
         lock.reason.toLowerCase().contains('mất kết nối')
             ? Icons.cloud_off_rounded
             : Icons.sync_problem_rounded,
-        size: 16,
-        color: accent,
-      ),
-      _ChatLockKind.pmLocked => Icon(
-        Icons.lock_outline_rounded,
         size: 16,
         color: accent,
       ),
@@ -1778,19 +1633,12 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                 key: const Key('composer-blocked'),
                 style: textTheme.bodySmall?.copyWith(
                   color: textColor,
-                  fontWeight: isLoading || isError || isPmLocked
+                  fontWeight: isLoading || isError
                       ? FontWeight.w600
                       : FontWeight.w500,
                 ),
               ),
             ),
-            if (isPmLocked && lock.pmPlanId != null) ...[
-              const SizedBox(width: 6),
-              _PmCancelPlanButton(
-                color: colorScheme.error,
-                onCancel: () => _cancelPmPlan(lock.pmPlanId!),
-              ),
-            ],
             if (lock.canRetry && widget.onRetrySync != null) ...[
               const SizedBox(width: 6),
               TextButton.icon(

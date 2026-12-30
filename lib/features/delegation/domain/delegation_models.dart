@@ -337,12 +337,7 @@ const String kPmLockErrorPrefix = 'Kế hoạch PM đang chạy';
 bool isPmLockError(String error) =>
     error.trimLeft().startsWith(kPmLockErrorPrefix);
 
-/// Thông báo trạng thái khi kế hoạch PM đang chạy: vẫn nhắn được, chỉ khóa nút PM, model và mức suy nghĩ.
-String pmLockReason(int completed, int total) =>
-    '$kPmLockErrorPrefix (Hoàn thành $completed/$total). '
-    'Đang khóa nút PM, model và mức suy nghĩ; dùng Đổi điều phối viên hoặc Hủy kế hoạch.';
-
-/// Trạng thái khóa khung chat khi kế hoạch PM của chuỗi conversation đang chạy.
+/// Trạng thái khóa nút PM, model và mức suy nghĩ của chuỗi hội thoại.
 class PmModeLock {
   const PmModeLock({
     required this.planId,
@@ -592,7 +587,7 @@ class PmPlan {
   bool get isActive =>
       isPendingApproval || isExecuting || isVerifying || isNeedsFix;
 
-  /// Kế hoạch đang khóa khung chat người dùng (khớp `server/src/delegation/lock.rs`).
+  /// Kế hoạch đang khóa nút PM, model và mức suy nghĩ (khớp `server/src/delegation/lock.rs`).
   bool get isChatLocking =>
       status == 'approved' ||
       status == 'executing' ||

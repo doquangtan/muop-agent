@@ -39,6 +39,7 @@ class _FakePmRepo extends DelegationRepository {
   int fetchPmModeCalls = 0;
   int fetchPlansCalls = 0;
   Completer<void>? cancelGate;
+  String? cancelError;
   final cancelledPlanIds = <String>[];
 
   @override
@@ -49,6 +50,7 @@ class _FakePmRepo extends DelegationRepository {
   }) async {
     cancelledPlanIds.add(planId);
     await cancelGate?.future;
+    if (cancelError != null) return (plan: null, error: cancelError);
     pmStatus = _pmStatus(lock: null);
     plans = [_plan('cancelled', completed: 1)];
     return (plan: plans.first, error: null);
@@ -237,8 +239,9 @@ void main() {
   for (final size in [_desktop, _mobile]) {
     final tag = size == _mobile ? '360x640' : 'desktop';
 
+    final cancelResult = ValueVariant({'thành công', 'hết thời gian chờ'});
     testWidgets(
-      'nút Hủy kế hoạch trên banner khóa: xác nhận, hiện Đang hủy…, rồi mở khóa khi server xác nhận ($tag)',
+      'Hủy trong thẻ PM chờ xác nhận, khóa nút và đối soát cả khi gặp lỗi ($tag)',
       (tester) async {
         _setSize(tester, size);
         final repo = _FakePmRepo(
@@ -295,8 +298,12 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
 
-        final button = find.byKey(const Key('composer-pm-cancel-plan-button'));
-        expect(button, findsOneWidget);
+        final button = find.byKey(const Key('pm-plan-cancel-btn'));
+        final card = find.byKey(const ValueKey('pm-plan-banner-plan-1'));
+        expect(find.descendant(of: card, matching: button), findsOneWidget);
+        expect(find.byKey(const Key('composer-blocked-banner')), findsNothing);
+        await tester.ensureVisible(button);
+        await tester.pumpAndSettle();
         await tester.tap(button);
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
@@ -312,26 +319,38 @@ void main() {
         );
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
-        // Phản hồi ngay: nhãn bận + nút bị khóa, khung chat vẫn khóa tới khi server xác nhận
+        // Phản hồi ngay: nhãn bận + nút bị khóa, chờ server xác nhận
         expect(find.text('Đang hủy…'), findsOneWidget);
         expect(tester.widget<TextButton>(button).onPressed, isNull);
         expect(repo.cancelledPlanIds, ['plan-1']);
-        expect(find.byKey(const Key('composer-blocked')), findsOneWidget);
+        expect(find.byKey(const Key('composer-blocked')), findsNothing);
 
+        final modeCalls = repo.fetchPmModeCalls;
+        final planCalls = repo.fetchPlansCalls;
+        if (cancelResult.currentValue == 'hết thời gian chờ') {
+          repo.cancelError = 'Hết thời gian chờ hủy kế hoạch.';
+        }
         repo.cancelGate!.complete();
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 400));
         expect(find.byKey(const Key('composer-blocked')), findsNothing);
-        expect(
-          find.byKey(const Key('composer-pm-cancel-plan-button')),
-          findsNothing,
-        );
+        expect(repo.fetchPmModeCalls, greaterThan(modeCalls));
+        expect(repo.fetchPlansCalls, greaterThan(planCalls));
+        expect(find.text('Đang hủy…'), findsNothing);
+        if (repo.cancelError != null) {
+          expect(find.text(repo.cancelError!), findsOneWidget);
+          expect(tester.widget<TextButton>(button).onPressed, isNotNull);
+          expect(find.byKey(const Key('pm-plan-running')), findsOneWidget);
+        } else {
+          expect(button, findsNothing);
+        }
         expect(tester.takeException(), isNull);
       },
+      variant: cancelResult,
     );
 
     testWidgets(
-      'plan đang chạy: vẫn nhắn được, banner trạng thái, chỉ khóa nút PM + model + mức suy nghĩ, tự mở khi plan kết thúc ($tag)',
+      'plan đang chạy hiện trạng thái trong thẻ PM, vẫn nhắn được, chỉ khóa nút PM + model + mức suy nghĩ, tự mở khi plan kết thúc ($tag)',
       (tester) async {
         _setSize(tester, size);
         final repo = _FakePmRepo(
@@ -389,15 +408,21 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
 
-        expect(find.byKey(const Key('composer-blocked')), findsOneWidget);
+        expect(find.byKey(const Key('composer-blocked')), findsNothing);
         expect(
-          find.text(
-            'Kế hoạch PM đang chạy (Hoàn thành 1/4). '
-            'Đang khóa nút PM, model và mức suy nghĩ; dùng Đổi điều phối viên hoặc Hủy kế hoạch.',
+          find.descendant(
+            of: find.byKey(const Key('chat-ai-card')),
+            matching: find.byKey(const Key('pm-plan-running')),
           ),
           findsOneWidget,
         );
-        // Khung chat KHÔNG khóa: vẫn gõ và gửi được.
+        expect(find.text('Kế hoạch PM đang chạy'), findsOneWidget);
+        expect(find.text('Hoàn thành 1/4 · Đang thực thi 2'), findsOneWidget);
+        expect(
+          find.text('Đang khóa nút PM, model và mức suy nghĩ.'),
+          findsOneWidget,
+        );
+        // Khung chat vẫn gõ và gửi được.
         final fieldOpen = tester.widget<TextField>(
           find.byKey(const Key('composer-text-field')),
         );
@@ -439,6 +464,11 @@ void main() {
         await tester.pump(const Duration(milliseconds: 350));
 
         expect(find.byKey(const Key('composer-blocked')), findsNothing);
+        expect(find.byKey(const Key('pm-plan-running')), findsNothing);
+        expect(
+          tester.widget<PopupMenuButton<String>>(modelButton).enabled,
+          isTrue,
+        );
         final fieldUnlocked = tester.widget<TextField>(
           find.byKey(const Key('composer-text-field')),
         );
@@ -560,10 +590,10 @@ void main() {
           find.byKey(const Key('composer-text-field')),
         );
         expect(field.controller?.text, draft);
-        // Báo lỗi tiếng Việt & đối soát lại pm-mode -> hiện banner trạng thái, khung chat vẫn mở.
+        // Báo lỗi tiếng Việt & đối soát lại pm-mode, khung chat vẫn mở.
         expect(find.byType(SnackBar), findsOneWidget);
         expect(repo.fetchPmModeCalls, greaterThan(callsBefore));
-        expect(find.byKey(const Key('composer-blocked')), findsOneWidget);
+        expect(find.byKey(const Key('composer-blocked')), findsNothing);
         expect(field.enabled, isTrue);
         expect(tester.takeException(), isNull);
       },

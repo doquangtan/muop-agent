@@ -28,6 +28,8 @@ dependencies:
   re_editor: ^0.10.0
   re_highlight: ^0.0.3
   record: ^7.2.0
+  ffi: ^2.1.4
+  path_provider: ^2.1.5
 
 dev_dependencies:
   flutter_test:

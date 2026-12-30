@@ -652,20 +652,25 @@ async fn reconcile(client: &ClientHandle, thread_id: &str, turn_id: &str) -> Opt
         .request("thread/turns/list", params, codex::REQUEST_TIMEOUT)
         .await
     {
-        Ok(v) => v
-            .get("data")
-            .and_then(Value::as_array)
-            .and_then(|turns| {
-                turns
-                    .iter()
-                    .find(|t| t.get("id").and_then(Value::as_str) == Some(turn_id))
-            })
-            .filter(|t| t.get("status").and_then(Value::as_str) != Some("inProgress"))
-            .map(Outcome::from_turn),
+        Ok(v) => reconciled_outcome(&v, turn_id),
         Err(e) if e.contains("đã thoát") || e.contains("đã dừng") => Some(Outcome::failed(
             format!("codex app-server đã dừng giữa lượt: {e}"),
         )),
         Err(_) => None,
+    }
+}
+
+/// Phản hồi thiếu trạng thái không xác nhận lượt đã xong. Tiếp tục đợi
+/// `turn/completed` hoặc lần đối soát sau nếu app-server trả dữ liệu chưa đủ.
+fn reconciled_outcome(reply: &Value, turn_id: &str) -> Option<Outcome> {
+    let turn = reply
+        .get("data")?
+        .as_array()?
+        .iter()
+        .find(|t| t.get("id").and_then(Value::as_str) == Some(turn_id))?;
+    match turn.get("status")?.as_str()? {
+        "completed" | "interrupted" | "failed" => Some(Outcome::from_turn(turn)),
+        _ => None,
     }
 }
 
@@ -1399,6 +1404,22 @@ mod tests {
         assert!(is_rate_limit_info(&json!({"rateLimitExceeded": {}})));
         assert!(!is_rate_limit_info(&json!("badRequest")));
         assert!(!is_rate_limit_info(&json!({"httpConnectionFailed": {}})));
+    }
+
+    #[test]
+    fn silent_turn_only_finishes_on_confirmed_terminal_status() {
+        for turn in [
+            json!({"id":"t", "status":"inProgress"}),
+            json!({"id":"t"}),
+            json!({"id":"t", "status":"unknown"}),
+            json!({"id":"other", "status":"completed"}),
+        ] {
+            assert!(reconciled_outcome(&json!({"data":[turn]}), "t").is_none());
+        }
+        for status in ["completed", "interrupted", "failed"] {
+            let reply = json!({"data":[{"id":"t", "status":status}]});
+            assert_eq!(reconciled_outcome(&reply, "t").unwrap().status, status);
+        }
     }
 
     #[test]

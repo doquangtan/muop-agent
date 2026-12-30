@@ -467,7 +467,8 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        expect(find.textContaining('Hoàn thành 1/4'), findsOneWidget);
+        // Tiến độ PM tính cả bước bỏ qua và loại bước đã bị thay thế.
+        expect(find.text('Hoàn thành 2/3'), findsOneWidget);
         expect(find.textContaining('Đang thực thi'), findsNothing);
 
         // Khi có task đang chạy thì hiện thêm số task đang thực thi
@@ -505,7 +506,7 @@ void main() {
         events.add(_eventMsg(5, 'verify_requested', {'round': 2}));
         await tester.pumpAndSettle();
         expect(find.textContaining('Đang kiểm chứng (vòng 2)'), findsOneWidget);
-        expect(find.textContaining('Hoàn thành 1/4'), findsNothing);
+        expect(find.text('Hoàn thành 2/3'), findsOneWidget);
 
         planCtrl.add(_planMsg(_plan('needs_fix', verifyRound: 2)));
         await tester.pumpAndSettle();

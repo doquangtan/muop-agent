@@ -1,11 +1,14 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
+import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/core/widgets/throttled_linear_progress.dart';
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/asr/domain/asr_entities.dart';
+import 'package:muop_agent/features/asr/domain/asr_execution_mode.dart';
 import 'package:muop_agent/features/asr/presentation/voice_composer_controller.dart';
 
 /// Nút bấm micro trong ô nhập chat:
@@ -179,29 +182,77 @@ class _ComposerMicButtonState extends State<ComposerMicButton> {
 }
 
 /// Thanh trạng thái tại chỗ ngay phía trên khung chat (không dùng hộp thoại tự bật):
-/// hiển thị đang bật micro, đang nghe + vạch sóng + thời gian + nút Hủy/Xong,
-/// đang tải mô hình TinyASR kèm tiến độ %, hoặc lỗi rõ bằng tiếng Việt.
-class VoiceComposerBanner extends StatelessWidget {
+/// hiển thị đang bật micro, đang nghe + nguồn xử lý (Cục bộ / Máy chủ) + vạch sóng +
+/// thời gian + nút Hủy/Xong, đang tải mô hình TinyASR kèm tiến độ %, hoặc lỗi rõ bằng tiếng Việt.
+class VoiceComposerBanner extends StatefulWidget {
   const VoiceComposerBanner({
     super.key,
     required this.controller,
     required this.isMobile,
+    this.executionMode,
   });
 
   final VoiceComposerController controller;
   final bool isMobile;
 
+  /// Nếu bỏ trống sẽ đọc và theo dõi chế độ đang chọn trên [AppDependencies.asr].
+  final AsrExecutionMode? executionMode;
+
+  @override
+  State<VoiceComposerBanner> createState() => _VoiceComposerBannerState();
+}
+
+class _VoiceComposerBannerState extends State<VoiceComposerBanner> {
+  late AsrExecutionMode _mode;
+  StreamSubscription<AsrExecutionMode>? _modeSub;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncModeSubscription();
+  }
+
+  @override
+  void didUpdateWidget(covariant VoiceComposerBanner oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.executionMode != widget.executionMode) {
+      _syncModeSubscription();
+    }
+  }
+
+  void _syncModeSubscription() {
+    unawaited(_modeSub?.cancel());
+    _modeSub = null;
+    if (widget.executionMode != null) {
+      _mode = widget.executionMode!;
+      return;
+    }
+    _mode = AppDependencies.asr.mode;
+    _modeSub = AppDependencies.asr.modeStream.listen((next) {
+      if (!mounted || next == _mode) return;
+      setState(() => _mode = next);
+    });
+  }
+
+  @override
+  void dispose() {
+    unawaited(_modeSub?.cancel());
+    super.dispose();
+  }
+
+  String get _modeLabel => _mode == AsrExecutionMode.local ? 'Cục bộ' : 'Máy chủ';
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: controller,
+      listenable: widget.controller,
       builder: (context, _) {
         final reduceMotion = reduceMotionOf(context);
         final animDuration = reduceMotion
             ? Duration.zero
             : const Duration(milliseconds: 200);
 
-        final Widget content = controller.hasBanner
+        final Widget content = widget.controller.hasBanner
             ? _buildBody(context)
             : const SizedBox.shrink(key: ValueKey('voice-banner-idle'));
 
@@ -226,6 +277,8 @@ class VoiceComposerBanner extends StatelessWidget {
   }
 
   Widget _buildBody(BuildContext context) {
+    final controller = widget.controller;
+    final isMobile = widget.isMobile;
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
@@ -296,7 +349,7 @@ class VoiceComposerBanner extends StatelessWidget {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      'Đang nghe (${controller.activeLanguageLabel}) · ${controller.elapsedLabel}',
+                      'Đang nghe (${controller.activeLanguageLabel}) · $_modeLabel · ${controller.elapsedLabel}',
                       key: const Key('composer-voice-status-text'),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
@@ -387,7 +440,9 @@ class VoiceComposerBanner extends StatelessWidget {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      'Chưa tải mô hình TinyASR (${controller.activeLanguageLabel} · ~35 MB).',
+                      _mode == AsrExecutionMode.local
+                          ? 'Chưa tải mô hình TinyASR cục bộ (${controller.activeLanguageLabel} · ~35 MB).'
+                          : 'Chưa tải mô hình TinyASR trên máy chủ (${controller.activeLanguageLabel} · ~35 MB).',
                       key: const Key('composer-voice-status-text'),
                       style: textTheme.bodySmall?.copyWith(
                         color: colorScheme.onSurface,
@@ -464,19 +519,24 @@ class VoiceComposerBanner extends StatelessWidget {
   }
 
   String _downloadingLabel() {
-    final st = controller.status;
+    final st = widget.controller.status;
     if (st == null || !st.downloading) {
-      return 'Đang bắt đầu tải mô hình TinyASR…';
+      return _mode == AsrExecutionMode.local
+          ? 'Đang bắt đầu tải mô hình TinyASR cục bộ…'
+          : 'Đang bắt đầu tải mô hình TinyASR…';
     }
     final pct = (st.downloadProgress * 100).round().clamp(0, 100);
-    final stage = st.downloadStage.isNotEmpty
-        ? st.downloadStage
+    final rawStage = st.downloadStage.trim();
+    final stage = rawStage.isNotEmpty && rawStage != 'starting'
+        ? rawStage
+        : _mode == AsrExecutionMode.local
+        ? 'Đang tải mô hình TinyASR cục bộ (${st.languageLabel})…'
         : 'Đang tải mô hình TinyASR (${st.languageLabel})…';
     return pct > 0 ? '$stage $pct%' : stage;
   }
 
   Widget _buildDownloadBar(ColorScheme colorScheme) {
-    final st = controller.status;
+    final st = widget.controller.status;
     final progress = st?.downloadProgress ?? 0.0;
     if (st != null && st.downloading && progress > 0.01 && progress < 1.0) {
       return ClipRRect(

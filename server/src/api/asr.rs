@@ -3,14 +3,18 @@
 //! - `POST /api/asr/download`
 //! - `POST /api/asr/language`
 //! - `POST /api/asr/transcribe`
+//! - `GET /api/asr/files/:name`
 
 use crate::chat::AppState;
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::extract::{Path, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::Engine;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio_util::io::ReaderStream;
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -70,6 +74,43 @@ pub async fn handle_asr_language(
             Json(json!({ "ok": false, "error": error, "status": state.asr.status() })),
         ),
     }
+}
+
+/// `GET /api/asr/files/:name` — stream tệp mô hình đã giải nén cho client trong LAN.
+pub async fn handle_asr_model_file(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Response {
+    if !crate::asr::catalog::is_allowed_model_file(&name) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Tên tệp mô hình không hợp lệ." })),
+        )
+            .into_response();
+    }
+    let not_found = || {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Máy chủ chưa tải tệp mô hình này." })),
+        )
+            .into_response()
+    };
+    let path = state.asr.model_path(&name);
+    let len = match tokio::fs::metadata(&path).await {
+        Ok(m) if m.is_file() && m.len() >= 1024 => m.len(),
+        _ => return not_found(),
+    };
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(_) => return not_found(),
+    };
+    let body = Body::from_stream(ReaderStream::new(file));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_LENGTH, len)
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 pub async fn handle_asr_transcribe(

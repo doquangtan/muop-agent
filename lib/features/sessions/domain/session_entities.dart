@@ -160,6 +160,24 @@ class AgyToolResult {
   };
 }
 
+// Cache cũ có thể còn khối bàn giao sau khi server đã tách ngữ cảnh PM.
+// Dùng cùng nội dung cho bong bóng và đối soát echo thiếu clientMessageId.
+String _cleanPmHandoff(String text) {
+  const start = '[Ngữ cảnh tiếp tục từ máy khác]';
+  final raw = text.trimLeft();
+  if (!raw.startsWith(start)) return text;
+  final body = raw.substring(start.length).trimLeft();
+  if (!body.startsWith('Cuộc hội thoại "') &&
+      !body.startsWith(
+        'Các lượt trao đổi mới vừa diễn ra ở conversation gốc',
+      )) {
+    return text;
+  }
+  final end = RegExp(r'\n\[/Ngữ cảnh tiếp tục từ máy khác\](?:\r?\n|$)')
+      .firstMatch(body);
+  return end == null ? text : body.substring(end.end).trim();
+}
+
 class AgentStep {
   const AgentStep({
     required this.stepIndex,
@@ -334,14 +352,20 @@ class AgentStep {
         }
       }
     }
+    final type = '${json['type'] ?? 'GENERIC'}';
+    final content = '${json['content'] ?? ''}';
+    final pmMode = json['pmMode'] == true;
+    final hiddenPmContext = (json['hiddenPmContext'] as String?) ?? '';
     return AgentStep(
       stepIndex: (json['stepIndex'] as num?)?.toInt() ?? 0,
       source: '${json['source'] ?? 'MODEL'}',
-      type: '${json['type'] ?? 'GENERIC'}',
+      type: type,
       status: '${json['status'] ?? 'DONE'}',
       createdAt:
           DateTime.tryParse('${json['createdAt'] ?? ''}') ?? DateTime.now(),
-      content: '${json['content'] ?? ''}',
+      content: type == 'USER_INPUT' && (pmMode || hiddenPmContext.isNotEmpty)
+          ? _cleanPmHandoff(content)
+          : content,
       thinking: '${json['thinking'] ?? ''}',
       toolCalls: tools,
       agyResult: json['agyResult'] is Map
@@ -368,8 +392,8 @@ class AgentStep {
               .where((e) => e.isNotEmpty)
               .toList() ??
           const [],
-      pmMode: json['pmMode'] == true,
-      hiddenPmContext: (json['hiddenPmContext'] as String?) ?? '',
+      pmMode: pmMode,
+      hiddenPmContext: hiddenPmContext,
       stepId: '${json['stepId'] ?? ''}',
       clientMessageId: '${json['clientMessageId'] ?? ''}',
     );

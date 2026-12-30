@@ -1929,6 +1929,7 @@ Mô hình TinyASR (`dkaraush/tinyasr`, gói INT4 từ `TelegramMessenger/TinyASR
 | `POST` | `/api/asr/download` | `{ "language"? }` | Bắt đầu tải `silero_vad.onnx.gz` (nếu thiếu) và gói `.tzf.gz` tương ứng; trả `{ ok, status, error? }`. Tiến độ phát realtime qua sự kiện `asr:status`. |
 | `POST` | `/api/asr/language` | `{ "language": "vi" \| "en" \| ... }` | Lưu ngôn ngữ ưu tiên và phát `asr:status`; trả `{ ok, status, error? }`. |
 | `POST` | `/api/asr/transcribe` | `{ "audioBase64": "<WAV hoặc PCM16 16kHz mono>", "language"? }` | Chuyển âm thanh thành chữ (offline full-context); trả `{ ok, language, text }` hoặc `412` (`model_not_installed` / `model_downloading`). |
+| `GET` | `/api/asr/files/:name` | | Tải tệp mô hình đã giải nén trên server (để app trong LAN tải nhanh thay vì tải lại từ HuggingFace). `:name` chỉ nhận `silero_vad.onnx` hoặc `fileName` của một gói trong catalog (ví dụ `vi.tzf`, `en-es-it-pt.tzf`). Thành công: `200` stream nhị phân (`Content-Type: application/octet-stream`, có `Content-Length`, không đọc cả tệp vào RAM). Tên ngoài whitelist (hoặc chứa `/`, `..`): `400 { ok: false, error }`. Tệp chưa có trên server hoặc nhỏ hơn 1024 byte: `404 { ok: false, error }`. |
 
 ### Socket.IO
 

@@ -157,6 +157,10 @@ install-desktop-entry:
 	@update-desktop-database "$(HOME)/.local/share/applications" >/dev/null 2>&1 || true
 	@gtk-update-icon-cache -q -t -f "$(HOME)/.local/share/icons/hicolor" >/dev/null 2>&1 || true
 
+.PHONY: build-tinyasr-native
+build-tinyasr-native:
+	./native/tinyasr_ffi/build_linux.sh
+
 ## Build bản thực thi Linux Desktop Release và tự động restart nếu đang chạy
 build: build-linux
 

@@ -203,6 +203,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/asr/download", post(asr::handle_asr_download))
         .route("/api/asr/language", post(asr::handle_asr_language))
         .route("/api/asr/transcribe", post(asr::handle_asr_transcribe))
+        .route("/api/asr/files/:name", get(asr::handle_asr_model_file))
         .route("/api/chat/message-status", get(chat::handle_message_status))
         .route("/api/chat/handoff", post(chat::handle_chat_handoff))
         .route("/api/chat/stop", post(chat::handle_chat_stop))

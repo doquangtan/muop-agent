@@ -26,6 +26,61 @@ extension _CanvasExtPmPlans on _ChatCanvasViewState {
     });
   }
 
+  /// Giữ trạng thái hủy ở canvas vì thẻ có thể chuyển lượt hoặc bị cuộn khỏi màn hình.
+  Future<void> _cancelPmPlan(String planId) async {
+    final sid = widget.session?.id;
+    final token = _conversationActionToken;
+    bool canCancel() =>
+        mounted &&
+        token == _conversationActionToken &&
+        !_isSyncLocked &&
+        _cancellingPmPlanId == null &&
+        _pmPlans.any((p) => p.planId == planId && p.isChatLocking);
+    if (sid == null || !canCancel()) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        key: const Key('pm-cancel-plan-confirm'),
+        title: const Text('Hủy kế hoạch PM?'),
+        content: const Text(
+          'Mọi tiến trình con đang chạy sẽ bị ngắt ngay và kế hoạch được đóng. '
+          'Việc đã làm xong vẫn được giữ lại.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Giữ lại'),
+          ),
+          FilledButton(
+            key: const Key('pm-cancel-plan-confirm-button'),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Hủy kế hoạch'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !canCancel()) return;
+    _applyState(() => _cancellingPmPlanId = planId);
+    try {
+      final res = await widget.pmPlansRepository.cancelPlan(
+        widget.serverBaseUrl,
+        planId: planId,
+      );
+      if (!mounted || token != _conversationActionToken) return;
+      final error = res.error;
+      if (error != null && error.isNotEmpty) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          SnackBar(content: Text(error), backgroundColor: context.scheme.error),
+        );
+      }
+      await _reconcilePmLock(sid, token);
+    } finally {
+      if (mounted && token == _conversationActionToken) {
+        _applyState(() => _cancellingPmPlanId = null);
+      }
+    }
+  }
+
   /// Kế hoạch được lập trong lượt này (thời điểm gọi `delegate_submit_plan` thuộc lượt, hoặc khe ngay sau
   /// lượt đó). Kế hoạch đã từ chối không hiện.
   List<PmPlan> _pmPlansOfTurn(_ChatTurnGroup turn) {
@@ -107,6 +162,8 @@ extension _CanvasExtPmPlans on _ChatCanvasViewState {
                 repository: widget.pmPlansRepository,
                 connectEvents: widget.connectEvents,
                 onChanged: _refreshPmPlans,
+                onCancelPlan: _cancelPmPlan,
+                cancelling: _cancellingPmPlanId == plan.planId,
                 currentModel: widget.selectedModel,
                 initialCoordinatorStream: widget.activeStream,
                 onCoordinatorSwitched: (model, _, _) {
@@ -129,8 +186,13 @@ extension _CanvasExtPmPlans on _ChatCanvasViewState {
   List<PmPlan> _pmPlansOfBannerTurn(_ChatTurnGroup turn) {
     if (_pmPlans.isEmpty) return const <PmPlan>[];
     final result = <PmPlan>[];
+    final sid = widget.session?.id;
     for (final plan in _pmPlans) {
-      if (!plan.isActive || plan.status == 'rejected') continue;
+      if (!plan.isActive ||
+          (plan.parentConversationId != sid &&
+              plan.rootConversationId != sid)) {
+        continue;
+      }
       if (identical(_pmPlanBannerTurn(plan), turn)) result.add(plan);
     }
     return result;
@@ -138,8 +200,12 @@ extension _CanvasExtPmPlans on _ChatCanvasViewState {
 
   /// So sánh trực tiếp nhóm vì agy có thể dùng lại cùng stepIndex ở hai lượt.
   _ChatTurnGroup? _pmPlanBannerTurn(PmPlan plan) {
-    for (final turn in _cachedAllTurns.reversed) {
+    // Khi chưa tải tới lượt liên quan, vẫn cần chỗ hủy kế hoạch đang chạy.
+    // Nạp thêm lịch sử sẽ đưa thẻ về lượt khớp, mỗi kế hoạch chỉ có một thẻ.
+    _ChatTurnGroup? latestAi;
+    for (final turn in _cachedAllTurns.reversed.take(_loadedTurnCount)) {
       if (turn.agentSteps.isEmpty) continue;
+      latestAi ??= turn;
       if (turn.pmReferences.matches(plan)) return turn;
       final span = turnSpan(
         agentSteps: turn.agentSteps,
@@ -148,7 +214,7 @@ extension _CanvasExtPmPlans on _ChatCanvasViewState {
       );
       if (_pmPlanInTurn(plan, span)) return turn;
     }
-    return null;
+    return plan.isChatLocking ? latestAi : null;
   }
 
   bool _pmPlanInTurn(PmPlan plan, TurnSpan span) {

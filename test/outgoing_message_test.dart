@@ -113,6 +113,48 @@ void main() {
     }
   });
 
+  test('Echo bàn giao PM cũ chỉ gỡ tin khớp cả nội dung và ảnh', () {
+    const text = 'Xem ảnh\nvà kiểm tra lỗi';
+    const prefix =
+        '[Ngữ cảnh tiếp tục từ máy khác]\r\n'
+        'Cuộc hội thoại "Test" được bàn giao từ một model khác sang bạn để tiếp tục thực thi.\r\n'
+        'Tin cũ\r\n[/Ngữ cảnh tiếp tục từ máy khác]\r\n\r\n';
+    final old = _userStep(0, text);
+    final message = _msg(
+      text,
+      images: [_img('test.png')],
+    ).copyWith(afterStepKey: stepKey(old));
+    final state = settleOutgoingByResult(
+      startOutgoing(const OutgoingDispatchState(), message),
+      _res(
+        message.id,
+        status: ChatSendStatus.accepted,
+        conversationId: 'room-1',
+      ),
+    );
+    AgentStep echo(String content, {int images = 1, bool pm = true}) =>
+        AgentStep.fromJson({
+          ..._userStep(1, content).toJson(),
+          'pmMode': pm,
+          'imageCount': images,
+        });
+    for (final other in [
+      echo('$prefix$text', images: 0),
+      echo('${prefix}Khác $text'),
+      echo('$prefix$text', pm: false),
+      echo('Trích dẫn $prefix$text'),
+      echo('[Ngữ cảnh tiếp tục từ máy khác]\nCuộc hội thoại "Test"\n$text'),
+    ]) {
+      final kept = reconcileUnlinkedOutgoing(state, 'room-1', [old, other]);
+      expect(kept.visibleFor('room-1'), hasLength(1));
+    }
+    final step = echo('$prefix$text');
+    expect(step.content, text);
+    expect(step.imageCount, 1);
+    final done = reconcileUnlinkedOutgoing(state, 'room-1', [old, step]);
+    expect(done.visibleFor('room-1'), isEmpty);
+  });
+
   test('Bước thiếu mã tin chỉ ghép mỗi bước mới với một tin đã gửi', () {
     final old = _userStep(0, 'Trùng');
     final first = _userStep(1, 'Trùng');

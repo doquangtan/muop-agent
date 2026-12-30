@@ -1146,6 +1146,47 @@ mod tests {
     }
 
     #[test]
+    fn pm_handoff_echo_links_original_prompt_with_image() {
+        use crate::chat::attachments::{HANDOFF_CONTEXT_END, HANDOFF_CONTEXT_START};
+        let db = init(Connection::open_in_memory().unwrap()).unwrap();
+        let prompt = "Xem ảnh\nvà kiểm tra lỗi";
+        let pm = r#"<muop-pm-context mode="delta">PM active</muop-pm-context>"#;
+        let link = store::ClientMessageRecord {
+            conversation_id: "r".into(),
+            client_id: "original".into(),
+            status: "accepted".into(),
+            created_at: "2026-12-23T11:00:00Z".into(),
+            prompt_digest: hex::encode(Sha256::digest(prompt.as_bytes())),
+            ..Default::default()
+        };
+        for provider in ["agy", "claude-cli", "codex-cli"] {
+            let step = AgentStep {
+                step_type: "USER_INPUT".into(),
+                provider: provider.into(),
+                content: format!(
+                    "{pm}\n{HANDOFF_CONTEXT_START}\nLịch sử cũ\n{HANDOFF_CONTEXT_END}\n\n{prompt}"
+                ),
+                image_count: 1,
+                created_at: "2026-12-23T11:00:01Z".into(),
+                ..Default::default()
+            };
+            stage(&db, "r", "r", 0, step).unwrap();
+            link_messages(&db, "r", "r", std::slice::from_ref(&link)).unwrap();
+            let body: String = db
+                .query_row("SELECT body FROM incoming", [], |row| row.get(0))
+                .unwrap();
+            let echo: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(echo["content"], prompt);
+            assert_eq!(echo["vietnameseDetail"], "Xem ảnh");
+            assert_eq!(echo["clientMessageId"], "original");
+            assert_eq!(echo["imageCount"], 1);
+            assert_eq!(echo["pmMode"], true);
+            assert_eq!(echo["hiddenPmContext"], pm);
+            db.execute("DELETE FROM incoming", []).unwrap();
+        }
+    }
+
+    #[test]
     fn send_links_are_one_to_one_and_survive_refresh() {
         let mut db = init(Connection::open_in_memory().unwrap()).unwrap();
         let step = AgentStep {
