@@ -114,19 +114,26 @@ void main() {
     expect(lanesForTurn(lanes, span).map((l) => l.id), ['cũ']);
   });
 
-  test('lượt Claude không lấy lane của thành viên agy trong cùng khoảng thời gian', () {
-    final claudeSpan = TurnSpan(
-      stepIndices: const {},
-      start: t0,
-      end: t1,
-      provider: 'claude',
-    );
-    final lanes = [
-      _lane('claude-sub', at: t0.add(const Duration(minutes: 1)), member: 'claude-cli'),
-      _lane('agy-sub', at: t0.add(const Duration(minutes: 2)), member: 'agy'),
-    ];
-    expect(lanesForTurn(lanes, claudeSpan).map((l) => l.id), ['claude-sub']);
-  });
+  test(
+    'lượt Claude không lấy lane của thành viên agy trong cùng khoảng thời gian',
+    () {
+      final claudeSpan = TurnSpan(
+        stepIndices: const {},
+        start: t0,
+        end: t1,
+        provider: 'claude',
+      );
+      final lanes = [
+        _lane(
+          'claude-sub',
+          at: t0.add(const Duration(minutes: 1)),
+          member: 'claude-cli',
+        ),
+        _lane('agy-sub', at: t0.add(const Duration(minutes: 2)), member: 'agy'),
+      ];
+      expect(lanesForTurn(lanes, claudeSpan).map((l) => l.id), ['claude-sub']);
+    },
+  );
 
   test('provider của lượt lấy từ model của bước agent', () {
     expect(providerOfModel('claude-haiku-5-5'), 'claude');
@@ -147,6 +154,24 @@ void main() {
     // Lượt cuối (không có lượt kế tiếp) không nhận khe sau nó
     final lastSpan = TurnSpan(stepIndices: const {}, start: t0, end: t1);
     expect(lanesForTurn(lanes, lastSpan), isEmpty);
+  });
+
+  test('lượt cuối: kế hoạch nộp trong giây cuối (transcript cắt phần lẻ giây) vẫn thuộc lượt', () {
+    // Bước cuối 15:19:17.000, kế hoạch tạo 15:19:17.400 (đã gặp thật: thẻ duyệt PM biến mất)
+    final end = DateTime.utc(2026, 12, 30, 15, 19, 17);
+    final lastSpan = TurnSpan(
+      stepIndices: const {},
+      start: DateTime.utc(2026, 12, 30, 15, 18),
+      end: end,
+    );
+    expect(
+      atTimeInTurn(DateTime.utc(2026, 12, 30, 15, 19, 17, 400), lastSpan),
+      isTrue,
+    );
+    expect(
+      atTimeInTurn(DateTime.utc(2026, 12, 30, 15, 19, 18, 100), lastSpan),
+      isFalse,
+    );
   });
 
   test('khe giữa hai lượt không lấy lane gọi sau khi lượt kế tiếp bắt đầu', () {
@@ -199,12 +224,22 @@ void main() {
     );
     const haiku = 'claude-haiku-5-5';
     final userA = user(0, u(3, 27, 32, 797));
-    final agentsA = [agent(1, u(3, 27, 34, 762), haiku), agent(6, u(3, 27, 48), haiku)];
+    final agentsA = [
+      agent(1, u(3, 27, 34, 762), haiku),
+      agent(6, u(3, 27, 48), haiku),
+    ];
     final userB = user(7, u(3, 29, 5));
-    final agentsB = [agent(8, u(3, 29, 6), haiku), agent(12, u(3, 29, 9, 472), haiku)];
+    final agentsB = [
+      agent(8, u(3, 29, 6), haiku),
+      agent(12, u(3, 29, 9, 472), haiku),
+    ];
     final nextStartA = userB.createdAt;
 
-    final spanA = turnSpan(agentSteps: agentsA, userStep: userA, nextStart: nextStartA);
+    final spanA = turnSpan(
+      agentSteps: agentsA,
+      userStep: userA,
+      nextStart: nextStartA,
+    );
     final spanB = turnSpan(agentSteps: agentsB, userStep: userB);
     final delegated = [
       for (final (id, at) in [
@@ -217,8 +252,14 @@ void main() {
       ])
         _lane(id, at: at, member: 'claude-cli'),
     ];
-    expect(lanesForTurn(delegated, spanA).map((l) => l.id).toList(),
-        ['T1', 'T2', 'T3', 'T4', 'T5', 'T6']);
+    expect(lanesForTurn(delegated, spanA).map((l) => l.id).toList(), [
+      'T1',
+      'T2',
+      'T3',
+      'T4',
+      'T5',
+      'T6',
+    ]);
     expect(lanesForTurn(delegated, spanB), isEmpty);
   });
 }

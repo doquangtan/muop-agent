@@ -5,6 +5,21 @@ import 'package:muop_agent/features/chat/presentation/chat_canvas_view.dart';
 import 'package:muop_agent/features/quota/domain/quota_entities.dart';
 import 'package:muop_agent/features/projects/domain/project_entities.dart';
 
+/// Chip đang đồng bộ/tải nằm NGOÀI và PHÍA TRÊN `chat-dock-island`, căn giữa theo chiều ngang.
+void _expectLoadingChipAboveDock(WidgetTester tester) {
+  final bannerFinder = find.byKey(const Key('composer-blocked-banner'));
+  final dockFinder = find.byKey(const Key('chat-dock-island'));
+  expect(bannerFinder, findsOneWidget);
+  expect(dockFinder, findsOneWidget);
+  expect(find.descendant(of: dockFinder, matching: bannerFinder), findsNothing);
+
+  final bannerRect = tester.getRect(bannerFinder);
+  final dockRect = tester.getRect(dockFinder);
+  expect(bannerRect.bottom, lessThanOrEqualTo(dockRect.top + 0.5));
+  expect((bannerRect.center.dx - dockRect.center.dx).abs(), lessThan(2.0));
+  expect(bannerRect.width, lessThan(dockRect.width * 0.6));
+}
+
 /// Khung chat bị khóa theo trạng thái đồng bộ: ô nhập bị khóa, có lý do hiển thị, và không gửi được tin.
 void main() {
   Future<List<String>> pumpCanvas(
@@ -87,6 +102,7 @@ void main() {
       expect(find.byKey(const Key('composer-blocked-spinner')), findsOneWidget);
       expect(find.byKey(const Key('composer-sync-retry-button')), findsNothing);
       expect(tester.widget<TextField>(composerField()).enabled, isFalse);
+      _expectLoadingChipAboveDock(tester);
     },
   );
 
@@ -106,6 +122,14 @@ void main() {
     final retryBtn = find.byKey(const Key('composer-sync-retry-button'));
     expect(retryBtn, findsOneWidget);
     expect(tester.widget<TextField>(composerField()).enabled, isFalse);
+
+    // Banner lỗi vẫn nằm trong khung chat (bên trong chat-dock-island), không tách ra như chip tải,
+    // và nút Thử lại nằm trong banner đó.
+    final errorBanner = find.byKey(const Key('composer-blocked-banner'));
+    final dockFinder = find.byKey(const Key('chat-dock-island'));
+    expect(errorBanner, findsOneWidget);
+    expect(find.descendant(of: dockFinder, matching: errorBanner), findsOneWidget);
+    expect(find.descendant(of: errorBanner, matching: retryBtn), findsOneWidget);
 
     await tester.tap(retryBtn);
     await tester.pump();

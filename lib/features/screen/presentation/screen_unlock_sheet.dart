@@ -93,7 +93,6 @@ class _ScreenUnlockSheetState extends State<ScreenUnlockSheet> {
   final TextEditingController _pinController = TextEditingController();
   final FocusNode _pinFocus = FocusNode();
 
-  bool _numericKeyboard = true;
   bool _sending = false;
   bool _sentSuccess = false;
   String _error = '';
@@ -265,40 +264,6 @@ class _ScreenUnlockSheetState extends State<ScreenUnlockSheet> {
                 ),
               ],
               const SizedBox(height: 14),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  Text(
-                    'Bàn phím:',
-                    style: textTheme.labelMedium?.copyWith(
-                      color: scheme.onSurfaceVariant,
-                    ),
-                  ),
-                  ChoiceChip(
-                    key: const Key('screen-unlock-mode-number'),
-                    label: const Text('Số'),
-                    selected: _numericKeyboard,
-                    showCheckmark: false,
-                    visualDensity: VisualDensity.compact,
-                    onSelected: _sending
-                        ? null
-                        : (_) => setState(() => _numericKeyboard = true),
-                  ),
-                  ChoiceChip(
-                    key: const Key('screen-unlock-mode-text'),
-                    label: const Text('Văn bản'),
-                    selected: !_numericKeyboard,
-                    showCheckmark: false,
-                    visualDensity: VisualDensity.compact,
-                    onSelected: _sending
-                        ? null
-                        : (_) => setState(() => _numericKeyboard = false),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
               TextField(
                 key: const Key('screen-unlock-pin-field'),
                 controller: _pinController,
@@ -309,9 +274,7 @@ class _ScreenUnlockSheetState extends State<ScreenUnlockSheet> {
                 autocorrect: false,
                 enableIMEPersonalizedLearning: false,
                 autofillHints: null,
-                keyboardType: _numericKeyboard
-                    ? TextInputType.number
-                    : TextInputType.text,
+                keyboardType: TextInputType.text,
                 textInputAction: TextInputAction.done,
                 onSubmitted: (_) => unawaited(_submit()),
                 onChanged: (_) {
@@ -322,12 +285,10 @@ class _ScreenUnlockSheetState extends State<ScreenUnlockSheet> {
                     });
                   }
                 },
-                decoration: InputDecoration(
-                  labelText: _numericKeyboard ? 'Mã PIN' : 'Mật khẩu',
-                  hintText: _numericKeyboard
-                      ? 'Nhập mã PIN mở khóa…'
-                      : 'Nhập mật khẩu mở khóa…',
-                  prefixIcon: const Icon(Icons.password_rounded, size: 18),
+                decoration: const InputDecoration(
+                  labelText: 'Mật khẩu',
+                  hintText: 'Nhập mật khẩu mở khóa…',
+                  prefixIcon: Icon(Icons.password_rounded, size: 18),
                 ),
               ),
               AnimatedSize(

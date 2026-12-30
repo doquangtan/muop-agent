@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/authenticated_network_image.dart';
 import 'package:muop_agent/features/chat/domain/chat_entities.dart';
+import 'package:muop_agent/features/chat/presentation/chat_image_gallery_dialog.dart';
 
 /// Biểu tượng tệp theo phần mở rộng (không phụ thuộc `dart:io`).
 IconData attachmentFileIcon(String filename) {
@@ -324,6 +325,7 @@ class ChatImageThumbs extends StatelessWidget {
   final bool alignEnd;
 
   static const double _size = 120;
+  static const double _spacing = 6;
 
   @override
   Widget build(BuildContext context) {
@@ -331,7 +333,7 @@ class ChatImageThumbs extends StatelessWidget {
       final imageItems = images.where((a) => a.isImage).toList(growable: false);
       final fileItems = images.where((a) => !a.isImage).toList(growable: false);
       if (fileItems.isEmpty) {
-        return _buildImageWrap(context, imageItems.length, imageItems);
+        return _buildSingleRowImages(context, imageItems.length, imageItems);
       }
       if (imageItems.isEmpty) {
         return ChatFileChips.attachments(
@@ -346,7 +348,7 @@ class ChatImageThumbs extends StatelessWidget {
             : CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          _buildImageWrap(context, imageItems.length, imageItems),
+          _buildSingleRowImages(context, imageItems.length, imageItems),
           const SizedBox(height: 6),
           ChatFileChips.attachments(
             files: fileItems,
@@ -357,35 +359,116 @@ class ChatImageThumbs extends StatelessWidget {
       );
     }
 
-    return _buildImageWrap(context, urls.length, const []);
+    return _buildSingleRowImages(context, urls.length, const []);
   }
 
-  Widget _buildImageWrap(
+  Widget _buildSingleRowImages(
     BuildContext context,
     int count,
     List<ChatImageAttachment> imageItems,
   ) {
-    return Wrap(
-      alignment: alignEnd ? WrapAlignment.end : WrapAlignment.start,
-      spacing: 6,
-      runSpacing: 6,
-      children: [
-        for (var i = 0; i < count; i++)
-          GestureDetector(
-            onTap: () => showDialog<void>(
-              context: context,
-              builder: (ctx) => Dialog(
-                child: InteractiveViewer(
-                  child: _image(ctx, i, imageItems, full: true),
+    if (count <= 0) return const SizedBox.shrink();
+    final highContrast = MediaQuery.highContrastOf(context);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final tileSize = constraints.maxWidth.isFinite && constraints.maxWidth > 0
+            ? math.min(_size, constraints.maxWidth)
+            : _size;
+        final maxFit = constraints.maxWidth.isFinite
+            ? math.max(
+                1,
+                ((constraints.maxWidth + _spacing) / (tileSize + _spacing))
+                    .floor(),
+              )
+            : math.min(count, 4);
+        final visibleCount = math.min(count, maxFit);
+        final overflowCount = count - visibleCount;
+
+        return Align(
+          alignment: alignEnd ? Alignment.centerRight : Alignment.centerLeft,
+          widthFactor: 1,
+          child: Row(
+            key: const Key('chat-image-row'),
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (var i = 0; i < visibleCount; i++) ...[
+                if (i > 0) const SizedBox(width: _spacing),
+                _buildTile(
+                  context,
+                  i,
+                  count,
+                  imageItems,
+                  tileSize: tileSize,
+                  overflowCount: i == visibleCount - 1 && overflowCount > 0
+                      ? overflowCount
+                      : 0,
+                  highContrast: highContrast,
+                ),
+              ],
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildTile(
+    BuildContext context,
+    int i,
+    int count,
+    List<ChatImageAttachment> imageItems, {
+    required double tileSize,
+    required int overflowCount,
+    required bool highContrast,
+  }) {
+    final isOverflowTile = overflowCount > 0;
+    final image = _image(context, i, imageItems, sizeOverride: tileSize);
+    final content = isOverflowTile
+        ? Stack(
+            fit: StackFit.expand,
+            children: [
+              image,
+              ColoredBox(
+                color: context.scheme.scrim.withValues(
+                  alpha: highContrast ? 0.78 : 0.56,
                 ),
               ),
-            ),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(10),
-              child: _image(context, i, imageItems),
-            ),
-          ),
-      ],
+              Center(
+                child: Text(
+                  '+$overflowCount',
+                  key: const Key('chat-image-overflow-badge'),
+                  style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                    color: const Color(0xFFFFFFFF),
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+            ],
+          )
+        : image;
+
+    return GestureDetector(
+      key: Key('chat-image-thumb-$i'),
+      onTap: () => showChatImageGalleryDialog(
+        context: context,
+        itemCount: count,
+        initialIndex: i,
+        fullImageBuilder: (ctx, idx) =>
+            _image(ctx, idx, imageItems, full: true),
+        thumbBuilder: (ctx, idx) =>
+            _image(ctx, idx, imageItems, sizeOverride: 56),
+        labelBuilder: imageItems.isNotEmpty
+            ? (idx) => imageItems[idx].name
+            : null,
+      ),
+      child: SizedBox(
+        width: tileSize,
+        height: tileSize,
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(10),
+          child: content,
+        ),
+      ),
     );
   }
 
@@ -394,9 +477,10 @@ class ChatImageThumbs extends StatelessWidget {
     int i,
     List<ChatImageAttachment> imageItems, {
     bool full = false,
+    double? sizeOverride,
   }) {
-    final size = full ? null : _size;
-    final cacheWidth = full ? null : 240;
+    final size = full ? null : (sizeOverride ?? _size);
+    final cacheWidth = full ? null : (size != null ? (size * 2).round() : 240);
     final fit = full ? BoxFit.contain : BoxFit.cover;
     Widget error(BuildContext context, Object _) => Container(
       width: size ?? 200,

@@ -35,6 +35,7 @@ Future<void> _pump(
   required bool isDetailLoading,
   required bool detailFailed,
   VoidCallback? onRetrySync,
+  bool disableAnimations = false,
 }) async {
   tester.view.physicalSize = const Size(1400, 1000);
   tester.view.devicePixelRatio = 1.0;
@@ -45,6 +46,12 @@ Future<void> _pump(
         seedColor: const Color(0xFF00897B),
         brightness: Brightness.light,
       ),
+      builder: (context, child) => disableAnimations
+          ? MediaQuery(
+              data: MediaQuery.of(context).copyWith(disableAnimations: true),
+              child: child!,
+            )
+          : child!,
       home: Scaffold(
         body: ChatCanvasView(
           session: _summaryOnlySession(),
@@ -80,6 +87,22 @@ Future<void> _pump(
   await tester.pump(const Duration(milliseconds: 300));
 }
 
+/// Chip đang tải nằm NGOÀI `chat-dock-island`, phía trên chatbox, căn giữa theo chiều ngang
+/// và gọn hơn chiều rộng chatbox.
+void _expectLoadingChipAboveDock(WidgetTester tester) {
+  final bannerFinder = find.byKey(const Key('composer-blocked-banner'));
+  final dockFinder = find.byKey(const Key('chat-dock-island'));
+  expect(bannerFinder, findsOneWidget);
+  expect(dockFinder, findsOneWidget);
+  expect(find.descendant(of: dockFinder, matching: bannerFinder), findsNothing);
+
+  final bannerRect = tester.getRect(bannerFinder);
+  final dockRect = tester.getRect(dockFinder);
+  expect(bannerRect.bottom, lessThanOrEqualTo(dockRect.top + 0.5));
+  expect((bannerRect.center.dx - dockRect.center.dx).abs(), lessThan(2.0));
+  expect(bannerRect.width, lessThan(dockRect.width * 0.6));
+}
+
 void main() {
   testWidgets(
     'đang tải chi tiết: hiện spinner, khóa composer với nhãn tại chỗ, không hiện màn chào mừng trống',
@@ -98,6 +121,24 @@ void main() {
             .enabled,
         isFalse,
       );
+      _expectLoadingChipAboveDock(tester);
+    },
+  );
+
+  testWidgets(
+    'đang tải chi tiết + giảm chuyển động: chip vẫn đúng vị trí, không lỗi',
+    (tester) async {
+      await _pump(
+        tester,
+        isDetailLoading: true,
+        detailFailed: false,
+        disableAnimations: true,
+      );
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('Đang tải hội thoại…'), findsOneWidget);
+      expect(find.byKey(const Key('composer-blocked-spinner')), findsOneWidget);
+      _expectLoadingChipAboveDock(tester);
     },
   );
 

@@ -1258,7 +1258,10 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     final reduceMotion = reduceMotionOf(context);
     final highContrast = MediaQuery.highContrastOf(context);
     _scheduleCheckPmLockSendError();
-    final lock = _composerLock() ?? _pmPlanBanner();
+    final activeLock = _composerLock() ?? _pmPlanBanner();
+    final lock = activeLock?.kind == _ChatLockKind.syncLoading
+        ? null
+        : activeLock;
     final animDuration = reduceMotion
         ? Duration.zero
         : const Duration(milliseconds: 220);
@@ -1568,6 +1571,97 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
           ),
         ),
       ],
+    );
+  }
+
+  /// Chip nổi dạng viên thuốc nằm phía trên chatbox (ngoài `chat-dock-island`), căn giữa
+  /// theo chiều ngang, chỉ hiển thị khi `_composerLock()` có kind là [syncLoading].
+  Widget _buildFloatingSyncLoadingChip(BuildContext context) {
+    final lock = _composerLock();
+    final loadingLock = lock != null && lock.kind == _ChatLockKind.syncLoading
+        ? lock
+        : null;
+    final reduceMotion = reduceMotionOf(context);
+    final animDuration = reduceMotion
+        ? Duration.zero
+        : const Duration(milliseconds: 200);
+
+    final Widget child;
+    if (loadingLock == null) {
+      child = const SizedBox.shrink(key: ValueKey('sync-loading-idle'));
+    } else {
+      final colorScheme = Theme.of(context).colorScheme;
+      final textTheme = Theme.of(context).textTheme;
+      final highContrast = MediaQuery.highContrastOf(context);
+      final content = Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox(
+              width: 14,
+              height: 14,
+              child: ThrottledSpinner(
+                key: const Key('composer-blocked-spinner'),
+                size: 13,
+                strokeWidth: 2,
+                color: colorScheme.primary,
+              ),
+            ),
+            const SizedBox(width: 8),
+            Flexible(
+              child: Text(
+                loadingLock.reason,
+                key: const Key('composer-blocked'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: textTheme.labelMedium?.copyWith(
+                  color: colorScheme.onSurface,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+      final Widget chip = highContrast
+          ? Container(
+              key: const Key('composer-blocked-banner'),
+              decoration: BoxDecoration(
+                color: colorScheme.surfaceContainerHigh,
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: colorScheme.primary, width: 1.2),
+              ),
+              child: content,
+            )
+          : LiquidGlassPill(
+              key: const Key('composer-blocked-banner'),
+              cornerRadius: 999,
+              shadowBlur: 10.0,
+              child: content,
+            );
+      child = Padding(
+        key: ValueKey('floating-loading-${loadingLock.reason}'),
+        padding: const EdgeInsets.only(bottom: 8),
+        child: Center(child: chip),
+      );
+    }
+
+    final Widget switcher = AnimatedSwitcher(
+      duration: animDuration,
+      switchInCurve: Curves.easeOutCubic,
+      switchOutCurve: Curves.easeInCubic,
+      transitionBuilder: (child, anim) =>
+          reduceMotion ? child : FadeTransition(opacity: anim, child: child),
+      child: child,
+    );
+
+    if (reduceMotion) return switcher;
+    return AnimatedSize(
+      duration: animDuration,
+      curve: Curves.easeOutCubic,
+      alignment: Alignment.bottomCenter,
+      child: switcher,
     );
   }
 

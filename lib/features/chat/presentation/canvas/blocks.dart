@@ -323,9 +323,6 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
     required bool isMobile,
   }) {
     final textTheme = Theme.of(context).textTheme;
-    final questionStepIndices = turn.questionResponseSteps
-        .map((s) => s.stepIndex)
-        .toSet();
     final lastPmIdx = turn.agentSteps.lastIndexWhere(
       (s) => s.type == 'PM_EVENT',
     );
@@ -350,7 +347,6 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
         continue;
       }
       if (step.type != 'PLANNER_RESPONSE') continue;
-      if (questionStepIndices.contains(step.stepIndex)) continue;
       final stepTrimmed = step.content.trim();
       if (stepTrimmed.isEmpty) continue;
       if (i > lastPmIdx &&
@@ -740,17 +736,20 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
           ),
           const SizedBox(height: 10),
         ],
-        // Nội dung trước câu hỏi (kế hoạch...) hiện đầy đủ, không gom dòng
-        for (final step in turn.questionResponseSteps) ...[
-          _buildResponseSegmentsColumn(
-            context,
-            step.content.trimRight(),
-            turnIndex: turn.turnIndex,
-            isExpanded: true,
-            isMobile: isMobile,
-          ),
-          const SizedBox(height: 10),
-        ],
+        // Khi đang live stream thường, bổ sung nội dung trước câu hỏi (kế hoạch...) nếu liveText chưa chứa.
+        // Khi stream kết thúc hoặc có PM event live, nội dung này đã được ghép đúng thứ tự thời gian.
+        if (!hasLivePmEvents && liveText.trim().isNotEmpty)
+          for (final step in turn.questionResponseSteps)
+            if (!liveText.contains(step.content.trim())) ...[
+              _buildResponseSegmentsColumn(
+                context,
+                step.content.trimRight(),
+                turnIndex: turn.turnIndex,
+                isExpanded: true,
+                isMobile: isMobile,
+              ),
+              const SizedBox(height: 10),
+            ],
         if (hasLivePmEvents)
           ..._buildLiveTextWithPmEvents(
             context,

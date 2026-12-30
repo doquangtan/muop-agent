@@ -410,6 +410,7 @@ extension _CanvasExtDock on _ChatCanvasViewState {
                 checking: widget.isCheckingOutgoingStatus,
                 onRecheck: widget.onRecheckOutgoingStatus,
               ),
+            _buildFloatingSyncLoadingChip(context),
             LiquidGlassPill(
               key: const Key('chat-dock-island'),
               cornerRadius: cornerRadius,

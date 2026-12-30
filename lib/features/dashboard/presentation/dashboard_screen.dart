@@ -1441,7 +1441,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
                 ),
                 PopupMenuItem<String>(
                   key: const Key('sidebar-pin-conversation'),
-                  enabled: !_isSessionRunningNow(session),
                   value: 'pin',
                   child: Row(
                     children: [

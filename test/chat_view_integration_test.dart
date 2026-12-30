@@ -195,6 +195,8 @@ class _FakeSessionRepo implements SessionRepository {
 
   int fetchRemoteSummariesCalls = 0;
   List<SessionSummary> remoteSummariesToReturn = const [];
+  final List<({String conversationId, bool pinned})> pinCalls = [];
+  Future<ServerActionResult>? pinResult;
   final List<({int olderThanDays, bool dryRun})> cleanCalls = [];
   Future<CleanOldConversationsResult> Function({
     required int olderThanDays,
@@ -260,7 +262,10 @@ class _FakeSessionRepo implements SessionRepository {
     required String address,
     required String conversationId,
     required bool pinned,
-  }) async => const ServerActionResult(ok: true);
+  }) async {
+    pinCalls.add((conversationId: conversationId, pinned: pinned));
+    return pinResult ?? Future.value(const ServerActionResult(ok: true));
+  }
 
   @override
   Future<ServerMeta?> fetchRemoteMeta(String address) async => null;
@@ -1900,6 +1905,55 @@ void main() {
     expect(find.text('Tên mới'), findsWidgets);
     expect(find.byType(AlertDialog), findsNothing);
   });
+
+  testWidgets(
+    'Hội thoại đang chạy cho phép ghim, khóa xóa và đối soát danh sách',
+    (tester) async {
+      final env = await pumpDashboard(tester);
+      final running = _summary('conv-run', 'Đang chạy', isRunning: true);
+      env.sessionsRepo.emitSummaries([running]);
+      await tester.pump();
+
+      final menu = find.byKey(const Key('sidebar-session-menu-conv-run'));
+      final pin = find.byKey(const Key('sidebar-pin-conversation'));
+      final delete = find.byKey(const Key('sidebar-delete-conversation'));
+      await tester.tap(menu);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 450));
+      expect(tester.widget<PopupMenuItem<String>>(pin).enabled, isTrue);
+      expect(tester.widget<PopupMenuItem<String>>(delete).enabled, isFalse);
+
+      final fetchesBeforePin = env.sessionsRepo.fetchRemoteSummariesCalls;
+      final pendingPin = Completer<ServerActionResult>();
+      env.sessionsRepo.pinResult = pendingPin.future;
+      await tester.tap(pin);
+      await tester.pump();
+      expect(env.sessionsRepo.pinCalls, [
+        (conversationId: 'conv-run', pinned: true),
+      ]);
+      expect(find.text('Đang ghim…'), findsOneWidget);
+      expect(env.sessionsRepo.fetchRemoteSummariesCalls, fetchesBeforePin);
+
+      env.sessionsRepo.remoteSummariesToReturn = [
+        running.copyWith(pinned: true),
+      ];
+      pendingPin.complete(const ServerActionResult(ok: true));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 450));
+      expect(env.sessionsRepo.fetchRemoteSummariesCalls, fetchesBeforePin + 1);
+      expect(find.text('Đang ghim…'), findsNothing);
+
+      await tester.tap(menu);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 450));
+      expect(
+        find.descendant(of: pin, matching: find.text('Bỏ ghim')),
+        findsOneWidget,
+      );
+      expect(tester.widget<PopupMenuItem<String>>(pin).enabled, isTrue);
+      expect(tester.widget<PopupMenuItem<String>>(delete).enabled, isFalse);
+    },
+  );
 
   testWidgets(
     'nút Clean trên sidebar kiểm tra, hỏi xác nhận, dọn vào Thùng rác và đối soát GET (không kẹt khi lỗi)',

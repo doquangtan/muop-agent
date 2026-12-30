@@ -197,7 +197,7 @@ void main() {
 
   group('ScreenUnlockSheet widget tests', () {
     testWidgets(
-      'ô nhập ẩn ký tự, tắt gợi ý/tự sửa và cho chọn bàn phím số hoặc văn bản',
+      'ô nhập ẩn ký tự, tắt gợi ý/tự sửa, mặc định bàn phím văn bản và không hiện nút chọn chế độ số/văn bản',
       (tester) async {
         final repo = _FakeUnlockScreenRepository();
         addTearDown(repo.dispose);
@@ -212,22 +212,15 @@ void main() {
         );
 
         final fieldFinder = find.byKey(const Key('screen-unlock-pin-field'));
-        var field = tester.widget<TextField>(fieldFinder);
+        final field = tester.widget<TextField>(fieldFinder);
         expect(field.obscureText, isTrue);
         expect(field.enableSuggestions, isFalse);
         expect(field.autocorrect, isFalse);
         expect(field.enableIMEPersonalizedLearning, isFalse);
-        expect(field.keyboardType, TextInputType.number);
-
-        await tester.tap(find.byKey(const Key('screen-unlock-mode-text')));
-        await tester.pump();
-        field = tester.widget<TextField>(fieldFinder);
         expect(field.keyboardType, TextInputType.text);
-
-        await tester.tap(find.byKey(const Key('screen-unlock-mode-number')));
-        await tester.pump();
-        field = tester.widget<TextField>(fieldFinder);
-        expect(field.keyboardType, TextInputType.number);
+        expect(field.decoration?.labelText, 'Mật khẩu');
+        expect(find.byKey(const Key('screen-unlock-mode-number')), findsNothing);
+        expect(find.byKey(const Key('screen-unlock-mode-text')), findsNothing);
       },
     );
 
@@ -321,8 +314,6 @@ void main() {
 
       expect(find.text('Escape'), findsNothing);
       expect(find.text('Đánh thức:'), findsNothing);
-      await tester.tap(find.byKey(const Key('screen-unlock-mode-text')));
-      await tester.pump();
 
       await tester.enterText(
         find.byKey(const Key('screen-unlock-pin-field')),

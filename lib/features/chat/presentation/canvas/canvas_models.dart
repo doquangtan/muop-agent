@@ -38,26 +38,29 @@ class _ChatTurnGroup {
       if (step.type != 'USER_INPUT') ..._actionImageUrls(step),
   }.toList();
 
+  /// Toàn bộ các phản hồi văn bản (`PLANNER_RESPONSE`) của AI trong lượt này, ghép theo đúng
+  /// thứ tự thời gian (ngăn cách bằng dòng trống) và bỏ trùng lặp liên tiếp.
   String get finalAgentResponse {
-    for (int i = agentSteps.length - 1; i >= 0; i--) {
-      final s = agentSteps[i];
-      if (s.type == 'PLANNER_RESPONSE' && s.content.trim().isNotEmpty) {
-        return s.content.trim();
-      }
+    final parts = <String>[];
+    for (final s in agentSteps) {
+      if (s.type != 'PLANNER_RESPONSE') continue;
+      final text = s.content.trim();
+      if (text.isEmpty) continue;
+      if (parts.isNotEmpty && parts.last == text) continue;
+      parts.add(text);
     }
-    return '';
+    return parts.join('\n\n');
   }
 
-  /// Bước agent kèm câu hỏi (`ask_question`) có nội dung khác bước trả lời cuối, ví dụ kế hoạch
-  /// trình bày trước khi hỏi duyệt. Bước cuối chỉ tóm tắt nên phải hiện riêng trong thẻ AI.
+  /// Bước agent kèm câu hỏi (`ask_question`) có nội dung văn bản, dùng bổ sung khi đang live stream
+  /// thường và `liveText` chưa chứa nội dung bước hỏi đó. Khi stream kết thúc, các bước này đã nằm
+  /// trong [finalAgentResponse] theo đúng thứ tự thời gian.
   List<AgentStep> get questionResponseSteps {
-    final finalText = finalAgentResponse;
     return agentSteps
         .where(
           (s) =>
               s.type == 'PLANNER_RESPONSE' &&
               s.content.trim().isNotEmpty &&
-              s.content.trim() != finalText &&
               s.toolCalls.any((t) => isAskQuestionTool(t.name)),
         )
         .toList();

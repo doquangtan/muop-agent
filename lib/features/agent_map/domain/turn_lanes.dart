@@ -99,6 +99,9 @@ bool _sameProvider(SubagentLane lane, TurnSpan span) {
   return turn == member;
 }
 
+/// Độ lệch cho phép sau bước cuối của lượt (độ phân giải giây của transcript).
+const Duration kTurnEndSlack = Duration(seconds: 1);
+
 /// Thời điểm [at] thuộc lượt: nằm trong khoảng của lượt, hoặc trong khe giữa lượt này và lượt kế tiếp.
 /// Khe đó là lúc duyệt kế hoạch (Sơ đồ PM) chạy sub-agent sau khi lượt đã trả lời xong và trước khi
 /// người dùng gửi lượt mới: các sub-agent và kế hoạch đó thuộc lượt đã lập kế hoạch.
@@ -106,7 +109,11 @@ bool atTimeInTurn(DateTime at, TurnSpan span) {
   final start = span.start;
   final end = span.end;
   if (start == null || end == null) return false;
-  if (!at.isBefore(start) && !at.isAfter(end)) return true;
+  // Thời điểm của bước transcript chỉ chính xác tới giây (cắt phần lẻ) còn kế hoạch/lane có phần lẻ giây, nên
+  // kế hoạch nộp trong giây cuối của lượt có thể lệch sau `end` dưới 1 giây (lượt cuối không có `nextStart`
+  // để bù thì thẻ duyệt kế hoạch biến mất).
+  final endWithSlack = end.add(kTurnEndSlack);
+  if (!at.isBefore(start) && !at.isAfter(endWithSlack)) return true;
   final next = span.nextStart;
   return next != null && at.isAfter(end) && at.isBefore(next);
 }
