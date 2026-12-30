@@ -22,11 +22,13 @@ const CODEX_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 /// Sau khi lấy lỗi, chỉ thử lại sau mốc này
 const CODEX_RETRY: Duration = Duration::from_secs(60);
 
-/// Một model Codex: id đầy đủ `codex:<model>-<mức suy luận>` và nhãn hiển thị
+/// Một model Codex: id đầy đủ `codex:<model>-<mức suy luận>`, slug gốc, nhãn hiển thị và giới hạn context
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct CodexModel {
     pub(super) id: String,
+    pub(super) slug: String,
     pub(super) label: String,
+    pub(super) context_window: u64,
 }
 
 #[derive(Default)]
@@ -41,6 +43,38 @@ static CODEX_MODELS: OnceLock<Mutex<CodexModelsCache>> = OnceLock::new();
 
 fn codex_cache() -> &'static Mutex<CodexModelsCache> {
     CODEX_MODELS.get_or_init(|| Mutex::new(CodexModelsCache::default()))
+}
+
+fn codex_model_context_window(m: &serde_json::Value) -> u64 {
+    for key in [
+        "contextWindow",
+        "context_window",
+        "maxContextTokens",
+        "max_context_tokens",
+        "modelContextWindow",
+    ] {
+        if let Some(n) = m.get(key).and_then(serde_json::Value::as_u64) {
+            if n > 0 {
+                return n;
+            }
+        }
+    }
+    0
+}
+
+fn codex_context_limits(models: &[CodexModel]) -> Vec<(String, u64)> {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for m in models {
+        if m.context_window == 0 || m.slug.is_empty() {
+            continue;
+        }
+        let key = format!("codex:{}", m.slug);
+        if seen.insert(key.clone()) {
+            out.push((key, m.context_window));
+        }
+    }
+    out
 }
 
 /// Đổi `model/list` thành danh sách id `codex:<model>-<mức>`. Model ẩn bỏ qua; model không có mức suy luận
@@ -60,6 +94,7 @@ pub(super) fn parse_codex_models(v: &serde_json::Value) -> Vec<CodexModel> {
             continue;
         }
         let label = codex_display_name(slug, m["displayName"].as_str().unwrap_or_default());
+        let context_window = codex_model_context_window(m);
         let efforts: Vec<&str> = m["supportedReasoningEfforts"]
             .as_array()
             .into_iter()
@@ -69,13 +104,17 @@ pub(super) fn parse_codex_models(v: &serde_json::Value) -> Vec<CodexModel> {
         if efforts.is_empty() {
             out.push(CodexModel {
                 id: format!("codex:{slug}"),
+                slug: slug.to_string(),
                 label,
+                context_window,
             });
         } else {
             for effort in efforts {
                 out.push(CodexModel {
                     id: format!("codex:{slug}-{effort}"),
+                    slug: slug.to_string(),
                     label: label.clone(),
+                    context_window,
                 });
             }
         }
@@ -123,7 +162,12 @@ async fn fetch_codex_models_for(account: Option<&str>) -> Result<Vec<CodexModel>
         return Ok(Vec::new());
     }
     let v = crate::codex::client_for(account).model_list().await?;
-    Ok(parse_codex_models(&v))
+    let models = parse_codex_models(&v);
+    #[cfg(not(test))]
+    for (model_id, limit) in codex_context_limits(&models) {
+        crate::infra::store::upsert_context_limit(&model_id, limit, "codex_model_list");
+    }
+    Ok(models)
 }
 
 /// Lấy model ngay (chặn luồng gọi, có giới hạn thời gian) và ghi cache. Lỗi thì giữ danh sách cũ.
@@ -494,6 +538,35 @@ mod codex_models_tests {
     fn malformed_response_gives_no_models() {
         assert!(parse_codex_models(&json!({})).is_empty());
         assert!(parse_codex_models(&json!({"data": "không phải mảng"})).is_empty());
+    }
+
+    #[test]
+    fn extracts_context_window_variants_and_deduplicates_limits() {
+        let v = json!({"data": [
+            {"id": "m1", "model": "gpt-6.2-sol", "contextWindow": 475000,
+             "supportedReasoningEfforts": [
+                {"reasoningEffort": "low"},
+                {"reasoningEffort": "high"}
+             ]},
+            {"id": "m2", "model": "m-snake", "context_window": 256000},
+            {"id": "m3", "model": "m-max-camel", "maxContextTokens": 300000},
+            {"id": "m4", "model": "m-max-snake", "max_context_tokens": 128000},
+            {"id": "m5", "model": "m-model-win", "modelContextWindow": 512000},
+            {"id": "m6", "model": "m-zero", "contextWindow": 0},
+            {"id": "m7", "model": "m-none"}
+        ]});
+        let models = parse_codex_models(&v);
+        let limits = codex_context_limits(&models);
+        assert_eq!(
+            limits,
+            vec![
+                ("codex:gpt-6.2-sol".to_string(), 475000),
+                ("codex:m-snake".to_string(), 256000),
+                ("codex:m-max-camel".to_string(), 300000),
+                ("codex:m-max-snake".to_string(), 128000),
+                ("codex:m-model-win".to_string(), 512000),
+            ]
+        );
     }
 }
 

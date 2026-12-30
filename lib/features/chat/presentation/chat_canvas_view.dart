@@ -13,6 +13,11 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/features/agy_auth/data/agy_verification_api.dart';
 import 'package:muop_agent/features/agy_auth/presentation/agy_verification_banner.dart';
+import 'package:muop_agent/features/asr/data/platform_voice_recorder.dart';
+import 'package:muop_agent/features/asr/domain/asr_repository.dart';
+import 'package:muop_agent/features/asr/domain/voice_recorder.dart';
+import 'package:muop_agent/features/asr/presentation/voice_composer_controller.dart';
+import 'package:muop_agent/features/asr/presentation/voice_composer_widgets.dart';
 import 'package:muop_agent/features/agent_map/domain/turn_lanes.dart';
 import 'package:muop_agent/features/chat/domain/ask_questions.dart';
 import 'package:muop_agent/features/chat/domain/turn_pm_touch.dart';
@@ -173,8 +178,11 @@ class ChatCanvasView extends StatefulWidget {
     this.onFetchClaudeExtensions,
     this.onFetchMcpTools,
     this.onOpenTurnAgentMap,
+    this.onOpenContextUsage,
     this.pmPlansRepository = const DelegationRepository(),
     this.permissionModeRepository,
+    this.asrRepository,
+    this.voiceRecorder,
     this.connectEvents,
     this.onOpenCreateProject,
     this.onGitPush,
@@ -384,11 +392,18 @@ class ChatCanvasView extends StatefulWidget {
   /// sơ đồ chỉ gồm các sub-agent được gọi trong khoảng đó.
   final ValueChanged<TurnSpan>? onOpenTurnAgentMap;
 
+  /// Mở trang/cột Cửa sổ ngữ cảnh khi bấm vào chip context ở khung chat.
+  final VoidCallback? onOpenContextUsage;
+
   /// Nguồn danh sách kế hoạch PM của conversation (chip Sơ đồ phân rã). Mặc định là máy chủ đang kết nối.
   final DelegationRepository pmPlansRepository;
 
   /// Nguồn đọc/ghi quyền dùng tool (tùy chọn, dùng cho kiểm thử). Mặc định `AppDependencies.permissionMode`.
   final PermissionModeRepository? permissionModeRepository;
+
+  /// Nguồn nhận dạng giọng nói TinyASR & bộ thu âm micro (tùy chọn, dùng cho kiểm thử).
+  final AsrRepository? asrRepository;
+  final VoiceAudioRecorder? voiceRecorder;
 
   /// Luồng sự kiện kết nối lại socket (tùy chọn, dùng cho kiểm thử). Mặc định `AppDependencies.socket.connectEvents`.
   final Stream<void>? connectEvents;
@@ -437,6 +452,7 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
   int _readingAttachmentsToken = -1;
   final ScrollController _scrollController = ScrollController();
   final FocusNode _inputFocusNode = FocusNode();
+  late final VoiceComposerController _voiceController;
 
   int _loadedTurnCount = _pageSize;
 
@@ -536,10 +552,20 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
   @override
   void initState() {
     super.initState();
+    _voiceController = VoiceComposerController(
+      repository: widget.asrRepository ?? AppDependencies.asr,
+      recorder: widget.voiceRecorder ?? PlatformVoiceAudioRecorder(),
+      textController: _promptController,
+      serverAddressProvider: () => widget.serverBaseUrl,
+      onFocusInput: () {
+        if (mounted) _inputFocusNode.requestFocus();
+      },
+    );
     _scrollController.addListener(_onScroll);
     _subscribeReconnect();
     unawaited(_refreshPmPlans());
     unawaited(_refreshSandboxQuotaIfNeeded(allowSetState: false));
+    unawaited(_voiceController.refreshStatus());
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _scrollToBottom(animated: false);
       _maybeLoadOlderTurns();
@@ -551,6 +577,7 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
     _reconnectSub = stream.listen((_) {
       if (!mounted) return;
       unawaited(_refreshPmPlans());
+      unawaited(_voiceController.refreshStatus());
       if (_activeSandboxQuotaAccountId != null) {
         unawaited(_refreshSandboxQuotaIfNeeded(force: true));
       }
@@ -595,6 +622,10 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
         oldWidget.serverBaseUrl != widget.serverBaseUrl) {
       _conversationActionToken++;
       _stopRequested = false;
+      unawaited(_voiceController.cancelRecording(restoreText: false));
+      if (oldWidget.serverBaseUrl != widget.serverBaseUrl) {
+        unawaited(_voiceController.refreshStatus());
+      }
       _readingAttachmentsCount = 0;
       _readingAttachmentsToken = _conversationActionToken;
       _switchDraft(oldWidget);
@@ -719,6 +750,7 @@ class _ChatCanvasViewState extends State<ChatCanvasView> {
 
   @override
   void dispose() {
+    _voiceController.dispose();
     _reconnectSub?.cancel();
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();

@@ -169,35 +169,75 @@ void main() {
         _step(0, 'USER_INPUT', 'Build ipa giúp mình'),
         _step(1, 'PLANNER_RESPONSE', 'Đang build...'),
       ];
-      await tester.pumpWidget(_wrapMobile(_session(steps)));
+      final runningSubagent = SubagentLane(
+        id: 'erp-worker',
+        name: 'erp-worker',
+        role: 'Kiểm thử API',
+        targetRepo: 'muop-erp-server',
+        status: AgentStatus.running,
+        currentPhase: AgentWorkflowPhase.contractDiscovery,
+        currentStepIndex: 3,
+        currentActionText: 'Đang chạy unit test',
+        currentToolName: 'run_command',
+        promptBrief: '',
+        steps: const [],
+        progress: 0.4,
+        filesModified: const [],
+        parentId: 'Coordinator',
+        spawned: true,
+      );
+      await tester.pumpWidget(
+        _wrapMobile(
+          _session(steps).copyWith(subagentLanes: [runningSubagent]),
+        ),
+      );
       await tester.pumpAndSettle();
 
       final toggle = find.byKey(const Key('task-banner-minimize-toggle'));
       expect(toggle, findsOneWidget);
 
-      // Ở chế độ minimal 2 hàng: không hiện TokenPairChips dự án, chiều cao rất gọn (<= 78px)
+      // Ở chế độ minimal 2 hàng: không hiện TokenPairChips dự án, ẩn dòng sub-agent, chiều cao rất gọn (<= 78px)
       expect(find.byKey(const Key('task-banner-project-tokens')), findsNothing);
+      expect(
+        find.byKey(const Key('task-banner-running-subagents')),
+        findsNothing,
+      );
+      expect(find.byKey(const Key('task-banner-subagent-count')), findsOneWidget);
       final bannerPill = find.ancestor(
         of: toggle,
         matching: find.byType(AnimatedSize),
       );
-      expect(tester.getSize(bannerPill.first).height, lessThanOrEqualTo(78.0));
+      final collapsedHeight = tester.getSize(bannerPill.first).height;
+      expect(collapsedHeight, lessThanOrEqualTo(78.0));
       expect(find.byKey(const Key('composer-stop-button')), findsOneWidget);
 
-      // Bấm mở rộng -> hiện project tokens & file chips, chiều cao tăng lên
+      // Bấm mở rộng -> hiện project tokens & sub-agent đang chạy, KHÔNG hiện file chips, chiều cao tăng lên
       await tester.tap(toggle);
       await tester.pumpAndSettle();
       expect(
         find.byKey(const Key('task-banner-project-tokens')),
         findsOneWidget,
       );
-      expect(find.textContaining('file_'), findsWidgets);
-      expect(tester.getSize(bannerPill.first).height, greaterThan(110.0));
+      expect(
+        find.byKey(const Key('task-banner-running-subagents')),
+        findsOneWidget,
+      );
+      expect(find.text('erp-worker'), findsOneWidget);
+      expect(find.textContaining('file_'), findsNothing);
+      expect(
+        find.text('Chưa có tệp nào bị thay đổi trong phiên này.'),
+        findsNothing,
+      );
+      expect(tester.getSize(bannerPill.first).height, greaterThan(collapsedHeight));
 
-      // Bấm thu gọn -> quay về 2 hàng gọn gàng
+      // Bấm thu gọn -> ẩn project tokens & sub-agent, quay về 2 hàng gọn gàng
       await tester.tap(toggle);
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('task-banner-project-tokens')), findsNothing);
+      expect(
+        find.byKey(const Key('task-banner-running-subagents')),
+        findsNothing,
+      );
       expect(tester.getSize(bannerPill.first).height, lessThanOrEqualTo(78.0));
       expect(tester.takeException(), isNull);
     },

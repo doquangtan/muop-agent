@@ -37,6 +37,8 @@
 	<string>Mướp Agents đọc và sửa project nằm trên ổ đĩa ngoài (thư mục project của bạn).</string>
 	<key>NSNetworkVolumesUsageDescription</key>
 	<string>Mướp Agents đọc và sửa project nằm trên ổ mạng.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Mướp Agents sử dụng micro để chuyển giọng nói thành văn bản trong khung chat.</string>
 	<key>NSMainNibFile</key>
 	<string>MainMenu</string>
 	<key>NSPrincipalClass</key>

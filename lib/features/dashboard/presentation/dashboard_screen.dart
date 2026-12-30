@@ -44,6 +44,8 @@ import 'package:muop_agent/features/agent_map/presentation/agent_map_screen.dart
 import 'package:muop_agent/features/projects/domain/project_entities.dart';
 import 'package:muop_agent/features/projects/domain/projects_repository.dart';
 import 'package:muop_agent/features/quota/domain/quota_entities.dart';
+import 'package:muop_agent/features/quota/presentation/quota_overview_panel.dart';
+import 'package:muop_agent/features/quota/presentation/quota_overview_screen.dart';
 import 'package:muop_agent/features/projects/presentation/explore_panel_screen.dart';
 import 'package:muop_agent/features/projects/presentation/project_git_history_sheet.dart';
 import 'package:muop_agent/features/projects/presentation/project_tree_explorer.dart';
@@ -337,6 +339,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
 
   /// Cột "Cửa sổ ngữ cảnh" bên phải (desktop). Mobile mở màn hình riêng nên không dùng cờ này.
   bool _showContextPanel = false;
+
+  /// Cột "Quota các CLI" bên phải (desktop). Loại trừ với [_showContextPanel]; mobile mở màn hình riêng.
+  bool _showQuotaPanel = false;
+
+  /// Tăng khi socket báo quota đổi để [QuotaOverviewSlot] tự đồng bộ realtime mà không polling.
+  int _quotaOverviewRefreshSeq = 0;
   bool _railHovered = false;
 
   /// File đang mở ở vùng xem file bên trái của chế độ split
@@ -689,6 +697,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     _quotasSub = _sessionsRepo.quotasChangedStream.listen((_) {
       if (!mounted) return;
       unawaited(_refreshQuota());
+      if (_showQuotaPanel) {
+        setState(() => _quotaOverviewRefreshSeq++);
+      } else {
+        _quotaOverviewRefreshSeq++;
+      }
     });
 
     _retryDecisionSub = _interactionsRepo.retryDecisionStream.listen((list) {
@@ -2827,7 +2840,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     return '${s.id}|${s.updatedAt.microsecondsSinceEpoch}';
   }
 
-  /// Desktop: bật/tắt cột bên phải. Mobile: đẩy màn hình riêng.
+  /// Desktop: bật/tắt cột bên phải (tự đóng cột Quota nếu đang mở). Mobile: đẩy màn hình riêng.
   void _toggleContextUsage() {
     if (MediaQuery.sizeOf(context).width < 760) {
       Navigator.of(context).push(
@@ -2840,7 +2853,26 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
       );
       return;
     }
-    setState(() => _showContextPanel = !_showContextPanel);
+    setState(() {
+      _showContextPanel = !_showContextPanel;
+      if (_showContextPanel) _showQuotaPanel = false;
+    });
+  }
+
+  /// Desktop: bật/tắt cột Quota bên phải (tự đóng cột Cửa sổ ngữ cảnh nếu đang mở). Mobile: đẩy màn hình riêng.
+  void _toggleQuotaOverview() {
+    if (MediaQuery.sizeOf(context).width < 760) {
+      Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => QuotaOverviewScreen(serverAddress: _serverAddress),
+        ),
+      );
+      return;
+    }
+    setState(() {
+      _showQuotaPanel = !_showQuotaPanel;
+      if (_showQuotaPanel) _showContextPanel = false;
+    });
   }
 
   void _openAgentMapScreen() {
@@ -3779,8 +3811,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     setState(_completeAndClearPanels);
   }
 
-  /// Đặt cột "Cửa sổ ngữ cảnh" bên phải vùng nội dung. Luôn bọc bằng Row + Expanded (kể cả khi đóng)
-  /// để cây chat giữ nguyên vị trí, không mất state khi bật/tắt cột.
+  /// Quản lý các cột bên phải vùng nội dung ("Cửa sổ ngữ cảnh" và "Quota các CLI", loại trừ nhau nên
+  /// tối đa 1 cột mở). Luôn bọc bằng Row + Expanded cố định vị trí đầu để không mất state/cuộn của chat.
   Widget _withContextPanel(Widget content) {
     return Row(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -3792,6 +3824,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
           conversationId: _contextTargetId,
           refreshKey: _contextRefreshKey,
           onClose: () => setState(() => _showContextPanel = false),
+        ),
+        QuotaOverviewSlot(
+          open: _showQuotaPanel,
+          serverAddress: _serverAddress,
+          refreshKey: _quotaOverviewRefreshSeq,
+          onClose: () => setState(() => _showQuotaPanel = false),
         ),
       ],
     );
@@ -4118,8 +4156,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
           case 'agent_map':
             _openAgentMapScreen();
             break;
-          case 'context':
-            _toggleContextUsage();
+          case 'quota':
+            _toggleQuotaOverview();
             break;
           case 'sftp':
             _openServerFileBrowser(initialTab: 0);
@@ -4158,12 +4196,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
           ),
         ),
         const PopupMenuItem(
-          value: 'context',
+          value: 'quota',
           child: ListTile(
             dense: true,
             contentPadding: EdgeInsets.zero,
-            leading: Icon(Icons.data_usage_rounded, size: 19),
-            title: Text('Cửa sổ ngữ cảnh'),
+            leading: Icon(Icons.speed_rounded, size: 19),
+            title: Text('Quota các CLI'),
           ),
         ),
         const PopupMenuItem(
@@ -4235,15 +4273,15 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
             icon: const Icon(Icons.add_rounded, size: 20),
           ),
           IconButton(
-            key: const Key('header-context-usage'),
-            tooltip: 'Cửa sổ ngữ cảnh (token theo thành phần)',
+            key: const Key('header-cli-quota'),
+            tooltip: 'Quota các CLI (5h & tuần)',
             visualDensity: VisualDensity.compact,
-            isSelected: _showContextPanel,
-            onPressed: _toggleContextUsage,
+            isSelected: _showQuotaPanel,
+            onPressed: _toggleQuotaOverview,
             icon: Icon(
-              Icons.data_usage_rounded,
+              Icons.speed_rounded,
               size: 18,
-              color: _showContextPanel ? context.scheme.primary : null,
+              color: _showQuotaPanel ? context.scheme.primary : null,
             ),
           ),
           IconButton(
@@ -4632,6 +4670,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
       onFetchClaudeExtensions: _handleFetchClaudeExtensions,
       onFetchMcpTools: _handleFetchMcpTools,
       onOpenTurnAgentMap: _openTurnAgentMap,
+      onOpenContextUsage: _toggleContextUsage,
       onOpenCreateProject: () => _showCreateProjectDialog(context),
       onGitPush: _handleGitPush,
       onOpenGitHistory: _openActiveGitHistory,

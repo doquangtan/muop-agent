@@ -448,6 +448,9 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
   }
 
   void _handleSend() {
+    if (_voiceController.isBusy) {
+      unawaited(_voiceController.cancelRecording(restoreText: false));
+    }
     final text = _promptController.text.trim();
     final images = _pendingImages;
     final blocked = _composerBlockReason();
@@ -1194,6 +1197,14 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
     );
   }
 
+  Widget _buildMicButton({double size = 32}) {
+    return ComposerMicButton(
+      controller: _voiceController,
+      enabled: _composerBlockReason() == null && !widget.isSending,
+      size: size,
+    );
+  }
+
   List<Widget> _buildLeadingControls(
     BuildContext context,
     ColorScheme colorScheme, {
@@ -1340,6 +1351,10 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
             alignment: Alignment.topCenter,
             child: lockBannerSwitcher,
           ),
+        VoiceComposerBanner(
+          controller: _voiceController,
+          isMobile: isMobile,
+        ),
         if (reduceMotion)
           AnimatedSwitcher(
             duration: Duration.zero,
@@ -1506,6 +1521,8 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                                 const SizedBox(width: 2),
                                 _buildAttachButton(colorScheme, size: 30),
                                 const SizedBox(width: 2),
+                                _buildMicButton(size: 30),
+                                const SizedBox(width: 2),
                                 _buildSendButton(colorScheme, isTurnRunning),
                               ],
                             ),
@@ -1571,6 +1588,7 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
                           children: [
                             _buildScheduleButton(colorScheme, size: 32),
                             _buildAttachButton(colorScheme, size: 32),
+                            _buildMicButton(size: 32),
                             const SizedBox(width: 3),
                             _buildSendButton(colorScheme, isTurnRunning),
                           ],

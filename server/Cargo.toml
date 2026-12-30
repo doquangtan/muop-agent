@@ -25,7 +25,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 zbus = "5"
 futures-util = "0.3"
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "blocking", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "blocking", "rustls-tls", "stream"] }
+flate2 = "1"
+tinyasr = { git = "https://github.com/dkaraush/tinyasr.git", rev = "c2e03f26442ab2e4b9e14c3919a85eede2f86d84" }
 notify = "9"
 yamux = "0.13"
 ed25519-dalek = { version = "2", features = ["rand_core"] }

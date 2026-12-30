@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import '../../delegation/domain/delegation_models.dart';
 import '../../sessions/domain/session_entities.dart';
 import 'turn_actions.dart';
@@ -63,25 +65,56 @@ class PmToolTouch {
 }
 
 /// Tên tool và tham số của một tool call MCP muop-agent. Trả null nếu không phải tool của server này.
-({String tool, Map<String, dynamic> args})? _muopMcpCall(ToolCallInfo call) {
+({String tool, Object? args})? _muopMcpCall(ToolCallInfo call) {
   if (call.name == 'call_mcp_tool') {
     // agy: args = {ServerName, ToolName, Arguments}
     if (call.args['ServerName'] != _pmMcpServer) return null;
     final tool = call.args['ToolName'];
     if (tool is! String || tool.isEmpty) return null;
-    final inner = call.args['Arguments'];
-    return (
-      tool: tool,
-      args: inner is Map
-          ? inner.cast<String, dynamic>()
-          : const <String, dynamic>{},
-    );
+    return (tool: tool, args: call.args['Arguments']);
   }
   const prefix = 'mcp__${_pmMcpServer}__';
   if (call.name.startsWith(prefix)) {
     return (tool: call.name.substring(prefix.length), args: call.args);
   }
   return null;
+}
+
+final _agyTruncation = RegExp(r'\n<truncated \d+ bytes>$');
+
+/// agy có thể cắt giữa một task. Chỉ giữ các trường hoàn chỉnh trước dấu
+/// phẩy cuối cùng ở cấp ngoài, tránh lấy nhầm mã từ prompt hay task con.
+String _completeFields(String raw) {
+  var depth = 0;
+  var quoted = false;
+  var end = -1;
+  for (var i = 0; i < raw.length; i++) {
+    final c = raw[i];
+    if (quoted && c == '\\') {
+      i++;
+    } else if (c == '"') {
+      quoted = !quoted;
+    } else if (!quoted) {
+      if (c == '{' || c == '[') depth++;
+      if (c == '}' || c == ']') depth--;
+      if (depth == 1 && c == ',') end = i;
+    }
+  }
+  return end < 0 ? '{}' : '${raw.substring(0, end)}}';
+}
+
+/// Scanner agy trả Arguments dạng chuỗi JSON, kể cả khi CLI gửi object.
+Map<String, dynamic>? _pmArguments(Object? raw) {
+  if (raw is String) {
+    try {
+      raw = jsonDecode(
+        _agyTruncation.hasMatch(raw) ? _completeFields(raw) : raw,
+      );
+    } on FormatException {
+      return null;
+    }
+  }
+  return raw is Map ? raw.cast<String, dynamic>() : null;
 }
 
 /// Gom `planId`/`taskId` từ các tool PM làm thay đổi trạng thái trong danh sách actions của một lượt.
@@ -103,12 +136,14 @@ PmToolTouch pmTouchOfActions(
     if (!pmMutatingTools.contains(parsed.tool) && !(includeReads && isRead)) {
       continue;
     }
-    final planId = parsed.args['planId'];
+    final args = _pmArguments(parsed.args);
+    if (args == null) continue;
+    final planId = args['planId'];
     if (planId is String && planId.isNotEmpty) planIds.add(planId);
-    final taskId = parsed.args['taskId'];
+    final taskId = args['taskId'];
     if (taskId is String && taskId.isNotEmpty) taskIds.add(taskId);
     if (isRead) {
-      final parent = parsed.args['parentConversationId'];
+      final parent = args['parentConversationId'];
       if (parent is String && parent.isNotEmpty) parentIds.add(parent);
     }
   }

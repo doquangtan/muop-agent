@@ -78,7 +78,7 @@ pub(super) fn measure_steps(steps: &[AgentStep]) -> StepTotals {
 /// nếu bảng giới hạn không có id nguyên. 0 nếu không rõ.
 pub(super) fn limit_of_ids(ctx: &str, selected: &str, limits: &HashMap<String, u64>) -> u64 {
     for id in [ctx, selected] {
-        let id = id.trim();
+        let id = id.split('@').next().unwrap_or(id).trim();
         if id.is_empty() {
             continue;
         }
@@ -434,6 +434,26 @@ mod tests {
         assert_eq!(mk("codex:gpt-6", ""), 400_000);
         assert_eq!(mk("", "codex:gpt-6-high"), 400_000);
         assert_eq!(mk("agy:unknown", ""), 0);
+    }
+
+    #[test]
+    fn limit_strips_sandbox_account_suffix_before_lookup() {
+        let mut limits = HashMap::new();
+        limits.insert("codex:gpt-6.2-sol".to_string(), 475_000u64);
+        limits.insert("agy:gemini-4".to_string(), 1_000_000u64);
+        assert_eq!(
+            limit_of_ids("codex:gpt-6.2-sol@sb-abc123", "", &limits),
+            475_000
+        );
+        assert_eq!(
+            limit_of_ids("", "codex:gpt-6.2-sol-high@sb-abc123", &limits),
+            475_000
+        );
+        assert_eq!(
+            limit_of_ids(" agy:gemini-4-medium@sb-xyz ", "", &limits),
+            1_000_000
+        );
+        assert_eq!(limit_of_ids("codex:unknown@sb-abc123", "", &limits), 0);
     }
 
     #[test]

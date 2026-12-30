@@ -1,5 +1,6 @@
 pub mod agy_auth;
 pub mod agy_sandbox;
+pub mod asr;
 pub mod chat;
 pub mod claude;
 pub mod claude_auth;
@@ -140,6 +141,7 @@ pub fn router() -> Router<AppState> {
         )
         .route("/api/streams", get(meta::handle_streams))
         .route("/api/quota", get(quota::handle_quota_all))
+        .route("/api/quota/overview", get(quota::handle_quota_overview))
         .route("/api/quota/agy", get(quota::handle_quota_agy))
         .route("/api/quota/claude", get(quota::handle_quota_claude))
         .route("/api/quota/codex", get(quota::handle_quota_codex))
@@ -197,6 +199,10 @@ pub fn router() -> Router<AppState> {
         .route("/openapi.json", get(openapi::handle_openapi_json))
         .route("/api/swagger.json", get(openapi::handle_openapi_json))
         .route("/api/chat/send", post(chat::handle_chat_send))
+        .route("/api/asr/status", get(asr::handle_asr_status))
+        .route("/api/asr/download", post(asr::handle_asr_download))
+        .route("/api/asr/language", post(asr::handle_asr_language))
+        .route("/api/asr/transcribe", post(asr::handle_asr_transcribe))
         .route("/api/chat/message-status", get(chat::handle_message_status))
         .route("/api/chat/handoff", post(chat::handle_chat_handoff))
         .route("/api/chat/stop", post(chat::handle_chat_stop))

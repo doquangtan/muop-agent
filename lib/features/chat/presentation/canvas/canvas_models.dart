@@ -86,7 +86,15 @@ class _ChatTurnGroup {
   }
 
   /// Mọi tương tác của model trong lượt (không lọc theo loại), hiện trong dialog actions
-  List<TurnAction> get actions => buildTurnActions(agentSteps);
+  late final List<TurnAction> actions = buildTurnActions(agentSteps);
+
+  // Nhóm được thay mới khi bước thay đổi. Tránh giải mã lại JSON của mọi
+  // lượt mỗi lần dựng chip hoặc tìm vị trí thẻ trong lúc stream.
+  late final PmToolTouch pmChanges = pmTouchOfActions(actions);
+  late final PmToolTouch pmReferences = pmTouchOfActions(
+    actions,
+    includeReads: true,
+  );
 
   /// Danh sách bước mới nhất từ tool `update_steps` trong lượt AI này.
   List<ChecklistStepItem> get latestChecklistSteps {

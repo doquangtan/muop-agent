@@ -47,18 +47,17 @@ extension _CanvasExtPmPlans on _ChatCanvasViewState {
   List<PmPlan> _pmPlanChipsOfTurn(_ChatTurnGroup turn) {
     if (_pmPlans.isEmpty) return const <PmPlan>[];
     final createdIds = {for (final plan in _pmPlansOfTurn(turn)) plan.planId};
-    final touch = pmTouchOfActions(turn.actions);
     return [
       for (final plan in _pmPlans)
         if (plan.status != 'rejected' &&
-            (createdIds.contains(plan.planId) || touch.matches(plan)))
+            (createdIds.contains(plan.planId) || turn.pmChanges.matches(plan)))
           plan,
     ];
   }
 
   /// Banner của kế hoạch (agy, Claude, PM) nằm TRONG bong bóng lượt AI, không ở thanh ghim trên cùng:
   /// - agy: plan đang chờ phản hồi (`requestFeedback`) và Claude: plan/câu hỏi đang chờ, chỉ ở lượt cuối
-  /// - PM: kế hoạch còn đang chạy (chờ duyệt, đã duyệt, đang thực thi) thuộc lượt đã lập kế hoạch
+  /// - PM: thẻ đang hoạt động thuộc lượt AI gần nhất liên quan tới kế hoạch.
   List<Widget> _planBannersOfTurn(
     BuildContext context,
     _ChatTurnGroup turn, {
@@ -132,26 +131,22 @@ extension _CanvasExtPmPlans on _ChatCanvasViewState {
     final result = <PmPlan>[];
     for (final plan in _pmPlans) {
       if (!plan.isActive || plan.status == 'rejected') continue;
-      if (_pmPlanBannerTurnIndex(plan) == turn.turnIndex) result.add(plan);
+      if (identical(_pmPlanBannerTurn(plan), turn)) result.add(plan);
     }
     return result;
   }
 
-  /// `turnIndex` của lượt mang thẻ kế hoạch (xem [_pmPlansOfBannerTurn]); `null` nếu không có lượt nào.
-  int? _pmPlanBannerTurnIndex(PmPlan plan) {
-    final turns = _cachedAllTurns;
-    for (var i = turns.length - 1; i >= 0; i--) {
-      final turn = turns[i];
+  /// So sánh trực tiếp nhóm vì agy có thể dùng lại cùng stepIndex ở hai lượt.
+  _ChatTurnGroup? _pmPlanBannerTurn(PmPlan plan) {
+    for (final turn in _cachedAllTurns.reversed) {
+      if (turn.agentSteps.isEmpty) continue;
+      if (turn.pmReferences.matches(plan)) return turn;
       final span = turnSpan(
         agentSteps: turn.agentSteps,
         userStep: turn.userStep,
         nextStart: turn.nextTurnStart,
       );
-      if (_pmPlanInTurn(plan, span)) return turn.turnIndex;
-      if (turn.agentSteps.isEmpty) continue;
-      if (pmTouchOfActions(turn.actions, includeReads: true).matches(plan)) {
-        return turn.turnIndex;
-      }
+      if (_pmPlanInTurn(plan, span)) return turn;
     }
     return null;
   }

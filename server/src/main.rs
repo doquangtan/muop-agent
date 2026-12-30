@@ -3,6 +3,7 @@ mod agy_auth;
 mod agy_hub;
 mod agy_sandbox;
 mod api;
+mod asr;
 mod bot_http;
 mod bot_quota;
 mod chat;

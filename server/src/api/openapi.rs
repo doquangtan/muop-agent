@@ -156,6 +156,25 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
     );
     add_path(
         &mut paths,
+        "/api/quota/overview",
+        "get",
+        op(
+            "Meta & Health",
+            "getQuotaOverview",
+            "Tổng quan quota của mọi CLI và tài khoản (Main + Sandbox)",
+            "Trả danh sách quota (5h và tuần nếu có) của tất cả các CLI (Antigravity, Claude Code, Codex) và mọi tài khoản Main/Sandbox đang quản lý. Đọc nhanh từ DB/RAM, không chạy subprocess CLI.",
+            vec![q_param(
+                "refresh",
+                "boolean",
+                false,
+                "true: xóa bộ nhớ đệm đọc quota trước khi đọc lại",
+            )],
+            None,
+            json_ok_schema(schema_ref("QuotaOverviewResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
         "/api/quota/agy",
         "get",
         op(
@@ -3277,6 +3296,36 @@ fn build_schemas() -> Value {
                     "description": "Báo cáo Codex gần nhất đã biết. Có sau GET /api/quota* hoặc notification rate limit; watcher chat chưa gộp Codex nên có thể vắng.",
                     "allOf": [schema_ref("QuotaReport")]
                 }
+            }
+        }),
+    );
+    put(
+        "CliQuotaOverviewItem",
+        json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "provider": { "type": "string", "enum": ["agy", "claude", "codex"] },
+                "cliName": { "type": "string" },
+                "environment": { "type": "string", "enum": ["Main", "Sandbox"] },
+                "accountId": { "type": "string" },
+                "accountLabel": { "type": "string" },
+                "account": { "type": "string" },
+                "plan": { "type": "string" },
+                "loggedIn": { "type": "boolean" },
+                "enabled": { "type": "boolean" },
+                "groups": { "type": "array", "items": schema_ref("QuotaGroup") },
+                "error": { "type": "string" },
+                "verificationUrl": { "type": "string" }
+            }
+        }),
+    );
+    put(
+        "QuotaOverviewResponse",
+        json!({
+            "type": "object",
+            "properties": {
+                "items": { "type": "array", "items": schema_ref("CliQuotaOverviewItem") }
             }
         }),
     );

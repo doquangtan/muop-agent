@@ -1,5 +1,28 @@
 part of '../chat_canvas_view.dart';
 
+/// Tra cứu giới hạn context (token tối đa) cho [selectedModel] hoặc [contextModel].
+/// Tự bỏ hậu tố tài khoản sandbox sau `@` và hậu tố mức suy luận cuối cùng sau `-`.
+int resolveModelContextLimit(
+  Map<String, int> limits,
+  String selectedModel, [
+  String? contextModel,
+]) {
+  if (limits.isEmpty) return 0;
+  for (final raw in [selectedModel, contextModel ?? '']) {
+    final clean = raw.split('@').first.trim();
+    if (clean.isEmpty) continue;
+    final direct = limits[clean];
+    if (direct != null && direct > 0) return direct;
+    final dash = clean.lastIndexOf('-');
+    if (dash > 0) {
+      final base = clean.substring(0, dash);
+      final baseLimit = limits[base];
+      if (baseLimit != null && baseLimit > 0) return baseLimit;
+    }
+  }
+  return 0;
+}
+
 /// Vòng quota: nền là cả vòng, phần màu là tỉ lệ còn lại (bắt đầu từ đỉnh).
 /// Vẽ tĩnh, không có animation lặp nên không cần ticker.
 class _QuotaRingPainter extends CustomPainter {
@@ -672,10 +695,11 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
   }) {
     final session = widget.session;
     final tokens = session?.contextTokens ?? 0;
-    final limit =
-        widget.modelContextLimits[widget.selectedModel] ??
-        widget.modelContextLimits[session?.contextModel ?? ''] ??
-        0;
+    final limit = resolveModelContextLimit(
+      widget.modelContextLimits,
+      widget.selectedModel,
+      session?.contextModel,
+    );
     if (tokens <= 0 || limit <= 0) return const SizedBox.shrink();
 
     final ratio = (tokens / limit).clamp(0.0, 1.0).toDouble();
@@ -685,9 +709,14 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
         : pct >= 70
         ? context.status.warning
         : colorScheme.onSurfaceVariant;
+    final borderColor = MediaQuery.highContrastOf(context)
+        ? colorScheme.outline
+        : colorScheme.outlineVariant.withAlpha(160);
+    final onTap = widget.onOpenContextUsage;
 
-    final tooltip =
-        'Context đang dùng: $tokens / $limit token (${pct.toStringAsFixed(0)}%)';
+    final tooltip = onTap != null
+        ? 'Context đang dùng: $tokens / $limit token (${pct.toStringAsFixed(0)}%) — Bấm để xem Cửa sổ ngữ cảnh'
+        : 'Context đang dùng: $tokens / $limit token (${pct.toStringAsFixed(0)}%)';
 
     // Mobile: chỉ hiện phần trăm để nhường chỗ cho thanh quota
     if (compact) {
@@ -695,28 +724,34 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
         padding: const EdgeInsets.only(right: 6),
         child: Tooltip(
           message: tooltip,
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
-            decoration: BoxDecoration(
+          child: Material(
+            type: MaterialType.transparency,
+            child: InkWell(
+              key: const Key('composer-context-chip'),
               borderRadius: BorderRadius.circular(8),
-              border: Border.all(
-                color: colorScheme.outlineVariant.withAlpha(160),
-              ),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(Icons.data_usage, size: 12, color: color),
-                const SizedBox(width: 3),
-                Text(
-                  '${pct.round()}%',
-                  style: textTheme.labelSmall?.copyWith(
-                    color: color,
-                    fontWeight: FontWeight.w700,
-                    fontSize: 10.5,
-                  ),
+              onTap: onTap,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: borderColor),
                 ),
-              ],
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.data_usage, size: 12, color: color),
+                    const SizedBox(width: 3),
+                    Text(
+                      '${pct.round()}%',
+                      style: textTheme.labelSmall?.copyWith(
+                        color: color,
+                        fontWeight: FontWeight.w700,
+                        fontSize: 10.5,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             ),
           ),
         ),
@@ -727,40 +762,46 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
       padding: const EdgeInsets.only(right: 6),
       child: Tooltip(
         message: tooltip,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-          decoration: BoxDecoration(
+        child: Material(
+          type: MaterialType.transparency,
+          child: InkWell(
+            key: const Key('composer-context-chip'),
             borderRadius: BorderRadius.circular(8),
-            border: Border.all(
-              color: colorScheme.outlineVariant.withAlpha(160),
-            ),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(Icons.data_usage, size: 14, color: color),
-              const SizedBox(width: 4),
-              Text(
-                '${_ChatCanvasViewState._formatTokensShort(tokens)} / ${_ChatCanvasViewState._formatTokensShort(limit)}',
-                style: textTheme.labelSmall?.copyWith(
-                  color: color,
-                  fontWeight: FontWeight.w600,
-                ),
+            onTap: onTap,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: borderColor),
               ),
-              const SizedBox(width: 6),
-              SizedBox(
-                width: 28,
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(3),
-                  child: LinearProgressIndicator(
-                    value: ratio,
-                    minHeight: 4,
-                    color: color,
-                    backgroundColor: colorScheme.surfaceContainerHighest,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.data_usage, size: 14, color: color),
+                  const SizedBox(width: 4),
+                  Text(
+                    '${_ChatCanvasViewState._formatTokensShort(tokens)} / ${_ChatCanvasViewState._formatTokensShort(limit)}',
+                    style: textTheme.labelSmall?.copyWith(
+                      color: color,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
-                ),
+                  const SizedBox(width: 6),
+                  SizedBox(
+                    width: 28,
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(3),
+                      child: LinearProgressIndicator(
+                        value: ratio,
+                        minHeight: 4,
+                        color: color,
+                        backgroundColor: colorScheme.surfaceContainerHighest,
+                      ),
+                    ),
+                  ),
+                ],
               ),
-            ],
+            ),
           ),
         ),
       ),

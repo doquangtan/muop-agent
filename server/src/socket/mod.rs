@@ -411,6 +411,7 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
             crate::explore::release_socket(&sid);
             crate::docker::watch::release_socket(&sid);
             crate::processes::watch::release_socket(&sid);
+            disconnect_state.asr.sessions.cancel_for_socket(&sid);
             let screen = disconnect_state.screen.clone();
             tokio::spawn(async move {
                 screen.release_controller(&sid).await;
@@ -483,6 +484,148 @@ pub fn setup_socket_handlers(io: &SocketIo, state: AppState) {
 
         // Trạng thái cập nhật OTA hiện tại cho client vừa kết nối (không polling)
         crate::update::emit_status_to_socket(socket.clone());
+
+        // Trạng thái TinyASR hiện tại cho client vừa kết nối
+        let _ = socket.emit("asr:status", &connect_state.asr.status());
+
+        // ── TinyASR: nhận dạng giọng nói trực tiếp qua Socket.IO ──
+        let asr_start_state = connect_state.clone();
+        socket.on(
+            "asr:start",
+            move |s: SocketRef, Data::<Value>(data), ack: AckSender| {
+                let st = asr_start_state.clone();
+                let read_only = socket_is_read_only(&s);
+                async move {
+                    if read_only {
+                        let _ = ack.send(&json!({
+                            "ok": false,
+                            "errorCode": "forbidden",
+                            "error": "Vai trò viewer không được phép dùng micro."
+                        }));
+                        return;
+                    }
+                    let lang = data
+                        .get("language")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let asr = st.asr.clone();
+                    let socket_for_session = s.clone();
+                    let loaded = tokio::task::spawn_blocking(move || {
+                        asr.load_models(lang.as_deref())
+                    })
+                    .await;
+                    match loaded {
+                        Ok(Ok((resolved_lang, models))) => {
+                            match st.asr.sessions.start_session(
+                                socket_for_session,
+                                models,
+                                resolved_lang.clone(),
+                            ) {
+                                Ok(session_id) => {
+                                    let _ = ack.send(&json!({
+                                        "ok": true,
+                                        "sessionId": session_id,
+                                        "language": resolved_lang,
+                                        "sampleRate": tinyasr::SAMPLE_RATE,
+                                    }));
+                                }
+                                Err(error) => {
+                                    let _ = ack.send(&json!({
+                                        "ok": false,
+                                        "errorCode": "session_start_failed",
+                                        "error": error,
+                                    }));
+                                }
+                            }
+                        }
+                        Ok(Err((error_code, error))) => {
+                            let _ = ack.send(&json!({
+                                "ok": false,
+                                "errorCode": error_code,
+                                "error": error,
+                                "status": st.asr.status(),
+                            }));
+                        }
+                        Err(e) => {
+                            let _ = ack.send(&json!({
+                                "ok": false,
+                                "errorCode": "internal_error",
+                                "error": format!("Lỗi nạp mô hình TinyASR: {e}"),
+                            }));
+                        }
+                    }
+                }
+            },
+        );
+
+        let asr_audio_state = connect_state.clone();
+        socket.on(
+            "asr:audio",
+            move |s: SocketRef, Data::<Value>(data)| {
+                if socket_is_read_only(&s) {
+                    return;
+                }
+                let Some(session_id) = data.get("sessionId").and_then(Value::as_str) else {
+                    return;
+                };
+                let Some(b64) = data.get("pcm16Base64").and_then(Value::as_str) else {
+                    return;
+                };
+                use base64::Engine;
+                let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+                    return;
+                };
+                let samples = crate::asr::audio::pcm16le_to_f32(&bytes);
+                let sid = s.id.to_string();
+                let _ = asr_audio_state.asr.sessions.push_audio(&sid, session_id, samples);
+            },
+        );
+
+        let asr_stop_state = connect_state.clone();
+        socket.on(
+            "asr:stop",
+            move |s: SocketRef, Data::<Value>(data), ack: AckSender| {
+                let st = asr_stop_state.clone();
+                let socket_id = s.id.to_string();
+                async move {
+                    let Some(session_id) = data.get("sessionId").and_then(Value::as_str) else {
+                        let _ = ack.send(&json!({
+                            "ok": false,
+                            "error": "Thiếu sessionId."
+                        }));
+                        return;
+                    };
+                    match st.asr.sessions.stop_session(&socket_id, session_id).await {
+                        Ok(text) => {
+                            let _ = ack.send(&json!({
+                                "ok": true,
+                                "sessionId": session_id,
+                                "text": text,
+                            }));
+                        }
+                        Err(error) => {
+                            let _ = ack.send(&json!({
+                                "ok": false,
+                                "sessionId": session_id,
+                                "error": error,
+                            }));
+                        }
+                    }
+                }
+            },
+        );
+
+        let asr_cancel_state = connect_state.clone();
+        socket.on(
+            "asr:cancel",
+            move |s: SocketRef, Data::<Value>(data)| {
+                let Some(session_id) = data.get("sessionId").and_then(Value::as_str) else {
+                    return;
+                };
+                let socket_id = s.id.to_string();
+                asr_cancel_state.asr.sessions.cancel_session(&socket_id, session_id);
+            },
+        );
 
         // Quota hiện tại cho client vừa kết nối: server chỉ phát `quotas:update` khi số liệu thay đổi,
         // nên nếu không gửi ngay, client mới (hoặc app mở lại) sẽ không thấy quota cho tới lần đổi kế tiếp.

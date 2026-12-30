@@ -5,6 +5,7 @@
 #include <gdk/gdkx.h>
 #endif
 
+#include "audio_capture.h"
 #include "flutter/generated_plugin_registrant.h"
 
 struct _MyApplication {
@@ -65,6 +66,7 @@ static void my_application_activate(GApplication* application) {
   gtk_widget_realize(GTK_WIDGET(view));
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
+  register_audio_capture_channels(view);
 
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
@@ -93,6 +95,7 @@ static void my_application_startup(GApplication* application) {
 }
 
 static void my_application_shutdown(GApplication* application) {
+  dispose_audio_capture_channels();
   G_APPLICATION_CLASS(my_application_parent_class)->shutdown(application);
 }
 

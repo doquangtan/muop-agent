@@ -4,7 +4,7 @@ import 'package:muop_agent/features/chat/domain/turn_pm_touch.dart';
 import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 
-ToolCallInfo _agyCall(String tool, Map<String, dynamic> args) => ToolCallInfo(
+ToolCallInfo _agyCall(String tool, Object args) => ToolCallInfo(
   name: 'call_mcp_tool',
   args: {
     'ServerName': 'muop-agent',
@@ -63,6 +63,39 @@ PmPlan _plan(String id, List<String> taskIds) => PmPlan(
 );
 
 void main() {
+  test('agy gửi Arguments dạng chuỗi JSON cho cả tool sửa và tool đọc', () {
+    final actions = buildTurnActions([
+      _step(1, [
+        _agyCall('pm_edit_plan', '{"planId":"plan-a","tasks":[{"id":"T3"}]}'),
+        _agyCall('delegate_reply', '{"taskId":"task-T2"}'),
+        _agyCall('pm_next_event', '{"parentConversationId":"root"}'),
+      ]),
+    ]);
+    final changes = pmTouchOfActions(actions);
+    expect(changes.planIds, {'plan-a'});
+    expect(changes.taskIds, {'task-T2'});
+    expect(changes.parentIds, isEmpty);
+    expect(pmTouchOfActions(actions, includeReads: true).parentIds, {'root'});
+  });
+
+  test('agy cắt Arguments chỉ giữ mã đầy đủ ở cấp ngoài cùng', () {
+    final actions = buildTurnActions([
+      _step(1, [
+        _agyCall(
+          'pm_edit_plan',
+          '{"assumptions":["a,b"],"planId":"plan-a","tasks":'
+              '[{"taskId":"nested","prompt":"x,y\n<truncated 14936 bytes>',
+        ),
+        _agyCall('pm_edit_plan', '{"planId":"partial\n<truncated 42 bytes>'),
+        _agyCall('pm_edit_plan', '{"planId":"broken",oops'),
+        _agyCall('pm_edit_plan', '["plan-b"]'),
+      ]),
+    ]);
+    final changes = pmTouchOfActions(actions);
+    expect(changes.planIds, {'plan-a'});
+    expect(changes.taskIds, isEmpty);
+  });
+
   test('agy: tool PM thay đổi trạng thái lấy planId từ Arguments', () {
     final touch = pmTouchOfActions(
       buildTurnActions([

@@ -27,6 +27,7 @@ dependencies:
   markdown: ^7.4.0
   re_editor: ^0.10.0
   re_highlight: ^0.0.3
+  record: ^7.2.0
 
 dev_dependencies:
   flutter_test:

@@ -40,7 +40,7 @@ pub const TAIL_STEPS: usize = 150;
 
 const KIND: &str = "codex";
 /// Phiên bản cách dựng chỉ mục. Khác hằng số này thì chỉ mục cũ được dựng lại từ đầu.
-const INDEX_VERSION: u32 = 5;
+const INDEX_VERSION: u32 = 6;
 /// Số kết quả tool giữ trong trạng thái (đủ cho các lượt gần nhất)
 const MAX_TOOL_RESULTS: usize = 150;
 const TITLE_CHARS: usize = 80;
@@ -360,6 +360,10 @@ pub struct CodexState {
     effort: String,
     context_tokens: u64,
     context_model: String,
+    #[serde(default)]
+    context_window: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    context_window_model: String,
     total_in: u64,
     total_out: u64,
     total_cache: u64,
@@ -397,6 +401,53 @@ type Row = crate::infra::store::ResponseLine;
 
 /// Tuần tự hóa đồng bộ: nhiều lần quét song song không ghi chỉ mục trùng nhau
 static SYNC_LOCK: Mutex<()> = Mutex::new(());
+/// Bộ nhớ đệm các giới hạn context Codex đã ghi DB trong tiến trình để tránh spam SQLite.
+#[cfg(not(test))]
+static CODEX_LIMITS_SAVED: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+fn should_save_context_limit(cache: &mut HashMap<String, u64>, model_id: &str, limit: u64) -> bool {
+    if model_id.is_empty() || limit == 0 {
+        return false;
+    }
+    if cache.get(model_id) == Some(&limit) {
+        return false;
+    }
+    cache.insert(model_id.to_string(), limit);
+    true
+}
+
+fn codex_limit_entry(st: &CodexState) -> Option<(String, u64)> {
+    if st.context_window == 0 {
+        return None;
+    }
+    let model_id = if !st.context_window_model.is_empty() {
+        st.context_window_model.clone()
+    } else if !st.context_model.is_empty() {
+        st.context_model.clone()
+    } else if !st.model.is_empty() {
+        format!("codex:{}", st.model)
+    } else {
+        return None;
+    };
+    Some((model_id, st.context_window))
+}
+
+#[cfg(not(test))]
+fn save_codex_context_limit(st: &CodexState) {
+    let Some((model_id, limit)) = codex_limit_entry(st) else {
+        return;
+    };
+    let cache = CODEX_LIMITS_SAVED.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut guard) = cache.lock() else {
+        return;
+    };
+    if should_save_context_limit(&mut guard, &model_id, limit) {
+        crate::infra::store::upsert_context_limit(&model_id, limit, "codex_rollout");
+    }
+}
+
+#[cfg(test)]
+fn save_codex_context_limit(_st: &CodexState) {}
 
 fn load_state(id: &str) -> Option<CodexState> {
     let json = crate::infra::store::transcript_state_get(KIND, id)?;
@@ -499,6 +550,15 @@ fn apply_record(st: &mut CodexState, v: &Value) {
         "turn_context" => {
             if let Some(model) = str_field(p, "model") {
                 st.model = model.to_string();
+                if st.context_tokens > 0 && st.context_model.is_empty() && !st.model.is_empty() {
+                    st.context_model = format!("codex:{}", st.model);
+                }
+                if st.context_window > 0
+                    && st.context_window_model.is_empty()
+                    && !st.model.is_empty()
+                {
+                    st.context_window_model = format!("codex:{}", st.model);
+                }
             }
             st.effort = str_field(p, "effort").unwrap_or("").trim().to_string();
         }
@@ -533,6 +593,15 @@ fn apply_event(st: &mut CodexState, p: &Value, ptype: &str) {
             st.open_turn = Some(str_field(p, "turn_id").unwrap_or("").to_string());
             st.turn_error.clear();
             st.interrupted_reason.clear();
+            let win = u64_field(p, "model_context_window");
+            if win > 0 {
+                st.context_window = win;
+                st.context_window_model = if !st.model.is_empty() {
+                    format!("codex:{}", st.model)
+                } else {
+                    String::new()
+                };
+            }
         }
         "task_complete" => {
             st.open_turn = None;
@@ -570,6 +639,16 @@ fn apply_event(st: &mut CodexState, p: &Value, ptype: &str) {
                 st.context_tokens = u64_field(last, "input_tokens");
                 if !st.model.is_empty() {
                     st.context_model = format!("codex:{}", st.model);
+                }
+            }
+            if st.context_tokens > 0 && st.context_model.is_empty() && !st.model.is_empty() {
+                st.context_model = format!("codex:{}", st.model);
+            }
+            let win = u64_field(info, "model_context_window");
+            if win > 0 {
+                st.context_window = win;
+                if !st.model.is_empty() {
+                    st.context_window_model = format!("codex:{}", st.model);
                 }
             }
             let delta_in = st.total_in.saturating_sub(prev_in);
@@ -1337,6 +1416,7 @@ fn sync_with_key(
     file.seek(SeekFrom::Start(st.indexed_bytes)).ok()?;
     let base = st.indexed_bytes;
     let rows = index_reader(&mut st, std::io::BufReader::new(file), base);
+    save_codex_context_limit(&st);
     if reset {
         st.sync_epoch = uuid::Uuid::new_v4().to_string();
     }
@@ -2185,5 +2265,72 @@ mod tests {
             get_steps_page_any_root(ID, None, 10).unwrap().steps[0].content,
             "Sandbox item_completed prompt"
         );
+    }
+
+    #[test]
+    fn extracts_context_window_and_fills_context_model_regardless_of_order() {
+        // Trường hợp fixture: turn 1 có model-a + window 1000, turn 2 đổi sang model-b không có window
+        let data = fixture();
+        let (st, _) = full_state(data.as_bytes());
+        assert_eq!(st.context_window, 1000);
+        assert_eq!(codex_limit_entry(&st), Some(("codex:model-a".into(), 1000)));
+
+        // token_count đến trước turn_context vẫn gán đúng context_model và context_window_model
+        let reversed = [
+            r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"t1","model_context_window":256000}}"#,
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":12000},"model_context_window":475000}}}"#,
+            r#"{"type":"turn_context","payload":{"model":"gpt-6.2-sol","effort":"high"}}"#,
+        ]
+        .join("\n")
+            + "\n";
+        let (st_rev, _) = full_state(reversed.as_bytes());
+        assert_eq!(st_rev.context_tokens, 12000);
+        assert_eq!(st_rev.context_model, "codex:gpt-6.2-sol");
+        assert_eq!(st_rev.context_window, 475000);
+        assert_eq!(
+            codex_limit_entry(&st_rev),
+            Some(("codex:gpt-6.2-sol".into(), 475000))
+        );
+
+        // Giá trị 0 hoặc thiếu không ghi đè window cũ; đổi model ở turn 2 có window mới không làm bẩn model cũ
+        let switched = [
+            r#"{"type":"turn_context","payload":{"model":"model-a"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"t1","model_context_window":200000}}"#,
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":5000},"model_context_window":0}}}"#,
+            r#"{"type":"turn_context","payload":{"model":"model-b"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"t2","model_context_window":475000}}"#,
+        ]
+        .join("\n")
+            + "\n";
+        let (st_sw, _) = full_state(switched.as_bytes());
+        assert_eq!(st_sw.context_window, 475000);
+        assert_eq!(
+            codex_limit_entry(&st_sw),
+            Some(("codex:model-b".into(), 475000))
+        );
+
+        // Chống ghi lặp SQLite trong cache
+        let mut cache = HashMap::new();
+        assert!(!should_save_context_limit(&mut cache, "", 475000));
+        assert!(!should_save_context_limit(
+            &mut cache,
+            "codex:gpt-6.2-sol",
+            0
+        ));
+        assert!(should_save_context_limit(
+            &mut cache,
+            "codex:gpt-6.2-sol",
+            475000
+        ));
+        assert!(!should_save_context_limit(
+            &mut cache,
+            "codex:gpt-6.2-sol",
+            475000
+        ));
+        assert!(should_save_context_limit(
+            &mut cache,
+            "codex:gpt-6.2-sol",
+            512000
+        ));
     }
 }

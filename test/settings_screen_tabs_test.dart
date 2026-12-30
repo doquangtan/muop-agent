@@ -140,9 +140,10 @@ void main() {
 
       expect(find.byType(TabBar), findsNothing);
       expect(find.byKey(const Key('settings-sidebar')), findsOneWidget);
-      expect(settingsMenuItems(isLocalhost: true).length, 9);
+      expect(settingsMenuItems(isLocalhost: true).length, 10);
       expect(_menu('proxy'), findsOneWidget);
       expect(_menu('delegation'), findsOneWidget);
+      expect(_menu('voice'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
   }

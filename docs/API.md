@@ -90,6 +90,77 @@ Kiểm tra server sống:
 
 Đọc quota Codex đã lưu từ `account/rateLimits/read` hoặc `account/rateLimits/updated`. Query `accountId` là tùy chọn. Quy tắc chọn tài khoản và báo lỗi giống route Claude. Nhóm `Codex (<gói>)` có các bucket `five_hour` (cửa sổ ≤ 6 giờ, `window: "5h"`) và `seven_day` (cửa sổ ≥ 7 ngày, `window: "weekly"`) khi có dữ liệu. `remainingPercent` = 100 − `usedPercent`. `resetTime` dùng RFC 3339 và có thể rỗng.
 
+### `GET /api/quota/overview`
+
+Trả tổng quan quota (5h và tuần nếu có) của tất cả CLI (`Antigravity`, `Claude Code`, `Codex`) và mọi tài khoản Main/Sandbox đang quản lý. Đọc nhanh từ DB/RAM trong `spawn_blocking`, không chạy subprocess CLI.
+
+Query tùy chọn:
+- `refresh`: boolean (`?refresh=true` xóa bộ nhớ đệm đọc quota của Main và các tài khoản Antigravity sandbox trước khi đọc lại).
+
+Response `QuotaOverviewResponse` (mọi trường đều dùng `camelCase`):
+
+```json
+{
+  "items": [
+    {
+      "id": "claude:main",
+      "provider": "claude",
+      "cliName": "Claude Code",
+      "environment": "Main",
+      "accountId": "",
+      "accountLabel": "",
+      "account": "dev@example.com",
+      "plan": "pro",
+      "loggedIn": true,
+      "enabled": true,
+      "groups": [
+        {
+          "displayName": "Claude Code (pro)",
+          "description": "...",
+          "buckets": [
+            {
+              "bucketId": "five_hour",
+              "displayName": "Phiên 5 giờ",
+              "description": "...",
+              "window": "5h",
+              "remainingFraction": 0.8,
+              "remainingPercent": 80.0,
+              "resetTime": "2026-12-31T05:00:00Z"
+            },
+            {
+              "bucketId": "seven_day",
+              "displayName": "Tuần",
+              "description": "...",
+              "window": "weekly",
+              "remainingFraction": 0.55,
+              "remainingPercent": 55.0,
+              "resetTime": "2027-01-05T00:00:00Z"
+            }
+          ]
+        }
+      ],
+      "error": "",
+      "verificationUrl": ""
+    }
+  ]
+}
+```
+
+Các trường của `CliQuotaOverviewItem`:
+- `id`: `"<provider>:main"` với tài khoản chính, `"<provider>:<accountId>"` với tài khoản sandbox.
+- `provider`: `"agy"` | `"claude"` | `"codex"`.
+- `cliName`: `"Antigravity"` | `"Claude Code"` | `"Codex"`.
+- `environment`: `"Main"` | `"Sandbox"`.
+- `accountId`: rỗng với Main; mã `"sb-..."` với Sandbox.
+- `accountLabel`: rỗng với Main; nhãn người dùng đặt với Sandbox.
+- `account`: email hoặc định danh tài khoản (có thể rỗng).
+- `plan`: gói tài khoản (có thể rỗng).
+- `loggedIn`: boolean. Với Antigravity, suy ra `true` khi có `account` hoặc có ít nhất một nhóm quota.
+- `enabled`: boolean (tài khoản Antigravity sandbox có thể `false`; Main và Claude/Codex sandbox luôn `true`).
+- `groups`: mảng `ModelQuotaGroup` như `GET /api/quota`.
+- `error`: lý do lỗi tiếng Việt khi không đọc được quota (rỗng khi bình thường).
+- `verificationUrl`: URL xác minh tài khoản Google khi Antigravity yêu cầu xác minh (rỗng nếu không cần).
+
 ---
 
 ## 2. Session và lịch sử
@@ -1843,3 +1914,31 @@ muop-agent-server release-verify --pub <muop-update-ed25519.pub> --manifest <lat
 `GET /api/trash` trả `{ ok: true, conversations, projects }`. Mỗi mục conversation gồm `{ id, title, projectName, projectPath, source, hiddenAt, accountId?, accountLabel? }`. `accountId` là mã sandbox và `accountLabel` là nhãn đã lưu. Trường rỗng được bỏ qua, kể cả khi thiếu nhãn. Với Main, hai trường này được bỏ qua. Mỗi mục project gồm `{ name, projectPath, sessionCount, hiddenAt }`.
 
 `POST /api/trash/restore` và `POST /api/trash/purge` nhận `{ kind, id }`, với `kind` là `conversation` hoặc `project`. `id` là mã conversation hoặc tên project. `POST /api/trash/purge-all` không cần body. Purge xóa dữ liệu trên đĩa và dọn liên kết tài khoản của conversation đã xóa. Các thao tác này suy tài khoản từ dữ liệu conversation.
+
+---
+
+## 28. Nhận dạng giọng nói (TinyASR)
+
+Mô hình TinyASR (`dkaraush/tinyasr`, gói INT4 từ `TelegramMessenger/TinyASR` + `silero_vad.onnx`) chạy cục bộ trên Rust server, lưu tại `~/.local/share/muop-agent/asr/`. Ngôn ngữ mặc định là `vi` (lưu trong `app_settings.asr_language`).
+
+### REST
+
+| Method | Path | Body | Phản hồi |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/asr/status` | | `AsrStatus`: `{ language, languageLabel, ready, vadInstalled, downloading, downloadLanguage, downloadStage, downloadProgress, downloadedBytes, totalBytes, error, sampleRate, models: [{ code, label, fileName, sizeMb, installed }] }`. |
+| `POST` | `/api/asr/download` | `{ "language"? }` | Bắt đầu tải `silero_vad.onnx.gz` (nếu thiếu) và gói `.tzf.gz` tương ứng; trả `{ ok, status, error? }`. Tiến độ phát realtime qua sự kiện `asr:status`. |
+| `POST` | `/api/asr/language` | `{ "language": "vi" \| "en" \| ... }` | Lưu ngôn ngữ ưu tiên và phát `asr:status`; trả `{ ok, status, error? }`. |
+| `POST` | `/api/asr/transcribe` | `{ "audioBase64": "<WAV hoặc PCM16 16kHz mono>", "language"? }` | Chuyển âm thanh thành chữ (offline full-context); trả `{ ok, language, text }` hoặc `412` (`model_not_installed` / `model_downloading`). |
+
+### Socket.IO
+
+- Server → Client:
+  - `asr:status`: phát khi kết nối mới, đổi ngôn ngữ, hoặc cập nhật tiến độ tải mô hình (`AsrStatus`).
+  - `asr:partial`: `{ sessionId, committed, partial, text }` trong khi người dùng đang nói.
+  - `asr:final`: `{ sessionId, text }` sau lượt giải mã đầy đủ ngữ cảnh khi kết thúc ghi âm.
+- Client → Server:
+  - `asr:start` (ack): `{ language? }` → `{ ok, sessionId, language, sampleRate }` hoặc `{ ok: false, errorCode, error, status? }`.
+  - `asr:audio`: `{ sessionId, pcm16Base64 }` (PCM 16-bit little-endian mono 16 kHz).
+  - `asr:stop` (ack): `{ sessionId }` → `{ ok, sessionId, text, error? }`.
+  - `asr:cancel`: `{ sessionId }` — hủy phiên đang chạy.
+

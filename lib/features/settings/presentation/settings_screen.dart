@@ -6,6 +6,7 @@ import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/glass_scaffold.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/agy_auth/presentation/accounts_screen.dart';
+import 'package:muop_agent/features/asr/presentation/asr_settings_section.dart';
 import 'package:muop_agent/features/dashboard/presentation/widgets/chat_theme_picker_sheet.dart';
 import 'package:muop_agent/features/delegation/presentation/delegation_settings_section.dart';
 import 'package:muop_agent/features/lsp/presentation/lsp_settings_screen.dart';
@@ -77,6 +78,12 @@ List<SettingsMenuItem> settingsMenuItems({required bool isLocalhost}) => [
     id: 'delegation',
     label: 'Điều phối model',
     icon: Icons.account_tree_outlined,
+    group: 'Công cụ',
+  ),
+  const SettingsMenuItem(
+    id: 'voice',
+    label: 'Giọng nói (TinyASR)',
+    icon: Icons.mic_none_rounded,
     group: 'Công cụ',
   ),
   const SettingsMenuItem(
@@ -161,6 +168,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     ),
     'delegation' => DelegationSettingsSection(
       key: ValueKey('delegation-$address'),
+      serverAddress: address,
+    ),
+    'voice' => AsrSettingsSection(
+      key: ValueKey('voice-$address'),
       serverAddress: address,
     ),
     'zalobot' => ZaloBotSettingsSection(

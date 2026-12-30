@@ -439,31 +439,48 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
         : widget.workspaceRoot;
 
     final bool showMinimalTwoRow = isMobile && !_isTaskRunningExpanded;
+    final bool canToggleBanner = runningSubagents.isNotEmpty || isMobile;
+    final bool highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+    final String toggleTooltip = runningSubagents.isNotEmpty
+        ? (_isTaskRunningExpanded
+              ? 'Ẩn sub-agent đang chạy'
+              : 'Hiện ${runningSubagents.length} sub-agent đang chạy')
+        : (_isTaskRunningExpanded ? 'Thu gọn banner' : 'Mở rộng banner');
+    final Widget? subagentCountBadge = runningSubagents.isNotEmpty
+        ? Container(
+            key: const Key('task-banner-subagent-count'),
+            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+            decoration: BoxDecoration(
+              color: context.status.warning.withAlpha(32),
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: Text(
+              '+${runningSubagents.length} sub',
+              style: textTheme.labelSmall?.copyWith(
+                fontSize: 9.5,
+                fontWeight: FontWeight.w700,
+                color: context.status.warning,
+              ),
+            ),
+          )
+        : null;
     final String minimalActionLine = coordinatorActionDetail.isNotEmpty
         ? '$coordinatorActionTitle — $coordinatorActionDetail'
         : coordinatorActionTitle;
-    final animDur = reduceMotionOf(context)
-        ? Duration.zero
-        : const Duration(milliseconds: 200);
-
-    return LiquidGlassPill(
-      cornerRadius: 16,
-      shadowBlur: 8,
-      child: AnimatedSize(
-        duration: animDur,
-        curve: Curves.easeOutCubic,
-        alignment: Alignment.topCenter,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            // [Header Row] Thanh ghim gọn kiểu Pinned Message: bấm chevron (hoặc dòng header) để thu gọn 2 hàng ↔ mở rộng
+    final reduceMotion = reduceMotionOf(context);
+    final bannerColumn = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+            // [Header Row] Thanh ghim gọn kiểu Pinned Message: bấm để ẩn/hiện sub-agent đang chạy (hoặc thu gọn/mở rộng trên mobile)
             InkWell(
               key: const Key('task-banner-minimize-toggle'),
               borderRadius: BorderRadius.circular(16),
-              onTap: () => _applyState(
-                () => _isTaskRunningExpanded = !_isTaskRunningExpanded,
-              ),
+              onTap: canToggleBanner
+                  ? () => _applyState(
+                      () => _isTaskRunningExpanded = !_isTaskRunningExpanded,
+                    )
+                  : null,
               child: Padding(
                 padding: showMinimalTwoRow
                     ? const EdgeInsets.fromLTRB(10, 5, 8, 3)
@@ -495,28 +512,9 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
                                     ),
                                   ),
                                 ),
-                                if (runningSubagents.isNotEmpty) ...[
+                                if (subagentCountBadge != null) ...[
                                   const SizedBox(width: 5),
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 5,
-                                      vertical: 1,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: context.status.warning.withAlpha(
-                                        32,
-                                      ),
-                                      borderRadius: BorderRadius.circular(6),
-                                    ),
-                                    child: Text(
-                                      '+${runningSubagents.length} sub',
-                                      style: textTheme.labelSmall?.copyWith(
-                                        fontSize: 9.5,
-                                        fontWeight: FontWeight.w700,
-                                        color: context.status.warning,
-                                      ),
-                                    ),
-                                  ),
+                                  subagentCountBadge,
                                 ],
                               ],
                             )
@@ -535,6 +533,7 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
                                     color: colorScheme.onSurface,
                                   ),
                                 ),
+                                ?subagentCountBadge,
                                 if (hasProjectTokens)
                                   TokenPairChips(
                                     key: const Key('task-banner-project-tokens'),
@@ -664,20 +663,19 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
                           ),
                         ),
                       ),
-                      const SizedBox(width: 4),
+                      if (canToggleBanner) const SizedBox(width: 4),
                     ],
-                    Tooltip(
-                      message: _isTaskRunningExpanded
-                          ? 'Thu gọn banner'
-                          : 'Mở rộng banner',
-                      child: Icon(
-                        _isTaskRunningExpanded
-                            ? Icons.keyboard_arrow_up_rounded
-                            : Icons.keyboard_arrow_down_rounded,
-                        size: 18,
-                        color: colorScheme.onSurfaceVariant,
+                    if (canToggleBanner)
+                      Tooltip(
+                        message: toggleTooltip,
+                        child: Icon(
+                          _isTaskRunningExpanded
+                              ? Icons.keyboard_arrow_up_rounded
+                              : Icons.keyboard_arrow_down_rounded,
+                          size: 18,
+                          color: colorScheme.onSurfaceVariant,
+                        ),
                       ),
-                    ),
                   ],
                 ),
               ),
@@ -792,50 +790,6 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
                       ),
                     ),
                   ],
-                ),
-              )
-            else if (showMinimalTwoRow && runningSubagents.isNotEmpty)
-              InkWell(
-                borderRadius: BorderRadius.circular(8),
-                onTap: () =>
-                    _showRunningAgentDetailModal(context, runningSubagents.first),
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 1, 10, 5),
-                  child: Row(
-                    children: [
-                      SizedBox(
-                        width: 13,
-                        height: 13,
-                        child: ThrottledSpinner(
-                          strokeWidth: 1.8,
-                          color: context.status.warning,
-                        ),
-                      ),
-                      const SizedBox(width: 7),
-                      Text(
-                        runningSubagents.first.name,
-                        style: textTheme.labelSmall?.copyWith(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w700,
-                          color: context.status.warning,
-                        ),
-                      ),
-                      const SizedBox(width: 5),
-                      Expanded(
-                        child: Text(
-                          runningSubagents.first.currentActionText.isNotEmpty
-                              ? runningSubagents.first.currentActionText
-                              : 'Đang xử lý tác vụ…',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: colorScheme.onSurfaceVariant,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
                 ),
               ),
 
@@ -1077,256 +1031,202 @@ extension _CanvasExtTaskPanel on _ChatCanvasViewState {
               ],
             ),
 
-          // [Subagent Running Rows] CHỈ hiện khi không ở chế độ minimal 2 hàng trên mobile
-          if (!showMinimalTwoRow)
-            for (final lane in runningSubagents) ...[
-            Builder(
-              builder: (context) {
-                final modelInfo = parseSubagentModelInfo(
-                  rawModel: lane.assignedModel,
-                  explicitEffort: lane.reasoningEffort,
-                  fallbackProvider: lane.memberSource,
-                );
-                return InkWell(
-                  borderRadius: BorderRadius.circular(8),
-                  onTap: () => _showRunningAgentDetailModal(context, lane),
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(14, 4, 14, 7),
-                    child: Row(
-                      children: [
-                        SizedBox(
-                          width: 14,
-                          height: 14,
-                          child: ThrottledSpinner(
-                            strokeWidth: 1.8,
-                            color: context.status.warning,
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Wrap(
-                                crossAxisAlignment: WrapCrossAlignment.center,
-                                spacing: 6,
-                                runSpacing: 2,
-                                children: [
-                                  Text(
-                                    lane.name,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: textTheme.labelSmall?.copyWith(
-                                      fontWeight: FontWeight.w700,
-                                      color: context.status.warning,
-                                    ),
-                                  ),
-                                  if (modelInfo.hasModel)
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 5,
-                                        vertical: 1,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: colorScheme.primary.withAlpha(
-                                          24,
-                                        ),
-                                        borderRadius: BorderRadius.circular(4),
-                                      ),
-                                      child: Text(
-                                        modelInfo.hasEffort
-                                            ? '${modelInfo.displayModel} · ${modelInfo.effortKey}'
-                                            : modelInfo.displayModel,
-                                        style: TextStyle(
-                                          fontSize: 9.5,
-                                          fontWeight: FontWeight.w600,
-                                          color: colorScheme.primary,
-                                        ),
-                                      ),
-                                    ),
-                                  if (lane.currentToolName.isNotEmpty)
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 5,
-                                        vertical: 1,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: colorScheme.tertiary.withAlpha(
-                                          26,
-                                        ),
-                                        borderRadius: BorderRadius.circular(4),
-                                      ),
-                                      child: Text(
-                                        lane.currentToolName,
-                                        style: TextStyle(
-                                          fontFamily: 'monospace',
-                                          fontSize: 9.5,
-                                          fontWeight: FontWeight.w700,
-                                          color: colorScheme.tertiary,
-                                        ),
-                                      ),
-                                    ),
-                                  if (lane.totalTokens > 0)
-                                    Text(
-                                      '${formatCompactTokens(lane.totalTokens)} tok',
-                                      style: TextStyle(
-                                        fontFamily: 'monospace',
-                                        fontSize: 9.5,
-                                        color: colorScheme.onSurfaceVariant,
-                                      ),
-                                    ),
-                                  if (lane.targetRepo.isNotEmpty)
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 5,
-                                        vertical: 1,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: colorScheme.surfaceContainer,
-                                        borderRadius: BorderRadius.circular(4),
-                                      ),
-                                      child: Text(
-                                        lane.targetRepo.split('/').last,
-                                        style: TextStyle(
-                                          fontFamily: 'monospace',
-                                          fontSize: 9.5,
-                                          color: colorScheme.onSurfaceVariant,
-                                        ),
-                                      ),
-                                    ),
-                                ],
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                lane.currentActionText.isNotEmpty
-                                    ? lane.currentActionText
-                                    : (lane.role.isNotEmpty
-                                          ? lane.role
-                                          : 'Đang xử lý tác vụ…'),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  color: colorScheme.onSurface.withAlpha(200),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Icon(
-                          Icons.chevron_right_rounded,
-                          size: 16,
-                          color: colorScheme.onSurfaceVariant.withAlpha(140),
-                        ),
-                      ],
-                    ),
-                  ),
-                );
-              },
-            ),
-          ],
-
-          // [Expanded Content] Chi tiết tệp khi bấm chevron mở rộng
-          if (_isTaskRunningExpanded) ...[
+          // [Subagent Running Rows] Chỉ hiển thị khi mở rộng banner (cả desktop và mobile)
+          if (_isTaskRunningExpanded && runningSubagents.isNotEmpty)
             Container(
-              padding: const EdgeInsets.fromLTRB(12, 6, 12, 8),
+              key: const Key('task-banner-running-subagents'),
               decoration: BoxDecoration(
                 border: Border(
                   top: BorderSide(
-                    color: colorScheme.outlineVariant.withAlpha(60),
+                    color: highContrast
+                        ? colorScheme.outline
+                        : colorScheme.outlineVariant.withAlpha(60),
                   ),
                 ),
               ),
               child: Column(
+                mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  if (groupedSessionFiles.isNotEmpty)
-                    SizedBox(
-                      height: 30,
-                      child: ListView.separated(
-                        scrollDirection: Axis.horizontal,
-                        itemCount: groupedSessionFiles.length,
-                        separatorBuilder: (_, _) => const SizedBox(width: 6),
-                        itemBuilder: (context, i) {
-                          final gf = groupedSessionFiles[i];
-                          return InkWell(
-                            borderRadius: BorderRadius.circular(7),
-                            onTap: () =>
-                                widget.onInspectFileChange(gf.path, gf),
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                                vertical: 4,
-                              ),
-                              decoration: BoxDecoration(
-                                color: colorScheme.surfaceContainer,
-                                borderRadius: BorderRadius.circular(7),
-                                border: Border.all(
-                                  color: colorScheme.outlineVariant,
+                  for (final lane in runningSubagents)
+                    Builder(
+                      builder: (context) {
+                        final modelInfo = parseSubagentModelInfo(
+                          rawModel: lane.assignedModel,
+                          explicitEffort: lane.reasoningEffort,
+                          fallbackProvider: lane.memberSource,
+                        );
+                        return InkWell(
+                          key: Key('task-banner-subagent-${lane.id}'),
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: () =>
+                              _showRunningAgentDetailModal(context, lane),
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(14, 4, 14, 7),
+                            child: Row(
+                              children: [
+                                SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: ThrottledSpinner(
+                                    strokeWidth: 1.8,
+                                    color: context.status.warning,
+                                  ),
                                 ),
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    gf.action == 'WRITE'
-                                        ? Icons.note_add_outlined
-                                        : gf.action == 'EDIT'
-                                        ? Icons.edit_note_rounded
-                                        : Icons.description_outlined,
-                                    size: 13,
-                                    color: gf.action == 'WRITE'
-                                        ? context.status.success
-                                        : gf.action == 'EDIT'
-                                        ? context.status.warning
-                                        : colorScheme.onSurfaceVariant,
-                                  ),
-                                  const SizedBox(width: 4),
-                                  Text(
-                                    gf.basename,
-                                    style: textTheme.labelSmall?.copyWith(
-                                      fontFamily: 'monospace',
-                                      fontSize: 10.5,
-                                      fontWeight: FontWeight.w700,
-                                    ),
-                                  ),
-                                  if (gf.addedLines > 0 ||
-                                      gf.removedLines > 0) ...[
-                                    const SizedBox(width: 5),
-                                    Text(
-                                      '+${gf.addedLines}/-${gf.removedLines}',
-                                      style: textTheme.labelSmall?.copyWith(
-                                        fontFamily: 'monospace',
-                                        fontSize: 9.5,
-                                        fontWeight: FontWeight.w700,
-                                        color: context.status.success,
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Wrap(
+                                        crossAxisAlignment:
+                                            WrapCrossAlignment.center,
+                                        spacing: 6,
+                                        runSpacing: 2,
+                                        children: [
+                                          Text(
+                                            lane.name,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: textTheme.labelSmall
+                                                ?.copyWith(
+                                                  fontWeight: FontWeight.w700,
+                                                  color: context.status.warning,
+                                                ),
+                                          ),
+                                          if (modelInfo.hasModel)
+                                            Container(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    horizontal: 5,
+                                                    vertical: 1,
+                                                  ),
+                                              decoration: BoxDecoration(
+                                                color: colorScheme.primary
+                                                    .withAlpha(24),
+                                                borderRadius:
+                                                    BorderRadius.circular(4),
+                                              ),
+                                              child: Text(
+                                                modelInfo.hasEffort
+                                                    ? '${modelInfo.displayModel} · ${modelInfo.effortKey}'
+                                                    : modelInfo.displayModel,
+                                                style: TextStyle(
+                                                  fontSize: 9.5,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: colorScheme.primary,
+                                                ),
+                                              ),
+                                            ),
+                                          if (lane.currentToolName.isNotEmpty)
+                                            Container(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    horizontal: 5,
+                                                    vertical: 1,
+                                                  ),
+                                              decoration: BoxDecoration(
+                                                color: colorScheme.tertiary
+                                                    .withAlpha(26),
+                                                borderRadius:
+                                                    BorderRadius.circular(4),
+                                              ),
+                                              child: Text(
+                                                lane.currentToolName,
+                                                style: TextStyle(
+                                                  fontFamily: 'monospace',
+                                                  fontSize: 9.5,
+                                                  fontWeight: FontWeight.w700,
+                                                  color: colorScheme.tertiary,
+                                                ),
+                                              ),
+                                            ),
+                                          if (lane.totalTokens > 0)
+                                            Text(
+                                              '${formatCompactTokens(lane.totalTokens)} tok',
+                                              style: TextStyle(
+                                                fontFamily: 'monospace',
+                                                fontSize: 9.5,
+                                                color: colorScheme
+                                                    .onSurfaceVariant,
+                                              ),
+                                            ),
+                                          if (lane.targetRepo.isNotEmpty)
+                                            Container(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    horizontal: 5,
+                                                    vertical: 1,
+                                                  ),
+                                              decoration: BoxDecoration(
+                                                color: colorScheme
+                                                    .surfaceContainer,
+                                                borderRadius:
+                                                    BorderRadius.circular(4),
+                                              ),
+                                              child: Text(
+                                                lane.targetRepo.split('/').last,
+                                                style: TextStyle(
+                                                  fontFamily: 'monospace',
+                                                  fontSize: 9.5,
+                                                  color: colorScheme
+                                                      .onSurfaceVariant,
+                                                ),
+                                              ),
+                                            ),
+                                        ],
                                       ),
-                                    ),
-                                  ],
-                                ],
-                              ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        lane.currentActionText.isNotEmpty
+                                            ? lane.currentActionText
+                                            : (lane.role.isNotEmpty
+                                                  ? lane.role
+                                                  : 'Đang xử lý tác vụ…'),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          color: colorScheme.onSurface
+                                              .withAlpha(200),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                Icon(
+                                  Icons.chevron_right_rounded,
+                                  size: 16,
+                                  color: colorScheme.onSurfaceVariant.withAlpha(
+                                    140,
+                                  ),
+                                ),
+                              ],
                             ),
-                          );
-                        },
-                      ),
-                    )
-                  else
-                    Text(
-                      'Chưa có tệp nào bị thay đổi trong phiên này.',
-                      style: textTheme.labelSmall?.copyWith(
-                        color: colorScheme.onSurfaceVariant,
-                        fontSize: 11,
-                      ),
+                          ),
+                        );
+                      },
                     ),
                 ],
               ),
             ),
-          ],
-          ],
-        ),
-      ),
+      ],
+    );
+
+    return LiquidGlassPill(
+      cornerRadius: 16,
+      shadowBlur: 8,
+      child: reduceMotion
+          ? bannerColumn
+          : AnimatedSize(
+              duration: const Duration(milliseconds: 200),
+              curve: Curves.easeOutCubic,
+              alignment: Alignment.topCenter,
+              child: bannerColumn,
+            ),
     );
   }
 }

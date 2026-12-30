@@ -326,7 +326,7 @@ void main() {
     },
   );
 
-  ToolCallInfo mcpCall(String tool, Map<String, dynamic> args) => ToolCallInfo(
+  ToolCallInfo mcpCall(String tool, Object args) => ToolCallInfo(
     name: 'call_mcp_tool',
     args: {'ServerName': 'muop-agent', 'ToolName': tool, 'Arguments': args},
     summaryLabel: tool,
@@ -399,6 +399,52 @@ void main() {
 
   /// `top` của thẻ kế hoạch so với từng bong bóng lượt: thẻ nằm trong lượt nào thì `top` rơi vào lượt đó.
   Finder banner(String id) => find.byKey(ValueKey('pm-plan-banner-$id'));
+
+  testWidgets(
+    'agy sửa kế hoạch hai lượt liên tiếp, mỗi lượt có chip và chỉ lượt mới nhất có thẻ',
+    (tester) async {
+      final repo = _PlanRepo(plans: [_plan(status: 'pending_approval')]);
+      final steps = [...session.steps.take(2)];
+      for (var i = 1; i <= 2; i++) {
+        steps.addAll([
+          // agy có thể dùng lại stepIndex của lượt trước với thời gian mới.
+          _step(2, 'USER_INPUT', t0.add(Duration(minutes: 2 * i))),
+          _step(
+            2 * i + 1,
+            'PLANNER_RESPONSE',
+            t0.add(Duration(minutes: 2 * i + 1)),
+          ).copyWith(
+            toolCalls: [
+              mcpCall(
+                'pm_edit_plan',
+                '{"parentConversationId":"cid-chip","planId":"plan-1",'
+                    '"tasks":[{"id":"T$i","model":"agy:gemini"}]}',
+              ),
+            ],
+          ),
+        ]);
+        await pumpCanvas(
+          tester,
+          repo,
+          size: const Size(1400, 1800),
+          conversation: session.copyWith(steps: [...steps]),
+        );
+        final tops = userTops(tester);
+        expect(tops, hasLength(i + 1));
+        final chips = find.byKey(const Key('chat-turn-pm-plan-plan-1'));
+        expect(chips, findsNWidgets(i + 1));
+        final chipTops = [
+          for (var j = 0; j <= i; j++) tester.getTopLeft(chips.at(j)).dy,
+        ]..sort();
+        for (var j = 0; j <= i; j++) {
+          expect(chipTops[j], greaterThan(tops[j]));
+          if (j < i) expect(chipTops[j], lessThan(tops[j + 1]));
+        }
+        expect(banner('plan-1'), findsOneWidget);
+        expect(tester.getTopLeft(banner('plan-1')).dy, greaterThan(tops.last));
+      }
+    },
+  );
 
   testWidgets(
     'thẻ kế hoạch ở lượt gần nhất dùng tool MCP liên quan, không lặp ở lượt cũ',

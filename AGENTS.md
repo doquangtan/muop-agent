@@ -373,6 +373,7 @@ lsof -i :8787
 | 8.34 | Văn phòng 2.5D của sơ đồ PM: cấp bậc theo công việc, hoạt cảnh nhận việc/giao việc/QC | đụng chế độ Văn phòng của PmPlanMapScreen | docs/handoff/8.34-van-phong-so-do-pm.md |
 | 8.35 | Đánh thức máy từ xa: WoL, khôi phục stream sau resume, nhập PIN | đụng wake, resume, màn khóa | docs/handoff/8.35-danh-thuc-may-tu-xa.md |
 | 8.36 | Hiệu năng Văn phòng: nướng nền bitmap, điều tiết chất lượng theo khung hình, Chế độ nhẹ, cách đo | đụng hiệu năng Văn phòng hoặc cần đo trên máy yếu | docs/handoff/8.36-hieu-nang-van-phong.md |
+| 8.37 | TinyASR nhận dạng giọng nói: Rust engine, thu âm Linux/mobile, nút micro trong chatbox | đụng giọng nói, micro, TinyASR | `docs/handoff/8.37-tinyasr-giong-noi.md` |
 
 **Khác**
 

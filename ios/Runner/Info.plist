@@ -33,6 +33,8 @@
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Mướp Agents kết nối tới máy chủ Mướp Agents trong mạng nội bộ.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Mướp Agents sử dụng micro để chuyển giọng nói thành văn bản trong khung chat.</string>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
 	<key>UIFileSharingEnabled</key>

@@ -111,6 +111,7 @@ struct ReadFileAccum {
 struct RolloutAccum {
     cwd: String,
     model: String,
+    context_window: u64,
     base_instructions_bytes: u64,
     developer_bytes: u64,
     instruction_blocks: Vec<(Option<String>, String)>,
@@ -750,6 +751,27 @@ pub(crate) fn parse_codex_rollout(
                     }
                 }
             }
+            "event_msg" => match s_field(p, "type") {
+                "task_started" => {
+                    if let Some(win) = p.get("model_context_window").and_then(Value::as_u64) {
+                        if win > 0 {
+                            acc.context_window = win;
+                        }
+                    }
+                }
+                "token_count" => {
+                    if let Some(win) = p
+                        .get("info")
+                        .and_then(|info| info.get("model_context_window"))
+                        .and_then(Value::as_u64)
+                    {
+                        if win > 0 {
+                            acc.context_window = win;
+                        }
+                    }
+                }
+                _ => {}
+            },
             "response_item" => apply_response_item(&mut acc, p),
             _ => {}
         }
@@ -765,7 +787,14 @@ fn build_codex_breakdown(
     limits: &HashMap<String, u64>,
 ) -> ContextBreakdown {
     let total = session.context_tokens;
-    let max = limit_of_ids(&session.context_model, &session.selected_model, limits);
+    let max = {
+        let from_limits = limit_of_ids(&session.context_model, &session.selected_model, limits);
+        if from_limits > 0 {
+            from_limits
+        } else {
+            acc.context_window
+        }
+    };
     let model = if !session.context_model.is_empty() {
         session.context_model.clone()
     } else if !acc.model.is_empty() {
@@ -1484,5 +1513,54 @@ mod tests {
             .sources
             .iter()
             .any(|s| s.path == main_codex.join("AGENTS.md").display().to_string()));
+    }
+
+    #[test]
+    fn falls_back_to_rollout_context_window_when_limits_missing() {
+        let root = temp_dir("window-fallback");
+        let rollout_token_count = write_rollout(
+            &root,
+            &[
+                json!({"type": "session_meta", "payload": {"id": "w1", "cwd": "/work"}}),
+                json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1", "model_context_window": 200_000}}),
+                json!({"type": "event_msg", "payload": {"type": "token_count", "info": {"model_context_window": 475_000}}}),
+                json!({"type": "event_msg", "payload": {"type": "token_count", "info": {"model_context_window": 0}}}),
+            ],
+        );
+
+        let mut session = crate::context_usage::blank_session("w1", "codex");
+        session.context_tokens = 47_500;
+        session.context_model = "codex:gpt-6.2-sol@sb-123".into();
+
+        // Bảng limits rỗng -> lấy fallback 475_000 từ rollout
+        let b = parse_codex_rollout(&session, &rollout_token_count, &root, &HashMap::new())
+            .expect("parsed");
+        assert_eq!(b.max_tokens, 475_000);
+        assert!((b.percentage - 10.0).abs() < 0.01);
+        assert!(b
+            .categories
+            .iter()
+            .any(|c| c.id == "free_space" && c.tokens == 427_500));
+
+        // Bảng limits đã có model (bỏ @sb-123) -> ưu tiên bảng limits
+        let mut limits = HashMap::new();
+        limits.insert("codex:gpt-6.2-sol".to_string(), 500_000u64);
+        let b_lim = parse_codex_rollout(&session, &rollout_token_count, &root, &limits)
+            .expect("parsed with limits");
+        assert_eq!(b_lim.max_tokens, 500_000);
+        assert!((b_lim.percentage - 9.5).abs() < 0.01);
+
+        // Chỉ có task_started -> vẫn lấy được fallback
+        let rollout_task = write_rollout(
+            &root,
+            &[
+                json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1", "model_context_window": 272_000}}),
+            ],
+        );
+        let b_task =
+            parse_codex_rollout(&session, &rollout_task, &root, &HashMap::new()).expect("parsed");
+        assert_eq!(b_task.max_tokens, 272_000);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
