@@ -211,7 +211,11 @@ pub(crate) fn strip_pm_context_in_steps(steps: &mut Vec<AgentStep>) {
             }
             let (clean, events) = crate::delegation::strip_pm_event(&step.content);
             let (clean, takeover) = crate::delegation::strip_pm_takeover(&clean);
-            let (clean, had_context) = crate::delegation::strip_pm_context(&clean);
+            let (clean, hidden_context) = crate::delegation::extract_pm_context(&clean);
+            let had_context = hidden_context.is_some();
+            if let Some(ctx) = hidden_context {
+                step.hidden_pm_context = ctx;
+            }
             step.content = clean;
             // (tiêu đề, nội dung JSON) của mỗi phong bì PM tách được từ bước này
             let mut envelopes: Vec<(&str, String)> = Vec::new();
@@ -299,8 +303,13 @@ mod pm_event_tests {
         assert_eq!(steps.len(), 2);
         assert_eq!(steps[0].step_type, "USER_INPUT");
         assert_eq!(steps[0].content, "Kiểm tra tiếp");
+        assert_eq!(
+            steps[0].hidden_pm_context,
+            r#"<muop-pm-context mode="delta">PM active</muop-pm-context>"#
+        );
         assert_eq!(steps[0].image_count, 1);
         assert_eq!(steps[1].step_type, "PM_EVENT");
+        assert!(steps[1].hidden_pm_context.is_empty());
         assert_eq!(steps[1].step_index, steps[0].step_index);
         assert_eq!(steps[1].image_count, 0);
     }
@@ -319,6 +328,7 @@ mod pm_event_tests {
             strip_pm_context_in_steps(&mut steps);
             assert_eq!(steps.len(), 1);
             assert_eq!(steps[0].content, "Đọc file này");
+            assert!(steps[0].hidden_pm_context.is_empty());
             assert_eq!(steps[0].file_names, vec!["a.pdf"]);
         }
         // Tin chỉ có tệp (câu mặc định) vẫn còn bước người dùng, không bị bỏ
@@ -570,6 +580,7 @@ pub(super) fn get_single_session_in_root(
                     file_names: Vec::new(),
                     agy_result: None,
                     pm_mode: false,
+                    hidden_pm_context: String::new(),
                 });
             }
         }

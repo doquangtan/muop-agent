@@ -8,7 +8,7 @@ chuẩn.
 | :--- | :--- |
 | `fake_claude.py` | CLI `claude` giả (stream-json hai chiều, tiến trình sống nhiều lượt, ghi transcript) |
 | `harness.py` | Lớp `IsolatedServer`: dựng/dừng/kill/restart server cô lập, REST helper, helper kế hoạch PM |
-| `scenarios.py` | 34 kịch bản live (a-z, aa-ah), mỗi ca một server cô lập riêng |
+| `scenarios.py` | 35 kịch bản live (a-z, aa-ai), mỗi ca một server cô lập riêng |
 | `run_all.py` | Chạy các kịch bản, ghi kết quả, đối chiếu server gốc |
 | `README.md` | Tài liệu này |
 

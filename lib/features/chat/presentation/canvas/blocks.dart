@@ -247,32 +247,46 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
                               style: textStyle,
                             ),
                             const SizedBox(height: 8),
-                            TokenPairChips(
-                              size: isMobile
-                                  ? ChatChipSize.mobile
-                                  : ChatChipSize.regular,
-                              key: ValueKey('user-tokens-$turnIndex'),
-                              inputKey: ValueKey('user-input-token-$turnIndex'),
-                              outputKey: ValueKey(
-                                'user-output-token-$turnIndex',
-                              ),
-                              inputTokens: userStep.inputTokens > 0
-                                  ? userStep.inputTokens
-                                  : estimatePromptTokens(promptContent),
-                              outputTokens: userStep.outputTokens,
-                              tooltipPrefix: 'Tin người dùng',
-                              inputColor: chatTheme.userBubbleText.withValues(
-                                alpha: 0.86,
-                              ),
-                              outputColor: chatTheme.userBubbleText.withValues(
-                                alpha: 0.86,
-                              ),
-                              textColor: chatTheme.userBubbleText,
-                              backgroundColor: chatTheme.userBubbleText
-                                  .withValues(alpha: 0.08),
-                              borderColor: chatTheme.userBubbleText.withValues(
-                                alpha: 0.22,
-                              ),
+                            Wrap(
+                              alignment: WrapAlignment.end,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: [
+                                if (userStep.hiddenPmContext.isNotEmpty)
+                                  _buildDeltaPromptChip(
+                                    context,
+                                    hiddenContext: userStep.hiddenPmContext,
+                                    turnIndex: turnIndex,
+                                    isMobile: isMobile,
+                                  ),
+                                TokenPairChips(
+                                  size: isMobile
+                                      ? ChatChipSize.mobile
+                                      : ChatChipSize.regular,
+                                  key: ValueKey('user-tokens-$turnIndex'),
+                                  inputKey: ValueKey(
+                                    'user-input-token-$turnIndex',
+                                  ),
+                                  outputKey: ValueKey(
+                                    'user-output-token-$turnIndex',
+                                  ),
+                                  inputTokens: userStep.inputTokens > 0
+                                      ? userStep.inputTokens
+                                      : estimatePromptTokens(promptContent),
+                                  outputTokens: userStep.outputTokens,
+                                  tooltipPrefix: 'Tin người dùng',
+                                  inputColor: chatTheme.userBubbleText
+                                      .withValues(alpha: 0.86),
+                                  outputColor: chatTheme.userBubbleText
+                                      .withValues(alpha: 0.86),
+                                  textColor: chatTheme.userBubbleText,
+                                  backgroundColor: chatTheme.userBubbleText
+                                      .withValues(alpha: 0.08),
+                                  borderColor: chatTheme.userBubbleText
+                                      .withValues(alpha: 0.22),
+                                ),
+                              ],
                             ),
                           ],
                         );
@@ -1060,6 +1074,298 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
       color: Theme.of(context).colorScheme.onSurfaceVariant,
       icon: const Icon(Icons.ios_share_rounded),
       onPressed: () => onShare(stepIndex),
+    );
+  }
+
+  /// Tách chế độ PM context (`Full`, `Delta`, `Leaf`) từ thẻ `<muop-pm-context ...>`.
+  String _extractPmContextMode(String rawContext) {
+    final tagMatch = RegExp(
+      r'<muop-pm-context\b[^>]*\bmode="([^"]+)"',
+    ).firstMatch(rawContext);
+    final tagMode = tagMatch?.group(1);
+    if (tagMode != null) {
+      switch (tagMode) {
+        case 'full':
+          return 'Full';
+        case 'delta':
+          return 'Delta';
+        case 'leaf':
+          return 'Leaf';
+        default:
+          return '';
+      }
+    }
+    if (rawContext.contains('mode="full"')) return 'Full';
+    if (rawContext.contains('mode="delta"')) return 'Delta';
+    if (rawContext.contains('mode="leaf"')) return 'Leaf';
+    return '';
+  }
+
+  /// Chip mở hộp thoại xem phần delta prompt (ngữ cảnh PM bị ẩn) trên bong bóng người dùng.
+  Widget _buildDeltaPromptChip(
+    BuildContext context, {
+    required String hiddenContext,
+    required int turnIndex,
+    required bool isMobile,
+  }) {
+    final chatTheme = context.chatTheme;
+    final highContrast = MediaQuery.highContrastOf(context);
+    final mode = _extractPmContextMode(hiddenContext);
+    final label = mode == 'Full' ? 'Delta prompt · Full' : 'Delta prompt';
+    final pillRadius = BorderRadius.circular(999);
+
+    return Tooltip(
+      message: 'Xem phần delta prompt đã ẩn',
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: pillRadius,
+          onTap: () => _showDeltaPromptDialog(context, hiddenContext),
+          child: Container(
+            key: ValueKey('user-delta-prompt-chip-$turnIndex'),
+            padding: EdgeInsets.symmetric(
+              horizontal: isMobile ? 7 : 10,
+              vertical: isMobile ? 3 : 5,
+            ),
+            decoration: BoxDecoration(
+              color: chatTheme.userBubbleText.withValues(
+                alpha: highContrast ? 0.2 : 0.10,
+              ),
+              borderRadius: pillRadius,
+              border: Border.all(
+                color: chatTheme.userBubbleText.withValues(
+                  alpha: highContrast ? 0.55 : 0.26,
+                ),
+                width: 0.85,
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.layers_outlined,
+                  size: isMobile ? 12 : 13,
+                  color: chatTheme.userBubbleText.withValues(alpha: 0.9),
+                ),
+                const SizedBox(width: 4),
+                Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: isMobile ? 11 : 12,
+                    height: isMobile ? 1.15 : 1.2,
+                    fontWeight: FontWeight.w600,
+                    color: chatTheme.userBubbleText,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Hộp thoại chỉ đọc hiển thị toàn bộ khối ngữ cảnh PM đã ẩn kèm nút sao chép.
+  void _showDeltaPromptDialog(BuildContext context, String rawContext) {
+    final mode = _extractPmContextMode(rawContext);
+    var copied = false;
+    Timer? resetTimer;
+
+    unawaited(
+      showDialog<void>(
+        context: context,
+        builder: (dialogContext) {
+          final scheme = dialogContext.scheme;
+          final textTheme = Theme.of(dialogContext).textTheme;
+          final highContrast = MediaQuery.highContrastOf(dialogContext);
+
+          return StatefulBuilder(
+            builder: (dialogContext, setDialogState) {
+              return Dialog(
+                key: const Key('delta-prompt-dialog'),
+                insetPadding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 20,
+                ),
+                backgroundColor: scheme.surfaceContainerHigh,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(16),
+                  side: BorderSide(
+                    color: highContrast
+                        ? scheme.outline
+                        : scheme.outlineVariant,
+                    width: highContrast ? 1.2 : 0.8,
+                  ),
+                ),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    maxWidth: 760,
+                    maxHeight: 580,
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 10, 6, 8),
+                        child: Wrap(
+                          alignment: WrapAlignment.spaceBetween,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          spacing: 6,
+                          runSpacing: 4,
+                          children: [
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.layers_outlined,
+                                  size: 18,
+                                  color: scheme.primary,
+                                ),
+                                const SizedBox(width: 8),
+                                Flexible(
+                                  child: Text(
+                                    'Delta prompt',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: textTheme.titleSmall?.copyWith(
+                                      fontWeight: FontWeight.w700,
+                                      color: scheme.onSurface,
+                                    ),
+                                  ),
+                                ),
+                                if (mode.isNotEmpty) ...[
+                                  const SizedBox(width: 6),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 2,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: scheme.primaryContainer,
+                                      borderRadius: BorderRadius.circular(999),
+                                      border: highContrast
+                                          ? Border.all(
+                                              color: scheme.outline,
+                                              width: 0.8,
+                                            )
+                                          : null,
+                                    ),
+                                    child: Text(
+                                      mode,
+                                      style: textTheme.labelSmall?.copyWith(
+                                        fontWeight: FontWeight.w600,
+                                        color: scheme.onPrimaryContainer,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                TextButton.icon(
+                                  key: const Key('delta-prompt-copy-btn'),
+                                  style: TextButton.styleFrom(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 4,
+                                    ),
+                                    minimumSize: Size.zero,
+                                    tapTargetSize:
+                                        MaterialTapTargetSize.shrinkWrap,
+                                    visualDensity: VisualDensity.compact,
+                                  ),
+                                  icon: Icon(
+                                    copied
+                                        ? Icons.check_rounded
+                                        : Icons.copy_rounded,
+                                    size: 16,
+                                  ),
+                                  label: Text(
+                                    copied ? 'Đã sao chép' : 'Sao chép',
+                                  ),
+                                  onPressed: () {
+                                    unawaited(
+                                      Clipboard.setData(
+                                        ClipboardData(text: rawContext),
+                                      ),
+                                    );
+                                    resetTimer?.cancel();
+                                    setDialogState(() => copied = true);
+                                    resetTimer = Timer(
+                                      const Duration(milliseconds: 1800),
+                                      () {
+                                        if (!dialogContext.mounted) return;
+                                        setDialogState(() => copied = false);
+                                      },
+                                    );
+                                  },
+                                ),
+                                IconButton(
+                                  key: const Key('delta-prompt-close-btn'),
+                                  tooltip: 'Đóng',
+                                  visualDensity: VisualDensity.compact,
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints(
+                                    minWidth: 32,
+                                    minHeight: 32,
+                                  ),
+                                  icon: const Icon(Icons.close_rounded),
+                                  onPressed: () =>
+                                      Navigator.of(dialogContext).pop(),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                      Divider(
+                        height: 1,
+                        color: highContrast
+                            ? scheme.outline
+                            : scheme.outlineVariant,
+                      ),
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.all(16),
+                          child: Container(
+                            decoration: BoxDecoration(
+                              color: scheme.surfaceContainerLowest,
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                color: highContrast
+                                    ? scheme.outline
+                                    : scheme.outlineVariant,
+                                width: 0.85,
+                              ),
+                            ),
+                            child: SingleChildScrollView(
+                              padding: const EdgeInsets.all(14),
+                              child: SelectableText(
+                                rawContext,
+                                key: const Key('delta-prompt-content'),
+                                style: TextStyle(
+                                  fontFamily: 'monospace',
+                                  fontSize: 12.5,
+                                  height: 1.45,
+                                  color: scheme.onSurface,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          );
+        },
+      ).whenComplete(() {
+        resetTimer?.cancel();
+      }),
     );
   }
 }

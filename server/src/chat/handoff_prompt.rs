@@ -366,6 +366,7 @@ mod tests {
             file_names: Vec::new(),
             agy_result: None,
             pm_mode: false,
+            hidden_pm_context: String::new(),
         }
     }
 

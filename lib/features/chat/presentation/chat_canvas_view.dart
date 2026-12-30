@@ -146,6 +146,8 @@ class ChatCanvasView extends StatefulWidget {
     required this.onStartNewConversation,
     required this.onSendMessage,
     this.agyAccountId,
+    this.newChatPmMode = false,
+    this.onNewChatPmModeChanged,
     this.onAgyAccountChanged,
     this.agySandboxModels = const [],
     this.claudeSandboxModels = const [],
@@ -257,6 +259,10 @@ class ChatCanvasView extends StatefulWidget {
   /// Tài khoản sandbox của model đang chọn (agy, Claude Code hoặc Codex; null = tài khoản chính).
   /// Tên giữ nguyên từ bản chỉ có agy; giá trị luôn đi cùng provider của [selectedModel].
   final String? agyAccountId;
+
+  /// PM Mode đang bật cho chat mới (chưa có conversation); [onNewChatPmModeChanged] null thì không hiện nút.
+  final bool newChatPmMode;
+  final ValueChanged<bool>? onNewChatPmModeChanged;
 
   /// Gọi khi người dùng chọn nhóm model của một tài khoản (hoặc tài khoản chính = null) trong menu CLI.
   final ValueChanged<String?>? onAgyAccountChanged;

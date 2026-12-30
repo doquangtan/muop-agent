@@ -1705,6 +1705,7 @@ mod tool_result_tests {
         };
         let mut steps = vec![AgentStep {
             tool_calls: vec![call("toolu_img"), call("toolu_txt")],
+            hidden_pm_context: String::new(),
             ..Default::default()
         }];
         attach_tool_images(&mut steps, &images, "sess-1");
@@ -1771,6 +1772,7 @@ mod tool_result_tests {
             file_names: Vec::new(),
             agy_result: None,
             pm_mode: false,
+            hidden_pm_context: String::new(),
         }];
         attach_tool_results(&mut steps, &results);
         assert!(steps[0].tool_calls[0].result_brief.contains("jobId=job-7"));

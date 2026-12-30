@@ -63,8 +63,11 @@ Future<ChatDispatchOutcome> dispatchChatPrompt({
   String? agentName,
   List<ChatImageAttachment> images = const [],
   String? clientMessageId,
+  bool newChatPmMode = false,
 }) async {
   final base = splitModelAccount(model).base;
+  // PM Mode chỉ gắn vào lượt đầu của chat mới (chưa có conversationId); đường bàn giao không dùng.
+  final pmMode = newChatPmMode && conversationId.isEmpty;
   final provider = providerOfModel(base);
   final accountCapable = modelSupportsAccount(base);
   final chosen = (conversationId.isNotEmpty && accountCapable)
@@ -186,6 +189,7 @@ Future<ChatDispatchOutcome> dispatchChatPrompt({
             model: base,
             images: images,
             clientMessageId: clientMessageId,
+            pmMode: pmMode,
           ),
         );
       }
@@ -200,6 +204,7 @@ Future<ChatDispatchOutcome> dispatchChatPrompt({
           model: qualifyModelAccount(base, newAccount),
           images: images,
           clientMessageId: clientMessageId,
+          pmMode: pmMode,
         ),
       );
     }
@@ -214,6 +219,7 @@ Future<ChatDispatchOutcome> dispatchChatPrompt({
       model: base,
       images: images,
       clientMessageId: clientMessageId,
+      pmMode: pmMode,
     ),
   );
 }
@@ -234,6 +240,7 @@ abstract interface class AgyAccountAwareChatRepository
     String? model,
     List<ChatImageAttachment> images = const [],
     String? clientMessageId,
+    bool pmMode = false,
   });
 
   /// Như [ChatRepository.sendHandoffPrompt], kèm `agyAccountId` của đích khi model là agy
@@ -256,6 +263,7 @@ abstract interface class AgyAccountAwareChatRepository
 abstract class ChatRepository {
   Stream<ChatTurnStreamState> get chatStream;
 
+  /// [pmMode] = true bật PM Mode cho conversation vừa tạo (chỉ dùng ở lượt đầu của chat mới).
   Future<ChatSendResult> sendRemoteChatPrompt({
     required String address,
     required String prompt,
@@ -265,6 +273,7 @@ abstract class ChatRepository {
     String? model,
     List<ChatImageAttachment> images = const [],
     String? clientMessageId,
+    bool pmMode = false,
   });
 
   /// Gửi lượt sang provider khác với conversation đang mở (agy ↔ Claude) bằng bàn giao

@@ -58,6 +58,8 @@ extension _CanvasExtTurns on _ChatCanvasViewState {
       step.agyResult?.toolUseId,
       step.agyResult?.completedAt,
       step.agyResult?.duration,
+      step.pmMode,
+      step.hiddenPmContext,
     ),
     step.imageCount,
     Object.hashAll(step.imageUrls),

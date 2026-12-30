@@ -34,6 +34,7 @@ class OutgoingMessage {
     this.draftId = '',
     this.serverAddress = '',
     this.agyAccountId = '',
+    this.pmMode = false,
   });
 
   /// Mã phía app (`clientMessageId`), gửi kèm mỗi lần gửi và thử lại để máy chủ không tạo lượt trùng.
@@ -66,6 +67,9 @@ class OutgoingMessage {
 
   /// Tài khoản agy sandbox đã chọn cho lượt đầu của chat mới (rỗng = tài khoản chính); dùng lại khi thử lại.
   final String agyAccountId;
+
+  /// Lượt đầu của chat mới bật PM Mode (gửi `pmMode: true`); gửi lại giữ nguyên.
+  final bool pmMode;
 
   int get imageCount => images.length;
 
@@ -111,6 +115,7 @@ class OutgoingMessage {
       draftId: draftId ?? this.draftId,
       serverAddress: serverAddress ?? this.serverAddress,
       agyAccountId: agyAccountId,
+      pmMode: pmMode,
     );
   }
 }

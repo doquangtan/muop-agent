@@ -20,20 +20,45 @@ const pmMutatingTools = <String>{
   'pm_report_verification',
 };
 
+/// Tool MCP chỉ đọc hoặc nhận sự kiện nhưng vẫn "liên quan" tới kế hoạch: dùng để quyết định lượt nào mang
+/// thẻ kế hoạch (xem [pmTouchOfActions] với `includeReads`). Không làm lượt hiện chip Sơ đồ phân rã.
+const pmReadTools = <String>{
+  'delegate_plan_status',
+  'delegate_status',
+  'delegate_wait',
+  'pm_next_event',
+};
+
 /// Kế hoạch và task PM mà các tool PM trong một lượt đã tác động tới.
-/// `delegate_start`, `delegate_reply`, `delegate_cancel` chỉ có `taskId`; `pm_*` có `planId`.
+/// `delegate_start`, `delegate_reply`, `delegate_cancel` chỉ có `taskId`; `pm_*` có `planId`;
+/// `pm_next_event` chỉ có `parentConversationId` (khi tính cả tool đọc).
 class PmToolTouch {
-  const PmToolTouch({this.planIds = const {}, this.taskIds = const {}});
+  const PmToolTouch({
+    this.planIds = const {},
+    this.taskIds = const {},
+    this.parentIds = const {},
+  });
 
   final Set<String> planIds;
   final Set<String> taskIds;
 
-  bool get isEmpty => planIds.isEmpty && taskIds.isEmpty;
+  /// `parentConversationId` của các tool đọc/nhận sự kiện (chỉ khi `includeReads`).
+  final Set<String> parentIds;
 
-  /// Kế hoạch có bị tool PM của lượt tác động không: trùng `planId`, hoặc có task trùng `taskId`.
+  bool get isEmpty => planIds.isEmpty && taskIds.isEmpty && parentIds.isEmpty;
+
+  /// Kế hoạch có bị tool PM của lượt tác động không: trùng `planId`, có task trùng `taskId`, hoặc (tool đọc)
+  /// cùng `parentConversationId` với kế hoạch.
   bool matches(PmPlan plan) {
     if (planIds.contains(plan.planId)) return true;
-    return plan.tasks.any((t) => t.taskId.isNotEmpty && taskIds.contains(t.taskId));
+    if (parentIds.isNotEmpty &&
+        (parentIds.contains(plan.parentConversationId) ||
+            parentIds.contains(plan.rootConversationId))) {
+      return true;
+    }
+    return plan.tasks.any(
+      (t) => t.taskId.isNotEmpty && taskIds.contains(t.taskId),
+    );
   }
 }
 
@@ -47,7 +72,9 @@ class PmToolTouch {
     final inner = call.args['Arguments'];
     return (
       tool: tool,
-      args: inner is Map ? inner.cast<String, dynamic>() : const <String, dynamic>{},
+      args: inner is Map
+          ? inner.cast<String, dynamic>()
+          : const <String, dynamic>{},
     );
   }
   const prefix = 'mcp__${_pmMcpServer}__';
@@ -58,18 +85,32 @@ class PmToolTouch {
 }
 
 /// Gom `planId`/`taskId` từ các tool PM làm thay đổi trạng thái trong danh sách actions của một lượt.
-PmToolTouch pmTouchOfActions(Iterable<TurnAction> actions) {
+/// `includeReads` tính thêm tool đọc/nhận sự kiện ([pmReadTools]) để biết lượt nào "đụng tới" kế hoạch
+/// (dùng cho vị trí thẻ kế hoạch, không dùng cho chip Sơ đồ phân rã).
+PmToolTouch pmTouchOfActions(
+  Iterable<TurnAction> actions, {
+  bool includeReads = false,
+}) {
   final planIds = <String>{};
   final taskIds = <String>{};
+  final parentIds = <String>{};
   for (final action in actions) {
     final call = action.toolCall;
     if (call == null) continue;
     final parsed = _muopMcpCall(call);
-    if (parsed == null || !pmMutatingTools.contains(parsed.tool)) continue;
+    if (parsed == null) continue;
+    final isRead = pmReadTools.contains(parsed.tool);
+    if (!pmMutatingTools.contains(parsed.tool) && !(includeReads && isRead)) {
+      continue;
+    }
     final planId = parsed.args['planId'];
     if (planId is String && planId.isNotEmpty) planIds.add(planId);
     final taskId = parsed.args['taskId'];
     if (taskId is String && taskId.isNotEmpty) taskIds.add(taskId);
+    if (isRead) {
+      final parent = parsed.args['parentConversationId'];
+      if (parent is String && parent.isNotEmpty) parentIds.add(parent);
+    }
   }
-  return PmToolTouch(planIds: planIds, taskIds: taskIds);
+  return PmToolTouch(planIds: planIds, taskIds: taskIds, parentIds: parentIds);
 }

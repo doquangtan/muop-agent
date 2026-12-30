@@ -1229,6 +1229,19 @@ extension _CanvasExtComposer on _ChatCanvasViewState {
             connectEvents: widget.connectEvents,
           ),
         ),
+      if ((widget.session == null || widget.session!.id.isEmpty) &&
+          widget.isNewConversationMode &&
+          widget.onNewChatPmModeChanged != null)
+        // Chat mới: chưa có conversation nên chỉ giữ lựa chọn ở bản nháp, lượt đầu gửi `pmMode: true`
+        _lockInteractiveArea(
+          locked: composerLocked || widget.isSending,
+          child: NewChatPmModeChip(
+            serverAddress: widget.serverBaseUrl,
+            enabled: widget.newChatPmMode,
+            onChanged: widget.onNewChatPmModeChanged!,
+            repository: widget.pmPlansRepository,
+          ),
+        ),
       if (widget.session != null && widget.session!.id.isNotEmpty)
         _lockInteractiveArea(
           locked: composerLocked || isTurnRunning || _isPmControlsLocked,

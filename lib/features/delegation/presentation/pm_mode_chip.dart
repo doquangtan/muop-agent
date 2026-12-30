@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
+import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/delegation/data/delegation_repository.dart';
 import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
 
@@ -286,6 +287,136 @@ class _PmModeChipState extends State<PmModeChip> {
                   color: enabled
                       ? scheme.onPrimaryContainer
                       : scheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+
+/// Nút bật PM Mode cho chat MỚI (chưa có conversation): chỉ giữ lựa chọn cục bộ ở bản nháp, lượt đầu gửi
+/// `pmMode: true` và máy chủ lưu trạng thái cho conversation vừa tạo (sau đó [PmModeChip] thay thế).
+/// Hỏi máy chủ một lần xem tính năng PM có bật trong Cài đặt không; tắt thì báo ngay thay vì bật giả.
+class NewChatPmModeChip extends StatefulWidget {
+  const NewChatPmModeChip({
+    super.key,
+    required this.serverAddress,
+    required this.enabled,
+    required this.onChanged,
+    this.repository = const DelegationRepository(),
+  });
+
+  final String serverAddress;
+  final bool enabled;
+  final ValueChanged<bool> onChanged;
+  final DelegationRepository repository;
+
+  @override
+  State<NewChatPmModeChip> createState() => _NewChatPmModeChipState();
+}
+
+class _NewChatPmModeChipState extends State<NewChatPmModeChip> {
+  bool _loading = true;
+
+  /// `null` = chưa biết (lỗi mạng): vẫn cho bật, máy chủ quyết định lúc gửi.
+  bool? _featureEnabled;
+  int _seq = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void didUpdateWidget(covariant NewChatPmModeChip oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.serverAddress != widget.serverAddress) _load();
+  }
+
+  Future<void> _load() async {
+    final seq = ++_seq;
+    setState(() => _loading = true);
+    final featureEnabled = await widget.repository.fetchPmFeatureEnabled(
+      widget.serverAddress,
+    );
+    if (!mounted || seq != _seq) return;
+    setState(() {
+      _loading = false;
+      _featureEnabled = featureEnabled;
+    });
+  }
+
+  void _toggle() {
+    final next = !widget.enabled;
+    if (next && _featureEnabled == false) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(
+          content: Text('PM Mode đang tắt trong Cài đặt → Điều phối model.'),
+        ),
+      );
+      return;
+    }
+    widget.onChanged(next);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = context.scheme;
+    final on = widget.enabled;
+    final unavailable = _featureEnabled == false;
+    final fg = on ? scheme.onPrimaryContainer : scheme.onSurfaceVariant;
+    final tooltip = unavailable
+        ? 'PM Mode đang tắt trong Cài đặt → Điều phối model.'
+        : on
+        ? 'Chat mới sẽ chạy ở PM Mode: model đóng vai Project Manager, tự phân rã và giao task. Bấm để tắt.'
+        : 'Bật PM Mode cho chat mới: model đóng vai Project Manager, tự phân rã và giao task qua MCP delegate_*.';
+    return Tooltip(
+      message: tooltip,
+      child: InkWell(
+        key: const Key('new-chat-pm-mode-chip'),
+        borderRadius: BorderRadius.circular(14),
+        onTap: _loading ? null : _toggle,
+        child: AnimatedContainer(
+          duration: reduceMotionOf(context)
+              ? Duration.zero
+              : const Duration(milliseconds: 160),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+          margin: const EdgeInsets.symmetric(horizontal: 2),
+          decoration: BoxDecoration(
+            color: on
+                ? scheme.primaryContainer
+                : scheme.surfaceContainerHighest.withValues(
+                    alpha: unavailable ? 0.25 : 0.45,
+                  ),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(
+              color: on
+                  ? scheme.primary.withValues(alpha: 0.6)
+                  : Colors.transparent,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (_loading)
+                const SizedBox(
+                  width: 12,
+                  height: 12,
+                  child: ThrottledSpinner(strokeWidth: 1.8),
+                )
+              else
+                Icon(Icons.account_tree_rounded, size: 14, color: fg),
+              const SizedBox(width: 4),
+              Text(
+                on ? 'PM · chat mới' : 'PM',
+                style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                  fontWeight: FontWeight.w700,
+                  color: unavailable ? fg.withValues(alpha: 0.55) : fg,
                 ),
               ),
             ],

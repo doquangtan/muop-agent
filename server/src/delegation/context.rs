@@ -1,7 +1,7 @@
 //! Sinh ngữ cảnh delta PM Mode (`<muop-pm-context>...</muop-pm-context>`) để model
 //! hiểu vai trò Project Manager, bảng model theo priority, hạn mức `maxDepth` / `maxSubagents`
 //! và các MCP tool `delegate_*` (gọi qua API của `muop-agent`).
-//! Đồng thời cung cấp hàm `strip_pm_context` để ẩn khối này khỏi bong bóng chat người dùng.
+//! Tách và giữ lại khối này khi ẩn khỏi bong bóng chat người dùng.
 
 use super::quota_guard::CeilingView;
 use crate::models::{DelegationModelRule, DelegationSettings};
@@ -397,19 +397,18 @@ Cập nhật ngữ cảnh PM Mode:\n{}\n\
     (block, hash, snap_json)
 }
 
-/// Tách bỏ `<muop-pm-context ...>...</muop-pm-context>` khỏi nội dung bước người dùng khi hiển thị.
-/// Trả về `(clean_text, had_pm_context)`.
-pub fn strip_pm_context(input: &str) -> (String, bool) {
-    let mut found = false;
+/// Tách nội dung hiển thị và các khối ngữ cảnh PM đầy đủ theo thứ tự xuất hiện.
+pub fn extract_pm_context(input: &str) -> (String, Option<String>) {
+    let mut blocks = Vec::new();
     let mut rest = input;
     let mut out = String::with_capacity(input.len());
 
     while let Some(start) = rest.find(PM_TAG_OPEN) {
-        found = true;
         out.push_str(&rest[..start]);
         let after_start = &rest[start..];
         if let Some(end_rel) = after_start.find(PM_TAG_CLOSE) {
-            let after_close = &after_start[end_rel + PM_TAG_CLOSE.len()..];
+            let (block, after_close) = after_start.split_at(end_rel + PM_TAG_CLOSE.len());
+            blocks.push(block.trim());
             rest = after_close.trim_start_matches(['\r', '\n']);
         } else {
             // Thẻ mở chưa đóng (hiếm gặp): dừng để không làm mất nội dung thật
@@ -419,10 +418,23 @@ pub fn strip_pm_context(input: &str) -> (String, bool) {
         }
     }
     out.push_str(rest);
-    if found {
-        (out.trim().to_string(), true)
+    if blocks.is_empty() {
+        (input.to_string(), None)
     } else {
-        (input.to_string(), false)
+        (out.trim().to_string(), Some(blocks.join("\n\n")))
+    }
+}
+
+/// Tách bỏ ngữ cảnh PM và giữ cờ nhận diện cũ cho cả thẻ mở chưa đóng.
+#[allow(dead_code)]
+pub fn strip_pm_context(input: &str) -> (String, bool) {
+    let (clean, blocks) = extract_pm_context(input);
+    if blocks.is_some() {
+        (clean, true)
+    } else if input.contains(PM_TAG_OPEN) {
+        (clean.trim().to_string(), true)
+    } else {
+        (clean, false)
     }
 }
 
@@ -496,6 +508,50 @@ mod tests {
         let (clean, had) = strip_pm_context(raw);
         assert!(!had);
         assert_eq!(clean, "Bình thường");
+    }
+
+    #[test]
+    fn extract_retains_full_and_delta_blocks() {
+        for mode in ["full", "delta"] {
+            let block = format!(
+                "<muop-pm-context version=\"1\" mode=\"{mode}\">\nNgữ cảnh PM\n</muop-pm-context>"
+            );
+            let raw = format!("  {block}\r\n\r\nYêu cầu gốc  ");
+            assert_eq!(
+                extract_pm_context(&raw),
+                ("Yêu cầu gốc".into(), Some(block))
+            );
+        }
+    }
+
+    #[test]
+    fn extract_joins_multiple_blocks_in_input_order() {
+        let full = r#"<muop-pm-context mode="full">Ngữ cảnh đầy đủ</muop-pm-context>"#;
+        let delta = r#"<muop-pm-context mode="delta">Ngữ cảnh bổ sung</muop-pm-context>"#;
+        let raw = format!("{full}\nYêu cầu {delta}\r\ngốc");
+        assert_eq!(
+            extract_pm_context(&raw),
+            ("Yêu cầu gốc".into(), Some(format!("{full}\n\n{delta}")))
+        );
+    }
+
+    #[test]
+    fn extract_preserves_input_without_complete_blocks() {
+        for raw in ["  Yêu cầu gốc\n", "  Yêu cầu <muop-pm-context chưa đóng\n"] {
+            assert_eq!(extract_pm_context(raw), (raw.into(), None));
+        }
+        let raw = "  Yêu cầu <muop-pm-context chưa đóng\n";
+        assert_eq!(strip_pm_context(raw), (raw.trim().into(), true));
+    }
+
+    #[test]
+    fn extract_keeps_unclosed_tail_after_complete_block() {
+        let block = r#"<muop-pm-context mode="delta">PM active</muop-pm-context>"#;
+        let tail = "Yêu cầu <muop-pm-context chưa đóng";
+        assert_eq!(
+            extract_pm_context(&format!("{block}\n\n{tail}")),
+            (tail.into(), Some(block.into()))
+        );
     }
 
     #[test]

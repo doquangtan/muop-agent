@@ -185,6 +185,7 @@ class AgentStep {
     this.fileNames = const [],
     this.agyResult,
     this.pmMode = false,
+    this.hiddenPmContext = '',
     this.stepId = '',
     this.clientMessageId = '',
   });
@@ -225,6 +226,9 @@ class AgentStep {
   /// `true` nếu tin nhắn người dùng này gửi ở chế độ Project Manager (PM Mode)
   final bool pmMode;
 
+  /// Khối ngữ cảnh PM đã ẩn kèm theo tin nhắn người dùng (vd. `<muop-pm-context ...>...</muop-pm-context>`)
+  final String hiddenPmContext;
+
   /// Định danh ổn định do server cấp cho bước (giữ nguyên khi nội dung/trạng thái đổi); rỗng với dữ liệu cũ
   final String stepId;
 
@@ -255,6 +259,7 @@ class AgentStep {
     List<String>? imageUrls,
     List<String>? fileNames,
     bool? pmMode,
+    String? hiddenPmContext,
     String? stepId,
     String? clientMessageId,
   }) {
@@ -282,6 +287,7 @@ class AgentStep {
       imageUrls: imageUrls ?? this.imageUrls,
       fileNames: fileNames ?? this.fileNames,
       pmMode: pmMode ?? this.pmMode,
+      hiddenPmContext: hiddenPmContext ?? this.hiddenPmContext,
       stepId: stepId ?? this.stepId,
       clientMessageId: clientMessageId ?? this.clientMessageId,
     );
@@ -311,6 +317,7 @@ class AgentStep {
     'imageUrls': imageUrls,
     'fileNames': fileNames,
     if (pmMode) 'pmMode': pmMode,
+    if (hiddenPmContext.isNotEmpty) 'hiddenPmContext': hiddenPmContext,
     if (stepId.isNotEmpty) 'stepId': stepId,
     if (clientMessageId.isNotEmpty) 'clientMessageId': clientMessageId,
   };
@@ -362,6 +369,7 @@ class AgentStep {
               .toList() ??
           const [],
       pmMode: json['pmMode'] == true,
+      hiddenPmContext: (json['hiddenPmContext'] as String?) ?? '',
       stepId: '${json['stepId'] ?? ''}',
       clientMessageId: '${json['clientMessageId'] ?? ''}',
     );

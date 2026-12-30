@@ -441,6 +441,7 @@ pub(super) fn scan_agy_sessions_in_roots(
                         file_names: Vec::new(),
                         agy_result: None,
                         pm_mode: false,
+                        hidden_pm_context: String::new(),
                     });
                 }
             }

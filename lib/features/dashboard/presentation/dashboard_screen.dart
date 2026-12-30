@@ -220,6 +220,16 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
       ? _newChatAccountId
       : null;
 
+  /// PM Mode bật cho chat mới, gắn với `_newChatPmDraftId`: đổi bản nháp (mở hội thoại khác, tạo chat mới,
+  /// sau lượt đầu) thì tự tắt. Lượt đầu gửi `pmMode: true`; sau đó trạng thái PM do máy chủ giữ theo conversation.
+  bool _newChatPmMode = false;
+  String _newChatPmDraftId = '';
+
+  bool get _pendingPmMode =>
+      _isNewConversationMode &&
+      _newChatPmMode &&
+      _newChatPmDraftId == _currentDraftId;
+
   /// Tài khoản đang gắn với từng hội thoại có sẵn (`''` = tài khoản chính), đọc từ máy chủ một lần
   /// khi mở hội thoại hoặc biết sau lượt bàn giao. Mỗi hội thoại chỉ thuộc một provider nên một bảng đủ dùng.
   final Map<String, String> _convAccount = {};
@@ -1731,6 +1741,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     required String agentName,
     required String clientMessageId,
     String accountId = '',
+    bool pmMode = false,
   }) async {
     // Model khác provider với conversation đang mở, hoặc cùng provider nhưng khác tài khoản (Main ↔ sandbox,
     // sandbox ↔ sandbox): lượt đi qua bàn giao (continuation). Conversation đích trả về được giao diện chuyển sang.
@@ -1747,6 +1758,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
           ? null
           : _chosenAccount[conversationId],
       newChatAccountId: accountId,
+      newChatPmMode: pmMode,
       agentName: agentName,
       images: images,
       clientMessageId: clientMessageId,
@@ -1845,6 +1857,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
         ? pendingAccount
         : '';
 
+    final newChatPmMode = isNewChat && _pendingPmMode;
+
     final now = DateTime.now();
     final outgoing = OutgoingMessage(
       id: clientMessageId,
@@ -1861,6 +1875,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
       draftId: isNewChat ? draftId : '',
       serverAddress: _serverAddress,
       agyAccountId: newChatAccountId,
+      pmMode: newChatPmMode,
     );
 
     _sendDispatchBusy = true;
@@ -1895,6 +1910,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
         agentName: _selectedAgent,
         clientMessageId: clientMessageId,
         accountId: newChatAccountId,
+        pmMode: newChatPmMode,
       );
     } finally {
       _sendDispatchBusy = false;
@@ -2234,6 +2250,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
         agentName: failed.agentName,
         clientMessageId: failed.id,
         accountId: failed.agyAccountId,
+        pmMode: failed.pmMode,
       );
     } finally {
       _sendDispatchBusy = false;
@@ -4546,6 +4563,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
           _startNewConversationInProject(_activeChatProject),
       onSendMessage: _handleSendPrompt,
       agyAccountId: _openAccountId,
+      newChatPmMode: _pendingPmMode,
+      onNewChatPmModeChanged: (on) => setState(() {
+        _newChatPmMode = on;
+        _newChatPmDraftId = _currentDraftId;
+      }),
       // Luôn truyền: chat có sẵn đổi tài khoản (agy, Claude Code, Codex) thì lượt kế đi qua bàn giao liên tục
       agySandboxModels: _agySandboxModels,
       claudeSandboxModels: _claudeSandboxModels,

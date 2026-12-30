@@ -1073,6 +1073,7 @@ mod agy_tool_result_tests {
             file_names: Vec::new(),
             agy_result,
             pm_mode: false,
+            hidden_pm_context: String::new(),
         }
     }
 

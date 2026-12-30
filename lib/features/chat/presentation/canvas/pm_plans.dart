@@ -94,8 +94,7 @@ extension _CanvasExtPmPlans on _ChatCanvasViewState {
     }
     if (sid.isNotEmpty) {
       final syncLocked = _isSyncLocked;
-      for (final plan in _pmPlansOfTurn(turn)) {
-        if (!plan.isActive) continue;
+      for (final plan in _pmPlansOfBannerTurn(turn)) {
         banners.add(
           Padding(
             key: ValueKey('pm-plan-banner-${plan.planId}'),
@@ -122,6 +121,39 @@ extension _CanvasExtPmPlans on _ChatCanvasViewState {
       }
     }
     return banners;
+  }
+
+  /// Kế hoạch đang hoạt động mà thẻ kế hoạch nằm ở [turn]: lượt AI GẦN NHẤT lập kế hoạch hoặc dùng tool MCP
+  /// liên quan tới nó (`delegate_submit_plan`, `pm_*`, `delegate_*` theo `planId`/`taskId`, và tool đọc như
+  /// `pm_next_event`, `delegate_plan_status`). Nhờ vậy thẻ đi theo lượt mới nhất của điều phối viên thay vì
+  /// ở lại lượt cũ. Không có lượt nào khớp thì rơi về lượt lập kế hoạch (theo thời điểm tạo).
+  List<PmPlan> _pmPlansOfBannerTurn(_ChatTurnGroup turn) {
+    if (_pmPlans.isEmpty) return const <PmPlan>[];
+    final result = <PmPlan>[];
+    for (final plan in _pmPlans) {
+      if (!plan.isActive || plan.status == 'rejected') continue;
+      if (_pmPlanBannerTurnIndex(plan) == turn.turnIndex) result.add(plan);
+    }
+    return result;
+  }
+
+  /// `turnIndex` của lượt mang thẻ kế hoạch (xem [_pmPlansOfBannerTurn]); `null` nếu không có lượt nào.
+  int? _pmPlanBannerTurnIndex(PmPlan plan) {
+    final turns = _cachedAllTurns;
+    for (var i = turns.length - 1; i >= 0; i--) {
+      final turn = turns[i];
+      final span = turnSpan(
+        agentSteps: turn.agentSteps,
+        userStep: turn.userStep,
+        nextStart: turn.nextTurnStart,
+      );
+      if (_pmPlanInTurn(plan, span)) return turn.turnIndex;
+      if (turn.agentSteps.isEmpty) continue;
+      if (pmTouchOfActions(turn.actions, includeReads: true).matches(plan)) {
+        return turn.turnIndex;
+      }
+    }
+    return null;
   }
 
   bool _pmPlanInTurn(PmPlan plan, TurnSpan span) {

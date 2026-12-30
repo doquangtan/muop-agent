@@ -209,6 +209,7 @@ pub(super) fn parse_single_agent_step(
         model_effort: String::new(),
         provider: String::new(),
         pm_mode: false,
+        hidden_pm_context: String::new(),
     }
 }
 

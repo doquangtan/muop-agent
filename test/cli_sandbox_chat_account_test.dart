@@ -39,6 +39,7 @@ class _BaseRepo implements ChatRepository {
     String? model,
     List<ChatImageAttachment> images = const [],
     String? clientMessageId,
+    bool pmMode = false,
   }) async {
     calls.add(_Call('send', model ?? '', conversationId: conversationId ?? ''));
     return _ok('new-conv');
@@ -127,6 +128,7 @@ class _AwareRepo extends _BaseRepo
     String? model,
     List<ChatImageAttachment> images = const [],
     String? clientMessageId,
+    bool pmMode = false,
   }) async {
     calls.add(
       _Call(

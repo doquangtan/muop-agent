@@ -20,6 +20,7 @@ Map<String, dynamic> buildChatSendPayload({
   List<ChatImageAttachment> images = const [],
   String? clientMessageId,
   String? agyAccountId,
+  bool pmMode = false,
 }) {
   final payload = <String, dynamic>{
     'prompt': prompt,
@@ -30,6 +31,8 @@ Map<String, dynamic> buildChatSendPayload({
     'images': images.map((image) => image.toJson()).toList(),
     if (clientMessageId != null && clientMessageId.isNotEmpty)
       'clientMessageId': clientMessageId,
+    // Chỉ lượt đầu của chat mới bật PM Mode: server lưu trạng thái cho conversation vừa tạo.
+    if (pmMode) 'pmMode': true,
   };
   return applyAgyAccountField(
     payload,
@@ -87,11 +90,13 @@ class ChatRepositoryImpl
     String? model,
     List<ChatImageAttachment> images = const [],
     String? clientMessageId,
+    bool pmMode = false,
   }) => sendRemoteChatPromptWithAgyAccount(
     address: address,
     prompt: prompt,
     projectPath: projectPath,
     agyAccountId: null,
+    pmMode: pmMode,
     conversationId: conversationId,
     agentName: agentName,
     model: model,
@@ -110,6 +115,7 @@ class ChatRepositoryImpl
     String? model,
     List<ChatImageAttachment> images = const [],
     String? clientMessageId,
+    bool pmMode = false,
   }) async {
     final baseUrl = normalizeBaseUrl(address);
     try {
@@ -127,6 +133,7 @@ class ChatRepositoryImpl
           images: images,
           clientMessageId: clientMessageId,
           agyAccountId: agyAccountId,
+          pmMode: pmMode,
         ),
         timeout: sendTimeout,
       );

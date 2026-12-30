@@ -99,7 +99,7 @@ fn open() -> Result<Connection> {
     init(Connection::open(path)?)
 }
 
-fn init(db: Connection) -> Result<Connection> {
+fn init(mut db: Connection) -> Result<Connection> {
     db.busy_timeout(Duration::from_secs(8))?;
     db.execute_batch("
         PRAGMA journal_mode=WAL;
@@ -143,6 +143,17 @@ fn init(db: Connection) -> Result<Connection> {
         CREATE TEMP TABLE scanned(
             member TEXT PRIMARY KEY, kind TEXT, epoch TEXT, first INTEGER, total INTEGER, start INTEGER
         );")?;
+    let ver: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if ver < 1 {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Kết nối khác có thể đã nâng phiên bản trong lúc chờ khóa ghi.
+        let ver: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if ver < 1 {
+            tx.execute("UPDATE sources SET epoch = '__rescan_v1__'", [])?;
+            tx.execute_batch("PRAGMA user_version = 1;")?;
+        }
+        tx.commit()?;
+    }
     Ok(db)
 }
 
@@ -1165,6 +1176,68 @@ mod tests {
         let latest = get(&db, &ack, 0);
         assert_eq!(latest["upserts"][0]["clientMessageId"], "m");
         assert!(latest["upserts"][1].get("clientMessageId").is_none());
+    }
+
+    #[test]
+    fn pm_context_migration_preserves_step_and_message_ids() {
+        let path = std::env::temp_dir().join(format!("sync-{}.sqlite", Uuid::new_v4()));
+        let mut db = init(Connection::open(&path).unwrap()).unwrap();
+        let mut step = AgentStep {
+            step_type: "USER_INPUT".into(),
+            content: "Yêu cầu gốc".into(),
+            pm_mode: true,
+            ..Default::default()
+        };
+        db.execute("INSERT INTO scanned VALUES('r','agy','a',0,1,0)", [])
+            .unwrap();
+        stage(&db, "r", "r", 0, step.clone()).unwrap();
+        db.execute(
+            "UPDATE incoming SET body=json_set(body,'$.clientMessageId','m')",
+            [],
+        )
+        .unwrap();
+        let (head, _) = commit(&mut db, "r", META).unwrap();
+        let old = freeze(&mut db, "r", None, "old", &Value::Null).unwrap();
+        let old_step = &get(&db, &old, 0)["upserts"][0];
+        assert!(old_step.get("hiddenPmContext").is_none());
+        let step_id = old_step["stepId"].clone();
+        db.execute_batch("PRAGMA user_version = 0;").unwrap();
+        drop(db);
+
+        let mut db = init(Connection::open(&path).unwrap()).unwrap();
+        let epoch = |db: &Connection| {
+            db.query_row("SELECT epoch FROM sources", [], |r| r.get::<_, String>(0))
+                .unwrap()
+        };
+        assert_eq!(epoch(&db), "__rescan_v1__");
+        db.execute("INSERT INTO scanned VALUES('r','agy','a',0,1,0)", [])
+            .unwrap();
+        let block = r#"<muop-pm-context mode="delta">PM active</muop-pm-context>"#;
+        step.content = format!("{block}\n\n{}", step.content);
+        stage(&db, "r", "r", 0, step).unwrap();
+        link_messages(&db, "r", "r", &[]).unwrap();
+        commit(&mut db, "r", META).unwrap();
+        let delta = freeze(
+            &mut db,
+            "r",
+            Some(&head.cursor(head.rev)),
+            "new",
+            &Value::Null,
+        )
+        .unwrap();
+        let delta = get(&db, &delta, 0);
+        let step = &delta["upserts"][0];
+        assert_eq!(step["stepId"], step_id);
+        assert_eq!(step["clientMessageId"], "m");
+        assert_eq!(step["content"], "Yêu cầu gốc");
+        assert_eq!(step["hiddenPmContext"], block);
+        assert_eq!(delta["removedStepIds"], json!([]));
+        drop(db);
+
+        let db = init(Connection::open(&path).unwrap()).unwrap();
+        assert_eq!(epoch(&db), "a");
+        drop(db);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

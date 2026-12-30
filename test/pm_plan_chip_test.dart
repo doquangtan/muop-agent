@@ -23,16 +23,14 @@ class _PlanRepo extends DelegationRepository {
   Future<List<PmPlan>> fetchPlansForParent(
     String address, {
     required String parentConversationId,
-  }) async =>
-      plans;
+  }) async => plans;
 
   @override
   Future<PmPlan?> fetchLatestPlan(
     String address, {
     String? parentConversationId,
     String? planId,
-  }) async =>
-      latest;
+  }) async => latest;
 }
 
 PmPlan _plan({
@@ -62,7 +60,12 @@ PmPlan _plan({
   );
 }
 
-AgentStep _step(int index, String type, DateTime at, {String model = 'claude-haiku-5-5'}) {
+AgentStep _step(
+  int index,
+  String type,
+  DateTime at, {
+  String model = 'claude-haiku-5-5',
+}) {
   return AgentStep(
     stepIndex: index,
     source: type == 'USER_INPUT' ? 'USER_EXPLICIT' : 'MODEL',
@@ -240,82 +243,88 @@ void main() {
     },
   );
 
-  testWidgets('chip Sơ đồ phân rã hiện ở lượt đã lập kế hoạch, kể cả kế hoạch đã xong', (
-    tester,
-  ) async {
-    await pumpCanvas(
-      tester,
-      _PlanRepo(plans: [_plan(status: 'completed')]),
-    );
-    expect(find.byKey(const Key('chat-turn-pm-plan-plan-1')), findsOneWidget);
-    expect(find.text('Sơ đồ phân rã · 3 việc'), findsOneWidget);
-  });
+  testWidgets(
+    'chip Sơ đồ phân rã hiện ở lượt đã lập kế hoạch, kể cả kế hoạch đã xong',
+    (tester) async {
+      await pumpCanvas(tester, _PlanRepo(plans: [_plan(status: 'completed')]));
+      expect(find.byKey(const Key('chat-turn-pm-plan-plan-1')), findsOneWidget);
+      expect(find.text('Sơ đồ phân rã · 3 việc'), findsOneWidget);
+    },
+  );
 
-  testWidgets('kế hoạch đã từ chối không có chip; kế hoạch lập sau lượt cuối không gắn vào lượt đó', (
-    tester,
-  ) async {
-    await pumpCanvas(
-      tester,
-      _PlanRepo(
-        plans: [
-          _plan(status: 'rejected', id: 'plan-rejected'),
-          _plan(
-            status: 'completed',
-            id: 'plan-late',
-            createdAt: '2026-12-22T09:10:00.000Z',
-          ),
-        ],
-      ),
-    );
-    expect(find.byKey(const Key('chat-turn-pm-plan-plan-rejected')), findsNothing);
-    expect(find.byKey(const Key('chat-turn-pm-plan-plan-late')), findsNothing);
-  });
-
-  testWidgets('banner chỉ hiện khi kế hoạch đang chạy; xong thì ẩn và báo canvas tải lại', (
-    tester,
-  ) async {
-    final events = StreamController<dynamic>.broadcast();
-    addTearDown(events.close);
-    var changed = 0;
-    final running = _plan(status: 'executing');
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: buildAppTheme(
-          seedColor: const Color(0xFF4C8DFF),
-          brightness: Brightness.dark,
+  testWidgets(
+    'kế hoạch đã từ chối không có chip; kế hoạch lập sau lượt cuối không gắn vào lượt đó',
+    (tester) async {
+      await pumpCanvas(
+        tester,
+        _PlanRepo(
+          plans: [
+            _plan(status: 'rejected', id: 'plan-rejected'),
+            _plan(
+              status: 'completed',
+              id: 'plan-late',
+              createdAt: '2026-12-22T09:10:00.000Z',
+            ),
+          ],
         ),
-        home: Scaffold(
-          body: PmPlanBannerCard(
-            serverAddress: 'http://fake-server:8787',
-            conversationId: 'cid-chip',
-            repository: _PlanRepo(latest: running),
-            planStream: events.stream,
-            onChanged: () => changed++,
+      );
+      expect(
+        find.byKey(const Key('chat-turn-pm-plan-plan-rejected')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const Key('chat-turn-pm-plan-plan-late')),
+        findsNothing,
+      );
+    },
+  );
+
+  testWidgets(
+    'banner chỉ hiện khi kế hoạch đang chạy; xong thì ẩn và báo canvas tải lại',
+    (tester) async {
+      final events = StreamController<dynamic>.broadcast();
+      addTearDown(events.close);
+      var changed = 0;
+      final running = _plan(status: 'executing');
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildAppTheme(
+            seedColor: const Color(0xFF4C8DFF),
+            brightness: Brightness.dark,
+          ),
+          home: Scaffold(
+            body: PmPlanBannerCard(
+              serverAddress: 'http://fake-server:8787',
+              conversationId: 'cid-chip',
+              repository: _PlanRepo(latest: running),
+              planStream: events.stream,
+              onChanged: () => changed++,
+            ),
           ),
         ),
-      ),
-    );
-    await tester.pump();
-    await tester.pump();
-    expect(find.byKey(const Key('pm-plan-open-map')), findsOneWidget);
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(find.byKey(const Key('pm-plan-open-map')), findsOneWidget);
 
-    events.add({
-      'rootConversationId': 'cid-chip',
-      'plan': {
-        'planId': 'plan-1',
+      events.add({
         'rootConversationId': 'cid-chip',
-        'parentConversationId': 'cid-chip',
-        'projectPath': '/tmp/pm',
-        'goal': 'Mục tiêu thử',
-        'status': 'completed',
-        'tasks': const [],
-      },
-    });
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(find.byKey(const Key('pm-plan-open-map')), findsNothing);
-    expect(changed, 1, reason: 'canvas phải được báo để tải lại chip');
-  });
+        'plan': {
+          'planId': 'plan-1',
+          'rootConversationId': 'cid-chip',
+          'parentConversationId': 'cid-chip',
+          'projectPath': '/tmp/pm',
+          'goal': 'Mục tiêu thử',
+          'status': 'completed',
+          'tasks': const [],
+        },
+      });
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byKey(const Key('pm-plan-open-map')), findsNothing);
+      expect(changed, 1, reason: 'canvas phải được báo để tải lại chip');
+    },
+  );
 
   ToolCallInfo mcpCall(String tool, Map<String, dynamic> args) => ToolCallInfo(
     name: 'call_mcp_tool',
@@ -324,33 +333,164 @@ void main() {
     repoTag: '',
   );
 
-  testWidgets('tool PM trong lượt tác động tới kế hoạch cũ: chip hiện ở đúng bong bóng đó', (
-    tester,
-  ) async {
-    // Kế hoạch lập trước mọi lượt; lượt 2 (bước 2-3) gọi pm_add_task với planId của nó
-    final touched = session.copyWith(
-      steps: [
-        session.steps[0],
-        session.steps[1],
-        session.steps[2],
-        session.steps[3].copyWith(
-          toolCalls: [
-            mcpCall('pm_add_task', {'planId': 'plan-old', 'task': {}}),
+  testWidgets(
+    'tool PM trong lượt tác động tới kế hoạch cũ: chip hiện ở đúng bong bóng đó',
+    (tester) async {
+      // Kế hoạch lập trước mọi lượt; lượt 2 (bước 2-3) gọi pm_add_task với planId của nó
+      final touched = session.copyWith(
+        steps: [
+          session.steps[0],
+          session.steps[1],
+          session.steps[2],
+          session.steps[3].copyWith(
+            toolCalls: [
+              mcpCall('pm_add_task', {'planId': 'plan-old', 'task': {}}),
+            ],
+          ),
+        ],
+      );
+      await pumpCanvas(
+        tester,
+        _PlanRepo(
+          plans: [
+            _plan(
+              status: 'executing',
+              id: 'plan-old',
+              createdAt: '2026-12-22T08:00:00.000Z',
+            ),
           ],
         ),
-      ],
-    );
-    await pumpCanvas(
-      tester,
-      _PlanRepo(plans: [_plan(status: 'executing', id: 'plan-old', createdAt: '2026-12-22T08:00:00.000Z')]),
-      conversation: touched,
-    );
-    expect(find.byKey(const Key('chat-turn-pm-plan-plan-old')), findsOneWidget);
-    // Kế hoạch đang chạy chỉ được chạm bởi tool, nên không có banner trong bong bóng
-    expect(find.byKey(const ValueKey('pm-plan-banner-plan-old')), findsNothing);
-  });
+        conversation: touched,
+      );
+      expect(
+        find.byKey(const Key('chat-turn-pm-plan-plan-old')),
+        findsOneWidget,
+      );
+      // Thẻ kế hoạch đang chạy nằm ở lượt gần nhất dùng tool MCP liên quan (lượt 2)
+      expect(
+        find.byKey(const ValueKey('pm-plan-banner-plan-old')),
+        findsOneWidget,
+      );
+    },
+  );
 
-  testWidgets('tool PM chỉ đọc không làm hiện chip Sơ đồ phân rã', (tester) async {
+  ConversationSession withCalls(
+    List<ToolCallInfo> turn1,
+    List<ToolCallInfo> turn2,
+  ) => session.copyWith(
+    steps: [
+      session.steps[0],
+      session.steps[1].copyWith(toolCalls: turn1),
+      session.steps[2],
+      session.steps[3].copyWith(toolCalls: turn2),
+    ],
+  );
+
+  /// Vị trí dọc của hai tin người dùng (lượt 1 rồi lượt 2), sắp từ trên xuống.
+  List<double> userTops(WidgetTester tester) =>
+      find
+          .text('/plan lập kế hoạch')
+          .evaluate()
+          .map(
+            (e) => tester.getTopLeft(find.byElementPredicate((x) => x == e)).dy,
+          )
+          .toList()
+        ..sort();
+
+  /// `top` của thẻ kế hoạch so với từng bong bóng lượt: thẻ nằm trong lượt nào thì `top` rơi vào lượt đó.
+  Finder banner(String id) => find.byKey(ValueKey('pm-plan-banner-$id'));
+
+  testWidgets(
+    'thẻ kế hoạch ở lượt gần nhất dùng tool MCP liên quan, không lặp ở lượt cũ',
+    (tester) async {
+      // Lượt 1 lập kế hoạch (submit_plan), lượt 2 gọi pm_add_task cho đúng kế hoạch đó
+      final convo = withCalls(
+        [
+          mcpCall('delegate_submit_plan', {'goal': 'g'}),
+        ],
+        [
+          mcpCall('pm_add_task', {'planId': 'plan-1', 'task': {}}),
+        ],
+      );
+      await pumpCanvas(
+        tester,
+        _PlanRepo(
+          plans: [_plan(status: 'executing', id: 'plan-1')],
+        ),
+        conversation: convo,
+      );
+      expect(
+        banner('plan-1'),
+        findsOneWidget,
+        reason: 'chỉ một thẻ, không lặp ở mọi lượt',
+      );
+      final bannerTop = tester.getTopLeft(banner('plan-1')).dy;
+      final turn2Text = userTops(tester).last;
+      // Danh sách đảo ngược: lượt 2 nằm dưới lượt 1; thẻ phải ở dưới tin người dùng của lượt 2
+      expect(bannerTop, greaterThan(turn2Text));
+    },
+  );
+
+  testWidgets(
+    'tool đọc/nhận sự kiện (pm_next_event) của kế hoạch cũng đưa thẻ tới lượt đó',
+    (tester) async {
+      final convo = withCalls(
+        [
+          mcpCall('delegate_submit_plan', {'goal': 'g'}),
+        ],
+        [
+          mcpCall('pm_next_event', {
+            'parentConversationId': 'cid-chip',
+            'afterSeq': 3,
+          }),
+        ],
+      );
+      await pumpCanvas(
+        tester,
+        _PlanRepo(
+          plans: [_plan(status: 'executing', id: 'plan-1')],
+        ),
+        conversation: convo,
+      );
+      expect(banner('plan-1'), findsOneWidget);
+      final bannerTop = tester.getTopLeft(banner('plan-1')).dy;
+      final turn2Text = userTops(tester).last;
+      expect(bannerTop, greaterThan(turn2Text));
+    },
+  );
+
+  testWidgets(
+    'lượt sau không dùng tool liên quan thì thẻ ở lại lượt lập kế hoạch',
+    (tester) async {
+      final convo = withCalls(
+        [
+          mcpCall('delegate_submit_plan', {'goal': 'g'}),
+        ],
+        [
+          mcpCall('pm_add_task', {'planId': 'plan-khac', 'task': {}}),
+        ],
+      );
+      await pumpCanvas(
+        tester,
+        _PlanRepo(
+          plans: [_plan(status: 'executing', id: 'plan-1')],
+        ),
+        conversation: convo,
+      );
+      expect(banner('plan-1'), findsOneWidget);
+      final bannerTop = tester.getTopLeft(banner('plan-1')).dy;
+      final turn2Text = userTops(tester).last;
+      expect(
+        bannerTop,
+        allOf(greaterThan(userTops(tester).first), lessThan(turn2Text)),
+        reason: 'thẻ nằm ở lượt 1 (giữa tin người dùng lượt 1 và lượt 2)',
+      );
+    },
+  );
+
+  testWidgets('tool PM chỉ đọc không làm hiện chip Sơ đồ phân rã', (
+    tester,
+  ) async {
     final readOnly = session.copyWith(
       steps: [
         session.steps[0],
@@ -365,7 +505,15 @@ void main() {
     );
     await pumpCanvas(
       tester,
-      _PlanRepo(plans: [_plan(status: 'executing', id: 'plan-old', createdAt: '2026-12-22T08:00:00.000Z')]),
+      _PlanRepo(
+        plans: [
+          _plan(
+            status: 'executing',
+            id: 'plan-old',
+            createdAt: '2026-12-22T08:00:00.000Z',
+          ),
+        ],
+      ),
       conversation: readOnly,
     );
     expect(find.byKey(const Key('chat-turn-pm-plan-plan-old')), findsNothing);

@@ -203,6 +203,18 @@ class DelegationRepository {
     String conversationId,
   ) async {
     if (conversationId.trim().isEmpty) return null;
+    return _fetchPmModeStatus(address, conversationId);
+  }
+
+  /// Tính năng PM Mode có bật trong Cài đặt → Điều phối model không (cho chat mới, chưa có conversation).
+  /// `null` khi không hỏi được máy chủ.
+  Future<bool?> fetchPmFeatureEnabled(String address) async =>
+      (await _fetchPmModeStatus(address, ''))?.featureEnabled;
+
+  Future<PmModeStatus?> _fetchPmModeStatus(
+    String address,
+    String conversationId,
+  ) async {
     final baseUrl = normalizeBaseUrl(address);
     try {
       final uri = Uri.parse('$baseUrl/api/delegation/pm-mode')

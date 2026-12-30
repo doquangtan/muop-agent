@@ -350,6 +350,7 @@ class _FakeChatRepo implements ChatRepository {
     String? model,
     List<ChatImageAttachment> images = const [],
     String? clientMessageId,
+    bool pmMode = false,
   }) async {
     final cid = conversationId ?? '';
     final cmid = clientMessageId ?? '';

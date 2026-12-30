@@ -2091,6 +2091,43 @@ def s_ah(ctx):
              "giao diện Flutter (ghi chú theo bước, nút yêu cầu sửa) không nằm trong ca này.")
 
 
+def s_ai(ctx):
+    """Chat mới bật PM Mode ngay lượt đầu: `pmMode: true` không có conversationId -> prompt tới CLI có khối
+    <muop-pm-context>, conversation vừa tạo có `enabled: true` ở GET pm-mode; đối chứng không gửi pmMode thì không PM."""
+    srv = ctx.server()
+    ctx.need("điều kiện: tính năng PM bật", (srv.get("/api/delegation/pm-mode?conversationId=")[1].get("status") or {}).get("featureEnabled") is True)
+
+    def new_chat(text, mid, pm):
+        body = {"prompt": text, "projectPath": srv.project, "conversationId": "", "agentName": "",
+                "model": "claude-cli:fake-pm", "images": [], "clientMessageId": mid}
+        if pm:
+            body["pmMode"] = True
+        before = len(fake_turns(srv))
+        st, res = srv.post("/api/chat/send", body)
+        ctx.check(f"{mid}: gửi chat mới được (200, ok)", st == 200 and res.get("ok") is True, (st, res))
+        new = ctx.until(lambda: fake_turns(srv)[before:], 30, f"{mid}: CLI giả nhận lượt")
+        rec = new[0]
+        sid = res.get("conversationId") or rec.get("sid")
+        return sid, rec
+
+    sid, rec = new_chat("tạo kế hoạch cho tôi [[FAKE ok]]", "ai-pm", True)
+    full = rec.get("prompt_full") or ""
+    ctx.check("chat mới bật PM: prompt tới CLI có khối <muop-pm-context>", "<muop-pm-context" in full, full[:300])
+    ctx.check("khối PM dùng conversation thật chứ không phải mã tạm", "__MUOP_NEW_CONV__" not in full, full[:300])
+    st = ctx.until(lambda: (srv.get(f"/api/delegation/pm-mode?conversationId={sid}")[1].get("status") or {}).get("enabled") is True,
+                   20, "conversation vừa tạo có PM Mode bật", fatal=False)
+    ctx.check("GET pm-mode của conversation vừa tạo: enabled=true", bool(st), srv.get(f"/api/delegation/pm-mode?conversationId={sid}"))
+    srv.wait_turn_done(sid, timeout=30)
+
+    sid2, rec2 = new_chat("chat thường [[FAKE ok]]", "ai-plain", False)
+    ctx.check("đối chứng không pmMode: prompt không có khối PM", "<muop-pm-context" not in (rec2.get("prompt_full") or ""), (rec2.get("prompt_full") or "")[:200])
+    time.sleep(1)
+    status2 = srv.get(f"/api/delegation/pm-mode?conversationId={sid2}")[1].get("status") or {}
+    ctx.check("đối chứng: conversation thường enabled=false", status2.get("enabled") is False, status2)
+    srv.wait_turn_done(sid2, timeout=30)
+    sequential(srv, ctx)
+
+
 SCENARIOS = [
     # (chữ, nhóm, tên, tiêu đề, timeout giây, hàm)
     ("a", 1, "happy_path", "3 task thành công -> verify -> pass, không sự kiện dư", 240, s_a),
@@ -2126,5 +2163,6 @@ SCENARIOS = [
     ("ae", 5, "quota_tool", "GET /api/delegation/quota, MCP delegate_quota, khối PM nhắc delegate_quota", 240, s_ae),
     ("af", 5, "quota_ceiling_dispatch", "task kế hoạch bị chặn quota lúc khởi chạy: failed quota_ceiling, không worker, không tự đổi model; replaces -> pass; đối chứng mức 0", 300, s_af),
     ("ag", 5, "tester_failure_loop", "tester báo lỗi kèm khuyến nghị -> T-fix + T-retest (replaces) -> pass; đối chứng delegate_reply", 300, s_ag),
+    ("ai", 5, "pm_new_chat", "chat mới bật PM Mode từ lượt đầu (pmMode=true không conversationId): có khối PM, conversation mới enabled=true; đối chứng không PM", 120, s_ai),
     ("ah", 5, "plan_edit_pending", "sửa plan chờ duyệt: ghi chú + yêu cầu sửa, điều phối viên giả sửa; lỗi không đổi dữ liệu; duyệt chạy đến pass", 300, s_ah),
 ]

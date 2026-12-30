@@ -156,6 +156,10 @@ pub struct AgentStep {
     /// `true` nếu bước người dùng này được gửi trong chế độ Project Manager (PM Mode)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pm_mode: bool,
+    /// Khối ngữ cảnh PM (`<muop-pm-context ...>...</muop-pm-context>`) đã ẩn khỏi nội dung hiển thị
+    /// của tin nhắn người dùng, để client mở xem qua chip "Delta prompt".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hidden_pm_context: String,
     /// URL lấy từng ảnh đính kèm của bước (`/api/chat/attachment?...`)
     #[serde(default)]
     pub image_urls: Vec<String>,

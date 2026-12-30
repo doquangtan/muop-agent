@@ -110,7 +110,8 @@ pub fn is_delegated_child(id: &str) -> bool {
     root_for_delegated_child(id).is_some()
 }
 
-pub use context::{strip_pm_context, strip_pm_event};
+#[allow(unused_imports)]
+pub use context::{extract_pm_context, strip_pm_context, strip_pm_event};
 pub use coordinator::strip_pm_takeover;
 pub use lanes::build_delegated_lanes;
 
