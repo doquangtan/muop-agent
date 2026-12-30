@@ -648,6 +648,10 @@ Body: `{ "questionId": "...", "answer": "..." }`. Ghi câu trả lời, phát `a
 
 Dữ liệu lưu trong SQLite `~/.local/share/muop-agent/muop-agent.db`.
 
+### `POST /api/conversation/title`
+
+Gửi `{"conversationId":"conv-123","title":"Kế hoạch"}`. Máy chủ cắt khoảng trắng hai đầu, từ chối mã rỗng, tiêu đề rỗng hoặc chứa ký tự điều khiển (HTTP 400). Thành công trả `{"ok":true,"conversationId":"conv-123","title":"Kế hoạch"}`. Tiêu đề riêng của Mướp được lưu trong SQLite, xuất hiện ở `GET /api/sessions`, `GET /api/session?id=...` và `sessions:list`. Lịch sử gốc của provider giữ nguyên.
+
 ### `GET /api/conversation/model?id=<conversationId>`
 
 Trả `{ "conversationId", "model" }`. Thiếu `id` trả 400.
@@ -1128,11 +1132,11 @@ Cửa sổ đóng: luồng dừng, `streaming: false`, `error: "Cửa sổ đã 
 | Route | Mô tả |
 | :--- | :--- |
 | `POST /api/screen/resume` | Khôi phục luồng quay sau khi máy dậy từ sleep/suspend. Idempotent, không cần body. Phản hồi `{ok, resumed, error, status}`: `resumed: true` khi vừa khôi phục; `ok: true, resumed: false` khi không muốn stream hoặc luồng đang chạy; `ok: false` kèm `error` khi thất bại. Khi thiếu hoặc sai restore token, `error` là `Cần duyệt lại chia sẻ màn hình trên máy chủ`, server không mở hộp thoại portal. Linux: server tự gọi khi nhận `PrepareForSleep(false)`. macOS: menu bar gọi khi `didWake`. |
-| `POST /api/screen/wake-display` | Đánh thức màn hình khi máy còn thức nhưng màn đã tắt. Linux: dịch chuột 1 px rồi trả lại qua kênh điều khiển; chưa có kênh thì trả `ok: false` với lỗi tiếng Việt (cần bật stream kèm quyền điều khiển). macOS: `caffeinate -u -t 5`. Phản hồi `{ok, error, status}`. Không mở khóa màn hình. |
+| `POST /api/screen/wake-display` | Đánh thức màn hình khi máy còn thức nhưng màn đã tắt. Linux: thử trước Mutter `PowerSaveMode=0` qua D-Bus (không cần phiên điều khiển, mỗi đường tối đa 2 s), rồi thử dịch chuột 1 px qua kênh điều khiển như đường bổ sung. `ok: true` nếu một trong hai đường thành công; khi đó `error` rỗng, kể cả khi phần input đã hỏng. Chỉ khi cả hai thất bại mới trả `ok: false`, `error` ghép cả hai lỗi: `Không thể đánh thức màn hình. Mutter PowerSaveMode: <lỗi>. Dịch chuột: <lỗi>.` Nếu input báo phiên điều khiển đã chết (`Invalid session`), `status.controlAvailable` thành `false` và `status.controlError` = `Phiên điều khiển đã hết hạn, hãy bật lại điều khiển trên máy chủ`; server KHÔNG tự mở lại hộp thoại chia sẻ. macOS: `caffeinate -u -t 5`. Phản hồi `{ok, error, status}`. Không mở khóa màn hình. |
 
 #### Đánh thức máy từ xa (Wake-on-LAN, mục 8.35)
 
-**`GET /api/wake/info`**: liệt kê card mạng thật của máy chủ. Phản hồi `{ok, platform, hostname, nics[{name, mac, ip, broadcast, wolHint}], error}`; `error` chỉ có khi lỗi, khi đó HTTP `500` và `ok: false`. `wolHint` là `enabled` | `disabled` | `unknown`. Các giao diện ảo (`lo`, `docker*`, `veth*`, `br-*`, `virbr*`, `wt*`) và NIC không có IPv4 bị loại. Linux đọc `/sys/class/net/<nic>/device/power/wakeup`; macOS đọc dòng `womp` của `pmset -g`.
+**`GET /api/wake/info`**: liệt kê card mạng thật của máy chủ. Phản hồi `{ok, platform, hostname, nics[{name, mac, ip, broadcast, wolHint, kind, macIsPrivate}], error}`. Khi lỗi nặng thì HTTP `500` và `ok: false`, `error` có nội dung. Trên macOS, nếu `pmset` hoặc `networksetup` lỗi thì vẫn `ok: true` và `error` ghi cảnh báo. `wolHint` là `enabled` | `disabled` | `unknown`; Wi-Fi luôn là `unknown`. `kind` là `ethernet` | `wifi` | `unknown` (Linux: có thư mục `wireless`; macOS: tên cổng `networksetup`). `macIsPrivate` là `true` khi MAC trong `ifconfig` khác MAC phần cứng (Wi-Fi riêng tư trên macOS); Linux luôn `false`. Trên macOS, `mac` là MAC phần cứng từ `networksetup` khi tìm thấy cổng khớp, nếu không thì giữ MAC từ `ifconfig` và `kind: unknown`. Các giao diện ảo (`lo`, `docker*`, `veth*`, `br-*`, `virbr*`, `wt*`) và NIC không có IPv4 bị loại. Linux đọc `/sys/class/net/<nic>/device/power/wakeup`; macOS đọc dòng `womp` của `pmset -g`.
 
 **`POST /api/wake`**: gửi magic packet 102 byte (UDP broadcast). Body `{"mac": "<mac>", "broadcast"?: "<ip>", "port"?: <số>}`. Không có `broadcast` thì gửi tới `255.255.255.255` và broadcast của từng subnet LAN; không có `port` thì gửi tới cổng `9` và `7`. Phản hồi `{ok, sent[{target, port}], error}`. HTTP `400` khi JSON sai hoặc MAC không hợp lệ (`error` tiếng Việt, ví dụ `Địa chỉ MAC không hợp lệ`); HTTP `500` khi lỗi gửi UDP. Broadcast chỉ tới máy cùng subnet L2 và chỉ đánh thức máy đã bật WoL (xem ràng buộc trong mục 8.35).
 

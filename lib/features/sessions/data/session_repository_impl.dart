@@ -297,6 +297,19 @@ class SessionRepositoryImpl implements SessionRepository {
   }
 
   @override
+  Future<ServerActionResult> setConversationTitle({
+    required String address,
+    required String conversationId,
+    required String title,
+  }) {
+    return postServerAction(
+      Uri.parse('${normalizeBaseUrl(address)}/api/conversation/title'),
+      {'conversationId': conversationId, 'title': title},
+      failureMessage: 'Không lưu được tiêu đề',
+    );
+  }
+
+  @override
   Future<ServerActionResult> setConversationPinned({
     required String address,
     required String conversationId,

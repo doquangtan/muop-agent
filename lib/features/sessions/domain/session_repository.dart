@@ -84,6 +84,12 @@ abstract class SessionRepository {
     error: 'Chưa hỗ trợ dọn conversation cũ',
   );
 
+  Future<ServerActionResult> setConversationTitle({
+    required String address,
+    required String conversationId,
+    required String title,
+  });
+
   /// Ghim hoặc bỏ ghim conversation trong project (lưu trên máy chủ). Chỉ đổi trạng thái khi máy chủ xác nhận.
   Future<ServerActionResult> setConversationPinned({
     required String address,

@@ -370,6 +370,30 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
     );
     add_path(
         &mut paths,
+        "/api/conversation/title",
+        "post",
+        op(
+            "Sessions & History",
+            "setConversationTitle",
+            "Đổi tiêu đề cuộc trò chuyện",
+            "Lưu tiêu đề một dòng trên máy chủ và đồng bộ qua sessions:list.",
+            vec![],
+            Some(json_body(
+                json!({
+                    "type": "object",
+                    "required": ["conversationId", "title"],
+                    "properties": {
+                        "conversationId": { "type": "string" },
+                        "title": { "type": "string" }
+                    }
+                }),
+                json!({ "conversationId": "conv-123", "title": "Kế hoạch" }),
+            )),
+            json_ok_schema(schema_ref("OkResponse")),
+        ),
+    );
+    add_path(
+        &mut paths,
         "/api/conversation/pin",
         "post",
         op(
@@ -2636,7 +2660,7 @@ pub fn build_openapi_spec(request_host: Option<&str>) -> Value {
             "Wake-on-LAN",
             "getWakeInfo",
             "Thông tin card mạng (NIC) để đánh thức từ xa",
-            "Trả danh sách NIC thật có IPv4 (loại lo, docker*, veth*, br-*, virbr*, wt*) kèm MAC, IP, địa chỉ broadcast và gợi ý trạng thái WoL (enabled/disabled/unknown).",
+            "Trả danh sách NIC thật có IPv4 (loại lo, docker*, veth*, br-*, virbr*, wt*) kèm MAC phần cứng, IP, địa chỉ broadcast, loại card (ethernet/wifi/unknown), cờ MAC riêng tư và gợi ý trạng thái WoL (enabled/disabled/unknown; Wi-Fi luôn là unknown).",
             vec![],
             None,
             json_ok_schema(schema_ref("WakeInfoResponse")),
@@ -3900,7 +3924,9 @@ fn build_schemas() -> Value {
                 "mac": { "type": "string" },
                 "ip": { "type": "string" },
                 "broadcast": { "type": "string" },
-                "wolHint": { "type": "string", "enum": ["enabled", "disabled", "unknown"] }
+                "wolHint": { "type": "string", "enum": ["enabled", "disabled", "unknown"] },
+                "kind": { "type": "string", "enum": ["ethernet", "wifi", "unknown"], "description": "Loại card mạng (mặc định 'unknown' khi không xác định được)" },
+                "macIsPrivate": { "type": "boolean", "description": "true nếu địa chỉ ether trong ifconfig khác MAC phần cứng (ví dụ Wi-Fi riêng tư trên macOS)" }
             }
         }),
     );

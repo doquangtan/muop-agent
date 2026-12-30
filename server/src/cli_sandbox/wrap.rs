@@ -6,8 +6,7 @@
 //! - Không kế thừa `AGY_*`, `ANTIGRAVITY_*`, `OPENAI_*`, `CODEX_*`, `ANTHROPIC_*`, `CLAUDE_*`,
 //!   `DBUS_*`, `DISPLAY`, `WAYLAND_DISPLAY` từ môi trường host (`inherit_agy_env = false`).
 //! - Đặt marker `MUOP_CLI_HOST=1` ở cả `Command::env` lẫn `--setenv` (không bí mật) và đặt
-//!   `MUOP_CLI_PROVIDER`, `MUOP_CLI_ACCOUNT` ở `Command::env`. Token/secret chỉ đi qua `extra_env`
-//!   (`Command::env`), tuyệt đối không lên `argv`.
+//!   `MUOP_CLI_PROVIDER`, `MUOP_CLI_ACCOUNT` ở `Command::env`. Không truyền token của host.
 //! - Đặt `process_group(0)` để dọn cả cây tiến trình con qua `killpg`.
 //! - Đọc cờ `share_git`/`share_ssh` theo `(provider, account_id)` từ `infra::store`.
 //!
@@ -27,8 +26,8 @@
 use super::profile::profile_for;
 use super::CliKind;
 use crate::agy_sandbox::bwrap::{
-    self, build_argv, build_env, bwrap_bin, current_uid, default_toolchain_dirs, host_path_dirs,
-    host_uploads_dir, is_safe_overlay_path, path_ro_binds, BindSpec,
+    self, build_argv, build_env, bwrap_bin, current_uid, host_uploads_dir, is_safe_overlay_path,
+    BindSpec,
 };
 use crate::agy_sandbox::SandboxProfile;
 use std::ffi::OsStr;
@@ -57,19 +56,7 @@ fn account_sharing_flags(kind: CliKind, account_id: &str) -> (bool, bool) {
 ///   qua `infra::tools`, theo khuyến nghị S1 §A khi server chạy daemon PATH tối giản), binary MCP
 ///   `muop-agent-server`, `~/.gitconfig` và thư mục `uploads`.
 pub fn base_spec(kind: CliKind, profile: &SandboxProfile, project_dirs: Vec<PathBuf>) -> BindSpec {
-    let host_home = profile.host_home();
-    let mut ro_binds = default_toolchain_dirs(host_home);
-    let mut path_dirs = host_path_dirs(std::env::var_os("PATH").as_deref(), |p| p.is_dir());
-    if let Some(bin) = crate::infra::tools::resolve(kind.binary_name()) {
-        if let Some(parent) = bin.parent() {
-            if parent.is_absolute() && !path_dirs.iter().any(|d| d == parent) {
-                path_dirs.push(parent.to_path_buf());
-            }
-        }
-    }
-    let extra = path_ro_binds(&path_dirs, host_home, &ro_binds);
-    ro_binds.extend(extra);
-
+    let cli = crate::infra::tools::resolve(kind.binary_name());
     BindSpec {
         die_with_parent: true,
         uid: current_uid(),
@@ -78,7 +65,6 @@ pub fn base_spec(kind: CliKind, profile: &SandboxProfile, project_dirs: Vec<Path
         cli_bin: None,
         mcp_server_bin: std::env::current_exe().ok(),
         bind_gitconfig: true,
-        ro_binds,
         extra_ro_binds: Vec::new(),
         extra_env: Vec::new(),
         setenv_markers: Vec::new(),
@@ -86,9 +72,9 @@ pub fn base_spec(kind: CliKind, profile: &SandboxProfile, project_dirs: Vec<Path
         use_keyring: false,
         dbus_session_socket: None,
         uploads_dir: Some(host_uploads_dir()),
-        path_dirs,
         ..BindSpec::default()
     }
+    .with_host_tools(profile, cli.as_deref())
 }
 
 /// Dựng [`BindSpec`] cho tiến trình Claude Code sống nhiều lượt (chat `stream-json`).
@@ -242,8 +228,9 @@ pub fn prepare_cli_spec(
                             .ro_binds
                             .iter()
                             .chain(effective.extra_ro_binds.iter())
+                            .chain(effective.extra_rw_binds.iter())
                             .any(|existing| parent.starts_with(existing));
-                        if parent != host_home && parent.starts_with(host_home) && !covered {
+                        if bwrap::safe_home_tool(parent, host_home) && !covered {
                             effective.extra_ro_binds.push(parent.to_path_buf());
                         }
                     }
@@ -474,7 +461,7 @@ mod tests {
         assert!(env.contains_key("BASH_MAX_TIMEOUT_MS"));
         assert!(env
             .get("PATH")
-            .is_some_and(|p| p.contains("/home/tester/.nvm/versions/node/v22/bin")));
+            .is_some_and(|p| !p.contains("/home/tester/.nvm/versions/node/v22/bin")));
     }
 
     #[test]
@@ -519,6 +506,49 @@ mod tests {
         assert!(find_seq(&argv, &["--ro-bind-try", &bin_dir_s, &bin_dir_s]).is_some());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn all_cli_specs_share_toolchain_rw_without_read_only_node_overlay() {
+        let base = std::env::temp_dir().join(format!("muop-cli-tools-{}", uuid::Uuid::new_v4()));
+        let home = base.join("home");
+        let bin = home.join(".nvm/versions/node/v22/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let claude =
+            profile_with_base_dir(CliKind::Claude, "sb-abcdef012345", &base, home.clone()).unwrap();
+        let codex =
+            profile_with_base_dir(CliKind::Codex, "sb-abcdef012345", &base, home.clone()).unwrap();
+        let project = vec![base.join("project")];
+        for (profile, spec) in [
+            (
+                &claude,
+                spec_for_claude_chat(&claude, project.clone(), None),
+            ),
+            (&claude, spec_for_short_query(CliKind::Claude, &claude)),
+            (&codex, spec_for_codex_app_server(&codex, project)),
+        ] {
+            let spec = if profile.root_dir() == claude.root_dir() {
+                prepare_cli_spec(CliKind::Claude, profile, &bin.join("claude"), &spec).1
+            } else {
+                spec
+            };
+            let argv = build_argv(profile, &spec);
+            let nvm = home.join(".nvm");
+            let root = nvm.to_str().unwrap();
+            assert!(find_seq(&argv, &["--bind-try", root, root]).is_some());
+            for path in [&nvm, &bin] {
+                let dir = path.to_str().unwrap();
+                assert!(find_seq(&argv, &["--ro-bind-try", dir, dir]).is_none());
+            }
+            let host = [
+                ("NVM_DIR".to_string(), root.to_string()),
+                ("GITHUB_TOKEN".into(), "private".into()),
+            ];
+            let env = build_env(profile, &spec, &host, std::iter::empty::<(&str, &str)>());
+            assert_eq!(env["NVM_DIR"], root);
+            assert!(!env.contains_key("GITHUB_TOKEN"));
+        }
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -606,7 +636,7 @@ mod tests {
         let profile = test_profile(CliKind::Codex);
         let mut spec = spec_for_codex_app_server(&profile, Vec::new());
         spec.uid = Some(1000);
-        // Secret truyền qua extra_env chỉ được nằm ở env, KHÔNG bao giờ xuất hiện trong argv
+        // Chặn cả biến bí mật được thêm nhầm vào extra_env.
         spec.extra_env
             .push(("OPENAI_API_KEY".into(), "sk-live-super-secret-999".into()));
         spec.extra_env
@@ -655,10 +685,8 @@ mod tests {
         );
         assert_eq!(env.get("LANG").map(String::as_str), Some("vi_VN.UTF-8"));
         assert_eq!(env.get(CLI_MARK_ENV).map(String::as_str), Some("1"));
-        assert_eq!(
-            env.get("OPENAI_API_KEY").map(String::as_str),
-            Some("sk-live-super-secret-999")
-        );
+        assert!(!env.contains_key("OPENAI_API_KEY"));
+        assert!(!env.contains_key("ANTHROPIC_API_KEY"));
         for leaked in [
             "DBUS_SESSION_BUS_ADDRESS",
             "DISPLAY",
@@ -776,7 +804,7 @@ mod tests {
         }
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
-            "1|claude-cli|sb-998877665544|tok-hidden-42|"
+            "1|claude-cli|sb-998877665544||"
         );
         let seen_home = std::fs::read_to_string(profile.home_dir().join("seen-home.txt")).unwrap();
         assert_eq!(seen_home, host_home.to_string_lossy());

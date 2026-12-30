@@ -222,6 +222,37 @@ pub async fn handle_conversation_pin_get(
     )
 }
 
+pub async fn handle_conversation_title_set(
+    State(state): State<AppState>,
+    Json(req): Json<crate::models::ConversationTitleRequest>,
+) -> impl IntoResponse {
+    let cid = req.conversation_id.trim();
+    let title = req.title.trim();
+    if cid.is_empty() || title.is_empty() || title.contains(char::is_control) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({"ok": false, "error": "Thiếu mã cuộc trò chuyện hoặc tiêu đề không hợp lệ"}),
+            ),
+        );
+    }
+    if !crate::infra::store::set_conversation_title(cid, title) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": "Không lưu được tiêu đề"})),
+        );
+    }
+    let id = cid.to_owned();
+    tokio::task::spawn_blocking(move || {
+        state.broadcast_lists_after_change();
+        state.broadcast_session_update(&id);
+    });
+    (
+        StatusCode::OK,
+        Json(json!({"ok": true, "conversationId": cid, "title": title})),
+    )
+}
+
 /// Ghim hoặc bỏ ghim conversation: `POST /api/conversation/pin` `{conversationId, pinned}`.
 /// Trạng thái lưu trong SQLite của máy chủ; phát lại `sessions:list` để mọi client đồng bộ.
 pub async fn handle_conversation_pin_set(

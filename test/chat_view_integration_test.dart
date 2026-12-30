@@ -246,6 +246,16 @@ class _FakeSessionRepo implements SessionRepository {
   }
 
   @override
+  Future<ServerActionResult> setConversationTitle({
+    required String address,
+    required String conversationId,
+    required String title,
+  }) async {
+    remoteSummariesToReturn = [_summary(conversationId, title)];
+    return const ServerActionResult(ok: true);
+  }
+
+  @override
   Future<ServerActionResult> setConversationPinned({
     required String address,
     required String conversationId,
@@ -1861,6 +1871,35 @@ void main() {
       expect(receivedIds, ['root-42']);
     },
   );
+
+  testWidgets('Đổi tiêu đề từ sidebar và tải lại danh sách', (tester) async {
+    final env = await pumpDashboard(tester);
+    env.sessionsRepo.emitSummaries([_summary('conv-a', 'Tên cũ')]);
+    Future<void> transition() async {
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 450));
+    }
+
+    await transition();
+    final before = env.sessionsRepo.fetchRemoteSummariesCalls;
+    await tester.tap(find.byKey(const Key('sidebar-session-menu-conv-a')));
+    await transition();
+    await tester.tap(find.text('Đổi tiêu đề'));
+    await transition();
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextField),
+      ),
+      'Tên mới',
+    );
+    await tester.pump();
+    await tester.tap(find.text('Lưu'));
+    await transition();
+    expect(env.sessionsRepo.fetchRemoteSummariesCalls, before + 1);
+    expect(find.text('Tên mới'), findsWidgets);
+    expect(find.byType(AlertDialog), findsNothing);
+  });
 
   testWidgets(
     'nút Clean trên sidebar kiểm tra, hỏi xác nhận, dọn vào Thùng rác và đối soát GET (không kẹt khi lỗi)',

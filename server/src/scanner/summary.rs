@@ -24,12 +24,13 @@ fn summarize_with_accounts<'a>(
     streams: &HashMap<String, ChatTurnStreamState>,
 ) -> Vec<crate::models::SessionSummary> {
     // Một truy vấn cho cả danh sách, thay vì một truy vấn mỗi conversation
+    let titles = crate::infra::store::conversation_titles();
     let pinned = crate::infra::store::pinned_conversation_ids();
     sessions
         .map(
             |(s, agy_account_id, cli_account_id)| crate::models::SessionSummary {
                 id: s.id.clone(),
-                title: s.title.clone(),
+                title: titles.get(&s.id).unwrap_or(&s.title).clone(),
                 created_at: s.created_at.clone(),
                 updated_at: s.updated_at.clone(),
                 status: s.status.clone(),

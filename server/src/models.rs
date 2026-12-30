@@ -541,6 +541,13 @@ pub struct ConversationModelRequest {
     pub model: String,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationTitleRequest {
+    pub conversation_id: String,
+    pub title: String,
+}
+
 /// Ghim/bỏ ghim conversation: `POST /api/conversation/pin`
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

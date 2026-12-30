@@ -19,9 +19,11 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use serde::Serialize;
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::Path as FsPath;
+use std::time::Duration;
 
 /// Độ dài tối đa của nhãn tài khoản (ký tự).
 const MAX_LABEL_CHARS: usize = 60;
@@ -97,14 +99,45 @@ fn to_dto_with(
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AgySandboxAccountDto {
+    #[serde(flatten)]
+    account: AgySandboxAccount,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_permission: Option<&'static str>,
+}
+
+fn tool_permission_from_settings(settings: &serde_json::Value) -> Option<&'static str> {
+    let preset = settings.get("globalPreset")?.as_str()?;
+    Some(if crate::chat::agy_preset_is_full(preset) {
+        crate::chat::CLAUDE_PERMISSION_FULL
+    } else {
+        crate::chat::CLAUDE_PERMISSION_ASK
+    })
+}
+
 /// Chuyển bản ghi DB sang DTO kèm trạng thái hub thật (không mở hub mới).
 /// Có thể gọi heartbeat đồng bộ nên chỉ gọi bên trong `spawn_blocking`.
-fn to_dto(row: AgySandboxAccountRow) -> AgySandboxAccount {
-    to_dto_with(
+fn to_dto(row: AgySandboxAccountRow) -> AgySandboxAccountDto {
+    // Ưu tiên hub Chat như Cascade. Chỉ báo quyền khi đọc được preset của tài khoản này.
+    let hub = agy_account::any_hub_running_for(&AccountKey::Sandbox(row.id.clone()));
+    let account = to_dto_with(
         row,
-        |id| agy_account::is_hub_running_for(&AccountKey::Sandbox(id.to_string())),
+        |_| hub.is_some(),
         |id| SandboxProfile::new(id).is_ok_and(|p| agy_sandbox::keyring_ready(&p)),
-    )
+    );
+    let tool_permission = hub
+        .and_then(|hub| {
+            hub.call("GetPermissionSettings", &json!({}), Duration::from_secs(5))
+                .ok()
+        })
+        .as_ref()
+        .and_then(tool_permission_from_settings);
+    AgySandboxAccountDto {
+        account,
+        tool_permission,
+    }
 }
 
 /// Cờ chia sẻ git/ssh sau khi áp dụng yêu cầu PATCH (`None` giữ nguyên) và có đổi so với trước không.
@@ -217,7 +250,7 @@ pub async fn handle_agy_sandbox_availability() -> Response {
 pub async fn handle_agy_sandbox_accounts_list() -> Response {
     let res = tokio::task::spawn_blocking(|| {
         let rows = store::list_agy_sandbox_accounts()?;
-        Ok::<Vec<AgySandboxAccount>, String>(rows.into_iter().map(to_dto).collect())
+        Ok::<Vec<AgySandboxAccountDto>, String>(rows.into_iter().map(to_dto).collect())
     })
     .await;
     match res {
@@ -235,8 +268,8 @@ pub async fn handle_agy_sandbox_account_create(
         Ok(l) => l,
         Err(e) => return fail(StatusCode::BAD_REQUEST, e),
     };
-    let res =
-        tokio::task::spawn_blocking(move || -> Result<AgySandboxAccount, (StatusCode, String)> {
+    let res = tokio::task::spawn_blocking(
+        move || -> Result<AgySandboxAccountDto, (StatusCode, String)> {
             let avail = availability();
             if !avail.supported {
                 return Err((StatusCode::CONFLICT, avail.reason));
@@ -279,8 +312,9 @@ pub async fn handle_agy_sandbox_account_create(
                 },
             )?;
             Ok(to_dto(row))
-        })
-        .await;
+        },
+    )
+    .await;
     match res {
         Ok(Ok(dto)) => (StatusCode::OK, Json(dto)).into_response(),
         Ok(Err((status, msg))) => fail(status, &msg),
@@ -308,7 +342,7 @@ pub async fn handle_agy_sandbox_account_rename(
     let (share_git, share_ssh) = (req.share_git, req.share_ssh);
     let streams = streams_of(&state);
     let res = tokio::task::spawn_blocking(
-        move || -> Result<Option<AgySandboxAccount>, (StatusCode, String)> {
+        move || -> Result<Option<AgySandboxAccountDto>, (StatusCode, String)> {
             let internal_err = |e: String| (StatusCode::INTERNAL_SERVER_ERROR, e);
             let Some(prev) = store::get_agy_sandbox_account(&id).map_err(internal_err)? else {
                 return Ok(None);
@@ -626,11 +660,19 @@ mod tests {
         assert_eq!(v["shareGit"], true);
         assert_eq!(v["shareSsh"], false);
         assert_eq!(v["keyringReady"], false);
+        assert!(v.get("toolPermission").is_none());
 
         let running_dto = to_dto_with(row, |_| true, |_| true);
         assert!(running_dto.keyring_ready);
-        let vr = serde_json::to_value(&running_dto).unwrap();
+        let vr = serde_json::to_value(AgySandboxAccountDto {
+            account: running_dto,
+            tool_permission: tool_permission_from_settings(&json!({
+                "globalPreset": "AGENT_PERMISSION_PRESET_TURBO"
+            })),
+        })
+        .unwrap();
         assert_eq!(vr["hubRunning"], true);
+        assert_eq!(vr["toolPermission"], "full");
 
         let a = serde_json::to_value(AgySandboxAvailability {
             supported: false,
@@ -639,6 +681,22 @@ mod tests {
         })
         .unwrap();
         assert!(a.get("bwrapPath").is_some());
+    }
+
+    #[test]
+    fn tool_permission_uses_the_accounts_reported_preset() {
+        for (preset, mode) in [
+            ("AGENT_PERMISSION_PRESET_DEFAULT", "ask"),
+            ("AGENT_PERMISSION_PRESET_TURBO", "full"),
+            ("AGENT_PERMISSION_PRESET_AUTO", "full"),
+            ("AGENT_PERMISSION_PRESET_NONE", "full"),
+        ] {
+            assert_eq!(
+                tool_permission_from_settings(&json!({"globalPreset": preset})),
+                Some(mode)
+            );
+        }
+        assert_eq!(tool_permission_from_settings(&json!({})), None);
     }
 
     #[test]

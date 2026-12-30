@@ -7,14 +7,15 @@
 //!   D-Bus + keyring RIÊNG của tài khoản sẵn sàng (`keyring.rs`), bind socket bus của profile vào
 //!   `/run/user/<uid>/bus` và đặt `DBUS_SESSION_BUS_ADDRESS` tương ứng (mọi lệnh, kể cả hub). Không bao
 //!   giờ bind bus thật của host. Không dựng được phiên thì rơi về token trong file như trước.
-//! - Gắn `--bind <profile.home_dir()> <host_home>` để tách biệt hoàn toàn `~/.gemini`, `~/.config`,
-//!   `~/.cache` trong khi giữ nguyên đường dẫn `HOME` thật.
+//! - Gắn `--bind <profile.home_dir()> <host_home>` để tách biệt dữ liệu đăng nhập.
+//!   Chỉ gắn lại các cây công cụ và cache đã duyệt trong HOME.
 //! - Không dùng `--unshare-net` (mạng dùng chung cho `127.0.0.1:8787`, hub và OAuth).
 //! - Không dùng `--new-session` (tạo session mới đổi pgid làm trượt `killpg` và hỏng TTY).
 //! - Không đẩy bí mật (như `ANTIGRAVITY_SERVER_CSRF_TOKEN`) qua `--setenv` để tránh lộ trên
 //!   `/proc/<pid>/cmdline`; dùng `Command::env_clear()` kèm danh sách env chọn lọc.
 
 use super::profile::SandboxProfile;
+use crate::infra::tools;
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -23,7 +24,7 @@ use std::process::Command;
 /// Tên công cụ `bwrap` dùng khi dò qua [`crate::infra::tools`].
 pub const BWRAP_TOOL: &str = "bwrap";
 
-/// Các thư mục toolchain phổ biến dưới `HOME` được gắn chỉ đọc (`--ro-bind-try`) nếu có.
+/// Các cây toolchain chia sẻ đọc-ghi với host. Không mở cả .cache hoặc .config.
 const DEFAULT_TOOLCHAIN_REL_DIRS: &[&str] = &[
     ".cargo",
     ".rustup",
@@ -33,6 +34,40 @@ const DEFAULT_TOOLCHAIN_REL_DIRS: &[&str] = &[
     "go",
     ".gradle",
     "Android",
+    ".cache/pub",
+    ".npm",
+    ".config/flutter",
+    ".dart-tool",
+    ".dartServer",
+    ".android",
+];
+
+const PRIVATE_HOME_PATHS: &[&str] = &[
+    ".ssh",
+    ".git-credentials",
+    ".config/git",
+    ".config/gh",
+    ".gemini",
+    ".claude",
+    ".claude.json",
+    ".codex",
+];
+
+const INHERITED_TOOLCHAIN_ENV: &[&str] = &[
+    "PUB_CACHE",
+    "FLUTTER_ROOT",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "GOPATH",
+    "GOROOT",
+    "NVM_DIR",
+    "NVM_BIN",
+    "ANDROID_HOME",
+    "ANDROID_SDK_ROOT",
+    "JAVA_HOME",
+    "GRADLE_USER_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
 ];
 
 /// Biến môi trường an toàn được giữ từ host khi không chỉ định khác.
@@ -52,11 +87,7 @@ const INHERITED_SAFE_ENV: &[&str] = &[
 ];
 
 /// Biến đánh dấu và biến hub luôn được giữ lại từ host (và cho phép `extra_env` ghi đè).
-const INHERITED_HUB_ENV: &[&str] = &[
-    crate::agy_auth::host::MARK_ENV,
-    "AGY_ENABLE_HUB",
-    "ANTIGRAVITY_SERVER_CSRF_TOKEN",
-];
+const INHERITED_HUB_ENV: &[&str] = &[crate::agy_auth::host::MARK_ENV, "AGY_ENABLE_HUB"];
 
 /// Cấu hình gắn socket X11 cho trình duyệt có cửa sổ trong sandbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,7 +123,7 @@ pub struct BindSpec {
     pub mcp_server_bin: Option<PathBuf>,
     /// Gắn chỉ đọc `~/.gitconfig` để `git` trong sandbox nhận đúng danh tính commit.
     pub bind_gitconfig: bool,
-    /// Các đường dẫn chỉ đọc bổ sung (`--ro-bind-try`), thường là toolchain dưới `HOME`.
+    /// Các đường dẫn chỉ đọc bổ sung (`--ro-bind-try`), ví dụ thư mục PATH ngoài toolchain.
     pub ro_binds: Vec<PathBuf>,
     /// Các đường dẫn chỉ đọc bổ sung thêm (`--ro-bind-try`), ví dụ đích symlink của binary CLI.
     pub extra_ro_binds: Vec<PathBuf>,
@@ -102,7 +133,7 @@ pub struct BindSpec {
     /// Các biến đánh dấu KHÔNG BÍ MẬT đưa thêm vào `--setenv` trong argv (ví dụ `("MUOP_CLI_HOST", "1")`).
     /// Tuyệt đối không đặt token/secret vào đây vì argv hiển thị trên `/proc/<pid>/cmdline`.
     pub setenv_markers: Vec<(String, String)>,
-    /// Kế thừa các biến `AGY_*`, `ANTIGRAVITY_*`, `MUOP_AGY_HOST`, `AGY_ENABLE_HUB` từ env host.
+    /// Kế thừa marker `MUOP_AGY_HOST`, `AGY_ENABLE_HUB` từ env host.
     /// Mặc định `true` để giữ nguyên hành vi agy; các CLI khác (Claude/Codex) đặt `false`.
     pub inherit_agy_env: bool,
     /// Gắn X11 (`/tmp/.X11-unix` + `XAUTHORITY`) khi cần mở trình duyệt có cửa sổ.
@@ -122,8 +153,7 @@ pub struct BindSpec {
     pub dbus_session_socket: Option<PathBuf>,
     /// Thư mục uploads thật của server (tệp/ảnh đính kèm), gắn chỉ đọc vào đúng cùng đường dẫn.
     pub uploads_dir: Option<PathBuf>,
-    /// Các thư mục trong `PATH` của tiến trình server (giữ thứ tự, chỉ thư mục tồn tại). Rỗng thì dùng
-    /// `PATH` cố định như trước.
+    /// Các thư mục PATH của server và công cụ đã dò, theo thứ tự ưu tiên.
     pub path_dirs: Vec<PathBuf>,
     /// Chia sẻ `~/.git-credentials` và `~/.config/git` chỉ đọc (tùy chọn theo tài khoản, mặc định tắt).
     pub share_git: bool,
@@ -171,22 +201,53 @@ impl BindSpec {
                 project_dirs.push(ws);
             }
         }
-        let host_home = profile.host_home();
-        let mut ro_binds = default_toolchain_dirs(host_home);
-        let path_dirs = host_path_dirs(std::env::var_os("PATH").as_deref(), |p| p.is_dir());
-        let extra = path_ro_binds(&path_dirs, host_home, &ro_binds);
-        ro_binds.extend(extra);
         Self {
             die_with_parent: true,
             uid: current_uid(),
             project_dirs,
             agy_bin: crate::infra::tools::resolve("agy"),
             mcp_server_bin: std::env::current_exe().ok(),
-            ro_binds,
             uploads_dir: Some(host_uploads_dir()),
-            path_dirs,
             ..Self::default()
         }
+        .with_host_tools(profile, None)
+    }
+
+    /// Cùng một danh sách PATH và mount cho hub, ACP, Claude và Codex.
+    pub(crate) fn with_host_tools(mut self, profile: &SandboxProfile, cli: Option<&Path>) -> Self {
+        let (mut dirs, shell) = tools::sandbox_search_dirs();
+        if let Some(bin) = toolchain_env_path("NVM_BIN", profile.host_home()) {
+            if tools::is_executable(&bin.join("node")) {
+                dirs.push(bin);
+            }
+        }
+        dirs.extend(host_path_dirs(std::env::var_os("PATH").as_deref(), |p| {
+            p.is_dir()
+        }));
+        dirs.extend(shell);
+        if let Some(parent) = cli.and_then(Path::parent) {
+            dirs.push(parent.to_owned());
+        }
+        for (key, rel) in [
+            ("CARGO_HOME", "bin"),
+            ("GOPATH", "bin"),
+            ("GOROOT", "bin"),
+            ("FLUTTER_ROOT", "bin"),
+            ("PUB_CACHE", "bin"),
+            ("JAVA_HOME", "bin"),
+            ("ANDROID_HOME", "platform-tools"),
+            ("ANDROID_SDK_ROOT", "platform-tools"),
+        ] {
+            if let Some(root) = toolchain_env_path(key, profile.host_home()) {
+                dirs.push(root.join(rel));
+            }
+        }
+        let nvm = toolchain_env_path("NVM_DIR", profile.host_home())
+            .unwrap_or_else(|| profile.host_home().join(".nvm"));
+        self.extra_rw_binds = default_toolchain_rw_dirs(profile.host_home());
+        self.path_dirs = tool_path_dirs(profile, dirs, &nvm);
+        self.ro_binds = path_ro_binds(&self.path_dirs, profile.host_home(), &self.extra_rw_binds);
+        self
     }
 
     /// Bật chia sẻ git/ssh theo cờ của tài khoản (chỉ bật thêm, không bao giờ tắt cờ caller đã bật).
@@ -258,12 +319,99 @@ impl BindSpec {
     }
 }
 
-/// Danh sách đường dẫn toolchain mặc định dưới `host_home` (gắn bằng `--ro-bind-try`).
+/// Danh sách ứng viên cố định, chưa cấp quyền ghi.
 pub fn default_toolchain_dirs(host_home: &Path) -> Vec<PathBuf> {
     DEFAULT_TOOLCHAIN_REL_DIRS
         .iter()
         .map(|rel| host_home.join(rel))
         .collect()
+}
+
+/// Chỉ chia sẻ cây thật trong danh sách. Không theo symlink kể cả ở .cache hay
+/// .config, vì có thể dẫn tới credential hoặc cả HOME. Cache thiếu dùng HOME riêng.
+pub fn default_toolchain_rw_dirs(home: &Path) -> Vec<PathBuf> {
+    let Ok(real_home) = home.canonicalize() else {
+        return Vec::new();
+    };
+    if !home.is_absolute() || real_home.parent().is_none() {
+        return Vec::new();
+    }
+    default_toolchain_dirs(home)
+        .into_iter()
+        .filter(|dir| {
+            let rel = dir.strip_prefix(home).expect("đường dẫn tạo từ HOME");
+            dir.is_dir()
+                && dir
+                    .canonicalize()
+                    .is_ok_and(|real| real == real_home.join(rel))
+        })
+        .collect()
+}
+
+fn clean_path(path: &Path) -> bool {
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        && path
+            .to_str()
+            .is_some_and(|s| !s.contains(':') && !s.chars().any(char::is_control))
+}
+
+fn private_home_path(path: &Path, home: &Path) -> bool {
+    path.strip_prefix(home).is_ok_and(|rel| {
+        PRIVATE_HOME_PATHS
+            .iter()
+            .any(|p| rel.starts_with(p) || Path::new(p).starts_with(rel))
+    })
+}
+
+/// Không để PATH hoặc một symlink trong bin gắn lại HOME, dữ liệu đăng nhập
+/// hay một cây bên ngoài HOME bị che bởi symlink.
+pub(crate) fn safe_home_tool(path: &Path, home: &Path) -> bool {
+    if !clean_path(path) || !path.starts_with(home) || private_home_path(path, home) {
+        return false;
+    }
+    match (home.canonicalize(), path.canonicalize()) {
+        (Ok(root), Ok(real)) => real.starts_with(&root) && !private_home_path(&real, &root),
+        _ => false,
+    }
+}
+
+fn tool_path_dirs(profile: &SandboxProfile, mut dirs: Vec<PathBuf>, nvm: &Path) -> Vec<PathBuf> {
+    let home = profile.host_home();
+    dirs.extend(
+        [
+            ".local/bin",
+            ".cargo/bin",
+            "go/bin",
+            "flutter/bin",
+            ".pub-cache/bin",
+            "Android/Sdk/platform-tools",
+            ".npm-global/bin",
+            ".local/share/pnpm",
+        ]
+        .map(|p| home.join(p)),
+    );
+    let eligible = |dir: &Path| {
+        dir.is_dir()
+            && is_safe_overlay_path(dir, profile)
+            && (!dir.starts_with(home) || safe_home_tool(dir, home))
+    };
+    let mut seen = HashSet::new();
+    dirs.retain(|dir| seen.insert(dir.clone()) && eligible(dir));
+    // Cả khi hệ thống có node, bản nvm vẫn có thể cung cấp npm, npx, yarn.
+    // Nếu shell đã chọn một bản nvm thì không trộn bin của bản khác.
+    if eligible(nvm)
+        && !dirs
+            .iter()
+            .any(|d| d.starts_with(nvm) && tools::is_executable(&d.join("node")))
+    {
+        if let Some(bin) = tools::nvm_default_bin(nvm).filter(|p| eligible(p)) {
+            dirs.push(bin);
+        }
+    }
+    dirs
 }
 
 /// Thư mục uploads thật của server (cùng nguồn với `chat::attachments`: `<app_data_dir>/uploads`).
@@ -303,7 +451,9 @@ pub fn path_ro_binds(
     let covered =
         |p: &Path, out: &[PathBuf]| existing.iter().chain(out.iter()).any(|e| p.starts_with(e));
     for dir in path_dirs {
-        if dir == host_home || !dir.starts_with(host_home) {
+        if !safe_home_tool(dir, host_home)
+            || existing.iter().any(|rw| rw.starts_with(dir) && rw != dir)
+        {
             continue;
         }
         if !covered(dir, &out) {
@@ -325,7 +475,7 @@ pub fn path_ro_binds(
                 continue;
             };
             followed += 1;
-            if real != host_home && real.starts_with(host_home) && !covered(&real, &out) {
+            if !covered(&real, &out) && real.is_file() && safe_home_tool(&real, host_home) {
                 out.push(real);
             }
         }
@@ -372,7 +522,7 @@ fn valid_abs_str(path: &Path) -> Option<String> {
 /// chặn `/` , `host_home`, mọi thư mục cha của `host_home`, thư mục cha của `profile.home_dir()`,
 /// và mọi đường dẫn nằm bên trong `profile.root_dir()` (tránh phá vỡ cô lập HOME hoặc lộ sandbox khác).
 pub fn is_safe_overlay_path(path: &Path, profile: &SandboxProfile) -> bool {
-    if path.as_os_str().is_empty() || !path.is_absolute() || path == Path::new("/") {
+    if !clean_path(path) || path == Path::new("/") {
         return false;
     }
     let host_home = profile.host_home();
@@ -380,8 +530,20 @@ pub fn is_safe_overlay_path(path: &Path, profile: &SandboxProfile) -> bool {
     if host_home.starts_with(path) || sandbox_home.starts_with(path) {
         return false;
     }
-    if path.starts_with(profile.root_dir()) {
+    let profiles = profile.root_dir().parent().unwrap_or(profile.root_dir());
+    if path.starts_with(profiles) {
         return false;
+    }
+    // Kiểm tra cả đích thật nếu đường dẫn đi qua symlink.
+    if let Ok(real) = path.canonicalize() {
+        if real != path
+            && (host_home.starts_with(&real)
+                || sandbox_home.starts_with(&real)
+                || real.starts_with(profiles)
+                || private_home_path(&real, host_home))
+        {
+            return false;
+        }
     }
     true
 }
@@ -414,7 +576,7 @@ fn private_bus_bind(profile: &SandboxProfile, spec: &BindSpec) -> Option<(String
 ///    /run/user/<uid>/bus` khi có bus riêng).
 /// 3. `HOME` riêng của sandbox (`--bind <profile.home_dir()> <host_home>`).
 /// 4. Thư mục project đọc-ghi (`--bind`) và bind rw bổ sung (`--bind-try`).
-/// 5. Binary `agy` chỉ đọc (`--ro-bind`), binary MCP (`--ro-bind-try`), `~/.gitconfig` và toolchain.
+/// 5. Binary `agy` chỉ đọc (`--ro-bind`), binary MCP (`--ro-bind-try`), `~/.gitconfig`. Toolchain đã gắn đọc-ghi ở bước 4.
 /// 6. Socket X11 / Wayland / SSH agent tùy chọn (sau `--tmpfs /tmp` và `--tmpfs /run/user/<uid>`).
 /// 7. `--setenv HOME <host_home>` và `--chdir <dir>` (nếu có).
 pub fn build_argv(profile: &SandboxProfile, spec: &BindSpec) -> Vec<String> {
@@ -468,7 +630,7 @@ pub fn build_argv(profile: &SandboxProfile, spec: &BindSpec) -> Vec<String> {
     let mut bound_rw: Vec<PathBuf> = Vec::new();
     let mut seen_rw: HashSet<String> = HashSet::new();
     for dir in &spec.project_dirs {
-        if !is_safe_overlay_path(dir, profile) {
+        if !is_safe_overlay_path(dir, profile) || private_home_path(dir, profile.host_home()) {
             continue;
         }
         if let Some(s) = valid_abs_str(dir) {
@@ -482,7 +644,7 @@ pub fn build_argv(profile: &SandboxProfile, spec: &BindSpec) -> Vec<String> {
     }
 
     for dir in &spec.extra_rw_binds {
-        if !is_safe_overlay_path(dir, profile) {
+        if !is_safe_overlay_path(dir, profile) || private_home_path(dir, profile.host_home()) {
             continue;
         }
         if let Some(s) = valid_abs_str(dir) {
@@ -524,8 +686,8 @@ pub fn build_argv(profile: &SandboxProfile, spec: &BindSpec) -> Vec<String> {
     }
 
     // ~/.gitconfig chỉ đọc để git commit có tác giả
-    if spec.bind_gitconfig {
-        let gitconfig = profile.host_home().join(".gitconfig");
+    let gitconfig = profile.host_home().join(".gitconfig");
+    if spec.bind_gitconfig && is_safe_overlay_path(&gitconfig, profile) {
         if let Some(s) = valid_abs_str(&gitconfig) {
             if seen_ro.insert(s.clone()) {
                 argv.push("--ro-bind-try".to_string());
@@ -535,9 +697,9 @@ pub fn build_argv(profile: &SandboxProfile, spec: &BindSpec) -> Vec<String> {
         }
     }
 
-    // Toolchain và đường dẫn chỉ đọc bổ sung
+    // Các thư mục PATH ngoài toolchain và đường dẫn chỉ đọc bổ sung
     for ro in spec.ro_binds.iter().chain(spec.extra_ro_binds.iter()) {
-        if !is_safe_overlay_path(ro, profile) {
+        if !is_safe_overlay_path(ro, profile) || private_home_path(ro, profile.host_home()) {
             continue;
         }
         if let Some(s) = valid_abs_str(ro) {
@@ -640,7 +802,7 @@ pub fn build_argv(profile: &SandboxProfile, spec: &BindSpec) -> Vec<String> {
     }
 
     for (k, v) in &spec.setenv_markers {
-        if k.is_empty() || k == "HOME" || v.is_empty() {
+        if k.is_empty() || k == "HOME" || secret_name(k) || v.is_empty() {
             continue;
         }
         argv.push("--setenv".to_string());
@@ -658,54 +820,136 @@ pub fn build_argv(profile: &SandboxProfile, spec: &BindSpec) -> Vec<String> {
     argv
 }
 
-/// Dựng giá trị `PATH` cho tiến trình trong sandbox: các thư mục `PATH` của server (giữ thứ tự), rồi
-/// bin của toolchain đã gắn, thư mục chứa `agy` và thư mục hệ thống.
+/// Spec tự tạo vẫn có PATH hệ thống. Chỉ dùng thư mục thực sự tồn tại.
 fn sandbox_path(host_home: &Path, spec: &BindSpec) -> String {
-    let mut dirs: Vec<PathBuf> = spec.path_dirs.clone();
-    if spec.path_dirs.is_empty() {
-        dirs.push(host_home.join(".local/bin"));
-    }
-
-    let toolchain_bins: &[(&str, &str)] = &[
-        (".cargo", ".cargo/bin"),
-        ("go", "go/bin"),
-        ("flutter", "flutter/bin"),
-        (".pub-cache", ".pub-cache/bin"),
-    ];
-    for (root_rel, bin_rel) in toolchain_bins {
-        let root = host_home.join(root_rel);
-        if spec.ro_binds.iter().any(|p| p == &root) {
-            dirs.push(host_home.join(bin_rel));
-        }
-    }
+    let mut dirs = spec.path_dirs.clone();
     for bin in [&spec.agy_bin, &spec.cli_bin].into_iter().flatten() {
         if let Some(parent) = bin.parent() {
-            if parent.is_absolute() && !parent.as_os_str().is_empty() {
-                dirs.push(parent.to_path_buf());
-            }
+            dirs.push(parent.to_owned());
         }
     }
-    dirs.push(PathBuf::from("/usr/local/bin"));
-    dirs.push(PathBuf::from("/usr/bin"));
-    dirs.push(PathBuf::from("/bin"));
-
-    let mut out: Vec<String> = Vec::new();
-    for d in dirs {
-        if let Some(s) = valid_abs_str(&d) {
-            if !out.contains(&s) {
-                out.push(s);
-            }
-        }
-    }
-    out.join(":")
+    dirs.extend(
+        [
+            "/usr/local/go/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/snap/bin",
+        ]
+        .map(PathBuf::from),
+    );
+    let mut seen = HashSet::new();
+    dirs.retain(|p| {
+        clean_path(p) && seen.insert(p.clone()) && p.is_dir() && !private_home_path(p, host_home)
+    });
+    std::env::join_paths(dirs)
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
 }
 
-/// Hàm thuần dựng tập biến môi trường sạch cho tiến trình `bwrap` (dùng với `Command::env_clear()`).
+fn secret_name(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    ["TOKEN", "KEY", "SECRET", "PASSWORD"]
+        .iter()
+        .any(|word| upper.contains(word))
+        || ["ANTHROPIC_", "OPENAI_", "GOOGLE_", "AWS_"]
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+}
+
+fn sensitive_value(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    [
+        "token",
+        "secret",
+        "password",
+        "api_key",
+        "api-key",
+        "ghp_",
+        "github_pat_",
+        "sk-",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
+        || value.contains(['@', '?'])
+        || value.chars().any(char::is_control)
+}
+
+/// Env không cấp thêm mount. Cho phép cả cache chưa tạo, nhưng kiểm tra
+/// tổ tiên có thật để không đi qua symlink thoát HOME.
+fn valid_toolchain_path(value: &str, home: &Path) -> bool {
+    let path = Path::new(value);
+    if !clean_path(path) || sensitive_value(value) || value.contains('=') {
+        return false;
+    }
+    let under_home = path.starts_with(home);
+    let system = |p: &Path| {
+        ["/usr", "/opt", "/snap", "/bin", "/lib", "/etc"]
+            .iter()
+            .any(|root| p.starts_with(root))
+    };
+    if under_home {
+        if path == home || (path != home.join(".config") && private_home_path(path, home)) {
+            return false;
+        }
+    } else if !system(path) {
+        return false;
+    }
+    for ancestor in path.ancestors() {
+        if under_home && ancestor == home {
+            return true;
+        }
+        match ancestor.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+            Ok(_) => {
+                if !ancestor.is_dir() {
+                    return false;
+                }
+                if under_home {
+                    return ancestor == home.join(".config") && !ancestor.is_symlink()
+                        || safe_home_tool(ancestor, home);
+                }
+                return ancestor.canonicalize().is_ok_and(|real| system(&real));
+            }
+        }
+    }
+    false
+}
+
+fn toolchain_env_path(key: &str, home: &Path) -> Option<PathBuf> {
+    std::env::var(key)
+        .ok()
+        .filter(|v| valid_toolchain_path(v, home))
+        .map(PathBuf::from)
+}
+
+fn allowed_toolchain_env(key: &str, value: &str, home: &Path) -> bool {
+    if key == "GOFLAGS" {
+        // Không cho truyền lệnh, đường dẫn hoặc đối số tùy ý qua GOFLAGS.
+        return value.split_ascii_whitespace().all(|flag| {
+            matches!(
+                flag,
+                "-mod=readonly"
+                    | "-mod=vendor"
+                    | "-mod=mod"
+                    | "-trimpath"
+                    | "-v"
+                    | "-race"
+                    | "-buildvcs=false"
+            )
+        });
+    }
+    INHERITED_TOOLCHAIN_ENV.contains(&key) && valid_toolchain_path(value, home)
+}
+
+/// Dựng tập biến môi trường sạch cho tiến trình `bwrap` (dùng với `Command::env_clear()`).
 ///
 /// - `HOME` luôn trỏ về `profile.host_home()` (khớp điểm gắn bên trong sandbox).
 /// - Đặt `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME` theo `HOME`.
-/// - Giữ `MUOP_AGY_HOST`, `AGY_ENABLE_HUB`, `ANTIGRAVITY_SERVER_CSRF_TOKEN` và các biến `AGY_*` /
-///   `ANTIGRAVITY_*` từ host (và cho phép `extra_env` ghi đè).
+/// - Chỉ kế thừa biến trong danh sách cho phép. Token CSRF riêng do hub tạo
+///   phải được truyền tường minh, không bao giờ lấy từ môi trường host.
 /// - Chặn rò `DBUS_SESSION_BUS_ADDRESS`, `XDG_SESSION_TYPE`, `WAYLAND_DISPLAY`, `DISPLAY` của host
 ///   khi không bật tương ứng trong `spec`.
 pub fn build_env<E, K, V>(
@@ -746,11 +990,9 @@ where
         if v.is_empty() {
             continue;
         }
-        let keep = INHERITED_SAFE_ENV.contains(&k.as_str())
-            || (spec.inherit_agy_env
-                && (INHERITED_HUB_ENV.contains(&k.as_str())
-                    || k.starts_with("AGY_")
-                    || k.starts_with("ANTIGRAVITY_")));
+        let keep = allowed_toolchain_env(k, v, host_home)
+            || (INHERITED_SAFE_ENV.contains(&k.as_str()) && !sensitive_value(v))
+            || (spec.inherit_agy_env && INHERITED_HUB_ENV.contains(&k.as_str()) && v == "1");
         if keep {
             env.insert(k.clone(), v.clone());
         }
@@ -785,7 +1027,7 @@ where
     }
 
     for (k, v) in &spec.extra_env {
-        if k.is_empty() || k == "HOME" {
+        if k.is_empty() || k == "HOME" || secret_name(k) {
             continue;
         }
         env.insert(k.clone(), v.clone());
@@ -793,7 +1035,8 @@ where
 
     for (k, v) in extra_env {
         let key = k.as_ref().to_string_lossy().into_owned();
-        if key.is_empty() || key == "HOME" {
+        let hub_csrf = spec.inherit_agy_env && key == "ANTIGRAVITY_SERVER_CSRF_TOKEN";
+        if key.is_empty() || key == "HOME" || (secret_name(&key) && !hub_csrf) {
             continue;
         }
         let val = v.as_ref().to_string_lossy().into_owned();
@@ -819,7 +1062,7 @@ where
 ///
 /// - Tự động gắn đọc-ghi project đang cấu hình (nếu có) và `cwd` (nếu `cwd` là đường dẫn project
 ///   an toàn, không phải `HOME` hay thư mục cha của `HOME`).
-/// - Gắn chỉ đọc binary `agy` (dò qua `infra::tools`), binary MCP server, `~/.gitconfig` và toolchain.
+/// - Gắn chỉ đọc binary `agy` (dò qua `infra::tools`), binary MCP server, `~/.gitconfig`. Toolchain đã gắn đọc-ghi ở bước 4.
 /// - Trả lỗi tiếng Việt nếu không phải Linux hoặc không tìm thấy `bwrap`.
 #[cfg(target_os = "linux")]
 pub fn wrap_command<S, I, E, K, V>(
@@ -973,7 +1216,7 @@ mod tests {
     }
 
     #[test]
-    fn build_argv_flag_order_and_core_isolation() {
+    fn build_argv_toolchain_rw_before_read_only_binaries_and_core_isolation() {
         let profile = test_profile();
         let spec = BindSpec {
             die_with_parent: true,
@@ -982,7 +1225,7 @@ mod tests {
             agy_bin: Some(PathBuf::from("/home/tester/.local/bin/agy")),
             mcp_server_bin: Some(PathBuf::from("/usr/local/bin/muop-agent-server")),
             bind_gitconfig: true,
-            ro_binds: vec![PathBuf::from("/home/tester/.cargo")],
+            extra_rw_binds: vec![PathBuf::from("/home/tester/.cargo")],
             chdir: Some(PathBuf::from("/home/tester/projects/app")),
             ..BindSpec::default()
         };
@@ -1036,13 +1279,9 @@ mod tests {
         .expect("--ro-bind-try gitconfig");
         let pos_cargo = find_seq(
             &argv,
-            &[
-                "--ro-bind-try",
-                "/home/tester/.cargo",
-                "/home/tester/.cargo",
-            ],
+            &["--bind-try", "/home/tester/.cargo", "/home/tester/.cargo"],
         )
-        .expect("--ro-bind-try cargo");
+        .expect("--bind-try cargo");
         let pos_setenv_home =
             find_seq(&argv, &["--setenv", "HOME", "/home/tester"]).expect("--setenv HOME");
         let pos_chdir =
@@ -1056,10 +1295,11 @@ mod tests {
         assert!(pos_tmp < pos_run_user);
         assert!(pos_run_user < pos_home);
         assert!(pos_home < pos_proj);
-        assert!(pos_proj < pos_agy);
+        // Cargo cần ghi registry và file khóa. Chỉ binary CLI bị phủ ro sau đó.
+        assert!(pos_proj < pos_cargo);
+        assert!(pos_cargo < pos_agy);
         assert!(pos_agy < pos_git);
-        assert!(pos_git < pos_cargo);
-        assert!(pos_cargo < pos_setenv_home);
+        assert!(pos_git < pos_setenv_home);
         assert!(pos_setenv_home < pos_chdir);
     }
 
@@ -1208,7 +1448,7 @@ mod tests {
     fn build_env_sets_home_xdg_preserves_hub_and_drops_host_leaks() {
         let profile = test_profile();
         let spec = BindSpec {
-            ro_binds: vec![PathBuf::from("/home/tester/.cargo")],
+            extra_rw_binds: vec![PathBuf::from("/home/tester/.cargo")],
             ..BindSpec::default()
         };
         let host_env = vec![
@@ -1256,7 +1496,7 @@ mod tests {
         assert_eq!(env.get("LANG").map(String::as_str), Some("vi_VN.UTF-8"));
         assert!(env
             .get("PATH")
-            .is_some_and(|p| p.contains("/home/tester/.cargo/bin") && p.contains("/usr/bin")));
+            .is_some_and(|p| p.contains("/usr/bin") && !p.contains("/home/tester/.cargo/bin")));
 
         // Các biến rò của host bị chặn khi chưa bật trong spec
         assert!(!env.contains_key("DBUS_SESSION_BUS_ADDRESS"));
@@ -1611,49 +1851,222 @@ mod tests {
         assert!(host_path_dirs(None, |_| true).is_empty());
     }
 
+    fn tool_profile() -> (PathBuf, SandboxProfile) {
+        let base = std::env::temp_dir().join(format!("muop-tools-{}", uuid::Uuid::new_v4()));
+        let home = base.join("host");
+        std::fs::create_dir_all(&home).unwrap();
+        let profile = SandboxProfile::with_base_dir("work-1", base.join("profiles"), home).unwrap();
+        profile.ensure_dirs().unwrap();
+        (base, profile)
+    }
+
     #[test]
-    fn path_env_uses_host_order_and_binds_dirs_under_home_only() {
-        let profile = test_profile();
-        let path_dirs = vec![
-            PathBuf::from("/home/tester/.nvm/versions/node/v20/bin"),
-            PathBuf::from("/home/tester/.local/bin"),
-            PathBuf::from("/opt/tools/bin"),
-        ];
-        let existing = default_toolchain_dirs(profile.host_home());
-        let extra = path_ro_binds(&path_dirs, profile.host_home(), &existing);
-        // .nvm đã được bind nên chỉ còn ~/.local/bin; /opt không nằm dưới HOME
-        assert_eq!(extra, vec![PathBuf::from("/home/tester/.local/bin")]);
-        let mut ro_binds = existing;
-        ro_binds.extend(extra);
+    fn toolchain_rw_keeps_credentials_private_even_with_path_links() {
+        use std::os::unix::fs::symlink;
+        let (base, profile) = tool_profile();
+        let home = profile.host_home();
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for dir in default_toolchain_dirs(home) {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let mut dirs = vec![bin.clone(), home.join(".config"), home.to_owned()];
+        for (idx, rel) in PRIVATE_HOME_PATHS.iter().enumerate() {
+            let private = home.join(rel);
+            std::fs::create_dir_all(&private).unwrap();
+            let file = private.join("auth");
+            std::fs::write(&file, "private").unwrap();
+            symlink(file, bin.join(idx.to_string())).unwrap();
+            dirs.push(private);
+        }
+        symlink(home.join(".ssh"), home.join("linked-bin")).unwrap();
+        dirs.push(home.join("linked-bin"));
+        let rw = default_toolchain_rw_dirs(home);
+        assert_eq!(rw, default_toolchain_dirs(home));
+        let ro = path_ro_binds(&dirs, home, &rw);
+        assert_eq!(ro, [bin]);
         let spec = BindSpec {
-            path_dirs,
-            ro_binds,
+            project_dirs: PRIVATE_HOME_PATHS.iter().map(|p| home.join(p)).collect(),
+            extra_rw_binds: rw,
+            ro_binds: ro,
             ..BindSpec::default()
         };
-        let env = build_env(&profile, &spec, &[], Vec::<(String, String)>::new());
-        let path = env.get("PATH").unwrap();
-        let parts: Vec<&str> = path.split(':').collect();
-        assert_eq!(parts[0], "/home/tester/.nvm/versions/node/v20/bin");
-        assert_eq!(parts[1], "/home/tester/.local/bin");
-        assert_eq!(parts[2], "/opt/tools/bin");
-        assert!(parts.contains(&"/usr/bin"));
         let argv = build_argv(&profile, &spec);
-        assert!(find_seq(
-            &argv,
-            &[
-                "--ro-bind-try",
-                "/home/tester/.local/bin",
-                "/home/tester/.local/bin"
-            ]
-        )
-        .is_some());
-        assert!(find_seq(
-            &argv,
-            &["--ro-bind-try", "/opt/tools/bin", "/opt/tools/bin"]
-        )
-        .is_none());
-        // Không bind cả HOME
-        assert!(find_seq(&argv, &["--ro-bind-try", "/home/tester", "/home/tester"]).is_none());
+        for dir in default_toolchain_dirs(home) {
+            let d = dir.to_str().unwrap();
+            assert!(find_seq(&argv, &["--bind-try", d, d]).is_some());
+            assert!(find_seq(&argv, &["--ro-bind-try", d, d]).is_none());
+        }
+        for rel in PRIVATE_HOME_PATHS {
+            assert!(!argv
+                .iter()
+                .any(|arg| Path::new(arg).starts_with(home.join(rel))));
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn toolchain_rejects_symlink_escape_and_private_alias() {
+        use std::os::unix::fs::symlink;
+        let (base, profile) = tool_profile();
+        let home = profile.host_home();
+        std::fs::create_dir_all(base.join("outside/pub")).unwrap();
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        symlink(base.join("outside"), home.join("flutter")).unwrap();
+        symlink(base.join("outside"), home.join(".cache")).unwrap();
+        symlink(home.join(".ssh"), home.join(".cargo")).unwrap();
+        assert!(default_toolchain_rw_dirs(home).is_empty());
+        assert!(!valid_toolchain_path(
+            home.join("flutter/bin").to_str().unwrap(),
+            home
+        ));
+        assert!(!is_safe_overlay_path(&home.join("a/../.ssh"), &profile));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn path_env_uses_host_order_discovers_nvm_and_gh_only_when_present() {
+        use std::os::unix::fs::PermissionsExt;
+        let (base, profile) = tool_profile();
+        let home = profile.host_home();
+        let nvm = home.join(".nvm");
+        let node = nvm.join("versions/node/v22.10.0/bin");
+        let local = home.join(".local/bin");
+        let outside = base.join("bin");
+        let missing = tool_path_dirs(&profile, vec![local.clone()], &nvm);
+        assert!(!missing.contains(&local) && !missing.contains(&node));
+        assert!(tools::nvm_default_bin(&nvm).is_none());
+        std::fs::create_dir_all(&outside).unwrap();
+        for rel in [
+            ".local/bin/gh",
+            ".cargo/bin/cargo",
+            "go/bin/go",
+            "flutter/bin/flutter",
+            ".pub-cache/bin/dart",
+            "Android/Sdk/platform-tools/adb",
+            ".nvm/versions/node/v22.9.0/bin/node",
+            ".nvm/versions/node/v24.0.0/bin/node",
+            ".nvm/versions/node/v22.10.0/bin/node",
+            ".nvm/versions/node/v22.10.0/bin/npm",
+        ] {
+            let file = home.join(rel);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::create_dir_all(nvm.join("alias")).unwrap();
+        std::fs::write(nvm.join("alias/default"), "22\n").unwrap();
+        assert_eq!(tools::nvm_default_bin(&nvm), Some(node.clone()));
+        let dirs = tool_path_dirs(
+            &profile,
+            vec![local.clone(), outside.clone(), local.clone()],
+            &nvm,
+        );
+        let rw = default_toolchain_rw_dirs(home);
+        let ro = path_ro_binds(&dirs, home, &rw);
+        assert_eq!(ro, [local.clone()]);
+        let spec = BindSpec {
+            path_dirs: dirs,
+            extra_rw_binds: rw,
+            ro_binds: ro,
+            ..BindSpec::default()
+        };
+        let path = sandbox_path(home, &spec);
+        let parts = std::env::split_paths(&path).collect::<Vec<_>>();
+        assert_eq!(&parts[..2], &[local.clone(), outside]);
+        assert_eq!(parts.iter().filter(|d| **d == local).count(), 1);
+        assert!(parts.iter().all(|d| d.is_absolute() && d.is_dir()));
+        for tool in ["node", "npm", "gh", "go", "flutter", "cargo", "adb", "dart"] {
+            assert!(
+                parts
+                    .iter()
+                    .any(|d| d.starts_with(home) && tools::is_executable(&d.join(tool))),
+                "{tool}"
+            );
+        }
+        let argv = build_argv(&profile, &spec);
+        let bin = local.to_str().unwrap();
+        assert!(find_seq(&argv, &["--ro-bind-try", bin, bin]).is_some());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn toolchain_env_only_accepts_safe_paths_flags_and_names() {
+        let profile = test_profile();
+        let home = profile.host_home();
+        let mut host = Vec::new();
+        for key in INHERITED_TOOLCHAIN_ENV {
+            host.push((key.to_string(), home.join("sdk").display().to_string()));
+        }
+        host.push(("GOFLAGS".into(), "-mod=readonly -trimpath".into()));
+        let spec = BindSpec::default();
+        let env = build_env(&profile, &spec, &host, std::iter::empty::<(&str, &str)>());
+        for (k, v) in &host {
+            assert_eq!(env.get(k), Some(v), "{k}");
+        }
+        let blocked = [
+            ("GOFLAGS", "-toolexec=/bin/sh"),
+            ("GOPATH", "relative"),
+            ("NVM_BIN", "/tmp/bin"),
+            ("JAVA_HOME", "/usr/../tmp"),
+            ("FLUTTER_ROOT", "/opt/sdk?token=123"),
+            ("PUB_CACHE", "/opt/ghp_example"),
+            ("CARGO_HOME", "/home/tester/.ssh"),
+            ("HTTPS_PROXY", "http://user:pass@proxy"),
+            ("AGY_ACCESS_TOKEN", "x"),
+            ("ANTIGRAVITY_API_KEY", "x"),
+            ("ANTIGRAVITY_SERVER_CSRF_TOKEN", "x"),
+            ("AGY_SECRET", "x"),
+            ("AGY_PASSWORD", "x"),
+            ("GITHUB_TOKEN", "x"),
+            ("ANTHROPIC_AUTH", "x"),
+            ("OPENAI_AUTH", "x"),
+            ("GOOGLE_AUTH", "x"),
+            ("AWS_PROFILE", "x"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        let env = build_env(&profile, &spec, &blocked, [("OTHER_TOKEN", "x")]);
+        for (key, _) in blocked {
+            assert!(!env.contains_key(&key), "{key}");
+        }
+        assert!(!env.contains_key("OTHER_TOKEN"));
+        assert!(valid_toolchain_path("/usr/local/go", home));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn integration_bwrap_writes_toolchain_cache_but_usr_is_read_only() {
+        let Ok(bwrap) = bwrap_bin() else { return };
+        let (base, profile) = tool_profile();
+        let home = profile.host_home();
+        let cache = home.join("flutter/bin/cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let spec = BindSpec {
+            uid: current_uid(),
+            chdir: Some(home.to_owned()),
+            use_keyring: false,
+            bind_gitconfig: false,
+            ..BindSpec::default()
+        }
+        .with_host_tools(&profile, None);
+        let output = Command::new(bwrap)
+            .env_clear().envs(build_env(&profile, &spec, &[], std::iter::empty::<(&str, &str)>()))
+            .args(build_argv(&profile, &spec))
+            .args(["--", "/bin/sh", "-ec", r#"
+                echo ok > "$HOME/flutter/bin/cache/stamp"
+                if touch "/usr/.muop-write-$$" 2>/dev/null; then rm "/usr/.muop-write-$$"; exit 1; fi
+                awk '$5 == "/" && $6 ~ /^ro(,|$)/ {ok=1} END {exit !ok}' /proc/self/mountinfo
+            "#]).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(cache.join("stamp")).unwrap(),
+            "ok\n"
+        );
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -1795,14 +2208,11 @@ mod tests {
         let env = build_env(&profile, &spec, &host_env, [("CUSTOM", "val")]);
         assert_eq!(env.get("HOME").map(String::as_str), Some("/home/tester"));
         assert_eq!(env.get("MUOP_CLI_HOST").map(String::as_str), Some("1"));
-        assert_eq!(
-            env.get("ANTHROPIC_API_KEY").map(String::as_str),
-            Some("sk-ant-top-secret")
-        );
+        assert!(!env.contains_key("ANTHROPIC_API_KEY"));
         assert_eq!(env.get("CUSTOM").map(String::as_str), Some("val"));
         assert!(env
             .get("PATH")
-            .is_some_and(|p| p.contains("/home/tester/.nvm/v22/bin")));
+            .is_some_and(|p| !p.contains("/home/tester/.nvm/v22/bin")));
         for blocked in [
             "MUOP_AGY_HOST",
             "AGY_ENABLE_HUB",

@@ -7,6 +7,9 @@ fn enrich_single_session(
 ) -> ConversationSession {
     session.selected_model =
         crate::infra::store::conversation_model(session_id).unwrap_or_default();
+    if let Some(title) = crate::infra::store::conversation_title(session_id) {
+        session.title = title;
+    }
     session.pinned = crate::infra::store::pinned_conversation_ids().contains(session_id);
     strip_pm_context_in_steps(&mut session.steps);
     let extra = crate::delegation::build_delegated_lanes(&session.id, active_streams, true, false);

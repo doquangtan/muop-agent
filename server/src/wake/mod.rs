@@ -21,6 +21,10 @@ pub const MAGIC_PACKET_LEN: usize = 102;
 /// Các cổng UDP mặc định cho Wake-on-LAN khi người dùng không chỉ định `port`.
 pub const DEFAULT_WOL_PORTS: [u16; 2] = [9, 7];
 
+fn default_nic_kind() -> String {
+    "unknown".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct WakeNicInfo {
@@ -30,6 +34,12 @@ pub struct WakeNicInfo {
     pub broadcast: String,
     /// Trạng thái hỗ trợ/bật WoL đọc từ hệ điều hành: `"enabled"` | `"disabled"` | `"unknown"`.
     pub wol_hint: String,
+    /// Loại card mạng: `"ethernet"` | `"wifi"` | `"unknown"`.
+    #[serde(default = "default_nic_kind")]
+    pub kind: String,
+    /// `true` nếu địa chỉ `ether` trong `ifconfig` khác MAC phần cứng (ví dụ Wi-Fi riêng tư trên macOS).
+    #[serde(default)]
+    pub mac_is_private: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -288,8 +298,106 @@ pub fn parse_macos_pmset_womp(output: &str) -> &'static str {
     "unknown"
 }
 
+/// Thông tin cổng phần cứng đọc từ `networksetup -listallhardwareports` trên macOS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HardwarePort {
+    pub port_name: String,
+    pub hardware_mac: String,
+}
+
+/// Phân loại card mạng macOS dựa trên tên cổng phần cứng từ `networksetup`.
+pub fn classify_macos_port_kind(port_name: &str) -> &'static str {
+    let lower = port_name.to_ascii_lowercase();
+    if lower.contains("wi-fi") || lower.contains("airport") {
+        "wifi"
+    } else if lower.contains("ethernet") || lower.contains("lan") {
+        "ethernet"
+    } else {
+        "unknown"
+    }
+}
+
+/// Phân tích đầu ra `networksetup -listallhardwareports` trên macOS thành bản đồ
+/// `device -> HardwarePort { port_name, hardware_mac }`.
+/// Bỏ qua mục thiếu `Device`, dòng `Ethernet Address: N/A`, hoặc MAC không hợp lệ.
+pub fn parse_macos_hardware_ports(text: &str) -> HashMap<String, HardwarePort> {
+    let mut result = HashMap::new();
+    let mut port_name: Option<String> = None;
+    let mut device: Option<String> = None;
+    let mut hardware_mac: Option<String> = None;
+
+    let flush = |result: &mut HashMap<String, HardwarePort>,
+                 port_name: &mut Option<String>,
+                 device: &mut Option<String>,
+                 hardware_mac: &mut Option<String>| {
+        let name = port_name.take().unwrap_or_default();
+        let dev = device.take();
+        let mac = hardware_mac.take();
+        if let (Some(dev), Some(mac)) = (dev, mac) {
+            if !dev.is_empty() {
+                result.insert(
+                    dev,
+                    HardwarePort {
+                        port_name: name,
+                        hardware_mac: mac,
+                    },
+                );
+            }
+        }
+    };
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            flush(&mut result, &mut port_name, &mut device, &mut hardware_mac);
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "Hardware Port" => {
+                if port_name.is_some() || device.is_some() || hardware_mac.is_some() {
+                    flush(&mut result, &mut port_name, &mut device, &mut hardware_mac);
+                }
+                port_name = Some(value.to_string());
+            }
+            "Device" => {
+                if !value.is_empty() {
+                    device = Some(value.to_string());
+                }
+            }
+            "Ethernet Address" => {
+                if value.eq_ignore_ascii_case("N/A") {
+                    hardware_mac = None;
+                } else if let Ok(mac) = validate_wol_mac(value) {
+                    hardware_mac = Some(format_mac(&mac));
+                } else {
+                    hardware_mac = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    flush(&mut result, &mut port_name, &mut device, &mut hardware_mac);
+    result
+}
+
 /// Phân tích đầu ra lệnh `ifconfig` trên macOS thành danh sách NIC thật có IPv4 và MAC hợp lệ.
+#[cfg(test)]
 pub fn parse_macos_ifconfig_output(output: &str, wol_hint: &str) -> Vec<WakeNicInfo> {
+    parse_macos_ifconfig_with_ports(output, wol_hint, &HashMap::new())
+}
+
+/// Phân tích đầu ra `ifconfig` trên macOS kết hợp bảng cổng phần cứng từ `networksetup`
+/// để trả MAC phần cứng, `kind`, `macIsPrivate` và hạ `wolHint` của Wi-Fi về `"unknown"`.
+pub fn parse_macos_ifconfig_with_ports(
+    output: &str,
+    wol_hint: &str,
+    hardware_ports: &HashMap<String, HardwarePort>,
+) -> Vec<WakeNicInfo> {
     struct Block {
         name: String,
         mac: Option<[u8; 6]>,
@@ -380,15 +488,34 @@ pub fn parse_macos_ifconfig_output(output: &str, wol_hint: &str) -> Vec<WakeNicI
         if is_virtual_interface(&block.name) {
             continue;
         }
-        let (Some(mac), Some((ip, broadcast))) = (block.mac, block.ipv4) else {
+        let Some((ip, broadcast)) = block.ipv4 else {
             continue;
         };
+        let ifconfig_mac = block.mac.map(|m| format_mac(&m));
+        let (final_mac, kind, mac_is_private) = match hardware_ports.get(&block.name) {
+            Some(hw) => {
+                let kind = classify_macos_port_kind(&hw.port_name);
+                let is_private = ifconfig_mac
+                    .as_deref()
+                    .is_some_and(|m| m != hw.hardware_mac);
+                (hw.hardware_mac.clone(), kind, is_private)
+            }
+            None => {
+                let Some(m) = ifconfig_mac else {
+                    continue;
+                };
+                (m, "unknown", false)
+            }
+        };
+        let effective_wol_hint = if kind == "wifi" { "unknown" } else { wol_hint };
         result.push(WakeNicInfo {
             name: block.name,
-            mac: format_mac(&mac),
+            mac: final_mac,
             ip: ip.to_string(),
             broadcast: broadcast.to_string(),
-            wol_hint: wol_hint.to_string(),
+            wol_hint: effective_wol_hint.to_string(),
+            kind: kind.to_string(),
+            mac_is_private,
         });
     }
     result
@@ -455,14 +582,25 @@ pub fn collect_linux_nics_from_dir(
         if mac == [0u8; 6] || mac == [0xff; 6] {
             continue;
         }
-        let wakeup_raw = fs::read_to_string(if_dir.join("device/power/wakeup")).ok();
-        let wol_hint = parse_linux_wakeup_hint(wakeup_raw.as_deref());
+        let kind = if if_dir.join("wireless").is_dir() {
+            "wifi"
+        } else {
+            "ethernet"
+        };
+        let wol_hint = if kind == "wifi" {
+            "unknown"
+        } else {
+            let wakeup_raw = fs::read_to_string(if_dir.join("device/power/wakeup")).ok();
+            parse_linux_wakeup_hint(wakeup_raw.as_deref())
+        };
         nics.push(WakeNicInfo {
             name,
             mac: format_mac(&mac),
             ip: ip.to_string(),
             broadcast: broadcast.to_string(),
             wol_hint: wol_hint.to_string(),
+            kind: kind.to_string(),
+            mac_is_private: false,
         });
     }
 
@@ -498,13 +636,29 @@ fn list_nics_linux() -> Result<(Vec<WakeNicInfo>, Option<String>), String> {
 
 fn list_nics_macos() -> Result<(Vec<WakeNicInfo>, Option<String>), String> {
     let ifconfig_out = run_tool("ifconfig", &[])?;
-    let (wol_hint, warning) = match run_tool("pmset", &["-g"]) {
-        Ok(pmset_out) => (parse_macos_pmset_womp(&pmset_out), None),
-        Err(err) => ("unknown", Some(err)),
+    let mut warnings = Vec::new();
+    let wol_hint = match run_tool("pmset", &["-g"]) {
+        Ok(pmset_out) => parse_macos_pmset_womp(&pmset_out),
+        Err(err) => {
+            warnings.push(err);
+            "unknown"
+        }
     };
-    let mut nics = parse_macos_ifconfig_output(&ifconfig_out, wol_hint);
+    let hardware_ports = match run_tool("networksetup", &["-listallhardwareports"]) {
+        Ok(ports_out) => parse_macos_hardware_ports(&ports_out),
+        Err(err) => {
+            warnings.push(err);
+            HashMap::new()
+        }
+    };
+    let mut nics = parse_macos_ifconfig_with_ports(&ifconfig_out, wol_hint, &hardware_ports);
     let lan_ips = scanner::detect_lan_ips();
     sort_nics_by_lan_priority(&mut nics, &lan_ips);
+    let warning = if warnings.is_empty() {
+        None
+    } else {
+        Some(warnings.join("; "))
+    };
     Ok((nics, warning))
 }
 
@@ -795,6 +949,185 @@ mod tests {
     }
 
     #[test]
+    fn parses_macos_hardware_ports_sample_with_wifi_and_na() {
+        let sample = "\
+Hardware Port: Ethernet Adapter (en4)
+Device: en4
+Ethernet Address: 36:7f:8e:10:20:30
+
+Hardware Port: Ethernet
+Device: en0
+Ethernet Address: 14:98:77:88:04:04
+
+Hardware Port: Thunderbolt Bridge
+Device: bridge0
+Ethernet Address: N/A
+
+Hardware Port: Wi-Fi
+Device: en1
+Ethernet Address: 14:98:77:88:04:05
+
+Hardware Port: AirPort Extreme
+Device: en2
+Ethernet Address: AA-BB-CC-DD-EE-FF
+
+Hardware Port: USB 10/100/1000 LAN
+Device: en5
+Ethernet Address: 00:e0:4c:68:01:02
+
+Hardware Port: Missing Device
+Ethernet Address: 12:34:56:78:9a:bc
+
+Hardware Port: Bad MAC
+Device: en6
+Ethernet Address: not-a-mac
+
+Hardware Port: Zero MAC
+Device: en7
+Ethernet Address: 00:00:00:00:00:00
+
+Hardware Port: Broadcast MAC
+Device: en8
+Ethernet Address: ff:ff:ff:ff:ff:ff
+
+Hardware Port: Mystery Port
+Device: en9
+Ethernet Address: 02:11:22:33:44:55
+
+VLAN Configurations
+===================
+";
+        let ports = parse_macos_hardware_ports(sample);
+        assert_eq!(ports.len(), 6);
+        assert_eq!(
+            ports.get("en0"),
+            Some(&HardwarePort {
+                port_name: "Ethernet".into(),
+                hardware_mac: "14:98:77:88:04:04".into(),
+            })
+        );
+        assert_eq!(
+            ports.get("en1"),
+            Some(&HardwarePort {
+                port_name: "Wi-Fi".into(),
+                hardware_mac: "14:98:77:88:04:05".into(),
+            })
+        );
+        assert_eq!(
+            ports.get("en4"),
+            Some(&HardwarePort {
+                port_name: "Ethernet Adapter (en4)".into(),
+                hardware_mac: "36:7f:8e:10:20:30".into(),
+            })
+        );
+        assert_eq!(
+            ports.get("en2"),
+            Some(&HardwarePort {
+                port_name: "AirPort Extreme".into(),
+                hardware_mac: "aa:bb:cc:dd:ee:ff".into(),
+            })
+        );
+        assert_eq!(
+            ports.get("en5"),
+            Some(&HardwarePort {
+                port_name: "USB 10/100/1000 LAN".into(),
+                hardware_mac: "00:e0:4c:68:01:02".into(),
+            })
+        );
+        assert_eq!(
+            ports.get("en9"),
+            Some(&HardwarePort {
+                port_name: "Mystery Port".into(),
+                hardware_mac: "02:11:22:33:44:55".into(),
+            })
+        );
+        assert!(!ports.contains_key("bridge0"));
+        assert!(!ports.contains_key("en6"));
+        assert!(!ports.contains_key("en7"));
+        assert!(!ports.contains_key("en8"));
+
+        assert_eq!(classify_macos_port_kind("Wi-Fi"), "wifi");
+        assert_eq!(classify_macos_port_kind("AirPort Extreme"), "wifi");
+        assert_eq!(classify_macos_port_kind("Ethernet"), "ethernet");
+        assert_eq!(
+            classify_macos_port_kind("Ethernet Adapter (en4)"),
+            "ethernet"
+        );
+        assert_eq!(classify_macos_port_kind("USB 10/100/1000 LAN"), "ethernet");
+        assert_eq!(classify_macos_port_kind("Thunderbolt Bridge"), "unknown");
+        assert_eq!(classify_macos_port_kind("Mystery Port"), "unknown");
+    }
+
+    #[test]
+    fn parses_macos_ifconfig_with_hardware_ports_replaces_private_wifi_mac() {
+        let ports_sample = "\
+Hardware Port: Ethernet
+Device: en0
+Ethernet Address: 14:98:77:88:04:04
+
+Hardware Port: Wi-Fi
+Device: en1
+Ethernet Address: 14:98:77:88:04:05
+
+Hardware Port: Thunderbolt Bridge
+Device: bridge0
+Ethernet Address: N/A
+";
+        let ifconfig_sample = "\
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tether 14:98:77:88:04:04
+\tinet 192.168.31.148 netmask 0xffffff00 broadcast 192.168.31.255
+en1: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tether a2:aa:04:e6:81:5a
+\tinet 192.168.31.149 netmask 0xffffff00 broadcast 192.168.31.255
+en3: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tether 02:11:22:33:44:55
+\tinet 192.168.31.150 netmask 0xffffff00 broadcast 192.168.31.255
+";
+        let ports = parse_macos_hardware_ports(ports_sample);
+        let nics = parse_macos_ifconfig_with_ports(ifconfig_sample, "enabled", &ports);
+        assert_eq!(nics.len(), 3);
+        assert_eq!(
+            nics[0],
+            WakeNicInfo {
+                name: "en0".to_string(),
+                mac: "14:98:77:88:04:04".to_string(),
+                ip: "192.168.31.148".to_string(),
+                broadcast: "192.168.31.255".to_string(),
+                wol_hint: "enabled".to_string(),
+                kind: "ethernet".to_string(),
+                mac_is_private: false,
+            }
+        );
+        // en1 Wi-Fi: MAC phải là MAC phần cứng, macIsPrivate=true, wolHint="unknown" dù womp=1
+        assert_eq!(
+            nics[1],
+            WakeNicInfo {
+                name: "en1".to_string(),
+                mac: "14:98:77:88:04:05".to_string(),
+                ip: "192.168.31.149".to_string(),
+                broadcast: "192.168.31.255".to_string(),
+                wol_hint: "unknown".to_string(),
+                kind: "wifi".to_string(),
+                mac_is_private: true,
+            }
+        );
+        // en3 không có trong networksetup -> kind="unknown", macIsPrivate=false, giữ MAC ifconfig
+        assert_eq!(
+            nics[2],
+            WakeNicInfo {
+                name: "en3".to_string(),
+                mac: "02:11:22:33:44:55".to_string(),
+                ip: "192.168.31.150".to_string(),
+                broadcast: "192.168.31.255".to_string(),
+                wol_hint: "enabled".to_string(),
+                kind: "unknown".to_string(),
+                mac_is_private: false,
+            }
+        );
+    }
+
+    #[test]
     fn parses_macos_ifconfig_and_pmset_womp() {
         let pmset_on = "System-wide power settings:\nCurrently in use:\n standby              1\n womp                 1\n sleep                0\n";
         let pmset_off = "System-wide power settings:\n womp                 0\n";
@@ -832,6 +1165,8 @@ utun0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380
                 ip: "192.168.1.42".to_string(),
                 broadcast: "192.168.1.255".to_string(),
                 wol_hint: "enabled".to_string(),
+                kind: "unknown".to_string(),
+                mac_is_private: false,
             }
         );
         // en1 không có token `broadcast` -> tự tính từ `netmask 0xffff0000`
@@ -843,6 +1178,8 @@ utun0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380
                 ip: "10.10.2.5".to_string(),
                 broadcast: "10.10.255.255".to_string(),
                 wol_hint: "enabled".to_string(),
+                kind: "unknown".to_string(),
+                mac_is_private: false,
             }
         );
     }
@@ -858,17 +1195,34 @@ utun0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380
     }
 
     #[test]
-    fn dto_serializes_camel_case() {
+    fn dto_serializes_camel_case_and_defaults_legacy_json() {
         let nic = WakeNicInfo {
             name: "enp5s0".into(),
             mac: "70:85:c2:3c:f5:1d".into(),
             ip: "192.168.31.96".into(),
             broadcast: "192.168.31.255".into(),
             wol_hint: "enabled".into(),
+            kind: "ethernet".into(),
+            mac_is_private: true,
         };
         let v = serde_json::to_value(&nic).unwrap();
         assert_eq!(v["wolHint"], "enabled");
         assert!(v.get("wol_hint").is_none());
+        assert_eq!(v["kind"], "ethernet");
+        assert_eq!(v["macIsPrivate"], true);
+        assert!(v.get("mac_is_private").is_none());
+
+        // JSON cũ thiếu kind và macIsPrivate vẫn parse được
+        let legacy: WakeNicInfo = serde_json::from_value(serde_json::json!({
+            "name": "en0",
+            "mac": "14:98:77:88:04:04",
+            "ip": "192.168.1.10",
+            "broadcast": "192.168.1.255",
+            "wolHint": "enabled"
+        }))
+        .unwrap();
+        assert_eq!(legacy.kind, "unknown");
+        assert!(!legacy.mac_is_private);
     }
 
     #[tokio::test]
@@ -986,6 +1340,7 @@ utun0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380
 
         create_if("enp5s0", "70:85:c2:3c:f5:1d", Some("enabled"));
         create_if("wlp6s0", "f4:06:69:f0:64:91", Some("disabled"));
+        fs::create_dir_all(base.join("wlp6s0/wireless")).unwrap();
         create_if("enp0s25", "70:85:c2:3c:f5:1f", None); // không có IPv4 -> bị loại
         create_if("lo", "00:00:00:00:00:00", None);
         create_if("docker0", "02:42:ac:11:00:01", None);
@@ -1030,6 +1385,8 @@ utun0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380
                 ip: "192.168.31.96".into(),
                 broadcast: "192.168.31.255".into(),
                 wol_hint: "enabled".into(),
+                kind: "ethernet".into(),
+                mac_is_private: false,
             }
         );
         assert_eq!(
@@ -1039,7 +1396,9 @@ utun0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380
                 mac: "f4:06:69:f0:64:91".into(),
                 ip: "192.168.31.99".into(),
                 broadcast: "192.168.31.255".into(),
-                wol_hint: "disabled".into(),
+                wol_hint: "unknown".into(),
+                kind: "wifi".into(),
+                mac_is_private: false,
             }
         );
     }

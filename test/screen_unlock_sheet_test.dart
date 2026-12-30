@@ -529,205 +529,459 @@ void main() {
         });
       },
     );
-  });
 
-  group('ScreenRepositoryImpl.sendSecretInput (socket screen:secret-input)', () {
-    Future<
-      ({
-        _FakeSocketGateway gateway,
-        ScreenRepositoryImpl repo,
-        List<String> paths,
-        void Function(Map<String, dynamic>) setStatus,
-      })
-    >
-    setupRepo() async {
-      final prevOverrides = HttpOverrides.current;
-      HttpOverrides.global = null;
-      addTearDown(() => HttpOverrides.global = prevOverrides);
+    testWidgets(
+      'nút screen-unlock-btn hiện ở banner khi stream live từ máy khác mà không cần bật chuột/bàn phím và bấm mở sheet',
+      (tester) async {
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        container
+            .read(serverAddressProvider.notifier)
+            .change('192.168.1.99:8787');
 
-      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      addTearDown(() => server.close(force: true));
-      final paths = <String>[];
-      var statusPayload = <String, dynamic>{
-        'streaming': true,
-        'width': 1920,
-        'height': 1080,
-        'controlAvailable': true,
-      };
-      unawaited(() async {
-        await for (final req in server) {
-          paths.add('${req.method} ${req.uri.path}');
-          if (req.uri.path == '/api/screen/status') {
-            req.response
-              ..statusCode = HttpStatus.ok
-              ..headers.contentType = ContentType.json
-              ..write(jsonEncode(statusPayload));
-          } else {
-            req.response.statusCode = HttpStatus.forbidden;
-          }
-          await req.response.close();
-        }
-      }());
-      final gateway = _FakeSocketGateway();
-      addTearDown(gateway.closeAll);
-      final repo = ScreenRepositoryImpl(
-        gateway,
-        baseUrlOf: () => 'http://127.0.0.1:${server.port}',
-      );
-      return (
-        gateway: gateway,
-        repo: repo,
-        paths: paths,
-        setStatus: (next) => statusPayload = next,
-      );
-    }
+        final repo = _FakeUnlockScreenRepository(
+          initialStatus: const ScreenStatus(
+            streaming: true,
+            width: 1280,
+            height: 720,
+            controlAvailable: true,
+          ),
+          initialRemote: true,
+        );
+        addTearDown(repo.dispose);
 
-    test('ack thành công: gửi đúng payload events và đối soát GET /api/screen/status', () async {
-      final ctx = await setupRepo();
-      ctx.gateway.onEmitWithAck = (event, data) async {
-        return {
-          'ok': true,
-          'error': '',
-          'status': {
-            'streaming': true,
-            'width': 1280,
-            'height': 720,
-            'controlAvailable': true,
-          },
-        };
-      };
-      ctx.setStatus({
-        'streaming': true,
-        'width': 1920,
-        'height': 1080,
-        'controlAvailable': true,
-      });
-
-      final events = buildUnlockPinEvents('2580');
-      final result = await ctx.repo.sendSecretInput(events);
-
-      expect(ctx.gateway.ackCalls, hasLength(1));
-      expect(ctx.gateway.ackCalls.single.event, 'screen:secret-input');
-      expect(ctx.gateway.ackCalls.single.data, {'events': events});
-      expect(
-        (ctx.gateway.ackCalls.single.data as Map).containsKey('secret'),
-        isFalse,
-      );
-      expect(ctx.paths, ['GET /api/screen/status']);
-      expect(result.width, 1920);
-      expect(result.height, 1080);
-      expect(ctx.repo.current.width, 1920);
-    });
-
-    test('ack lỗi: ném lỗi tiếng Việt, không lộ phím và vẫn đối soát GET /api/screen/status', () async {
-      final ctx = await setupRepo();
-      ctx.gateway.onEmitWithAck = (event, data) async {
-        return {
-          'ok': false,
-          'error': 'Chỉ hỗ trợ điều khiển từ xa khi kết nối từ thiết bị khác.',
-          'status': {
-            'streaming': true,
-            'width': 1280,
-            'height': 720,
-            'controlAvailable': false,
-          },
-        };
-      };
-      ctx.setStatus({
-        'streaming': true,
-        'width': 1600,
-        'height': 900,
-        'controlAvailable': false,
-      });
-
-      await expectLater(
-        () => ctx.repo.sendSecretInput(buildUnlockPinEvents('7410')),
-        throwsA(
-          isA<StateError>().having(
-            (e) => e.message,
-            'message',
-            allOf(
-              equals(
-                'Chỉ hỗ trợ điều khiển từ xa khi kết nối từ thiết bị khác.',
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: buildAppTheme(
+                brightness: Brightness.dark,
+                seedColor: const Color(0xFF4C8DFF),
               ),
-              isNot(contains('7410')),
+              home: ScreenStreamScreen(repository: repo),
             ),
           ),
+        );
+        await tester.pumpAndSettle();
+
+        // Chưa bật điều khiển chuột, chưa mở thanh bàn phím
+        expect(find.byKey(const Key('remote-unlock-btn')), findsNothing);
+        expect(find.byKey(const Key('remote-keyboard-bar')), findsNothing);
+
+        final bannerUnlockBtn = find.byKey(const Key('screen-unlock-btn'));
+        expect(bannerUnlockBtn, findsOneWidget);
+        expect(find.byTooltip('Nhập mã mở khóa màn hình'), findsOneWidget);
+        expect(tester.widget<IconButton>(bannerUnlockBtn).onPressed, isNotNull);
+
+        await tester.tap(bannerUnlockBtn);
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const Key('screen-unlock-sheet')), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'nút screen-unlock-btn vẫn hiện và bấm được khi controlAvailable=false, kèm controlError trong tooltip',
+      (tester) async {
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        container
+            .read(serverAddressProvider.notifier)
+            .change('192.168.1.99:8787');
+
+        final repo = _FakeUnlockScreenRepository(
+          initialStatus: const ScreenStatus(
+            streaming: true,
+            width: 1280,
+            height: 720,
+            controlAvailable: false,
+            controlError: 'Phiên điều khiển chưa bật',
+          ),
+          initialRemote: true,
+        );
+        addTearDown(repo.dispose);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: buildAppTheme(
+                brightness: Brightness.dark,
+                seedColor: const Color(0xFF4C8DFF),
+              ),
+              home: ScreenStreamScreen(repository: repo),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final bannerUnlockBtn = find.byKey(const Key('screen-unlock-btn'));
+        expect(bannerUnlockBtn, findsOneWidget);
+        final iconBtn = tester.widget<IconButton>(bannerUnlockBtn);
+        expect(iconBtn.onPressed, isNotNull);
+        expect(iconBtn.tooltip, contains('Nhập mã mở khóa màn hình'));
+        expect(iconBtn.tooltip, contains('Phiên điều khiển chưa bật'));
+
+        await tester.tap(bannerUnlockBtn);
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('screen-unlock-sheet')), findsOneWidget);
+      },
+    );
+
+    testWidgets('nút screen-unlock-btn bị khóa khi starting=true', (
+      tester,
+    ) async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      container
+          .read(serverAddressProvider.notifier)
+          .change('192.168.1.99:8787');
+
+      final repo = _FakeUnlockScreenRepository(
+        initialStatus: const ScreenStatus(
+          streaming: true,
+          starting: true,
+          width: 1280,
+          height: 720,
+          controlAvailable: true,
         ),
+        initialRemote: true,
       );
-      expect(ctx.paths, ['GET /api/screen/status']);
-      expect(ctx.repo.current.width, 1600);
-      expect(ctx.repo.current.controlAvailable, isFalse);
-    });
+      addTearDown(repo.dispose);
 
-    test('ack sai định dạng: ném lỗi tiếng Việt và vẫn đối soát GET /api/screen/status', () async {
-      final ctx = await setupRepo();
-      ctx.gateway.onEmitWithAck = (event, data) async => 'invalid';
-
-      await expectLater(
-        () => ctx.repo.sendSecretInput(buildUnlockPinEvents('1234')),
-        throwsA(
-          isA<StateError>().having(
-            (e) => e.message,
-            'message',
-            equals('Phản hồi gửi mã mở khóa từ máy chủ không hợp lệ.'),
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            theme: buildAppTheme(
+              brightness: Brightness.dark,
+              seedColor: const Color(0xFF4C8DFF),
+            ),
+            home: ScreenStreamScreen(repository: repo),
           ),
         ),
       );
-      expect(ctx.paths, ['GET /api/screen/status']);
+      await tester.pump();
+
+      final bannerUnlockBtn = find.byKey(const Key('screen-unlock-btn'));
+      expect(bannerUnlockBtn, findsOneWidget);
+      expect(tester.widget<IconButton>(bannerUnlockBtn).onPressed, isNull);
     });
 
-    test('timeout: ném lỗi tiếng Việt, không lộ phím và vẫn đối soát GET /api/screen/status', () async {
-      final ctx = await setupRepo();
-      ctx.gateway.onEmitWithAck = (event, data) async {
-        throw TimeoutException('socket timeout 9876');
-      };
-      ctx.setStatus({
-        'streaming': true,
-        'width': 1440,
-        'height': 900,
-        'controlAvailable': true,
+    testWidgets(
+      'nút screen-unlock-btn không hiện khi stream chưa live hoặc kết nối máy cục bộ',
+      (tester) async {
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        container
+            .read(serverAddressProvider.notifier)
+            .change('192.168.1.99:8787');
+
+        final offlineRepo = _FakeUnlockScreenRepository(
+          initialStatus: const ScreenStatus(streaming: false),
+          initialRemote: true,
+        );
+        addTearDown(offlineRepo.dispose);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: buildAppTheme(
+                brightness: Brightness.dark,
+                seedColor: const Color(0xFF4C8DFF),
+              ),
+              home: ScreenStreamScreen(repository: offlineRepo),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('screen-unlock-btn')), findsNothing);
+
+        // Máy cục bộ (localhost) kể cả khi live -> ẩn nút mở khóa
+        container.read(serverAddressProvider.notifier).change('localhost:8787');
+        final localRepo = _FakeUnlockScreenRepository(
+          initialStatus: const ScreenStatus(
+            streaming: true,
+            controlAvailable: true,
+          ),
+          initialRemote: false,
+        );
+        addTearDown(localRepo.dispose);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: buildAppTheme(
+                brightness: Brightness.dark,
+                seedColor: const Color(0xFF4C8DFF),
+              ),
+              home: ScreenStreamScreen(repository: localRepo),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('screen-unlock-btn')), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'chế độ toàn màn hình có nút fullscreen-unlock không phụ thuộc _controlActive và bấm mở sheet',
+      (tester) async {
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        container
+            .read(serverAddressProvider.notifier)
+            .change('192.168.1.99:8787');
+
+        final repo = _FakeUnlockScreenRepository(
+          initialStatus: const ScreenStatus(
+            streaming: true,
+            width: 1280,
+            height: 720,
+            controlAvailable: false,
+            controlError: 'Chưa bật quyền điều khiển',
+          ),
+          initialRemote: true,
+        );
+        addTearDown(repo.dispose);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: buildAppTheme(
+                brightness: Brightness.dark,
+                seedColor: const Color(0xFF4C8DFF),
+              ),
+              home: ScreenStreamScreen(repository: repo),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const Key('screen-zoom-btn')));
+        await tester.pumpAndSettle();
+
+        final fsUnlockBtn = find.byKey(const Key('fullscreen-unlock'));
+        expect(fsUnlockBtn, findsOneWidget);
+        final iconBtn = tester.widget<IconButton>(fsUnlockBtn);
+        expect(iconBtn.onPressed, isNotNull);
+        expect(iconBtn.tooltip, contains('Nhập mã mở khóa màn hình'));
+        expect(iconBtn.tooltip, contains('Chưa bật quyền điều khiển'));
+
+        await tester.tap(fsUnlockBtn);
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('screen-unlock-sheet')), findsOneWidget);
+      },
+    );
+  });
+
+  group(
+    'ScreenRepositoryImpl.sendSecretInput (socket screen:secret-input)',
+    () {
+      Future<
+        ({
+          _FakeSocketGateway gateway,
+          ScreenRepositoryImpl repo,
+          List<String> paths,
+          void Function(Map<String, dynamic>) setStatus,
+        })
+      >
+      setupRepo() async {
+        final prevOverrides = HttpOverrides.current;
+        HttpOverrides.global = null;
+        addTearDown(() => HttpOverrides.global = prevOverrides);
+
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+        final paths = <String>[];
+        var statusPayload = <String, dynamic>{
+          'streaming': true,
+          'width': 1920,
+          'height': 1080,
+          'controlAvailable': true,
+        };
+        unawaited(() async {
+          await for (final req in server) {
+            paths.add('${req.method} ${req.uri.path}');
+            if (req.uri.path == '/api/screen/status') {
+              req.response
+                ..statusCode = HttpStatus.ok
+                ..headers.contentType = ContentType.json
+                ..write(jsonEncode(statusPayload));
+            } else {
+              req.response.statusCode = HttpStatus.forbidden;
+            }
+            await req.response.close();
+          }
+        }());
+        final gateway = _FakeSocketGateway();
+        addTearDown(gateway.closeAll);
+        final repo = ScreenRepositoryImpl(
+          gateway,
+          baseUrlOf: () => 'http://127.0.0.1:${server.port}',
+        );
+        return (
+          gateway: gateway,
+          repo: repo,
+          paths: paths,
+          setStatus: (next) => statusPayload = next,
+        );
+      }
+
+      test('ack thành công: gửi đúng payload events và đối soát GET /api/screen/status', () async {
+        final ctx = await setupRepo();
+        ctx.gateway.onEmitWithAck = (event, data) async {
+          return {
+            'ok': true,
+            'error': '',
+            'status': {
+              'streaming': true,
+              'width': 1280,
+              'height': 720,
+              'controlAvailable': true,
+            },
+          };
+        };
+        ctx.setStatus({
+          'streaming': true,
+          'width': 1920,
+          'height': 1080,
+          'controlAvailable': true,
+        });
+
+        final events = buildUnlockPinEvents('2580');
+        final result = await ctx.repo.sendSecretInput(events);
+
+        expect(ctx.gateway.ackCalls, hasLength(1));
+        expect(ctx.gateway.ackCalls.single.event, 'screen:secret-input');
+        expect(ctx.gateway.ackCalls.single.data, {'events': events});
+        expect(
+          (ctx.gateway.ackCalls.single.data as Map).containsKey('secret'),
+          isFalse,
+        );
+        expect(ctx.paths, ['GET /api/screen/status']);
+        expect(result.width, 1920);
+        expect(result.height, 1080);
+        expect(ctx.repo.current.width, 1920);
       });
 
-      await expectLater(
-        () => ctx.repo.sendSecretInput(buildUnlockPinEvents('9876')),
-        throwsA(
-          isA<StateError>().having(
-            (e) => e.message,
-            'message',
-            allOf(
-              equals('Hết thời gian chờ gửi mã mở khóa tới máy chủ.'),
-              isNot(contains('9876')),
+      test('ack lỗi: ném lỗi tiếng Việt, không lộ phím và vẫn đối soát GET /api/screen/status', () async {
+        final ctx = await setupRepo();
+        ctx.gateway.onEmitWithAck = (event, data) async {
+          return {
+            'ok': false,
+            'error':
+                'Chỉ hỗ trợ điều khiển từ xa khi kết nối từ thiết bị khác.',
+            'status': {
+              'streaming': true,
+              'width': 1280,
+              'height': 720,
+              'controlAvailable': false,
+            },
+          };
+        };
+        ctx.setStatus({
+          'streaming': true,
+          'width': 1600,
+          'height': 900,
+          'controlAvailable': false,
+        });
+
+        await expectLater(
+          () => ctx.repo.sendSecretInput(buildUnlockPinEvents('7410')),
+          throwsA(
+            isA<StateError>().having(
+              (e) => e.message,
+              'message',
+              allOf(
+                equals(
+                  'Chỉ hỗ trợ điều khiển từ xa khi kết nối từ thiết bị khác.',
+                ),
+                isNot(contains('7410')),
+              ),
             ),
           ),
-        ),
-      );
-      expect(ctx.paths, ['GET /api/screen/status']);
-      expect(ctx.repo.current.width, 1440);
-    });
+        );
+        expect(ctx.paths, ['GET /api/screen/status']);
+        expect(ctx.repo.current.width, 1600);
+        expect(ctx.repo.current.controlAvailable, isFalse);
+      });
 
-    test('ngoại lệ socket thô: ẩn nội dung nhạy cảm bằng lỗi tiếng Việt và vẫn đối soát', () async {
-      final ctx = await setupRepo();
-      ctx.gateway.onEmitWithAck = (event, data) async {
-        throw Exception('raw payload leaked 6543');
-      };
+      test('ack sai định dạng: ném lỗi tiếng Việt và vẫn đối soát GET /api/screen/status', () async {
+        final ctx = await setupRepo();
+        ctx.gateway.onEmitWithAck = (event, data) async => 'invalid';
 
-      await expectLater(
-        () => ctx.repo.sendSecretInput(buildUnlockPinEvents('6543')),
-        throwsA(
-          isA<StateError>().having(
-            (e) => e.message,
-            'message',
-            allOf(
-              equals('Không kết nối được tới máy chủ để gửi mã mở khóa.'),
-              isNot(contains('6543')),
+        await expectLater(
+          () => ctx.repo.sendSecretInput(buildUnlockPinEvents('1234')),
+          throwsA(
+            isA<StateError>().having(
+              (e) => e.message,
+              'message',
+              equals('Phản hồi gửi mã mở khóa từ máy chủ không hợp lệ.'),
             ),
           ),
-        ),
-      );
-      expect(ctx.paths, ['GET /api/screen/status']);
-    });
-  });
+        );
+        expect(ctx.paths, ['GET /api/screen/status']);
+      });
+
+      test('timeout: ném lỗi tiếng Việt nêu khả năng máy chủ bản cũ, không lộ phím và vẫn đối soát GET /api/screen/status', () async {
+        final ctx = await setupRepo();
+        ctx.gateway.onEmitWithAck = (event, data) async {
+          throw TimeoutException('socket timeout 9876');
+        };
+        ctx.setStatus({
+          'streaming': true,
+          'width': 1440,
+          'height': 900,
+          'controlAvailable': true,
+        });
+
+        await expectLater(
+          () => ctx.repo.sendSecretInput(buildUnlockPinEvents('9876')),
+          throwsA(
+            isA<StateError>().having(
+              (e) => e.message,
+              'message',
+              allOf(
+                equals(
+                  'Máy chủ không phản hồi. Có thể máy chủ đang chạy bản cũ chưa hỗ trợ nhập mã mở khóa, hãy cập nhật máy chủ.',
+                ),
+                contains('bản cũ'),
+                isNot(contains('9876')),
+              ),
+            ),
+          ),
+        );
+        expect(ctx.paths, ['GET /api/screen/status']);
+        expect(ctx.repo.current.width, 1440);
+      });
+
+      test('ngoại lệ socket thô: ẩn nội dung nhạy cảm bằng lỗi tiếng Việt và vẫn đối soát', () async {
+        final ctx = await setupRepo();
+        ctx.gateway.onEmitWithAck = (event, data) async {
+          throw Exception('raw payload leaked 6543');
+        };
+
+        await expectLater(
+          () => ctx.repo.sendSecretInput(buildUnlockPinEvents('6543')),
+          throwsA(
+            isA<StateError>().having(
+              (e) => e.message,
+              'message',
+              allOf(
+                equals('Không kết nối được tới máy chủ để gửi mã mở khóa.'),
+                isNot(contains('6543')),
+              ),
+            ),
+          ),
+        );
+        expect(ctx.paths, ['GET /api/screen/status']);
+      });
+    },
+  );
 }
 
 class _RecordedAckCall {

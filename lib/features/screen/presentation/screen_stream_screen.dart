@@ -745,11 +745,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
-          Icon(
-            Icons.error_outline_rounded,
-            size: 16,
-            color: colorScheme.error,
-          ),
+          Icon(Icons.error_outline_rounded, size: 16, color: colorScheme.error),
           const SizedBox(width: 8),
           Expanded(
             child: Text(
@@ -764,11 +760,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
             constraints: const BoxConstraints.tightFor(width: 28, height: 28),
             padding: EdgeInsets.zero,
             onPressed: () => setState(() => _screenSelectError = ''),
-            icon: Icon(
-              Icons.close_rounded,
-              size: 15,
-              color: colorScheme.error,
-            ),
+            icon: Icon(Icons.close_rounded, size: 15, color: colorScheme.error),
           ),
         ],
       ),
@@ -812,6 +804,19 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
     margin: const EdgeInsets.symmetric(horizontal: 2),
     color: colorScheme.outlineVariant,
   );
+
+  bool get _unlockButtonDisabled =>
+      _switchingScreen || _stoppingScreen || _status.starting;
+
+  String _unlockTooltip() {
+    if (!_status.controlAvailable) {
+      final err = _status.controlError.trim();
+      if (err.isNotEmpty) {
+        return 'Nhập mã mở khóa màn hình ($err)';
+      }
+    }
+    return 'Nhập mã mở khóa màn hình';
+  }
 
   /// Nút điều khiển chuột/bàn phím trên banner (chỉ khi máy đích cho phép điều khiển)
   List<Widget> _controlBannerItems(ColorScheme colorScheme) {
@@ -962,7 +967,17 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
                           ? null
                           : _backToMonitor,
                     ),
-                  if (control.isNotEmpty) _bannerDivider(colorScheme),
+                  if (_isRemoteTarget || control.isNotEmpty)
+                    _bannerDivider(colorScheme),
+                  if (_isRemoteTarget)
+                    _bannerIcon(
+                      key: const Key('screen-unlock-btn'),
+                      tooltip: _unlockTooltip(),
+                      icon: Icons.lock_open_rounded,
+                      onPressed: _unlockButtonDisabled
+                          ? null
+                          : () => unawaited(_openUnlockSheet()),
+                    ),
                   ...control,
                 ],
                 ...[
@@ -1336,6 +1351,16 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
               icon: _switchingScreen
                   ? const ThrottledSpinner(size: 18, strokeWidth: 2)
                   : const Icon(Icons.monitor_rounded, size: 20),
+            ),
+          if (_live && _isRemoteTarget)
+            IconButton(
+              key: const Key('fullscreen-unlock'),
+              tooltip: _unlockTooltip(),
+              visualDensity: VisualDensity.compact,
+              onPressed: _unlockButtonDisabled
+                  ? null
+                  : () => unawaited(_openUnlockSheet()),
+              icon: const Icon(Icons.lock_open_rounded, size: 20),
             ),
           if (!_hybridMode && _isRemoteTarget && _status.controlAvailable) ...[
             IconButton(
@@ -1719,8 +1744,7 @@ class _ScreenStreamViewState extends State<_ScreenStreamView> {
       message = _status.error;
     } else {
       icon = Icons.cast_rounded;
-      message =
-          'Chưa bật quay màn hình. Bật bằng checkbox "Stream màn hình" trên khay hệ thống của máy chủ.';
+      message = 'Chưa bật quay màn hình. Bật bằng checkbox "Stream màn hình" trên khay hệ thống của máy chủ.';
     }
 
     final showZoomed = _zoomed && _live;

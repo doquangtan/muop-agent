@@ -115,6 +115,10 @@ fn open() -> Option<Connection> {
              project_path TEXT NOT NULL DEFAULT '',
              session_count INTEGER NOT NULL DEFAULT 0
          );
+         CREATE TABLE IF NOT EXISTS conversation_titles (
+             conversation_id TEXT PRIMARY KEY,
+             title TEXT NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS conversation_pins (
              conversation_id TEXT PRIMARY KEY,
              pinned_at TEXT NOT NULL
@@ -1370,6 +1374,40 @@ pub fn hidden_conversation_ids() -> std::collections::HashSet<String> {
             .ok()?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0)).ok()?;
         Some(rows.flatten().collect())
+    })
+    .unwrap_or_default()
+}
+
+pub fn set_conversation_title(id: &str, title: &str) -> bool {
+    with_db(|c| {
+        c.execute(
+            "INSERT INTO conversation_titles (conversation_id, title) VALUES (?1, ?2)
+             ON CONFLICT(conversation_id) DO UPDATE SET title = excluded.title",
+            params![id, title],
+        )
+        .ok()
+    })
+    .is_some()
+}
+
+pub fn conversation_title(id: &str) -> Option<String> {
+    with_db(|c| {
+        c.query_row(
+            "SELECT title FROM conversation_titles WHERE conversation_id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .ok()
+    })
+}
+
+pub fn conversation_titles() -> HashMap<String, String> {
+    with_db(|c| {
+        let mut stmt = c
+            .prepare("SELECT conversation_id, title FROM conversation_titles")
+            .ok()?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).ok()?;
+        rows.collect::<rusqlite::Result<_>>().ok()
     })
     .unwrap_or_default()
 }

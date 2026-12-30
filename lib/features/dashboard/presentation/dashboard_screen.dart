@@ -58,6 +58,7 @@ import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 import 'package:muop_agent/features/sessions/domain/session_repository.dart';
 import 'package:muop_agent/features/sessions/domain/session_share.dart';
 import 'package:muop_agent/features/sessions/domain/step_merge.dart';
+import 'package:muop_agent/features/sessions/presentation/conversation_title_dialog.dart';
 import 'package:muop_agent/features/sessions/presentation/share_history_sheet.dart';
 import 'package:muop_agent/features/sessions/presentation/desktop_conversation_rail.dart';
 import 'package:muop_agent/features/setup/presentation/setup_flow.dart';
@@ -994,6 +995,34 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     return confirmed == true;
   }
 
+  Future<void> _renameSession(ConversationSession session) async {
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => ConversationTitleDialog(
+        title: session.title,
+        onSave: (title) async {
+          final address = _serverAddress;
+          final result = await _sessionsRepo.setConversationTitle(
+            address: address,
+            conversationId: session.id,
+            title: title,
+          );
+          final summaries = await _sessionsRepo.fetchRemoteSessionSummaries(
+            address,
+          );
+          if (mounted && summaries != null) _applySessionSummaries(summaries);
+          if (summaries?.any((s) => s.id == session.id && s.title == title) ==
+              true) {
+            return null;
+          }
+          if (!result.ok) return result.error;
+          return 'Đã lưu nhưng chưa xác nhận được tiêu đề trong danh sách.';
+        },
+      ),
+    );
+  }
+
   /// Ghim hoặc bỏ ghim conversation. Hiện "Đang ghim…" ngay, chỉ đổi trạng thái khi máy chủ xác nhận,
   /// rồi đối soát bằng GET danh sách (không dựa riêng vào socket).
   Future<void> _togglePinSession(ConversationSession session) async {
@@ -1353,7 +1382,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     );
   }
 
-  /// Menu "⋯" của một conversation trong sidebar: ghim/bỏ ghim và xóa.
+  /// Menu "⋯" của một conversation trong sidebar: đổi tiêu đề, ghim/bỏ ghim và xóa.
   /// Đang xử lý thì hiện trạng thái bận tại chỗ (không biến mất rồi hiện lại).
   Widget _buildConversationMenu(ConversationSession session) {
     final colorScheme = Theme.of(context).colorScheme;
@@ -1386,7 +1415,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
             )
           : PopupMenuButton<String>(
               key: Key('sidebar-session-menu-${session.id}'),
-              enabled: !_isSessionRunningNow(session),
               tooltip: 'Tùy chọn',
               padding: EdgeInsets.zero,
               iconSize: 15,
@@ -1397,12 +1425,24 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
                 color: colorScheme.onSurfaceVariant,
               ),
               onSelected: (value) {
+                if (value == 'rename') _renameSession(session);
                 if (value == 'pin') _togglePinSession(session);
                 if (value == 'delete') _deleteConversation(session);
               },
               itemBuilder: (context) => [
+                const PopupMenuItem<String>(
+                  value: 'rename',
+                  child: Row(
+                    children: [
+                      Icon(Icons.edit_outlined, size: 17),
+                      SizedBox(width: 8),
+                      Text('Đổi tiêu đề'),
+                    ],
+                  ),
+                ),
                 PopupMenuItem<String>(
                   key: const Key('sidebar-pin-conversation'),
+                  enabled: !_isSessionRunningNow(session),
                   value: 'pin',
                   child: Row(
                     children: [
@@ -1420,6 +1460,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
                 ),
                 PopupMenuItem<String>(
                   key: const Key('sidebar-delete-conversation'),
+                  enabled: !_isSessionRunningNow(session),
                   value: 'delete',
                   child: Row(
                     children: [

@@ -77,6 +77,54 @@ pub fn search_path() -> std::ffi::OsString {
     std::env::join_paths(unique).unwrap_or_default()
 }
 
+/// Bổ sung cho sandbox khi daemon không nạp nvm. Giữ bản đang dùng trong PATH
+/// nếu có. Nếu thiếu, chọn alias mặc định dạng 22 / v22.1 / 22.1.0, rồi bản mới nhất.
+pub(crate) fn nvm_default_bin(nvm: &Path) -> Option<PathBuf> {
+    let default = std::fs::read_to_string(nvm.join("alias/default")).unwrap_or_default();
+    let prefix = default.trim().trim_start_matches('v');
+    std::fs::read_dir(nvm.join("versions/node"))
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let version = name.to_str()?.strip_prefix('v')?;
+            let numbers = version
+                .split('.')
+                .map(str::parse::<u32>)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            let preferred = version == prefix
+                || version
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('.'));
+            let bin = entry.path().join("bin");
+            is_executable(&bin.join("node")).then_some((preferred, numbers, bin))
+        })
+        .max()
+        .map(|(_, _, bin)| bin)
+}
+
+/// Các thư mục bổ sung cho daemon. Không đưa cả PATH của shell vào mount HOME
+/// chỉ vì shell thêm một thư mục tạm vào PATH. Không đổi search_path của Main.
+pub(crate) fn sandbox_search_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
+    const TOOLS: &[&str] = &[
+        "node", "npm", "gh", "go", "flutter", "dart", "cargo", "rustc", "git", "adb", "java",
+        "gradle",
+    ];
+    let overrides = TOOLS
+        .iter()
+        .filter_map(|name| override_path(name))
+        .filter(|p| is_executable(p))
+        .filter_map(|p| p.parent().map(Path::to_path_buf))
+        .collect();
+    let shell = crate::setup::install::user_shell_path_dirs()
+        .iter()
+        .filter(|d| d.is_absolute() && TOOLS.iter().any(|name| is_executable(&d.join(name))))
+        .cloned()
+        .collect();
+    (overrides, shell)
+}
+
 /// Chạy `which <name>` với PATH mở rộng. Chỉ nhận kết quả là tệp thực thi.
 fn which_raw(name: &str) -> Option<PathBuf> {
     let out = Command::new("which")

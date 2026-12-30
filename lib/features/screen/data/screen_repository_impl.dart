@@ -176,7 +176,7 @@ class ScreenRepositoryImpl
         opError = 'Phản hồi gửi mã mở khóa từ máy chủ không hợp lệ.';
       }
     } on TimeoutException {
-      opError = 'Hết thời gian chờ gửi mã mở khóa tới máy chủ.';
+      opError = 'Máy chủ không phản hồi. Có thể máy chủ đang chạy bản cũ chưa hỗ trợ nhập mã mở khóa, hãy cập nhật máy chủ.';
     } catch (_) {
       // Tuyệt đối không đưa nội dung ngoại lệ thô ra UI vì có thể liên quan payload nhạy cảm
       opError = 'Không kết nối được tới máy chủ để gửi mã mở khóa.';

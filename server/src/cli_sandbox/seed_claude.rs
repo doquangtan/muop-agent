@@ -496,6 +496,11 @@ mod tests {
             &main.join(SETTINGS_REL),
             r#"{
                 "model": "sonnet",
+                "permissions": {
+                    "allow": ["Bash(cargo test *)"],
+                    "deny": ["Read(./.env)"],
+                    "defaultMode": "acceptEdits"
+                },
                 "sandbox": {"enabled": true, "allowUnsandboxedCommands": false},
                 "auth": {"token": "SECRET-SETTINGS-TOKEN"},
                 "env": {"ANTHROPIC_API_KEY": "SECRET-ANTHROPIC"}
@@ -571,6 +576,9 @@ mod tests {
         assert_eq!(v["hasCompletedOnboarding"], true);
         assert_eq!(v["theme"], "dark");
         assert_eq!(v["autoUpdates"], false);
+        assert!(v.get("permissions").is_none());
+        assert!(v.get("sandbox").is_none());
+        assert!(!profile.join(SETTINGS_REL).exists());
         assert!(v.get("oauthAccount").is_none());
         assert!(v.get("userID").is_none());
         assert!(v.get("machineID").is_none());
@@ -694,6 +702,14 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(profile.join(SETTINGS_REL)).unwrap())
                 .unwrap();
         assert_eq!(settings["model"], "sonnet");
+        assert_eq!(
+            settings["permissions"],
+            json!({
+                "allow": ["Bash(cargo test *)"],
+                "deny": ["Read(./.env)"],
+                "defaultMode": "acceptEdits"
+            })
+        );
         assert!(settings.get("auth").is_none(), "khóa auth phải bị lọc");
         assert!(
             settings.pointer("/env/ANTHROPIC_API_KEY").is_none(),

@@ -27,8 +27,42 @@ import uuid
 DEFAULT_SERVER = "http://127.0.0.1:8787"
 ACCOUNT = re.compile(r"sb-[0-9a-f]{12}")
 PROVIDER_KEYS = {"claude": "claude-cli", "codex": "codex"}
-TOOLS = ("git", "cargo", "node", "flutter")
+TOOLS = ("flutter", "dart", "cargo", "node", "npm", "go", "git", "gh")
+CACHE_REL_DIRS = (
+    ("pub_cache", ".pub-cache"),
+    ("cargo_registry", ".cargo/registry"),
+    ("flutter_cache", "flutter/bin/cache"),
+)
+TOOLCHAIN_ENV_VARS = (
+    "PUB_CACHE",
+    "FLUTTER_ROOT",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "GOPATH",
+    "GOROOT",
+    "NVM_DIR",
+    "NVM_BIN",
+    "ANDROID_HOME",
+    "ANDROID_SDK_ROOT",
+    "JAVA_HOME",
+    "GRADLE_USER_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+)
 SAFE_ENV = {"HOME", "PATH", "LANG", "LC_ALL", "MUOP_CLI_HOST"}
+PROBE_PASS_ENV = SAFE_ENV | set(TOOLCHAIN_ENV_VARS) | {
+    "MUOP_CLI_PROVIDER",
+    "MUOP_CLI_ACCOUNT",
+    "XDG_DATA_HOME",
+    "TERM",
+    "TMPDIR",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+}
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+")
+SECRET_CHECK_RE = re.compile(r"TOKEN|KEY|SECRET", re.IGNORECASE)
+DROP_ENV_RE = re.compile(r"TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL", re.IGNORECASE)
 LIVE_TIMEOUT = 420
 LIVE_POLL = 3
 ANSWER = "PARITY-42"
@@ -37,7 +71,33 @@ PROBE_NAMES = {
     "5b": "Chia sẻ SSH và Git",
     "5c": "Uploads trong sandbox",
     "5d": "HOME riêng và dữ liệu Main",
+    "5e": "Ghi cache/toolchain và project tạm",
+    "5f": "cargo new và cargo test trong /tmp",
+    "5g": "Chặn ghi /usr",
+    "5h": "Biến toolchain và lọc bí mật",
 }
+BWRAP_ONE_ARG_FLAGS = {
+    "--args", "--argv0", "--userns", "--userns2", "--pidns",
+    "--uid", "--gid", "--hostname", "--chdir", "--unsetenv",
+    "--lock-file", "--sync-fd", "--remount-ro", "--overlay-src",
+    "--tmp-overlay", "--ro-overlay", "--exec-label", "--file-label",
+    "--proc", "--dev", "--tmpfs", "--mqueue", "--dir",
+    "--seccomp", "--add-seccomp-fd", "--block-fd", "--userns-block-fd",
+    "--info-fd", "--json-status-fd", "--cap-add", "--cap-drop",
+    "--perms", "--size",
+}
+BWRAP_TWO_ARG_FLAGS = {
+    "--bind", "--bind-try", "--dev-bind", "--dev-bind-try",
+    "--ro-bind", "--ro-bind-try", "--bind-fd", "--ro-bind-fd",
+    "--file", "--bind-data", "--ro-bind-data", "--symlink",
+    "--setenv", "--chmod",
+}
+BWRAP_THREE_ARG_FLAGS = {"--overlay"}
+
+
+def redact(text):
+    """Che địa chỉ email trước khi in ra màn hình."""
+    return EMAIL_RE.sub("<email>", str(text))
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -56,7 +116,7 @@ class Report:
         # Chỉ in nhãn cố định, tên công cụ đã biết, số lượng hoặc mã HTTP.
         # Không in payload, URL, argv, môi trường, ngoại lệ hay stdout/stderr của CLI.
         self.counts[result] += 1
-        print(f"[{result}] ({number}) {name}: {reason}", flush=True)
+        print(f"[{result}] ({number}) {name}: {redact(reason)}", flush=True)
 
     def finish(self):
         print("Tổng: " + ", ".join(f"{n} {key}" for key, n in self.counts.items()))
@@ -172,6 +232,69 @@ def proc_env(pid_dir, keys):
     return {key: value for key, sep, value in pairs if sep and key in keys}
 
 
+def proc_env_all(pid_dir):
+    pairs = (field.partition("=") for field in proc_fields(pid_dir / "environ"))
+    all_keys = set()
+    nonempty_keys = set()
+    safe = {}
+    for key, sep, value in pairs:
+        if not sep:
+            continue
+        all_keys.add(key)
+        if value:
+            nonempty_keys.add(key)
+        if not DROP_ENV_RE.search(key) and key in (PROBE_PASS_ENV | {"MUOP_CLI_PROVIDER", "MUOP_CLI_ACCOUNT"}):
+            safe[key] = value
+    return safe, all_keys, nonempty_keys
+
+
+def find_daemon_env(bwrap_pid=None, server_port=None):
+    """Đọc PATH và tên/giá trị biến toolchain từ /proc/<daemon>/environ (không đọc biến bí mật)."""
+    wanted = {"PATH"} | set(TOOLCHAIN_ENV_VARS)
+    if bwrap_pid is not None:
+        pid = bwrap_pid
+        while pid > 1:
+            proc = Path("/proc") / str(pid)
+            try:
+                parent = next(line for line in (proc / "status").read_text().splitlines() if line.startswith("PPid:"))
+                pid = int(parent.split()[1])
+                if (Path("/proc") / str(pid) / "exe").readlink().name == "muop-agent-server":
+                    return proc_env(Path("/proc") / str(pid), wanted), f"daemon pid {pid}"
+            except (OSError, StopIteration, ValueError):
+                break
+    if server_port == 8787 and Path("/proc").is_dir():
+        for pid_dir in Path("/proc").iterdir():
+            if not pid_dir.name.isdecimal():
+                continue
+            try:
+                if pid_dir.stat().st_uid != os.getuid():
+                    continue
+                if (pid_dir / "exe").readlink().name == "muop-agent-server":
+                    return proc_env(pid_dir, wanted), f"daemon pid {pid_dir.name}"
+            except OSError:
+                continue
+    return {k: v for k, v in os.environ.items() if k in wanted and not DROP_ENV_RE.search(k)}, "env hiện tại"
+
+
+def host_toolchain_bins(host_home):
+    dirs = []
+    for rel in ("flutter/bin", ".cargo/bin", "go/bin", ".pub-cache/bin", ".local/bin"):
+        candidate = host_home / rel
+        if candidate.is_dir():
+            dirs.append(str(candidate))
+    nvm_versions = host_home / ".nvm" / "versions" / "node"
+    if nvm_versions.is_dir():
+        try:
+            entries = sorted(nvm_versions.iterdir(), reverse=True)
+        except OSError:
+            entries = []
+        for entry in entries:
+            bin_dir = entry / "bin"
+            if bin_dir.is_dir():
+                dirs.append(str(bin_dir))
+    return dirs
+
+
 def find_bwrap(provider, account_id):
     proc = Path("/proc")
     if not sys.platform.startswith("linux") or not proc.is_dir():
@@ -191,37 +314,139 @@ def find_bwrap(provider, account_id):
             head, tail = argv[:sep], argv[sep + 1:]
             if not any(Path(arg).parts[-3:] == expected for arg in head[1:]):
                 continue
-            env = proc_env(pid_dir, SAFE_ENV | {"MUOP_CLI_PROVIDER", "MUOP_CLI_ACCOUNT"})
+            safe_env, all_keys, nonempty_keys = proc_env_all(pid_dir)
         except OSError:
             continue
-        if env.get("MUOP_CLI_PROVIDER") != PROVIDER_KEYS[provider] or env.get("MUOP_CLI_ACCOUNT") != account_id:
+        if safe_env.get("MUOP_CLI_PROVIDER") != PROVIDER_KEYS[provider] or safe_env.get("MUOP_CLI_ACCOUNT") != account_id:
             continue
         long_lived = "app-server" in tail if provider == "codex" else "stream-json" in tail
-        candidates.append((not long_lived, int(pid_dir.name), head, env))
+        candidates.append((not long_lived, int(pid_dir.name), head, safe_env, all_keys, nonempty_keys))
     return min(candidates, default=None, key=lambda candidate: candidate[:2])
 
 
 PROBE = r'''
-uploads=$1
-shift
-for tool in "$@"; do
-  if command -v "$tool" >/dev/null 2>&1; then printf '%s\n' "$tool"; fi
+uploads="$1"
+tag="$2"
+tmp_proj="$3"
+chk_pub="$4"
+chk_cargo_reg="$5"
+chk_flutter_cache="$6"
+
+cargo_tmp=""
+cleanup() {
+  if [ -n "$cargo_tmp" ] && [ -d "$cargo_tmp" ]; then
+    rm -rf -- "$cargo_tmp" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+
+tool_ver_arg() {
+  case "$1" in
+    go) printf 'version' ;;
+    *) printf '%s' '--version' ;;
+  esac
+}
+
+for tool in flutter dart cargo node npm go git gh; do
+  if command -v "$tool" >/dev/null 2>&1; then
+    varg=$(tool_ver_arg "$tool")
+    if "$tool" "$varg" </dev/null >/dev/null 2>&1; then
+      printf 'TOOL %s ok\n' "$tool"
+    else
+      printf 'TOOL %s ver_fail\n' "$tool"
+    fi
+  else
+    printf 'TOOL %s missing\n' "$tool"
+  fi
 done
+
 for name in .ssh .git-credentials; do
-  if [ -e "$HOME/$name" ] || [ -L "$HOME/$name" ]; then printf '%s\n' "$name"; fi
+  if [ -e "$HOME/$name" ] || [ -L "$HOME/$name" ]; then printf 'SHARE %s 1\n' "$name"; fi
 done
+
 if [ -n "$uploads" ] && [ -d "$uploads" ] && [ -r "$uploads" ] && [ -x "$uploads" ]; then
-  printf 'uploads\n'
+  printf 'UPLOADS 1\n'
 fi
+
 for name in . .claude .codex; do
   path="$HOME/$name"
   if [ -e "$path" ]; then
     id=$(/usr/bin/stat -Lc '%d:%i' -- "$path") || exit 1
-    printf '%s %s\n' "$name" "$id"
+    printf 'ID %s %s\n' "$name" "$id"
   else
-    printf '%s absent\n' "$name"
+    printf 'ID %s absent\n' "$name"
   fi
 done
+
+wt_dir_check() {
+  label="$1"
+  dir="$2"
+  f="$dir/.parity_wt_$tag"
+  if [ ! -d "$dir" ]; then
+    printf 'WRITE %s 0 missing\n' "$label"
+    return
+  fi
+  if [ ! -e "$f" ] && ( : > "$f" ) 2>/dev/null; then
+    if rm -f -- "$f" 2>/dev/null && [ ! -e "$f" ]; then
+      printf 'WRITE %s 1 ok\n' "$label"
+    else
+      printf 'WRITE %s 0 rm_failed\n' "$label"
+    fi
+  else
+    rm -f -- "$f" 2>/dev/null || true
+    printf 'WRITE %s 0 readonly_or_denied\n' "$label"
+  fi
+}
+
+if [ "$chk_pub" = "1" ]; then wt_dir_check pub_cache "$HOME/.pub-cache"; fi
+if [ "$chk_cargo_reg" = "1" ]; then wt_dir_check cargo_registry "$HOME/.cargo/registry"; fi
+if [ "$chk_flutter_cache" = "1" ]; then wt_dir_check flutter_cache "$HOME/flutter/bin/cache"; fi
+if [ -n "$tmp_proj" ]; then wt_dir_check project_tmp "$tmp_proj"; fi
+
+if command -v cargo >/dev/null 2>&1; then
+  cargo_tmp=$(mktemp -d /tmp/parity-cargo-XXXXXX 2>/dev/null)
+  if [ -n "$cargo_tmp" ] && [ -d "$cargo_tmp" ]; then
+    if cargo new --vcs none --quiet "$cargo_tmp/crate" </dev/null >/dev/null 2>&1 \
+       && (cd "$cargo_tmp/crate" && cargo test --offline --quiet </dev/null >/dev/null 2>&1); then
+      printf 'CARGO_TEST ok\n'
+    else
+      printf 'CARGO_TEST fail\n'
+    fi
+    rm -rf -- "$cargo_tmp" 2>/dev/null || true
+    cargo_tmp=""
+  else
+    printf 'CARGO_TEST fail\n'
+  fi
+else
+  printf 'CARGO_TEST skip\n'
+fi
+
+if [ "$(id -u)" -eq 0 ]; then
+  printf 'USR_RO skip_root\n'
+else
+  usr_f="/usr/.parity_ro_$tag"
+  if [ ! -e "$usr_f" ] && ( : > "$usr_f" ) 2>/dev/null; then
+    rm -f -- "$usr_f" 2>/dev/null || true
+    printf 'USR_RO writable\n'
+  else
+    printf 'USR_RO blocked\n'
+  fi
+fi
+
+if command -v env >/dev/null 2>&1; then
+  env 2>/dev/null | while IFS='=' read -r k v; do
+    case "$k" in
+      ''|[0-9]*|*[!A-Za-z0-9_]*) ;;
+      *)
+        if [ -n "$v" ]; then
+          printf 'ENVKEY %s 1\n' "$k"
+        else
+          printf 'ENVKEY %s 0\n' "$k"
+        fi
+        ;;
+    esac
+  done
+fi
 '''
 
 
@@ -233,92 +458,237 @@ def identity(path):
     return f"{value.st_dev}:{value.st_ino}"
 
 
-def check_probe(report, process, provider, account_id, account, local):
+def parse_bwrap_head(head, provider, account_id):
+    safe_head = [head[0]]
+    uploads = ""
+    host_home = None
+    profile_home = None
+    argv_setenv_keys = set()
+    argv_setenv_nonempty = set()
+    expected = (provider + "-sandboxes", account_id, "home")
+    index = 1
+    while index < len(head):
+        flag = head[index]
+        if flag in BWRAP_TWO_ARG_FLAGS and index + 2 < len(head):
+            first, second = head[index + 1], head[index + 2]
+            if flag in ("--bind", "--bind-try") and Path(first).parts[-3:] == expected:
+                profile_home, host_home = Path(first), Path(second)
+            if flag == "--ro-bind-try" and first == second and Path(first).name == "uploads":
+                uploads = first
+            if flag == "--setenv":
+                argv_setenv_keys.add(first)
+                if second:
+                    argv_setenv_nonempty.add(first)
+                if not DROP_ENV_RE.search(first) and first in (SAFE_ENV | set(TOOLCHAIN_ENV_VARS)):
+                    safe_head.extend((flag, first, second))
+            else:
+                safe_head.extend((flag, first, second))
+            index += 3
+        elif flag in BWRAP_THREE_ARG_FLAGS and index + 3 < len(head):
+            safe_head.extend(head[index:index + 4])
+            index += 4
+        elif flag in BWRAP_ONE_ARG_FLAGS and index + 1 < len(head):
+            safe_head.extend(head[index:index + 2])
+            index += 2
+        else:
+            safe_head.append(flag)
+            index += 1
+    return safe_head, uploads, profile_home, host_home, argv_setenv_keys, argv_setenv_nonempty
+
+
+def parse_probe_output(stdout):
+    parsed = {
+        "tools": {},
+        "shares": set(),
+        "uploads": False,
+        "ids": {},
+        "writes": {},
+        "cargo_test": "skip",
+        "usr_ro": "",
+        "env_all": set(),
+        "env_nonempty": set(),
+    }
+    for line in stdout.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        tag = parts[0]
+        if tag == "TOOL" and len(parts) == 3:
+            parsed["tools"][parts[1]] = parts[2]
+        elif tag == "SHARE" and len(parts) == 3 and parts[2] == "1":
+            parsed["shares"].add(parts[1])
+        elif tag == "UPLOADS" and len(parts) == 2:
+            parsed["uploads"] = parts[1] == "1"
+        elif tag == "ID" and len(parts) == 3:
+            parsed["ids"][parts[1]] = parts[2]
+        elif tag == "WRITE" and len(parts) == 4:
+            parsed["writes"][parts[1]] = (parts[2] == "1", parts[3])
+        elif tag == "CARGO_TEST" and len(parts) == 2:
+            parsed["cargo_test"] = parts[1]
+        elif tag == "USR_RO" and len(parts) == 2:
+            parsed["usr_ro"] = parts[1]
+        elif tag == "ENVKEY" and len(parts) == 3:
+            parsed["env_all"].add(parts[1])
+            if parts[2] == "1":
+                parsed["env_nonempty"].add(parts[1])
+    return parsed
+
+
+def check_probe(report, process, provider, account_id, account, local, server_port=None):
     if process is None:
         reason = "không có bwrap của tài khoản đọc được qua /proc" if local else "cần chạy trên cùng máy Linux với server"
         for number, name in PROBE_NAMES.items():
             report.record(number, name, "SKIP", reason)
         return
 
-    _, _, head, env = process
-    safe_head = [head[0]]
-    uploads = ""
-    host_home = None
-    profile_home = None
-    index = 1
-    while index < len(head):
-        flag = head[index]
-        if flag in ("--bind", "--ro-bind-try", "--setenv"):
-            first, second = head[index + 1:index + 3]
-            if flag == "--bind" and Path(first).parts[-3:] == (provider + "-sandboxes", account_id, "home"):
-                profile_home, host_home = Path(first), Path(second)
-            if flag == "--ro-bind-try" and first == second and Path(first).name == "uploads":
-                uploads = first
-            if flag != "--setenv" or first in SAFE_ENV:
-                safe_head.extend((flag, first, second))
-            index += 3
-        else:
-            safe_head.append(flag)
-            index += 1
-    if host_home is None or not host_home.is_absolute() or not profile_home.is_absolute():
+    _, bwrap_pid, head, env, proc_all_keys, proc_nonempty_keys = process
+    safe_head, uploads, profile_home, host_home, argv_setenv_keys, argv_setenv_nonempty = parse_bwrap_head(
+        head, provider, account_id
+    )
+    if host_home is None or not host_home.is_absolute() or profile_home is None or not profile_home.is_absolute():
         for number, name in PROBE_NAMES.items():
             report.record(number, name, "FAIL", "argv bwrap thiếu bind HOME riêng hợp lệ")
         return
 
-    try:
-        result = subprocess.run(
-            safe_head + ["--", "/bin/sh", "-c", PROBE, "probe", uploads, *TOOLS],
-            env={key: value for key, value in env.items() if key in SAFE_ENV},
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            errors="replace",
-        )
-    except OSError:
-        result = None
+    cache_flags = {label: "1" if (host_home / rel).is_dir() else "0" for label, rel in CACHE_REL_DIRS}
+    tag = uuid.uuid4().hex
+    with tempfile.TemporaryDirectory(prefix="cli-parity-proj-") as tmp_proj:
+        probe_head = safe_head + ["--bind", tmp_proj, tmp_proj]
+        probe_args = [
+            uploads,
+            tag,
+            tmp_proj,
+            cache_flags["pub_cache"],
+            cache_flags["cargo_registry"],
+            cache_flags["flutter_cache"],
+        ]
+        try:
+            result = subprocess.run(
+                probe_head + ["--", "/bin/sh", "-c", PROBE, "probe", *probe_args],
+                env={key: value for key, value in env.items() if key in PROBE_PASS_ENV},
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
+            )
+        except OSError:
+            result = None
     if result is None or result.returncode != 0:
         reason = "không chạy được bwrap probe" if result is None else f"bwrap probe thoát mã {result.returncode}"
         for number, name in PROBE_NAMES.items():
             report.record(number, name, "FAIL", reason)
         return
 
-    lines = set(result.stdout.splitlines())
-    missing = [tool for tool in TOOLS if tool not in lines]
-    host_missing = [tool for tool in missing if not shutil.which(tool, path=env.get("PATH", os.defpath)) and not shutil.which(tool)]
-    sandbox_missing = [tool for tool in missing if tool not in host_missing]
-    if sandbox_missing:
-        report.record("5a", PROBE_NAMES["5a"], "FAIL", "sandbox thiếu " + ", ".join(sandbox_missing))
-    elif host_missing:
-        report.record("5a", PROBE_NAMES["5a"], "SKIP", "máy chủ và sandbox đều thiếu " + ", ".join(host_missing))
-    else:
-        report.record("5a", PROBE_NAMES["5a"], "PASS", "thấy git, cargo, node và flutter")
+    parsed = parse_probe_output(result.stdout)
+    daemon_env, daemon_src = find_daemon_env(bwrap_pid, server_port)
+    daemon_path = daemon_env.get("PATH", "")
+    extra_bins = host_toolchain_bins(host_home)
+    search_parts = [p for p in [daemon_path, *extra_bins] if p]
+    host_search_path = os.pathsep.join(search_parts) if search_parts else os.defpath
 
+    # 5a (a): command -v + --version (go dùng `version`)
+    host_present = [tool for tool in TOOLS if shutil.which(tool, path=host_search_path)]
+    host_missing = [tool for tool in TOOLS if tool not in host_present]
+    sb_missing = [tool for tool in host_present if parsed["tools"].get(tool, "missing") == "missing"]
+    sb_ver_fail = [tool for tool in host_present if parsed["tools"].get(tool) == "ver_fail"]
+    if sb_missing or sb_ver_fail:
+        parts = []
+        if sb_missing:
+            parts.append("thiếu: " + ", ".join(sb_missing))
+        if sb_ver_fail:
+            parts.append("lỗi version: " + ", ".join(sb_ver_fail))
+        report.record("5a", PROBE_NAMES["5a"], "FAIL", "; ".join(parts) + f" (so với {daemon_src})")
+    elif not host_present:
+        report.record("5a", PROBE_NAMES["5a"], "SKIP", f"host ({daemon_src}) và toolchain chuẩn không có công cụ nào trong danh sách")
+    else:
+        note = f"đạt command -v + version: {', '.join(host_present)}"
+        if host_missing:
+            note += f"; vắng trên host: {', '.join(host_missing)}"
+        report.record("5a", PROBE_NAMES["5a"], "PASS", note)
+
+    # 5b (f): chia sẻ SSH và Git
     if any(type(account.get(key)) is not bool for key in ("shareSsh", "shareGit")):
         report.record("5b", PROBE_NAMES["5b"], "SKIP", "chưa có cờ chia sẻ hợp lệ từ API")
     else:
         wrong = []
         for name, key in ((".ssh", "shareSsh"), (".git-credentials", "shareGit")):
             expected = account[key] and os.path.lexists(host_home / name)
-            if (name in lines) != expected:
+            if (name in parsed["shares"]) != expected:
                 wrong.append(name)
         report.record("5b", PROBE_NAMES["5b"], "FAIL" if wrong else "PASS", "không khớp cờ: " + ", ".join(wrong) if wrong else "khớp cờ")
 
+    # 5c: uploads
     if not uploads:
         report.record("5c", PROBE_NAMES["5c"], "FAIL", "thiếu ro-bind cho uploads")
     elif not Path(uploads).is_dir():
         report.record("5c", PROBE_NAMES["5c"], "SKIP", "máy chủ chưa có thư mục uploads")
     else:
-        readable = "uploads" in lines
+        readable = parsed["uploads"]
         report.record("5c", PROBE_NAMES["5c"], "PASS" if readable else "FAIL", "đọc được" if readable else "không đọc được")
 
+    # 5d: HOME riêng và dữ liệu Main
     problems = []
     for name in (".", ".claude", ".codex"):
         private = identity(profile_home / name)
         main = identity(host_home / name)
-        if f"{name} {private}" not in lines or (private != "absent" and private == main):
+        if parsed["ids"].get(name) != private or (private != "absent" and private == main):
             problems.append("HOME" if name == "." else name)
     report.record("5d", PROBE_NAMES["5d"], "FAIL" if problems else "PASS",
                   "không xác nhận được cô lập: " + ", ".join(problems) if problems else "HOME là profile riêng, không trùng thư mục Claude/Codex của Main")
+
+    # 5e (b): ghi/xoá file tạm trong cache/toolchain (nếu có trên host) và project tạm
+    checked_write = [label for label, _ in CACHE_REL_DIRS if cache_flags[label] == "1"] + ["project_tmp"]
+    skipped_caches = [label for label, _ in CACHE_REL_DIRS if cache_flags[label] == "0"]
+    write_fails = []
+    write_ok = []
+    for label in checked_write:
+        ok, code = parsed["writes"].get(label, (False, "no_output"))
+        if ok:
+            write_ok.append(label)
+        else:
+            write_fails.append(f"{label} ({code})")
+    if write_fails:
+        report.record("5e", PROBE_NAMES["5e"], "FAIL", "không ghi/xoá được: " + ", ".join(write_fails))
+    elif not write_ok:
+        report.record("5e", PROBE_NAMES["5e"], "SKIP", "không có thư mục cache hoặc project tạm để kiểm")
+    else:
+        note = "ghi/xoá OK: " + ", ".join(write_ok)
+        if skipped_caches:
+            note += "; vắng trên host: " + ", ".join(skipped_caches)
+        report.record("5e", PROBE_NAMES["5e"], "PASS", note)
+
+    # 5f (c): cargo new + cargo test trong /tmp
+    cargo_state = parsed["cargo_test"]
+    if cargo_state == "ok":
+        report.record("5f", PROBE_NAMES["5f"], "PASS", "cargo new --vcs none và cargo test --offline đạt")
+    elif cargo_state == "skip":
+        report.record("5f", PROBE_NAMES["5f"], "SKIP", "cargo không có trong sandbox")
+    else:
+        report.record("5f", PROBE_NAMES["5f"], "FAIL", "cargo new hoặc cargo test thất bại trong /tmp")
+
+    # 5g (d): KHÔNG ghi được /usr
+    usr_state = parsed["usr_ro"]
+    if usr_state == "blocked":
+        report.record("5g", PROBE_NAMES["5g"], "PASS", "bị chặn ghi vào /usr đúng kỳ vọng")
+    elif usr_state == "skip_root":
+        report.record("5g", PROBE_NAMES["5g"], "SKIP", "đang chạy với uid 0 nên không kiểm chặn ghi /usr")
+    else:
+        report.record("5g", PROBE_NAMES["5g"], "FAIL", "sandbox ghi được vào /usr hoặc không xác nhận được")
+
+    # 5h (e): biến toolchain từ daemon/host có trong env sandbox và KHÔNG có TOKEN/KEY/SECRET
+    all_sb_keys = proc_all_keys | argv_setenv_keys | parsed["env_all"]
+    nonempty_sb_keys = proc_nonempty_keys | argv_setenv_nonempty | parsed["env_nonempty"]
+    leaked_secrets = sorted(k for k in all_sb_keys if SECRET_CHECK_RE.search(k))
+    expected_tc = sorted(k for k in TOOLCHAIN_ENV_VARS if daemon_env.get(k))
+    missing_tc = [k for k in expected_tc if k not in nonempty_sb_keys]
+    if leaked_secrets:
+        report.record("5h", PROBE_NAMES["5h"], "FAIL", "phát hiện biến nhạy cảm (chỉ tên): " + ", ".join(leaked_secrets))
+    elif missing_tc:
+        report.record("5h", PROBE_NAMES["5h"], "FAIL", f"thiếu biến toolchain từ {daemon_src}: " + ", ".join(missing_tc))
+    elif not expected_tc:
+        report.record("5h", PROBE_NAMES["5h"], "SKIP", f"{daemon_src} không đặt biến toolchain; không phát hiện biến TOKEN/KEY/SECRET")
+    else:
+        report.record("5h", PROBE_NAMES["5h"], "PASS", f"đủ {len(expected_tc)} biến toolchain ({', '.join(expected_tc)}), không có biến TOKEN/KEY/SECRET")
 
 
 def main_codex_home(process, host_home):
@@ -470,7 +840,7 @@ def main(argv=None):
         account, models = check_api(report, args)
         local = loopback and sys.platform.startswith("linux")
         process = find_bwrap(args.provider, args.account) if local else None
-        check_probe(report, process, args.provider, args.account, account, local)
+        check_probe(report, process, args.provider, args.account, account, local, url.port or (443 if url.scheme == "https" else 80))
         check_live(report, args, account, models, process, local)
     except (OSError, ValueError, RuntimeError):
         report.record("-", "Kiểm tra cục bộ", "FAIL", "không đọc hoặc xử lý được dữ liệu trên máy kiểm thử")

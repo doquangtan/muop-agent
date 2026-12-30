@@ -615,9 +615,9 @@ void main() {
     // Nút "Thêm tài khoản Google (2 đã đăng nhập)" nằm ngay bên dưới nút "Quét mạng LAN tìm máy chủ"
     final lanBtnFinder = find.text('Quét mạng LAN tìm máy chủ');
     final googleBtnFinder = find.text('Thêm tài khoản Google (2 đã đăng nhập)');
-    // Card "Quyền macOS" nằm trên đầu danh sách nên nút LAN có thể chưa được dựng (ListView lazy): cuộn tới đó
+    // Card "Quyền macOS" nằm trên đầu danh sách nên nút Google có thể chưa được dựng (ListView lazy): cuộn tới đó
     await tester.scrollUntilVisible(
-      lanBtnFinder,
+      googleBtnFinder,
       200,
       scrollable: find.byType(Scrollable).first,
     );

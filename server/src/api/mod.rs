@@ -551,6 +551,10 @@ pub fn router() -> Router<AppState> {
             get(models::handle_conversation_model_get).post(models::handle_conversation_model_set),
         )
         .route(
+            "/api/conversation/title",
+            post(sessions::handle_conversation_title_set),
+        )
+        .route(
             "/api/conversation/pin",
             get(sessions::handle_conversation_pin_get).post(sessions::handle_conversation_pin_set),
         )

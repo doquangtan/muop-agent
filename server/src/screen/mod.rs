@@ -48,6 +48,8 @@ const RESUME_SETTLE_DELAY: Duration = Duration::from_secs(2);
 /// Thời gian tối đa chờ portal trả lời khi khôi phục âm thầm bằng restore token.
 /// Quá ngưỡng này nghĩa là token không hợp lệ và portal đang mở hộp thoại hỏi người dùng → hủy ngay.
 const SILENT_RESTORE_TIMEOUT: Duration = Duration::from_secs(4);
+/// Giới hạn riêng từng đường để D-Bus không chặn dự phòng hoặc giữ kết quả đã thành công.
+const WAKE_PATH_TIMEOUT: Duration = Duration::from_secs(2);
 
 const LOGIN1_DEST: &str = "org.freedesktop.login1";
 const LOGIN1_PATH: &str = "/org/freedesktop/login1";
@@ -122,6 +124,8 @@ const MAX_INPUT_STEP_DELAY_MS: u64 = 5_000;
 
 const POINTER_DENIED: &str =
     "Chính sách đang chặn dùng chuột. Hãy dùng các công cụ desk_* để thao tác trực tiếp.";
+const INPUT_SESSION_EXPIRED: &str =
+    "Phiên điều khiển đã hết hạn, hãy bật lại điều khiển trên máy chủ";
 
 impl input::RemoteInputEvent {
     pub fn is_pointer(&self) -> bool {
@@ -143,6 +147,20 @@ enum InputBackend {
     Mac(Arc<mac_input::MacInputController>),
     /// Quay riêng một cửa sổ trên Linux (phiên Mutter RemoteDesktop)
     Window(Arc<window::linux::MutterSession>),
+    #[cfg(test)]
+    Fake(Arc<Result<(), String>>),
+}
+
+impl InputBackend {
+    fn same_session(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Linux(a), Self::Linux(b)) => Arc::ptr_eq(a, b),
+            (Self::Window(a), Self::Window(b)) => Arc::ptr_eq(a, b),
+            #[cfg(test)]
+            (Self::Fake(a), Self::Fake(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 type CachedScreenRgb = (u16, u16, Arc<Vec<u8>>);
@@ -180,6 +198,13 @@ impl<P> MonitorSession<P> {
 }
 
 impl MonitorSession {
+    fn expire_input(&mut self, failed: &InputBackend) {
+        if self.input.as_ref().is_some_and(|b| b.same_session(failed)) {
+            self.input = None;
+            self.control_error = INPUT_SESSION_EXPIRED.into();
+        }
+    }
+
     async fn release_input(&self) {
         if self.input.is_some() {
             let _ = self
@@ -1269,6 +1294,10 @@ impl ScreenManager {
                 );
             }
         }
+        // Gửi lại input sau khi hết phiên không được bật hộp thoại trên màn khóa.
+        if self.status().control_error == INPUT_SESSION_EXPIRED {
+            return Err(INPUT_SESSION_EXPIRED.into());
+        }
         let status = self.ensure_started(true).await;
         if self.input.read().ok().and_then(|g| g.clone()).is_some() {
             return Ok(status);
@@ -1416,9 +1445,12 @@ impl ScreenManager {
         }
         for step in events {
             if let Err(e) = self.send_input(controller_id, step.event).await {
-                let _ = self
-                    .send_input(controller_id, input::RemoteInputEvent::ReleaseAll)
-                    .await;
+                // Phiên hết hạn đã bị gỡ. Không gửi ReleaseAll sang phiên mới.
+                if e != INPUT_SESSION_EXPIRED {
+                    let _ = self
+                        .send_input(controller_id, input::RemoteInputEvent::ReleaseAll)
+                        .await;
+                }
                 return Err(e);
             }
             if step.delay_ms > 0 {
@@ -1498,48 +1530,104 @@ impl ScreenManager {
         socket_id: &str,
         event: input::RemoteInputEvent,
     ) -> Result<(), String> {
-        let backend = self
-            .input
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
-            .ok_or_else(|| "Điều khiển từ xa chưa sẵn sàng trên máy chủ".to_string())?;
-        if let Ok(mut set) = self.controllers.lock() {
-            if matches!(event, input::RemoteInputEvent::ReleaseAll) {
-                set.remove(socket_id);
-            } else {
-                set.insert(socket_id.to_string());
+        let backend = {
+            let current = self.input.read().ok();
+            let Some(backend) = current.as_deref().and_then(Option::as_ref) else {
+                return Err("Điều khiển từ xa chưa sẵn sàng trên máy chủ".into());
+            };
+            if let Ok(mut set) = self.controllers.lock() {
+                if matches!(event, input::RemoteInputEvent::ReleaseAll) {
+                    set.remove(socket_id);
+                } else {
+                    set.insert(socket_id.to_string());
+                }
+            }
+            backend.clone()
+        };
+        self.dispatch_input(&backend, event).await
+    }
+
+    async fn dispatch_input(
+        &self,
+        backend: &InputBackend,
+        event: input::RemoteInputEvent,
+    ) -> Result<(), String> {
+        let pointer = event.is_pointer();
+        let result = match backend {
+            InputBackend::Linux(portal) => portal.send_input(event).await,
+            InputBackend::Mac(mac_ctrl) => return mac_ctrl.send_input(event),
+            InputBackend::Window(session) => session.send_input(event).await,
+            #[cfg(test)]
+            InputBackend::Fake(result) => result.as_ref().clone(),
+        };
+        let Err(error) = result else { return Ok(()) };
+        if input::is_dead_input_session(&error) {
+            self.expire_input_session(backend).await;
+            return Err(INPUT_SESSION_EXPIRED.into());
+        }
+        // Không chuyển chi tiết lỗi D-Bus có thể chứa mã phím vào ack hoặc log socket.
+        if !pointer && (error.starts_with("NotifyKeyboard") || error.starts_with("Mutter input")) {
+            return Err("Không gửi được sự kiện bàn phím qua D-Bus".into());
+        }
+        Err(error)
+    }
+
+    async fn expire_input_session(&self, failed: &InputBackend) {
+        // Đồng bộ với chuyển màn để không phục hồi backend chết từ phiên đã cất,
+        // cũng không gỡ nhầm phiên mới khi lỗi D-Bus của phiên cũ đến muộn.
+        let mut running = self.running.lock().await;
+        if let Some(monitor) = running.as_mut().and_then(|r| r.monitor.as_mut()) {
+            monitor.expire_input(failed);
+        }
+        if let Ok(mut parked) = self.parked_monitor.lock() {
+            if let Some(monitor) = parked.as_mut() {
+                monitor.expire_input(failed);
             }
         }
-        dispatch_input(&backend, event).await
+        let current = self.input.read().ok().and_then(|g| g.clone());
+        if current.is_some_and(|b| b.same_session(failed)) {
+            self.clear_input();
+            self.update_status(|s| {
+                s.control_available = false;
+                s.control_error = INPUT_SESSION_EXPIRED.into();
+            });
+        }
     }
 
     /// Đánh thức màn hình khi máy còn thức nhưng màn hình đang tắt (mức A).
-    /// - Linux: dịch chuyển chuột 1 px rồi trả lại qua kênh điều khiển hiện có (`screen/input.rs`).
+    /// - Linux: bật qua Mutter trước, sau đó thử dịch chuột 1 px qua kênh đang có.
     /// - macOS: chạy `caffeinate -u -t 5` (dò đường dẫn bằng `infra::tools`).
     pub async fn wake_display(&self) -> Result<(), String> {
         if crate::infra::platform::IS_MACOS {
             return wake_display_mac().await;
         }
         if crate::infra::platform::IS_LINUX {
-            let backend = self.input.read().ok().and_then(|g| g.clone());
-            let Some(backend) = backend else {
-                let st = self.status();
-                let msg = if !st.control_error.is_empty() {
-                    st.control_error
-                } else {
-                    "Chưa có kênh điều khiển chuột/bàn phím để đánh thức màn hình. Hãy bật stream kèm quyền điều khiển trước.".into()
-                };
-                return Err(msg);
-            };
-            let st = self.status();
-            let [nudge, back] = input::wake_display_nudge_events(st.width, st.height);
-            dispatch_input(&backend, nudge).await?;
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            dispatch_input(&backend, back).await?;
-            return Ok(());
+            let power = tokio::time::timeout(WAKE_PATH_TIMEOUT, portal::wake_mutter_display())
+                .await
+                .unwrap_or_else(|_| Err("Hết thời gian chờ D-Bus".into()));
+            let nudge = tokio::time::timeout(WAKE_PATH_TIMEOUT, self.nudge_display())
+                .await
+                .unwrap_or_else(|_| Err("Hết thời gian chờ kênh điều khiển".into()));
+            return decide_wake_display_outcome(power, nudge);
         }
         Err("Hệ điều hành này chưa hỗ trợ đánh thức màn hình".into())
+    }
+
+    async fn nudge_display(&self) -> Result<(), String> {
+        let backend = self.input.read().ok().and_then(|g| g.clone());
+        let st = self.status();
+        let Some(backend) = backend else {
+            return Err(if st.control_error.is_empty() {
+                "Chưa có kênh điều khiển chuột/bàn phím. Hãy bật stream kèm quyền điều khiển trước."
+                    .into()
+            } else {
+                st.control_error
+            });
+        };
+        let [nudge, back] = input::wake_display_nudge_events(st.width, st.height);
+        self.dispatch_input(&backend, nudge).await?;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        self.dispatch_input(&backend, back).await
     }
 
     /// Khôi phục luồng quay sau khi máy dậy từ suspend/sleep (idempotent).
@@ -1628,19 +1716,9 @@ impl ScreenManager {
         }
         let backend = self.input.read().ok().and_then(|g| g.clone());
         if let Some(backend) = backend {
-            let _ = match backend {
-                InputBackend::Linux(portal) => {
-                    portal.send_input(input::RemoteInputEvent::ReleaseAll).await
-                }
-                InputBackend::Mac(mac_ctrl) => {
-                    mac_ctrl.send_input(input::RemoteInputEvent::ReleaseAll)
-                }
-                InputBackend::Window(session) => {
-                    session
-                        .send_input(input::RemoteInputEvent::ReleaseAll)
-                        .await
-                }
-            };
+            let _ = self
+                .dispatch_input(&backend, input::RemoteInputEvent::ReleaseAll)
+                .await;
         }
     }
 
@@ -2155,14 +2233,15 @@ impl ScreenManager {
     }
 }
 
-async fn dispatch_input(
-    backend: &InputBackend,
-    event: input::RemoteInputEvent,
+fn decide_wake_display_outcome(
+    power: Result<(), String>,
+    nudge: Result<(), String>,
 ) -> Result<(), String> {
-    match backend {
-        InputBackend::Linux(portal) => portal.send_input(event).await,
-        InputBackend::Mac(mac_ctrl) => mac_ctrl.send_input(event),
-        InputBackend::Window(session) => session.send_input(event).await,
+    match (power, nudge) {
+        (Err(power), Err(nudge)) => Err(format!(
+            "Không thể đánh thức màn hình. Mutter PowerSaveMode: {power}. Dịch chuột: {nudge}"
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -2779,6 +2858,23 @@ mod tests {
         assert_eq!(manager.start_gen.load(Ordering::SeqCst), before);
     }
 
+    #[test]
+    fn wake_display_succeeds_if_either_path_works_and_reports_both_failures() {
+        let power_err = Err("Không có Mutter".to_string());
+        let input_err = Err(INPUT_SESSION_EXPIRED.to_string());
+        assert_eq!(decide_wake_display_outcome(Ok(()), Ok(())), Ok(()));
+        assert_eq!(
+            decide_wake_display_outcome(Ok(()), input_err.clone()),
+            Ok(())
+        );
+        assert_eq!(
+            decide_wake_display_outcome(power_err.clone(), Ok(())),
+            Ok(())
+        );
+        let err = decide_wake_display_outcome(power_err, input_err).unwrap_err();
+        assert!(err.contains("Không có Mutter") && err.contains(INPUT_SESSION_EXPIRED));
+    }
+
     #[tokio::test]
     async fn wake_display_without_input_channel_returns_vietnamese_error_on_linux() {
         if !crate::infra::platform::IS_LINUX {
@@ -2788,9 +2884,94 @@ mod tests {
         let manager = ScreenManager::new(io);
         let err = manager.wake_display().await.unwrap_err();
         assert!(
-            err.contains("điều khiển") && err.contains("đánh thức màn hình"),
+            err.contains("D-Bus")
+                && err.contains("điều khiển")
+                && err.contains("đánh thức màn hình"),
             "Lỗi nhận được: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn wake_display_without_session_bus_uses_input_and_detects_expiry() {
+        if !crate::infra::platform::IS_LINUX {
+            return;
+        }
+        let (_svc, io) = SocketIo::new_svc();
+        let manager = ScreenManager::new(io);
+        manager.set_input(Some(InputBackend::Fake(Arc::new(Ok(())))));
+        manager.update_status(|s| {
+            s.streaming = true;
+            s.control_available = true;
+        });
+        manager.wake_display().await.unwrap();
+        manager.set_input(Some(InputBackend::Fake(Arc::new(Err(
+            "NotifyPointerMotionAbsolute: org.freedesktop.DBus.Error.AccessDenied: Invalid session"
+                .into(),
+        )))));
+        let err = manager.wake_display().await.unwrap_err();
+        assert!(err.contains(INPUT_SESSION_EXPIRED));
+        let st = manager.status();
+        assert!(st.streaming && !st.control_available);
+        assert_eq!(st.control_error, INPUT_SESSION_EXPIRED);
+    }
+
+    #[tokio::test]
+    async fn execute_input_batch_expires_control_without_stopping_stream_or_reopening_portal() {
+        let (_svc, io) = SocketIo::new_svc();
+        let manager = ScreenManager::new(io);
+        let before = manager.start_gen.load(Ordering::SeqCst);
+        manager.set_input(Some(InputBackend::Fake(Arc::new(Err(
+            "NotifyKeyboardKeysym: Invalid session (secret-key)".into(),
+        )))));
+        manager.controllers.lock().unwrap().insert("other".into());
+        manager.update_status(|s| {
+            s.streaming = true;
+            s.control_available = true;
+        });
+        let event = TimedInputEvent {
+            event: input::RemoteInputEvent::Text {
+                text: "secret-key".into(),
+            },
+            delay_ms: 0,
+        };
+        for _ in 0..2 {
+            let err = manager
+                .execute_input_batch("client", true, vec![event.clone()], false)
+                .await
+                .unwrap_err();
+            assert_eq!(err, INPUT_SESSION_EXPIRED);
+        }
+        let st = manager.status();
+        assert!(st.streaming && !st.control_available);
+        assert_eq!(st.control_error, INPUT_SESSION_EXPIRED);
+        assert!(manager.input.read().unwrap().is_none());
+        assert!(manager.controllers.lock().unwrap().is_empty());
+        assert_eq!(manager.start_gen.load(Ordering::SeqCst), before);
+    }
+
+    #[tokio::test]
+    async fn stale_and_transient_errors_do_not_disable_current_control() {
+        let (_svc, io) = SocketIo::new_svc();
+        let manager = ScreenManager::new(io);
+        let old = InputBackend::Fake(Arc::new(Err("Invalid session".into())));
+        manager.set_input(Some(InputBackend::Fake(Arc::new(Err(
+            "NotifyKeyboardKeycode: Timeout (secret-key)".into(),
+        )))));
+        manager.update_status(|s| s.control_available = true);
+        manager.expire_input_session(&old).await;
+        let err = manager
+            .send_input(
+                "client",
+                input::RemoteInputEvent::KeyUp {
+                    key: "secret-key".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(!err.contains("secret-key"));
+        assert!(manager.status().control_available);
+        assert!(manager.status().control_error.is_empty());
+        assert!(manager.input.read().unwrap().is_some());
     }
 
     #[derive(Debug)]

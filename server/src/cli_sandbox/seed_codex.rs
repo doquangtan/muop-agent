@@ -7,8 +7,8 @@
 //!     `[mcp_servers.muop-agent.env]` (`PORT = "<port>"`) trực tiếp vào TOML (không gọi `codex mcp add`).
 //! - Kế thừa MỘT LẦN tùy chọn (`InheritFromMain::config_toml`, mặc định tắt) từ `<main_home>/.codex/config.toml`:
 //!   - Lọc bỏ mọi khóa/bảng nhạy cảm (`token`, `secret`, `api_key`, `auth`, `credential`, `oauth`, ...),
-//!     bỏ trọn máy chủ MCP có khóa nhạy cảm, bỏ `mcp_servers.muop-agent` của Main và bỏ `sandbox_mode` /
-//!     `[sandbox_workspace_write]` (tránh sandbox lồng bị AppArmor `unpriv_bwrap` chặn, S2 §4).
+//!     bỏ trọn máy chủ MCP có khóa nhạy cảm, bỏ `mcp_servers.muop-agent` của Main và các khóa
+//!     quyền/sandbox do chính sách theo lượt quản lý (tránh sandbox lồng, S2 §4).
 //! - Tuyệt đối KHÔNG sao chép `auth.json` hay bất kỳ token/credential nào của tài khoản chính.
 //! - Idempotent: file đã có trong profile (kể cả chỉnh sửa tay) không bị ghi đè; từ chối nếu HOME
 //!   sandbox trùng HOME tài khoản chính.
@@ -27,7 +27,7 @@ use crate::mcp;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct InheritFromMain {
-    /// Kế thừa các khóa và MCP an toàn từ `~/.codex/config.toml` (đã lọc khóa bí mật và `sandbox_mode`).
+    /// Kế thừa các khóa và MCP an toàn từ `~/.codex/config.toml` (đã lọc bí mật và chính sách quyền).
     /// Mặc định tắt để profile mới luôn tối giản.
     pub config_toml: bool,
 }
@@ -389,6 +389,10 @@ impl MultilineState {
 
 /// Kiểm tra xem một giá trị inline table (`{ ... }`) có chứa khóa bí mật hay không.
 fn value_contains_secret_key(value: &str) -> bool {
+    value_contains_key(value, is_secret_key)
+}
+
+fn value_contains_key(value: &str, matches_key: fn(&str) -> bool) -> bool {
     let bytes = value.as_bytes();
     let mut i = 0;
     let mut brace_depth = 0usize;
@@ -440,7 +444,7 @@ fn value_contains_secret_key(value: &str) -> bool {
             b'=' if brace_depth > 0 => {
                 let raw_key = &value[segment_start..i];
                 let segs = parse_key_path(raw_key);
-                if segs.iter().any(|s| is_secret_key(s)) {
+                if segs.iter().any(|s| matches_key(s)) {
                     return true;
                 }
                 segment_start = i + 1;
@@ -560,13 +564,58 @@ fn has_muop_mcp_entry(text: &str) -> bool {
     false
 }
 
+fn is_sandbox_policy_key(key: &str) -> bool {
+    matches!(
+        key,
+        "sandbox_mode" | "sandbox_workspace_write" | "approval_policy" | "approvals_reviewer"
+    )
+}
+
+fn sandbox_policy_path(path: &[String]) -> &[String] {
+    match path {
+        [profiles, _, rest @ ..] if profiles == "profiles" => rest,
+        _ => path,
+    }
+}
+
 /// Lọc `config.toml` của tài khoản chính để kế thừa MỘT LẦN vào sandbox:
 /// - Loại mọi khóa/bảng nhạy cảm (`is_secret_key`), kể cả bên trong inline table.
 /// - Loại trọn mọi MCP server có chứa khóa nhạy cảm (cả bảng chính lẫn bảng con `.env`/`.headers`).
 /// - Loại `mcp_servers.muop-agent` (sẽ được tạo mới theo `exe`/`port` hiện tại).
-/// - Loại `cli_auth_credentials_store`, `sandbox_mode` và `[sandbox_workspace_write]`.
+/// - Loại `cli_auth_credentials_store` và các khóa quyền/sandbox ở root và các profile.
+/// - Loại `profile` ở root vì profile được chọn có thể bị loại sau khi lọc.
 fn sanitize_inherited_config(text: &str, notes: &mut Vec<String>) -> (Vec<String>, Vec<String>) {
-    let sections = parse_toml_sections(text);
+    let mut sections = parse_toml_sections(text);
+    sections.retain_mut(|section| {
+        let header = section.header.as_deref().unwrap_or_default();
+        if sandbox_policy_path(header)
+            .first()
+            .is_some_and(|key| is_sandbox_policy_key(key))
+        {
+            notes.push(format!(
+                "Đã loại bỏ [{}] khi kế thừa config.toml",
+                header.join(".")
+            ));
+            return false;
+        }
+        section.entries.retain(|entry| {
+            let path = [header, entry.key_path.as_slice()].concat();
+            let is_policy = sandbox_policy_path(&path)
+                .first()
+                .is_some_and(|key| is_sandbox_policy_key(key));
+            let inline_profile = path.first().is_some_and(|key| key == "profiles")
+                && path.len() <= 2
+                && value_contains_key(&entry.value_text, is_sandbox_policy_key);
+            if is_policy || inline_profile {
+                notes.push(format!(
+                    "Đã loại bỏ {} khi kế thừa config.toml",
+                    path.join(".")
+                ));
+            }
+            !is_policy && !inline_profile
+        });
+        true
+    });
 
     // Bước 1: phát hiện mọi MCP server có chứa khóa nhạy cảm để bỏ trọn cả nhóm bảng của nó
     let mut leaky_mcps: HashSet<String> = HashSet::new();
@@ -627,14 +676,12 @@ fn sanitize_inherited_config(text: &str, notes: &mut Vec<String>) -> (Vec<String
                             continue;
                         }
                     }
-                    if entry.key_path.len() == 1 && entry.key_path[0] == CREDENTIALS_STORE_KEY {
-                        continue;
-                    }
-                    if entry.key_path.len() == 1 && entry.key_path[0] == "sandbox_mode" {
-                        notes.push(
-                            "Đã loại bỏ sandbox_mode khi kế thừa config.toml vào sandbox"
-                                .to_string(),
-                        );
+                    if entry.key_path.len() == 1
+                        && matches!(
+                            entry.key_path[0].as_str(),
+                            CREDENTIALS_STORE_KEY | "profile"
+                        )
+                    {
                         continue;
                     }
                     if entry.key_path.iter().any(|s| is_secret_key(s))
@@ -650,13 +697,6 @@ fn sanitize_inherited_config(text: &str, notes: &mut Vec<String>) -> (Vec<String
                 }
             }
             Some(header) => {
-                if header.first().map(String::as_str) == Some("sandbox_workspace_write") {
-                    notes.push(
-                        "Đã loại bỏ [sandbox_workspace_write] khi kế thừa config.toml vào sandbox"
-                            .to_string(),
-                    );
-                    continue;
-                }
                 if let Some(name) = mcp_server_name_of_path(&header) {
                     if name == mcp::SERVER_NAME || leaky_mcps.contains(name) {
                         continue;
@@ -864,10 +904,23 @@ mod tests {
 model = "gpt-6.2-sol"
 model_reasoning_effort = "high"
 sandbox_mode = "workspace-write"
+approval_policy = "on-request"
+approvals_reviewer = "user"
+profile = "inline"
+profiles.dotted.sandbox_mode = "read-only"
+profiles.inline = { sandbox_mode = "workspace-write" }
 cli_auth_credentials_store = "keyring"
 openai_api_key = "SECRET-ROOT-KEY"
 
 [sandbox_workspace_write]
+network_access = false
+
+[profiles.review]
+model_reasoning_effort = "low"
+"sandbox_mode" = "read-only"
+approval_policy = "never"
+
+[profiles.review.sandbox_workspace_write]
 network_access = false
 
 [auth]
@@ -955,6 +1008,8 @@ args = ["mcp"]
         // Mặc định không kế thừa config của Main
         assert!(!text.contains("safe_tool"));
         assert!(!text.contains("gpt-6.2-sol"));
+        assert!(!text.contains("sandbox_mode"));
+        assert!(!text.contains("approval_policy"));
         assert!(!profile.join(".codex/auth.json").exists());
         assert!(!all_contents(&profile).contains("SECRET-"));
         let _ = std::fs::remove_dir_all(&root);
@@ -1019,6 +1074,7 @@ args = ["mcp"]
         assert!(text.contains("cli_auth_credentials_store = \"file\""));
         assert!(text.contains("model = \"gpt-6.2-sol\""));
         assert!(text.contains("model_reasoning_effort = \"high\""));
+        assert!(text.contains("[profiles.review]\nmodel_reasoning_effort = \"low\""));
         assert!(text.contains("[mcp_servers.safe_tool]"));
         assert!(text.contains("command = \"/usr/bin/safe-tool\""));
         assert!(text.contains("LOG_LEVEL = \"info\""));
@@ -1029,6 +1085,9 @@ args = ["mcp"]
         // Toàn bộ khóa bí mật, sandbox lồng, MCP rò token và auth.json bị loại bỏ
         assert!(!text.contains("sandbox_mode"));
         assert!(!text.contains("sandbox_workspace_write"));
+        assert!(!text.contains("approval_policy"));
+        assert!(!text.contains("approvals_reviewer"));
+        assert!(!text.contains("profile = \"inline\""));
         assert!(!text.contains("keyring"));
         assert!(!text.contains("openai_api_key"));
         assert!(!text.contains("[auth]"));

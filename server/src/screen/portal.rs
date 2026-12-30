@@ -25,6 +25,9 @@ const SCREENCAST_IFACE: &str = "org.freedesktop.portal.ScreenCast";
 const REMOTE_DESKTOP_IFACE: &str = "org.freedesktop.portal.RemoteDesktop";
 const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
 const SESSION_IFACE: &str = "org.freedesktop.portal.Session";
+const DISPLAY_CONFIG: &str = "org.gnome.Mutter.DisplayConfig";
+const DISPLAY_CONFIG_PATH: &str = "/org/gnome/Mutter/DisplayConfig";
+const POWER_SAVE_MODE: &str = "PowerSaveMode";
 
 /// Thời gian tối đa chờ người dùng xác nhận trong hộp thoại của portal
 const USER_TIMEOUT: Duration = Duration::from_secs(180);
@@ -190,13 +193,59 @@ async fn uncached_proxy(
     path: String,
     iface: &'static str,
 ) -> Result<Proxy<'static>, zbus::Error> {
+    uncached_service_proxy(conn, PORTAL_DEST, path, iface).await
+}
+
+async fn uncached_service_proxy(
+    conn: &Connection,
+    destination: &'static str,
+    path: String,
+    iface: &'static str,
+) -> Result<Proxy<'static>, zbus::Error> {
     ProxyBuilder::<Proxy<'static>>::new(conn)
-        .destination(PORTAL_DEST)?
+        .destination(destination)?
         .path(path)?
         .interface(iface)?
         .cache_properties(CacheProperties::No)
         .build()
         .await
+}
+
+/// Không cần phiên RemoteDesktop. Đọc lại qua Properties.Get, không dùng giá trị cache.
+pub(super) async fn wake_mutter_display() -> Result<(), String> {
+    // Test REST và ScreenManager phải chạy được cả trên máy GNOME mà không bật màn thật.
+    #[cfg(test)]
+    let connection = Err(zbus::Error::Failure("Không có D-Bus session".into()));
+    #[cfg(not(test))]
+    let connection = Connection::session().await;
+    let conn = connection.map_err(err("Không kết nối được D-Bus phiên người dùng"))?;
+    let proxy = uncached_service_proxy(
+        &conn,
+        DISPLAY_CONFIG,
+        DISPLAY_CONFIG_PATH.into(),
+        DISPLAY_CONFIG,
+    )
+    .await
+    .map_err(err("Không tạo được proxy Mutter DisplayConfig"))?;
+    let mode: i32 = proxy
+        .get_property(POWER_SAVE_MODE)
+        .await
+        .map_err(err("Không đọc được PowerSaveMode"))?;
+    if mode == 0 {
+        return Ok(());
+    }
+    proxy
+        .set_property(POWER_SAVE_MODE, 0i32)
+        .await
+        .map_err(err("Không đặt được PowerSaveMode về 0"))?;
+    let after: i32 = proxy
+        .get_property(POWER_SAVE_MODE)
+        .await
+        .map_err(err("Không đọc lại được PowerSaveMode"))?;
+    if after != 0 {
+        return Err(format!("PowerSaveMode vẫn là {after} sau khi yêu cầu bật"));
+    }
+    Ok(())
 }
 
 /// Proxy của request portal, tạo trước khi gọi để không bỏ lỡ `Response`

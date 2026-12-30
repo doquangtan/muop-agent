@@ -276,10 +276,7 @@ Future<void> _tapScrollable(WidgetTester tester, Finder finder) async {
   await tester.tap(finder);
 }
 
-Widget _wrapApp(
-  ProviderContainer container,
-  _FakeScreenRepository repo,
-) {
+Widget _wrapApp(ProviderContainer container, _FakeScreenRepository repo) {
   return UncontrolledProviderScope(
     container: container,
     child: MaterialApp(
@@ -427,6 +424,7 @@ void main() {
           find.byKey(const Key('remote-control-toggle-btn')),
           findsNothing,
         );
+        expect(find.byKey(const Key('screen-unlock-btn')), findsNothing);
         expect(
           find.byKey(const Key('remote-control-pointer-surface')),
           findsNothing,
@@ -716,6 +714,7 @@ void main() {
           find.byKey(const Key('remote-control-toggle-btn')),
           findsNothing,
         );
+        expect(find.byKey(const Key('screen-unlock-btn')), findsNothing);
       },
     );
   });
@@ -767,6 +766,7 @@ void main() {
         expect(live.height, greaterThan(300));
         for (final key in const [
           'screen-window-picker',
+          'screen-unlock-btn',
           'remote-control-toggle-btn',
           'screen-hybrid-toggle-chip',
           'screen-zoom-btn',
@@ -808,6 +808,7 @@ void main() {
         // Mọi nút icon đều có tooltip
         for (final tip in const [
           'Chọn cửa sổ để quay riêng',
+          'Nhập mã mở khóa màn hình',
           'Đang điều khiển (Bấm để tắt)',
           'Bàn phím',
           'Chạm kế tiếp là chuột phải',
@@ -988,6 +989,7 @@ void main() {
 
     testWidgets('nút Thu nhỏ thoát toàn màn hình về banner', (tester) async {
       await openFullscreen(tester);
+      expect(find.byKey(const Key('fullscreen-unlock')), findsOneWidget);
       await tester.tap(find.byKey(const Key('fullscreen-exit')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('fullscreen-bar-expanded')), findsNothing);

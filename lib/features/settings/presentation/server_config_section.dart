@@ -18,6 +18,7 @@ import 'package:muop_agent/features/connection/domain/saved_servers.dart';
 import 'package:muop_agent/features/connection/presentation/wake_server_button.dart';
 import 'package:muop_agent/features/proxy_auth/data/proxy_auth_api.dart';
 import 'package:muop_agent/features/proxy_auth/presentation/proxy_google_login_dialog.dart';
+import 'package:muop_agent/features/settings/presentation/server_restart_button.dart';
 import 'package:muop_agent/features/setup/presentation/setup_flow.dart';
 import 'package:muop_agent/features/permissions/presentation/mac_permissions_section.dart';
 import 'package:muop_agent/features/update/domain/update_entities.dart';
@@ -548,6 +549,14 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
                     ),
                   ],
                 ),
+              ),
+              const SizedBox(height: 8),
+              ServerRestartButton(
+                key: ValueKey(serverAddress),
+                address: serverAddress,
+                displayName: _activeServerDisplay(serverAddress),
+                connection: _connectionRepo,
+                enabled: _socketLive && !_serverUpdating,
               ),
               if (hasServerList) ...[
                 const SizedBox(height: 14),

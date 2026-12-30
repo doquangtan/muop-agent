@@ -91,6 +91,14 @@ impl fmt::Debug for RemoteInputEvent {
     }
 }
 
+/// Chỉ phân loại lỗi từ backend điều khiển. AccessDenied đơn lẻ có thể là lỗi quyền khác.
+pub(super) fn is_dead_input_session(err: &str) -> bool {
+    let err = err.to_ascii_lowercase();
+    err.contains("invalid session")
+        || (err.contains("accessdenied")
+            && (err.contains("notify") || err.contains("org.freedesktop.dbus.error")))
+}
+
 /// Mô tả một sự kiện input đã che nội dung phím/văn bản để ghi log an toàn.
 pub fn redact_event_label(event: &RemoteInputEvent) -> &'static str {
     match event {
@@ -565,6 +573,26 @@ pub fn wake_display_nudge_events(width: u32, _height: u32) -> [RemoteInputEvent;
 mod tests {
     use super::*;
     use std::net::Ipv6Addr;
+
+    #[test]
+    fn dead_input_session_requires_session_or_dbus_input_error() {
+        for err in [
+            "NotifyPointerMotionAbsolute: org.freedesktop.DBus.Error.AccessDenied: Invalid session",
+            "Invalid session",
+            "NotifyKeyboardKeysym: AccessDenied",
+            "Mutter input: org.freedesktop.DBus.Error.AccessDenied",
+        ] {
+            assert!(is_dead_input_session(err));
+        }
+        for err in [
+            "AccessDenied",
+            "NotifyKeyboardKeycode: org.freedesktop.DBus.Error.Timeout",
+            "NotifyPointerMotionAbsolute: Invalid arguments",
+            "Phím không được hỗ trợ: ***",
+        ] {
+            assert!(!is_dead_input_session(err));
+        }
+    }
 
     #[test]
     fn remote_peer_blocks_loopback_and_own_lan_ips() {

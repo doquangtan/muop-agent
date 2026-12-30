@@ -10,7 +10,7 @@ use axum::{
     Json,
 };
 
-/// `GET /api/wake/info`: trả danh sách NIC thật `{name, mac, ip, broadcast, wolHint}`.
+/// `GET /api/wake/info`: trả danh sách NIC thật `{name, mac, ip, broadcast, wolHint, kind, macIsPrivate}`.
 pub async fn handle_wake_info() -> Response {
     match tokio::task::spawn_blocking(wake::collect_wake_info).await {
         Ok(info) if info.ok => (StatusCode::OK, Json(info)).into_response(),
@@ -156,6 +156,13 @@ mod tests {
             assert!(!name.starts_with("wt"));
             assert_ne!(name, "lo");
             assert!(nic.get("wolHint").is_some());
+            assert!(matches!(
+                nic.get("kind").and_then(|v| v.as_str()),
+                Some("ethernet" | "wifi" | "unknown")
+            ));
+            assert!(nic.get("macIsPrivate").and_then(|v| v.as_bool()).is_some());
+            #[cfg(target_os = "linux")]
+            assert_eq!(nic["macIsPrivate"], json!(false));
         }
         #[cfg(target_os = "linux")]
         if let Ok(expected_mac) = std::fs::read_to_string("/sys/class/net/enp5s0/address") {

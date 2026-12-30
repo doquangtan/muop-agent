@@ -68,6 +68,9 @@ pub struct CliSandboxAccountDto {
     /// Máy chủ hiện tại có hỗ trợ sandbox `bwrap` không.
     #[serde(default)]
     pub supported: bool,
+    /// Chế độ quyền dùng chung với Main của provider này.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_permission: Option<String>,
 }
 
 /// `POST /api/{claude,codex}/sandbox/accounts`
@@ -207,6 +210,7 @@ fn to_dto_with(
         share_ssh: row.share_ssh,
         process_running,
         supported,
+        tool_permission: None,
     }
 }
 
@@ -274,6 +278,28 @@ fn to_dto(kind: CliKind, row: CliSandboxAccountRow, supported: bool) -> CliSandb
 
 fn to_dto_fresh_created(row: CliSandboxAccountRow, supported: bool) -> CliSandboxAccountDto {
     to_dto_with(row, AuthSnapshot::default(), false, supported)
+}
+
+async fn fill_tool_permissions(kind: CliKind, accounts: &mut [CliSandboxAccountDto]) {
+    if accounts.is_empty() {
+        return;
+    }
+    let full = match kind {
+        CliKind::Claude => tokio::task::spawn_blocking(chat::claude_full_access)
+            .await
+            .ok(),
+        CliKind::Codex => chat::codex_permission_read().await.ok(),
+    };
+    if let Some(full) = full {
+        let mode = if full {
+            chat::CLAUDE_PERMISSION_FULL
+        } else {
+            chat::CLAUDE_PERMISSION_ASK
+        };
+        for account in accounts {
+            account.tool_permission = Some(mode.to_string());
+        }
+    }
 }
 
 fn streams_of(state: &AppState) -> HashMap<String, ChatTurnStreamState> {
@@ -531,7 +557,10 @@ async fn handle_list(kind: CliKind) -> Response {
     })
     .await;
     match res {
-        Ok(Ok(accounts)) => (StatusCode::OK, Json(accounts)).into_response(),
+        Ok(Ok(mut accounts)) => {
+            fill_tool_permissions(kind, &mut accounts).await;
+            (StatusCode::OK, Json(accounts)).into_response()
+        }
         Ok(Err(e)) => internal(format!("Không đọc được danh sách tài khoản: {e}")),
         Err(e) => internal(format!("Lỗi nội bộ: {e}")),
     }
@@ -594,7 +623,10 @@ async fn handle_create(kind: CliKind, req: CliSandboxCreateRequest) -> Response 
     )
     .await;
     match res {
-        Ok(Ok(dto)) => (StatusCode::OK, Json(dto)).into_response(),
+        Ok(Ok(mut dto)) => {
+            fill_tool_permissions(kind, std::slice::from_mut(&mut dto)).await;
+            (StatusCode::OK, Json(dto)).into_response()
+        }
         Ok(Err((status, msg))) => fail(status, &msg),
         Err(e) => internal(format!("Lỗi nội bộ: {e}")),
     }
@@ -643,7 +675,10 @@ async fn handle_update(
     )
     .await;
     match res {
-        Ok(Ok(Some(dto))) => (StatusCode::OK, Json(dto)).into_response(),
+        Ok(Ok(Some(mut dto))) => {
+            fill_tool_permissions(kind, std::slice::from_mut(&mut dto)).await;
+            (StatusCode::OK, Json(dto)).into_response()
+        }
         Ok(Ok(None)) => fail(StatusCode::NOT_FOUND, "Không tìm thấy tài khoản sandbox"),
         Ok(Err((status, msg))) => fail(status, &msg),
         Err(e) => internal(format!("Lỗi nội bộ: {e}")),
@@ -912,6 +947,11 @@ mod tests {
         assert!(!acc.share_git && !acc.share_ssh && !acc.supported);
         assert!(acc.process_running);
         assert!(acc.created_at.is_empty());
+        assert!(acc.tool_permission.is_none());
+        assert!(serde_json::to_value(acc)
+            .unwrap()
+            .get("toolPermission")
+            .is_none());
 
         let req: CliSandboxUpdateRequest =
             serde_json::from_value(json!({ "label": "Mới" })).unwrap();
@@ -932,7 +972,7 @@ mod tests {
             share_git: true,
             share_ssh: false,
         };
-        let dto = to_dto_with(
+        let mut dto = to_dto_with(
             row,
             AuthSnapshot {
                 logged_in: true,
@@ -942,6 +982,7 @@ mod tests {
             true,
             true,
         );
+        dto.tool_permission = Some(chat::CLAUDE_PERMISSION_FULL.to_string());
         let v = serde_json::to_value(&dto).unwrap();
         assert_eq!(v["id"], "sb-0123456789ab");
         assert_eq!(v["label"], "Work");
@@ -954,6 +995,7 @@ mod tests {
         assert_eq!(v["shareSsh"], false);
         assert_eq!(v["processRunning"], true);
         assert_eq!(v["supported"], true);
+        assert_eq!(v["toolPermission"], "full");
         assert!(v.get("hubRunning").is_none());
 
         let a = serde_json::to_value(CliSandboxAvailability {
