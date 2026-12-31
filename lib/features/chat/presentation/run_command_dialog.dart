@@ -1,4 +1,5 @@
 import 'package:material_ui/material_ui.dart';
+import 'package:muop_agent/core/config/server_config.dart';
 import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/features/ssh/domain/ssh_entities.dart';
@@ -38,9 +39,27 @@ Future<void> showRunCommandDialog(
   required String command,
   String? workingDirectory,
   SshRepository? sshRepository,
+  bool Function()? isCurrentTarget,
 }) async {
   final ssh = sshRepository ?? AppDependencies.ssh;
   final cmd = _cleanCommand(command);
+  // Danh sách máy lấy qua REST nhưng PTY dùng socket dùng chung. Kiểm tra
+  // lại trước khi gửi để tránh chạy nhầm máy khi đổi kết nối.
+  bool matchesTarget() =>
+      serverAddress.trim().isNotEmpty &&
+      (isCurrentTarget?.call() ?? true) &&
+      (sshRepository != null ||
+          (AppDependencies.socket.connected &&
+              AppDependencies.socket.connectedBaseUrl ==
+                  normalizeBaseUrl(serverAddress)));
+  if (cmd.isEmpty || !matchesTarget()) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Hãy kết nối đúng máy chủ trước khi chạy lệnh qua SSH.'),
+      ),
+    );
+    return;
+  }
   SshHost? local;
   String? error;
   try {
@@ -49,10 +68,18 @@ Future<void> showRunCommandDialog(
       if (h.builtin) local = h;
     }
     if (local == null) error = 'Server chưa có máy "Máy này"';
-  } catch (e) {
-    error = '$e';
+  } catch (_) {
+    error = 'Không tải được danh sách máy SSH. Hãy kiểm tra kết nối.';
   }
   if (!context.mounted) return;
+  if (!matchesTarget()) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Kết nối máy chủ đã thay đổi. Chưa chạy lệnh.'),
+      ),
+    );
+    return;
+  }
   if (local == null) {
     ScaffoldMessenger.of(
       context,
@@ -78,8 +105,8 @@ Future<void> showRunCommandDialog(
             workingDirectory: workingDirectory,
             sshRepository: sshRepository,
             initialCommand: cmd,
-            hint:
-                'Đang chạy lệnh trên máy server. Khi cần mật khẩu sudo, thanh nhập mật khẩu sẽ hiện ngay phía trên terminal.',
+            canRunInitialCommand: matchesTarget,
+            hint: 'Đang chạy lệnh trên máy server. Khi cần mật khẩu sudo, thanh nhập mật khẩu sẽ hiện ngay phía trên terminal.',
             onHide: () => Navigator.of(ctx).pop(),
             onEnded: () => Navigator.of(ctx).pop(),
           ),

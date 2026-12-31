@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
@@ -208,22 +207,8 @@ void main() {
   );
 
   testWidgets(
-    'hiện danh sách kiểm WoL khi wolHint là disabled/unknown và sao chép được lệnh Linux/macOS',
+    'hiện danh sách kiểm WoL khi wolHint là disabled/unknown và lệnh SSH cho Linux/macOS',
     (tester) async {
-      String? copiedText;
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(SystemChannels.platform, (call) async {
-            if (call.method == 'Clipboard.setData') {
-              final args = call.arguments as Map<dynamic, dynamic>;
-              copiedText = args['text'] as String?;
-            }
-            return null;
-          });
-      addTearDown(() {
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(SystemChannels.platform, null);
-      });
-
       final socketCtrl = StreamController<bool>.broadcast();
       addTearDown(socketCtrl.close);
 
@@ -248,11 +233,8 @@ void main() {
       expect(find.text(kLinuxWolCommand), findsOneWidget);
       expect(find.textContaining('BIOS'), findsOneWidget);
 
-      await tester.tap(find.byKey(const Key('wol-copy-linux-cmd')));
-      await tester.pump();
-      expect(copiedText, kLinuxWolCommand);
-      expect(find.text('Đã sao chép'), findsOneWidget);
-      await tester.pump(const Duration(seconds: 2));
+      expect(find.byKey(const Key('wol-run-linux-cmd')), findsOneWidget);
+      expect(find.text('Sao chép'), findsNothing);
 
       // Kiểm tra máy macOS với wolHint = unknown
       await tester.pumpWidget(
@@ -273,10 +255,8 @@ void main() {
       );
 
       expect(find.text(kMacOsWolCommand), findsOneWidget);
-      await tester.tap(find.byKey(const Key('wol-copy-macos-cmd')));
-      await tester.pump();
-      expect(copiedText, kMacOsWolCommand);
-      await tester.pump(const Duration(seconds: 2));
+      expect(find.byKey(const Key('wol-run-macos-cmd')), findsOneWidget);
+      expect(find.text('Sao chép'), findsNothing);
     },
   );
 

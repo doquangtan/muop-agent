@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
@@ -289,24 +288,8 @@ void main() {
   );
 
   testWidgets(
-    'Linux client tới máy chủ khác: tải .deb giao diện và sao chép lệnh cài',
+    'Linux client tới máy chủ khác: tải .deb giao diện và xác nhận máy đích khi chạy SSH',
     (tester) async {
-      String? copied;
-      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        SystemChannels.platform,
-        (call) async {
-          if (call.method == 'Clipboard.setData') {
-            copied = (call.arguments as Map)['text'] as String?;
-          }
-          return null;
-        },
-      );
-      addTearDown(
-        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          SystemChannels.platform,
-          null,
-        ),
-      );
       final launched = <Uri>[];
       await _pump(
         tester,
@@ -333,13 +316,14 @@ void main() {
         find.byKey(const ValueKey('client-update-install-command')),
         findsOneWidget,
       );
-      await tester.tap(
-        find.byKey(const ValueKey('client-update-copy-command-btn')),
-      );
-      await tester.pump();
-      expect(find.text('Đã sao chép'), findsOneWidget);
-      expect(copied, 'curl -fsSL https://agents.muop.vn/install.sh | sh');
-      await tester.pump(const Duration(seconds: 3));
+      expect(find.text('Sao chép lệnh cài'), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('client-update-run-command-btn')));
+      await tester.pumpAndSettle();
+      expect(find.text('http://192.168.1.50:8787'), findsOneWidget);
+      expect(find.byKey(const Key('install-command-confirm')), findsOneWidget);
+      await tester.tap(find.text('Hủy'));
+      await tester.pumpAndSettle();
+      expect(find.text('Chạy qua SSH'), findsOneWidget);
     },
   );
 
@@ -410,7 +394,7 @@ void main() {
         findsOneWidget,
       );
       expect(
-        find.byKey(const ValueKey('client-update-copy-command-btn')),
+        find.byKey(const ValueKey('client-update-run-command-btn')),
         findsOneWidget,
       );
     },

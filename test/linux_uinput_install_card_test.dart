@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -80,7 +79,7 @@ void main() {
           find.text('bash /srv/muop-agent/packaging/gnome-wake/install.sh'),
           findsOneWidget,
         );
-        expect(find.text('Chạy'), findsOneWidget);
+        expect(find.text('Chạy qua SSH'), findsOneWidget);
         expect(tester.widget<ButtonStyleButton>(runBtn).onPressed, isNotNull);
 
         // Bấm Chạy: phản hồi bận ngay trong 1 khung hình và khóa nút chống bấm đúp
@@ -148,21 +147,8 @@ void main() {
     );
 
     testWidgets(
-      'máy Linux chưa kết nối vẫn hiện lệnh và nút Sao chép, khóa nút Chạy',
+      'máy Linux chưa kết nối vẫn hiện lệnh và khóa nút Chạy qua SSH',
       (tester) async {
-        String? copied;
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(SystemChannels.platform, (call) async {
-              if (call.method == 'Clipboard.setData') {
-                copied = (call.arguments as Map?)?['text'] as String?;
-              }
-              return null;
-            });
-        addTearDown(() {
-          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-              .setMockMethodCallHandler(SystemChannels.platform, null);
-        });
-
         var fetchCount = 0;
         await tester.pumpWidget(
           _wrapCard(
@@ -193,11 +179,7 @@ void main() {
               .onPressed,
           isNull,
         );
-
-        await tester.tap(find.byKey(const Key('linux-uinput-copy-btn')));
-        await tester.pump();
-        expect(copied, kLinuxUinputInstallFallbackCommand);
-        expect(find.text('Đã chép'), findsOneWidget);
+        expect(find.text('Sao chép'), findsNothing);
       },
     );
 

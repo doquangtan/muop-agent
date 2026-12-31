@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/network/rest_client.dart';
@@ -83,7 +82,7 @@ Future<void> _defaultRunUinputCommand(
 );
 
 /// Thẻ hiển thị lệnh bash cài dịch vụ uinput mở khóa màn hình dưới mục máy chủ Linux,
-/// kèm nút "Chạy" (mở terminal máy local để người dùng tự nhập mật khẩu sudo) và nút "Sao chép".
+/// kèm nút "Chạy" (mở terminal trên máy chủ để người dùng tự nhập mật khẩu sudo) qua SSH.
 ///
 /// Tuân thủ nguyên tắc UI/UX (mục 00):
 /// - Bấm "Chạy" hoặc "Kiểm tra lại" hiện trạng thái bận ngay trong 1 khung hình và khóa nút chống bấm đúp.
@@ -118,8 +117,6 @@ class _LinuxUinputInstallCardState extends State<LinuxUinputInstallCard> {
   bool _running = false;
   String? _loadError;
   String? _actionError;
-  bool _copied = false;
-  Timer? _copiedResetTimer;
   int _epoch = 0;
 
   @override
@@ -145,12 +142,6 @@ class _LinuxUinputInstallCardState extends State<LinuxUinputInstallCard> {
     } else if (!oldWidget.isConnected && widget.isConnected) {
       unawaited(_load());
     }
-  }
-
-  @override
-  void dispose() {
-    _copiedResetTimer?.cancel();
-    super.dispose();
   }
 
   String get _effectiveCommand {
@@ -183,16 +174,6 @@ class _LinuxUinputInstallCardState extends State<LinuxUinputInstallCard> {
         _loading = false;
       });
     }
-  }
-
-  Future<void> _handleCopy() async {
-    await Clipboard.setData(ClipboardData(text: _effectiveCommand));
-    if (!mounted) return;
-    _copiedResetTimer?.cancel();
-    setState(() => _copied = true);
-    _copiedResetTimer = Timer(const Duration(seconds: 2), () {
-      if (mounted) setState(() => _copied = false);
-    });
   }
 
   Future<void> _handleRun() async {
@@ -250,8 +231,7 @@ class _LinuxUinputInstallCardState extends State<LinuxUinputInstallCard> {
     if (!widget.isConnected) {
       accent = scheme.onSurfaceVariant;
       pillLabel = 'Chưa kết nối';
-      description =
-          'Kết nối tới máy chủ Linux này để kiểm tra trạng thái hoặc bấm Chạy cài dịch vụ uinput (mở terminal và tự nhập mật khẩu sudo).';
+      description = 'Kết nối tới máy chủ Linux này để kiểm tra trạng thái hoặc chạy qua SSH để cài dịch vụ uinput (mở terminal và tự nhập mật khẩu sudo).';
     } else if (_loading && status == null) {
       accent = scheme.primary;
       pillLabel = 'Đang kiểm tra…';
@@ -265,20 +245,22 @@ class _LinuxUinputInstallCardState extends State<LinuxUinputInstallCard> {
     } else if (status != null && status.isOutdated) {
       accent = statusColors.warning;
       pillLabel = 'Cần cập nhật';
-      description =
-          'Đang chạy helper bản cũ (chỉ đánh thức). Bấm Chạy để mở terminal trên máy chủ và tự nhập mật khẩu sudo cập nhật.';
+      description = 'Đang chạy helper bản cũ (chỉ đánh thức). Bấm Chạy qua SSH để mở terminal trên máy chủ và tự nhập mật khẩu sudo cập nhật.';
     } else {
       accent = statusColors.warning;
       pillLabel = status == null ? 'Chưa rõ' : 'Chưa cài';
-      description =
-          'Cài dịch vụ uinput trên máy Linux để mở khóa màn hình từ xa không cần Portal. Bấm Chạy để mở terminal và tự nhập mật khẩu sudo.';
+      description = 'Cài dịch vụ uinput trên máy Linux để mở khóa màn hình từ xa không cần Portal. Bấm Chạy qua SSH để mở terminal và tự nhập mật khẩu sudo.';
     }
 
     final isReady = widget.isConnected && status != null && status.isReady;
     final borderColor = !widget.isConnected
         ? scheme.outlineVariant
         : accent.withValues(alpha: 0.45);
-    final canRun = widget.isConnected && !_running && !_loading;
+    final canRun =
+        widget.isConnected &&
+        widget.serverAddress.trim().isNotEmpty &&
+        !_running &&
+        !_loading;
 
     final card = Container(
       key: const Key('linux-uinput-install-card'),
@@ -422,25 +404,6 @@ class _LinuxUinputInstallCardState extends State<LinuxUinputInstallCard> {
                     runSpacing: 6,
                     alignment: WrapAlignment.end,
                     children: [
-                      TextButton.icon(
-                        key: const Key('linux-uinput-copy-btn'),
-                        style: TextButton.styleFrom(
-                          visualDensity: VisualDensity.compact,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 4,
-                          ),
-                        ),
-                        onPressed: _handleCopy,
-                        icon: Icon(
-                          _copied ? Icons.check_rounded : Icons.copy_rounded,
-                          size: 14,
-                        ),
-                        label: Text(
-                          _copied ? 'Đã chép' : 'Sao chép',
-                          style: textTheme.labelSmall,
-                        ),
-                      ),
                       FilledButton.tonalIcon(
                         key: const Key('linux-uinput-run-btn'),
                         style: FilledButton.styleFrom(
@@ -457,7 +420,7 @@ class _LinuxUinputInstallCardState extends State<LinuxUinputInstallCard> {
                             ? const ThrottledSpinner(size: 13, strokeWidth: 1.8)
                             : const Icon(Icons.play_arrow_rounded, size: 16),
                         label: Text(
-                          _running ? 'Đang mở terminal…' : 'Chạy',
+                          _running ? 'Đang mở terminal…' : 'Chạy qua SSH',
                           style: textTheme.labelSmall?.copyWith(
                             fontWeight: FontWeight.w600,
                           ),

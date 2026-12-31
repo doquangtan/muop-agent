@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform, kIsWeb;
-import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
@@ -14,6 +13,7 @@ import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/ssh/presentation/ssh_password_dialog.dart';
 import 'package:muop_agent/features/update/domain/update_entities.dart';
 import 'package:muop_agent/features/update/domain/update_repository.dart';
+import 'package:muop_agent/features/update/presentation/install_command_button.dart';
 
 Future<String?> _defaultAppVersionLoader() async {
   try {
@@ -39,6 +39,7 @@ class UpdateSection extends StatefulWidget {
   const UpdateSection({
     super.key,
     required this.serverAddress,
+    this.serverLabel,
     this.repository,
     this.appVersionLoader,
     this.platformOverride,
@@ -46,6 +47,7 @@ class UpdateSection extends StatefulWidget {
   });
 
   final String serverAddress;
+  final String? serverLabel;
 
   /// Mặc định dùng [AppDependencies.update]; test truyền repository giả.
   final UpdateRepository? repository;
@@ -87,8 +89,6 @@ class _UpdateSectionState extends State<UpdateSection> {
   String? _justUpdatedVersion;
 
   String? _appVersion;
-  bool _copiedCommand = false;
-  Timer? _copiedResetTimer;
 
   int _epoch = 0;
 
@@ -144,7 +144,6 @@ class _UpdateSectionState extends State<UpdateSection> {
   void dispose() {
     _statusSub?.cancel();
     _socketSub?.cancel();
-    _copiedResetTimer?.cancel();
     super.dispose();
   }
 
@@ -486,16 +485,6 @@ class _UpdateSectionState extends State<UpdateSection> {
         setState(() => _savingConfig = false);
       }
     }
-  }
-
-  Future<void> _copyInstallCommand(String command) async {
-    await Clipboard.setData(ClipboardData(text: command));
-    if (!mounted) return;
-    _copiedResetTimer?.cancel();
-    setState(() => _copiedCommand = true);
-    _copiedResetTimer = Timer(const Duration(seconds: 2), () {
-      if (mounted) setState(() => _copiedCommand = false);
-    });
   }
 
   String _formatComponents(UpdateStatus status) {
@@ -1252,14 +1241,14 @@ class _UpdateSectionState extends State<UpdateSection> {
             const SizedBox(height: 6),
             Align(
               alignment: Alignment.centerLeft,
-              child: OutlinedButton.icon(
-                key: const ValueKey('update-copy-command-btn'),
-                onPressed: () => unawaited(_copyInstallCommand(installCommand)),
-                icon: Icon(
-                  _copiedCommand ? Icons.check_rounded : Icons.copy_rounded,
-                  size: 15,
-                ),
-                label: Text(_copiedCommand ? 'Đã sao chép' : 'Sao chép'),
+              child: InstallCommandButton(
+                key: const ValueKey('update-run-command-btn'),
+                serverAddress: widget.serverAddress,
+                serverLabel: widget.serverLabel,
+                command: installCommand,
+                enabled:
+                    _repo.isSocketConnected && !_anyBusy && !status.isBusyPhase,
+                onRefresh: _reconcileStatus,
               ),
             ),
           ],

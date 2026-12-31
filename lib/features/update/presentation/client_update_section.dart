@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform, kIsWeb;
-import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -13,6 +12,7 @@ import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/update/domain/update_entities.dart';
 import 'package:muop_agent/features/update/domain/update_repository.dart';
+import 'package:muop_agent/features/update/presentation/install_command_button.dart';
 
 /// Trang ứng dụng Mướp Agents trên Google Play (mở app Play Store trên Android).
 const String kPlayStoreUrl =
@@ -65,7 +65,7 @@ bool isLoopbackServerAddress(String address) {
 /// - Số phiên bản mới lấy từ `UpdateStatus.client` (manifest máy chủ đã xác minh chữ ký), so với phiên bản
 ///   app đang chạy; không phụ thuộc phiên bản máy chủ.
 /// - Android: "Tải APK" (asset `android-apk`) và "Mở Google Play".
-/// - Linux/macOS: "Tải gói cài đặt" (`.deb` giao diện / `.pkg`) và "Sao chép lệnh cài". Khi kết nối tới
+/// - Linux/macOS: "Tải gói cài đặt" (`.deb` giao diện / `.pkg`) và "Chạy qua SSH" trên máy chủ. Khi kết nối tới
 ///   chính máy này và máy chủ có cài giao diện thì app được cập nhật cùng thẻ máy chủ nên chỉ hiện ghi chú.
 /// - iOS không có kênh tải trong manifest nên chỉ báo có bản mới.
 ///
@@ -75,6 +75,7 @@ class ClientUpdateSection extends StatefulWidget {
   const ClientUpdateSection({
     super.key,
     required this.serverAddress,
+    this.serverLabel,
     this.repository,
     this.appVersionLoader,
     this.urlLauncher,
@@ -83,6 +84,7 @@ class ClientUpdateSection extends StatefulWidget {
   });
 
   final String serverAddress;
+  final String? serverLabel;
 
   /// Mặc định dùng [AppDependencies.update]; test truyền repository giả.
   final UpdateRepository? repository;
@@ -129,19 +131,6 @@ class _ClientUpdateSectionState extends State<ClientUpdateSection> {
       isLoopbackServerAddress(widget.serverAddress) &&
       (_status?.components.ui ?? false);
 
-  bool _copiedCommand = false;
-  Timer? _copiedTimer;
-
-  Future<void> _copyInstallCommand(String command) async {
-    await Clipboard.setData(ClipboardData(text: command));
-    if (!mounted) return;
-    _copiedTimer?.cancel();
-    setState(() => _copiedCommand = true);
-    _copiedTimer = Timer(const Duration(seconds: 2), () {
-      if (mounted) setState(() => _copiedCommand = false);
-    });
-  }
-
   @override
   void initState() {
     super.initState();
@@ -179,7 +168,6 @@ class _ClientUpdateSectionState extends State<ClientUpdateSection> {
 
   @override
   void dispose() {
-    _copiedTimer?.cancel();
     _statusSub?.cancel();
     _socketSub?.cancel();
     super.dispose();
@@ -530,16 +518,16 @@ class _ClientUpdateSectionState extends State<ClientUpdateSection> {
               label: const Text('Tải gói cài đặt'),
             ),
             if (hasCommand)
-              OutlinedButton.icon(
-                key: const ValueKey('client-update-copy-command-btn'),
-                onPressed: () => unawaited(_copyInstallCommand(command)),
-                icon: Icon(
-                  _copiedCommand ? Icons.check_rounded : Icons.copy_rounded,
-                  size: 16,
-                ),
-                label: Text(
-                  _copiedCommand ? 'Đã sao chép' : 'Sao chép lệnh cài',
-                ),
+              InstallCommandButton(
+                key: const ValueKey('client-update-run-command-btn'),
+                serverAddress: widget.serverAddress,
+                serverLabel: widget.serverLabel,
+                command: command,
+                enabled:
+                    _repo.isSocketConnected &&
+                    !_checking &&
+                    _status?.isBusyPhase != true,
+                onRefresh: _reconcile,
               ),
           ],
         ),
@@ -557,7 +545,7 @@ class _ClientUpdateSectionState extends State<ClientUpdateSection> {
         if (!hasPkg) ...[
           const SizedBox(height: 4),
           Text(
-            'Bản này chưa có gói cài đặt cho thiết bị này, hãy dùng lệnh cài.',
+            'Bản này chưa có gói cài đặt cho thiết bị này.',
             key: const ValueKey('client-update-no-pkg-note'),
             style: note,
           ),

@@ -708,7 +708,7 @@ void main() {
       );
       addTearDown(repo.dispose);
 
-      // Desktop Linux: hiện installCommand + nút Sao chép, không hiện nút APK
+      // Desktop Linux: hiện installCommand + nút Chạy qua SSH, không hiện nút APK
       await _pumpSection(
         tester,
         repo,
@@ -724,7 +724,15 @@ void main() {
         find.byKey(const ValueKey('update-install-command')),
         findsOneWidget,
       );
-      expect(find.text('Sao chép'), findsOneWidget);
+      expect(find.text('Sao chép'), findsNothing);
+      expect(find.text('Chạy qua SSH'), findsOneWidget);
+      final run = find.byKey(const ValueKey('update-run-command-btn'));
+      await tester.ensureVisible(run);
+      await tester.tap(run);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('install-command-confirm')), findsOneWidget);
+      await tester.tap(find.text('Hủy').last);
+      await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('update-open-apk-btn')), findsNothing);
 
       // Android: nút APK đã chuyển sang nhóm "Cập nhật ứng dụng" (MobileUpdateSection)

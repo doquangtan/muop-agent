@@ -698,12 +698,14 @@ class _ServerConfigSectionState extends ConsumerState<ServerConfigSection> {
               const Divider(height: 24),
               UpdateSection(
                 serverAddress: serverAddress,
+                serverLabel: _activeServerDisplay(serverAddress),
                 repository: _updateRepo,
               ),
               if (clientPlatformOf() != null) ...[
                 const SizedBox(height: 12),
                 ClientUpdateSection(
                   serverAddress: serverAddress,
+                  serverLabel: _activeServerDisplay(serverAddress),
                   repository: _updateRepo,
                 ),
               ],

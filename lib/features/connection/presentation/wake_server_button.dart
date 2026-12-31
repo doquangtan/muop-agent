@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/theme/app_theme.dart';
@@ -376,7 +375,7 @@ class _WakeServerButtonState extends State<WakeServerButton> {
 }
 
 /// Thẻ kiểm tra và bật Wake-on-LAN trên máy đích (tương tự thẻ cài đặt uinput Linux):
-/// hiển thị trạng thái, lệnh bash chạy trực tiếp, nút "Sao chép" và nút "Chạy"
+/// hiển thị trạng thái, lệnh bash chạy trực tiếp, nút "Chạy qua SSH"
 /// (mở terminal của máy chủ để người dùng tự nhập mật khẩu sudo), sau đó đối soát lại trạng thái.
 class WolChecklistCard extends StatefulWidget {
   const WolChecklistCard({
@@ -405,29 +404,11 @@ class WolChecklistCard extends StatefulWidget {
 }
 
 class _WolChecklistCardState extends State<WolChecklistCard> {
-  String? _copiedCommand;
-  Timer? _copiedResetTimer;
   String? _runningCommand;
   bool _refreshing = false;
   String? _actionError;
 
   bool get _busy => _runningCommand != null || _refreshing;
-
-  @override
-  void dispose() {
-    _copiedResetTimer?.cancel();
-    super.dispose();
-  }
-
-  Future<void> _copyCommand(String command) async {
-    await Clipboard.setData(ClipboardData(text: command));
-    if (!mounted) return;
-    _copiedResetTimer?.cancel();
-    setState(() => _copiedCommand = command);
-    _copiedResetTimer = Timer(const Duration(seconds: 2), () {
-      if (mounted) setState(() => _copiedCommand = null);
-    });
-  }
 
   Future<void> _refresh() async {
     final refresh = widget.onRefreshStatus;
@@ -626,8 +607,8 @@ class _WolChecklistCardState extends State<WolChecklistCard> {
               const SizedBox(height: 8),
               Text(
                 widget.isConnected
-                    ? 'Linux: bật magic packet trên card mạng và kiểm tra BIOS/UEFI (Wake-on-LAN / PME). Bấm Chạy để mở terminal và tự nhập mật khẩu sudo:'
-                    : 'Linux: bật magic packet trên card mạng và kiểm tra BIOS/UEFI (Wake-on-LAN / PME). Kết nối tới máy chủ này để bấm Chạy trực tiếp:',
+                    ? 'Linux: bật magic packet trên card mạng và kiểm tra BIOS/UEFI (Wake-on-LAN / PME). Bấm Chạy qua SSH để mở terminal và tự nhập mật khẩu sudo:'
+                    : 'Linux: bật magic packet trên card mạng và kiểm tra BIOS/UEFI (Wake-on-LAN / PME). Kết nối tới máy chủ này để chạy qua SSH.',
                 style: textTheme.bodySmall?.copyWith(
                   color: scheme.onSurfaceVariant,
                 ),
@@ -636,7 +617,6 @@ class _WolChecklistCardState extends State<WolChecklistCard> {
               _buildCommandBox(
                 context,
                 command: linuxCmd,
-                copyButtonKey: const Key('wol-copy-linux-cmd'),
                 runButtonKey: const Key('wol-run-linux-cmd'),
               ),
             ],
@@ -644,8 +624,8 @@ class _WolChecklistCardState extends State<WolChecklistCard> {
               const SizedBox(height: 8),
               Text(
                 widget.isConnected
-                    ? 'macOS: chạy lệnh sau trên máy Mac để bật đánh thức qua mạng. Bấm Chạy để mở terminal và tự nhập mật khẩu sudo:'
-                    : 'macOS: chạy lệnh sau trên máy Mac để bật đánh thức qua mạng. Kết nối tới máy chủ này để bấm Chạy trực tiếp:',
+                    ? 'macOS: chạy lệnh sau trên máy Mac để bật đánh thức qua mạng. Bấm Chạy qua SSH để mở terminal và tự nhập mật khẩu sudo:'
+                    : 'macOS: chạy lệnh sau trên máy Mac để bật đánh thức qua mạng. Kết nối tới máy chủ này để chạy qua SSH.',
                 style: textTheme.bodySmall?.copyWith(
                   color: scheme.onSurfaceVariant,
                 ),
@@ -654,7 +634,6 @@ class _WolChecklistCardState extends State<WolChecklistCard> {
               _buildCommandBox(
                 context,
                 command: kMacOsWolCommand,
-                copyButtonKey: const Key('wol-copy-macos-cmd'),
                 runButtonKey: const Key('wol-run-macos-cmd'),
               ),
             ],
@@ -676,12 +655,10 @@ class _WolChecklistCardState extends State<WolChecklistCard> {
   Widget _buildCommandBox(
     BuildContext context, {
     required String command,
-    required Key copyButtonKey,
     required Key runButtonKey,
   }) {
     final scheme = context.scheme;
     final textTheme = Theme.of(context).textTheme;
-    final copied = _copiedCommand == command;
     final isRunningThis = _runningCommand == command;
     final hasAddress = (widget.serverAddress ?? '').trim().isNotEmpty;
     final canRun = widget.isConnected && hasAddress && !_busy;
@@ -710,25 +687,6 @@ class _WolChecklistCardState extends State<WolChecklistCard> {
             runSpacing: 6,
             alignment: WrapAlignment.end,
             children: [
-              TextButton.icon(
-                key: copyButtonKey,
-                onPressed: () => unawaited(_copyCommand(command)),
-                icon: Icon(
-                  copied ? Icons.check_rounded : Icons.copy_rounded,
-                  size: 14,
-                ),
-                label: Text(
-                  copied ? 'Đã sao chép' : 'Sao chép',
-                  style: textTheme.labelSmall,
-                ),
-                style: TextButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 4,
-                  ),
-                ),
-              ),
               FilledButton.tonalIcon(
                 key: runButtonKey,
                 style: FilledButton.styleFrom(
@@ -743,7 +701,7 @@ class _WolChecklistCardState extends State<WolChecklistCard> {
                     ? const ThrottledSpinner(size: 13, strokeWidth: 1.8)
                     : const Icon(Icons.play_arrow_rounded, size: 16),
                 label: Text(
-                  isRunningThis ? 'Đang mở terminal…' : 'Chạy',
+                  isRunningThis ? 'Đang mở terminal…' : 'Chạy qua SSH',
                   style: textTheme.labelSmall?.copyWith(
                     fontWeight: FontWeight.w600,
                   ),

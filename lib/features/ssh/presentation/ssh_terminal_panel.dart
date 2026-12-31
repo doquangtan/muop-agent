@@ -34,6 +34,7 @@ class SshTerminalPanel extends StatefulWidget {
     this.onClosed,
     this.onRestart,
     this.initialCommand,
+    this.canRunInitialCommand,
   });
 
   final int hostId;
@@ -72,6 +73,9 @@ class SshTerminalPanel extends StatefulWidget {
 
   /// Lệnh gõ vào shell ngay khi mở phiên mới (không áp dụng khi gắn lại phiên đang chạy)
   final String? initialCommand;
+
+  /// Kiểm tra lại đích khi socket trả về mã phiên, trước khi gửi lệnh.
+  final bool Function()? canRunInitialCommand;
 
   @override
   State<SshTerminalPanel> createState() => _SshTerminalPanelState();
@@ -391,6 +395,15 @@ class _SshTerminalPanelState extends State<SshTerminalPanel> {
       sid = res.sessionId;
       final cmd = widget.initialCommand;
       if (cmd != null && cmd.trim().isNotEmpty) {
+        if (widget.canRunInitialCommand?.call() == false) {
+          _ssh.closeSshTerminal(sid);
+          setState(() {
+            _opening = false;
+            _closed = true;
+            _error = 'Kết nối máy chủ đã thay đổi. Chưa chạy lệnh.';
+          });
+          return;
+        }
         // PTY đệm đầu vào nên gửi sớm vẫn được shell đọc khi sẵn sàng
         _ssh.sendSshInput(sid, utf8.encode('${cmd.trimRight()}\r'));
       }
