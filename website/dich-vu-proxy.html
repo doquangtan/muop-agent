@@ -36,7 +36,17 @@
 
 <section class="section" id="proxy">
   <div class="wrap">
-    <div class="section-head">
+    <div class="spotlight">
+      <span class="badge">Mới</span>
+      <h2>Dùng agent từ ngoài nhà, không cần mở cổng router</h2>
+      <p class="lead">Dịch vụ proxy cho phép máy chủ local kết nối ra ngoài, nên ứng dụng ở mạng khác vẫn chạm được máy của bạn. Đăng ký bằng tài khoản Google tại <strong>agents.muop.vn/proxy</strong>; sau khi quản trị viên cấp quyền, bạn gắn máy local và kết nối.</p>
+      <div class="hero-cta" style="margin-top: 28px;">
+        <a class="btn btn-primary" href="https://agents.muop.vn/proxy" target="_blank" rel="noopener noreferrer">Đăng ký dịch vụ proxy</a>
+      </div>
+      <p class="dl-hint" style="margin-top: 16px;">Địa chỉ đăng ký: <code>https://agents.muop.vn/proxy</code></p>
+    </div>
+
+    <div class="section-head" style="margin-top: 56px;">
       <span class="eyebrow">Dịch vụ proxy</span>
       <h2>Dùng máy chủ local từ ngoài mạng nhà</h2>
       <p class="lead">Dịch vụ proxy giữ kết nối từ máy chủ local ra ngoài, nên ứng dụng ở mạng khác vẫn chạm được máy của bạn mà không phải mở cổng trên router. Mọi thiết bị đều phải đăng nhập bằng Google và xác thực TOTP; máy local ghép cặp thêm bằng mã OTP 6 số.</p>
@@ -96,6 +106,7 @@
           <li>Lần đầu, ứng dụng yêu cầu mã OTP 6 số từ máy local. Mã xem được trên ứng dụng Mướp Agents của máy đó, thông báo trên màn hình, hoặc menu khay hệ thống. Mã hiệu lực 3 phút.</li>
           <li>Nhập mã và bấm <strong>Xác nhận &amp; Kết nối</strong>.</li>
         </ol>
+        <p class="dl-hint">Nếu đường truyền bị treo, máy local tự nối lại tunnel nhờ keepalive WebSocket và timeout; không cần khởi động lại server.</p>
       </div>
     </div>
 
@@ -156,7 +167,7 @@ muop-agent-server proxy logout     # gỡ máy khỏi proxy và xóa mọi thi�
 <footer class="site-footer">
   <div class="wrap footer-grid">
     <div>
-      <p class="foot-brand"><img src="assets/img/logo-96.png" alt="" width="28" height="28"><strong style="color:var(--text)">Mướp Agents</strong> · phiên bản ứng dụng 1.1.40 · server 1.0.0</p>
+      <p class="foot-brand"><img src="assets/img/logo-96.png" alt="" width="28" height="28"><strong style="color:var(--text)">Mướp Agents</strong> · phiên bản ứng dụng 1.1.41 · server 1.0.0</p>
       <p>Giao diện Flutter, server Rust. Dữ liệu đọc từ máy của bạn; không có dịch vụ đám mây trung gian.</p>
     </div>
     <div class="footer-links">

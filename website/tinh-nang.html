@@ -46,7 +46,7 @@
       <div class="card">
         <div class="ico">chat</div>
         <h3>Chat realtime với agent</h3>
-        <p>Gửi prompt, xem từng token và từng tool call khi agent đang làm việc. Chọn model và mức suy luận cho từng conversation. Gửi kèm ảnh.</p>
+        <p>Gửi prompt, xem từng token và từng tool call khi agent đang làm việc. Chọn model, mức suy luận và tài khoản cho từng lượt. Gửi kèm ảnh và xem lại trong thư viện ảnh của cuộc trò chuyện. Chế độ PM chạy ngay trong khung chat.</p>
       </div>
       <div class="card">
         <div class="ico">map</div>
@@ -61,12 +61,12 @@
       <div class="card">
         <div class="ico">diff</div>
         <h3>File &amp; git</h3>
-        <p>Danh sách file agent đã sửa, diff, trình duyệt file trên server, lịch sử commit, chi tiết commit và push nhánh.</p>
+        <p>Danh sách file agent đã sửa, diff, trình duyệt file trên server, lịch sử commit, chi tiết commit và push nhánh. Explore cho phép tạo, sửa và xóa tệp ngay trong app, chia đôi màn hình với chat.</p>
       </div>
       <div class="card">
         <div class="ico">quota</div>
         <h3>Quota &amp; context</h3>
-        <p>Theo dõi hạn mức 5 giờ và tuần của Claude Code và agy, thời điểm reset, cùng số token context đang dùng so với giới hạn của model.</p>
+        <p>Theo dõi hạn mức 5 giờ và tuần của Claude Code và agy, thời điểm reset, cùng số token context đang dùng so với giới hạn của model. Màn tổng quan gom quota của mọi tài khoản trên một màn hình.</p>
       </div>
       <div class="card">
         <div class="ico">retry</div>
@@ -103,6 +103,31 @@
         <h3>Chạy nền</h3>
         <p>Server chạy như dịch vụ systemd user, có icon trên khay hệ thống (GNOME, KDE). Khởi động lại server vẫn nhận lại lượt chat đang chạy.</p>
       </div>
+      <div class="card">
+        <div class="ico">voice</div>
+        <h3>Nhập bằng giọng nói</h3>
+        <p>Bấm micro trong khung chat để đọc prompt thay cho gõ phím. Nhận dạng có thể chạy ngay trên thiết bị bằng TinyASR, trên máy chủ, hoặc kết hợp cả hai; chọn chế độ và quản lý mô hình trong Cài đặt.</p>
+      </div>
+      <div class="card">
+        <div class="ico">office</div>
+        <h3>Văn phòng PM</h3>
+        <p>Sơ đồ điều phối PM hiển thị dạng văn phòng 2.5D: mỗi agent là một nhân vật làm việc theo trạng thái (nhận việc, giao việc, kiểm tra). Có chế độ nhẹ cho máy cấu hình thấp.</p>
+      </div>
+      <div class="card">
+        <div class="ico">wake</div>
+        <h3>Đánh thức &amp; mở khóa từ xa</h3>
+        <p>Gửi lệnh Wake-on-LAN để bật máy server đang ngủ. Khi màn hình đang khóa, nhập PIN để mở; stream màn hình tự khôi phục sau khi máy thức dậy. Trên Linux có extension GNOME hỗ trợ.</p>
+      </div>
+      <div class="card">
+        <div class="ico">acct</div>
+        <h3>Nhiều tài khoản, sandbox riêng</h3>
+        <p>Trên Linux, mỗi tài khoản Claude Code, Codex hoặc agy chạy trong sandbox riêng với thư mục HOME và cấu hình CLI tách biệt. Chọn tài khoản cho từng lượt chat hoặc cho điều phối viên PM.</p>
+      </div>
+      <div class="card">
+        <div class="ico">admin</div>
+        <h3>Quản trị máy chủ trong app</h3>
+        <p>Khởi động lại máy chủ và bật, tắt từng tính năng của server ngay trong Cài đặt. Phần cập nhật có nút sao chép lệnh cài đặt để chạy trên máy khác.</p>
+      </div>
     </div>
   </div>
 </section>
@@ -112,7 +137,7 @@
 <footer class="site-footer">
   <div class="wrap footer-grid">
     <div>
-      <p class="foot-brand"><img src="assets/img/logo-96.png" alt="" width="28" height="28"><strong style="color:var(--text)">Mướp Agents</strong> · phiên bản ứng dụng 1.1.40 · server 1.0.0</p>
+      <p class="foot-brand"><img src="assets/img/logo-96.png" alt="" width="28" height="28"><strong style="color:var(--text)">Mướp Agents</strong> · phiên bản ứng dụng 1.1.41 · server 1.0.0</p>
       <p>Giao diện Flutter, server Rust. Dữ liệu đọc từ máy của bạn; không có dịch vụ đám mây trung gian.</p>
     </div>
     <div class="footer-links">
