@@ -1,3 +1,5 @@
+import 'package:muop_agent/core/theme/ai_brand.dart';
+import 'package:muop_agent/core/widgets/ai_brand_icon.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/theme/app_theme.dart';
@@ -87,6 +89,12 @@ enum _CliProvider {
   final String prefix;
   final String shortLabel;
   final String fullLabel;
+
+  AiBrand get brand => switch (this) {
+    agy => AiBrand.antigravity,
+    claude => AiBrand.claude,
+    codex => AiBrand.codex,
+  };
 }
 
 /// Sheet 3 bước gọn gàng: chọn CLI → chọn model → chọn mức suy nghĩ → bấm **Thêm model**.
@@ -248,7 +256,18 @@ class _DelegationModelPickerSheetState
                   final selected = cli == p;
                   return ChoiceChip(
                     key: ValueKey('picker-cli-${p.name}'),
-                    label: Text('${p.shortLabel} ($count)'),
+                    avatar: AiBrandIcon(brand: p.brand, size: 15),
+                    label: Text(
+                      '${p.shortLabel} ($count)',
+                      style: TextStyle(
+                        color: p.brand.color,
+                        fontWeight: selected ? FontWeight.w800 : null,
+                      ),
+                    ),
+                    selectedColor: p.brand.color.withValues(alpha: 0.18),
+                    side: BorderSide(
+                      color: p.brand.color.withValues(alpha: selected ? 0.7 : 0.3),
+                    ),
                     selected: selected,
                     onSelected: enabled ? (_) => _selectCli(p) : null,
                   );
@@ -310,7 +329,16 @@ class _DelegationModelPickerSheetState
                         : ModelGroup.effortLabel(opt.effort!);
                     return ChoiceChip(
                       key: ValueKey('picker-option-${opt.id}'),
-                      label: Text(added ? '$label · đã thêm' : label),
+                      selectedColor: cli.brand.color.withValues(alpha: 0.18),
+                      side: BorderSide(
+                        color: cli.brand.color.withValues(
+                          alpha: isSelected ? 0.7 : 0.3,
+                        ),
+                      ),
+                      label: Text(
+                        added ? '$label · đã thêm' : label,
+                        style: TextStyle(color: cli.brand.color),
+                      ),
                       avatar: added
                           ? const Icon(Icons.check_rounded, size: 15)
                           : null,

@@ -1,3 +1,5 @@
+import 'package:muop_agent/core/theme/ai_brand.dart';
+import 'package:muop_agent/core/widgets/ai_brand_icon.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/theme/app_theme.dart';
@@ -561,39 +563,19 @@ class _ModelRuleCard extends StatelessWidget {
   final ValueChanged<bool> onEnabledChanged;
   final VoidCallback onDelete;
 
-  Color _providerBg(ColorScheme scheme) => switch (rule.providerLabel) {
-    'Claude' => scheme.tertiaryContainer,
-    'Codex' => scheme.primaryContainer,
-    _ => scheme.secondaryContainer,
-  };
-
-  Color _providerFg(ColorScheme scheme) => switch (rule.providerLabel) {
-    'Claude' => scheme.onTertiaryContainer,
-    'Codex' => scheme.onPrimaryContainer,
-    _ => scheme.onSecondaryContainer,
-  };
-
-  Widget _buildProviderBadge(BuildContext context) {
-    final scheme = context.scheme;
-    final textTheme = Theme.of(context).textTheme;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-      decoration: BoxDecoration(
-        color: _providerBg(scheme),
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Text(
-        rule.providerLabel,
-        style: textTheme.labelSmall?.copyWith(
-          fontWeight: FontWeight.w700,
-          color: _providerFg(scheme),
-        ),
-      ),
-    );
-  }
+  Widget _buildProviderBadge(BuildContext context) => AiBrandBadge(
+    brand:
+        AiBrand.ofModel(rule.model) ??
+        AiBrand.ofProviderKey(rule.providerLabel),
+    label: rule.providerLabel,
+  );
 
   Widget _buildEffortControl(BuildContext context) {
     final scheme = context.scheme;
+    final brandColor =
+        (AiBrand.ofModel(rule.model) ?? AiBrand.ofProviderKey(rule.providerLabel))
+            ?.color ??
+        scheme.primary;
     final textTheme = Theme.of(context).textTheme;
     final effortOpts = effortOptionsForModel(
       rule.model,
@@ -625,7 +607,7 @@ class _ModelRuleCard extends StatelessWidget {
                         : Icons.psychology_alt_outlined,
                     size: 16,
                     color: opt.id == rule.model
-                        ? scheme.primary
+                        ? brandColor
                         : scheme.onSurfaceVariant,
                   ),
                   const SizedBox(width: 8),
@@ -644,9 +626,9 @@ class _ModelRuleCard extends StatelessWidget {
             vertical: compact ? 4 : 3,
           ),
           decoration: BoxDecoration(
-            color: scheme.primary.withValues(alpha: 0.12),
+            color: brandColor.withValues(alpha: 0.12),
             border: Border.all(
-              color: scheme.primary.withValues(alpha: 0.45),
+              color: brandColor.withValues(alpha: 0.45),
               width: 0.9,
             ),
             borderRadius: BorderRadius.circular(8),
@@ -657,7 +639,7 @@ class _ModelRuleCard extends StatelessWidget {
               Text(
                 curDisplay.effort ?? 'Mặc định',
                 style: textTheme.labelSmall?.copyWith(
-                  color: scheme.primary,
+                  color: brandColor,
                   fontWeight: FontWeight.w700,
                 ),
               ),
@@ -665,7 +647,7 @@ class _ModelRuleCard extends StatelessWidget {
               Icon(
                 Icons.arrow_drop_down_rounded,
                 size: 16,
-                color: scheme.primary,
+                color: brandColor,
               ),
             ],
           ),
@@ -857,6 +839,10 @@ class _ModelRuleCard extends StatelessWidget {
       effortLevels: meta.effortLevels,
       accountLabels: meta.accountLabels,
     );
+    final brandColor =
+        (AiBrand.ofModel(rule.model) ??
+                AiBrand.ofProviderKey(rule.providerLabel))
+            ?.color;
 
     final decoration = BoxDecoration(
       color: highContrast
@@ -906,8 +892,12 @@ class _ModelRuleCard extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(width: 8),
-                _buildProviderBadge(context),
-                const Spacer(),
+                Expanded(
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: _buildProviderBadge(context),
+                  ),
+                ),
                 Switch(
                   value: rule.enabled,
                   materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
@@ -951,6 +941,7 @@ class _ModelRuleCard extends StatelessWidget {
                             style: textTheme.titleSmall?.copyWith(
                               fontWeight: FontWeight.w700,
                               height: 1.25,
+                              color: brandColor,
                             ),
                           ),
                         ),
@@ -1021,6 +1012,7 @@ class _ModelRuleCard extends StatelessWidget {
                           overflow: TextOverflow.ellipsis,
                           style: textTheme.bodyMedium?.copyWith(
                             fontWeight: FontWeight.w700,
+                            color: brandColor,
                           ),
                         ),
                       ),

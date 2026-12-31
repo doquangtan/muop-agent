@@ -40,6 +40,20 @@ void main() {
   final cases = <({PmEvent event, String label})>[
     (event: _ev(1, 'plan_approved'), label: 'Đã duyệt kế hoạch'),
     (
+      event: _ev(90, 'health_check', {
+        'runningCount': 2,
+        'stalledTasks': <String>[],
+      }),
+      label: 'Kiểm tra sức khỏe task: 2 đang chạy, bình thường',
+    ),
+    (
+      event: _ev(91, 'health_check', {
+        'runningCount': 3,
+        'stalledTasks': ['T1', 'T3'],
+      }),
+      label: 'Kiểm tra sức khỏe task: 3 đang chạy, 2 nghi đứng (T1, T3)',
+    ),
+    (
       event: _ev(2, 'plan_rejected', {'reason': 'quá rộng'}),
       label: 'Đã từ chối kế hoạch: quá rộng',
     ),

@@ -243,15 +243,13 @@ pub fn spawn_tunnel_loop(
                 }
             };
 
-            let connected = match tokio::time::timeout(
-                CONNECT_TIMEOUT,
-                tokio_tungstenite::connect_async(req),
-            )
-            .await
-            {
-                Ok(r) => r.map_err(|e| e.to_string()),
-                Err(_) => Err("Quá thời gian bắt tay WebSocket tới Proxy".to_string()),
-            };
+            let connected =
+                match tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(req))
+                    .await
+                {
+                    Ok(r) => r.map_err(|e| e.to_string()),
+                    Err(_) => Err("Quá thời gian bắt tay WebSocket tới Proxy".to_string()),
+                };
             match connected {
                 Ok((ws_stream, _)) => {
                     backoff_secs = 1;
@@ -427,7 +425,9 @@ mod keepalive_tests {
             }
         });
 
-        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/")).await.unwrap();
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+            .await
+            .unwrap();
         let ka = WsKeepalive::new();
         let mut io = TungsteniteWsIo::new(ws, ka.clone());
 
@@ -443,6 +443,9 @@ mod keepalive_tests {
                 return;
             }
         }
-        panic!("không gửi được WS Ping thật hoặc không ghi nhận Pong (idle={:?})", ka.idle());
+        panic!(
+            "không gửi được WS Ping thật hoặc không ghi nhận Pong (idle={:?})",
+            ka.idle()
+        );
     }
 }

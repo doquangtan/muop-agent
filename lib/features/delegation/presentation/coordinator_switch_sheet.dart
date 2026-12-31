@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:muop_agent/core/theme/ai_brand.dart';
+import 'package:muop_agent/core/widgets/ai_brand_icon.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/theme/app_theme.dart';
@@ -26,6 +28,12 @@ enum _CoordinatorCli {
   final String prefix;
   final String shortLabel;
   final String fullLabel;
+
+  AiBrand get brand => switch (this) {
+    claude => AiBrand.claude,
+    agy => AiBrand.antigravity,
+    codex => AiBrand.codex,
+  };
 
   static _CoordinatorCli? fromModelId(String id) {
     final trimmed = id.trim();
@@ -567,7 +575,21 @@ class _CoordinatorSwitchSheetState extends State<CoordinatorSwitchSheet> {
                 opacity: available ? 1.0 : 0.65,
                 child: ChoiceChip(
                   key: ValueKey('coordinator-cli-${p.name}'),
-                  label: Text(chipLabel, overflow: TextOverflow.ellipsis),
+                  avatar: AiBrandIcon(brand: p.brand, size: 15),
+                  label: Text(
+                    chipLabel,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: p.brand.color,
+                      fontWeight: isSelected ? FontWeight.w800 : null,
+                    ),
+                  ),
+                  selectedColor: p.brand.color.withValues(alpha: 0.18),
+                  side: BorderSide(
+                    color: p.brand.color.withValues(
+                      alpha: isSelected ? 0.7 : 0.3,
+                    ),
+                  ),
                   selected: isSelected && available,
                   onSelected: (available && !_submitting)
                       ? (_) => _selectCli(p)

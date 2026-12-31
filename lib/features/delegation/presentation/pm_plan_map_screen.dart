@@ -3,6 +3,8 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
+import 'package:muop_agent/core/theme/ai_brand.dart';
+import 'package:muop_agent/core/widgets/ai_brand_icon.dart';
 import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/glass_scaffold.dart';
@@ -1605,9 +1607,10 @@ class _TaskNodeCard extends StatelessWidget {
                       vertical: 2,
                     ),
                     decoration: BoxDecoration(
-                      color: task.providerLabel == 'Claude'
-                          ? scheme.tertiaryContainer
-                          : scheme.secondaryContainer,
+                      color: AiBrand.ofModel(task.assignedModel) == null
+                          ? scheme.secondaryContainer
+                          : AiBrand.ofModel(task.assignedModel)!.color
+                                .withValues(alpha: 0.16),
                       borderRadius: BorderRadius.circular(6),
                     ),
                     child: Builder(
@@ -1621,13 +1624,26 @@ class _TaskNodeCard extends StatelessWidget {
                         final effort = info.hasEffort
                             ? ' · ${info.effortKey}'
                             : '';
-                        return Text(
-                          '$rank${task.providerLabel} · ${info.hasModel ? info.displayModel : task.shortModelName}$effort',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: textTheme.labelSmall?.copyWith(
-                            fontWeight: FontWeight.w600,
-                          ),
+                        final brand = AiBrand.ofModel(task.assignedModel);
+                        return Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (brand != null) ...[
+                              AiBrandIcon(brand: brand, size: 11),
+                              const SizedBox(width: 4),
+                            ],
+                            Flexible(
+                              child: Text(
+                                '$rank${task.providerLabel} · ${info.hasModel ? info.displayModel : task.shortModelName}$effort',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: textTheme.labelSmall?.copyWith(
+                                  fontWeight: FontWeight.w600,
+                                  color: brand?.color,
+                                ),
+                              ),
+                            ),
+                          ],
                         );
                       },
                     ),

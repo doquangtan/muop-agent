@@ -27,6 +27,10 @@ pub(crate) struct PmKnobs {
     pub(super) wake_debounce: Duration,
     pub(super) wake_retry: Duration,
     pub(super) waiter_grace: Duration,
+    /// Chu kỳ đánh thức PM để kiểm tra task đang chạy (`health_check`).
+    pub(super) health_interval: Duration,
+    /// Task không có bước mới từ ngần này giây thì đánh dấu `stalled` trong `health_check`.
+    pub(super) health_stall: Duration,
     pub(crate) event_max_timeout_secs: u64,
 }
 
@@ -49,6 +53,13 @@ impl PmKnobs {
             )),
             wake_retry: Duration::from_secs(read("MUOP_PM_WAKE_RETRY_SECS", 10, 1, 60)),
             waiter_grace: Duration::from_secs(read("MUOP_PM_WAITER_GRACE_SECS", 3, 0, 30)),
+            health_interval: Duration::from_secs(read(
+                "MUOP_PM_HEALTH_INTERVAL_SECS",
+                600,
+                1,
+                3600,
+            )),
+            health_stall: Duration::from_secs(read("MUOP_PM_STALL_SECS", 600, 1, 86400)),
             event_max_timeout_secs: read(
                 "MUOP_PM_EVENT_MAX_TIMEOUT_SECS",
                 EVENT_MAX_TIMEOUT_SECS,

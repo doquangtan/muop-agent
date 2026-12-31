@@ -89,6 +89,7 @@ String pmEventKindLabel(String kind) => switch (kind) {
   'coordinator_changed' => 'Đổi điều phối viên',
   'plan_revision_requested' => 'Đã yêu cầu sửa kế hoạch',
   'plan_revised' => 'Đã sửa kế hoạch',
+  'health_check' => 'Kiểm tra sức khỏe task',
   '' => 'Sự kiện PM',
   _ => 'Sự kiện PM ($kind)',
 };
@@ -1077,6 +1078,12 @@ class PmEvent {
   /// Nhãn tiếng Việt gọn dùng trong dòng sự kiện chat và nhật ký sự kiện.
   String get displayLabel {
     switch (kind) {
+      case 'health_check':
+        final running = _intOf(payload['runningCount']);
+        final stalled = _stringListOf(payload['stalledTasks']);
+        return stalled.isEmpty
+            ? 'Kiểm tra sức khỏe task: $running đang chạy, bình thường'
+            : 'Kiểm tra sức khỏe task: $running đang chạy, ${stalled.length} nghi đứng (${stalled.join(', ')})';
       case 'plan_approved':
         return 'Đã duyệt kế hoạch';
       case 'plan_rejected':

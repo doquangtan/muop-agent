@@ -548,11 +548,57 @@ pub(crate) fn is_image_path(file: &std::path::Path) -> bool {
     )
 }
 
-/// Đọc ảnh theo đường dẫn tuyệt đối (xem [`is_image_path`]).
+/// Thư mục con của `app_data_dir()` chứa HOME riêng của từng tài khoản sandbox (agy, Claude, Codex).
+const SANDBOX_ROOT_DIRS: [&str; 3] = ["agy-sandboxes", "claude-sandboxes", "codex-sandboxes"];
+
+/// Tìm ảnh mà model thấy ở `HOME` của sandbox. Trong sandbox, `HOME` thật của user được gắn đè bằng
+/// `<app_data>/<loại>-sandboxes/<id>/home`, nên đường dẫn model ghi (`/home/u/.gemini/.../x.png`) không
+/// tồn tại trên máy chủ; file thật nằm dưới HOME của sandbox. Thử lần lượt từng sandbox, chỉ nhận file
+/// vẫn nằm trong HOME của sandbox đó (chặn `..` và symlink trỏ ra ngoài).
+fn resolve_in_sandbox_homes(path: &Path, host_home: &Path, app_data: &Path) -> Option<PathBuf> {
+    let rel = path.strip_prefix(host_home).ok()?;
+    if rel.as_os_str().is_empty()
+        || !rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    for kind in SANDBOX_ROOT_DIRS {
+        let Ok(entries) = std::fs::read_dir(app_data.join(kind)) else {
+            continue;
+        };
+        let mut ids: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        ids.sort();
+        for root in ids {
+            let home = root.join("home");
+            let Ok(file) = home.join(rel).canonicalize() else {
+                continue;
+            };
+            let Ok(home_real) = home.canonicalize() else {
+                continue;
+            };
+            if file.starts_with(&home_real) && file.is_file() {
+                return Some(file);
+            }
+        }
+    }
+    None
+}
+
+/// Đọc ảnh theo đường dẫn tuyệt đối (xem [`is_image_path`]). Không có trên máy chủ thì tìm trong HOME
+/// của các tài khoản sandbox (ảnh do model đọc trong sandbox, xem [`resolve_in_sandbox_homes`]).
 pub fn read_uploaded_image(path: &str) -> Result<(Vec<u8>, &'static str), String> {
-    let file = PathBuf::from(path)
-        .canonicalize()
-        .map_err(|_| "không tìm thấy ảnh".to_string())?;
+    let requested = PathBuf::from(path);
+    let file = match requested.canonicalize() {
+        Ok(file) => file,
+        Err(_) => resolve_in_sandbox_homes(
+            &requested,
+            &crate::infra::paths::home_dir(),
+            &crate::infra::paths::app_data_dir(),
+        )
+        .ok_or_else(|| "không tìm thấy ảnh".to_string())?,
+    };
     if !is_image_path(&file) {
         return Err("không phải file ảnh (png, jpg, jpeg, webp)".to_string());
     }
@@ -612,6 +658,46 @@ pub fn read_transcript_image(
         return Ok((bytes, mime));
     }
     Err("không tìm thấy tin nhắn chứa ảnh".to_string())
+}
+
+#[cfg(test)]
+mod sandbox_image_tests {
+    use super::*;
+
+    #[test]
+    fn maps_host_home_path_into_sandbox_home() {
+        let base = std::env::temp_dir().join(format!("muop-sbimg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let host_home = Path::new("/home/someone");
+        let app_data = base.join("data");
+        let rel = ".gemini/antigravity/brain/c1/.tempmediaStorage/media_x.png";
+        let sb_home = app_data.join("agy-sandboxes/sb-1/home");
+        std::fs::create_dir_all(sb_home.join(".gemini/antigravity/brain/c1/.tempmediaStorage"))
+            .unwrap();
+        std::fs::write(sb_home.join(rel), b"png").unwrap();
+        // Tệp nằm ngoài HOME của sandbox, có symlink trỏ tới
+        std::fs::write(base.join("secret.png"), b"secret").unwrap();
+        std::os::unix::fs::symlink(base.join("secret.png"), sb_home.join("link.png")).unwrap();
+
+        let ok = resolve_in_sandbox_homes(&host_home.join(rel), host_home, &app_data);
+        assert_eq!(ok, Some(sb_home.join(rel).canonicalize().unwrap()));
+        // Không nằm dưới HOME thật: không ánh xạ
+        assert_eq!(
+            resolve_in_sandbox_homes(Path::new("/tmp/x.png"), host_home, &app_data),
+            None
+        );
+        // `..` bị chặn
+        assert_eq!(
+            resolve_in_sandbox_homes(&host_home.join("../x.png"), host_home, &app_data),
+            None
+        );
+        // Symlink thoát khỏi HOME của sandbox bị chặn
+        assert_eq!(
+            resolve_in_sandbox_homes(&host_home.join("link.png"), host_home, &app_data),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 #[cfg(test)]

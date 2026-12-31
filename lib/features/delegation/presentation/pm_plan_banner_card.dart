@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
+import 'package:muop_agent/core/theme/ai_brand.dart';
+import 'package:muop_agent/core/widgets/ai_brand_icon.dart';
 import 'package:muop_agent/core/di/app_dependencies.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/liquid_glass.dart';
@@ -535,16 +537,32 @@ class _PmPlanBannerCardState extends State<PmPlanBannerCard> {
                         vertical: 3,
                       ),
                       decoration: BoxDecoration(
-                        color: scheme.surfaceContainerHighest.withValues(
-                          alpha: 0.6,
-                        ),
+                        color:
+                            (AiBrand.ofModel(t.assignedModel)?.color ??
+                                    scheme.surfaceContainerHighest)
+                                .withValues(alpha: 0.16),
                         borderRadius: BorderRadius.circular(8),
                       ),
-                      child: Text(
-                        '${t.id}: ${t.shortModelName}',
-                        style: textTheme.labelSmall?.copyWith(
-                          fontWeight: FontWeight.w600,
-                        ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (AiBrand.ofModel(t.assignedModel)
+                              case final brand?) ...[
+                            AiBrandIcon(brand: brand, size: 11),
+                            const SizedBox(width: 4),
+                          ],
+                          Flexible(
+                            child: Text(
+                              '${t.id}: ${t.shortModelName}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: textTheme.labelSmall?.copyWith(
+                                fontWeight: FontWeight.w600,
+                                color: AiBrand.ofModel(t.assignedModel)?.color,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ),

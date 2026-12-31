@@ -1,3 +1,5 @@
+import 'package:muop_agent/core/theme/ai_brand.dart';
+import 'package:muop_agent/core/widgets/ai_brand_icon.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/theme/app_theme.dart';
@@ -195,12 +197,12 @@ class _QuotaReportSection extends StatelessWidget {
       children: [
         Padding(
           padding: const EdgeInsets.only(top: 8, bottom: 4),
-          child: Text(
-            title,
-            style: textTheme.labelLarge?.copyWith(
-              fontWeight: FontWeight.w800,
-              color: colorScheme.onSurfaceVariant,
-            ),
+          child: AiBrandBadge(
+            brand: AiBrand.ofProviderKey(report.provider),
+            label: title,
+            iconSize: 15,
+            filled: false,
+            style: textTheme.labelLarge,
           ),
         ),
         if (report.loading)

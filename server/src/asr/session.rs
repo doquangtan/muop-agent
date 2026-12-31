@@ -75,13 +75,7 @@ impl AsrSessionHub {
             .map_err(|e| format!("Không tạo được luồng nhận dạng giọng nói: {e}"))?;
 
         let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(
-            session_id.clone(),
-            ActiveSession {
-                socket_id,
-                tx,
-            },
-        );
+        guard.insert(session_id.clone(), ActiveSession { socket_id, tx });
         Ok(session_id)
     }
 
@@ -101,11 +95,7 @@ impl AsrSessionHub {
     }
 
     /// Kết thúc phiên ghi âm, chờ lượt giải mã đầy đủ ngữ cảnh (`finish`) và trả về văn bản cuối.
-    pub async fn stop_session(
-        &self,
-        socket_id: &str,
-        session_id: &str,
-    ) -> Result<String, String> {
+    pub async fn stop_session(&self, socket_id: &str, session_id: &str) -> Result<String, String> {
         let active = {
             let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             match guard.get(session_id) {
@@ -175,28 +165,27 @@ fn run_session_worker(
     let mut partial = String::new();
     let mut last_emitted = String::new();
 
-    let apply_events = |events: Vec<tinyasr::Event>,
-                        committed: &mut String,
-                        partial: &mut String| {
-        for event in events {
-            match event {
-                tinyasr::Event::Commit(words) => {
-                    append_words(committed, &words);
-                    partial.clear();
+    let apply_events =
+        |events: Vec<tinyasr::Event>, committed: &mut String, partial: &mut String| {
+            for event in events {
+                match event {
+                    tinyasr::Event::Commit(words) => {
+                        append_words(committed, &words);
+                        partial.clear();
+                    }
+                    tinyasr::Event::Replace(words) => {
+                        *committed = words_to_text(&words);
+                        partial.clear();
+                    }
+                    tinyasr::Event::Partial { open, tail } => {
+                        let mut p = words_to_text(&open);
+                        append_words(&mut p, &tail);
+                        *partial = p;
+                    }
+                    tinyasr::Event::Eou { .. } => {}
                 }
-                tinyasr::Event::Replace(words) => {
-                    *committed = words_to_text(&words);
-                    partial.clear();
-                }
-                tinyasr::Event::Partial { open, tail } => {
-                    let mut p = words_to_text(&open);
-                    append_words(&mut p, &tail);
-                    *partial = p;
-                }
-                tinyasr::Event::Eou { .. } => {}
             }
-        }
-    };
+        };
 
     while let Ok(cmd) = rx.recv() {
         match cmd {

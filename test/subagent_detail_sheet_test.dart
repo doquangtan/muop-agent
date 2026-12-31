@@ -176,7 +176,9 @@ SubagentDetail _sampleDetail({
 }
 
 void main() {
-  testWidgets('Actions subagent gộp kết quả agy vào công cụ đã gọi', (tester) async {
+  testWidgets('Actions subagent gộp kết quả agy vào công cụ đã gọi', (
+    tester,
+  ) async {
     final sample = _sampleDetail();
     final call = sample.steps.last.copyWith(
       toolCalls: const [
@@ -203,7 +205,8 @@ void main() {
           body: Builder(
             builder: (context) => SubagentActionsTab(
               detail: sample.copyWith(steps: [call, result]),
-              onTapAction: (action) => showAgentStepDetailSheet(context, action),
+              onTapAction: (action) =>
+                  showAgentStepDetailSheet(context, action),
             ),
           ),
         ),
@@ -221,7 +224,6 @@ void main() {
     expect(find.text('Kết quả #3'), findsOneWidget);
     expect(find.text(result.content), findsOneWidget);
   });
-
 
   group('Subagent model & status parsing', () {
     test(
@@ -261,6 +263,92 @@ void main() {
         expect(AgentStatus.fromName('planned'), AgentStatus.waiting);
       },
     );
+  });
+
+  group('chip CLI (tài khoản) của model', () {
+    test('parseSubagentModelInfo tách tài khoản sandbox, Main thì null', () {
+      expect(
+        parseSubagentModelInfo(rawModel: 'agy:gemini-4-carbon-high').accountId,
+        isNull,
+      );
+      expect(
+        parseSubagentModelInfo(
+          rawModel: 'agy:gemini-4-carbon-high@sb-736e274708b3',
+        ).accountId,
+        'sb-736e274708b3',
+      );
+      expect(
+        parseSubagentModelInfo(
+          rawModel: 'claude-cli:claude-sonnet-5-5-high@sb-1',
+        ).accountId,
+        'sb-1',
+      );
+      expect(
+        parseSubagentModelInfo(rawModel: 'codex:gpt-6.2-sol-high@main')
+            .accountId,
+        isNull,
+      );
+    });
+
+    Future<void> pumpChip(
+      WidgetTester tester,
+      String model, {
+      Map<String, String> labels = const {},
+    }) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final detail = _sampleDetail(assignedModel: model);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SubagentDetailView(
+              source: SubagentDetailSource(
+                initial: detail,
+                parentConversationId: 'root-1',
+              ),
+              serverAddress: '',
+              repository: _FakeSubagentRepo(detailToReturn: detail),
+              accountLabels: labels,
+              childStream: const Stream<dynamic>.empty(),
+              planStream: const Stream<dynamic>.empty(),
+              sessionUpdateStream: const Stream<dynamic>.empty(),
+              connectEvents: const Stream<void>.empty(),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    String chipText(WidgetTester tester) => tester
+        .widget<Text>(
+          find.descendant(
+            of: find.byKey(const Key('subagent-account-chip')),
+            matching: find.byType(Text),
+          ),
+        )
+        .data!;
+
+    testWidgets('tài khoản chính hiện chip Main', (tester) async {
+      await pumpChip(tester, 'agy:gemini-4-carbon-high');
+      expect(chipText(tester), 'Main');
+    });
+
+    testWidgets('tài khoản sandbox hiện tên sandbox', (tester) async {
+      await pumpChip(
+        tester,
+        'agy:gemini-4-carbon-high@sb-736e274708b3',
+        labels: const {'sb-736e274708b3': 'Gemini phụ'},
+      );
+      expect(chipText(tester), 'Gemini phụ');
+    });
+
+    testWidgets('sandbox chưa có nhãn hiện Sandbox', (tester) async {
+      await pumpChip(tester, 'claude-cli:claude-sonnet-5-5-high@sb-9');
+      expect(chipText(tester), 'Sandbox');
+    });
   });
 
   group('SubagentDetailView thống nhất', () {

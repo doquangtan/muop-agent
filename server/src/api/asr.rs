@@ -143,10 +143,9 @@ pub async fn handle_asr_transcribe(
 
     let asr = state.asr.clone();
     let language = req.language.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        asr.transcribe_offline(&raw, language.as_deref())
-    })
-    .await;
+    let result =
+        tokio::task::spawn_blocking(move || asr.transcribe_offline(&raw, language.as_deref()))
+            .await;
 
     match result {
         Ok(Ok((lang, text))) => (

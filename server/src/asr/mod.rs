@@ -79,7 +79,9 @@ impl AsrManager {
     }
 
     pub fn is_file_ready(path: &Path) -> bool {
-        fs::metadata(path).map(|m| m.is_file() && m.len() > 1024).unwrap_or(false)
+        fs::metadata(path)
+            .map(|m| m.is_file() && m.len() > 1024)
+            .unwrap_or(false)
     }
 
     pub fn current_language(&self) -> String {
@@ -146,7 +148,10 @@ impl AsrManager {
     }
 
     /// Nạp (hoặc lấy từ cache) `tinyasr::Models` cho mã ngôn ngữ đã chọn.
-    pub fn load_models(&self, language: Option<&str>) -> Result<(String, Arc<tinyasr::Models>), (String, String)> {
+    pub fn load_models(
+        &self,
+        language: Option<&str>,
+    ) -> Result<(String, Arc<tinyasr::Models>), (String, String)> {
         let code = language
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -441,8 +446,8 @@ impl AsrManager {
         raw_audio: &[u8],
         language: Option<&str>,
     ) -> Result<(String, String), (String, String)> {
-        let samples = decode_audio_to_16k_mono(raw_audio)
-            .map_err(|e| ("invalid_audio".to_string(), e))?;
+        let samples =
+            decode_audio_to_16k_mono(raw_audio).map_err(|e| ("invalid_audio".to_string(), e))?;
         let (lang, models) = self.load_models(language)?;
         let mut tr = tinyasr::Transcription::new(&models, &lang, tinyasr::DEFAULT_BEAM)
             .map_err(|e| ("transcribe_failed".to_string(), e))?;
@@ -468,8 +473,7 @@ fn gunzip_atomic(gz_path: &Path, dest_path: &Path) -> Result<(), String> {
         output
             .sync_all()
             .map_err(|e| format!("Không đồng bộ được tệp mô hình: {e}"))?;
-        fs::rename(&tmp_path, dest_path)
-            .map_err(|e| format!("Không lưu được tệp mô hình: {e}"))?;
+        fs::rename(&tmp_path, dest_path).map_err(|e| format!("Không lưu được tệp mô hình: {e}"))?;
         Ok(())
     })();
     let _ = fs::remove_file(gz_path);

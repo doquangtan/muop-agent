@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:muop_agent/core/theme/ai_brand.dart';
+import 'package:muop_agent/core/widgets/ai_brand_icon.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
@@ -367,7 +369,11 @@ class _AccountsScreenState extends State<AccountsScreenView> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        _SectionTitle(text: 'Antigravity (agy)', textTheme: textTheme),
+        _SectionTitle(
+          text: 'Antigravity (agy)',
+          textTheme: textTheme,
+          brand: AiBrand.antigravity,
+        ),
         const SizedBox(height: 8),
         if (_loading)
           const Padding(
@@ -435,7 +441,11 @@ class _AccountsScreenState extends State<AccountsScreenView> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        _SectionTitle(text: 'Claude Code CLI', textTheme: textTheme),
+        _SectionTitle(
+          text: 'Claude Code CLI',
+          textTheme: textTheme,
+          brand: AiBrand.claude,
+        ),
         const SizedBox(height: 8),
         ClaudeAuthSection(
           key: _claudeKey,
@@ -454,7 +464,11 @@ class _AccountsScreenState extends State<AccountsScreenView> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        _SectionTitle(text: 'OpenAI Codex', textTheme: textTheme),
+        _SectionTitle(
+          text: 'OpenAI Codex',
+          textTheme: textTheme,
+          brand: AiBrand.codex,
+        ),
         const SizedBox(height: 8),
         CodexAuthSection(
           key: _codexKey,
@@ -616,18 +630,23 @@ class _ErrorView extends StatelessWidget {
 }
 
 class _SectionTitle extends StatelessWidget {
-  const _SectionTitle({required this.text, required this.textTheme});
+  const _SectionTitle({
+    required this.text,
+    required this.textTheme,
+    required this.brand,
+  });
   final String text;
   final TextTheme textTheme;
+  final AiBrand brand;
 
   @override
   Widget build(BuildContext context) {
-    return Text(
-      text,
-      style: textTheme.titleSmall?.copyWith(
-        fontWeight: FontWeight.w700,
-        color: context.scheme.primary,
-      ),
+    return AiBrandBadge(
+      brand: brand,
+      label: text,
+      iconSize: 18,
+      filled: false,
+      style: textTheme.titleSmall,
     );
   }
 }

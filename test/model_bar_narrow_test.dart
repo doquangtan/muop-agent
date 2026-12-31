@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:muop_agent/core/widgets/ai_brand_icon.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/features/chat/presentation/chat_canvas_view.dart';
 import 'package:muop_agent/features/interactions/domain/interaction_entities.dart';
@@ -160,6 +161,7 @@ void main() {
         findsOneWidget,
       );
       expect(find.byIcon(Icons.memory_rounded), findsNothing);
+      expect(find.byType(AiBrandIcon), findsNothing);
     },
   );
 
@@ -175,6 +177,7 @@ void main() {
       findsOneWidget,
     );
     expect(find.byIcon(Icons.memory_rounded), findsNothing);
+    expect(find.byType(AiBrandIcon), findsNothing);
     expect(find.byIcon(Icons.tune_rounded), findsOneWidget);
   });
 
@@ -190,6 +193,7 @@ void main() {
       expect(tester.takeException(), isNull);
       expect(find.byKey(const Key('quota-verification-chip')), findsOneWidget);
       expect(find.byIcon(Icons.memory_rounded), findsNothing);
+      expect(find.byType(AiBrandIcon), findsNothing);
     },
   );
 
@@ -211,7 +215,8 @@ void main() {
         find.byKey(const Key('model-effort-selector-button')),
         findsOneWidget,
       );
-      expect(find.byIcon(Icons.memory_rounded), findsOneWidget);
+      // Icon của hãng (AiBrandIcon) thay icon memory khi biết model
+      expect(find.byType(AiBrandIcon), findsOneWidget);
       expect(find.text('Medium'), findsOneWidget);
       expect(find.byIcon(Icons.tune_rounded), findsNothing);
     },

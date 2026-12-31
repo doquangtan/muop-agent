@@ -13,7 +13,7 @@ use std::hash::{Hash, Hasher};
 
 pub const PM_TAG_OPEN: &str = "<muop-pm-context";
 pub const PM_TAG_CLOSE: &str = "</muop-pm-context>";
-const PM_PROTOCOL: u8 = 9;
+const PM_PROTOCOL: u8 = 11;
 pub(super) const PM_EVENT_OPEN: &str = "<muop-pm-event ";
 pub(super) const PM_EVENT_CLOSE: &str = "</muop-pm-event>";
 
@@ -297,8 +297,10 @@ Trước khi giao bất kỳ sub-agent nào, hãy **luôn gọi MCP tool `delega
    - `task_completed`: đọc `summary` và `filesModified`. SAU MỖI task hoàn thành, nếu kế hoạch còn task chờ (`planned`): gọi `delegate_quota`, rà lại các task còn chờ (model: CLI sắp hết quota, bị chặn bởi mức tối thiểu, đang dồn tải vào một CLI, độ khó thực tế khác dự kiến; nội dung: `prompt`/`scopeFiles`/`dependsOn` cần đổi theo kết quả task vừa xong) và gọi `pm_edit_task` cho task cần sửa. Không cần đổi thì tiếp tục vòng lặp.\n\
    - `task_failed`, `task_blocked`, `decision_required`: đọc lỗi, phân tích phụ thuộc rồi tự quyết định. Gọi `delegate_reply` để resume (chỉ đổi được model trong CÙNG provider; muốn đổi sang provider khác thì dùng `pm_add_task` với `replaces`), `pm_add_task` với `replaces` để thay bằng task mới, `pm_skip_task` để bỏ qua, hoặc `delegate_cancel` để hủy task.\n\
    - `verify_requested`: tự kiểm chứng kết quả bằng `verify_*` hoặc shell theo `verificationSteps`. BẮT BUỘC gọi `pm_report_verification` với verdict `pass` hoặc `fail`, rồi tiếp tục vòng lặp để nhận sự kiện kế tiếp.\n\
+   - `health_check`: nhịp kiểm tra định kỳ của server (mặc định mỗi 10 phút khi còn worker đang chạy). Đọc `tasks` (mỗi task có `idleSecs` = giây kể từ bước mới gần nhất, `runningSecs`, `lastStep`, `streamRunning`, `backgroundTasks`, cờ `stalled`) và `stalledTasks`. Không có task `stalled` thì tiếp tục vòng lặp, không cần báo cáo. Với task `stalled`: gọi `delegate_status` (và `delegate_plan_status` nếu cần) để xem bước cuối; CHỈ coi là treo khi không có bước mới, không có lệnh dài hợp lý đang chạy (build/test/cài đặt, `backgroundTasks` > 0 thì thường là đang chạy nền) và `streamRunning` không còn tiến triển. Task thật sự treo: `delegate_cancel` rồi `pm_add_task` với `replaces` (cân nhắc CLI/model khác qua `delegate_quota`, prompt ghi rõ đoạn đã làm), hoặc `pm_skip_task` nếu việc không cần thiết. Server KHÔNG tự hủy task: quyết định là của bạn; đang chạy lệnh dài hợp lý thì chờ nhịp sau.\n\
    - `plan_closed`: kết thúc vòng lặp và trả lời người dùng theo kết quả của kế hoạch.\n\
 3. Khi `suggestion=yield`, nhả lượt bằng một dòng trạng thái. Khi `idle=true` mà chưa có đề nghị yield, gọi lại `pm_next_event` ngay, không viết thêm. Không dùng `delegate_wait` trong quy trình thường.\n\
+4. Giải trình khi không dùng PM Mode: trước khi TỰ thực hiện công việc (sửa file, chạy lệnh, viết mã...) thay vì nộp kế hoạch, dòng đầu tiên của câu trả lời phải là `Không dùng PM Mode vì: <lý do>` (việc quá nhỏ/một bước, tự làm nhanh hơn chi phí phân rã, chỉ trả lời/tra cứu, chỉnh nhỏ kết quả task con, hoặc lý do khác). Chưa nêu lý do thì chưa được làm; không áp dụng khi đang xử lý sự kiện PM.\n\
 </muop-pm-context>\n\n",
             snap.root_conversation_id,
             snap.parent_conversation_id,
@@ -370,7 +372,11 @@ Trước khi giao bất kỳ sub-agent nào, hãy **luôn gọi MCP tool `delega
     let quota_note = if snap.depth < snap.max_depth {
         "Quota: gọi `delegate_quota` trước khi giao việc và trước khi xử lý `task_failed` / `decision_required`. \
 Quota chỉ là cổng chặn, không phải bảng xếp hạng: chọn theo vai trò và độ khó, rải việc cho CLI đang chạy ít task nhất, \
-không dồn vào CLI chỉ vì còn nhiều quota, và không giao cho CLI cùng loại với điều phối viên khi quota 5h còn lại dưới mức tối thiểu.\n"
+không dồn vào CLI chỉ vì còn nhiều quota, và không giao cho CLI cùng loại với điều phối viên khi quota 5h còn lại dưới mức tối thiểu.\n\
+Giải trình trước khi tự làm: nếu định TỰ thực hiện công việc (sửa file, chạy lệnh, viết mã, tự sửa lỗi của task con...) thay vì giao qua `delegate_submit_plan`, \
+dòng ĐẦU TIÊN của câu trả lời phải là `Không dùng PM Mode vì: <lý do>` (ví dụ: việc quá nhỏ hoặc một bước; tự làm nhanh hơn chi phí phân rã; chỉ trả lời/tra cứu, không sửa mã; \
+chỉnh nhỏ kết quả của task con; hoặc lý do khác nói rõ). Chưa nêu lý do thì CHƯA được làm. Việc nhiều file, nhiều bước độc lập hoặc cần kiểm chứng thì nộp kế hoạch bằng PM Mode. \
+Đang trong vòng lặp sự kiện PM (phong bì `<muop-pm-event>`, `pm_next_event`) thì không cần giải trình.\n"
     } else {
         ""
     };
@@ -607,7 +613,7 @@ mod tests {
         assert!(full.contains("claude-cli:sonnet"));
         assert!(full.contains(&format!("version=\"{PM_PROTOCOL}\"")));
         assert!(full.contains("pm_report_verification"));
-        assert_eq!(PM_PROTOCOL, 9);
+        assert_eq!(PM_PROTOCOL, 11);
         assert!(full.contains("pm_edit_plan"));
         assert!(full.contains("plan_revision_requested"));
         assert!(full.contains("KHÔNG nộp lại"));
@@ -619,6 +625,9 @@ mod tests {
         assert!(full.contains("pm_skip_task"));
         assert!(full.contains("pm_edit_task"));
         assert!(full.contains("SAU MỖI task hoàn thành"));
+        assert!(full.contains("`health_check`"));
+        assert!(full.contains("Không dùng PM Mode vì:"));
+        assert!(full.contains("KHÔNG tự hủy task"));
         assert!(full.contains("test_failed"));
         assert!(full.contains("recommendations"));
         assert!(full.contains("fixHint"));
@@ -651,6 +660,8 @@ mod tests {
         assert!(unchanged.contains("config=unchanged"));
         assert!(unchanged.contains("delegate_quota"));
         assert!(unchanged.contains("không phải bảng xếp hạng"));
+        assert!(unchanged.contains("Không dùng PM Mode vì:"));
+        assert!(unchanged.contains("CHƯA được làm"));
 
         let snap2 = PmSnapshot::build(
             &settings,
@@ -667,6 +678,7 @@ mod tests {
         assert!(changed.contains("mode=\"delta\""));
         assert!(changed.contains("đang giữ `2/5`"));
         assert!(changed.contains("delegate_quota"));
+        assert!(changed.contains("Không dùng PM Mode vì:"));
     }
 
     #[test]

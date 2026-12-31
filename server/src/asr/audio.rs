@@ -211,9 +211,24 @@ mod tests {
     #[test]
     fn words_to_text_respects_join_flag() {
         let words = vec![
-            Word { text: "Xin".into(), start: 0.0, end: 0.2, join: false },
-            Word { text: "chào".into(), start: 0.2, end: 0.4, join: false },
-            Word { text: "!".into(), start: 0.4, end: 0.5, join: true },
+            Word {
+                text: "Xin".into(),
+                start: 0.0,
+                end: 0.2,
+                join: false,
+            },
+            Word {
+                text: "chào".into(),
+                start: 0.2,
+                end: 0.4,
+                join: false,
+            },
+            Word {
+                text: "!".into(),
+                start: 0.4,
+                end: 0.5,
+                join: true,
+            },
         ];
         assert_eq!(words_to_text(&words), "Xin chào!");
     }

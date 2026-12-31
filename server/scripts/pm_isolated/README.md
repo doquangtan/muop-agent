@@ -8,7 +8,7 @@ chuẩn.
 | :--- | :--- |
 | `fake_claude.py` | CLI `claude` giả (stream-json hai chiều, tiến trình sống nhiều lượt, ghi transcript) |
 | `harness.py` | Lớp `IsolatedServer`: dựng/dừng/kill/restart server cô lập, REST helper, helper kế hoạch PM |
-| `scenarios.py` | 35 kịch bản live (a-z, aa-ai), mỗi ca một server cô lập riêng |
+| `scenarios.py` | 36 kịch bản live (a-z, aa-aj), mỗi ca một server cô lập riêng |
 | `run_all.py` | Chạy các kịch bản, ghi kết quả, đối chiếu server gốc |
 | `README.md` | Tài liệu này |
 
@@ -154,7 +154,7 @@ nên phải restart; chế độ cô lập không có watcher quota nên số gi
 Cấu hình `coordinatorQuotaCeilingPct` đổi bằng `PUT /api/delegation/settings` (không cần restart). Điều phối viên là
 `claude-cli:fake-pm`, nên mọi worker `claude-cli:*` dùng chung quota với nó; `codex:fake-codex` là model của CLI khác chỉ để
 chứng minh không bị chặn/được gợi ý (không chạy worker codex). `ae` còn chạy `muop-agent-server mcp` qua stdio (helper `mcp_stdio`) và đọc
-`prompt_full` trong FAKE_LOG để kiểm khối `<muop-pm-context version="9">` có nhắc `delegate_quota` và `quota_ceiling`. `af` seed quota 90% đã dùng (còn 10%) ĐẦU ca ở mức 0, duyệt kế hoạch T1 (`sleep=5`) → T2 → T3, rồi bật mức 20 bằng `PUT /api/delegation/settings` lúc T1 đang `running` để kiểm task kế hoạch bị chặn lúc khởi chạy (`failed` `quota_ceiling`, không tạo dòng `delegated_tasks`, không tự đổi model, `options` không có `resume`, `quotaHint`, `suggestedModels` loại `claude-cli:`, T3 `blocked`, `decision_required`), hạ mức về 0 rồi `replaces` đến `plan_closed` `pass`, kèm pha đối chứng mức 0 từ đầu.
+`prompt_full` trong FAKE_LOG để kiểm khối `<muop-pm-context version="11">` có nhắc `delegate_quota` và `quota_ceiling`. `af` seed quota 90% đã dùng (còn 10%) ĐẦU ca ở mức 0, duyệt kế hoạch T1 (`sleep=5`) → T2 → T3, rồi bật mức 20 bằng `PUT /api/delegation/settings` lúc T1 đang `running` để kiểm task kế hoạch bị chặn lúc khởi chạy (`failed` `quota_ceiling`, không tạo dòng `delegated_tasks`, không tự đổi model, `options` không có `resume`, `quotaHint`, `suggestedModels` loại `claude-cli:`, T3 `blocked`, `decision_required`), hạ mức về 0 rồi `replaces` đến `plan_closed` `pass`, kèm pha đối chứng mức 0 từ đầu.
 
 ### Vòng tester báo lỗi rồi test lại (ca `ag` tester_failure_loop)
 

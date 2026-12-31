@@ -3,12 +3,16 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'package:muop_agent/core/theme/ai_brand.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
+import 'package:muop_agent/core/widgets/ai_brand_icon.dart';
 import 'package:muop_agent/core/widgets/throttled_linear_progress.dart';
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/chat/domain/chat_entities.dart';
 import 'package:muop_agent/features/chat/domain/turn_actions.dart';
+import 'package:muop_agent/features/delegation/data/delegation_repository.dart';
+import 'package:muop_agent/features/delegation/domain/account_model.dart';
 import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
 import 'package:muop_agent/features/server_files/presentation/server_file_browser_sheet.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
@@ -40,6 +44,7 @@ class SubagentDetailView extends StatefulWidget {
     this.onDownloadFile,
     this.canEditModel = false,
     this.availableModels = const [],
+    this.accountLabels = const {},
     this.onChangeModel,
     this.onCancelTask,
     this.onCancelled,
@@ -63,6 +68,9 @@ class SubagentDetailView extends StatefulWidget {
   /// Cho phép đổi model trực tiếp (dùng trong PM Mode khi kế hoạch đang chờ duyệt).
   final bool canEditModel;
   final List<String> availableModels;
+
+  /// Tên hiển thị của tài khoản sandbox theo id (`sb-1` → `Dev`); thiếu thì tự tải từ `/api/meta`.
+  final Map<String, String> accountLabels;
 
   /// Callback tùy chọn khi đổi model; nếu null và có `pmContext` thì widget tự gọi API và đối soát GET.
   final Future<String?> Function(String newModel)? onChangeModel;
@@ -117,6 +125,31 @@ class _SubagentDetailViewState extends State<SubagentDetailView> {
     _clockTicker.phase.addListener(_onClockTick);
     _subscribe();
     unawaited(_reconcile());
+    unawaited(_loadAccountLabels());
+  }
+
+  /// Nhãn tài khoản sandbox (chip CLI `Main` hoặc tên tài khoản): tải một lần, lỗi thì chip dùng nhãn mặc định `Sandbox`.
+  Map<String, String> _fetchedAccountLabels = const {};
+
+  Future<void> _loadAccountLabels() async {
+    if (widget.accountLabels.isNotEmpty || widget.serverAddress.isEmpty) return;
+    try {
+      final meta = await const DelegationRepository().fetchModelMeta(
+        widget.serverAddress,
+      );
+      if (!mounted || meta.accountLabels.isEmpty) return;
+      setState(() => _fetchedAccountLabels = meta.accountLabels);
+    } catch (_) {}
+  }
+
+  /// Chip CLI: `Main` (tài khoản chính) hoặc tên tài khoản sandbox của model task.
+  String _accountChipLabel(SubagentModelInfo info) {
+    final id = info.accountId;
+    if (id == null) return 'Main';
+    return accountDisplayLabel(id, {
+      ..._fetchedAccountLabels,
+      ...widget.accountLabels,
+    });
   }
 
   @override
@@ -597,6 +630,9 @@ class _SubagentDetailViewState extends State<SubagentDetailView> {
     }
     final statusColor = _statusAccent(context, _detail);
     final modelInfo = _detail.modelInfo;
+    final brand =
+        AiBrand.ofModel(modelInfo.rawId) ??
+        AiBrand.ofProviderKey(modelInfo.providerKey);
     final pm = _detail.pmContext;
     final modelChoices = {
       if (_detail.assignedModel.isNotEmpty) _detail.assignedModel,
@@ -670,16 +706,31 @@ class _SubagentDetailViewState extends State<SubagentDetailView> {
                   _MetaChip(
                     key: const Key('subagent-model-chip'),
                     icon: Icons.memory_rounded,
+                    leading: brand == null
+                        ? null
+                        : AiBrandIcon(brand: brand, size: 13),
                     label: modelInfo.providerLabel.isNotEmpty
                         ? '${modelInfo.providerLabel} · ${modelInfo.displayModel}'
                         : modelInfo.displayModel,
-                    tint: scheme.primary,
+                    tint: brand?.color ?? scheme.primary,
                   ),
+                  if (modelInfo.hasModel && modelInfo.providerLabel.isNotEmpty)
+                    _MetaChip(
+                      key: const Key('subagent-account-chip'),
+                      icon: modelInfo.accountId == null
+                          ? Icons.account_circle_outlined
+                          : Icons.inventory_2_outlined,
+                      label: _accountChipLabel(modelInfo),
+                      // Cùng màu chủ đạo của hãng với chip model (Main và Sandbox đều vậy)
+                      tint: brand?.color ?? scheme.primary,
+                    ),
                   _MetaChip(
                     key: const Key('subagent-effort-chip'),
                     icon: Icons.psychology_alt_rounded,
                     label: 'Suy nghĩ: ${modelInfo.effortLabel}',
-                    tint: _effortColor(context, modelInfo.effortKey),
+                    tint:
+                        brand?.color ??
+                        _effortColor(context, modelInfo.effortKey),
                   ),
                   if (_detail.role.isNotEmpty)
                     _MetaChip(
@@ -1440,11 +1491,15 @@ class _MetaChip extends StatelessWidget {
     super.key,
     required this.icon,
     required this.label,
+    this.leading,
     this.tint,
     this.monospace = false,
   });
 
   final IconData icon;
+
+  /// Thay [icon] khi có (biểu tượng hãng AI).
+  final Widget? leading;
   final String label;
   final Color? tint;
   final bool monospace;
@@ -1470,7 +1525,7 @@ class _MetaChip extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(icon, size: 12.5, color: fg),
+          leading ?? Icon(icon, size: 12.5, color: fg),
           const SizedBox(width: 5),
           Flexible(
             child: Text(

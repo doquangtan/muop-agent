@@ -55,8 +55,17 @@ import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
       color: status.warning,
     ),
     'plan_revised' => (icon: Icons.edit_note_rounded, color: scheme.primary),
+    'health_check' => (
+      icon: Icons.monitor_heart_outlined,
+      color: _hasStalled(event) ? status.warning : scheme.onSurfaceVariant,
+    ),
     _ => (icon: Icons.bolt_rounded, color: scheme.onSurfaceVariant),
   };
+}
+
+bool _hasStalled(PmEvent event) {
+  final raw = event.payload['stalledTasks'];
+  return raw is List && raw.isNotEmpty;
 }
 
 /// Nhãn dòng sự kiện. Hai sự kiện sửa kế hoạch nói rõ ai làm gì; còn lại dùng nhãn chung.

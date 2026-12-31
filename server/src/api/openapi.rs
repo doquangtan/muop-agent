@@ -3150,7 +3150,7 @@ fn build_schemas() -> Value {
                     "plan_approved", "plan_rejected", "task_started", "task_completed", "task_failed", "task_blocked",
                     "task_fallback", "task_cancelled", "task_superseded", "task_skipped", "decision_required",
                     "verify_requested", "plan_closed", "coordinator_changed",
-                    "plan_revision_requested", "plan_revised"
+                    "plan_revision_requested", "plan_revised", "health_check"
                 ] },
                 "taskId": { "type": "string" },
                 "createdAt": { "type": "string", "format": "date-time" },

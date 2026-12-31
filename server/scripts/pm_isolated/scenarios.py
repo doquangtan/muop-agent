@@ -1563,9 +1563,10 @@ def s_ae(ctx):
     full = "\n".join(t.get("prompt_full", "") for t in turns)
     ctx.check("prompt tới CLI có khối <muop-pm-context>", "<muop-pm-context" in full, full[:300])
     ctx.check("khối PM nhắc tool delegate_quota", "delegate_quota" in full)
-    ctx.check("khối PM là bản đầy đủ protocol 9", 'version="9"' in full, re.findall(r'<muop-pm-context[^>]*>', full))
+    ctx.check("khối PM là bản đầy đủ protocol 11", 'version="11"' in full, re.findall(r'<muop-pm-context[^>]*>', full))
     ctx.check("khối PM hướng dẫn xử lý quota_ceiling", "quota_ceiling" in full)
     ctx.check("khối PM bắt buộc tự chọn model cho từng task", "BẮT BUỘC: Model ID" in full and "để trống sẽ bị từ chối" in full)
+    ctx.check("khối PM yêu cầu giải trình `Không dùng PM Mode vì:` trước khi tự làm", "Không dùng PM Mode vì:" in full)
     ctx.info("bảng priority trong khối PM có dòng quota còn lại", "quota 5h còn lại 15%" in full)
     ctx.check("bảng priority ghi model bị chặn do quota còn lại thấp", "quota 5h còn lại 15% < mức tối thiểu 20%" in full)
     ctx._add("KNOWN_GAP", "quota và lời khuyên khi chạy agy/Codex thật",
@@ -2128,6 +2129,43 @@ def s_ai(ctx):
     sequential(srv, ctx)
 
 
+def s_aj(ctx):
+    """Nhịp kiểm tra sức khỏe: khi còn worker running, server ghi `health_check` định kỳ (chu kỳ rút ngắn bằng
+    MUOP_PM_HEALTH_INTERVAL_SECS) và đánh thức điều phối viên; payload mô tả từng task đang chạy; không tự hủy task;
+    không có worker running (plan chờ duyệt, plan đã đóng) thì không ghi."""
+    srv = ctx.server(pm_env={"MUOP_PM_WAKE_DEBOUNCE_MS": "200", "MUOP_PM_HEALTH_INTERVAL_SECS": "3",
+                             "MUOP_PM_STALL_SECS": "1"})
+    pid = new_plan(srv, [T(srv, "T1", fk("sleep=14", "ok"))], approve=False)
+    time.sleep(5)
+    ctx.check("plan chờ duyệt (chưa có worker): không có health_check", n_ev(srv, "health_check") == 0, kinds_counter(srv))
+    srv.approve(pid)
+    ctx.until(lambda: pstatus(srv, pid, "T1") == "running", 15, "T1 đang chạy")
+    ev = ctx.until(lambda: evs(srv, "health_check"), 20, "có sự kiện health_check")[0]
+    p = ev.get("payload") or {}
+    ctx.check("payload: planId, runningCount=1, intervalSecs=3, stallAfterSecs=1",
+              p.get("planId") == pid and p.get("runningCount") == 1 and p.get("intervalSecs") == 3
+              and p.get("stallAfterSecs") == 1, p)
+    t = (p.get("tasks") or [{}])[0]
+    ctx.check("mô tả task: planTaskId, taskId, model, runningSecs/idleSecs là số không âm, có cờ stalled",
+              t.get("planTaskId") == "T1" and t.get("taskId") and t.get("model")
+              and isinstance(t.get("runningSecs"), int) and t["runningSecs"] >= 0
+              and isinstance(t.get("idleSecs"), int) and t["idleSecs"] >= 0 and "stalled" in t, t)
+    ctx.check("hint hướng dẫn điều phối viên", bool(p.get("hint")), p)
+    inbox = ctx.until(lambda: [r for r in wake_envelopes(srv) if "health_check" in r["kinds"]], 20,
+                      "điều phối viên được đánh thức bằng phong bì có health_check")
+    ctx.check("phong bì health_check giao tới điều phối viên", bool(inbox), inbox)
+    ctx.check("server không tự hủy task: T1 vẫn running hoặc completed, không task_cancelled/task_failed",
+              pstatus(srv, pid, "T1") in ("running", "completed")
+              and n_ev(srv, "task_cancelled") == 0 and n_ev(srv, "task_failed") == 0, kinds_counter(srv))
+    run_to_verify(srv, ctx, pid, timeout=60)
+    ctx.check("PM pass", pm_report(srv, pid, "pass")[0] == 200)
+    ctx.until(lambda: plan_of(srv, pid).get("status") == "completed", 20, "plan completed")
+    before = n_ev(srv, "health_check")
+    time.sleep(7)
+    ctx.check("plan đã đóng: không ghi thêm health_check", n_ev(srv, "health_check") == before, (before, n_ev(srv, "health_check")))
+    sequential(srv, ctx)
+
+
 SCENARIOS = [
     # (chữ, nhóm, tên, tiêu đề, timeout giây, hàm)
     ("a", 1, "happy_path", "3 task thành công -> verify -> pass, không sự kiện dư", 240, s_a),
@@ -2164,5 +2202,6 @@ SCENARIOS = [
     ("af", 5, "quota_ceiling_dispatch", "task kế hoạch bị chặn quota lúc khởi chạy: failed quota_ceiling, không worker, không tự đổi model; replaces -> pass; đối chứng mức 0", 300, s_af),
     ("ag", 5, "tester_failure_loop", "tester báo lỗi kèm khuyến nghị -> T-fix + T-retest (replaces) -> pass; đối chứng delegate_reply", 300, s_ag),
     ("ai", 5, "pm_new_chat", "chat mới bật PM Mode từ lượt đầu (pmMode=true không conversationId): có khối PM, conversation mới enabled=true; đối chứng không PM", 120, s_ai),
+    ("aj", 5, "health_check", "nhịp kiểm tra sức khỏe task: health_check định kỳ khi có worker running, đánh thức PM, không tự hủy task, dừng khi plan đóng", 180, s_aj),
     ("ah", 5, "plan_edit_pending", "sửa plan chờ duyệt: ghi chú + yêu cầu sửa, điều phối viên giả sửa; lỗi không đổi dữ liệu; duyệt chạy đến pass", 300, s_ah),
 ]

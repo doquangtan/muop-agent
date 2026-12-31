@@ -5241,6 +5241,7 @@ pub fn pm_event_append(
                 | "coordinator_changed"
                 | "plan_revision_requested"
                 | "plan_revised"
+                | "health_check"
         )
     {
         return None;

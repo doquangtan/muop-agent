@@ -422,6 +422,7 @@ async fn serve() {
         .await
         .unwrap_or_else(|error| panic!("Không thể mở cổng {addr}: {error}"));
     update::spawn_background_tasks(app_state.clone());
+    delegation::health::spawn_loop(app_state.clone());
     delegation::wake::spawn_loop(app_state);
     tokio::task::spawn_blocking(delegation::wake::kick_pending);
     // Đồng bộ danh sách lệnh slash của Telegram Bot ở nền sau khi máy chủ sẵn sàng

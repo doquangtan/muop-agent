@@ -1,4 +1,5 @@
 import 'package:muop_agent/features/chat/domain/model_groups.dart';
+import 'package:muop_agent/features/delegation/domain/account_model.dart';
 
 /// Thông tin model đã tách bạch để hiển thị nhất quán trên mọi giao diện sub-agent:
 /// Provider (Claude / Codex / Antigravity), tên model gọn, và mức độ suy nghĩ (effort).
@@ -10,6 +11,7 @@ class SubagentModelInfo {
     required this.modelName,
     required this.effortKey,
     required this.effortLabel,
+    this.accountId,
   });
 
   final String rawId;
@@ -18,6 +20,9 @@ class SubagentModelInfo {
   final String modelName;
   final String effortKey;
   final String effortLabel;
+
+  /// Tài khoản sandbox gắn ở cuối id model (`...@sb-1`); `null` = tài khoản chính (Main).
+  final String? accountId;
 
   bool get hasModel => modelName.isNotEmpty;
   bool get hasEffort => effortKey.isNotEmpty;
@@ -89,6 +94,7 @@ SubagentModelInfo parseSubagentModelInfo({
         : _formatModelName(groupBare),
     effortKey: resolvedEffort,
     effortLabel: _effortDisplayLabel(resolvedEffort),
+    accountId: splitSandboxModel(trimmed).account,
   );
 }
 

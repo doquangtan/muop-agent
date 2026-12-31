@@ -4,6 +4,8 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:muop_agent/core/theme/ai_brand.dart';
+import 'package:muop_agent/core/widgets/ai_brand_icon.dart';
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/features/chat/presentation/chat_canvas_view.dart';
 import 'package:muop_agent/features/chat/presentation/quota_detail_sheet.dart';
@@ -307,6 +309,39 @@ void main() {
       await tester.tap(find.text('Gemini 4 Argon'));
       await tester.pumpAndSettle();
       expect(selectedModel, 'agy:gemini-4-argon-medium');
+    },
+  );
+
+  // Đặt cuối file: mở menu với serverBaseUrl rỗng làm nóng bộ nhớ đệm quota dùng chung giữa các test.
+  testWidgets(
+    'Menu chọn CLI: mỗi hàng có icon và màu của hãng, bước model giữ màu hãng',
+    (tester) async {
+      await pumpCanvas(tester);
+      await tester.tap(find.byKey(const Key('model-selector-button')));
+      await tester.pumpAndSettle();
+      for (final entry in {
+        'local:claude': AiBrand.claude,
+        'local:agy': AiBrand.antigravity,
+      }.entries) {
+        final icon = find.descendant(
+          of: cli(entry.key),
+          matching: find.byType(AiBrandIcon),
+        );
+        expect(icon, findsOneWidget, reason: entry.key);
+        expect(tester.widget<AiBrandIcon>(icon).brand, entry.value);
+      }
+      // Bước model của Antigravity: header và từng model dùng icon của hãng
+      await tester.tap(cli('local:agy'));
+      await tester.pumpAndSettle();
+      final icons = find.descendant(
+        of: find.byKey(const ValueKey('model-step-local:agy')),
+        matching: find.byType(AiBrandIcon),
+      );
+      expect(icons, findsWidgets);
+      for (final w in tester.widgetList<AiBrandIcon>(icons)) {
+        expect(w.brand, AiBrand.antigravity);
+      }
+      expect(tester.takeException(), isNull);
     },
   );
 }

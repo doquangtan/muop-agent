@@ -301,6 +301,9 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
         current?.label ?? _formatModelLabel(widget.selectedModel);
 
     final locked = _isComposerLocked || _isPmControlsLocked;
+    // Màu chủ đạo của hãng (Claude/Codex/Antigravity) cho tên model, icon và mức suy nghĩ
+    final brand = AiBrand.ofModel(widget.selectedModel);
+    final brandColor = brand?.color ?? colorScheme.primary;
     final name = ConstrainedBox(
       constraints: BoxConstraints(maxWidth: isMobile ? 112 : 200),
       child: Text(
@@ -310,7 +313,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
         style: textTheme.labelSmall?.copyWith(
           fontSize: compact ? 11 : null,
           fontWeight: compact ? FontWeight.w700 : FontWeight.w800,
-          color: colorScheme.onSurface,
+          color: brand == null ? colorScheme.onSurface : brandColor,
         ),
       ),
     );
@@ -364,7 +367,10 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
         children: [
           // Mobile hoặc khung chat hẹp: bỏ icon để cụm model nhỏ gọn, nhường chỗ cho quota
           if (!compact) ...[
-            Icon(Icons.memory_rounded, size: 13.5, color: colorScheme.primary),
+            if (brand != null)
+              AiBrandIcon(brand: brand, size: 14)
+            else
+              Icon(Icons.memory_rounded, size: 13.5, color: brandColor),
             const SizedBox(width: 5),
           ],
           if (compact) Flexible(child: name) else name,
@@ -419,15 +425,11 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
                   vertical: compact ? 1 : 2,
                 ),
                 decoration: BoxDecoration(
-                  color: colorScheme.primary.withAlpha(24),
+                  color: brandColor.withAlpha(28),
                   borderRadius: BorderRadius.circular(6),
                 ),
                 child: compactEffort
-                    ? Icon(
-                        Icons.tune_rounded,
-                        size: 14,
-                        color: colorScheme.primary,
-                      )
+                    ? Icon(Icons.tune_rounded, size: 14, color: brandColor)
                     : Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
@@ -438,13 +440,13 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
                             style: textTheme.labelSmall?.copyWith(
                               fontSize: compact ? 10.5 : null,
                               fontWeight: FontWeight.w800,
-                              color: colorScheme.primary,
+                              color: brandColor,
                             ),
                           ),
                           Icon(
                             Icons.arrow_drop_down_rounded,
                             size: 15,
-                            color: colorScheme.primary,
+                            color: brandColor,
                           ),
                         ],
                       ),
@@ -1215,7 +1217,10 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
             crossAxisAlignment: WrapCrossAlignment.center,
             spacing: 8,
             runSpacing: 2,
-            children: [badge('Tuần', weeklyBucket), badge('5h', fiveHourBucket)],
+            children: [
+              badge('Tuần', weeklyBucket),
+              badge('5h', fiveHourBucket),
+            ],
           )
         : Row(
             mainAxisSize: MainAxisSize.min,
@@ -1303,13 +1308,8 @@ class _CliModelBucket {
     return provider;
   }
 
-  IconData get icon {
-    return switch (provider) {
-      'claude' => Icons.terminal_rounded,
-      'codex' => Icons.code_rounded,
-      _ => Icons.hub_rounded,
-    };
-  }
+  /// Hãng của CLI (màu chủ đạo + biểu tượng); `agy` và provider lạ đều là Antigravity.
+  AiBrand get brand => AiBrand.ofProviderKey(provider) ?? AiBrand.antigravity;
 }
 
 /// Nội dung popup chọn model 2 bậc bên trong `PopupMenuButton`:
@@ -1485,7 +1485,7 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
     _CliModelBucket bucket,
   ) {
     final isCurrent = bucket.id == widget.currentCliId;
-    final accent = colorScheme.primary;
+    final accent = bucket.brand.color;
     final report = _reports[bucket.quotaScope];
     final selected = isCurrent ? widget.selectedGroupId : null;
     final resolved = _CanvasExtModelBar._resolveQuota(
@@ -1504,7 +1504,7 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
           padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 2),
           child: Row(
             children: [
-              Icon(bucket.icon, size: 16, color: accent),
+              AiBrandIcon(brand: bucket.brand, size: 17),
               const SizedBox(width: 8),
               Expanded(
                 flex: 2,
@@ -1524,7 +1524,7 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
                               fontWeight: isCurrent
                                   ? FontWeight.w800
                                   : FontWeight.w600,
-                              color: colorScheme.onSurface,
+                              color: isCurrent ? accent : colorScheme.onSurface,
                             ),
                           ),
                         ],
@@ -1672,7 +1672,7 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
     TextTheme textTheme,
     _CliModelBucket bucket,
   ) {
-    final accent = colorScheme.primary;
+    final accent = bucket.brand.color;
     final canGoBack = widget.buckets.length > 1;
     final headerContent = Padding(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
@@ -1681,10 +1681,9 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
           if (canGoBack) ...[
             Icon(Icons.arrow_back_rounded, size: 16, color: accent),
             const SizedBox(width: 8),
-          ] else ...[
-            Icon(bucket.icon, size: 15, color: accent),
-            const SizedBox(width: 8),
           ],
+          AiBrandIcon(brand: bucket.brand, size: 15),
+          const SizedBox(width: 8),
           Expanded(
             child: Text(
               bucket.label,
@@ -1727,7 +1726,7 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
     ModelGroup group,
   ) {
     final isCurrent = group.id == widget.selectedGroupId;
-    final accent = colorScheme.primary;
+    final accent = bucket.brand.color;
     return InkWell(
       key: Key('model-option-${group.id}'),
       onTap: () => Navigator.of(context).pop(group.id),
@@ -1735,12 +1734,10 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
         child: Row(
           children: [
-            Icon(
-              Icons.auto_awesome_rounded,
+            AiBrandIcon(
+              brand: bucket.brand,
               size: 15,
-              color: isCurrent
-                  ? colorScheme.primary
-                  : colorScheme.onSurfaceVariant,
+              color: isCurrent ? accent : accent.withValues(alpha: 0.7),
             ),
             const SizedBox(width: 8),
             Expanded(
@@ -1750,6 +1747,7 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
                 overflow: TextOverflow.ellipsis,
                 style: textTheme.bodyMedium?.copyWith(
                   fontWeight: isCurrent ? FontWeight.w800 : FontWeight.w500,
+                  color: isCurrent ? accent : null,
                 ),
               ),
             ),

@@ -8,6 +8,7 @@
 pub mod context;
 pub mod coordinator;
 pub mod events;
+pub mod health;
 pub(crate) mod knobs;
 pub mod lanes;
 pub mod lock;

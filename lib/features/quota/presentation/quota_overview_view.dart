@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:muop_agent/core/theme/ai_brand.dart';
+import 'package:muop_agent/core/widgets/ai_brand_icon.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/theme/app_theme.dart';
@@ -261,10 +263,8 @@ class _Message extends StatelessWidget {
             Text(
               text,
               textAlign: TextAlign.center,
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: scheme.onSurfaceVariant,
-                height: 1.35,
-              ),
+              style: Theme.of(context).textTheme.bodySmall
+                  ?.copyWith(color: scheme.onSurfaceVariant, height: 1.35),
             ),
             if (actionLabel != null) ...[
               const SizedBox(height: 12),
@@ -311,15 +311,28 @@ class _CliQuotaCard extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Expanded(
-                child: Text(
-                  item.headerLine,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: text.labelLarge?.copyWith(
-                    fontWeight: FontWeight.w700,
-                    color: scheme.onSurface,
-                    height: 1.25,
-                  ),
+                child: Row(
+                  children: [
+                    if (AiBrand.ofProviderKey(item.provider)
+                        case final brand?) ...[
+                      AiBrandIcon(brand: brand, size: 17),
+                      const SizedBox(width: 8),
+                    ],
+                    Expanded(
+                      child: Text(
+                        item.headerLine,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: text.labelLarge?.copyWith(
+                          fontWeight: FontWeight.w700,
+                          color:
+                              AiBrand.ofProviderKey(item.provider)?.color ??
+                              scheme.onSurface,
+                          height: 1.25,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
               if (badgeLabel != null) ...[
