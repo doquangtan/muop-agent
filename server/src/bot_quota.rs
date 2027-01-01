@@ -3,6 +3,7 @@
 //! Quota được đọc lúc tin trả lời được gửi (không phải lúc bắt đầu lượt) theo provider của model:
 //! Claude từ các cửa sổ limit (`five_hour` = 5h, `seven_day` = tuần), agy từ nhóm quota của họ model,
 //! Codex từ hạn mức `account/rateLimits/read` (cùng tên cửa sổ `five_hour` / `seven_day`).
+//! OpenCode (`opencode:*`) không có quota theo tài khoản nên bỏ qua gọn (`None` / rỗng).
 
 use crate::chat::provider::split_account;
 use crate::chat::retry::agy_family_keywords;
@@ -21,6 +22,9 @@ pub enum QuotaKind {
 /// Hậu tố `@<id>` chọn tài khoản; `@main` hoặc không hậu tố là Main. Model không hỗ trợ → `None`.
 pub fn quota_target(model: &str) -> Option<(QuotaKind, Option<String>)> {
     let (plain, account) = split_account(model);
+    if plain.starts_with(crate::chat::provider::OPENCODE_PREFIX) {
+        return None;
+    }
     let kind = if plain.starts_with("claude-cli:") {
         QuotaKind::Claude
     } else if plain.starts_with("codex:") {
@@ -252,5 +256,13 @@ mod tests {
     fn missing_quota_gives_empty_line() {
         assert!(format_lines(&[], "claude-cli:claude-haiku-5-5", false).is_empty());
         assert!(quota_lines("ollama:llama").is_empty());
+    }
+
+    #[test]
+    fn opencode_has_no_quota_target_or_lines() {
+        let model = "opencode:opencode/deepseek-v4.1-flash-free#low";
+        assert_eq!(quota_target(model), None);
+        assert!(quota_lines(model).is_empty());
+        assert_eq!(quota_target("opencode:muse/muse-glimmer-1.5@rev"), None);
     }
 }

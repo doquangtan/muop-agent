@@ -2,7 +2,7 @@ import 'package:muop_agent/features/chat/domain/model_groups.dart';
 import 'package:muop_agent/features/delegation/domain/account_model.dart';
 
 /// Thông tin model đã tách bạch để hiển thị nhất quán trên mọi giao diện sub-agent:
-/// Provider (Claude / Codex / Antigravity), tên model gọn, và mức độ suy nghĩ (effort).
+/// Provider (Claude / Codex / Antigravity / opencode), tên model gọn, và mức độ suy nghĩ (effort).
 class SubagentModelInfo {
   const SubagentModelInfo({
     required this.rawId,
@@ -68,7 +68,16 @@ SubagentModelInfo parseSubagentModelInfo({
     }
   }
 
-  final parsed = parseModelId(trimmed, levels: _allKnownEfforts);
+  final isOpencode =
+      providerKey == kOpencodeProvider || isOpencodeModelId(trimmed);
+  final effectiveInput = isOpencode
+      ? (isOpencodeModelId(trimmed)
+            ? trimmed
+            : trimmed.isEmpty
+            ? ''
+            : '$kOpencodeModelPrefix$trimmed')
+      : trimmed;
+  final parsed = parseModelId(effectiveInput, levels: _allKnownEfforts);
   final parsedEffort = (parsed.effort ?? '').trim().toLowerCase();
   final resolvedEffort = explicitEffort.trim().isNotEmpty
       ? explicitEffort.trim().toLowerCase()
@@ -83,15 +92,29 @@ SubagentModelInfo parseSubagentModelInfo({
     groupBare = bare;
   }
 
+  final String modelName;
+  if (isOpencode) {
+    modelName = effectiveInput.isEmpty
+        ? ''
+        : formatModelDisplay(
+            effectiveInput,
+            includeEffort: false,
+            provider: kOpencodeProvider,
+          );
+  } else if (groupBare.isNotEmpty &&
+      (providerKey == 'codex' || providerKey == 'codex-cli')) {
+    modelName = formatModelDisplay(parsed.groupId, includeEffort: false);
+  } else {
+    modelName = _formatModelName(groupBare);
+  }
+
   return SubagentModelInfo(
     rawId: trimmed,
-    providerKey: providerKey,
-    providerLabel: _providerDisplayLabel(providerKey),
-    modelName:
-        groupBare.isNotEmpty &&
-            (providerKey == 'codex' || providerKey == 'codex-cli')
-        ? formatModelDisplay(parsed.groupId, includeEffort: false)
-        : _formatModelName(groupBare),
+    providerKey: isOpencode ? kOpencodeProvider : providerKey,
+    providerLabel: _providerDisplayLabel(
+      isOpencode ? kOpencodeProvider : providerKey,
+    ),
+    modelName: modelName,
     effortKey: resolvedEffort,
     effortLabel: _effortDisplayLabel(resolvedEffort),
     accountId: splitSandboxModel(trimmed).account,
@@ -106,6 +129,8 @@ String _providerDisplayLabel(String key) {
     case 'codex':
     case 'codex-cli':
       return 'Codex';
+    case kOpencodeProvider:
+      return 'opencode';
     case 'agy':
     case 'antigravity':
       return 'Antigravity';

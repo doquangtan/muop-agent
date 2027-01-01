@@ -85,6 +85,10 @@ class ModelGroup {
   }
 }
 
+/// Hằng định danh provider và tiền tố id model của `opencode`.
+const String kOpencodeProvider = 'opencode';
+const String kOpencodeModelPrefix = 'opencode:';
+
 /// Mức suy luận riêng của Codex (`codex app-server`: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`).
 const List<String> kCodexEffortLevels = [
   'none',
@@ -106,6 +110,91 @@ bool isCodexModelId(String id) {
   return raw.startsWith('codex:') ||
       raw.startsWith('codex-cli:') ||
       RegExp(r'^(gpt[-_ ]|o[1-9](?:[-_ ]|$))').hasMatch(raw);
+}
+
+bool isOpencodeModelId(String id) =>
+    id.trim().toLowerCase().startsWith(kOpencodeModelPrefix);
+
+/// Kết quả bóc tách id model `opencode:<providerID>/<modelID>[#<variant>]`.
+/// Lưu ý: `<modelID>` có thể chứa `/` (ví dụ `opencode:foo/a/b@rev#low`).
+({String providerId, String modelId, String? variant, String baseId})?
+parseOpencodeModelId(String rawId) {
+  final trimmed = rawId.trim();
+  if (!trimmed.toLowerCase().startsWith(kOpencodeModelPrefix)) return null;
+  final spec = trimmed.substring(kOpencodeModelPrefix.length);
+  if (spec.isEmpty || RegExp(r'\s').hasMatch(spec)) return null;
+  final hash = spec.indexOf('#');
+  final base = hash < 0 ? spec : spec.substring(0, hash);
+  final variant = hash < 0 ? null : spec.substring(hash + 1);
+  if (variant != null && (variant.isEmpty || variant.contains('#'))) {
+    return null;
+  }
+  final slash = base.indexOf('/');
+  if (slash <= 0 || slash >= base.length - 1) return null;
+  final providerId = base.substring(0, slash);
+  final modelId = base.substring(slash + 1);
+  if (providerId.isEmpty || modelId.isEmpty) return null;
+  return (
+    providerId: providerId,
+    modelId: modelId,
+    variant: variant,
+    baseId: '$kOpencodeModelPrefix$base',
+  );
+}
+
+/// Lấy `providerID` bên trong id model `opencode:<providerID>/<modelID>[#<variant>]`, rỗng nếu không hợp lệ.
+String opencodeProviderIdOf(String id) =>
+    parseOpencodeModelId(id)?.providerId ?? '';
+
+/// Nhãn hiển thị gọn cho `providerID` trong bộ chọn model opencode (`opencode`, `muse`, …).
+String opencodeProviderLabel(String providerId) {
+  final raw = providerId.trim();
+  if (raw.isEmpty) return 'opencode';
+  switch (raw.toLowerCase()) {
+    case 'opencode':
+      return 'opencode';
+    case 'openai':
+      return 'OpenAI';
+    case 'anthropic':
+      return 'Anthropic';
+    case 'google':
+      return 'Google';
+    case 'openrouter':
+      return 'OpenRouter';
+    case 'deepseek':
+      return 'DeepSeek';
+    case 'github':
+    case 'github-copilot':
+      return 'GitHub Copilot';
+    case 'xai':
+      return 'xAI';
+    default:
+      final parts = raw
+          .split(RegExp(r'[-_\s]+'))
+          .where((p) => p.isNotEmpty)
+          .map(_modelWord);
+      return parts.isEmpty ? raw : parts.join(' ');
+  }
+}
+
+/// Bỏ hậu tố `#<variant>` ở cuối nhãn model opencode do server gửi (vd. `DeepSeek V4.1#low` → `DeepSeek V4.1`).
+String _stripOpencodeVariantFromLabel(String label) {
+  final trimmed = label.trim();
+  final hash = trimmed.lastIndexOf('#');
+  if (hash <= 0) return trimmed;
+  final suffix = trimmed.substring(hash + 1).trim();
+  if (suffix.isEmpty || suffix.contains(' ')) return trimmed;
+  return trimmed.substring(0, hash).trim();
+}
+
+String _formatOpencodeModelName(String modelId) {
+  final cleaned = modelId.trim();
+  if (cleaned.isEmpty) return '';
+  final words = cleaned
+      .split(RegExp(r'[/\-_\s]+'))
+      .where((w) => w.isNotEmpty)
+      .map(_modelWord);
+  return words.isEmpty ? cleaned : words.join(' ');
 }
 
 List<String> _effectiveLevelsFor(String id, List<String> levels) {
@@ -164,10 +253,19 @@ String qualifyModelAccount(String id, String? accountId) {
 
 /// Tách một id model thành (id nhóm, mức). Mức là null nếu id không có hậu tố mức.
 /// Hậu tố tài khoản sandbox (`@sb-1`) được bỏ trước khi tách mức.
+/// Với `opencode:<providerID>/<modelID>[#<variant>]`, biến thể nằm sau `#` (không tách theo dấu `-`).
 ({String groupId, String? effort}) parseModelId(
   String rawId, {
   List<String> levels = kFallbackEffortLevels,
 }) {
+  if (isOpencodeModelId(rawId)) {
+    final trimmed = rawId.trim();
+    final parsed = parseOpencodeModelId(trimmed);
+    if (parsed != null) {
+      return (groupId: parsed.baseId, effort: parsed.variant);
+    }
+    return (groupId: trimmed, effort: null);
+  }
   final id = splitModelAccount(rawId).base;
   final effectiveLevels = _effectiveLevelsFor(id, levels);
   final colon = id.indexOf(':');
@@ -203,14 +301,23 @@ String _modelWord(String word) => switch (word.toLowerCase()) {
 /// Base model name. The wire id is kept separately for selection and sends.
 String _groupLabel(String groupId, String advertised, List<String> levels) {
   final bare = _bareModelId(groupId);
-  final label = _stripEffortSuffixFromLabel(advertised, levels);
+  final rawLabel = isOpencodeModelId(groupId)
+      ? _stripOpencodeVariantFromLabel(advertised)
+      : advertised;
+  final label = _stripEffortSuffixFromLabel(rawLabel, levels);
   if (bare.isEmpty) {
     return switch (groupId) {
       'codex:' || 'codex-cli:' => 'Codex',
       'claude-cli:' => 'Claude Code',
       'agy:' => 'Antigravity',
+      'opencode:' => 'opencode',
       _ => label,
     };
+  }
+  if (isOpencodeModelId(groupId)) {
+    if (label.isNotEmpty) return label;
+    final parsed = parseOpencodeModelId(groupId);
+    if (parsed != null) return _formatOpencodeModelName(parsed.modelId);
   }
   if (label.isNotEmpty &&
       (!isCodexModelId(groupId) ||
@@ -221,6 +328,7 @@ String _groupLabel(String groupId, String advertised, List<String> levels) {
   if (bare == 'agy') return 'Antigravity';
   if (bare == 'claude-cli') return 'Claude Code';
   if (bare == 'codex' || bare == 'codex-cli') return 'Codex';
+  if (bare == 'opencode') return 'opencode';
 
   final words = bare.split(RegExp(r'[-_\s]+')).where((w) => w.isNotEmpty);
   if (bare.startsWith('claude-')) {
@@ -243,14 +351,45 @@ String _groupLabel(String groupId, String advertised, List<String> levels) {
 }
 
 /// Human-readable model and effort, using the saved effort ahead of any suffix.
+/// Với bước `opencode` (server ghi `model` là `<providerID>/<modelID>` không có tiền tố `opencode:`),
+/// truyền [provider]: `'opencode'` để tra nhãn và định dạng đúng.
 String formatModelDisplay(
   String id, {
   Map<String, String> labels = const {},
   List<String> effortLevels = kFallbackEffortLevels,
   String explicitEffort = '',
   bool includeEffort = true,
+  String provider = '',
 }) {
-  final raw = splitModelAccount(id).base;
+  final cleanedInput = id.trim();
+  if (cleanedInput.isEmpty) return '';
+  final isOpencode =
+      isOpencodeModelId(cleanedInput) ||
+      provider.trim().toLowerCase() == kOpencodeProvider;
+  if (isOpencode) {
+    final normalized = isOpencodeModelId(cleanedInput)
+        ? cleanedInput
+        : '$kOpencodeModelPrefix$cleanedInput';
+    final parsed = parseModelId(normalized, levels: effortLevels);
+    final effort = explicitEffort.trim().isNotEmpty
+        ? explicitEffort.trim().toLowerCase()
+        : parsed.effort;
+    final keys = <String>[
+      normalized,
+      if (effort != null) '${parsed.groupId}#$effort',
+      parsed.groupId,
+      cleanedInput,
+    ];
+    final label = keys
+        .map((key) => labels[key] ?? '')
+        .firstWhere((v) => v.trim().isNotEmpty, orElse: () => '');
+    final name = _groupLabel(parsed.groupId, label, effortLevels);
+    final shownEffort = effort != null && effort.isNotEmpty ? effort : null;
+    return includeEffort && shownEffort != null && name.isNotEmpty
+        ? '$name (${ModelGroup.effortLabel(shownEffort)})'
+        : name;
+  }
+  final raw = splitModelAccount(cleanedInput).base;
   if (raw.isEmpty) return '';
   final baseId = raw;
   final levels = _effectiveLevelsFor(raw, effortLevels);
@@ -313,7 +452,18 @@ List<ModelGroup> groupModels(
   return [
     for (final groupId in order)
       () {
-        final groupLevels = _effectiveLevelsFor(groupId, effortLevels);
+        final isOpencode = isOpencodeModelId(groupId);
+        final groupLevels = isOpencode
+            ? const [
+                'none',
+                'minimal',
+                'low',
+                'medium',
+                'high',
+                'xhigh',
+                'max',
+              ]
+            : _effectiveLevelsFor(groupId, effortLevels);
         final options = byGroup[groupId]!
           ..sort(
             (a, b) => _effortRank(
@@ -333,7 +483,8 @@ List<ModelGroup> groupModels(
 
 int _effortRank(String? effort, List<String> levels) {
   if (effort == null) return -1;
-  return levels.indexOf(effort);
+  final idx = levels.indexOf(effort.toLowerCase());
+  return idx < 0 ? levels.length : idx;
 }
 
 /// Kiểm tra một nhóm model agy có phải họ Gemini (không phải Orchestrator) để xếp ưu tiên lên trên.
@@ -351,16 +502,16 @@ bool isPriorityGeminiGroup(ModelGroup group) {
 
 int _selectionSectionRank(ModelGroup group) {
   final raw = group.id;
-  return raw.startsWith('claude-cli:')
-      ? 0
-      : raw.startsWith('codex:')
-      ? 2
-      : 1;
+  if (raw.startsWith('claude-cli:')) return 0;
+  if (raw.startsWith('codex:')) return 2;
+  if (isOpencodeModelId(raw)) return 3;
+  return 1;
 }
 
 /// Sắp xếp các nhóm model cho menu chọn model:
-/// - Giữ thứ tự 3 khối: Claude → Antigravity → Codex.
-/// - Trong mỗi khối Antigravity (agy), đưa các model Gemini lên trên trước các model khác,
+/// - Giữ thứ tự 4 khối: Claude → Antigravity → Codex → opencode.
+/// - Trong khối Antigravity (agy), đưa các model Gemini lên trên trước các model khác.
+/// - Trong khối opencode, gom theo `providerID` (`opencode` trước, rồi theo bảng chữ cái),
 ///   giữ nguyên thứ tự tương đối trong từng nhóm con.
 List<ModelGroup> sortModelGroupsForSelection(List<ModelGroup> groups) {
   final indexed = <(int idx, ModelGroup group)>[
@@ -375,6 +526,16 @@ List<ModelGroup> sortModelGroupsForSelection(List<ModelGroup> groups) {
       final priA = isPriorityGeminiGroup(a.$2) ? 0 : 1;
       final priB = isPriorityGeminiGroup(b.$2) ? 0 : 1;
       if (priA != priB) return priA.compareTo(priB);
+    }
+    // Trong khối opencode (rank 3): gom theo providerID ('opencode' lên đầu, sau đó theo tên)
+    if (secA == 3) {
+      final pidA = opencodeProviderIdOf(a.$2.id).toLowerCase();
+      final pidB = opencodeProviderIdOf(b.$2.id).toLowerCase();
+      if (pidA != pidB) {
+        if (pidA == kOpencodeProvider) return -1;
+        if (pidB == kOpencodeProvider) return 1;
+        return pidA.compareTo(pidB);
+      }
     }
     return a.$1.compareTo(b.$1);
   });

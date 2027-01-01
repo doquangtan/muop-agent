@@ -333,12 +333,17 @@ extension _CanvasExtTurns on _ChatCanvasViewState {
     return blocks;
   }
 
-  String _formatResponseModel(String raw, String effort) {
+  String _formatResponseModel(
+    String raw,
+    String effort, {
+    String provider = '',
+  }) {
     return formatModelDisplay(
       raw,
       labels: widget.modelLabels,
       effortLevels: resolveEffortLevels(widget.effortLevels),
       explicitEffort: effort,
+      provider: provider,
     );
   }
 

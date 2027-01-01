@@ -1,4 +1,5 @@
 import 'package:muop_agent/features/chat/domain/handoff_model.dart';
+import 'package:muop_agent/features/chat/domain/model_groups.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 
 /// Provider có quota: khớp với `/api/quota/<provider>` của server
@@ -6,10 +7,12 @@ const String kQuotaProviderAgy = 'agy';
 const String kQuotaProviderClaude = 'claude';
 const String kQuotaProviderCodex = 'codex';
 
-/// Quy đổi id model (đang chọn ở chatbox) sang phạm vi quota (`claude`, `codex` hoặc `agy`).
+/// Quy đổi id model (đang chọn ở chatbox) sang phạm vi quota (`claude`, `codex`, `opencode` hoặc `agy`).
+/// `opencode` không có dữ liệu quota ở server, không rơi về `agy`.
 String quotaScopeFromModel(String model) {
   final raw = model.trim();
   if (raw.startsWith('codex:')) return kQuotaProviderCodex;
+  if (isOpencodeModelId(raw)) return kOpencodeProvider;
   return providerOfModel(raw) == 'claude-cli'
       ? kQuotaProviderClaude
       : kQuotaProviderAgy;
@@ -81,6 +84,7 @@ class QuotaReport {
     return switch (provider) {
       kQuotaProviderClaude => 'Claude Code CLI',
       kQuotaProviderCodex => 'OpenAI Codex',
+      kOpencodeProvider => 'opencode',
       _ => 'Antigravity (agy)',
     };
   }

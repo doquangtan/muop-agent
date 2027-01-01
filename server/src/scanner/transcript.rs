@@ -3,7 +3,7 @@ use serde::Deserialize;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 
 /// Đổi phiên bản khi cần dựng lại cả metadata, lịch sử đồng bộ và cache transcript con.
-pub(super) const AGY_INDEX_VERSION: u32 = 4;
+pub(super) const AGY_INDEX_VERSION: u32 = 5;
 
 /// Chuỗi là JSON mảng hoặc đối tượng hợp lệ (tham số có cấu trúc đã được agy mã hóa thành chuỗi)
 fn is_json_container(s: &str) -> bool {
@@ -161,22 +161,25 @@ pub(super) fn parse_single_agent_step(
         describe_step_vietnamese(&step_type, &tool_calls, content, &thinking);
     let step_agent = classify_step_agent(&step_type, &tool_calls, content, &thinking);
     // Agy ghi khối ảnh đính kèm vào prompt: tách ra để hiển thị chữ sạch và đếm số ảnh
-    let (user_content, image_paths, file_names) = if step_type == "USER_INPUT" {
+    let (user_content, image_paths, file_names, hidden_handoff) = if step_type == "USER_INPUT" {
         let (text, paths) = crate::chat::attachments::split_agy_attachments(
             &clean_user_request_envelope(&step_type, content),
         );
         // Khối `[Tệp đính kèm]` nằm trước khối ảnh nên còn lại sau bước tách ảnh
         let (clean, files) = crate::chat::attachments::split_file_block(&text);
+        let (clean, hidden) = crate::chat::attachments::split_handoff_context(&clean);
         (
-            crate::chat::attachments::strip_handoff_context(&clean),
+            clean,
             paths,
             crate::chat::attachments::file_names_of(&files),
+            hidden,
         )
     } else {
         (
             clean_user_request_envelope(&step_type, content),
             Vec::new(),
             Vec::new(),
+            String::new(),
         )
     };
     let image_count = image_paths.len();
@@ -209,7 +212,7 @@ pub(super) fn parse_single_agent_step(
         model_effort: String::new(),
         provider: String::new(),
         pm_mode: false,
-        hidden_pm_context: String::new(),
+        hidden_pm_context: hidden_handoff,
     }
 }
 

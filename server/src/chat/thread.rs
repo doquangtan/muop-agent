@@ -140,6 +140,7 @@ pub fn provider_display_label(source: &str) -> String {
     match source {
         "claude-cli" => "Claude Code".to_string(),
         "codex" => "Codex".to_string(),
+        super::OPENCODE_SOURCE => "OpenCode".to_string(),
         "agy" => "Antigravity".to_string(),
         other => other.to_string(),
     }
@@ -307,6 +308,14 @@ pub fn merge_thread_sessions(
     base
 }
 
+pub(super) fn member_session(
+    id: &str,
+    streams: &HashMap<String, ChatTurnStreamState>,
+) -> Option<ConversationSession> {
+    scanner::get_single_session_with_streams(id, streams)
+        .or_else(|| super::opencode_session::session(id, streams))
+}
+
 /// Chi tiết để hiển thị cho `id`. Nếu `id` thuộc chuỗi có nhiều thành viên thì trả về root với steps,
 /// subagent lanes và danh sách thành viên gộp từ mọi thành viên; còn lại trả chi tiết của chính conversation đó.
 pub fn session_view(
@@ -316,17 +325,16 @@ pub fn session_view(
     let root = root_of(id);
     let members = store::thread_members(&root);
     if members.len() <= 1 {
-        return scanner::get_single_session_with_streams(id, streams);
+        return member_session(id, streams);
     }
     let mapped = root_streams(streams);
     let mapped_stream_running = mapped.get(&root).is_some_and(|s| s.is_running);
     // Đọc từng thành viên bằng `streams` gốc (chưa ánh xạ về root) để mỗi nút trên Agent map
     // phản ánh đúng trạng thái chạy và cây sub-agent của riêng thành viên đó.
-    let base = scanner::get_single_session_with_streams(&root, streams)?;
+    let base = member_session(&root, streams)?;
     let mut loaded = Vec::with_capacity(members.len());
     for m in &members {
-        let Some(sess) = scanner::get_single_session_with_streams(&m.conversation_id, streams)
-        else {
+        let Some(sess) = member_session(&m.conversation_id, streams) else {
             continue;
         };
         loaded.push((sess, m.is_active));
@@ -570,7 +578,7 @@ pub fn backfill() {
     let ids: HashSet<&String> = edges.iter().flat_map(|e| [&e.src, &e.target]).collect();
     let mut info = HashMap::new();
     for id in ids {
-        if let Some(s) = scanner::get_single_session_with_streams(id, &HashMap::new()) {
+        if let Some(s) = member_session(id, &HashMap::new()) {
             info.insert(
                 id.clone(),
                 ConvInfo {

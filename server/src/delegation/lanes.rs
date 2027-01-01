@@ -18,16 +18,25 @@ pub fn short_model_label(model: &str) -> String {
         .trim()
         .trim_start_matches("claude-cli:")
         .trim_start_matches("agy:")
-        .trim_start_matches("codex:");
+        .trim_start_matches("codex:")
+        .trim_start_matches("opencode:");
     if clean.is_empty() {
         return "auto".to_string();
     }
     clean.to_string()
 }
 
-/// Tách mức độ suy nghĩ từ hậu tố model id (vd. `codex:gpt-6.2-sol-high` → `"high"`).
+/// Tách mức độ suy nghĩ từ hậu tố model id (vd. `codex:gpt-6.2-sol-high` → `"high"`,
+/// `opencode:opencode/deepseek-v4.1-flash-free#low` → `"low"`).
 pub fn extract_reasoning_effort(model: &str) -> String {
     let clean = short_model_label(model);
+    if let Some((_, variant)) = clean.rsplit_once('#') {
+        let lower = variant.trim().to_ascii_lowercase();
+        return match lower.as_str() {
+            "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => lower,
+            _ => String::new(),
+        };
+    }
     let Some((_, suffix)) = clean.rsplit_once('-') else {
         return String::new();
     };
@@ -41,6 +50,9 @@ pub fn extract_reasoning_effort(model: &str) -> String {
 /// Mức suy luận của rollout Codex của worker, đọc đúng gốc của tài khoản trong hậu tố model (`@<id>`);
 /// không có hậu tố thì đọc rollout của tài khoản chính.
 fn codex_session_effort(model: &str, conversation_id: &str) -> String {
+    if !model.trim().starts_with("codex:") {
+        return String::new();
+    }
     use crate::scanner::codex_rollout;
     match crate::chat::provider::account_of(model) {
         Some((crate::chat::provider::Provider::Codex, account)) => {
@@ -58,6 +70,9 @@ fn codex_session_effort(model: &str, conversation_id: &str) -> String {
 
 pub fn provider_of_model(model: &str, fallback: &str) -> String {
     let trimmed = crate::chat::provider::split_account(model).0;
+    if trimmed.starts_with("opencode:") {
+        return "opencode".to_string();
+    }
     if trimmed.starts_with("claude-cli:") || trimmed.starts_with("claude-") {
         return "claude-cli".to_string();
     }
@@ -121,7 +136,31 @@ mod short_label_tests {
         assert_eq!(short_model_label("codex:gpt-6-sol-high"), "gpt-6-sol-high");
         assert_eq!(short_model_label("agy:gemini-2.5-pro"), "gemini-2.5-pro");
         assert_eq!(short_model_label("claude-cli:sonnet"), "sonnet");
+        assert_eq!(
+            short_model_label("opencode:opencode/deepseek-v4.1-flash-free#low"),
+            "opencode/deepseek-v4.1-flash-free#low"
+        );
         assert_eq!(short_model_label("  "), "auto");
+    }
+
+    #[test]
+    fn opencode_model_label_effort_and_provider() {
+        assert_eq!(
+            provider_of_model("opencode:opencode/deepseek-v4.1-flash-free#low", ""),
+            "opencode"
+        );
+        assert_eq!(
+            extract_reasoning_effort("opencode:opencode/deepseek-v4.1-flash-free#low"),
+            "low"
+        );
+        assert_eq!(
+            extract_reasoning_effort("opencode:muse/muse-glimmer-1.5#high"),
+            "high"
+        );
+        assert_eq!(
+            extract_reasoning_effort("opencode:muse/muse-glimmer-1.5"),
+            ""
+        );
     }
 
     #[test]

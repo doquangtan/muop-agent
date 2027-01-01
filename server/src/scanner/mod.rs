@@ -51,6 +51,7 @@ mod detail;
 mod git_sync;
 mod list;
 mod meta_db;
+pub mod opencode_history;
 mod plans;
 mod projects;
 pub mod quota_refresh;
@@ -237,6 +238,357 @@ pub(crate) fn resolve_cli_root_in(
         .iter()
         .find(|r| r.root.is_dir() && exists_in_root(r))
         .cloned()
+}
+
+/// Bộ theo dõi thay đổi session tổng hợp (agy + Claude + Codex + OpenCode).
+#[derive(Debug, Clone, Default)]
+pub struct SessionChangeTracker {
+    inner: watch::SessionChangeTracker,
+    opencode: opencode_history::OpencodeTracker,
+}
+
+pub fn init_session_change_tracker() -> SessionChangeTracker {
+    SessionChangeTracker {
+        inner: watch::init_session_change_tracker(),
+        opencode: opencode_history::init_tracker(),
+    }
+}
+
+pub fn detect_changed_sessions(tracker: &mut SessionChangeTracker) -> DetectedChanges {
+    let mut changes = watch::detect_changed_sessions(&mut tracker.inner);
+    let oc = opencode_history::detect_changes(&mut tracker.opencode);
+    if !oc.changed_ids.is_empty() {
+        let mut seen: HashSet<String> = changes.changed_sessions.iter().cloned().collect();
+        for id in oc.changed_ids {
+            if seen.insert(id.clone()) {
+                changes.changed_sessions.push(id);
+            }
+        }
+    }
+    if !oc.removed_ids.is_empty() {
+        changes.removed_ids.extend(oc.removed_ids);
+        changes.projects_changed = true;
+    }
+    if oc.added {
+        changes.projects_changed = true;
+    }
+    changes
+}
+
+/// Mọi conversation trên đĩa (agy + Claude + Codex + OpenCode), kèm mã tài khoản từng gốc.
+pub fn scan_all_sessions_unfiltered_with_accounts(
+    active_streams: &HashMap<String, ChatTurnStreamState>,
+    active_id: Option<&str>,
+    max_sessions: usize,
+) -> Vec<ScannedSessionWithAccount> {
+    let mut sessions =
+        list::scan_all_sessions_unfiltered_with_accounts(active_streams, active_id, max_sessions);
+    let mut oc_sessions = opencode_history::scan_sessions(active_streams);
+    for s in &mut oc_sessions {
+        strip_pm_context_in_steps(&mut s.steps);
+    }
+    sessions.extend(
+        oc_sessions
+            .into_iter()
+            .map(|session| ScannedSessionWithAccount {
+                session,
+                agy_account_id: String::new(),
+                cli_account_id: String::new(),
+            }),
+    );
+    sessions
+}
+
+/// Mọi conversation trên đĩa, kể cả đã ẩn (dùng cho thùng rác và xóa vĩnh viễn).
+pub fn scan_all_sessions_unfiltered(
+    active_streams: &HashMap<String, ChatTurnStreamState>,
+    active_id: Option<&str>,
+    max_sessions: usize,
+) -> Vec<ConversationSession> {
+    scan_all_sessions_unfiltered_with_accounts(active_streams, active_id, max_sessions)
+        .into_iter()
+        .map(|s| s.session)
+        .collect()
+}
+
+/// Conversation hiển thị trong muop kèm mã tài khoản từng gốc (gồm cả OpenCode).
+pub fn scan_all_sessions_with_accounts(
+    active_streams: &HashMap<String, ChatTurnStreamState>,
+    active_id: Option<&str>,
+    max_sessions: usize,
+) -> Vec<ScannedSessionWithAccount> {
+    let mut sessions =
+        scan_all_sessions_unfiltered_with_accounts(active_streams, active_id, max_sessions);
+    let members = crate::infra::store::thread_member_roots();
+    if !members.is_empty() {
+        let mut latest: HashMap<String, String> = HashMap::new();
+        let mut running_roots: HashSet<String> = HashSet::new();
+        for item in &sessions {
+            let s = &item.session;
+            let root = members.get(&s.id).cloned().unwrap_or_else(|| s.id.clone());
+            let entry = latest.entry(root.clone()).or_default();
+            if s.updated_at > *entry {
+                *entry = s.updated_at.clone();
+            }
+            let has_running_subagent = s
+                .subagent_lanes
+                .iter()
+                .any(|l| l.spawned && l.id != "Coordinator" && l.status == "running");
+            if s.status == "running" || has_running_subagent {
+                running_roots.insert(root);
+            }
+        }
+        for item in sessions.iter_mut() {
+            let s = &mut item.session;
+            if let Some(at) = latest.get(&s.id) {
+                if *at > s.updated_at {
+                    s.updated_at = at.clone();
+                }
+            }
+            if running_roots.contains(&s.id) {
+                s.status = "running".to_string();
+                s.is_interrupted = false;
+                s.interrupted_reason = None;
+            }
+        }
+        sessions.retain(|item| !members.contains_key(&item.session.id));
+    }
+    let delegated_roots = crate::infra::store::delegated_child_roots();
+    if !delegated_roots.is_empty() {
+        let mut running_delegated_roots: HashSet<String> = HashSet::new();
+        for item in &sessions {
+            let s = &item.session;
+            if let Some(root) = delegated_roots.get(&s.id) {
+                if s.status == "running" {
+                    running_delegated_roots.insert(root.clone());
+                }
+            }
+        }
+        for item in sessions.iter_mut() {
+            let s = &mut item.session;
+            if !delegated_roots.contains_key(&s.id) {
+                let extra = crate::delegation::build_delegated_lanes(
+                    &s.id,
+                    active_streams,
+                    s.lanes_loaded,
+                    false,
+                );
+                if !extra.is_empty() {
+                    if extra.iter().any(|l| l.status == "running") {
+                        running_delegated_roots.insert(s.id.clone());
+                    }
+                    s.subagent_lanes.extend(extra);
+                    s.has_parallel_flow = true;
+                }
+            }
+        }
+        for item in sessions.iter_mut() {
+            let s = &mut item.session;
+            if running_delegated_roots.contains(&s.id) {
+                s.status = "running".to_string();
+                s.is_interrupted = false;
+                s.interrupted_reason = None;
+            }
+        }
+        sessions.retain(|item| {
+            !delegated_roots.contains_key(&item.session.id)
+                && !crate::delegation::is_delegated_child(&item.session.id)
+        });
+    } else {
+        sessions.retain(|item| !crate::delegation::is_delegated_child(&item.session.id));
+    }
+    let hidden_convs = crate::infra::store::hidden_conversation_ids();
+    let hidden_projects = crate::infra::store::hidden_project_names();
+    if !hidden_convs.is_empty() || !hidden_projects.is_empty() {
+        sessions.retain(|item| {
+            !hidden_convs.contains(&item.session.id)
+                && !hidden_projects.contains(&item.session.project_name)
+        });
+    }
+    sessions
+}
+
+/// Danh sách session kèm tài khoản gốc (bao gồm agy, Claude, Codex và OpenCode).
+pub struct SessionList {
+    sessions: Vec<ConversationSession>,
+    accounts: Vec<(String, String)>,
+}
+
+impl std::ops::Deref for SessionList {
+    type Target = [ConversationSession];
+    fn deref(&self) -> &Self::Target {
+        &self.sessions
+    }
+}
+
+impl IntoIterator for SessionList {
+    type Item = ConversationSession;
+    type IntoIter = std::vec::IntoIter<Self::Item>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.sessions.into_iter()
+    }
+}
+
+impl SummarySource for SessionList {
+    fn entries_with_accounts(
+        &self,
+    ) -> impl Iterator<Item = (&ConversationSession, String, String)> {
+        self.sessions
+            .iter()
+            .zip(self.accounts.iter().cloned())
+            .map(|(s, (agy, cli))| (s, agy, cli))
+    }
+}
+
+/// Conversation hiển thị trong muop (gồm cả OpenCode).
+pub fn scan_all_sessions(
+    active_streams: &HashMap<String, ChatTurnStreamState>,
+    active_id: Option<&str>,
+    max_sessions: usize,
+) -> SessionList {
+    let (sessions, accounts) =
+        scan_all_sessions_with_accounts(active_streams, active_id, max_sessions)
+            .into_iter()
+            .map(|s| (s.session, (s.agy_account_id, s.cli_account_id)))
+            .unzip();
+    SessionList { sessions, accounts }
+}
+
+fn enrich_opencode_session(
+    mut session: ConversationSession,
+    session_id: &str,
+    active_streams: &HashMap<String, ChatTurnStreamState>,
+) -> ConversationSession {
+    session.selected_model =
+        crate::infra::store::conversation_model(session_id).unwrap_or_default();
+    if let Some(title) = crate::infra::store::conversation_title(session_id) {
+        session.title = title;
+    }
+    session.pinned = crate::infra::store::pinned_conversation_ids().contains(session_id);
+    strip_pm_context_in_steps(&mut session.steps);
+    let extra = crate::delegation::build_delegated_lanes(&session.id, active_streams, true, false);
+    if !extra.is_empty() {
+        let any_running = extra.iter().any(|l| l.status == "running");
+        session.subagent_lanes.extend(extra);
+        session.has_parallel_flow = true;
+        session.lanes_loaded = true;
+        if any_running && session.status != "running" {
+            session.status = "running".to_string();
+        }
+    }
+    session
+}
+
+/// Đọc đầy đủ session (agy, Claude, Codex hoặc OpenCode).
+pub fn get_single_session_with_streams(
+    session_id: &str,
+    active_streams: &HashMap<String, ChatTurnStreamState>,
+) -> Option<ConversationSession> {
+    Some(get_single_session_with_account(session_id, active_streams)?.session)
+}
+
+/// Đọc session kèm mã tài khoản gốc (agy, Claude, Codex hoặc OpenCode).
+pub fn get_single_session_with_account(
+    session_id: &str,
+    active_streams: &HashMap<String, ChatTurnStreamState>,
+) -> Option<ScannedSessionWithAccount> {
+    if let Some(found) = detail::get_single_session_with_account(session_id, active_streams) {
+        return Some(found);
+    }
+    let session = opencode_history::get_session(session_id, active_streams)?;
+    Some(ScannedSessionWithAccount {
+        session: enrich_opencode_session(session, session_id, active_streams),
+        agy_account_id: String::new(),
+        cli_account_id: String::new(),
+    })
+}
+
+/// Đọc session thô theo đúng `session_id` (gồm cả OpenCode).
+pub fn get_single_session_raw_no_redirect(
+    session_id: &str,
+    active_streams: &HashMap<String, ChatTurnStreamState>,
+) -> Option<ConversationSession> {
+    if let Some(found) = detail::get_single_session_raw_no_redirect(session_id, active_streams) {
+        return Some(found);
+    }
+    let mut session = opencode_history::get_session(session_id, active_streams)?;
+    strip_pm_context_in_steps(&mut session.steps);
+    Some(session)
+}
+
+/// Lấy trang bước lịch sử theo `before_step` (agy, Claude, Codex hoặc OpenCode).
+pub fn get_session_steps_page(
+    session_id: &str,
+    before_step: Option<usize>,
+    limit: usize,
+) -> Option<SessionStepsPageResponse> {
+    if let Some(page) = detail::get_session_steps_page(session_id, before_step, limit) {
+        return Some(page);
+    }
+    let mut page = opencode_history::get_steps_page(session_id, before_step, limit)?;
+    strip_pm_context_in_steps(&mut page.steps);
+    Some(page)
+}
+
+/// Trang lịch sử chia sẻ (agy, Claude, Codex hoặc OpenCode).
+pub fn get_session_share_page(
+    session_id: &str,
+    from_step: usize,
+    page: usize,
+    limit: usize,
+) -> Option<crate::models::SessionSharePageResponse> {
+    if let Some(found) = detail::get_session_share_page(session_id, from_step, page, limit) {
+        return Some(found);
+    }
+    let last = get_session_steps_page(session_id, None, 1)?;
+    let last_step_index = last
+        .steps
+        .last()
+        .map(|s| s.step_index)
+        .unwrap_or(last.earliest_step_index);
+    let span = (last_step_index + 1).saturating_sub(from_step);
+    let total_pages = span.div_ceil(limit);
+
+    let lower = from_step.saturating_add(page.saturating_mul(limit));
+    let upper = lower.saturating_add(limit);
+    let steps: Vec<AgentStep> = if page >= total_pages {
+        Vec::new()
+    } else {
+        let mut cursor = if upper > last_step_index {
+            None
+        } else {
+            Some(upper)
+        };
+        let mut collected: Vec<AgentStep> = Vec::new();
+        loop {
+            let chunk = get_session_steps_page(session_id, cursor, limit * 2)?;
+            let earliest = chunk.steps.first().map(|s| s.step_index);
+            let mut merged = chunk.steps;
+            merged.append(&mut collected);
+            collected = merged;
+            match earliest {
+                Some(e) if chunk.has_more && e > lower && cursor.map_or(true, |c| e < c) => {
+                    cursor = Some(e);
+                }
+                _ => break,
+            }
+        }
+        collected
+            .into_iter()
+            .filter(|s| s.step_index >= lower && s.step_index < upper)
+            .collect()
+    };
+    Some(crate::models::SessionSharePageResponse {
+        session_id: session_id.to_string(),
+        from_step,
+        page,
+        page_size: limit,
+        total_pages,
+        last_step_index,
+        total_steps: last.total_steps,
+        has_more: page + 1 < total_pages,
+        steps,
+    })
 }
 
 #[cfg(test)]
@@ -521,5 +873,116 @@ mod cli_roots_tests {
             fs::remove_file(main_file).unwrap();
             assert_eq!(detect_changed_sessions(&mut tracker).removed_ids, [id]);
         }
+    }
+
+    #[test]
+    fn opencode_sessions_integrate_with_scanner_projects_and_watcher() {
+        use serde_json::json;
+        const CHILD: &str = "MUOP_SCANNER_OPENCODE_INT_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let home = temp_dir("opencode-int");
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "scanner::cli_roots_tests::opencode_sessions_integrate_with_scanner_projects_and_watcher",
+                ])
+                .env(CHILD, &home)
+                .env("HOME", &home)
+                .env("XDG_DATA_HOME", home.join("xdg-data"))
+                .env("TMPDIR", &home)
+                .env("MUOP_ISOLATED", "1")
+                .env("CODEX_HOME", home.join(".codex"))
+                .status()
+                .unwrap();
+            let _ = fs::remove_dir_all(&home);
+            assert!(status.success());
+            return;
+        }
+
+        let active = HashMap::new();
+        let mut tracker = init_session_change_tracker();
+        assert!(detect_changed_sessions(&mut tracker)
+            .changed_sessions
+            .is_empty());
+
+        let db_file = opencode_history::db_path();
+        fs::create_dir_all(db_file.parent().unwrap()).unwrap();
+        let conn = Connection::open(&db_file).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT NOT NULL, name TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, sandboxes TEXT NOT NULL DEFAULT '[]');
+             CREATE TABLE session_v2 (
+                 id TEXT PRIMARY KEY, project_id TEXT NOT NULL, workspace_id TEXT, parent_id TEXT,
+                 slug TEXT NOT NULL DEFAULT '', directory TEXT NOT NULL, path TEXT, title TEXT,
+                 version TEXT NOT NULL DEFAULT '2.7.0', summary_diffs TEXT, cost REAL DEFAULT 0 NOT NULL,
+                 tokens_input INTEGER DEFAULT 0 NOT NULL, tokens_output INTEGER DEFAULT 0 NOT NULL,
+                 tokens_reasoning INTEGER DEFAULT 0 NOT NULL, tokens_cache_read INTEGER DEFAULT 0 NOT NULL,
+                 tokens_cache_write INTEGER DEFAULT 0 NOT NULL, revert TEXT, agent TEXT, model TEXT,
+                 time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, time_busy INTEGER,
+                 time_idle INTEGER, idle_outcome TEXT, time_archived INTEGER
+             );
+             CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+             CREATE TABLE session_part (message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL, type TEXT NOT NULL, call_id TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (message_id, ordinal));",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project (id, worktree, name, time_created, time_updated) VALUES ('p1', '/tmp/oc-project', 'oc-project', 1798737600000, 1798737600000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_v2 (id, project_id, slug, directory, title, time_created, time_updated, time_busy, time_idle, idle_outcome)
+             VALUES ('ses_oc_1', 'p1', 'oc-slug', '/tmp/oc-project', 'OpenCode API wiring', 1798737650000, 1798737655000, 1798737650000, 1798737655000, 'succeeded')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+             VALUES ('m1', 'ses_oc_1', 'user', 1, 1798737650000, 1798737650000, ?1)",
+            rusqlite::params![json!({"text":"Wire opencode"}).to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+             VALUES ('m2', 'ses_oc_1', 'assistant', 2, 1798737651000, 1798737655000, ?1)",
+            rusqlite::params![json!({"time":{"created":1798737651000i64,"completed":1798737655000i64},"model":{"providerID":"opencode","id":"big-pickle","variant":"low"},"finish":"stop"}).to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data)
+             VALUES ('m2', 'ses_oc_1', 0, 'text', NULL, 1798737652000, 1798737655000, ?1)",
+            rusqlite::params![json!({"type":"text","text":"Wired cleanly."}).to_string()],
+        )
+        .unwrap();
+
+        let watched = detect_changed_sessions(&mut tracker);
+        assert!(watched.projects_changed);
+        assert!(watched.changed_sessions.contains(&"ses_oc_1".to_string()));
+
+        let all = scan_all_sessions(&active, None, 50);
+        let oc = all
+            .iter()
+            .find(|s| s.id == "ses_oc_1")
+            .expect("opencode session");
+        assert_eq!(oc.source, "opencode");
+        assert_eq!(oc.title, "OpenCode API wiring");
+        assert_eq!(oc.project_path, "/tmp/oc-project");
+        assert_eq!(oc.project_name, "oc-project");
+
+        let projects = discover_projects(&all);
+        let proj = projects
+            .iter()
+            .find(|p| p.path == "/tmp/oc-project")
+            .expect("opencode project");
+        assert_eq!(proj.session_count, 1);
+
+        let detail = get_single_session_with_streams("ses_oc_1", &active).unwrap();
+        assert_eq!(detail.steps.len(), 2);
+        assert_eq!(detail.steps[1].provider, "opencode");
+
+        let page = get_session_steps_page("ses_oc_1", Some(1), 5).unwrap();
+        assert_eq!(page.steps.len(), 1);
+        assert_eq!(page.steps[0].content, "Wire opencode");
+        assert!(!page.has_more);
     }
 }

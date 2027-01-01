@@ -10,6 +10,7 @@ import 'package:muop_agent/features/asr/presentation/asr_settings_section.dart';
 import 'package:muop_agent/features/dashboard/presentation/widgets/chat_theme_picker_sheet.dart';
 import 'package:muop_agent/features/delegation/presentation/delegation_settings_section.dart';
 import 'package:muop_agent/features/lsp/presentation/lsp_settings_screen.dart';
+import 'package:muop_agent/features/opencode_config/presentation/opencode_config_section.dart';
 import 'package:muop_agent/features/proxy_auth/presentation/proxy_access_section.dart';
 import 'package:muop_agent/features/screen/domain/remote_host_check.dart';
 import 'package:muop_agent/features/settings/presentation/server_config_section.dart';
@@ -72,6 +73,12 @@ List<SettingsMenuItem> settingsMenuItems({required bool isLocalhost}) => [
     id: 'accounts',
     label: 'Tài khoản',
     icon: Icons.manage_accounts_outlined,
+    group: 'Công cụ',
+  ),
+  const SettingsMenuItem(
+    id: 'opencode',
+    label: 'opencode',
+    icon: Icons.terminal_rounded,
     group: 'Công cụ',
   ),
   const SettingsMenuItem(
@@ -165,6 +172,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       key: ValueKey('accounts-$address'),
       serverAddress: address,
       embedded: true,
+    ),
+    'opencode' => OpencodeConfigSection(
+      key: ValueKey('opencode-$address'),
+      serverAddress: address,
     ),
     'delegation' => DelegationSettingsSection(
       key: ValueKey('delegation-$address'),

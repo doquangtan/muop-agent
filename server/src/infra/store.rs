@@ -176,6 +176,16 @@ fn open() -> Option<Connection> {
              model_effort TEXT NOT NULL DEFAULT '',
              PRIMARY KEY (conversation_id, step_index)
          );
+         CREATE TABLE IF NOT EXISTS opencode_transcript_lines (
+             conversation_id TEXT NOT NULL,
+             step_index INTEGER NOT NULL,
+             message_id TEXT NOT NULL,
+             part_ordinal INTEGER NOT NULL,
+             msg_seq INTEGER NOT NULL,
+             model TEXT NOT NULL DEFAULT '',
+             model_effort TEXT NOT NULL DEFAULT '',
+             PRIMARY KEY (conversation_id, step_index)
+         );
          CREATE TABLE IF NOT EXISTS conversation_context (
              conversation_id TEXT PRIMARY KEY,
              model_id TEXT NOT NULL,
@@ -1220,6 +1230,108 @@ pub fn codex_line_rows(
     .unwrap_or_default()
 }
 
+/// (step_index, message_id, part_ordinal, msg_seq, model, model_effort).
+/// Chỉ lưu con trỏ tới bản ghi gốc trong `opencode.db`, không sao chép nội dung tin nhắn.
+pub type OpencodeLine = (i64, String, i64, i64, String, String);
+
+/// Ghi metadata, trạng thái và chỉ mục OpenCode trong cùng transaction.
+/// Nếu `reset` = true thì xóa toàn bộ dòng cũ của conversation; ngược lại nếu có `truncate_from`
+/// thì chỉ xóa các bước từ `truncate_from` trở đi (dùng khi tin cuối đang stream thêm part).
+pub fn opencode_sync_write(
+    conversation_id: &str,
+    fingerprint: &str,
+    meta_json: &str,
+    state_json: &str,
+    rows: &[OpencodeLine],
+    reset: bool,
+    truncate_from: Option<i64>,
+) -> bool {
+    with_db(|c| {
+        let tx = c.unchecked_transaction().ok()?;
+        let now = chrono::Utc::now().to_rfc3339();
+        if reset {
+            tx.execute(
+                "DELETE FROM opencode_transcript_lines WHERE conversation_id = ?1",
+                params![conversation_id],
+            )
+            .ok()?;
+        } else if let Some(from_step) = truncate_from {
+            tx.execute(
+                "DELETE FROM opencode_transcript_lines WHERE conversation_id = ?1 AND step_index >= ?2",
+                params![conversation_id, from_step],
+            )
+            .ok()?;
+        }
+        for (step_index, message_id, part_ordinal, msg_seq, model, effort) in rows {
+            tx.execute(
+                "INSERT OR REPLACE INTO opencode_transcript_lines
+                     (conversation_id, step_index, message_id, part_ordinal, msg_seq, model, model_effort)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![conversation_id, step_index, message_id, part_ordinal, msg_seq, model, effort],
+            )
+            .ok()?;
+        }
+        tx.execute(
+            "INSERT INTO transcript_meta (kind, conversation_id, fingerprint, meta_json, updated_at)
+             VALUES ('opencode', ?1, ?2, ?3, ?4)
+             ON CONFLICT(kind, conversation_id) DO UPDATE SET
+                 fingerprint = excluded.fingerprint,
+                 meta_json = excluded.meta_json,
+                 updated_at = excluded.updated_at",
+            params![conversation_id, fingerprint, meta_json, now],
+        )
+        .ok()?;
+        tx.execute(
+            "INSERT INTO transcript_state (kind, conversation_id, state_json) VALUES ('opencode', ?1, ?2)
+             ON CONFLICT(kind, conversation_id) DO UPDATE SET state_json = excluded.state_json",
+            params![conversation_id, state_json],
+        )
+        .ok()?;
+        tx.commit().ok()?;
+        Some(())
+    })
+    .is_some()
+}
+
+/// Các dòng chỉ mục OpenCode có step_index < `before` (nếu có), lấy `limit` dòng cuối, theo thứ tự tăng dần
+pub fn opencode_line_rows(
+    conversation_id: &str,
+    before: Option<i64>,
+    limit: usize,
+) -> Vec<OpencodeLine> {
+    with_db(|c| {
+        let mut stmt = c
+            .prepare(
+                "SELECT step_index, message_id, part_ordinal, msg_seq, model, model_effort FROM (
+                     SELECT step_index, message_id, part_ordinal, msg_seq, model, model_effort
+                     FROM opencode_transcript_lines
+                     WHERE conversation_id = ?1 AND step_index < ?2
+                     ORDER BY step_index DESC LIMIT ?3
+                 ) ORDER BY step_index ASC",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map(
+                params![conversation_id, before.unwrap_or(i64::MAX), limit as i64],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                },
+            )
+            .ok()?
+            .filter_map(Result::ok)
+            .collect();
+        Some(rows)
+    })
+    .unwrap_or_default()
+}
+
 /// Xóa metadata, trạng thái và chỉ mục của các conversation không còn trên đĩa. Trả về số conversation đã xóa.
 pub fn transcript_meta_prune(kind: &str, keep: &std::collections::HashSet<String>) -> usize {
     with_db(|c| {
@@ -1257,6 +1369,12 @@ pub fn transcript_meta_prune(kind: &str, keep: &std::collections::HashSet<String
             if kind == "codex" {
                 let _ = c.execute(
                     "DELETE FROM codex_transcript_lines WHERE conversation_id = ?1",
+                    params![id],
+                );
+            }
+            if kind == "opencode" {
+                let _ = c.execute(
+                    "DELETE FROM opencode_transcript_lines WHERE conversation_id = ?1",
                     params![id],
                 );
             }

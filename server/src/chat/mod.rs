@@ -36,10 +36,13 @@ pub(crate) use agy_cascade::cascade_busy as agy_cascade_busy;
 mod args;
 mod claude_channel;
 mod codex_session;
+pub(crate) mod opencode_session;
 
 /// Từ chối câu hỏi đang chờ của Claude hoặc Codex (nếu có) để lượt không treo; `true` nếu có câu hỏi.
 pub(crate) async fn cancel_claude_question(state: &AppState, cid: &str, reason: &str) -> bool {
-    if codex_session::cancel_user_input(state, cid, reason) {
+    if opencode_session::cancel_form(cid).await
+        || codex_session::cancel_user_input(state, cid, reason)
+    {
         return true;
     }
     claude_channel::cancel_pending(state, cid, reason).await

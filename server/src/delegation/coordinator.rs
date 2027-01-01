@@ -477,6 +477,9 @@ pub(super) fn current_model(root: &str) -> String {
 /// Tài khoản sandbox gắn với conversation `cid` cho provider của `model` (agy: `conversation_agy_account`;
 /// Claude/Codex: `conversation_cli_account` đúng provider). `None` = tài khoản chính.
 fn conversation_account(model: &str, cid: &str) -> Option<String> {
+    if model.trim().starts_with(chat::provider::OPENCODE_PREFIX) {
+        return None;
+    }
     use chat::provider::Provider;
     let provider_key = match chat::provider::resolve_model(model).0 {
         Provider::Agy => return store::get_conversation_agy_account(cid),
@@ -1309,5 +1312,13 @@ mod tests {
         assert!(store::pm_events_after(&root, 0, usize::MAX)
             .iter()
             .all(|e| e.kind != EVENT_KIND));
+    }
+
+    #[test]
+    fn opencode_coordinator_model_validates_and_has_no_sandbox_account() {
+        let model = "opencode:opencode/deepseek-v4.1-flash-free#low";
+        let available = vec![model.to_string(), "claude-cli:sonnet".to_string()];
+        assert_eq!(validate_model(model, &available).unwrap(), model);
+        assert!(conversation_account(model, "ses_any").is_none());
     }
 }

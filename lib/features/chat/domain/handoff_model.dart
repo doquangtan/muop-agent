@@ -5,9 +5,10 @@
 
 library;
 
-/// Provider (`claude-cli`, `codex` hoặc `agy`) của một id model
+/// Provider (`claude-cli`, `codex`, `opencode` hoặc `agy`) của một id model
 String providerOfModel(String id) {
   final raw = id.trim();
+  if (raw.startsWith('opencode:')) return 'opencode';
   if (raw.startsWith('codex:')) return 'codex';
   if (raw.startsWith('claude-cli:') ||
       raw == 'sonnet' ||

@@ -13,10 +13,13 @@ enum AiBrand {
   antigravity;
 
   /// Hãng của một id model theo CLI chạy nó: `claude-cli:*` là Claude, `codex:*`/model GPT là Codex,
-  /// còn lại (`agy:*`, kể cả model Claude chạy qua agy) là Antigravity. `null` khi id rỗng.
+  /// `agy:*` (kể cả model Claude chạy qua agy) là Antigravity.
+  /// `opencode:*` không nằm trong [AiBrand] (dùng token `colorScheme.tertiary` qua `ProviderBrandIcon` /
+  /// `OpencodeBrandIcon` ở `ai_brand_icon.dart`) nên trả `null`. `null` khi id rỗng.
   static AiBrand? ofModel(String model) {
     final id = model.trim().toLowerCase();
     if (id.isEmpty) return null;
+    if (id.startsWith('opencode:')) return null;
     if (id.startsWith('claude-cli:')) return claude;
     if (id.startsWith('codex:') || id.startsWith('codex-cli:')) return codex;
     if (id.startsWith('agy:') || id.startsWith('antigravity:')) {
@@ -31,8 +34,11 @@ enum AiBrand {
   }
 
   /// Hãng theo khóa provider (`claude`, `claude-cli`, `codex`, `codex-cli`, `agy`, `antigravity`).
+  /// `opencode` trả `null` để nơi gọi dùng `ProviderBrandIcon` / `ProviderBrandBadge` (token `colorScheme.tertiary`).
   static AiBrand? ofProviderKey(String key) {
     switch (key.trim().toLowerCase()) {
+      case 'opencode':
+        return null;
       case 'claude':
       case 'claude-cli':
         return claude;

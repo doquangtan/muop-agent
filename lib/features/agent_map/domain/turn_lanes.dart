@@ -1,3 +1,4 @@
+import 'package:muop_agent/features/chat/domain/model_groups.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 
 /// Khoảng của một lượt trả lời: các bước của agent trong lượt và khoảng thời gian của chúng.
@@ -17,7 +18,7 @@ class TurnSpan {
   final DateTime? start;
   final DateTime? end;
 
-  /// Provider của lượt trả lời (`claude` | `agy`), lấy từ model của bước agent. `null` = không xác định.
+  /// Provider của lượt trả lời (`claude` | `codex` | `opencode` | `agy`), lấy từ model của bước agent. `null` = không xác định.
   final String? provider;
 
   /// Mốc bắt đầu của lượt kế tiếp (tin người dùng kế tiếp). `null` = đây là lượt cuối.
@@ -48,16 +49,27 @@ TurnSpan turnSpan({
   );
 }
 
-/// Provider từ id model: `claude-*` là Claude, còn lại là agy (model Gemini)
+/// Provider từ id model: `opencode:*` là `opencode`, `codex:*` là `codex`,
+/// `claude-*` là `claude`, còn lại là `agy` (model Gemini).
 String providerOfModel(String model) {
-  final lower = model.toLowerCase();
+  final raw = model.trim();
+  if (isOpencodeModelId(raw)) return kOpencodeProvider;
+  final lower = raw.toLowerCase();
+  if (lower.startsWith('codex:') || lower.startsWith('codex-cli:')) {
+    return 'codex';
+  }
   return lower.contains('claude') ? 'claude' : 'agy';
 }
 
-/// Provider của nguồn thành viên (`claude-cli` → `claude`, `agy` → `agy`)
+/// Provider của nguồn thành viên (`claude-cli` → `claude`, `codex` → `codex`,
+/// `opencode` → `opencode`, `agy` → `agy`).
 String? providerOfSource(String source) {
-  if (source.isEmpty) return null;
-  return source.startsWith('claude') ? 'claude' : 'agy';
+  final lower = source.trim().toLowerCase();
+  if (lower.isEmpty) return null;
+  if (lower.startsWith('claude')) return 'claude';
+  if (lower.startsWith('codex')) return 'codex';
+  if (lower == kOpencodeProvider) return kOpencodeProvider;
+  return 'agy';
 }
 
 /// Các sub-agent được gọi trong một lượt. Lane là lần gọi thật ([SubagentLane.spawned]), không phải

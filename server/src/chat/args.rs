@@ -13,7 +13,12 @@ pub const AGY_SOURCE: &str = "agy";
 /// nếu không bàn giao (`chat::handoff`) coi conversation là provider khác và chuyển sang conversation mới.
 pub const CODEX_SOURCE: &str = crate::scanner::codex_rollout::SOURCE;
 
-pub(super) fn provider_source(provider: Provider) -> &'static str {
+pub const OPENCODE_SOURCE: &str = "opencode";
+
+pub(super) fn provider_source(provider: impl Into<TurnProvider>) -> &'static str {
+    let TurnProvider::Cli(provider) = provider.into() else {
+        return OPENCODE_SOURCE;
+    };
     match provider {
         Provider::ClaudeCli => CLAUDE_SOURCE,
         Provider::Agy => AGY_SOURCE,

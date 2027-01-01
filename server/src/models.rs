@@ -338,7 +338,7 @@ pub struct MergedMemberSummary {
     pub files_touched: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationSession {
     pub id: String,

@@ -11,6 +11,7 @@ import 'package:muop_agent/core/widgets/glass_scaffold.dart';
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/chat/domain/chat_entities.dart';
+import 'package:muop_agent/features/chat/domain/model_groups.dart';
 import 'package:muop_agent/features/delegation/data/delegation_repository.dart';
 import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
 import 'package:muop_agent/features/delegation/presentation/coordinator_switch_sheet.dart';
@@ -1601,34 +1602,42 @@ class _TaskNodeCard extends StatelessWidget {
                 spacing: 6,
                 runSpacing: 4,
                 children: [
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 2,
-                    ),
-                    decoration: BoxDecoration(
-                      color: AiBrand.ofModel(task.assignedModel) == null
-                          ? scheme.secondaryContainer
-                          : AiBrand.ofModel(task.assignedModel)!.color
-                                .withValues(alpha: 0.16),
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: Builder(
-                      builder: (_) {
-                        final info = parseSubagentModelInfo(
-                          rawModel: task.assignedModel,
-                        );
-                        final rank = task.priorityRank != null
-                            ? '#${task.priorityRank} '
-                            : '';
-                        final effort = info.hasEffort
-                            ? ' · ${info.effortKey}'
-                            : '';
-                        final brand = AiBrand.ofModel(task.assignedModel);
-                        return Row(
+                  Builder(
+                    builder: (context) {
+                      final isOpencode = isOpencodeModelId(task.assignedModel);
+                      final brand = isOpencode
+                          ? null
+                          : AiBrand.ofModel(task.assignedModel);
+                      final brandColor = isOpencode
+                          ? opencodeBrandColor(context)
+                          : brand?.color;
+                      final info = parseSubagentModelInfo(
+                        rawModel: task.assignedModel,
+                      );
+                      final rank = task.priorityRank != null
+                          ? '#${task.priorityRank} '
+                          : '';
+                      final effort = info.hasEffort
+                          ? ' · ${info.effortKey}'
+                          : '';
+                      return Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: brandColor == null
+                              ? scheme.secondaryContainer
+                              : brandColor.withValues(alpha: 0.16),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            if (brand != null) ...[
+                            if (isOpencode) ...[
+                              OpencodeBrandIcon(size: 11, color: brandColor),
+                              const SizedBox(width: 4),
+                            ] else if (brand != null) ...[
                               AiBrandIcon(brand: brand, size: 11),
                               const SizedBox(width: 4),
                             ],
@@ -1639,14 +1648,14 @@ class _TaskNodeCard extends StatelessWidget {
                                 overflow: TextOverflow.ellipsis,
                                 style: textTheme.labelSmall?.copyWith(
                                   fontWeight: FontWeight.w600,
-                                  color: brand?.color,
+                                  color: brandColor,
                                 ),
                               ),
                             ),
                           ],
-                        );
-                      },
-                    ),
+                        ),
+                      );
+                    },
                   ),
                   if (task.retriesUsed > 0)
                     Container(

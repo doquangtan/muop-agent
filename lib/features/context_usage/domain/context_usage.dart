@@ -324,7 +324,7 @@ class ContextUsage {
   final String error;
   final String conversationId;
 
-  /// `claude-cli` | `agy` | `codex`
+  /// `claude-cli` | `agy` | `codex` | `opencode`
   final String provider;
   final String model;
 

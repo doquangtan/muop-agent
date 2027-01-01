@@ -49,7 +49,7 @@ List<ModelOption> effortOptionsForModel(
 }
 
 /// Mở sheet chọn model thêm vào bảng ưu tiên theo 3 bước:
-/// **1. Chọn CLI [Agy / Claude / Codex] → 2. Chọn Model → 3. Chọn Mức suy nghĩ**.
+/// **1. Chọn CLI [Agy / Claude / Codex / opencode] → 2. Chọn Model → 3. Chọn Mức suy nghĩ**.
 /// Trả về id model đã chọn (kèm mức), hoặc `null` nếu đóng.
 Future<String?> showDelegationModelPicker(
   BuildContext context, {
@@ -83,17 +83,19 @@ Future<String?> showDelegationModelPicker(
 enum _CliProvider {
   agy('agy:', 'Agy', 'Antigravity (agy)'),
   claude('claude-cli:', 'Claude', 'Claude (CLI)'),
-  codex('codex:', 'Codex', 'OpenAI Codex');
+  codex('codex:', 'Codex', 'OpenAI Codex'),
+  opencode(kOpencodeModelPrefix, 'opencode', 'opencode');
 
   const _CliProvider(this.prefix, this.shortLabel, this.fullLabel);
   final String prefix;
   final String shortLabel;
   final String fullLabel;
 
-  AiBrand get brand => switch (this) {
+  AiBrand? get brand => switch (this) {
     agy => AiBrand.antigravity,
     claude => AiBrand.claude,
     codex => AiBrand.codex,
+    opencode => null,
   };
 }
 
@@ -135,12 +137,21 @@ class _DelegationModelPickerSheetState
     _levels = resolveEffortLevels(widget.effortLevels);
     _groupsByCli = {
       for (final p in _CliProvider.values)
-        p: groupModelsWithAccounts(
-          widget.models.where((m) => m.startsWith(p.prefix)),
-          widget.labels,
-          effortLevels: _levels,
-          accountLabels: widget.accountLabels,
-        ),
+        p: p == _CliProvider.opencode
+            ? sortModelGroupsForSelection(
+                groupModelsWithAccounts(
+                  widget.models.where(isOpencodeModelId),
+                  widget.labels,
+                  effortLevels: _levels,
+                  accountLabels: widget.accountLabels,
+                ),
+              )
+            : groupModelsWithAccounts(
+                widget.models.where((m) => m.startsWith(p.prefix)),
+                widget.labels,
+                effortLevels: _levels,
+                accountLabels: widget.accountLabels,
+              ),
     };
     for (final p in _CliProvider.values) {
       if (_groupsByCli[p]!.isNotEmpty) {
@@ -209,7 +220,7 @@ class _DelegationModelPickerSheetState
       return Padding(
         padding: const EdgeInsets.all(24),
         child: Text(
-          'Chưa có model nào. Kiểm tra Claude CLI, tài khoản agy hoặc Codex đã đăng nhập.',
+          'Chưa có model nào. Kiểm tra Claude CLI, tài khoản agy, Codex hoặc opencode đã sẵn sàng.',
           style: textTheme.bodyMedium,
         ),
       );
@@ -230,6 +241,7 @@ class _DelegationModelPickerSheetState
             accountLabels: widget.accountLabels,
           );
 
+    final cliColor = cli.brand?.color ?? opencodeBrandColor(context);
     return SingleChildScrollView(
       padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
       child: Column(
@@ -242,7 +254,7 @@ class _DelegationModelPickerSheetState
           ),
           const SizedBox(height: 16),
 
-          // Bước 1: Chọn CLI (Agy / Claude / Codex)
+          // Bước 1: Chọn CLI (Agy / Claude / Codex / opencode)
           _StepLabel(step: '1', label: 'Chọn CLI'),
           const SizedBox(height: 8),
           Wrap(
@@ -254,19 +266,24 @@ class _DelegationModelPickerSheetState
                   final count = (_groupsByCli[p] ?? const []).length;
                   final enabled = count > 0;
                   final selected = cli == p;
+                  final color = p.brand?.color ?? opencodeBrandColor(context);
                   return ChoiceChip(
                     key: ValueKey('picker-cli-${p.name}'),
-                    avatar: AiBrandIcon(brand: p.brand, size: 15),
+                    avatar: ProviderBrandIcon(
+                      providerKey: p.name,
+                      size: 15,
+                      color: color,
+                    ),
                     label: Text(
                       '${p.shortLabel} ($count)',
                       style: TextStyle(
-                        color: p.brand.color,
+                        color: color,
                         fontWeight: selected ? FontWeight.w800 : null,
                       ),
                     ),
-                    selectedColor: p.brand.color.withValues(alpha: 0.18),
+                    selectedColor: color.withValues(alpha: 0.18),
                     side: BorderSide(
-                      color: p.brand.color.withValues(alpha: selected ? 0.7 : 0.3),
+                      color: color.withValues(alpha: selected ? 0.7 : 0.3),
                     ),
                     selected: selected,
                     onSelected: enabled ? (_) => _selectCli(p) : null,
@@ -297,7 +314,12 @@ class _DelegationModelPickerSheetState
               for (final g in groups)
                 DropdownMenuItem(
                   value: g.id,
-                  child: Text(g.label, overflow: TextOverflow.ellipsis),
+                  child: Text(
+                    cli == _CliProvider.opencode
+                        ? '${opencodeProviderLabel(opencodeProviderIdOf(g.id))} · ${g.label}'
+                        : g.label,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
             ],
             onChanged: (gid) {
@@ -329,15 +351,15 @@ class _DelegationModelPickerSheetState
                         : ModelGroup.effortLabel(opt.effort!);
                     return ChoiceChip(
                       key: ValueKey('picker-option-${opt.id}'),
-                      selectedColor: cli.brand.color.withValues(alpha: 0.18),
+                      selectedColor: cliColor.withValues(alpha: 0.18),
                       side: BorderSide(
-                        color: cli.brand.color.withValues(
+                        color: cliColor.withValues(
                           alpha: isSelected ? 0.7 : 0.3,
                         ),
                       ),
                       label: Text(
                         added ? '$label · đã thêm' : label,
-                        style: TextStyle(color: cli.brand.color),
+                        style: TextStyle(color: cliColor),
                       ),
                       avatar: added
                           ? const Icon(Icons.check_rounded, size: 15)

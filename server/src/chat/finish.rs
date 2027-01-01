@@ -68,13 +68,18 @@ fn finish_cli_account(
 }
 
 /// Chốt trạng thái cuối của lượt chat, phát session mới và làm mới quota/limit
-pub(super) fn finish_turn(
-    ctx: &TurnCtx,
+pub(super) fn finish_turn<P: Copy + Into<TurnProvider>>(
+    ctx: &TurnCtx<P>,
     st: TurnState,
     is_ok: bool,
     stderr_msg: String,
-    provider: Provider,
+    provider: P,
 ) {
+    let provider = provider.into();
+    let cli = match provider {
+        TurnProvider::Cli(p) => Some(p),
+        TurnProvider::OpenCode => None,
+    };
     if st.tracked_id.is_empty() {
         return;
     }
@@ -89,7 +94,7 @@ pub(super) fn finish_turn(
     // dù lượt sau đó có thể lỗi định dạng function call.
     let compacted = !stopped
         && !is_ok
-        && provider == Provider::Agy
+        && cli == Some(Provider::Agy)
         && ctx.prompt.trim() == "/compact"
         && agy_compact_checkpoint_written(&st.tracked_id);
     // agy: tiến trình thoát mã 0 nhưng lượt không có câu trả lời nào (thường do hết quota, lỗi không
@@ -103,10 +108,10 @@ pub(super) fn finish_turn(
         && !compacted
         && !ctx.autonomous
         && empty_answer
-        && (provider == Provider::Agy || (provider == Provider::ClaudeCli && st.rate_limited));
+        && (cli == Some(Provider::Agy) || (cli == Some(Provider::ClaudeCli) && st.rate_limited));
     // Lỗi giới hạn in như văn bản trả lời (`error: ... RESOURCE_EXHAUSTED ...`, `AGY_ERROR: {...}`,
     // hoặc `You've hit your 5-hour limit...`), không qua result_error hay stderr: coi là lượt thất bại.
-    let text_error = if is_ok && !compacted && !stopped {
+    let text_error = if let Some(provider) = cli.filter(|_| is_ok && !compacted && !stopped) {
         provider_text_error(provider, &st.committed)
             .or_else(|| provider_text_error(provider, &st.live))
     } else {
@@ -121,14 +126,14 @@ pub(super) fn finish_turn(
     // nếu lượt thất bại hoặc không có câu trả lời thì kiểm tra xem có phải `Verification Required` không.
     // Tài khoản agy của lượt: lượt sandbox chỉ đụng trạng thái xác minh/quota của chính tài khoản đó,
     // không bao giờ của Main. Không xác định được tài khoản (id lỗi) thì bỏ qua, không rơi về Main.
-    let agy_account = if provider == Provider::Agy {
+    let agy_account = if cli == Some(Provider::Agy) {
         finish_agy_account(&st.tracked_id, ctx.request.agy_account_id.as_deref())
     } else {
         None
     };
     // Tài khoản Claude/Codex của lượt: gắn lại liên kết nếu conversation mới init chậm/hết hạn,
     // và dùng để gán lỗi quota + làm mới quota đúng tài khoản (không chạm Main khi chạy sandbox).
-    let cli_account = cli_kind_of(provider).and_then(|kind| {
+    let cli_account = cli.and_then(cli_kind_of).and_then(|kind| {
         finish_cli_account(kind, &st.tracked_id, ctx.request.agy_account_id.as_deref())
     });
     let verification = match (&agy_account, stopped) {
@@ -161,10 +166,11 @@ pub(super) fn finish_turn(
     } else {
         let raw = st.result_error.clone().unwrap_or(stderr_msg);
         if no_answer || (raw.trim().is_empty() && st.rate_limited) {
-            match provider {
-                Provider::Agy => agy_no_answer_reason(),
-                Provider::ClaudeCli => claude_no_answer_reason_for(cli_account.as_ref()),
-                Provider::Codex => codex_no_answer_reason_for(cli_account.as_ref()),
+            match cli {
+                None => no_answer_reason_for("OpenCode", &[]),
+                Some(Provider::Agy) => agy_no_answer_reason(),
+                Some(Provider::ClaudeCli) => claude_no_answer_reason_for(cli_account.as_ref()),
+                Some(Provider::Codex) => codex_no_answer_reason_for(cli_account.as_ref()),
             }
         } else {
             friendly_error(&raw)
@@ -262,7 +268,7 @@ pub(super) fn finish_turn(
             waiting,
         );
         // agy hỏi (ASK_QUESTION): lượt đã kết thúc, mở tin câu hỏi thay vì gửi kết quả
-        let asked = (provider == Provider::Agy && st.asked_question)
+        let asked = (cli == Some(Provider::Agy) && st.asked_question)
             .then(|| crate::chat::agy_cascade::pending_question_specs(&st.tracked_id))
             .flatten();
         match asked {
@@ -292,13 +298,13 @@ pub(super) fn finish_turn(
     queue::drain_follow_up(state, &st.tracked_id);
     crate::delegation::wake::kick(&st.tracked_id);
 
-    if provider == Provider::Agy {
+    if cli == Some(Provider::Agy) {
         spawn_agy_sync(st.tracked_id.clone(), 300);
         // Lượt vừa kết thúc (hoàn tất, lỗi hoặc bị dừng): lấy lại quota sau khi agy đã ghi nhận lượt
         if let Some(account) = &agy_account {
             crate::agy_account::request_refresh_for(account);
         }
-    } else if let Some(account) = &cli_account {
+    } else if let (Some(provider), Some(account)) = (cli, &cli_account) {
         // Claude và Codex: chỉ làm mới quota Main khi lượt chạy trên Main; lượt sandbox KHÔNG gọi
         // `quota_refresh::request` của Main (bài học agy).
         request_turn_quota_refresh(state, provider, None, account.as_deref());
@@ -413,6 +419,9 @@ pub fn stop_chat_turn(state: &AppState, conversation_id: &str) -> bool {
 }
 
 fn stop_one_turn(state: &AppState, cid: &str) -> bool {
+    if opencode_session::interrupt(cid) {
+        return true;
+    }
     // Lượt agy qua hub (RPC Cascade) không có tiến trình riêng: dừng bằng CancelCascadeInvocation
     if super::agy_cascade::stop_turn(state, cid) {
         return true;

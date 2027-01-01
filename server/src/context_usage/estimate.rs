@@ -78,12 +78,17 @@ pub(super) fn measure_steps(steps: &[AgentStep]) -> StepTotals {
 /// nếu bảng giới hạn không có id nguyên. 0 nếu không rõ.
 pub(super) fn limit_of_ids(ctx: &str, selected: &str, limits: &HashMap<String, u64>) -> u64 {
     for id in [ctx, selected] {
-        let id = id.split('@').next().unwrap_or(id).trim();
+        let id = crate::chat::provider::split_account(id).0.trim();
         if id.is_empty() {
             continue;
         }
         if let Some(v) = limits.get(id) {
             return *v;
+        }
+        if let Some((base, _)) = id.rsplit_once('#') {
+            if let Some(v) = limits.get(base) {
+                return *v;
+            }
         }
         if let Some((base, _)) = id.rsplit_once('-') {
             if let Some(v) = limits.get(base) {
@@ -106,6 +111,11 @@ fn discover_fallback_instruction_files(project_path: &str, provider: &str) -> Ve
                     paths.push(p);
                     break;
                 }
+            }
+        } else if provider == "opencode" {
+            let agents = proj.join("AGENTS.md");
+            if agents.is_file() {
+                paths.push(agents);
             }
         } else {
             let agents = proj.join("AGENTS.md");
@@ -132,6 +142,11 @@ fn discover_fallback_instruction_files(project_path: &str, provider: &str) -> Ve
                 paths.push(p);
                 break;
             }
+        }
+    } else if provider == "opencode" {
+        let global_agents = crate::infra::paths::home_dir().join(".config/opencode/AGENTS.md");
+        if global_agents.is_file() && !paths.contains(&global_agents) {
+            paths.push(global_agents);
         }
     } else {
         let gemini = crate::infra::paths::home_dir().join(".gemini/GEMINI.md");
@@ -250,10 +265,16 @@ pub(super) fn from_session_with_files(
     let mut bld = SourceBuilder::new(total);
     let mut sections: Vec<ContextSection> = Vec::new();
     let mut instr_items: Vec<ContextItem> = Vec::new();
-    let disk_note = if provider == "codex" {
-        "Ước tính từ kích thước file trên đĩa (không tìm thấy file rollout của phiên Codex)."
-    } else {
-        "Ước tính từ kích thước file trên đĩa (hub agy không khả dụng hoặc chưa có tokenBreakdown)."
+    let disk_note = match provider {
+        "codex" => {
+            "Ước tính từ kích thước file trên đĩa (không tìm thấy file rollout của phiên Codex)."
+        }
+        "opencode" => {
+            "Ước tính từ kích thước file trên đĩa (OpenCode serve chưa phản hồi /context/usage)."
+        }
+        _ => {
+            "Ước tính từ kích thước file trên đĩa (hub agy không khả dụng hoặc chưa có tokenBreakdown)."
+        }
     };
     for ((path, bytes), tokens) in disk_files.iter().zip(instr_tokens.iter().copied()) {
         if tokens == 0 {
@@ -321,7 +342,11 @@ pub(super) fn from_session_with_files(
     let sources = bld.finish();
     let hints = sources::build_file_hints(&sources, total);
     let step_count = session.steps.len();
-    let provider_label = if provider == "codex" { "Codex" } else { "agy" };
+    let provider_label = match provider {
+        "codex" => "Codex",
+        "opencode" => "OpenCode",
+        _ => "agy",
+    };
     ContextBreakdown {
         ok: true,
         error: String::new(),
@@ -363,6 +388,7 @@ pub(super) fn from_session_with_files(
 fn provider_of(source: &str) -> &'static str {
     match source {
         "codex" => "codex",
+        "opencode" => "opencode",
         _ => "agy",
     }
 }

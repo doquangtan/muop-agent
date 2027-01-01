@@ -106,7 +106,9 @@ impl ChatSendHttpRequest {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let model_trimmed = req.model.trim();
-        if !model_trimmed.is_empty() {
+        if model_trimmed.starts_with(crate::chat::OPENCODE_PREFIX) {
+            req.agy_account_id = None;
+        } else if !model_trimmed.is_empty() {
             let (provider, _) = crate::chat::resolve_model(model_trimmed);
             match provider {
                 crate::chat::Provider::Agy => {}
@@ -897,8 +899,18 @@ pub async fn handle_chat_plan_answer(
     };
     let target_cid =
         resolve_permission_target_cid(&state, req.conversation_id.trim(), req.request_id.trim());
-    match crate::chat::answer_claude_plan(&state, &target_cid, req.request_id.trim(), answer).await
-    {
+    let result = if req.request_id.starts_with("oc-plan-") {
+        crate::chat::opencode_session::answer_plan(
+            &state,
+            &target_cid,
+            req.request_id.trim(),
+            answer,
+        )
+        .await
+    } else {
+        crate::chat::answer_claude_plan(&state, &target_cid, req.request_id.trim(), answer).await
+    };
+    match result {
         Ok(()) => Json(json!({"ok": true, "error": ""})),
         Err(error) => Json(json!({"ok": false, "error": error})),
     }
@@ -922,15 +934,25 @@ pub async fn handle_chat_permission(
     };
     let target_cid =
         resolve_permission_target_cid(&state, req.conversation_id.trim(), req.request_id.trim());
-    match crate::chat::answer_claude_permission(
-        &state,
-        &target_cid,
-        req.request_id.trim(),
-        allow,
-        reason,
-    )
-    .await
-    {
+    let result = if crate::chat::opencode_session::active(&target_cid) {
+        crate::chat::opencode_session::answer_permission(
+            &target_cid,
+            req.request_id.trim(),
+            allow,
+            reason,
+        )
+        .await
+    } else {
+        crate::chat::answer_claude_permission(
+            &state,
+            &target_cid,
+            req.request_id.trim(),
+            allow,
+            reason,
+        )
+        .await
+    };
+    match result {
         Ok(()) => Json(json!({"ok": true, "error": ""})),
         Err(error) => Json(json!({"ok": false, "error": error})),
     }
@@ -1173,6 +1195,7 @@ pub async fn handle_permission_mode_get(Query(q): Query<PermissionModeQuery>) ->
             }
         }
         // Quyền Codex đọc từ cấu hình Codex dùng chung (D6, cũng là cấu hình của extension VS Code)
+        "opencode" => Json(crate::chat::opencode_session::permission_mode(None).await),
         "codex" => {
             let conversation_id = q.conversation_id;
             let requested = q.account_id;
@@ -1191,7 +1214,9 @@ pub async fn handle_permission_mode_get(Query(q): Query<PermissionModeQuery>) ->
             let shared_mode = crate::chat::codex_permission_read().await;
             Json(cli_permission_get_value("codex", account, shared_mode))
         }
-        _ => Json(json!({"ok": false, "error": "provider phải là claude, agy hoặc codex"})),
+        _ => {
+            Json(json!({"ok": false, "error": "provider phải là claude, agy, codex hoặc opencode"}))
+        }
     }
 }
 
@@ -1262,6 +1287,7 @@ pub async fn handle_permission_mode_set(
                 Err(e) => Json(json!({"ok": false, "provider": "agy", "error": e.to_string()})),
             }
         }
+        "opencode" => Json(crate::chat::opencode_session::permission_mode(Some(mode)).await),
         "codex" => {
             let conversation_id = req.conversation_id.unwrap_or_default();
             let requested = req.account_id;
@@ -1293,7 +1319,9 @@ pub async fn handle_permission_mode_set(
                 Err(error) => Json(json!({"ok": false, "provider": "codex", "error": error})),
             }
         }
-        _ => Json(json!({"ok": false, "error": "provider phải là claude, agy hoặc codex"})),
+        _ => {
+            Json(json!({"ok": false, "error": "provider phải là claude, agy, codex hoặc opencode"}))
+        }
     }
 }
 

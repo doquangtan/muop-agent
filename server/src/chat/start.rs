@@ -617,8 +617,6 @@ async fn launch_turn(
     // Lệnh `/mcp__<server>__<tool>` từ menu "/" của app: đổi thành yêu cầu rõ ràng để model dùng đúng tool
     let user_text = crate::mcp::expand_mcp_command(&user_text).unwrap_or(user_text);
 
-    let (provider, model) = resolve_model(&req.model);
-
     let effective_cwd = req.project_path.trim().to_string();
     if effective_cwd.is_empty() || !Path::new(&effective_cwd).exists() {
         return ChatSendResponse {
@@ -632,6 +630,23 @@ async fn launch_turn(
     }
 
     let clean_conv_id = req.conversation_id.trim().to_string();
+    if req.model.trim().starts_with(OPENCODE_PREFIX) {
+        let ctx = TurnCtx {
+            state,
+            pid: 0,
+            cwd: effective_cwd,
+            prompt: user_text,
+            started_at: Utc::now().to_rfc3339(),
+            model: req.model.trim().to_string(),
+            request: request_snapshot,
+            attempt,
+            provider: TurnProvider::OpenCode,
+            autonomous: false,
+            delegated_root,
+        };
+        return opencode_session::send(ctx, images, files).await;
+    }
+    let (provider, model) = resolve_model(&req.model);
     // Claude: khi người dùng gửi phản hồi mới kiểm tra luồng stream — nếu luồng còn chạy và đang chờ
     // đáp án (AskUserQuestion) thì ghi đáp án vào luồng đó; nếu luồng đã dừng thì rơi xuống gửi như
     // một lượt user send chat mới (--resume).

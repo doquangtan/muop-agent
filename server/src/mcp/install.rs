@@ -4,6 +4,8 @@
 //! làm gì; chưa có hoặc trỏ tới binary khác (sau khi build/cài lại) thì gỡ rồi thêm lại.
 //! agy: cấu hình MCP người dùng (`agy mcp add/list`, file `mcp_config.json`) được kiểm tra và đăng ký
 //! theo cùng cách. Codex: `codex mcp add/list --json` (cấu hình `config.toml` dùng chung với extension).
+//! OpenCode v2.7.0: kiểm tra và cập nhật đúng mục `mcp.servers.muop-agent` trong `opencode.json`
+//! qua `crate::opencode::config::update` (giữ khóa lạ, giữ secret, tạo bản sao lưu `.bak`).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -136,8 +138,17 @@ pub fn codex_list_matches(text: &str, exe: &str) -> bool {
     })
 }
 
-/// Đảm bảo Codex có `muop-agent` trỏ tới binary đang chạy. Chưa khớp thì gỡ rồi thêm lại (như Claude).
+/// Đảm bảo Codex (và OpenCode khi có) có `muop-agent` trỏ tới binary đang chạy.
+/// Chưa khớp thì gỡ rồi thêm lại (Codex) hoặc cập nhật đúng mục `mcp.servers.muop-agent` (OpenCode).
 pub fn ensure_codex_registration() -> String {
+    format!(
+        "{}; {}",
+        ensure_codex_only(),
+        ensure_opencode_registration()
+    )
+}
+
+fn ensure_codex_only() -> String {
     let Some(bin) = crate::infra::tools::resolve("codex") else {
         return "Bỏ qua đăng ký MCP cho Codex: không tìm thấy codex".to_string();
     };
@@ -166,6 +177,117 @@ pub fn ensure_codex_registration() -> String {
             String::from_utf8_lossy(&out.stderr).trim()
         ),
         Err(e) => format!("Không chạy được codex để đăng ký MCP: {e}"),
+    }
+}
+
+/// Bản ghi `mcp.servers.muop-agent` theo schema `Mcp.LocalConfigEncoded` của OpenCode v2.7.0.
+pub fn opencode_mcp_entry(exe: &str, port: u16) -> serde_json::Value {
+    serde_json::json!({
+        "type": "local",
+        "command": [exe, "mcp"],
+        "environment": {
+            "PORT": port.to_string(),
+        },
+    })
+}
+
+/// Kiểm tra tài liệu cấu hình OpenCode (đã parse) đã có `mcp.servers.muop-agent` khớp `exe` và `port`.
+pub fn opencode_entry_matches(config: &serde_json::Value, exe: &str, port: u16) -> bool {
+    let Some(entry) = config.pointer(&format!("/mcp/servers/{SERVER_NAME}")) else {
+        return false;
+    };
+    entry.get("type").and_then(|v| v.as_str()) == Some("local")
+        && entry
+            .get("command")
+            .and_then(|v| v.as_array())
+            .is_some_and(|cmd| {
+                cmd.len() == 2 && cmd[0].as_str() == Some(exe) && cmd[1].as_str() == Some("mcp")
+            })
+        && entry
+            .pointer("/environment/PORT")
+            .and_then(|v| v.as_str())
+            .is_some_and(|p| p == port.to_string())
+}
+
+/// Đảm bảo tệp cấu hình OpenCode tại `path` có `mcp.servers.muop-agent` trỏ đúng `exe` và `port`.
+/// Dùng `crate::opencode::config::update` để giữ nguyên thứ tự khóa, khóa lạ, secret `apiKey`,
+/// các server MCP khác, và tạo bản sao lưu `.bak` an toàn (mode 0600). Không ghi nếu đã khớp.
+pub fn ensure_opencode_entry(
+    path: &Path,
+    exe: &str,
+    port: u16,
+) -> Result<HomeRegistration, String> {
+    if exe.trim().is_empty() {
+        return Err("Đường dẫn binary rỗng".to_string());
+    }
+    // Kiểm tra trước không ghi đĩa: lỗi cú pháp JSON/JSONC sẽ dừng ngay, không ghi đè file người dùng.
+    let current = crate::opencode::config::update(path, br#"{"config":{}}"#, false)?;
+    let view = serde_json::to_value(&current)
+        .map_err(|_| "Không đọc được cấu hình OpenCode hiện có".to_string())?;
+    let config = &view["config"];
+    if let Some(mcp) = config.get("mcp") {
+        if !mcp.is_object() && !mcp.is_null() {
+            return Err("Trường mcp trong cấu hình OpenCode không phải đối tượng".to_string());
+        }
+        if let Some(servers) = mcp.get("servers") {
+            if !servers.is_object() && !servers.is_null() {
+                return Err(
+                    "Trường mcp.servers trong cấu hình OpenCode không phải đối tượng".to_string(),
+                );
+            }
+        }
+    }
+    if opencode_entry_matches(config, exe, port) {
+        return Ok(HomeRegistration::AlreadyPresent);
+    }
+    let existed = config
+        .pointer(&format!("/mcp/servers/{SERVER_NAME}"))
+        .is_some();
+    let patch = serde_json::json!({
+        "config": {
+            "mcp": {
+                "servers": {
+                    SERVER_NAME: opencode_mcp_entry(exe, port),
+                }
+            }
+        }
+    });
+    let body = serde_json::to_vec(&patch)
+        .map_err(|_| "Không tuần tự hóa được bản vá MCP cho OpenCode".to_string())?;
+    crate::opencode::config::update(path, &body, true)?;
+    Ok(if existed {
+        HomeRegistration::Updated
+    } else {
+        HomeRegistration::Added
+    })
+}
+
+/// Đảm bảo OpenCode v2.7.0 có `mcp.servers.muop-agent` trỏ tới binary và cổng đang chạy.
+/// Chỉ chạy khi tìm thấy binary `opencode`; ghi qua `opencode::config::update` để không mất cấu hình người dùng.
+pub fn ensure_opencode_registration() -> String {
+    if crate::infra::tools::resolve("opencode").is_none() {
+        return "Bỏ qua đăng ký MCP cho OpenCode: không tìm thấy opencode".to_string();
+    }
+    let exe = match std::env::current_exe().and_then(|p| p.canonicalize()) {
+        Ok(p) => p.to_string_lossy().into_owned(),
+        Err(e) => return format!("Không xác định được đường dẫn binary: {e}"),
+    };
+    let path = match crate::opencode::config::path() {
+        Ok(p) => p,
+        Err(e) => return format!("Bỏ qua đăng ký MCP cho OpenCode: {e}"),
+    };
+    let port = crate::scanner::listen_port();
+    match ensure_opencode_entry(&path, &exe, port) {
+        Ok(HomeRegistration::AlreadyPresent) => {
+            "MCP muop-agent đã đăng ký trong OpenCode".to_string()
+        }
+        Ok(HomeRegistration::Added) => {
+            format!("Đã đăng ký MCP muop-agent trong OpenCode ({exe} mcp)")
+        }
+        Ok(HomeRegistration::Updated) => {
+            format!("Đã cập nhật MCP muop-agent trong OpenCode ({exe} mcp)")
+        }
+        Err(e) => format!("Đăng ký MCP muop-agent trong OpenCode thất bại: {e}"),
     }
 }
 
@@ -663,5 +785,116 @@ PORT = "8787"
         let other_args = ok.replace("[\"mcp\"]", "[\"serve\"]");
         assert!(!codex_list_matches(&other_args, "/x/muop"));
         assert!(!codex_list_matches("No MCP servers configured", "/x/muop"));
+    }
+
+    #[test]
+    fn opencode_registration_creates_mcp_servers_entry_and_is_idempotent() {
+        let root = temp_dir("opencode-create");
+        let path = root.join("opencode.json");
+
+        let r1 = ensure_opencode_entry(&path, "/srv/v1/muop-agent-server", 8787).unwrap();
+        assert_eq!(r1, HomeRegistration::Added);
+        assert!(!path.with_extension("json.bak").exists());
+
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(v.get("mcp").and_then(|m| m.get("muop-agent")).is_none());
+        assert_eq!(v["mcp"]["servers"][SERVER_NAME]["type"], "local");
+        assert_eq!(
+            v["mcp"]["servers"][SERVER_NAME]["command"],
+            serde_json::json!(["/srv/v1/muop-agent-server", "mcp"])
+        );
+        assert_eq!(
+            v["mcp"]["servers"][SERVER_NAME]["environment"]["PORT"],
+            "8787"
+        );
+
+        // Gọi lại với cùng binary và cổng: không ghi lại đĩa và không tạo .bak
+        let r2 = ensure_opencode_entry(&path, "/srv/v1/muop-agent-server", 8787).unwrap();
+        assert_eq!(r2, HomeRegistration::AlreadyPresent);
+        assert!(!path.with_extension("json.bak").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opencode_registration_preserves_unknown_keys_other_servers_secrets_and_backs_up() {
+        let root = temp_dir("opencode-preserve");
+        let path = root.join("opencode.json");
+        let original = r#"{"$schema":"https://opencode.ai/config.json","customFlag":true,"provider":{"muse":{"options":{"baseURL":"https://example.test","apiKey":"real-secret-9999"}}},"mcp":{"servers":{"other":{"type":"local","command":["/bin/other"]},"muop-agent":{"type":"local","command":["/old/bin","mcp"],"environment":{"CUSTOM":"keep","PORT":"8787"},"timeout":{"startup":5000}}}}}"#;
+        std::fs::write(&path, original).unwrap();
+
+        let r = ensure_opencode_entry(&path, "/new/bin", 9911).unwrap();
+        assert_eq!(r, HomeRegistration::Updated);
+
+        let backup = path.with_extension("json.bak");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for f in [&path, &backup] {
+                assert_eq!(
+                    std::fs::metadata(f).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+
+        let saved_text = std::fs::read_to_string(&path).unwrap();
+        assert!(saved_text.contains("real-secret-9999"));
+        let v: serde_json::Value = serde_json::from_str(&saved_text).unwrap();
+        assert_eq!(v["customFlag"], true);
+        assert_eq!(
+            v["provider"]["muse"]["options"]["apiKey"],
+            "real-secret-9999"
+        );
+        assert_eq!(
+            v["mcp"]["servers"]["other"]["command"],
+            serde_json::json!(["/bin/other"])
+        );
+        assert_eq!(
+            v["mcp"]["servers"][SERVER_NAME]["command"],
+            serde_json::json!(["/new/bin", "mcp"])
+        );
+        assert_eq!(
+            v["mcp"]["servers"][SERVER_NAME]["environment"]["PORT"],
+            "9911"
+        );
+        assert_eq!(
+            v["mcp"]["servers"][SERVER_NAME]["environment"]["CUSTOM"],
+            "keep"
+        );
+        assert_eq!(v["mcp"]["servers"][SERVER_NAME]["timeout"]["startup"], 5000);
+
+        let r2 = ensure_opencode_entry(&path, "/new/bin", 9911).unwrap();
+        assert_eq!(r2, HomeRegistration::AlreadyPresent);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opencode_registration_refuses_broken_json_or_invalid_mcp_shape() {
+        let root = temp_dir("opencode-broken");
+        let broken = root.join("broken.json");
+        std::fs::write(&broken, "{invalid").unwrap();
+        assert!(ensure_opencode_entry(&broken, "/exe", 8787).is_err());
+        assert_eq!(std::fs::read_to_string(&broken).unwrap(), "{invalid");
+
+        let bad_shape = root.join("bad-shape.json");
+        std::fs::write(&bad_shape, r#"{"mcp":"not-an-object"}"#).unwrap();
+        assert!(ensure_opencode_entry(&bad_shape, "/exe", 8787).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&bad_shape).unwrap(),
+            r#"{"mcp":"not-an-object"}"#
+        );
+
+        let bad_servers = root.join("bad-servers.json");
+        std::fs::write(&bad_servers, r#"{"mcp":{"servers":[]}}"#).unwrap();
+        assert!(ensure_opencode_entry(&bad_servers, "/exe", 8787).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&bad_servers).unwrap(),
+            r#"{"mcp":{"servers":[]}}"#
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

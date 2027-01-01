@@ -465,7 +465,7 @@ class _DelegationSettingsSectionState extends State<DelegationSettingsSection> {
                         ? Padding(
                             padding: const EdgeInsets.symmetric(vertical: 16),
                             child: Text(
-                              'Chưa có model nào trong bảng ưu tiên. Bấm "Thêm model" để thêm Claude, agy hoặc Codex.',
+                              'Chưa có model nào trong bảng ưu tiên. Bấm "Thêm model" để thêm Claude, agy, Codex hoặc opencode.',
                               style: textTheme.bodyMedium?.copyWith(
                                 color: scheme.onSurfaceVariant,
                               ),
@@ -563,19 +563,29 @@ class _ModelRuleCard extends StatelessWidget {
   final ValueChanged<bool> onEnabledChanged;
   final VoidCallback onDelete;
 
-  Widget _buildProviderBadge(BuildContext context) => AiBrandBadge(
-    brand:
-        AiBrand.ofModel(rule.model) ??
-        AiBrand.ofProviderKey(rule.providerLabel),
-    label: rule.providerLabel,
-  );
+  Widget _buildProviderBadge(BuildContext context) {
+    if (isOpencodeModelId(rule.model)) {
+      return ProviderBrandBadge(
+        providerKey: kOpencodeProvider,
+        label: rule.providerLabel,
+      );
+    }
+    return AiBrandBadge(
+      brand:
+          AiBrand.ofModel(rule.model) ??
+          AiBrand.ofProviderKey(rule.providerLabel),
+      label: rule.providerLabel,
+    );
+  }
 
   Widget _buildEffortControl(BuildContext context) {
     final scheme = context.scheme;
-    final brandColor =
-        (AiBrand.ofModel(rule.model) ?? AiBrand.ofProviderKey(rule.providerLabel))
-            ?.color ??
-        scheme.primary;
+    final brandColor = isOpencodeModelId(rule.model)
+        ? opencodeBrandColor(context)
+        : (AiBrand.ofModel(rule.model) ??
+                  AiBrand.ofProviderKey(rule.providerLabel))
+              ?.color ??
+          scheme.primary;
     final textTheme = Theme.of(context).textTheme;
     final effortOpts = effortOptionsForModel(
       rule.model,
@@ -839,10 +849,11 @@ class _ModelRuleCard extends StatelessWidget {
       effortLevels: meta.effortLevels,
       accountLabels: meta.accountLabels,
     );
-    final brandColor =
-        (AiBrand.ofModel(rule.model) ??
-                AiBrand.ofProviderKey(rule.providerLabel))
-            ?.color;
+    final brandColor = isOpencodeModelId(rule.model)
+        ? opencodeBrandColor(context)
+        : (AiBrand.ofModel(rule.model) ??
+                  AiBrand.ofProviderKey(rule.providerLabel))
+              ?.color;
 
     final decoration = BoxDecoration(
       color: highContrast

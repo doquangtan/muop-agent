@@ -145,6 +145,7 @@ Cây thư mục cũ (đã lỗi thời) ở `docs/handoff/3-cau-truc-kho-cu.md`.
   ```
 - Tiến trình con được quản lý qua `tokio::process::Command`, cho phép theo dõi `Child` ID và hủy tiến trình an toàn khi nhận được lệnh `chat:stop`.
 - Provider thứ ba là Codex (`codex:<model>-<mức>`): không dùng `agy`/`claude` CLI theo lượt mà nói chuyện JSON-RPC với `codex app-server` (mục 8.21).
+- Provider thứ tư là opencode (`opencode:<providerID>/<modelID>`): nói chuyện HTTP/SSE với một `opencode serve` dùng chung (mục 8.38).
 - **Cập nhật 2026-12-11** (mục 8.14): lượt agy chủ yếu đi qua hub (RPC Cascade, `chat/agy_cascade.rs`), không còn `agy -p`. Đường `agy acp` theo lượt chỉ còn làm dự phòng (lượt có ảnh, agent riêng, hub không chạy). Lượt Claude dùng một tiến trình sống cho mỗi cuộc hội thoại (`chat/claude_session.rs`).
 
 ### 4.6. Cơ chế Phê duyệt Kế hoạch (Plan Artifact Approval)
@@ -319,6 +320,7 @@ lsof -i :8787
 | 8.24 | Quota: chỉ đọc DB, ghi theo lịch và theo lượt, chu kỳ 30s/60s | đụng quota Claude/agy/Codex | `docs/handoff/8.24-quota-doc-db-ghi-theo-luot.md` |
 | 8.28 | Giao thức room `conversation:*`, `clientMessageId`, test live + Dart, lỗi còn lại | đụng đồng bộ ChatView, gửi tin, cursor | `docs/handoff/8.28-kiem-thu-giao-thuc-chatview.md` |
 | 8.29 | `/api/session/context`: phân rã token, `sources`/`hints`, giao diện | đụng cửa sổ ngữ cảnh | `docs/handoff/8.29-cua-so-ngu-canh.md` |
+| 8.38 | Provider opencode (`opencode serve`): giao thức, chat, lịch sử, MCP, API cấu hình `opencode.json`, trạng thái kiểm chứng | đụng opencode | `docs/handoff/8.38-provider-opencode.md` |
 
 **Tài khoản & CLI**
 

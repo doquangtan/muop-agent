@@ -463,6 +463,18 @@ fn entries_of(reports: &ProviderReports, settings: &DelegationSettings) -> Vec<P
             has_rules("codex:", Provider::Codex, Some(&sb.account_id)),
         );
     }
+    if settings
+        .models
+        .iter()
+        .any(|r| r.model.trim().starts_with("opencode:"))
+    {
+        out.push(ProviderEntry {
+            id: "opencode".to_string(),
+            label: "OpenCode".to_string(),
+            probe: "opencode:probe".to_string(),
+            buckets: Vec::new(),
+        });
+    }
     out
 }
 
@@ -605,11 +617,19 @@ pub fn build_report(
             remaining_pct: rem5,
         };
         let hit = evaluate(coordinator, &state, &e.probe);
-        let running = inputs
-            .running_task_models
-            .iter()
-            .filter(|m| shares_quota_with_coordinator(&e.probe, m))
-            .count();
+        let running = if e.id == "opencode" {
+            inputs
+                .running_task_models
+                .iter()
+                .filter(|m| m.trim().starts_with("opencode:"))
+                .count()
+        } else {
+            inputs
+                .running_task_models
+                .iter()
+                .filter(|m| shares_quota_with_coordinator(&e.probe, m))
+                .count()
+        };
         if shared {
             match (&hit, rem5) {
                 (Some(h), _) => advice.push(format!(
@@ -1426,5 +1446,62 @@ Chọn model của CLI khác."
         assert_eq!(claude["blockedByCeiling"], false);
         assert!(v["models"][0]["quotaPct"].is_null());
         assert!(v["models"][0]["remainingPct"].is_null());
+    }
+
+    #[test]
+    fn opencode_models_never_blocked_by_ceiling_and_appear_in_delegate_quota() {
+        let oc = "opencode:opencode/deepseek-v4.1-flash-free#low";
+        let mut settings = report_settings(20);
+        settings.models.push(crate::models::DelegationModelRule {
+            model: oc.to_string(),
+            enabled: true,
+            role_hint: "backend".to_string(),
+            max_concurrent: 2,
+            skip_when_quota_below_pct: Some(50),
+            complexities: vec!["small".to_string()],
+        });
+        let mut inputs = report_inputs(&[oc, "agy:gemini-4-neon-high"]);
+        inputs.running_task_models.push(oc.to_string());
+        inputs.running_by_model.insert(oc.to_string(), 1);
+
+        // Điều phối viên Claude chạm ngưỡng (còn 15% < 20%): model OpenCode vẫn khả dụng, không bị chặn
+        let v = build_report(&settings, &report_reports(15.0), &inputs, Utc::now());
+        let oc_provider = provider(&v, "opencode");
+        assert_eq!(oc_provider["label"], "OpenCode");
+        assert_eq!(oc_provider["sharedWithCoordinator"], false);
+        assert_eq!(oc_provider["runningTasks"], 1);
+        assert_eq!(oc_provider["blockedByCeiling"], false);
+        assert!(oc_provider["fiveHour"].is_null());
+        assert!(oc_provider["weekly"].is_null());
+
+        let oc_model = v["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["model"] == oc)
+            .unwrap();
+        assert_eq!(oc_model["available"], true);
+        assert!(oc_model["quotaPct"].is_null());
+        assert!(oc_model["remainingPct"].is_null());
+        assert_eq!(oc_model["running"], 1);
+        assert_eq!(oc_model["maxConcurrent"], 2);
+        assert!(evaluate(
+            "claude-cli:claude-opus-5-5-high",
+            &CeilingState {
+                ceiling_pct: 20,
+                remaining_pct: Some(5),
+            },
+            oc,
+        )
+        .is_none());
+        assert!(evaluate(
+            oc,
+            &CeilingState {
+                ceiling_pct: 20,
+                remaining_pct: None,
+            },
+            oc,
+        )
+        .is_none());
     }
 }

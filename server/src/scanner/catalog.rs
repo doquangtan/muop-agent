@@ -12,6 +12,7 @@ pub fn default_models() -> Vec<String> {
     };
     models.extend(agy_model_ids());
     models.extend(codex_model_ids());
+    models.extend(opencode_catalog().into_keys());
     models
 }
 
@@ -475,6 +476,7 @@ pub fn model_labels() -> HashMap<String, String> {
     for m in codex_models() {
         labels.insert(m.id, m.label);
     }
+    labels.extend(opencode_catalog());
     labels
 }
 
@@ -1087,4 +1089,109 @@ mod cli_sandbox_models_tests {
         assert_eq!(cleared, Some(Vec::new()));
         assert!(map["sb-1"].models.is_empty());
     }
+}
+
+// Lưu riêng nhãn và giới hạn, không giữ settings (có thể chứa API key).
+type OpenCodeCatalog = std::collections::BTreeMap<String, String>;
+static OPENCODE_MODELS: Mutex<Option<(Instant, OpenCodeCatalog)>> = Mutex::new(None);
+static OPENCODE_REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn opencode_catalog() -> OpenCodeCatalog {
+    OPENCODE_MODELS
+        .lock()
+        .ok()
+        .and_then(|v| v.as_ref().map(|(_, m)| m.clone()))
+        .unwrap_or_default()
+}
+
+fn parse_opencode_models(rows: &[Value]) -> (OpenCodeCatalog, Vec<(String, u64)>) {
+    let mut names = OpenCodeCatalog::new();
+    let mut limits = Vec::new();
+    for row in rows {
+        let (Some(pid), Some(mid)) = (
+            row["providerID"].as_str(),
+            row["id"].as_str().or_else(|| row["modelID"].as_str()),
+        ) else {
+            continue;
+        };
+        if row["enabled"] == false
+            || row["hidden"] == true
+            || row["type"].as_str().is_some_and(|t| t != "chat")
+        {
+            continue;
+        }
+        let base = format!("opencode:{pid}/{mid}");
+        let name = row["name"].as_str().unwrap_or(mid);
+        let variants = row["variants"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v["id"].as_str().or_else(|| v.as_str()));
+        for suffix in std::iter::once(String::new()).chain(variants.map(|v| format!("#{v}"))) {
+            let id = format!("{base}{suffix}");
+            if crate::chat::opencode_model(&id).is_err() {
+                continue;
+            }
+            names.insert(id.clone(), format!("{name}{suffix}"));
+            if let Some(n) = row["limit"]["context"].as_u64().filter(|n| *n > 0) {
+                limits.push((id, n));
+            }
+        }
+    }
+    (names, limits)
+}
+
+pub async fn refresh_opencode_catalog() {
+    let _guard = OPENCODE_REFRESH.lock().await;
+    if OPENCODE_MODELS.lock().is_ok_and(|c| {
+        c.as_ref().is_some_and(|(at, m)| {
+            at.elapsed()
+                < if m.is_empty() {
+                    CODEX_RETRY
+                } else {
+                    CODEX_MODELS_TTL
+                }
+        })
+    }) {
+        return;
+    }
+    let mut names = OpenCodeCatalog::new();
+    let mut limits = Vec::new();
+    if let Ok(client) = crate::opencode::process::shared().await {
+        for ms in [0, 250, 500, 750, 1000, 1000, 1000, 1000] {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            let Ok(rows) = client.list_models().await else {
+                continue;
+            };
+            let (next, windows) = parse_opencode_models(&rows);
+            limits = windows;
+            if !names.is_empty() && next == names {
+                break;
+            }
+            names = next;
+        }
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        for (id, n) in limits {
+            crate::infra::store::upsert_context_limit(&id, n, "opencode_model_list");
+        }
+    })
+    .await;
+    if let Ok(mut c) = OPENCODE_MODELS.lock() {
+        *c = Some((Instant::now(), names));
+    }
+}
+
+#[test]
+fn opencode_variants_have_limits() {
+    let (names, limits) = parse_opencode_models(&[
+        serde_json::json!({"providerID":"p","id":"alias-id","modelID":"upstream/a/b","name":"Alias","variants":[{"id":"low"}],"limit":{"context":123}}),
+        serde_json::json!({"providerID":"p","id":"disabled","enabled":false,"limit":{"context":99}}),
+        serde_json::json!({"providerID":"p","id":"hidden","hidden":true,"limit":{"context":99}}),
+        serde_json::json!({"providerID":"p","id":"embed","type":"embedding","limit":{"context":99}}),
+    ]);
+    assert_eq!(names.len(), 2);
+    assert!(names.contains_key("opencode:p/alias-id"));
+    assert!(names.contains_key("opencode:p/alias-id#low"));
+    assert_eq!(limits[1], ("opencode:p/alias-id#low".into(), 123));
 }

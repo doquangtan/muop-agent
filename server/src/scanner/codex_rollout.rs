@@ -40,7 +40,7 @@ pub const TAIL_STEPS: usize = 150;
 
 const KIND: &str = "codex";
 /// Phiên bản cách dựng chỉ mục. Khác hằng số này thì chỉ mục cũ được dựng lại từ đầu.
-const INDEX_VERSION: u32 = 6;
+const INDEX_VERSION: u32 = 7;
 /// Số kết quả tool giữ trong trạng thái (đủ cho các lượt gần nhất)
 const MAX_TOOL_RESULTS: usize = 150;
 const TITLE_CHARS: usize = 80;
@@ -756,7 +756,7 @@ fn build_step(v: &Value, idx: usize, model: &str, cwd: &str) -> Option<AgentStep
         }
         ("event_msg", "user_message" | "item_completed") => {
             let (message, images) = user_message_of(p, ptype)?;
-            let text = crate::chat::attachments::strip_handoff_context(&message);
+            let (text, hidden_handoff) = crate::chat::attachments::split_handoff_context(&message);
             if text.trim().is_empty() && images == 0 {
                 return None;
             }
@@ -772,6 +772,7 @@ fn build_step(v: &Value, idx: usize, model: &str, cwd: &str) -> Option<AgentStep
                 "",
             );
             step.image_count = images;
+            step.hidden_pm_context = hidden_handoff;
             step.image_urls = images::user_blocks(p)
                 .filter_map(images::source)
                 .filter_map(|raw| images::local_path(raw, cwd))

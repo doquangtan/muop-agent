@@ -52,10 +52,11 @@ pub fn root_id(id: &str) -> String {
 }
 
 fn source_exists(id: &str) -> bool {
-    // Gồm cả conversation agy, Claude và Codex nằm trong gốc của tài khoản sandbox
+    // Gồm cả conversation agy, Claude, Codex và OpenCode
     scanner::agy_transcript_exists(id)
         || crate::claude::code::find_session_file_any_root(id).is_some()
         || scanner::codex_rollout::path_of(id).is_some()
+        || scanner::opencode_history::session_exists(id)
 }
 
 // Serialize reads from providers through commit and socket emission for a root.
@@ -177,6 +178,7 @@ fn index(member: &str, kind: &str) -> Result<Index> {
             .0
             .index_key(member),
         "codex" => scanner::codex_rollout::index_key(member),
+        "opencode" => member.to_string(),
         _ => member.to_string(),
     };
     let raw = store::transcript_state_get(kind, &key).ok_or(RETRY)?;
@@ -192,6 +194,9 @@ fn range(member: &str, kind: &str, start: usize, end: usize) -> Result<Vec<Agent
         }
         "codex" => scanner::codex_rollout::get_steps_page_any_root(member, Some(end), count)
             .map(|p| p.steps),
+        "opencode" => {
+            scanner::opencode_history::get_steps_page(member, Some(end), count).map(|p| p.steps)
+        }
         _ => None,
     }
     .ok_or(RETRY)?;
@@ -420,6 +425,7 @@ fn stage_session(db: &Connection, session: &ConversationSession) -> Result<Strin
         let kind = match source.as_str() {
             "claude-cli" => "claude",
             "codex" | "codex-cli" => "codex",
+            "opencode" => "opencode",
             "agy" => "agy",
             _ => return Err(RETRY.into()),
         };
@@ -1147,7 +1153,7 @@ mod tests {
 
     #[test]
     fn pm_handoff_echo_links_original_prompt_with_image() {
-        use crate::chat::attachments::{HANDOFF_CONTEXT_END, HANDOFF_CONTEXT_START};
+        use crate::chat::attachments::{HANDOFF_CONTEXT_CLOSE, HANDOFF_CONTEXT_FULL_OPEN};
         let db = init(Connection::open_in_memory().unwrap()).unwrap();
         let prompt = "Xem ảnh\nvà kiểm tra lỗi";
         let pm = r#"<muop-pm-context mode="delta">PM active</muop-pm-context>"#;
@@ -1164,7 +1170,7 @@ mod tests {
                 step_type: "USER_INPUT".into(),
                 provider: provider.into(),
                 content: format!(
-                    "{pm}\n{HANDOFF_CONTEXT_START}\nLịch sử cũ\n{HANDOFF_CONTEXT_END}\n\n{prompt}"
+                    "{pm}\n{HANDOFF_CONTEXT_FULL_OPEN}\nLịch sử cũ\n{HANDOFF_CONTEXT_CLOSE}\n\n{prompt}"
                 ),
                 image_count: 1,
                 created_at: "2026-12-23T11:00:01Z".into(),
@@ -1181,7 +1187,10 @@ mod tests {
             assert_eq!(echo["clientMessageId"], "original");
             assert_eq!(echo["imageCount"], 1);
             assert_eq!(echo["pmMode"], true);
-            assert_eq!(echo["hiddenPmContext"], pm);
+            assert_eq!(
+                echo["hiddenPmContext"],
+                format!("{pm}\n\n{HANDOFF_CONTEXT_FULL_OPEN}\nLịch sử cũ\n{HANDOFF_CONTEXT_CLOSE}")
+            );
             db.execute("DELETE FROM incoming", []).unwrap();
         }
     }
@@ -1549,5 +1558,112 @@ mod tests {
         assert_eq!(full["upserts"].as_array().unwrap().len(), 2);
         assert_eq!(range(claude, "claude", 0, 1).unwrap()[0].content, "Sandbox");
         assert!(store::transcript_state_get("claude", claude).is_some());
+    }
+
+    #[test]
+    fn opencode_conversation_sync_watch_and_history_paging() {
+        const CHILD: &str = "MUOP_SYNC_OPENCODE_FIXTURE";
+        if std::env::var_os(CHILD).is_none() {
+            let home = std::env::temp_dir().join(format!("sync-opencode-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&home).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "conversation_sync::tests::opencode_conversation_sync_watch_and_history_paging",
+                ])
+                .env("HOME", &home)
+                .env("XDG_DATA_HOME", home.join("xdg-data"))
+                .env("CODEX_HOME", home.join(".codex"))
+                .env("MUOP_ISOLATED", "1")
+                .env(CHILD, &home)
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(home);
+            assert!(result.success());
+            return;
+        }
+
+        let db_file = scanner::opencode_history::db_path();
+        std::fs::create_dir_all(db_file.parent().unwrap()).unwrap();
+        let oc = Connection::open(&db_file).unwrap();
+        oc.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT NOT NULL, name TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, sandboxes TEXT NOT NULL DEFAULT '[]');
+             CREATE TABLE session_v2 (
+                 id TEXT PRIMARY KEY, project_id TEXT NOT NULL, workspace_id TEXT, parent_id TEXT,
+                 slug TEXT NOT NULL DEFAULT '', directory TEXT NOT NULL, path TEXT, title TEXT,
+                 version TEXT NOT NULL DEFAULT '2.7.0', summary_diffs TEXT, cost REAL DEFAULT 0 NOT NULL,
+                 tokens_input INTEGER DEFAULT 0 NOT NULL, tokens_output INTEGER DEFAULT 0 NOT NULL,
+                 tokens_reasoning INTEGER DEFAULT 0 NOT NULL, tokens_cache_read INTEGER DEFAULT 0 NOT NULL,
+                 tokens_cache_write INTEGER DEFAULT 0 NOT NULL, revert TEXT, agent TEXT, model TEXT,
+                 time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, time_busy INTEGER,
+                 time_idle INTEGER, idle_outcome TEXT, time_archived INTEGER
+             );
+             CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+             CREATE TABLE session_part (message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL, type TEXT NOT NULL, call_id TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (message_id, ordinal));",
+        )
+        .unwrap();
+        let sid = "ses_sync_oc_1";
+        oc.execute(
+            "INSERT INTO project (id, worktree, name, time_created, time_updated) VALUES ('p1', '/tmp/oc-sync', 'oc-sync', 1798737600000, 1798737600000)",
+            [],
+        )
+        .unwrap();
+        oc.execute(
+            "INSERT INTO session_v2 (id, project_id, slug, directory, title, time_created, time_updated, time_busy, time_idle, idle_outcome)
+             VALUES (?1, 'p1', 'sync-slug', '/tmp/oc-sync', 'Sync OpenCode Title', 1798737650000, 1798737655000, 1798737650000, 1798737655000, 'succeeded')",
+            params![sid],
+        )
+        .unwrap();
+        oc.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+             VALUES ('m1', ?1, 'user', 1, 1798737650000, 1798737650000, ?2)",
+            params![sid, json!({"text":"First prompt"}).to_string()],
+        )
+        .unwrap();
+        oc.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+             VALUES ('m2', ?1, 'assistant', 2, 1798737651000, 1798737655000, ?2)",
+            params![
+                sid,
+                json!({
+                    "time":{"created":1798737651000i64,"completed":1798737655000i64},
+                    "model":{"providerID":"opencode","id":"deepseek-v4.1-flash-free","variant":"low"},
+                    "finish":"stop"
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+        oc.execute(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data)
+             VALUES ('m2', ?1, 0, 'text', NULL, 1798737652000, 1798737655000, ?2)",
+            params![sid, json!({"type":"text","text":"First reply"}).to_string()],
+        )
+        .unwrap();
+        drop(oc);
+
+        assert!(source_exists(sid));
+        let (_layer, io) = socketioxide::SocketIo::new_layer();
+        let state = AppState::new(io);
+        let ack = watch(&state, sid, None, "v1");
+        assert_eq!(ack["ok"], true, "{ack}");
+        let db = open().unwrap();
+        let first_page = get(&db, &ack, 0);
+        assert_eq!(first_page["session"]["source"], "opencode");
+        assert_eq!(first_page["session"]["title"], "Sync OpenCode Title");
+        let upserts = first_page["upserts"].as_array().unwrap();
+        assert_eq!(upserts.len(), 2);
+        assert_eq!(upserts[0]["content"], "First prompt");
+        assert_eq!(upserts[1]["content"], "First reply");
+        assert_eq!(upserts[1]["provider"], "opencode");
+
+        let h = head(&state, sid);
+        assert_eq!(h["ok"], true, "{h}");
+
+        let older = history(sid, None, None, Some(1), 5).unwrap().unwrap();
+        assert_eq!(older["steps"].as_array().unwrap().len(), 1);
+        assert_eq!(older["steps"][0]["content"], "First prompt");
+        assert_eq!(older["hasMore"], false);
     }
 }

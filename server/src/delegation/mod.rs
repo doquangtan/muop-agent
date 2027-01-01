@@ -208,6 +208,13 @@ pub fn current_quota_pct_map() -> HashMap<String, u8> {
     // quota đã lưu): hạn mức độc lập với tài khoản chính nên không dùng lại báo cáo của Main.
     let mut sandbox_reports: HashMap<String, crate::models::QuotaReport> = HashMap::new();
     for rule in get_settings().models {
+        if rule
+            .model
+            .trim()
+            .starts_with(chat::provider::OPENCODE_PREFIX)
+        {
+            continue;
+        }
         let (provider, model) = chat::provider::resolve_model(&rule.model);
         let account = chat::provider::split_account(&rule.model).1;
         let key = account.map(|a| format!("{}@{a}", provider_source_of_model(&rule.model)));
@@ -638,6 +645,9 @@ pub(crate) fn child_stream_payload(
 }
 
 fn provider_source_of_model(model: &str) -> &'static str {
+    if model.trim().starts_with(chat::provider::OPENCODE_PREFIX) {
+        return chat::OPENCODE_SOURCE;
+    }
     let (provider, _) = chat::provider::resolve_model(model);
     match provider {
         chat::provider::Provider::ClaudeCli => "claude-cli",
@@ -964,6 +974,9 @@ async fn start_task_inner(
 /// Tài khoản sandbox của `model` khác tài khoản đang gắn với conversation của worker thì trả lỗi 409 (tiếng
 /// Việt); `None` khi trùng. Thiếu hậu tố hoặc `main` = tài khoản chính. Áp dụng cho agy, Claude và Codex.
 fn reply_account_mismatch(model: &str, child_conversation_id: &str) -> Option<String> {
+    if model.trim().starts_with(chat::provider::OPENCODE_PREFIX) {
+        return None;
+    }
     use chat::provider::Provider;
     let (provider, _) = chat::provider::resolve_model(model);
     let want = chat::provider::split_account(model).1.unwrap_or_default();
@@ -2827,5 +2840,140 @@ mod tests {
         );
         assert_eq!(failed[0].payload["fixHint"], TEST_FAILED_FIX_HINT);
         assert!(f.events("task_blocked").is_empty());
+    }
+
+    #[tokio::test]
+    async fn opencode_worker_runs_reports_completed_failed_and_replies() {
+        let f = LocalPlanFixture::new();
+        let oc_model = "opencode:opencode/deepseek-v4.1-flash-free#low";
+        let oc_model_alt = "opencode:muse/muse-glimmer-1.5";
+        assert_eq!(provider_source_of_model(oc_model), chat::OPENCODE_SOURCE);
+        assert!(reply_account_mismatch(oc_model, "ses_test").is_none());
+
+        // Bổ sung model opencode:* vào bảng ưu tiên với ngưỡng quota tối thiểu để chứng minh quota n/a không chặn.
+        LOCAL_WORKER.with(|slot| {
+            let mut w = slot.borrow_mut();
+            let worker = w.as_mut().unwrap();
+            worker
+                .settings
+                .models
+                .push(crate::models::DelegationModelRule {
+                    model: oc_model.to_string(),
+                    enabled: true,
+                    role_hint: "backend".to_string(),
+                    max_concurrent: 2,
+                    skip_when_quota_below_pct: Some(50),
+                    complexities: vec!["small".to_string(), "medium".to_string()],
+                });
+            worker
+                .settings
+                .models
+                .push(crate::models::DelegationModelRule {
+                    model: oc_model_alt.to_string(),
+                    enabled: true,
+                    role_hint: "general".to_string(),
+                    max_concurrent: 1,
+                    skip_when_quota_below_pct: Some(80),
+                    complexities: vec!["large".to_string()],
+                });
+        });
+
+        let (dto, _) = start_task(
+            f.state.clone(),
+            DelegationStartRequest {
+                parent_conversation_id: f.root.clone(),
+                project_path: "/tmp".to_string(),
+                prompt: "Viết hàm tiện ích".to_string(),
+                model: oc_model.to_string(),
+                title: "Worker OpenCode thành công".to_string(),
+                role: "backend".to_string(),
+                preferred_role_hint: "backend".to_string(),
+                parent_step_index: 1,
+            },
+        )
+        .await
+        .expect("worker opencode phải khởi chạy được");
+        assert_eq!(dto.child_provider, chat::OPENCODE_SOURCE);
+        assert_eq!(dto.assigned_model, oc_model);
+        assert_eq!(dto.status, "running");
+
+        let row = store::delegated_task_by_id(&dto.task_id).unwrap();
+        finish_worker(
+            &f.state,
+            &row,
+            WorkerFinish {
+                is_ok: true,
+                stopped: false,
+                streaming_text: "<muop-report>{\"status\":\"done\",\"summary\":\"Xong\",\"filesChanged\":[\"a.rs\"],\"checks\":[\"cargo check\"],\"issues\":[]}</muop-report>".into(),
+                error: String::new(),
+            },
+        );
+        let done_events = f.events("task_completed");
+        assert_eq!(done_events.len(), 1);
+        assert_eq!(done_events[0].payload["model"], oc_model);
+        assert_eq!(done_events[0].payload["reportParsed"], true);
+        assert_eq!(
+            store::delegated_task_by_id(&dto.task_id).unwrap().status,
+            "completed"
+        );
+
+        // Lượt worker thứ hai báo failed, sau đó reply sang model opencode khác thành công, nhưng reply sang claude bị 409.
+        let (dto2, _) = start_task(
+            f.state.clone(),
+            DelegationStartRequest {
+                parent_conversation_id: f.root.clone(),
+                project_path: "/tmp".to_string(),
+                prompt: "Kiểm tra lỗi".to_string(),
+                model: oc_model.to_string(),
+                title: "Worker OpenCode lỗi".to_string(),
+                role: "backend".to_string(),
+                preferred_role_hint: String::new(),
+                parent_step_index: 2,
+            },
+        )
+        .await
+        .expect("worker opencode 2 phải khởi chạy được");
+        let row2 = store::delegated_task_by_id(&dto2.task_id).unwrap();
+        finish_worker(
+            &f.state,
+            &row2,
+            WorkerFinish {
+                is_ok: false,
+                stopped: false,
+                streaming_text: String::new(),
+                error: "OpenCode trả về lỗi HTTP 500".into(),
+            },
+        );
+        let fail_events = f.events("task_failed");
+        assert_eq!(fail_events.len(), 1);
+        assert_eq!(fail_events[0].payload["model"], oc_model);
+        assert_eq!(
+            store::delegated_task_by_id(&dto2.task_id).unwrap().status,
+            "failed"
+        );
+
+        let cross = reply_task(
+            f.state.clone(),
+            DelegationReplyRequest {
+                task_id: dto2.task_id.clone(),
+                prompt: "Thử lại bằng Claude".to_string(),
+                model: Some("claude-cli:claude-haiku-5-5-low".to_string()),
+            },
+        )
+        .await;
+        assert_eq!(cross.unwrap_err().0, 409);
+
+        let resumed = reply_task(
+            f.state.clone(),
+            DelegationReplyRequest {
+                task_id: dto2.task_id.clone(),
+                prompt: "Thử lại bằng model OpenCode khác".to_string(),
+                model: Some(oc_model_alt.to_string()),
+            },
+        )
+        .await
+        .expect("reply cùng provider opencode phải được phép");
+        assert_eq!(resumed.assigned_model, oc_model_alt);
+        assert_eq!(resumed.child_provider, chat::OPENCODE_SOURCE);
     }
 }

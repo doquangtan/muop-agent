@@ -25,6 +25,7 @@ mod local_auth;
 mod lsp;
 mod mcp;
 mod models;
+mod opencode;
 mod processes;
 mod proxy_tunnel;
 mod scanner;
@@ -445,6 +446,7 @@ async fn serve() {
     if steps.contains(&Step::AgyBackground) {
         let _ = tokio::task::spawn_blocking(agy_account::shutdown_hub).await;
     }
+    opencode::process::shutdown().await;
     // Thoát ngay: không chờ runtime tokio dọn các tác vụ blocking còn treo (long-poll, tiến trình con)
     std::process::exit(0);
 }

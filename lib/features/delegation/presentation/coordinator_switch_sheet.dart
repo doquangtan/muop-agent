@@ -17,11 +17,12 @@ import 'package:muop_agent/features/delegation/presentation/delegation_model_pic
 const String kDefaultCoordinatorSwitchReason =
     'Điều phối viên cũ không tiếp tục được (hết quota)';
 
-/// Thứ tự CLI trong bảng Đổi điều phối viên: Claude → Agy → Codex.
+/// Thứ tự CLI trong bảng Đổi điều phối viên: Claude → Agy → Codex → opencode.
 enum _CoordinatorCli {
   claude('claude-cli:', 'Claude', 'Claude (CLI)'),
   agy('agy:', 'Agy', 'Antigravity (agy)'),
-  codex('codex:', 'Codex', 'OpenAI Codex');
+  codex('codex:', 'Codex', 'OpenAI Codex'),
+  opencode(kOpencodeModelPrefix, 'opencode', 'opencode');
 
   const _CoordinatorCli(this.prefix, this.shortLabel, this.fullLabel);
 
@@ -29,14 +30,16 @@ enum _CoordinatorCli {
   final String shortLabel;
   final String fullLabel;
 
-  AiBrand get brand => switch (this) {
+  AiBrand? get brand => switch (this) {
     claude => AiBrand.claude,
     agy => AiBrand.antigravity,
     codex => AiBrand.codex,
+    opencode => null,
   };
 
   static _CoordinatorCli? fromModelId(String id) {
     final trimmed = id.trim();
+    if (isOpencodeModelId(trimmed)) return _CoordinatorCli.opencode;
     for (final cli in _CoordinatorCli.values) {
       if (trimmed.startsWith(cli.prefix)) return cli;
     }
@@ -181,12 +184,21 @@ class _CoordinatorSwitchSheetState extends State<CoordinatorSwitchSheet> {
         .toList();
     final groupsByCli = {
       for (final cli in _CoordinatorCli.values)
-        cli: groupModelsWithAccounts(
-          usableModels.where((m) => m.startsWith(cli.prefix)),
-          meta.labels,
-          effortLevels: levels,
-          accountLabels: meta.accountLabels,
-        ),
+        cli: cli == _CoordinatorCli.opencode
+            ? sortModelGroupsForSelection(
+                groupModelsWithAccounts(
+                  usableModels.where(isOpencodeModelId),
+                  meta.labels,
+                  effortLevels: levels,
+                  accountLabels: meta.accountLabels,
+                ),
+              )
+            : groupModelsWithAccounts(
+                usableModels.where((m) => m.startsWith(cli.prefix)),
+                meta.labels,
+                effortLevels: levels,
+                accountLabels: meta.accountLabels,
+              ),
     };
     final currentParsed = widget.currentModel.trim().isEmpty
         ? null
@@ -235,7 +247,9 @@ class _CoordinatorSwitchSheetState extends State<CoordinatorSwitchSheet> {
     final hasAny = groupsByCli.values.any((list) => list.isNotEmpty);
     void apply() {
       _loadingMeta = false;
-      _metaError = hasAny ? '' : 'Chưa có model điều phối khả dụng. Hãy đăng nhập Claude, Agy hoặc Codex rồi thử lại.';
+      _metaError = hasAny
+          ? ''
+          : 'Chưa có model điều phối khả dụng. Hãy đăng nhập Claude, Agy, Codex hoặc opencode rồi thử lại.';
       _levels = levels;
       _labels = meta.labels;
       _accountLabels = meta.accountLabels;
@@ -556,7 +570,7 @@ class _CoordinatorSwitchSheetState extends State<CoordinatorSwitchSheet> {
           );
 
     return [
-      // Bước 1: Chọn CLI [Claude, Agy, Codex]
+      // Bước 1: Chọn CLI [Claude, Agy, Codex, opencode]
       const _StepHeader(step: '1', label: 'Chọn CLI'),
       const SizedBox(height: 8),
       Wrap(
@@ -568,6 +582,7 @@ class _CoordinatorSwitchSheetState extends State<CoordinatorSwitchSheet> {
               final count = (_groupsByCli[p] ?? const []).length;
               final available = count > 0;
               final isSelected = cli == p;
+              final color = p.brand?.color ?? opencodeBrandColor(context);
               final chipLabel = available
                   ? '${p.shortLabel} ($count)'
                   : '${p.shortLabel} · chưa đăng nhập';
@@ -575,20 +590,22 @@ class _CoordinatorSwitchSheetState extends State<CoordinatorSwitchSheet> {
                 opacity: available ? 1.0 : 0.65,
                 child: ChoiceChip(
                   key: ValueKey('coordinator-cli-${p.name}'),
-                  avatar: AiBrandIcon(brand: p.brand, size: 15),
+                  avatar: ProviderBrandIcon(
+                    providerKey: p.name,
+                    size: 15,
+                    color: color,
+                  ),
                   label: Text(
                     chipLabel,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      color: p.brand.color,
+                      color: color,
                       fontWeight: isSelected ? FontWeight.w800 : null,
                     ),
                   ),
-                  selectedColor: p.brand.color.withValues(alpha: 0.18),
+                  selectedColor: color.withValues(alpha: 0.18),
                   side: BorderSide(
-                    color: p.brand.color.withValues(
-                      alpha: isSelected ? 0.7 : 0.3,
-                    ),
+                    color: color.withValues(alpha: isSelected ? 0.7 : 0.3),
                   ),
                   selected: isSelected && available,
                   onSelected: (available && !_submitting)
@@ -623,7 +640,12 @@ class _CoordinatorSwitchSheetState extends State<CoordinatorSwitchSheet> {
           for (final g in groups)
             DropdownMenuItem(
               value: g.id,
-              child: Text(g.label, overflow: TextOverflow.ellipsis),
+              child: Text(
+                cli == _CoordinatorCli.opencode
+                    ? '${opencodeProviderLabel(opencodeProviderIdOf(g.id))} · ${g.label}'
+                    : g.label,
+                overflow: TextOverflow.ellipsis,
+              ),
             ),
         ],
         onChanged: _submitting

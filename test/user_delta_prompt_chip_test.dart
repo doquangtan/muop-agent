@@ -18,6 +18,11 @@ const _fullContext =
     '[Toàn bộ ngữ cảnh PM]\n'
     '</muop-pm-context>';
 
+const _handoffContext =
+    '<muop-handoff-context version="1" mode="delta">\n'
+    'Các lượt trao đổi mới vừa diễn ra ở conversation gốc\n'
+    '</muop-handoff-context>';
+
 AgentStep _userStep({String hiddenPmContext = ''}) {
   return AgentStep(
     stepIndex: 0,
@@ -149,6 +154,29 @@ void main() {
   });
 
   group('Chip Delta prompt trên bong bóng người dùng', () {
+    testWidgets(
+      'khối ngữ cảnh chuyển tiếp (không có thẻ PM) vẫn hiện chip và xem được',
+      (tester) async {
+        await _pump(
+          tester,
+          _session([_userStep(hiddenPmContext: _handoffContext)]),
+        );
+
+        final chip = find.byKey(const ValueKey('user-delta-prompt-chip-0'));
+        expect(chip, findsOneWidget);
+        expect(find.text(_userText), findsOneWidget);
+        expect(find.textContaining('Ngữ cảnh tiếp tục'), findsNothing);
+
+        await tester.tap(chip);
+        await tester.pumpAndSettle();
+
+        final content = tester.widget<SelectableText>(
+          find.byKey(const Key('delta-prompt-content')),
+        );
+        expect(content.data, _handoffContext);
+      },
+    );
+
     testWidgets('bong bóng không có hiddenPmContext thì không hiện chip', (
       tester,
     ) async {

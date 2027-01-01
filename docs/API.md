@@ -1948,3 +1948,23 @@ Mô hình TinyASR (`dkaraush/tinyasr`, gói INT4 từ `TelegramMessenger/TinyASR
 ### Nhịp kiểm tra sức khỏe task PM (`health_check`)
 
 Mỗi 10 phút (`MUOP_PM_HEALTH_INTERVAL_SECS`, chỉ đổi được khi `MUOP_ISOLATED=1`), với mỗi kế hoạch `executing`/`needs_fix` còn worker `running`, server ghi sự kiện `health_check` vào nhật ký PM và đánh thức điều phối viên như mọi sự kiện cần xử lý (phong bì `<muop-pm-event>`, ack bằng `pm_next_event`). Không ghi khi kế hoạch chờ duyệt, không còn worker chạy, hoặc còn `health_check` chưa ack của cùng parent (không chồng sự kiện). Payload: `planId`, `planStatus`, `checkedAt`, `intervalSecs`, `stallAfterSecs` (mặc định 600, `MUOP_PM_STALL_SECS`), `runningCount`, `stalledTasks` (id task), `hint`, và `tasks[]` mỗi worker gồm `planTaskId`, `taskId`, `title`, `model`, `runningSecs`, `idleSecs` (giây từ bước transcript mới nhất, hoặc từ lúc khởi chạy nếu chưa có bước), `lastActivityAt`, `stepCount`, `lastStep`, `streamRunning`, `activeStepType`, `backgroundTasks`, `stalled` (`idleSecs >= stallAfterSecs`). Server KHÔNG tự hủy hay dừng task: điều phối viên tự quyết định (chờ thêm khi đang chạy lệnh dài, hoặc `delegate_cancel` + `pm_add_task replaces`, hoặc `pm_skip_task`).
+
+## API OpenCode v2.7.0
+
+Các route bên dưới dùng cùng địa chỉ máy chủ Mướp, mặc định là `http://<host>:8787`. Lỗi HTTP trả JSON `{"error":"<mô tả tiếng Việt>"}`.
+
+| Phương thức và đường dẫn | Kết quả |
+| --- | --- |
+| `GET /api/opencode/status` | `{installed, binaryPath, version, serverRunning, configPath, configExists}`. Chỉ kiểm tra tiến trình do Mướp tạo. |
+| `GET /api/opencode/config` | `{path, exists, raw, config, providers, model, smallModel, warnings}`. Khi chưa có tệp, `exists=false`, `raw=""`, `config={}`. |
+| `POST /api/opencode/config/validate` | Nhận cùng nội dung với PUT. Trả `{ok:true, valid:true, errors:[], warnings}` nếu hợp lệ. Không ghi tệp hay khởi động OpenCode. |
+| `PUT /api/opencode/config` | Lưu và trả cùng cấu trúc với GET config. Nếu tiến trình đang chạy, Mướp gọi `POST /api/location/reload` rồi phát Socket.IO `opencode:config:update` với `{}` để client đọc lại. Nếu tải lại thất bại, kết quả vẫn báo đã lưu kèm `warnings`. Sự kiện cũng được phát khi chưa chạy OpenCode. |
+| `GET /api/opencode/models` | Mảng `[{id, providerId, modelId, name, provider}]` với `id = opencode:<providerId>/<modelId>`. Khởi động một tiến trình `opencode serve` dùng chung khi cần. Dữ liệu từ `GET /api/model` và `GET /api/provider`, cache tối đa 30 giây, xóa khi lưu. |
+
+Mướp ưu tiên `OPENCODE_CONFIG`, kế đến `$XDG_CONFIG_HOME/opencode/opencode.json`, mặc định `~/.config/opencode/opencode.json`. Dùng `opencode.jsonc` nếu chỉ có tệp này. Bản sao lưu thêm hậu tố `.bak` vào tên tệp cũ. Cả hai tệp được ghi qua tệp tạm cùng thư mục, quyền `0600`, rồi đổi tên nguyên tử.
+
+- Gửi `{"config":{...}}` để cập nhật theo trường, giữ thứ tự và các khóa không gửi lên. Gửi `{"raw":"..."}` để thay toàn bộ tài liệu, kể cả khi cần xóa khóa. Tệp JSONC chấp nhận chú thích và dấu phẩy cuối.
+- `provider.*.models` phải là đối tượng. Nếu `model` sai dạng `provider/model` hoặc provider chưa được khai báo, máy chủ trả cảnh báo và vẫn cho lưu.
+- Mỗi phần tử `providers` có `{id, name, npm, baseUrl, hasApiKey, apiKeyMasked, models:[{id, name, contextLimit, outputLimit}]}`. Đọc được cả `provider/options/npm` và `providers/settings/package`.
+- Các trường `apiKey` trong `raw` và `config` đã được che giống `apiKeyMasked` bằng `••••` và bốn ký tự cuối. Khóa dài tối đa bốn ký tự chỉ hiện `••••`. Gửi chuỗi bắt đầu bằng `••••` để giữ khóa cũ tại cùng vị trí. Nếu chưa có khóa cũ, yêu cầu bị từ chối.
+- Kênh SSE nội bộ dùng `GET /api/event` trên cổng loopback riêng của tiến trình do Mướp tạo. UI không cần mật khẩu OpenCode.

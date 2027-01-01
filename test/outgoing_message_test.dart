@@ -116,9 +116,9 @@ void main() {
   test('Echo bàn giao PM cũ chỉ gỡ tin khớp cả nội dung và ảnh', () {
     const text = 'Xem ảnh\nvà kiểm tra lỗi';
     const prefix =
-        '[Ngữ cảnh tiếp tục từ máy khác]\r\n'
+        '<muop-handoff-context version="1" mode="full">\r\n'
         'Cuộc hội thoại "Test" được bàn giao từ một model khác sang bạn để tiếp tục thực thi.\r\n'
-        'Tin cũ\r\n[/Ngữ cảnh tiếp tục từ máy khác]\r\n\r\n';
+        'Tin cũ\r\n</muop-handoff-context>\r\n\r\n';
     final old = _userStep(0, text);
     final message = _msg(
       text,
@@ -143,7 +143,7 @@ void main() {
       echo('${prefix}Khác $text'),
       echo('$prefix$text', pm: false),
       echo('Trích dẫn $prefix$text'),
-      echo('[Ngữ cảnh tiếp tục từ máy khác]\nCuộc hội thoại "Test"\n$text'),
+      echo('<muop-handoff-context version="1" mode="full">\nCuộc hội thoại "Test"\n$text'),
     ]) {
       final kept = reconcileUnlinkedOutgoing(state, 'room-1', [old, other]);
       expect(kept.visibleFor('room-1'), hasLength(1));

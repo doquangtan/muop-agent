@@ -59,6 +59,7 @@ pub fn search_path() -> std::ffi::OsString {
     dirs.push(home.join(".cargo/bin"));
     dirs.push(home.join("go/bin"));
     dirs.push(home.join(".gemini/bin"));
+    dirs.push(home.join(".opencode/bin"));
     dirs.push(home.join("flutter/bin"));
     if let Some(gopath) = std::env::var_os("GOPATH") {
         dirs.push(PathBuf::from(gopath).join("bin"));

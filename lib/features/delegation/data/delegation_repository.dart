@@ -10,7 +10,7 @@ import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
 
 /// Model khả dụng của máy chủ: id (`claude-cli:…`, `agy:…`), nhãn hiển thị theo id và mức suy nghĩ.
 /// Model dùng được cho điều phối (PM mode), lấy từ `availableModels` của `/api/meta`.
-/// Giữ đủ ba provider: Claude (`claude-cli:`), agy (`agy:`) và Codex (`codex:`).
+/// Giữ đủ bốn provider: Claude (`claude-cli:`), agy (`agy:`), Codex (`codex:`) và opencode (`opencode:`).
 List<String> delegationModelsFromMeta(Object? raw) {
   if (raw is! List) return const <String>[];
   return raw
@@ -19,7 +19,8 @@ List<String> delegationModelsFromMeta(Object? raw) {
         (m) =>
             m.startsWith('claude-cli:') ||
             m.startsWith('agy:') ||
-            m.startsWith('codex:'),
+            m.startsWith('codex:') ||
+            isOpencodeModelId(m),
       )
       .toList();
 }

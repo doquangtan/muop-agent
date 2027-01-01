@@ -1,14 +1,14 @@
 //! Dựng prompt bàn giao ngữ cảnh khi đổi provider giữa hai conversation trên cùng máy (`chat/handoff.rs`).
 //!
 //! - `build_handoff_prompt`: lần đầu sang provider đích, kèm lịch sử của conversation nguồn trong
-//!   khối ngữ cảnh (`HANDOFF_CONTEXT_START`/`END`, được `strip_handoff_context` gỡ khỏi bong bóng chat).
+//!   khối ngữ cảnh (`<muop-handoff-context version="1" mode="full|delta">`, được `strip_handoff_context` gỡ khỏi bong bóng chat).
 //! - `build_delta_prompt`: các lần sau, chỉ kèm phần mới phát sinh ở conversation nguồn.
 //!
 //! Lịch sử được chọn theo ngân sách ký tự: lượt mới nhất đầy đủ, lượt cũ hơn thu thành dòng mục lục.
 
 use crate::chat::attachments::{
     file_names_of, split_agy_attachments, split_file_block, strip_handoff_context,
-    HANDOFF_CONTEXT_END, HANDOFF_CONTEXT_START,
+    HANDOFF_CONTEXT_CLOSE, HANDOFF_CONTEXT_DELTA_OPEN, HANDOFF_CONTEXT_FULL_OPEN,
 };
 use crate::models::{AgentStep, ConversationSession};
 use crate::scanner;
@@ -263,7 +263,7 @@ pub fn build_handoff_prompt(
     let truncated = body_pick.dropped > 0 || body_pick.outlined > 0;
 
     let mut header = format!(
-        "{HANDOFF_CONTEXT_START}\n\
+        "{HANDOFF_CONTEXT_FULL_OPEN}\n\
          Cuộc hội thoại \"{}\" được bàn giao từ một model khác sang bạn để tiếp tục thực thi.\n\
          Project: {}.",
         session.title.trim(),
@@ -303,7 +303,7 @@ pub fn build_handoff_prompt(
     }
 
     format!(
-        "{header}{body}\n{HANDOFF_CONTEXT_END}\n\n{}",
+        "{header}{body}\n{HANDOFF_CONTEXT_CLOSE}\n\n{}",
         user_prompt.trim()
     )
 }
@@ -332,7 +332,7 @@ pub fn build_delta_prompt(
         }
     }
     format!(
-        "{HANDOFF_CONTEXT_START}\n{intro}{HANDOFF_CONTEXT_END}\n\n{}",
+        "{HANDOFF_CONTEXT_DELTA_OPEN}\n{intro}{HANDOFF_CONTEXT_CLOSE}\n\n{}",
         user_prompt.trim()
     )
 }
@@ -435,7 +435,7 @@ mod tests {
             1,
             "Sửa nốt unit test",
         );
-        assert!(prompt.starts_with(HANDOFF_CONTEXT_START));
+        assert!(prompt.starts_with(HANDOFF_CONTEXT_FULL_OPEN));
         assert!(prompt.contains("Kiểm tra login"));
         assert!(prompt.contains("Đã thấy lỗi ở token.rs"));
         assert_eq!(strip_handoff_context(&prompt), "Sửa nốt unit test");

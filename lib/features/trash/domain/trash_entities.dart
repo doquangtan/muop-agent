@@ -16,7 +16,7 @@ class TrashConversation {
   final String projectName;
   final String projectPath;
 
-  /// `agy` hoặc `claude-cli` (chuỗi rỗng nếu lúc ẩn không đọc được)
+  /// `agy`, `claude-cli`, `codex` hoặc `opencode` (chuỗi rỗng nếu lúc ẩn không đọc được)
   final String source;
 
   /// Thời điểm ẩn (RFC3339, UTC)

@@ -77,6 +77,7 @@ pub fn attach_sandbox_models(
 
 /// Metadata chung (project, model, máy chủ): `GET /api/meta`
 pub async fn handle_meta(State(state): State<AppState>) -> impl IntoResponse {
+    scanner::refresh_opencode_catalog().await;
     let streams = state
         .active_streams
         .lock()

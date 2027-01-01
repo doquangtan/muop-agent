@@ -11,11 +11,12 @@ import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/settings/domain/permission_mode_repository.dart';
 
-/// Provider có quyền dùng tool để chỉnh trong khung chat: `claude`, `agy` hoặc `codex`.
+/// Provider có quyền dùng tool để chỉnh trong khung chat: `claude`, `agy`, `codex` hoặc `opencode`.
 String? permissionProviderOf(String model) {
   if (model.startsWith('claude-cli:')) return 'claude';
   if (model.startsWith('agy:')) return 'agy';
   if (model.startsWith('codex:')) return 'codex';
+  if (model.startsWith('opencode:')) return 'opencode';
   return null;
 }
 
@@ -247,7 +248,7 @@ class PermissionModeChip extends StatefulWidget {
 
   final String serverAddress;
 
-  /// `claude`, `agy` hoặc `codex`
+  /// `claude`, `agy`, `codex` hoặc `opencode`
   final String provider;
   final PermissionModeRepository repository;
 
@@ -564,6 +565,8 @@ class _PermissionModeChipState extends State<PermissionModeChip> {
               : 'Quyền agy (cài đặt toàn cục, dùng chung với Antigravity IDE): $label'
         : widget.provider == 'codex'
         ? 'Quyền Codex (ChatGPT): $label'
+        : widget.provider == 'opencode'
+        ? 'Quyền opencode: $label'
         : 'Quyền dùng tool: $label';
 
     final face = Row(

@@ -710,9 +710,16 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
     final responseModel =
         responseStep?.model ??
         (liveText.isNotEmpty ? liveStream?.model ?? '' : '');
+    final responseProvider =
+        responseStep?.provider ??
+        (liveText.isNotEmpty ? liveStream?.provider ?? '' : '');
+    final isOpencodeResponse =
+        responseProvider == kOpencodeProvider ||
+        isOpencodeModelId(responseModel);
     final responseModelLabel = _formatResponseModel(
       responseModel,
       responseStep?.modelEffort ?? '',
+      provider: responseProvider,
     );
     // Thời gian phản hồi chỉ hiện khi lượt đã xong. Không suy ra từ status bước: agy giữ bước
     // GENERIC ở RUNNING vĩnh viễn trong transcript (lệnh nền, bước đã xong nhưng không ghi DONE),
@@ -1011,10 +1018,30 @@ extension _CanvasExtBlocks on _ChatCanvasViewState {
                   child: Tooltip(
                     message: isCodexModelId(responseModel)
                         ? responseModelLabel
+                        : isOpencodeResponse
+                        ? (isOpencodeModelId(responseModel)
+                              ? responseModel
+                              : '$kOpencodeModelPrefix$responseModel')
                         : responseModel,
                     child: Wrap(
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
+                        if (isOpencodeResponse) ...[
+                          Padding(
+                            padding: const EdgeInsets.only(right: 4),
+                            child: OpencodeBrandIcon(
+                              size: 11,
+                              color: colorScheme.tertiary,
+                            ),
+                          ),
+                          Text(
+                            'opencode · ',
+                            style: textTheme.labelSmall?.copyWith(
+                              color: colorScheme.tertiary,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ],
                         Text(
                           responseModelLabel,
                           style: textTheme.labelSmall?.copyWith(

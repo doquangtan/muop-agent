@@ -1371,9 +1371,9 @@ void main() {
               'pmMode': true,
               'hiddenPmContext': '<muop-pm-context>PM active</muop-pm-context>',
               'content':
-                  '[Ngữ cảnh tiếp tục từ máy khác]\n'
+                  '<muop-handoff-context version="1" mode="delta">\n'
                   'Các lượt trao đổi mới vừa diễn ra ở conversation gốc sau lần bạn xử lý gần nhất:\n'
-                  'Tin cũ\n[/Ngữ cảnh tiếp tục từ máy khác]\n\nTin mới thiếu mã',
+                  'Tin cũ\n</muop-handoff-context>\n\nTin mới thiếu mã',
             },
           },
           if (handoff)

@@ -26,8 +26,10 @@ String shortPmModelName(
 
 /// Nhãn provider hiển thị theo tiền tố model.
 String pmProviderLabel(String model) {
-  if (model.startsWith('claude-cli:')) return 'Claude';
-  if (model.startsWith('codex:')) return 'Codex';
+  final trimmed = model.trim();
+  if (trimmed.startsWith('claude-cli:')) return 'Claude';
+  if (trimmed.startsWith('codex:')) return 'Codex';
+  if (isOpencodeModelId(trimmed)) return 'opencode';
   return 'agy';
 }
 

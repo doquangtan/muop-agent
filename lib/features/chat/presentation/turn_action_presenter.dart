@@ -8,7 +8,7 @@ import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 import 'package:muop_agent/features/sessions/presentation/agent_presentation.dart';
 import 'package:muop_agent/features/subagents/domain/subagent_model_parser.dart';
 
-/// Mô tả hiển thị thống nhất cho một [TurnAction] từ mọi provider (Claude, Agy, Codex).
+/// Mô tả hiển thị thống nhất cho một [TurnAction] từ mọi provider (Claude, Agy, Codex, opencode).
 class TurnActionPresentation {
   const TurnActionPresentation({
     required this.icon,
@@ -43,6 +43,15 @@ class TurnActionPresentation {
 String? resolveTurnModelLabel(Iterable<AgentStep> steps) {
   for (final step in steps) {
     if (step.model.trim().isEmpty) continue;
+    if (step.provider == kOpencodeProvider || isOpencodeModelId(step.model)) {
+      final display = formatModelDisplay(
+        step.model,
+        explicitEffort: step.modelEffort,
+        provider: kOpencodeProvider,
+      );
+      if (display.isNotEmpty) return 'opencode · $display';
+      continue;
+    }
     final info = parseSubagentModelInfo(
       rawModel: step.model,
       explicitEffort: step.modelEffort,
@@ -119,6 +128,7 @@ TurnActionPresentation describeTurnAction(
           );
         case 'read_file':
         case 'Read':
+        case 'read':
         case 'view_file_outline':
         case 'view_code_item':
         case 'NotebookRead':
@@ -145,8 +155,12 @@ TurnActionPresentation describeTurnAction(
           );
         case 'edit_file':
         case 'Edit':
+        case 'edit':
         case 'MultiEdit':
+        case 'multiedit':
         case 'NotebookEdit':
+        case 'notebookedit':
+        case 'patch':
         case 'apply_patch':
         case 'replace_file_content':
         case 'multi_replace_file_content':
@@ -168,6 +182,7 @@ TurnActionPresentation describeTurnAction(
           );
         case 'write_file':
         case 'Write':
+        case 'write':
         case 'write_to_file':
           return TurnActionPresentation(
             icon: Icons.note_add_outlined,
@@ -184,6 +199,7 @@ TurnActionPresentation describeTurnAction(
           );
         case 'run_command':
         case 'Bash':
+        case 'bash':
         case 'shell':
         case 'exec':
         case 'exec_command':
@@ -217,9 +233,13 @@ TurnActionPresentation describeTurnAction(
           );
         case 'grep_search':
         case 'Grep':
+        case 'grep':
         case 'Glob':
+        case 'glob':
+        case 'find':
         case 'find_by_name':
         case 'list_dir':
+        case 'list':
         case 'LS':
           final query = _firstNonEmpty(tc.args, const [
             'Query',
@@ -239,7 +259,7 @@ TurnActionPresentation describeTurnAction(
           return TurnActionPresentation(
             icon: Icons.search_rounded,
             accentColor: scheme.primary,
-            verb: tc.name == 'list_dir' || tc.name == 'LS'
+            verb: tc.name == 'list_dir' || tc.name == 'LS' || tc.name == 'list'
                 ? 'Duyệt thư mục'
                 : 'Tìm kiếm',
             title: query.isNotEmpty ? query : cleanedSummary,
@@ -254,6 +274,7 @@ TurnActionPresentation describeTurnAction(
         case 'web_search':
         case 'search_web':
         case 'WebSearch':
+        case 'websearch':
           final q = _firstNonEmpty(tc.args, const ['query', 'Query']);
           return TurnActionPresentation(
             icon: Icons.public_rounded,
@@ -266,6 +287,7 @@ TurnActionPresentation describeTurnAction(
             statusColor: statusBadge?.color,
           );
         case 'WebFetch':
+        case 'webfetch':
         case 'read_url_content':
           final url = _firstNonEmpty(tc.args, const ['url', 'Url']);
           return TurnActionPresentation(
@@ -371,6 +393,7 @@ TurnActionPresentation describeTurnAction(
           );
         case 'ask_question':
         case 'AskUserQuestion':
+        case 'question':
         case 'request_user_input':
           return TurnActionPresentation(
             icon: Icons.help_outline_rounded,

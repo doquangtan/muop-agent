@@ -18,6 +18,7 @@ pub mod mcp;
 pub mod meta;
 pub mod models;
 pub mod openapi;
+pub mod opencode;
 pub mod permissions;
 pub mod plans;
 pub mod processes;
@@ -145,6 +146,13 @@ pub fn router() -> Router<AppState> {
         .route("/api/quota/agy", get(quota::handle_quota_agy))
         .route("/api/quota/claude", get(quota::handle_quota_claude))
         .route("/api/quota/codex", get(quota::handle_quota_codex))
+        .route("/api/opencode/status", get(opencode::status))
+        .route(
+            "/api/opencode/config",
+            get(opencode::config).put(opencode::save),
+        )
+        .route("/api/opencode/config/validate", post(opencode::validate))
+        .route("/api/opencode/models", get(opencode::models))
         .route(
             "/api/codex/auth/status",
             get(codex::handle_codex_auth_status),

@@ -162,19 +162,35 @@ class AgyToolResult {
 
 // Cache cũ có thể còn khối bàn giao sau khi server đã tách ngữ cảnh PM.
 // Dùng cùng nội dung cho bong bóng và đối soát echo thiếu clientMessageId.
+// Nhận cả thẻ mới `<muop-handoff-context ...>` lẫn dạng cũ `[Ngữ cảnh tiếp tục từ máy khác]`.
+final _handoffOpenTag = RegExp(r'^<muop-handoff-context(?:\s[^>]*)?>');
+final _handoffCloseTag = RegExp(r'\n</muop-handoff-context>(?:\r?\n|$)');
+const _legacyHandoffStart = '[Ngữ cảnh tiếp tục từ máy khác]';
+final _legacyHandoffEnd = RegExp(
+  r'\n\[/Ngữ cảnh tiếp tục từ máy khác\](?:\r?\n|$)',
+);
+
 String _cleanPmHandoff(String text) {
-  const start = '[Ngữ cảnh tiếp tục từ máy khác]';
   final raw = text.trimLeft();
-  if (!raw.startsWith(start)) return text;
-  final body = raw.substring(start.length).trimLeft();
+  final String body;
+  final RegExp endTag;
+  final openMatch = _handoffOpenTag.firstMatch(raw);
+  if (openMatch != null) {
+    body = raw.substring(openMatch.end).trimLeft();
+    endTag = _handoffCloseTag;
+  } else if (raw.startsWith(_legacyHandoffStart)) {
+    body = raw.substring(_legacyHandoffStart.length).trimLeft();
+    endTag = _legacyHandoffEnd;
+  } else {
+    return text;
+  }
   if (!body.startsWith('Cuộc hội thoại "') &&
       !body.startsWith(
         'Các lượt trao đổi mới vừa diễn ra ở conversation gốc',
       )) {
     return text;
   }
-  final end = RegExp(r'\n\[/Ngữ cảnh tiếp tục từ máy khác\](?:\r?\n|$)')
-      .firstMatch(body);
+  final end = endTag.firstMatch(body);
   return end == null ? text : body.substring(end.end).trim();
 }
 
@@ -229,7 +245,7 @@ class AgentStep {
   final String model;
   final String modelEffort;
 
-  /// Provider đã trả lời (`claude-cli`, `agy`, `codex`, `codex-cli`), rỗng nếu không rõ
+  /// Provider đã trả lời (`claude-cli`, `agy`, `codex`, `codex-cli`, `opencode`), rỗng nếu không rõ
   final String provider;
 
   /// Số ảnh đính kèm trong tin người dùng hoặc kết quả công cụ
@@ -470,7 +486,7 @@ class SubagentLane {
   /// (`null` với dữ liệu cũ: dùng [spawnStepIndex]).
   final DateTime? spawnedAt;
 
-  /// Nguồn (`claude-cli` | `agy` | `codex`) của thành viên chuỗi sinh ra lane; rỗng khi không thuộc chuỗi
+  /// Nguồn (`claude-cli` | `agy` | `codex` | `opencode`) của thành viên chuỗi sinh ra lane; rỗng khi không thuộc chuỗi
   final String memberSource;
 
   /// Sub-agent được giao việc qua API/MCP `/api/delegation/*` (không phải spawn native)
@@ -929,7 +945,7 @@ class ConversationSession {
   /// Model id (có tiền tố provider) của lượt gần nhất, dùng để tra giới hạn context
   final String contextModel;
 
-  /// Model kèm mức đã chọn cho conversation (vd. `claude-cli:claude-haiku-5-5-high`, `codex:gpt-6-sol-high`), rỗng nếu chưa ghi nhận
+  /// Model kèm mức đã chọn cho conversation (vd. `claude-cli:claude-haiku-5-5-high`, `codex:gpt-6-sol-high`, `opencode:opencode/deepseek-v4.1-flash-free#low`), rỗng nếu chưa ghi nhận
   final String selectedModel;
 
   /// Conversation được ghim trong project. Trạng thái nằm trên máy chủ, mọi client thấy cùng một giá trị.

@@ -1,8 +1,8 @@
 import 'dart:convert';
 
-/// Tên tool hỏi người dùng: agy dùng `ask_question`, Claude Code dùng `AskUserQuestion`.
+/// Tên tool hỏi người dùng: agy dùng `ask_question`, Claude Code dùng `AskUserQuestion`, opencode dùng `question`.
 bool isAskQuestionTool(String name) =>
-    name == 'ask_question' || name == 'AskUserQuestion';
+    name == 'ask_question' || name == 'AskUserQuestion' || name == 'question';
 
 /// Một câu hỏi của tool hỏi người dùng: nội dung, các đáp án có sẵn và có cho chọn nhiều không.
 class AskQuestion {

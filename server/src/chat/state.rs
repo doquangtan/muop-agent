@@ -154,6 +154,12 @@ impl AppState {
         }
         stream.conversation_id = root.clone();
         if let Some(ns) = self.io.of("/") {
+            if stream.provider == OPENCODE_SOURCE {
+                let _ = self
+                    .io
+                    .to(conversation_room(&root))
+                    .emit("chat:stream", &stream);
+            }
             let _ = ns
                 .to(conversation_room(&root))
                 .emit("conversation:stream", stream_frame(&root, &stream, *seq));

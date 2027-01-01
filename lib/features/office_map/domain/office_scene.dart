@@ -1,4 +1,5 @@
 import 'package:muop_agent/features/chat/domain/chat_entities.dart';
+import 'package:muop_agent/features/chat/domain/model_groups.dart';
 import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
 
 import 'office_models.dart';
@@ -9,12 +10,15 @@ const _retiredStatuses = {'superseded', 'skipped', 'cancelled'};
 
 String _actorId(String taskId) => 'task:$taskId';
 
-String _provider(String model) => switch (model.split(':').first) {
-  'claude-cli' => 'claude-cli',
-  'agy' => 'agy',
-  'codex' => 'codex',
-  _ => '',
-};
+String _provider(String model) {
+  if (isOpencodeModelId(model)) return kOpencodeProvider;
+  return switch (model.split(':').first) {
+    'claude-cli' => 'claude-cli',
+    'agy' => 'agy',
+    'codex' => 'codex',
+    _ => '',
+  };
+}
 
 OfficeRank _rank(PmPlanTask task, int dependentCount) {
   final role = task.role.trim().toLowerCase();

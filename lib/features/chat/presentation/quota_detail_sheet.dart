@@ -1,10 +1,11 @@
-import 'package:muop_agent/core/theme/ai_brand.dart';
-import 'package:muop_agent/core/widgets/ai_brand_icon.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/theme/app_theme.dart';
+import 'package:muop_agent/core/widgets/ai_brand_icon.dart';
 import 'package:muop_agent/features/agy_auth/data/agy_verification_api.dart';
 import 'package:muop_agent/features/agy_auth/presentation/agy_verification_banner.dart';
+import 'package:muop_agent/features/chat/domain/model_groups.dart'
+    show kOpencodeProvider;
 import 'package:muop_agent/features/quota/domain/quota_entities.dart';
 import 'package:muop_agent/features/sessions/domain/session_entities.dart';
 
@@ -154,7 +155,9 @@ class QuotaDetailSheet extends StatelessWidget {
                     _QuotaReportSection(
                       report: report,
                       title: accountLabel.trim().isEmpty
-                          ? report.providerLabel
+                          ? (report.provider == kOpencodeProvider
+                                ? 'opencode'
+                                : report.providerLabel)
                           : '${_shortProviderLabel(report)} · ${accountLabel.trim()}',
                       onRecheckAgyVerification: onRecheckAgyVerification,
                     ),
@@ -172,6 +175,7 @@ class QuotaDetailSheet extends StatelessWidget {
 String _shortProviderLabel(QuotaReport report) => switch (report.provider) {
   kQuotaProviderClaude => 'Claude',
   kQuotaProviderCodex => 'Codex',
+  kOpencodeProvider => 'opencode',
   _ => 'Agy',
 };
 
@@ -197,8 +201,8 @@ class _QuotaReportSection extends StatelessWidget {
       children: [
         Padding(
           padding: const EdgeInsets.only(top: 8, bottom: 4),
-          child: AiBrandBadge(
-            brand: AiBrand.ofProviderKey(report.provider),
+          child: ProviderBrandBadge(
+            providerKey: report.provider,
             label: title,
             iconSize: 15,
             filled: false,
@@ -229,7 +233,7 @@ class _QuotaReportSection extends StatelessWidget {
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 8),
             child: Text(
-              report.error.isEmpty
+              report.error.isEmpty || report.error == 'Không có dữ liệu quota'
                   ? 'Không có dữ liệu quota'
                   : 'Không có dữ liệu quota: ${report.error}',
               style: textTheme.bodySmall?.copyWith(

@@ -446,22 +446,63 @@ pub fn claude_stream_input_line(prompt: &str, images: &[PreparedImage]) -> Strin
     format!("{msg}\n")
 }
 
-/// Thẻ bọc phần ngữ cảnh hội thoại được bàn giao (`chat/handoff_prompt.rs`) chèn trước prompt người dùng
-pub const HANDOFF_CONTEXT_START: &str = "[Ngữ cảnh tiếp tục từ máy khác]";
-pub const HANDOFF_CONTEXT_END: &str = "[/Ngữ cảnh tiếp tục từ máy khác]";
+/// Thẻ bọc phần ngữ cảnh hội thoại được bàn giao (`chat/handoff_prompt.rs`) chèn trước prompt người dùng,
+/// cùng dạng với khối PM: `<muop-handoff-context version="1" mode="full|delta">…</muop-handoff-context>`.
+/// `full` là bàn giao đầy đủ lần đầu, `delta` là các lượt mới phát sinh ở conversation nguồn.
+pub const HANDOFF_CONTEXT_OPEN: &str = "<muop-handoff-context";
+pub const HANDOFF_CONTEXT_CLOSE: &str = "</muop-handoff-context>";
+pub const HANDOFF_CONTEXT_FULL_OPEN: &str = "<muop-handoff-context version=\"1\" mode=\"full\">";
+pub const HANDOFF_CONTEXT_DELTA_OPEN: &str = "<muop-handoff-context version=\"1\" mode=\"delta\">";
+/// Dạng cũ `[Ngữ cảnh tiếp tục từ máy khác]…[/…]`: chỉ còn để nhận diện transcript đã lưu, không sinh mới.
+const LEGACY_HANDOFF_START: &str = "[Ngữ cảnh tiếp tục từ máy khác]";
+const LEGACY_HANDOFF_END: &str = "[/Ngữ cảnh tiếp tục từ máy khác]";
+
+/// Nếu `trimmed` mở đầu bằng khối bàn giao thì trả (độ dài thẻ mở, thẻ đóng tương ứng).
+/// Thẻ mới chấp nhận thuộc tính bất kỳ (`version`, `mode`...) và phải kết thúc đúng ranh giới thẻ.
+fn handoff_head(trimmed: &str) -> Option<(usize, &'static str)> {
+    if let Some(rest) = trimmed.strip_prefix(HANDOFF_CONTEXT_OPEN) {
+        if !rest.starts_with([' ', '>', '\t', '\r', '\n']) {
+            return None;
+        }
+        let gt = rest.find('>')?;
+        return Some((HANDOFF_CONTEXT_OPEN.len() + gt + 1, HANDOFF_CONTEXT_CLOSE));
+    }
+    if trimmed.starts_with(LEGACY_HANDOFF_START) {
+        return Some((LEGACY_HANDOFF_START.len(), LEGACY_HANDOFF_END));
+    }
+    None
+}
+
+/// `true` nếu tin mở đầu (sau khoảng trắng) bằng khối ngữ cảnh bàn giao, dạng mới hoặc cũ.
+pub fn starts_with_handoff_context(text: &str) -> bool {
+    handoff_head(text.trim_start()).is_some()
+}
 
 /// Gỡ bỏ khối ngữ cảnh do bàn giao chèn vào đầu prompt để bong bóng chat chỉ hiện phần người dùng gõ.
 pub fn strip_handoff_context(text: &str) -> String {
     let trimmed = text.trim_start();
-    if !trimmed.starts_with(HANDOFF_CONTEXT_START) {
+    let Some((open_len, close)) = handoff_head(trimmed) else {
         return crate::mcp::collapse_mcp_expansion(text);
-    }
-    let Some(end_pos) = trimmed.find(HANDOFF_CONTEXT_END) else {
+    };
+    let Some(end_pos) = trimmed[open_len..].find(close) else {
         return text.to_string();
     };
-    let rest = &trimmed[end_pos + HANDOFF_CONTEXT_END.len()..];
+    let rest = &trimmed[open_len + end_pos + close.len()..];
     let rest = rest.trim_start_matches(['\r', '\n']).trim();
     crate::mcp::collapse_mcp_expansion(rest)
+}
+
+/// Như [`strip_handoff_context`] nhưng trả thêm nguyên khối ngữ cảnh đã gỡ (gồm cả thẻ mở/đóng;
+/// rỗng nếu tin không có khối), để client mở xem qua chip "Delta prompt".
+pub fn split_handoff_context(text: &str) -> (String, String) {
+    let trimmed = text.trim_start();
+    if let Some((open_len, close)) = handoff_head(trimmed) {
+        if let Some(end_pos) = trimmed[open_len..].find(close) {
+            let block = trimmed[..open_len + end_pos + close.len()].to_string();
+            return (strip_handoff_context(text), block);
+        }
+    }
+    (strip_handoff_context(text), String::new())
 }
 
 /// Prompt gửi agy: nội dung người dùng, kèm khối liệt kê đường dẫn ảnh để agent mở bằng tool đọc file.
@@ -1108,11 +1149,37 @@ mod tests {
 
     #[test]
     fn handoff_context_wrapper_is_stripped_from_prompt() {
-        let wrapped = format!(
-            "{HANDOFF_CONTEXT_START}\nLịch sử cũ...\n{HANDOFF_CONTEXT_END}\n\nTiếp tục sửa bug"
-        );
-        assert_eq!(strip_handoff_context(&wrapped), "Tiếp tục sửa bug");
+        for open in [HANDOFF_CONTEXT_FULL_OPEN, HANDOFF_CONTEXT_DELTA_OPEN] {
+            let wrapped =
+                format!("{open}\nLịch sử cũ...\n{HANDOFF_CONTEXT_CLOSE}\n\nTiếp tục sửa bug");
+            assert!(starts_with_handoff_context(&wrapped));
+            assert_eq!(strip_handoff_context(&wrapped), "Tiếp tục sửa bug");
+            let (clean, hidden) = split_handoff_context(&wrapped);
+            assert_eq!(clean, "Tiếp tục sửa bug");
+            assert!(hidden.starts_with(open));
+            assert!(hidden.ends_with(HANDOFF_CONTEXT_CLOSE));
+            assert!(hidden.contains("Lịch sử cũ"));
+        }
         assert_eq!(strip_handoff_context("Tin nhắn thường"), "Tin nhắn thường");
+        assert!(!starts_with_handoff_context("Tin nhắn thường"));
+        // Thẻ chỉ giống tiền tố nhưng không phải thẻ bàn giao thì giữ nguyên
+        let other = "<muop-handoff-contextual>x</muop-handoff-context>\nTiếp";
+        assert!(!starts_with_handoff_context(other));
+        assert_eq!(
+            split_handoff_context("Tin nhắn thường"),
+            ("Tin nhắn thường".to_string(), String::new())
+        );
+    }
+
+    #[test]
+    fn legacy_bracket_handoff_wrapper_still_stripped() {
+        let wrapped = "[Ngữ cảnh tiếp tục từ máy khác]\nLịch sử cũ...\n[/Ngữ cảnh tiếp tục từ máy khác]\n\nTiếp tục sửa bug";
+        assert!(starts_with_handoff_context(wrapped));
+        assert_eq!(strip_handoff_context(wrapped), "Tiếp tục sửa bug");
+        let (clean, hidden) = split_handoff_context(wrapped);
+        assert_eq!(clean, "Tiếp tục sửa bug");
+        assert!(hidden.starts_with("[Ngữ cảnh tiếp tục từ máy khác]"));
+        assert!(hidden.ends_with("[/Ngữ cảnh tiếp tục từ máy khác]"));
     }
 }
 

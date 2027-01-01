@@ -148,8 +148,9 @@ fn retries() -> &'static Mutex<HashMap<String, Slot>> {
 /// Các chuỗi lấy từ thông điệp thật của Claude CLI và agy (`Usage limit reached`, `MODEL_CAPACITY_EXHAUSTED`...).
 pub fn is_rate_limit_error(text: &str) -> bool {
     let lower = text.to_lowercase();
-    const PATTERNS: [&str; 15] = [
+    const PATTERNS: [&str; 16] = [
         "rate limit",
+        "rate-limit",
         "rate_limit",
         "ratelimit",
         "resource_exhausted",
@@ -446,7 +447,7 @@ pub(crate) fn plan_wait(
 fn quota_groups_for(provider: &str) -> Vec<ModelQuotaGroup> {
     // Codex chưa có snapshot hạn mức trong server: không dùng hạn mức của provider khác (Claude).
     // Thời điểm gửi lại lấy từ thông điệp lỗi hoặc khoảng chờ cấu hình.
-    if provider == super::CODEX_SOURCE {
+    if matches!(provider, super::CODEX_SOURCE | super::OPENCODE_SOURCE) {
         return Vec::new();
     }
     let report = if provider == "agy" {

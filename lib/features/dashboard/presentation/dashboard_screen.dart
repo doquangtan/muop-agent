@@ -10,6 +10,7 @@ import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/theme/chat_theme_painter.dart';
 import 'package:muop_agent/features/api_docs/presentation/api_docs_screen.dart';
 import 'package:muop_agent/features/trash/presentation/trash_screen.dart';
+import 'package:muop_agent/core/widgets/ai_brand_icon.dart';
 import 'package:muop_agent/core/widgets/desktop_panel.dart';
 import 'package:muop_agent/core/widgets/glass_scaffold.dart';
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
@@ -276,6 +277,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
   /// danh sách nào (vừa đăng xuất) vẫn được gửi để máy chủ báo lỗi rõ, không âm thầm rơi về tài khoản chính.
   bool _accountFitsModel(String accountId, String model) {
     final provider = _sourceFromModel(splitModelAccount(model).base);
+    if (provider == kOpencodeProvider) return false;
     final own = switch (provider) {
       'claude-cli' => _claudeSandboxModels,
       'codex' => _codexSandboxModels,
@@ -1558,7 +1560,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
         .toList();
     final pool = sameProvider.isNotEmpty ? sameProvider : _availableModels;
     if (pool.isEmpty) {
-      return source == 'codex' ? 'codex:' : claudeDefault;
+      return switch (source) {
+        'codex' => 'codex:',
+        kOpencodeProvider => kOpencodeModelPrefix,
+        _ => claudeDefault,
+      };
     }
     // Model đầu tiên trong danh sách; nếu nhóm có nhiều mức thì dùng mức Medium
     final first = pool.first;
@@ -1580,9 +1586,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
       return _availableModels.contains(saved) ? saved : null;
     }
     String raw = '';
+    String rawEffort = '';
     for (final step in session.steps.reversed) {
       if (step.model.isNotEmpty) {
         raw = step.model;
+        rawEffort = step.modelEffort;
         break;
       }
     }
@@ -1590,6 +1598,26 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     if (session.source == 'agy') {
       final candidate = 'agy:$raw';
       return _availableModels.contains(candidate) ? candidate : null;
+    }
+    if (session.source == kOpencodeProvider) {
+      final base = raw.startsWith(kOpencodeModelPrefix)
+          ? raw
+          : '$kOpencodeModelPrefix$raw';
+      final effort = rawEffort.trim();
+      if (effort.isNotEmpty) {
+        final withVariant = '$base#$effort';
+        if (_availableModels.contains(withVariant)) return withVariant;
+      }
+      if (_availableModels.contains(base)) return base;
+      final groups = groupModels(
+        _availableModels,
+        _modelLabels,
+        effortLevels: resolveEffortLevels(_effortLevels),
+      );
+      final group = groups.where((g) => g.id == base).firstOrNull;
+      return group
+          ?.preferredOption(currentEffort: effort.isEmpty ? null : effort)
+          .id;
     }
     if (session.source == 'codex') {
       final direct = raw.startsWith('codex:') ? raw : 'codex:$raw';
@@ -1614,6 +1642,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
   }
 
   static String _sourceFromModel(String model) {
+    if (model.startsWith(kOpencodeModelPrefix)) {
+      return kOpencodeProvider;
+    }
     if (model.startsWith('codex:')) {
       return 'codex';
     }
@@ -1667,8 +1698,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
 
   String _getAgentForSession(ConversationSession? session) {
     if (session == null) return 'Coordinator';
-    // Session của claude-cli và codex chỉ dùng agent Coordinator
-    if (session.source == 'claude-cli' || session.source == 'codex') {
+    // Session của claude-cli, codex và opencode chỉ dùng agent Coordinator
+    if (session.source == 'claude-cli' ||
+        session.source == 'codex' ||
+        session.source == kOpencodeProvider) {
       return 'Coordinator';
     }
     // Session của agy dùng agent của agy
@@ -3465,16 +3498,33 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
 
   /// Phạm vi quota và model tương ứng: chỉ lấy theo model đang chọn ở chatbox,
   /// không phụ thuộc vào conversation hay lượt đang chạy.
-  ({String scope, String model}) get _quotaTarget =>
-      resolveQuotaTarget(selectedModel: _effectiveModel);
+  ({String scope, String model}) get _quotaTarget {
+    final model = _effectiveModel;
+    if (isOpencodeModelId(model)) {
+      return (scope: kOpencodeProvider, model: model);
+    }
+    return resolveQuotaTarget(selectedModel: model);
+  }
 
   String get _quotaScope => _quotaTarget.scope;
 
   /// Lấy quota đúng theo model đang chọn ở chatbox: Claude → `/api/quota/claude`,
-  /// agy → `/api/quota/agy`, Codex → `/api/quota/codex`.
+  /// agy → `/api/quota/agy`, Codex → `/api/quota/codex`. `opencode` không có quota.
   /// Không kết nối được thì báo "không có dữ liệu", không giữ số cũ.
   Future<void> _refreshQuota() async {
     final scope = _quotaScope;
+    if (scope == kOpencodeProvider) {
+      if (mounted) {
+        setState(() {
+          _quotaReports[kOpencodeProvider] = const QuotaReport(
+            provider: kOpencodeProvider,
+            groups: [],
+            error: 'Không có dữ liệu quota',
+          );
+        });
+      }
+      return;
+    }
     final seq = ++_quotaRequestSeq;
     final address = _serverAddress;
     // Chưa có dữ liệu thì hiện trạng thái đang tải (đọc quota agy có thể mất khoảng 30 giây)
@@ -3952,10 +4002,16 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
       for (final s in _filteredSessions)
         RailConversation(
           id: s.id,
-          title: s.title,
+          title: s.source == kOpencodeProvider
+              ? 'opencode · ${s.title}'
+              : s.title,
           projectName: s.projectName,
-          icon: Icons.chat_bubble_outline_rounded,
-          color: context.scheme.onSurfaceVariant,
+          icon: s.source == kOpencodeProvider
+              ? Icons.terminal_rounded
+              : Icons.chat_bubble_outline_rounded,
+          color: s.source == kOpencodeProvider
+              ? context.scheme.tertiary
+              : context.scheme.onSurfaceVariant,
         ),
     ];
 
@@ -5912,6 +5968,16 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
                   ),
                 ),
               ),
+              if (session.source == kOpencodeProvider) ...[
+                const SizedBox(width: 4),
+                Tooltip(
+                  message: 'opencode',
+                  child: OpencodeBrandIcon(
+                    size: 11,
+                    color: colorScheme.tertiary,
+                  ),
+                ),
+              ],
               _buildConversationMenu(session),
             ],
           ),

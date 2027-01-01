@@ -10,6 +10,69 @@ pub enum Provider {
     Codex,
 }
 
+// Provider là tập CLI có tài khoản sandbox và quota trong delegation.
+// Định tuyến chat tách riêng để OpenCode không dùng nhầm tài khoản CLI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TurnProvider {
+    Cli(Provider),
+    OpenCode,
+}
+
+impl From<Provider> for TurnProvider {
+    fn from(value: Provider) -> Self {
+        Self::Cli(value)
+    }
+}
+
+pub const OPENCODE_PREFIX: &str = "opencode:";
+
+pub(crate) fn opencode_model(raw: &str) -> Result<Value, String> {
+    let invalid = "Model OpenCode phải có dạng opencode:provider/model[#variant]";
+    let spec = raw.trim().strip_prefix(OPENCODE_PREFIX).ok_or(invalid)?;
+    let (base, variant) = spec
+        .split_once('#')
+        .map_or((spec, None), |(b, v)| (b, Some(v)));
+    let (provider, id) = base.split_once('/').ok_or(invalid)?;
+    if provider.is_empty()
+        || id.is_empty()
+        || spec.contains(char::is_whitespace)
+        || variant.is_some_and(|v| v.is_empty() || v.contains('#'))
+    {
+        return Err(invalid.into());
+    }
+    let mut model = json!({"providerID":provider,"id":id});
+    if let Some(v) = variant {
+        model["variant"] = json!(v);
+    }
+    Ok(model)
+}
+
+#[test]
+fn opencode_model_ref() {
+    assert_eq!(
+        opencode_model("opencode:foo/a/b@rev#low").unwrap(),
+        json!({"providerID":"foo","id":"a/b@rev","variant":"low"})
+    );
+    assert_eq!(
+        split_account("opencode:foo/a/b@sb-1"),
+        ("opencode:foo/a/b@sb-1", None)
+    );
+    assert_eq!(
+        opencode_model("opencode:p/m").unwrap(),
+        json!({"providerID":"p","id":"m"})
+    );
+    for bad in [
+        "p/m",
+        "opencode:/m",
+        "opencode:p/",
+        "opencode:p/m#",
+        "opencode:p/m#x#y",
+        "opencode:p#m/x",
+    ] {
+        assert!(opencode_model(bad).is_err());
+    }
+}
+
 /// Mức suy luận của Codex nằm ở hậu tố `-<mức>` của id model (giống Claude)
 const CODEX_EFFORTS: [&str; 6] = ["none", "minimal", "low", "medium", "high", "xhigh"];
 

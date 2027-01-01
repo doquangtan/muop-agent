@@ -10,7 +10,7 @@ pub(super) fn compose_text(committed: &str, live: &str) -> String {
 }
 
 /// Ngữ cảnh chung của một lượt chat, dùng để phát `chat:stream`
-pub(super) struct TurnCtx {
+pub(super) struct TurnCtx<P = Provider> {
     pub(super) state: AppState,
     pub(super) pid: u32,
     pub(super) cwd: String,
@@ -22,7 +22,7 @@ pub(super) struct TurnCtx {
     /// Lần thử của lượt này (0 = người dùng gửi, >0 = tự gửi lại)
     pub(super) attempt: u32,
     /// Provider của lượt (`agy` hoặc `claude-cli`), ghi vào bảng `running_turns`
-    pub(super) provider: Provider,
+    pub(super) provider: P,
     /// Lượt do CLI tự sinh (tác vụ nền xong thì CLI đánh thức model), không có tin nhắn người dùng.
     /// Không tự gửi lại khi lỗi giới hạn và không coi "không có câu trả lời" là lỗi.
     pub(super) autonomous: bool,
@@ -51,7 +51,8 @@ impl TurnCtx {
             delegated_root: self.delegated_root.clone(),
         }
     }
-
+}
+impl<P: Copy + Into<TurnProvider>> TurnCtx<P> {
     pub(super) fn emit(&self, cid: &str, text: String, step: &str, thinking: String) {
         if let Some(root) = self.delegated_root.as_deref() {
             crate::delegation::register_child_mapping(cid, root);
@@ -65,6 +66,10 @@ impl TurnCtx {
             }
             // Cờ chờ đáp án do kênh hỏi đáp quản lý (`claude_channel`), không đổi theo từng sự kiện
             let awaiting_answer = streams.get(cid).is_some_and(|s| s.awaiting_answer);
+            let pending = streams
+                .get(cid)
+                .filter(|s| s.started_at == self.started_at && s.provider == OPENCODE_SOURCE)
+                .and_then(|s| s.permission_request.clone());
             streams.insert(
                 cid.to_string(),
                 ChatTurnStreamState {
@@ -80,7 +85,7 @@ impl TurnCtx {
                     thinking_tokens,
                     awaiting_answer,
                     verification_url: String::new(),
-                    permission_request: None,
+                    permission_request: pending,
                     background_tasks: Vec::new(),
                     provider: provider_source(self.provider).to_string(),
                     model: if self.request.model.trim().is_empty() {

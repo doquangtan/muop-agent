@@ -224,8 +224,7 @@ pub async fn send_routed_attempt(
             if model.is_empty() {
                 return false;
             }
-            let Some(session) = scanner::get_single_session_with_streams(&cid, &HashMap::new())
-            else {
+            let Some(session) = chat::thread::member_session(&cid, &HashMap::new()) else {
                 return false;
             };
             let src_provider = provider_of(&session.source);
@@ -357,7 +356,7 @@ async fn handoff_inner(state: AppState, req: HandoffRequest) -> ChatSendResponse
     // Đọc nguồn và tài khoản đã gắn (agy / claude-cli / codex) ngoài luồng async
     let lookup_src = src.clone();
     let (src_sess, src_account) = match tokio::task::spawn_blocking(move || {
-        let sess = scanner::get_single_session_with_streams(&lookup_src, &HashMap::new());
+        let sess = chat::thread::member_session(&lookup_src, &HashMap::new());
         let acc = sess
             .as_ref()
             .map(|s| stored_account_of(&lookup_src, provider_of(&s.source)))
@@ -627,7 +626,9 @@ async fn handoff_inner(state: AppState, req: HandoffRequest) -> ChatSendResponse
 /// Provider đích của một model: `codex` cho `codex:`, `claude-cli` cho model Claude, còn lại là `agy`
 fn source_of_model(model: &str) -> &'static str {
     let raw = model.trim();
-    if raw.starts_with(chat::CODEX_PREFIX) {
+    if raw.starts_with(chat::OPENCODE_PREFIX) {
+        chat::OPENCODE_SOURCE
+    } else if raw.starts_with(chat::CODEX_PREFIX) {
         chat::CODEX_SOURCE
     } else if raw.starts_with("claude-cli:") || raw == "sonnet" || raw == "opus" || raw == "haiku" {
         "claude-cli"
@@ -639,6 +640,7 @@ fn source_of_model(model: &str) -> &'static str {
 /// Provider (`claude-cli`, `codex` hoặc `agy`) của một conversation theo trường `source` của session
 fn provider_of(source: &str) -> &str {
     match source {
+        chat::OPENCODE_SOURCE => chat::OPENCODE_SOURCE,
         "claude-cli" => "claude-cli",
         s if s == chat::CODEX_SOURCE => chat::CODEX_SOURCE,
         _ => "agy",

@@ -5,6 +5,8 @@
 //!   (`agy.rs`); dự phòng ước tính theo file khi hub không chạy.
 //! - **Codex**: ước tính theo file và từng thành phần từ file rollout JSONL đầy đủ (`codex.rs`), khớp về
 //!   đúng tổng token thật của Codex (`context_tokens`).
+//! - **OpenCode**: số liệu thật từ `GET /api/experimental/session/{id}/context/usage` (`opencode.rs`);
+//!   dự phòng ước tính khi tiến trình `opencode serve` không khả dụng.
 //!
 //! Việc gọi CLI/hub có thể mất 1–2 giây nên kết quả được nhớ ngắn hạn theo (conversation, provider, tài khoản, thời điểm đổi, model).
 
@@ -18,6 +20,7 @@ use std::time::{Duration, Instant};
 mod agy;
 mod codex;
 mod estimate;
+mod opencode;
 mod sources;
 
 pub use sources::{ContextHint, ContextSource, InstructionFiles};
@@ -89,7 +92,7 @@ pub struct ContextBreakdown {
     pub ok: bool,
     pub error: String,
     pub conversation_id: String,
-    /// `claude-cli` | `agy` | `codex`
+    /// `claude-cli` | `agy` | `codex` | `opencode`
     pub provider: String,
     pub model: String,
     /// `true` nếu các thành phần là ước tính (chỉ tổng token là số đo thật)
@@ -189,6 +192,7 @@ pub fn compute(
             codex::breakdown_for_account(&session, account, &crate::infra::store::context_limits())
         }
         "codex" => codex::breakdown(&session, &crate::infra::store::context_limits()),
+        "opencode" => opencode::breakdown(&session, &crate::infra::store::context_limits()),
         _ => agy::breakdown(&session, &crate::infra::store::context_limits()),
     };
     // Trả về id người dùng đang mở (root của chuỗi), không phải id thành viên
@@ -217,6 +221,17 @@ fn claude_breakdown(session: &ConversationSession, account: Option<&str>) -> Con
         Ok(raw) => {
             let instructions = crate::claude::code::find_session_file_for(account, &session.id)
                 .and_then(|path| sources::read_instruction_files(&path));
+            // Giới hạn do CLI báo là nguồn thật (như extension); lưu để chip context trên chat dùng,
+            // thay cho giá trị seed. Không ghi đè bản `manual`.
+            let window = claude_window(&raw);
+            if window > 0 {
+                let (base, _) = crate::claude::code::split_effort(&model);
+                crate::infra::store::upsert_context_limit(
+                    &format!("claude-cli:{base}"),
+                    window,
+                    "claude-cli",
+                );
+            }
             parse_claude_with(&session.id, &raw, instructions.as_ref())
         }
         Err(e) => ContextBreakdown::failure(&session.id, e),
@@ -234,6 +249,16 @@ fn claude_model_of(selected: &str, context: &str) -> String {
         }
     }
     crate::claude::code::CLAUDE_DEFAULT_MODEL.to_string()
+}
+
+/// Cửa sổ context Claude theo đúng cách extension Claude Code đọc phản hồi `get_context_usage`:
+/// `autoWindowAhead` (cửa sổ tự động sắp áp dụng) nếu có, rồi `rawMaxTokens`, cuối cùng `maxTokens`.
+fn claude_window(raw: &Value) -> u64 {
+    ["autoWindowAhead", "rawMaxTokens", "maxTokens"]
+        .iter()
+        .map(|k| u(raw, k))
+        .find(|n| *n > 0)
+        .unwrap_or(0)
 }
 
 fn u(v: &Value, key: &str) -> u64 {
@@ -281,7 +306,7 @@ pub(crate) fn parse_claude_with(
         })
         .unwrap_or_default();
     let total = u(raw, "totalTokens");
-    let max = u(raw, "maxTokens");
+    let max = claude_window(raw);
     let percentage = if max > 0 {
         total as f64 * 100.0 / max as f64
     } else {
@@ -593,6 +618,25 @@ mod tests {
         assert_eq!(b.total_tokens, 0);
         assert_eq!(b.percentage, 0.0);
         assert!(b.sections.is_empty() && b.messages.is_none());
+    }
+
+    #[test]
+    fn claude_window_follows_extension_order() {
+        // autoWindowAhead > rawMaxTokens > maxTokens; 0 hoặc thiếu thì bỏ qua
+        assert_eq!(claude_window(&json!({"maxTokens": 1_000_000})), 1_000_000);
+        assert_eq!(
+            claude_window(&json!({"maxTokens": 200_000, "rawMaxTokens": 1_000_000})),
+            1_000_000
+        );
+        assert_eq!(
+            claude_window(&json!({"rawMaxTokens": 1_000_000, "autoWindowAhead": 400_000})),
+            400_000
+        );
+        assert_eq!(
+            claude_window(&json!({"rawMaxTokens": 0, "maxTokens": 200_000})),
+            200_000
+        );
+        assert_eq!(claude_window(&json!({})), 0);
     }
 
     #[test]

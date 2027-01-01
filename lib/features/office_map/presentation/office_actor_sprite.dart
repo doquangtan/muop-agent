@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:muop_agent/core/theme/app_theme.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
+import 'package:muop_agent/features/chat/domain/model_groups.dart';
 import 'package:muop_agent/features/office_map/domain/office_models.dart';
 
 /// Nhãn tiếng Việt cho vai trò cấp bậc [OfficeRank].
@@ -438,6 +439,8 @@ class OfficeActorSpritePainter extends CustomPainter {
       'claude-cli' => scheme.primary,
       'agy' => scheme.tertiary,
       'codex' => scheme.secondary,
+      kOpencodeProvider =>
+        Color.lerp(scheme.tertiary, scheme.secondary, 0.5) ?? scheme.tertiary,
       _ => scheme.surfaceContainerHighest,
     };
     if (actor.activity == OfficeActivity.idle ||

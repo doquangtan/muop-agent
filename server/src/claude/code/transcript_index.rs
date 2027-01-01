@@ -85,7 +85,8 @@ pub(super) fn session_id_of(path: &Path) -> Option<String> {
 /// v10: bản tóm tắt nén ngữ cảnh (`isCompactSummary`) thành bước SYSTEM_MESSAGE, không còn là USER_INPUT.
 /// v12: /compact thủ công là một cặp lệnh và phản hồi, kể cả trong lịch sử cũ.
 /// v13: dòng `[Request interrupted by user…]` thành bước SYSTEM_MESSAGE trong lượt AI, không còn là USER_INPUT.
-pub(super) const INDEX_VERSION: u32 = 13;
+/// v15: tên dự phòng lấy từ tin đầu sau khi gỡ khối `<muop-pm-context>` (PM Mode không còn hiện "Phiên Claude Code").
+pub(super) const INDEX_VERSION: u32 = 15;
 
 /// Khóa fingerprint lưu trong metadata. Có phiên bản nên đổi `INDEX_VERSION` làm mọi chỉ mục cũ bị dựng lại.
 pub(super) fn fp_key(fp: (u64, u64)) -> String {
@@ -416,7 +417,8 @@ fn build_user_step(v: &Value, idx: usize, ts_str: String, session_id: &str) -> O
         return Some(build_compact_step(idx, ts_str));
     }
     let msg = v.get("message")?;
-    let mut text = crate::chat::attachments::strip_handoff_context(&user_text(msg));
+    let (mut text, hidden_handoff) =
+        crate::chat::attachments::split_handoff_context(&user_text(msg));
     if let Some(label) = interrupt_marker_label(&text) {
         return Some(build_interrupt_step(idx, ts_str, label));
     }
@@ -474,6 +476,7 @@ fn build_user_step(v: &Value, idx: usize, ts_str: String, session_id: &str) -> O
         0,
     );
     step.image_count = image_count;
+    step.hidden_pm_context = hidden_handoff;
     let uuid = v.get("uuid").and_then(|x| x.as_str()).unwrap_or("");
     if !uuid.is_empty() && !session_id.is_empty() {
         step.image_urls = (0..image_count)
@@ -564,11 +567,12 @@ fn build_queue_step(v: &Value, idx: usize, ts_str: String) -> Option<AgentStep> 
 
 /// Bước USER_INPUT cho tin nhắn gửi khi lượt đang chạy (xem [`queued_user_text`]). Không mở lượt mới.
 fn build_queued_user_step(v: &Value, idx: usize, ts_str: String) -> Option<AgentStep> {
-    let text = crate::chat::attachments::strip_handoff_context(&queued_user_text(v)?);
+    let (text, hidden_handoff) =
+        crate::chat::attachments::split_handoff_context(&queued_user_text(v)?);
     if text.is_empty() {
         return None;
     }
-    Some(make_step(
+    let mut step = make_step(
         idx,
         "USER_INPUT",
         "USER_EXPLICIT",
@@ -580,7 +584,9 @@ fn build_queued_user_step(v: &Value, idx: usize, ts_str: String) -> Option<Agent
         0,
         0,
         0,
-    ))
+    );
+    step.hidden_pm_context = hidden_handoff;
+    Some(step)
 }
 
 /// Dựng bước PLANNER_RESPONSE từ dòng assistant. None khi không có text, thinking hay tool call.
@@ -869,7 +875,13 @@ fn advance(
                     if !text.starts_with("<local-command") {
                         state.turn_spawn_start = state.spawns.len();
                     }
-                    let clean_first = crate::chat::attachments::strip_handoff_context(&text);
+                    // Tin ở PM Mode luôn mở đầu bằng khối `<muop-pm-context>` (và phong bì sự kiện),
+                    // gỡ trước khi lấy làm tên dự phòng, nếu không mọi tin đều bị bỏ vì bắt đầu bằng `<`.
+                    let (no_pm, _) = crate::delegation::extract_pm_context(&text);
+                    let (no_pm, _) = crate::delegation::strip_pm_event(&no_pm);
+                    let clean_first = crate::chat::attachments::strip_handoff_context(&no_pm)
+                        .trim()
+                        .to_string();
                     if state.first_user_text.is_empty()
                         && !clean_first.is_empty()
                         && !clean_first.starts_with('<')
@@ -1574,6 +1586,27 @@ mod ask_answer_tests {
         assert_eq!(reply.step_type, "PLANNER_RESPONSE");
         assert_eq!(reply.content, "Đã nén ngữ cảnh.");
         assert!(reply.step_index > prompt.step_index);
+    }
+
+    #[test]
+    fn title_falls_back_to_user_text_after_pm_context_block() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("{}.jsonl", uuid::Uuid::new_v4()));
+        let mut file = fs::File::create(&path).unwrap();
+        let mut state = ClaudeState::default();
+        let mut rows = Vec::new();
+        let pm = "<muop-pm-context version=\"11\" mode=\"full\">\nBạn đang ở chế độ PM\n</muop-pm-context>\n\n";
+        for line in [
+            json!({"type":"user","timestamp":"2026-12-28T02:12:40Z","message":{"content":format!("{pm}Kiểm tra max context của extension")}}),
+            json!({"type":"user","timestamp":"2026-12-28T02:13:40Z","message":{"content":format!("{pm}Câu hỏi thứ hai")}}),
+        ] {
+            writeln!(file, "{line}").unwrap();
+            advance(&mut state, &path, "sid", &mut rows).unwrap();
+        }
+        let steps = read_steps(&path, "sid", &rows);
+        let (session, _) = build_session(&path, &state, steps, false);
+        fs::remove_file(path).unwrap();
+        assert_eq!(session.title, "Kiểm tra max context của extension");
     }
 
     #[test]

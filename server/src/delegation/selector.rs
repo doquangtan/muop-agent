@@ -252,6 +252,10 @@ pub fn is_fallback_error(err: &str) -> bool {
         || lower.contains("capacity")
         || lower.contains("không thể khởi chạy")
         || lower.contains("không tìm thấy")
+        || lower.contains("không khởi động được opencode")
+        || lower.contains("không liên lạc được với opencode")
+        || lower.contains("provider.no-route")
+        || lower.contains("model unavailable")
 }
 
 #[cfg(test)]
@@ -649,5 +653,53 @@ mod tests {
         assert!(explicit_block(&ctx, "").is_none());
         assert!(explicit_block(&ceiling_ctx(None), "claude-cli:x").is_none());
         assert!(explicit_block(&SelectionContext::default(), "claude-cli:x").is_none());
+    }
+
+    #[test]
+    fn opencode_models_respect_concurrency_role_complexity_and_ignore_na_quota() {
+        let mut fast = rule(
+            "opencode:opencode/deepseek-v4.1-flash-free#low",
+            true,
+            "backend",
+            1,
+            Some(50),
+        );
+        fast.complexities = vec!["small".to_string(), "medium".to_string()];
+        let mut big = rule(
+            "opencode:muse/muse-glimmer-1.5",
+            true,
+            "frontend",
+            2,
+            Some(80),
+        );
+        big.complexities = vec!["large".to_string()];
+        let s = DelegationSettings {
+            models: vec![fast.clone(), big.clone()],
+            ..Default::default()
+        };
+
+        // Quota n/a (không có trong quota_pct_by_model) không bao giờ chặn dù skip_when_quota_below_pct được bật
+        let mut ctx = SelectionContext {
+            preferred_role_hint: "backend".into(),
+            complexity: "small".into(),
+            ..Default::default()
+        };
+        assert_eq!(select_next_model(&s, &ctx).unwrap(), fast.model);
+
+        // Độ khó large chọn model được gắn nhãn large
+        let large_ctx = SelectionContext {
+            complexity: "large".into(),
+            ..Default::default()
+        };
+        assert_eq!(select_next_model(&s, &large_ctx).unwrap(), big.model);
+
+        // Đạt giới hạn đồng thời (1/1) thì chuyển sang model kế tiếp
+        ctx.running_by_model.insert(fast.model.clone(), 1);
+        assert_eq!(select_next_model(&s, &ctx).unwrap(), big.model);
+
+        // Không bị trần quota của điều phối viên Claude chặn
+        assert!(explicit_block(&ceiling_ctx(Some(10)), &fast.model).is_none());
+        assert!(is_fallback_error("Model unavailable: provider.no-route"));
+        assert!(is_fallback_error("Không liên lạc được với OpenCode"));
     }
 }

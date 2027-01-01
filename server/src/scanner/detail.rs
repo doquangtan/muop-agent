@@ -214,16 +214,24 @@ pub(crate) fn strip_pm_context_in_steps(steps: &mut Vec<AgentStep>) {
             let (clean, hidden_context) = crate::delegation::extract_pm_context(&clean);
             let had_context = hidden_context.is_some();
             if let Some(ctx) = hidden_context {
-                step.hidden_pm_context = ctx;
+                // Khối bàn giao do parser gỡ trước đó (nếu có) đi sau khối PM
+                step.hidden_pm_context = if step.hidden_pm_context.is_empty() {
+                    ctx
+                } else {
+                    format!("{ctx}\n\n{}", step.hidden_pm_context)
+                };
             }
             // Khi PM đứng trước khối bàn giao, parser của provider chưa thấy
             // khối này ở đầu tin. Gỡ nó trước khi sync ghép mã tin theo nội dung.
-            if had_context
-                && clean
-                    .trim_start()
-                    .starts_with(crate::chat::attachments::HANDOFF_CONTEXT_START)
-            {
-                step.content = crate::chat::attachments::strip_handoff_context(&clean);
+            if had_context && crate::chat::attachments::starts_with_handoff_context(&clean) {
+                let (content, handoff) = crate::chat::attachments::split_handoff_context(&clean);
+                step.content = content;
+                if !handoff.is_empty() {
+                    if !step.hidden_pm_context.is_empty() {
+                        step.hidden_pm_context.push_str("\n\n");
+                    }
+                    step.hidden_pm_context.push_str(&handoff);
+                }
                 step.vietnamese_detail = extract_user_request(&step.content);
             } else {
                 step.content = clean;

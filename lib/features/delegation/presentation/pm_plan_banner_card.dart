@@ -10,6 +10,7 @@ import 'package:muop_agent/core/widgets/liquid_glass.dart';
 import 'package:muop_agent/core/widgets/throttled_spinner.dart';
 import 'package:muop_agent/core/widgets/throttled_ticker.dart';
 import 'package:muop_agent/features/chat/domain/chat_entities.dart';
+import 'package:muop_agent/features/chat/domain/model_groups.dart';
 import 'package:muop_agent/features/delegation/data/delegation_repository.dart';
 import 'package:muop_agent/features/delegation/domain/delegation_models.dart';
 import 'package:muop_agent/features/delegation/presentation/coordinator_switch_sheet.dart';
@@ -531,39 +532,51 @@ class _PmPlanBannerCardState extends State<PmPlanBannerCard> {
                         connectEvents: widget.connectEvents,
                       ),
                     ),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 7,
-                        vertical: 3,
-                      ),
-                      decoration: BoxDecoration(
-                        color:
-                            (AiBrand.ofModel(t.assignedModel)?.color ??
-                                    scheme.surfaceContainerHighest)
-                                .withValues(alpha: 0.16),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (AiBrand.ofModel(t.assignedModel)
-                              case final brand?) ...[
-                            AiBrandIcon(brand: brand, size: 11),
-                            const SizedBox(width: 4),
-                          ],
-                          Flexible(
-                            child: Text(
-                              '${t.id}: ${t.shortModelName}',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: textTheme.labelSmall?.copyWith(
-                                fontWeight: FontWeight.w600,
-                                color: AiBrand.ofModel(t.assignedModel)?.color,
-                              ),
-                            ),
+                    child: Builder(
+                      builder: (context) {
+                        final isOpencode = isOpencodeModelId(t.assignedModel);
+                        final brand = isOpencode
+                            ? null
+                            : AiBrand.ofModel(t.assignedModel);
+                        final brandColor = isOpencode
+                            ? opencodeBrandColor(context)
+                            : brand?.color;
+                        return Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 3,
                           ),
-                        ],
-                      ),
+                          decoration: BoxDecoration(
+                            color:
+                                (brandColor ?? scheme.surfaceContainerHighest)
+                                    .withValues(alpha: 0.16),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (isOpencode) ...[
+                                OpencodeBrandIcon(size: 11, color: brandColor),
+                                const SizedBox(width: 4),
+                              ] else if (brand != null) ...[
+                                AiBrandIcon(brand: brand, size: 11),
+                                const SizedBox(width: 4),
+                              ],
+                              Flexible(
+                                child: Text(
+                                  '${t.id}: ${t.shortModelName}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: textTheme.labelSmall?.copyWith(
+                                    fontWeight: FontWeight.w600,
+                                    color: brandColor,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
                     ),
                   ),
                 if (plan.tasks.length > 4)

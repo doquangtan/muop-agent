@@ -775,4 +775,44 @@ mod tests {
         assert!(plain.models_summary[0].contains("Sẵn sàng"));
         assert_ne!(snap.hash_hex(), plain.hash_hex());
     }
+
+    #[test]
+    fn opencode_priority_row_shows_na_quota_role_complexity_and_is_not_blocked() {
+        let settings = DelegationSettings {
+            models: vec![DelegationModelRule {
+                model: "opencode:opencode/deepseek-v4.1-flash-free#low".into(),
+                enabled: true,
+                role_hint: "backend".into(),
+                max_concurrent: 2,
+                skip_when_quota_below_pct: Some(50),
+                complexities: vec!["small".into(), "medium".into()],
+            }],
+            ..Default::default()
+        };
+        let guard = CeilingView {
+            coordinator_model: "claude-cli:claude-opus-5-5-high".into(),
+            state: super::super::quota_guard::CeilingState {
+                ceiling_pct: 20,
+                remaining_pct: Some(5),
+            },
+        };
+        let snap = PmSnapshot::build_with_guard(
+            &settings,
+            "root",
+            "root",
+            "/tmp/p",
+            0,
+            0,
+            0,
+            &HashMap::new(),
+            &HashMap::new(),
+            &guard,
+        );
+        let row = &snap.models_summary[0];
+        assert!(row.contains("opencode:opencode/deepseek-v4.1-flash-free#low"));
+        assert!(row.contains("`backend`"));
+        assert!(row.contains("`small, medium`"));
+        assert!(row.contains("Sẵn sàng (quota n/a)"), "{row}");
+        assert!(row.contains("0/2"), "{row}");
+    }
 }

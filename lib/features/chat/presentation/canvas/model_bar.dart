@@ -1,7 +1,7 @@
 part of '../chat_canvas_view.dart';
 
 /// Tra cứu giới hạn context (token tối đa) cho [selectedModel] hoặc [contextModel].
-/// Tự bỏ hậu tố tài khoản sandbox sau `@` và hậu tố mức suy luận cuối cùng sau `-`.
+/// Tự bỏ hậu tố tài khoản sandbox sau `@`, biến thể opencode sau `#` và hậu tố mức suy luận cuối cùng sau `-`.
 int resolveModelContextLimit(
   Map<String, int> limits,
   String selectedModel, [
@@ -13,6 +13,14 @@ int resolveModelContextLimit(
     if (clean.isEmpty) continue;
     final direct = limits[clean];
     if (direct != null && direct > 0) return direct;
+    if (isOpencodeModelId(clean)) {
+      final parsed = parseOpencodeModelId(clean);
+      if (parsed != null) {
+        final baseLimit = limits[parsed.baseId];
+        if (baseLimit != null && baseLimit > 0) return baseLimit;
+      }
+      continue;
+    }
     final dash = clean.lastIndexOf('-');
     if (dash > 0) {
       final base = clean.substring(0, dash);
@@ -84,10 +92,11 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
   /// Model thuộc Claude Code CLI (id dạng `claude-cli:<alias>`).
   bool _isClaudeCliModel(String modelId) => modelId.startsWith('claude-cli:');
 
-  /// Model thuộc Claude Code CLI (`claude-cli:`), OpenAI Codex (`codex:`), hoặc Antigravity (`agy:`).
+  /// Model thuộc Claude Code CLI (`claude-cli:`), OpenAI Codex (`codex:`), opencode (`opencode:`), hoặc Antigravity (`agy:`).
   String _providerKeyOfModel(String modelId) {
     if (modelId.startsWith('claude-cli:')) return 'claude';
     if (modelId.startsWith('codex:')) return 'codex';
+    if (isOpencodeModelId(modelId)) return kOpencodeProvider;
     return 'agy';
   }
 
@@ -223,12 +232,13 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     return null;
   }
 
-  /// Nhóm theo 3 CLI theo thứ tự: `Claude`, `Agy`, `Codex`. Chỉ giữ các CLI có ít nhất một model.
+  /// Nhóm theo 4 CLI theo thứ tự: `Claude`, `Agy`, `Codex`, `opencode`. Chỉ giữ các CLI có ít nhất một model.
   List<_CliModelBucket> _buildCliBuckets(List<ModelGroup> groups) {
     const defs = [
       (id: 'local:claude', label: 'Claude', provider: 'claude'),
       (id: 'local:agy', label: 'Agy', provider: 'agy'),
       (id: 'local:codex', label: 'Codex', provider: 'codex'),
+      (id: 'local:opencode', label: 'opencode', provider: kOpencodeProvider),
     ];
     final buckets = <_CliModelBucket>[];
     for (final d in defs) {
@@ -301,9 +311,13 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
         current?.label ?? _formatModelLabel(widget.selectedModel);
 
     final locked = _isComposerLocked || _isPmControlsLocked;
-    // Màu chủ đạo của hãng (Claude/Codex/Antigravity) cho tên model, icon và mức suy nghĩ
-    final brand = AiBrand.ofModel(widget.selectedModel);
-    final brandColor = brand?.color ?? colorScheme.primary;
+    // Màu chủ đạo của hãng (Claude/Codex/Antigravity) hoặc token `tertiary` cho opencode
+    final isOpencode = isOpencodeModelId(widget.selectedModel);
+    final brand = isOpencode ? null : AiBrand.ofModel(widget.selectedModel);
+    final brandColor = isOpencode
+        ? colorScheme.tertiary
+        : (brand?.color ?? colorScheme.primary);
+    final hasBrandAccent = isOpencode || brand != null;
     final name = ConstrainedBox(
       constraints: BoxConstraints(maxWidth: isMobile ? 112 : 200),
       child: Text(
@@ -313,7 +327,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
         style: textTheme.labelSmall?.copyWith(
           fontSize: compact ? 11 : null,
           fontWeight: compact ? FontWeight.w700 : FontWeight.w800,
-          color: brand == null ? colorScheme.onSurface : brandColor,
+          color: hasBrandAccent ? brandColor : colorScheme.onSurface,
         ),
       ),
     );
@@ -321,7 +335,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
       key: const Key('model-selector-button'),
       enabled: !locked,
       tooltip: currentCli == null
-          ? 'Chọn model: Claude Code CLI, Antigravity (agy) hoặc Codex'
+          ? 'Chọn model: Claude Code CLI, Antigravity (agy), Codex hoặc opencode'
           : 'Chọn model (${currentCli.label} · $groupLabel)',
       constraints: const BoxConstraints(minWidth: 220, maxWidth: 320),
       onOpened: () {
@@ -367,7 +381,9 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
         children: [
           // Mobile hoặc khung chat hẹp: bỏ icon để cụm model nhỏ gọn, nhường chỗ cho quota
           if (!compact) ...[
-            if (brand != null)
+            if (isOpencode)
+              OpencodeBrandIcon(size: 14, color: brandColor)
+            else if (brand != null)
               AiBrandIcon(brand: brand, size: 14)
             else
               Icon(Icons.memory_rounded, size: 13.5, color: brandColor),
@@ -395,7 +411,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
               key: const Key('model-effort-selector-button'),
               enabled: !locked,
               tooltip:
-                  'Mức suy luận ${ModelGroup.effortLabel(effort ?? kDefaultModelEffort)}',
+                  'Mức suy luận ${effort != null ? ModelGroup.effortLabel(effort) : (isOpencode ? 'Mặc định' : ModelGroup.effortLabel(kDefaultModelEffort))}',
               onOpened: () => _openedMenuToken = _conversationActionToken,
               onSelected: (modelId) {
                 if (_isComposerLocked ||
@@ -410,7 +426,9 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
                   PopupMenuItem<String>(
                     value: option.id,
                     child: Text(
-                      ModelGroup.effortLabel(option.effort ?? ''),
+                      option.effort == null && isOpencode
+                          ? 'Mặc định'
+                          : ModelGroup.effortLabel(option.effort ?? ''),
                       style: TextStyle(
                         fontWeight: option.id == widget.selectedModel
                             ? FontWeight.w800
@@ -434,9 +452,13 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Text(
-                            ModelGroup.effortLabel(
-                              effort ?? kDefaultModelEffort,
-                            ),
+                            effort != null
+                                ? ModelGroup.effortLabel(effort)
+                                : (isOpencode
+                                      ? 'Mặc định'
+                                      : ModelGroup.effortLabel(
+                                          kDefaultModelEffort,
+                                        )),
                             style: textTheme.labelSmall?.copyWith(
                               fontSize: compact ? 10.5 : null,
                               fontWeight: FontWeight.w800,
@@ -521,6 +543,13 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
 
   /// Báo cáo quota cho thanh đầu chat. Khi đang chọn tài khoản sandbox tuyệt đối không rơi về số của Main.
   QuotaReport? get _activeQuotaReport {
+    if (_quotaProvider == kOpencodeProvider) {
+      return const QuotaReport(
+        provider: kOpencodeProvider,
+        groups: [],
+        error: 'Không có dữ liệu quota',
+      );
+    }
     final sbId = _activeSandboxQuotaAccountId;
     if (sbId != null) {
       return _sandboxQuotaAccountId == sbId &&
@@ -627,6 +656,7 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
   /// Fallback về `quotaScope` nếu chưa chọn model.
   String get _quotaProvider {
     if (widget.selectedModel.isNotEmpty && widget.selectedModel != 'default') {
+      if (isOpencodeModelId(widget.selectedModel)) return kOpencodeProvider;
       return quotaScopeFromModel(widget.selectedModel);
     }
     if (widget.quotaScope.isNotEmpty) return widget.quotaScope;
@@ -641,6 +671,13 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
     String error,
   })
   _resolveQuota(QuotaReport? report, String provider, String model) {
+    if (provider == kOpencodeProvider) {
+      return (
+        primaryGroup: null,
+        fiveHourBucket: null,
+        error: 'Không có dữ liệu quota',
+      );
+    }
     final error = report == null
         ? 'Chưa lấy được dữ liệu quota'
         : (report.error.isEmpty ? 'Không có dữ liệu quota' : report.error);
@@ -980,7 +1017,11 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
                 : Tooltip(
                     message: resolved.error,
                     child: Text(
-                      quotaLoading ? 'Quota…' : 'Quota —',
+                      _quotaProvider == kOpencodeProvider
+                          ? ((isMobile || narrow)
+                                ? 'Không có quota'
+                                : 'Không có dữ liệu quota')
+                          : (quotaLoading ? 'Quota…' : 'Quota —'),
                       style: textTheme.labelSmall?.copyWith(
                         fontSize: 10.5,
                         color: colorScheme.onSurfaceVariant,
@@ -1281,7 +1322,14 @@ extension _CanvasExtModelBar on _ChatCanvasViewState {
         : [_quotaProvider];
     showQuotaDetailSheet(context, [
       for (final p in providers)
-        widget.quotaReports[p] ?? QuotaReport.missing(p),
+        if (p == kOpencodeProvider)
+          const QuotaReport(
+            provider: kOpencodeProvider,
+            groups: [],
+            error: 'Không có dữ liệu quota',
+          )
+        else
+          widget.quotaReports[p] ?? QuotaReport.missing(p),
     ], onRecheckAgyVerification: widget.onRecheckAgyVerification);
   }
 }
@@ -1308,8 +1356,18 @@ class _CliModelBucket {
     return provider;
   }
 
-  /// Hãng của CLI (màu chủ đạo + biểu tượng); `agy` và provider lạ đều là Antigravity.
+  bool get isOpencode => provider == kOpencodeProvider;
+
+  /// Hãng của CLI (màu chủ đạo + biểu tượng); `agy` và provider lạ (trừ `opencode`) là Antigravity.
   AiBrand get brand => AiBrand.ofProviderKey(provider) ?? AiBrand.antigravity;
+
+  Color accentColor(ColorScheme colorScheme) =>
+      isOpencode ? colorScheme.tertiary : brand.color;
+
+  Widget buildIcon(ColorScheme colorScheme, {double size = 14, Color? color}) =>
+      isOpencode
+      ? OpencodeBrandIcon(size: size, color: color ?? colorScheme.tertiary)
+      : AiBrandIcon(brand: brand, size: size, color: color);
 }
 
 /// Nội dung popup chọn model 2 bậc bên trong `PopupMenuButton`:
@@ -1369,6 +1427,14 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
     Future<QuotaSnapshot?>? local;
     for (final bucket in widget.buckets) {
       final scope = bucket.quotaScope;
+      if (bucket.isOpencode) {
+        _reports[scope] = const QuotaReport(
+          provider: kOpencodeProvider,
+          groups: [],
+          error: 'Không có dữ liệu quota',
+        );
+        continue;
+      }
       // Có số cũ thì giữ hiện cho tới khi số mới về, không nháy "đang tải"
       _reports.putIfAbsent(
         scope,
@@ -1485,7 +1551,7 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
     _CliModelBucket bucket,
   ) {
     final isCurrent = bucket.id == widget.currentCliId;
-    final accent = bucket.brand.color;
+    final accent = bucket.accentColor(colorScheme);
     final report = _reports[bucket.quotaScope];
     final selected = isCurrent ? widget.selectedGroupId : null;
     final resolved = _CanvasExtModelBar._resolveQuota(
@@ -1504,7 +1570,7 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
           padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 2),
           child: Row(
             children: [
-              AiBrandIcon(brand: bucket.brand, size: 17),
+              bucket.buildIcon(colorScheme, size: 17),
               const SizedBox(width: 8),
               Expanded(
                 flex: 2,
@@ -1540,25 +1606,41 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
               const SizedBox(width: 6),
               Expanded(
                 flex: 3,
-                child: Row(
-                  spacing: 4,
-                  children: [
-                    Expanded(
-                      child: _buildCliQuota(
-                        'Tuần',
-                        resolved.primaryGroup?.weeklyBucket,
-                        loading: report?.loading == true,
+                child: bucket.isOpencode
+                    ? Tooltip(
+                        message: 'Không có dữ liệu quota',
+                        child: Text(
+                          'Không có quota',
+                          key: Key('cli-quota-none-${bucket.id}'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.right,
+                          style: textTheme.labelSmall?.copyWith(
+                            fontSize: 10.5,
+                            color: colorScheme.onSurfaceVariant,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      )
+                    : Row(
+                        spacing: 4,
+                        children: [
+                          Expanded(
+                            child: _buildCliQuota(
+                              'Tuần',
+                              resolved.primaryGroup?.weeklyBucket,
+                              loading: report?.loading == true,
+                            ),
+                          ),
+                          Expanded(
+                            child: _buildCliQuota(
+                              '5h',
+                              resolved.fiveHourBucket,
+                              loading: report?.loading == true,
+                            ),
+                          ),
+                        ],
                       ),
-                    ),
-                    Expanded(
-                      child: _buildCliQuota(
-                        '5h',
-                        resolved.fiveHourBucket,
-                        loading: report?.loading == true,
-                      ),
-                    ),
-                  ],
-                ),
               ),
               const SizedBox(width: 4),
               Icon(
@@ -1672,7 +1754,7 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
     TextTheme textTheme,
     _CliModelBucket bucket,
   ) {
-    final accent = bucket.brand.color;
+    final accent = bucket.accentColor(colorScheme);
     final canGoBack = widget.buckets.length > 1;
     final headerContent = Padding(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
@@ -1682,7 +1764,7 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
             Icon(Icons.arrow_back_rounded, size: 16, color: accent),
             const SizedBox(width: 8),
           ],
-          AiBrandIcon(brand: bucket.brand, size: 15),
+          bucket.buildIcon(colorScheme, size: 15),
           const SizedBox(width: 8),
           Expanded(
             child: Text(
@@ -1699,6 +1781,39 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
       ),
     );
 
+    final modelItems = <Widget>[];
+    if (bucket.isOpencode) {
+      String? lastPid;
+      for (final group in bucket.groups) {
+        final pid = opencodeProviderIdOf(group.id);
+        final groupKey = pid.isEmpty ? kOpencodeProvider : pid;
+        if (groupKey != lastPid) {
+          lastPid = groupKey;
+          modelItems.add(
+            Padding(
+              key: Key('opencode-provider-header-$groupKey'),
+              padding: const EdgeInsets.fromLTRB(14, 10, 14, 2),
+              child: Text(
+                opencodeProviderLabel(groupKey),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: textTheme.labelSmall?.copyWith(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w700,
+                  color: colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+          );
+        }
+        modelItems.add(_buildModelRow(colorScheme, textTheme, bucket, group));
+      }
+    } else {
+      for (final group in bucket.groups) {
+        modelItems.add(_buildModelRow(colorScheme, textTheme, bucket, group));
+      }
+    }
+
     return Column(
       key: ValueKey('model-step-${bucket.id}'),
       mainAxisSize: MainAxisSize.min,
@@ -1713,8 +1828,7 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
         else
           headerContent,
         const Divider(height: 1),
-        for (final group in bucket.groups)
-          _buildModelRow(colorScheme, textTheme, bucket, group),
+        ...modelItems,
       ],
     );
   }
@@ -1726,7 +1840,7 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
     ModelGroup group,
   ) {
     final isCurrent = group.id == widget.selectedGroupId;
-    final accent = bucket.brand.color;
+    final accent = bucket.accentColor(colorScheme);
     return InkWell(
       key: Key('model-option-${group.id}'),
       onTap: () => Navigator.of(context).pop(group.id),
@@ -1734,8 +1848,8 @@ class _TwoStepModelMenuEntryState extends State<_TwoStepModelMenuEntry> {
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
         child: Row(
           children: [
-            AiBrandIcon(
-              brand: bucket.brand,
+            bucket.buildIcon(
+              colorScheme,
               size: 15,
               color: isCurrent ? accent : accent.withValues(alpha: 0.7),
             ),

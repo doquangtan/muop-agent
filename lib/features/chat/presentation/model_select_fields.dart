@@ -97,7 +97,11 @@ class ModelSelectFields extends StatelessWidget {
                 for (final o in current.options)
                   DropdownMenuItem(
                     value: o.id,
-                    child: Text(ModelGroup.effortLabel(o.effort ?? '—')),
+                    child: Text(
+                      o.effort == null && isOpencodeModelId(o.id)
+                          ? 'Mặc định'
+                          : ModelGroup.effortLabel(o.effort ?? '—'),
+                    ),
                   ),
               ],
               onChanged: enabled
