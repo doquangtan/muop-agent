@@ -467,7 +467,12 @@ async fn handoff_inner(state: AppState, req: HandoffRequest) -> ChatSendResponse
                 .collect();
             (
                 row.target_conversation_id.clone(),
-                build_delta_prompt(&delta, &prompt, Some(&share_url(&src))),
+                if super::is_cli_passthrough_command(&prompt) {
+                    // Lệnh của CLI (`/compact`) phải đứng đầu tin: không kèm delta, delta để lượt sau
+                    prompt.trim().to_string()
+                } else {
+                    build_delta_prompt(&delta, &prompt, Some(&share_url(&src)))
+                },
             )
         }
         None => {
@@ -567,7 +572,11 @@ async fn handoff_inner(state: AppState, req: HandoffRequest) -> ChatSendResponse
         src_conversation_id: src.clone(),
         target_provider: model_key.clone(),
         target_conversation_id: target.clone(),
-        src_synced_step: src_last,
+        // Lượt lệnh CLI không mang delta: giữ mốc cũ để delta đi kèm tin thường kế tiếp
+        src_synced_step: match link.as_ref() {
+            Some(row) if super::is_cli_passthrough_command(&prompt) => row.src_synced_step,
+            _ => src_last,
+        },
         created_at: created_at.clone(),
         updated_at: now.clone(),
     });

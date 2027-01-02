@@ -1990,6 +1990,86 @@ void main() {
   );
 
   testWidgets(
+    'sidebar: Xem thêm mỗi lần 5, có nút thu gọn, menu ... thu gọn tất cả và giữ trạng thái khi project đổi chỗ',
+    (tester) async {
+      // Màn đủ cao để cả hai project và các nút Xem thêm nằm trong khung nhìn sidebar
+      final env = await pumpDashboard(tester);
+      tester.view.physicalSize = const Size(1400, 2600);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      await tester.pump();
+      List<SessionSummary> build({bool bFirst = false}) {
+        final a = [
+          for (var i = 0; i < 12; i++)
+            _summary(
+              'a-$i',
+              'Alpha $i',
+              projectName: 'proj-a',
+              projectPath: '/ws/proj-a',
+              updatedAt: _t0.subtract(Duration(minutes: i + (bFirst ? 60 : 0))),
+            ),
+        ];
+        final b = [
+          for (var i = 0; i < 2; i++)
+            _summary(
+              'b-$i',
+              'Beta $i',
+              projectName: 'proj-b',
+              projectPath: '/ws/proj-b',
+              updatedAt: _t0.subtract(Duration(minutes: i + (bFirst ? 0 : 60))),
+              isRunning: bFirst && i == 0,
+            ),
+        ];
+        return [...a, ...b];
+      }
+
+      env.sessionsRepo.remoteSummariesToReturn = build();
+      env.sessionsRepo.emitSummaries(build());
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+
+      final more = find.byKey(const Key('sidebar-show-more-proj-a'));
+      final collapse = find.byKey(const Key('sidebar-collapse-list-proj-a'));
+      expect(find.text('Alpha 4'), findsOneWidget);
+      expect(find.text('Alpha 5'), findsNothing);
+      expect(collapse, findsNothing);
+
+      // Mỗi lần bấm hiện thêm 5 conversation
+      await tester.tap(more);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('Alpha 9'), findsOneWidget);
+      expect(find.text('Alpha 10'), findsNothing);
+      expect(collapse, findsOneWidget);
+
+      // Nút thu gọn đưa về 5
+      await tester.pump(const Duration(seconds: 1));
+      await tester.tap(collapse);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('Alpha 5'), findsNothing);
+      await tester.tap(more);
+      await tester.pump(const Duration(milliseconds: 250));
+
+      // Conversation đang chạy của proj-b đẩy proj-b lên đầu: proj-a vẫn giữ 10 dòng đang hiện
+      env.sessionsRepo.remoteSummariesToReturn = build(bFirst: true);
+      env.sessionsRepo.emitSummaries(build(bFirst: true));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('Alpha 9'), findsOneWidget);
+      expect(find.text('Alpha 10'), findsNothing);
+
+      // Menu ... của WORKSPACES: thu gọn tất cả project
+      await tester.tap(find.byKey(const Key('sidebar-workspaces-menu')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byKey(const Key('sidebar-collapse-all')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('Alpha 3'), findsNothing);
+      expect(find.text('Beta 1'), findsNothing);
+    },
+  );
+
+  testWidgets(
     'nút Clean trên sidebar kiểm tra, hỏi xác nhận, dọn vào Thùng rác và đối soát GET (không kẹt khi lỗi)',
     (tester) async {
       final env = await pumpDashboard(tester);
@@ -2008,8 +2088,16 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 250));
 
-      final cleanBtn = find.byKey(const Key('sidebar-clean-conversations'));
-      expect(cleanBtn, findsOneWidget);
+      final menuBtn = find.byKey(const Key('sidebar-workspaces-menu'));
+      final cleanItem = find.byKey(const Key('sidebar-clean-conversations'));
+      Future<void> tapClean() async {
+        await tester.tap(menuBtn);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.tap(cleanItem);
+      }
+
+      expect(menuBtn, findsOneWidget);
 
       // 1. Khi không có conversation cũ cần dọn -> báo ngay, không mở hộp xác nhận
       final previewEmpty = Completer<CleanOldConversationsResult>();
@@ -2018,11 +2106,13 @@ void main() {
         required dryRun,
       }) => previewEmpty.future;
 
-      await tester.tap(cleanBtn);
+      await tapClean();
       await tester.pump();
       // Phản hồi ngay trong khung hình đầu + chống bấm đúp
       expect(find.text('Đang kiểm tra…'), findsOneWidget);
-      await tester.tap(cleanBtn);
+      // Đang bận: menu được thay bằng nhãn trạng thái nên không bấm đúp được
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(menuBtn, findsNothing);
       await tester.pump();
       expect(env.sessionsRepo.cleanCalls, hasLength(1));
       expect(env.sessionsRepo.cleanCalls.single.dryRun, isTrue);
@@ -2038,7 +2128,7 @@ void main() {
       );
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 200));
-      expect(find.text('Clean'), findsOneWidget);
+      expect(menuBtn, findsOneWidget);
       expect(find.byKey(const Key('clean-old-confirm')), findsNothing);
 
       // 2. Có 1 conversation cũ -> mở hộp xác nhận, bấm Hủy không gọi dọn thật
@@ -2058,7 +2148,7 @@ void main() {
                 : 'Đã chuyển 1 conversation quá 30 ngày vào Thùng rác',
           );
 
-      await tester.tap(cleanBtn);
+      await tapClean();
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 200));
       expect(find.text('Dọn conversation cũ?'), findsOneWidget);
@@ -2068,7 +2158,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 200));
       expect(env.sessionsRepo.cleanCalls, hasLength(1));
-      expect(find.text('Clean'), findsOneWidget);
+      expect(menuBtn, findsOneWidget);
 
       // 3. Bấm xác nhận -> hiện "Đang dọn…", chờ máy chủ xác nhận rồi đối soát GET
       env.sessionsRepo.cleanCalls.clear();
@@ -2089,7 +2179,7 @@ void main() {
             return execCompleter.future;
           };
 
-      await tester.tap(cleanBtn);
+      await tapClean();
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 200));
       final beforeSummariesCalls = env.sessionsRepo.fetchRemoteSummariesCalls;
@@ -2109,7 +2199,7 @@ void main() {
       );
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 250));
-      expect(find.text('Clean'), findsOneWidget);
+      expect(menuBtn, findsOneWidget);
       expect(env.sessionsRepo.cleanCalls.map((c) => c.dryRun).toList(), [
         true,
         false,
@@ -2126,10 +2216,10 @@ void main() {
                 ok: false,
                 error: 'Không kết nối được máy chủ',
               );
-      await tester.tap(cleanBtn);
+      await tapClean();
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 200));
-      expect(find.text('Clean'), findsOneWidget);
+      expect(menuBtn, findsOneWidget);
     },
   );
 }

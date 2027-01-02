@@ -352,7 +352,7 @@ fn inject_pm_context_with(
     request_pm_mode: bool,
     provider_source: &str,
 ) -> (String, Option<(String, String, String, String)>) {
-    if !settings.enabled {
+    if !settings.enabled || chat::is_cli_passthrough_command(user_text) {
         return (user_text.to_string(), None);
     }
     let clean_cid = conv_id.trim();

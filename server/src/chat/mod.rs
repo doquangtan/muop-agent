@@ -23,6 +23,14 @@ use tokio::process::Command;
 use tokio::sync::oneshot;
 use tokio::time::{timeout, Duration};
 
+/// Lệnh slash do chính CLI xử lý (không phải văn bản cho model): phải là chữ đầu tiên của tin nhắn.
+/// Không được chèn khối ngữ cảnh (PM, delta bàn giao) phía trước, nếu không CLI coi đó là chữ thường
+/// và model trả lời "tôi không tự chạy được /compact".
+pub fn is_cli_passthrough_command(text: &str) -> bool {
+    let first = text.split_whitespace().next().unwrap_or("");
+    matches!(first, "/compact")
+}
+
 /// Tiền tố id model để UI chọn đúng backend (phải khớp với `scanner::default_models`)
 pub const AGY_PREFIX: &str = "agy:";
 pub const CLAUDE_PREFIX: &str = "claude-cli:";
@@ -78,3 +86,22 @@ pub use provider::*;
 pub use start::*;
 pub use state::*;
 use turn::*;
+
+#[cfg(test)]
+mod passthrough_command_tests {
+    use super::is_cli_passthrough_command;
+
+    #[test]
+    fn compact_is_passthrough_with_or_without_args() {
+        assert!(is_cli_passthrough_command("/compact"));
+        assert!(is_cli_passthrough_command("  /compact giữ kế hoạch "));
+    }
+
+    #[test]
+    fn ordinary_text_and_other_slashes_are_not_passthrough() {
+        assert!(!is_cli_passthrough_command("hãy /compact giúp tôi"));
+        assert!(!is_cli_passthrough_command("/plan làm X"));
+        assert!(!is_cli_passthrough_command("/compactor"));
+        assert!(!is_cli_passthrough_command(""));
+    }
+}

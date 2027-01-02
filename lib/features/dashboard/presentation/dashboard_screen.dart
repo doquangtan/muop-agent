@@ -356,7 +356,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
   String? _selectedSessionId;
   bool _isLoading = true;
   String _searchQuery = '';
-  final Set<String> _expandedProjects = {};
+
+  /// Số conversation đang hiện theo tên project (mặc định 5, mỗi lần "Xem thêm" cộng 5)
+  final Map<String, int> _visibleSessionCounts = {};
+
+  /// Trạng thái mở/đóng từng project do người dùng tự chọn; khóa theo tên để thứ tự project đổi
+  /// (conversation đang chạy đẩy project lên đầu) không làm đổi trạng thái của project khác
+  final Map<String, bool> _folderOpen = {};
+  final Map<String, ExpansibleController> _folderControllers = {};
 
   /// Đang gửi lệnh xóa: hiện "Đang xóa…" và khóa menu (chống bấm đúp)
   final Set<String> _deletingSessionIds = {};
@@ -1125,6 +1132,26 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     }
     await _reconcileAfterDelete(removedSessionId: session.id);
     _showDeleteMessage('Đã xóa conversation');
+  }
+
+  /// Thu gọn mọi project trong sidebar (có animation với tile đang hiển thị) và ghi nhớ lựa chọn
+  /// cho cả các tile đang ngoài khung nhìn.
+  void _collapseAllWorkspaces() {
+    setState(() {
+      for (final p in _projects) {
+        _folderOpen[p.name] = false;
+      }
+      for (final name in _folderControllers.keys) {
+        _folderOpen[name] = false;
+      }
+    });
+    for (final c in _folderControllers.values) {
+      try {
+        if (c.isExpanded) c.collapse();
+      } catch (_) {
+        // Tile đã ra khỏi khung nhìn (chưa/không còn gắn controller): trạng thái đã ghi ở _folderOpen
+      }
+    }
   }
 
   /// Dọn các conversation quá 30 ngày không tương tác và không ghim vào Thùng rác.
@@ -5158,69 +5185,94 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
                 spacing: 2,
                 runSpacing: 2,
                 children: [
-                  Tooltip(
-                    message: 'Dọn conversation quá 1 tháng không tương tác, không ghim vào Thùng rác',
-                    child: InkWell(
-                      key: const Key('sidebar-clean-conversations'),
-                      borderRadius: BorderRadius.circular(4),
-                      onTap: _cleaningOldConversations
-                          ? null
-                          : _cleanOldConversations,
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 2,
-                        ),
-                        child: AnimatedSwitcher(
-                          duration: reduceMotionOf(context)
-                              ? Duration.zero
-                              : const Duration(milliseconds: 160),
-                          child: _cleaningOldConversations
-                              ? Row(
-                                  key: ValueKey(
-                                    'clean-busy-$_cleaningStatusLabel',
+                  AnimatedSwitcher(
+                    duration: reduceMotionOf(context)
+                        ? Duration.zero
+                        : const Duration(milliseconds: 160),
+                    child: _cleaningOldConversations
+                        ? Padding(
+                            key: ValueKey('clean-busy-$_cleaningStatusLabel'),
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                ThrottledSpinner(
+                                  size: 11,
+                                  strokeWidth: 1.6,
+                                  color: colorScheme.onSurfaceVariant,
+                                ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  _cleaningStatusLabel,
+                                  style: textTheme.labelSmall?.copyWith(
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 10.5,
+                                    color: colorScheme.onSurfaceVariant,
                                   ),
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    ThrottledSpinner(
-                                      size: 11,
-                                      strokeWidth: 1.6,
-                                      color: colorScheme.onSurfaceVariant,
-                                    ),
-                                    const SizedBox(width: 4),
-                                    Text(
-                                      _cleaningStatusLabel,
-                                      style: textTheme.labelSmall?.copyWith(
-                                        fontWeight: FontWeight.w600,
-                                        fontSize: 10.5,
-                                        color: colorScheme.onSurfaceVariant,
-                                      ),
-                                    ),
-                                  ],
-                                )
-                              : Row(
-                                  key: const ValueKey('clean-idle'),
+                                ),
+                              ],
+                            ),
+                          )
+                        : PopupMenuButton<String>(
+                            key: const Key('sidebar-workspaces-menu'),
+                            tooltip: 'Tùy chọn Workspaces',
+                            padding: EdgeInsets.zero,
+                            iconSize: 15,
+                            constraints: const BoxConstraints(
+                              minWidth: 32,
+                              minHeight: 24,
+                            ),
+                            icon: Icon(
+                              Icons.more_horiz_rounded,
+                              size: 15,
+                              color: colorScheme.onSurfaceVariant,
+                            ),
+                            onSelected: (value) {
+                              switch (value) {
+                                case 'collapse-all':
+                                  _collapseAllWorkspaces();
+                                case 'clean':
+                                  unawaited(_cleanOldConversations());
+                              }
+                            },
+                            itemBuilder: (context) => [
+                              PopupMenuItem<String>(
+                                key: const Key('sidebar-collapse-all'),
+                                value: 'collapse-all',
+                                child: Row(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
                                     Icon(
-                                      Icons.cleaning_services_outlined,
-                                      size: 12.5,
+                                      Icons.unfold_less_rounded,
+                                      size: 17,
                                       color: colorScheme.onSurfaceVariant,
                                     ),
-                                    const SizedBox(width: 3),
-                                    Text(
-                                      'Clean',
-                                      style: textTheme.labelSmall?.copyWith(
-                                        fontWeight: FontWeight.w700,
-                                        fontSize: 10.5,
-                                        color: colorScheme.onSurfaceVariant,
-                                      ),
-                                    ),
+                                    const SizedBox(width: 8),
+                                    const Text('Thu gọn tất cả project'),
                                   ],
                                 ),
-                        ),
-                      ),
-                    ),
+                              ),
+                              PopupMenuItem<String>(
+                                key: const Key('sidebar-clean-conversations'),
+                                value: 'clean',
+                                child: Tooltip(
+                                  message: 'Dọn conversation quá 1 tháng không tương tác, không ghim vào Thùng rác',
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        Icons.cleaning_services_outlined,
+                                        size: 17,
+                                        color: colorScheme.onSurfaceVariant,
+                                      ),
+                                      const SizedBox(width: 8),
+                                      const Text('Clean'),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
                   ),
                   InkWell(
                     borderRadius: BorderRadius.circular(4),
@@ -5262,6 +5314,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
           child: ListView.builder(
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
             itemCount: projectNames.length,
+            findChildIndexCallback: (key) {
+              if (key is! ValueKey<String>) return null;
+              final i = projectNames.indexWhere(
+                (n) => key.value == 'ws-folder-$n',
+              );
+              return i < 0 ? null : i;
+            },
             itemBuilder: (context, index) {
               final projName = projectNames[index];
               final projSessions = groupedByProject[projName] ?? const [];
@@ -5644,7 +5703,15 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
     return Theme(
       data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
       child: ExpansionTile(
-        initiallyExpanded: projectSessions.isNotEmpty || hasSelected,
+        key: ValueKey('ws-folder-${project.name}'),
+        controller: _folderControllers.putIfAbsent(
+          project.name,
+          ExpansibleController.new,
+        ),
+        initiallyExpanded:
+            _folderOpen[project.name] ??
+            (projectSessions.isNotEmpty || hasSelected),
+        onExpansionChanged: (open) => _folderOpen[project.name] = open,
         tilePadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 0),
         childrenPadding: const EdgeInsets.only(left: 10, right: 4, bottom: 4),
         visualDensity: VisualDensity.compact,
@@ -5799,89 +5866,133 @@ class _DashboardScreenState extends ConsumerState<DashboardScreenView>
             )
           else ...[
             () {
+              const int pageSize = 5;
               final int totalSessions = projectSessions.length;
-              final bool hasOverflow = totalSessions > 5;
-              final bool isExpanded =
-                  _expandedProjects.contains(project.name) ||
-                  _searchQuery.isNotEmpty;
-              final visibleSessions = (isExpanded || !hasOverflow)
-                  ? projectSessions
-                  : projectSessions.take(5).toList();
-              final int remainingCount = totalSessions - 5;
+              final bool searching = _searchQuery.isNotEmpty;
+              final int wantedCount =
+                  _visibleSessionCounts[project.name] ?? pageSize;
+              final int visibleCount = searching || wantedCount > totalSessions
+                  ? totalSessions
+                  : wantedCount;
+              final visibleSessions = projectSessions
+                  .take(visibleCount)
+                  .toList();
+              final int remainingCount = totalSessions - visibleCount;
+              final bool canShowMore = remainingCount > 0;
+              final bool canCollapse = visibleCount > pageSize;
 
-              return Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  for (final session in visibleSessions)
-                    _buildSidebarConversationItem(
-                      context,
-                      session,
-                      !_isNewConversationMode &&
-                          session.id == _selectedSessionId,
-                      closeDrawerOnTap: closeDrawerOnTap,
+              Widget pill({
+                required Key key,
+                required IconData icon,
+                required String label,
+                required VoidCallback onTap,
+              }) {
+                return InkWell(
+                  key: key,
+                  borderRadius: BorderRadius.circular(6),
+                  onTap: onTap,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 5,
                     ),
-                  if (hasOverflow && _searchQuery.isEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(
-                        top: 2,
-                        bottom: 4,
-                        left: 4,
-                        right: 4,
+                    decoration: BoxDecoration(
+                      color: colorScheme.surfaceContainerHighest.withAlpha(90),
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(
+                        color: colorScheme.outlineVariant.withAlpha(60),
+                        width: 0.8,
                       ),
-                      child: InkWell(
-                        borderRadius: BorderRadius.circular(6),
-                        onTap: () {
-                          setState(() {
-                            if (isExpanded) {
-                              _expandedProjects.remove(project.name);
-                            } else {
-                              _expandedProjects.add(project.name);
-                            }
-                          });
-                        },
-                        child: Container(
-                          width: double.infinity,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 5,
-                          ),
-                          decoration: BoxDecoration(
-                            color: colorScheme.surfaceContainerHighest
-                                .withAlpha(90),
-                            borderRadius: BorderRadius.circular(6),
-                            border: Border.all(
-                              color: colorScheme.outlineVariant.withAlpha(60),
-                              width: 0.8,
-                            ),
-                          ),
-                          child: Row(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              Icon(
-                                isExpanded
-                                    ? Icons.keyboard_arrow_up_rounded
-                                    : Icons.keyboard_arrow_down_rounded,
-                                size: 14,
+                    ),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(icon, size: 14, color: colorScheme.primary),
+                        if (label.isNotEmpty) ...[
+                          const SizedBox(width: 4),
+                          Flexible(
+                            child: Text(
+                              label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: textTheme.labelSmall?.copyWith(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
                                 color: colorScheme.primary,
                               ),
-                              const SizedBox(width: 4),
-                              Text(
-                                isExpanded
-                                    ? 'Thu gọn danh sách'
-                                    : 'Xem thêm ($remainingCount cuộc hội thoại khác)',
-                                style: textTheme.labelSmall?.copyWith(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w600,
-                                  color: colorScheme.primary,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                );
+              }
+
+              return AnimatedSize(
+                duration: reduceMotionOf(context)
+                    ? Duration.zero
+                    : const Duration(milliseconds: 180),
+                alignment: Alignment.topCenter,
+                curve: Curves.easeOutCubic,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (final session in visibleSessions)
+                      _buildSidebarConversationItem(
+                        context,
+                        session,
+                        !_isNewConversationMode &&
+                            session.id == _selectedSessionId,
+                        closeDrawerOnTap: closeDrawerOnTap,
+                      ),
+                    if (!searching && (canShowMore || canCollapse))
+                      Padding(
+                        padding: const EdgeInsets.only(
+                          top: 2,
+                          bottom: 4,
+                          left: 4,
+                          right: 4,
+                        ),
+                        child: Row(
+                          children: [
+                            if (canShowMore)
+                              Expanded(
+                                child: pill(
+                                  key: Key('sidebar-show-more-${project.name}'),
+                                  icon: Icons.keyboard_arrow_down_rounded,
+                                  label: remainingCount > pageSize
+                                      ? 'Xem thêm $pageSize ($remainingCount còn lại)'
+                                      : 'Xem thêm ($remainingCount còn lại)',
+                                  onTap: () => setState(() {
+                                    _visibleSessionCounts[project.name] =
+                                        visibleCount + pageSize;
+                                  }),
                                 ),
                               ),
-                            ],
-                          ),
+                            if (canShowMore && canCollapse)
+                              const SizedBox(width: 6),
+                            if (canCollapse)
+                              Tooltip(
+                                message: 'Thu gọn danh sách',
+                                child: pill(
+                                  key: Key(
+                                    'sidebar-collapse-list-${project.name}',
+                                  ),
+                                  icon: Icons.keyboard_arrow_up_rounded,
+                                  label: canShowMore ? '' : 'Thu gọn danh sách',
+                                  onTap: () => setState(() {
+                                    _visibleSessionCounts.remove(project.name);
+                                  }),
+                                ),
+                              ),
+                          ],
                         ),
                       ),
-                    ),
-                ],
+                  ],
+                ),
               );
             }(),
           ],
